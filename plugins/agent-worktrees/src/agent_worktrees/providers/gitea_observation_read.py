@@ -9,7 +9,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .base import ProviderError
-from .gitea_pagination import COUNT_WRITE_OUT, counted_response, review_page
+from .gitea_curl import parse_response
+from .gitea_pagination import COUNT_WRITE_OUT, counted_page
 from .observation_credentials import ObservationCredentialError, ObservationCredentials
 
 
@@ -20,7 +21,7 @@ def read(
 ) -> tuple[int, str]:
     if method != "GET" or payload is not None:
         raise ProviderError("observation credentials permit only native reads")
-    counted = review_page(method, url)
+    counted = counted_page(method, url)
     if getattr(credentials, "http_profile", "legacy") == "direct-v1":
         from .observation_http import read_get
         return read_get(
@@ -45,13 +46,12 @@ def read(
         input_text="Authorization: " + authorization + "\n",
         timeout=max(1, int(remaining)), max_stdout_bytes=1_048_584, max_stderr_bytes=8192,
     )
-    if result.returncode:
-        raise ObservationCredentialError("Gitea observation read unavailable", transient=True)
-    body, separator, raw_status = result.stdout.rpartition("\n")
-    try:
-        status = int(raw_status) if separator else 0
-    except ValueError:
-        status = 0
-    if status in (401, 403):
+    response = parse_response(result, counted=counted)
+    if response is None:
+        raise ObservationCredentialError(
+            "Gitea observation read unavailable", transient=True, error_kind="transport_failure",
+            details={"exit_code": result.returncode},
+        )
+    if response[0] in (401, 403):
         raise ObservationCredentialError("Gitea observation authorization lost", transient=True)
-    return counted_response(status, body) if counted else (status, body)
+    return response

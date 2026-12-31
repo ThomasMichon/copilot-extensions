@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Callable
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -16,7 +19,7 @@ from agent_worktrees import identity_vault_settings as settings
 
 
 @pytest.fixture
-def source(monkeypatch, tmp_path):
+def source(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     for key in (identity_marker.KEY_ENV_VAR, identity_vault.ARGV_ENV, identity_vault.ENTRY_ENV):
         monkeypatch.delenv(key, raising=False)
@@ -32,20 +35,22 @@ def source(monkeypatch, tmp_path):
     return {"version": 1, "argv": [sys.executable, str(adapter)], "entry": "Identity/PR-attribution", "env": env}
 
 
-def args(verb, **kwargs):
+def args(verb: str, **kwargs: Any) -> argparse.Namespace:
     return argparse.Namespace(
         identity_vault_command=verb, json=True, vault_argv=None, vault_context=None, entry=None,
         prompt=False, initialize_owner=False, confirm_first_owner=False, **kwargs,
     )
 
 
-def test_persisted_source_pins_cache_and_ignores_ambient_vault(source, monkeypatch):
+def test_persisted_source_pins_cache_and_ignores_ambient_vault(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     settings.save_settings(source)
     monkeypatch.setenv("KPDB", "wrong-repository.kdbx")
     monkeypatch.setenv("AGENT_VAULT_CACHE_DIR", "wrong-cache")
-    calls = []
+    calls: list[tuple[list[str], dict[str, str]]] = []
 
-    def read(argv, *, env, timeout):
+    def read(argv: list[str], *, env: dict[str, str], timeout: float | None) -> bytes:
         assert timeout == identity_vault._PAYLOAD_READ_TIMEOUT
         calls.append((argv, env))
         return base64.b64encode(b"s" * 32)
@@ -57,7 +62,9 @@ def test_persisted_source_pins_cache_and_ignores_ambient_vault(source, monkeypat
     assert "KPDB" not in calls[0][1]
 
 
-def test_configured_failure_never_uses_legacy_file(source, monkeypatch, caplog):
+def test_configured_failure_never_uses_legacy_file(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     settings.save_settings(source)
     settings.settings_path().write_text("not-json")
     monkeypatch.setattr(identity_marker, "default_identity_key_path", lambda: pytest.fail("legacy fallback"))
@@ -67,15 +74,23 @@ def test_configured_failure_never_uses_legacy_file(source, monkeypatch, caplog):
         identity_marker.generate_identity_key()
 
 
-def test_explicit_file_and_environment_precedence(source, monkeypatch, tmp_path):
+def test_explicit_file_and_environment_precedence(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     settings.save_settings(source)
     file = tmp_path / "legacy.key"
     file.write_bytes(base64.b64encode(b"f" * 32))
     monkeypatch.setenv(identity_marker.KEY_ENV_VAR, str(file))
     assert identity_marker.load_identity_key() == b"f" * 32
     monkeypatch.delenv(identity_marker.KEY_ENV_VAR)
+    # Retired AGENT_WORKTREES_IDENTITY_VAULT_* env vars are ignored in favor of file config.
     monkeypatch.setenv(identity_vault.ARGV_ENV, "invalid")
-    assert identity_marker.load_identity_key() is None
+    monkeypatch.setenv(identity_vault.ENTRY_ENV, "")
+    monkeypatch.setattr(
+        identity_vault, "_read_key_output",
+        lambda argv, *, env, timeout: base64.b64encode(b"s" * 32),
+    )
+    assert identity_marker.load_identity_key() == b"s" * 32
 
 
 @pytest.mark.parametrize("mutate", [
@@ -86,14 +101,18 @@ def test_explicit_file_and_environment_precedence(source, monkeypatch, tmp_path)
     lambda value: value["env"].update(AGENT_VAULT_CACHE="0"),
     lambda value: value["env"].update(AGENT_VAULT_CACHE_DIR="relative-cache"),
 ])
-def test_invalid_configuration_refused_without_files(source, mutate):
+def test_invalid_configuration_refused_without_files(
+    source: dict[str, Any], mutate: Callable[[dict[str, Any]], Any],
+) -> None:
     mutate(source)
     with pytest.raises(ValueError):
         settings.save_settings(source)
     assert not settings.settings_path().exists()
 
 
-def test_oversized_valid_strings_cannot_persist_unreadable_settings(source):
+def test_oversized_valid_strings_cannot_persist_unreadable_settings(
+    source: dict[str, Any],
+) -> None:
     source["argv"] = [sys.executable] + ["x" * 4096] * 15
     with pytest.raises(ValueError, match="oversized"):
         settings.save_settings(source)
@@ -102,14 +121,18 @@ def test_oversized_valid_strings_cannot_persist_unreadable_settings(source):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher argument boundary")
 @pytest.mark.parametrize("character", list('&|<>^%!"'))
-def test_shell_sensitive_entry_refused_before_invocation(source, character):
+def test_shell_sensitive_entry_refused_before_invocation(
+    source: dict[str, Any], character: str,
+) -> None:
     source["entry"] = "Identity/key" + character + "suffix"
     with pytest.raises(ValueError, match="safe for the owning launcher"):
         settings.save_settings(source)
     assert not settings.settings_path().exists()
 
 
-def test_status_is_read_only_and_secret_free(source, monkeypatch, capsys):
+def test_status_is_read_only_and_secret_free(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     settings.save_settings(source)
     before = {p: p.read_bytes() for p in settings.settings_path().parent.rglob("*") if p.is_file()}
     monkeypatch.setattr(cli, "_cache_ready", lambda selected: True)
@@ -122,11 +145,16 @@ def test_status_is_read_only_and_secret_free(source, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("error", [ValueError("SECRET-BACKEND-ERROR"), OSError("SECRET-BACKEND-ERROR")])
-def test_failed_setup_preserves_previous_config(source, monkeypatch, capsys, error):
+def test_failed_setup_preserves_previous_config(
+    source: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
     settings.save_settings(source)
     before = settings.settings_path().read_bytes()
 
-    def fail(*a, **k):
+    def fail(*a: Any, **k: Any) -> Any:
         raise error
 
     monkeypatch.setattr(cli, "_vault_json", fail)
@@ -135,11 +163,13 @@ def test_failed_setup_preserves_previous_config(source, monkeypatch, capsys, err
     assert "SECRET" not in capsys.readouterr().err
 
 
-def test_setup_delegates_population_and_verifies_before_commit(source, monkeypatch, capsys):
-    calls = []
+def test_setup_delegates_population_and_verifies_before_commit(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[Any] = []
     monkeypatch.setattr(cli, "_candidate", lambda args: source)
 
-    def vault(argv, argv_tail, **kwargs):
+    def vault(argv: list[str], argv_tail: list[str], **kwargs: Any) -> dict[str, Any]:
         calls.append((argv, argv_tail, kwargs))
         return {"version": 1, "status": "reused", "cached": True}
 
@@ -153,7 +183,9 @@ def test_setup_delegates_population_and_verifies_before_commit(source, monkeypat
 
 
 @pytest.mark.parametrize("flag", ["initialize_owner", "confirm_first_owner"])
-def test_initialization_requires_both_flags(source, monkeypatch, flag):
+def test_initialization_requires_both_flags(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, flag: str,
+) -> None:
     monkeypatch.setattr(cli, "_candidate", lambda args: source)
     monkeypatch.setattr(cli, "_vault_json", lambda *a, **k: pytest.fail("unconfirmed initialization"))
     invocation = args("setup")
@@ -162,7 +194,9 @@ def test_initialization_requires_both_flags(source, monkeypatch, flag):
     assert not settings.settings_path().exists()
 
 
-def test_conflicting_overrides_block_setup_before_population(source, monkeypatch):
+def test_conflicting_overrides_block_setup_before_population(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(cli, "_candidate", lambda args: source)
     monkeypatch.setenv(identity_marker.KEY_ENV_VAR, "existing-file")
     monkeypatch.setattr(cli, "_vault_json", lambda *a, **k: pytest.fail("must not provision"))
@@ -170,7 +204,9 @@ def test_conflicting_overrides_block_setup_before_population(source, monkeypatch
     assert not settings.settings_path().exists()
 
 
-def test_real_fresh_process_uses_persisted_source_without_vault_unlock(source, monkeypatch, tmp_path):
+def test_real_fresh_process_uses_persisted_source_without_vault_unlock(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     adapter = tmp_path / "vault.py"
     adapter.write_text(
         "import os,sys,base64\n"
@@ -185,7 +221,9 @@ def test_real_fresh_process_uses_persisted_source_without_vault_unlock(source, m
     assert cli._fresh_probe() == {"version": 1, "ready": True, "cache_only": True, "roundtrip": True}
 
 
-def test_front_door_without_project_has_real_status(source, tmp_path):
+def test_front_door_without_project_has_real_status(
+    source: dict[str, Any], tmp_path: Path,
+) -> None:
     env = os.environ.copy()
     env.pop("WORKTREE_PROJECT", None)
     result = subprocess.run(
@@ -196,7 +234,9 @@ def test_front_door_without_project_has_real_status(source, tmp_path):
     assert json.loads(result.stdout)["configured"] is False
 
 
-def test_nonzero_adapter_cannot_claim_success(source, monkeypatch, capsys):
+def test_nonzero_adapter_cannot_claim_success(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(cli, "_candidate", lambda args: source)
     monkeypatch.setattr(
         identity_vault, "_read_command_output",
@@ -208,7 +248,12 @@ def test_nonzero_adapter_cannot_claim_success(source, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("code", list(cli._VAULT_ACTIONS))
-def test_backend_failure_codes_remain_actionable_without_echoing_payload(source, monkeypatch, capsys, code):
+def test_backend_failure_codes_remain_actionable_without_echoing_payload(
+    source: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+) -> None:
     monkeypatch.setattr(cli, "_candidate", lambda args: source)
     monkeypatch.setattr(
         identity_vault, "_read_command_output",
@@ -223,7 +268,9 @@ def test_backend_failure_codes_remain_actionable_without_echoing_payload(source,
     assert not settings.settings_path().exists()
 
 
-def test_malformed_adapter_status_or_error_never_escapes_sanitization(source, monkeypatch, capsys):
+def test_malformed_adapter_status_or_error_never_escapes_sanitization(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(cli, "_candidate", lambda args: source)
     monkeypatch.setattr(
         identity_vault, "_read_command_output",
@@ -242,7 +289,9 @@ def test_malformed_adapter_status_or_error_never_escapes_sanitization(source, mo
     assert not settings.settings_path().exists()
 
 
-def test_vault_discovery_and_reads_do_not_inherit_worktrees_context(source, monkeypatch, tmp_path):
+def test_vault_discovery_and_reads_do_not_inherit_worktrees_context(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     worktrees = str(tmp_path / "worktrees" / "install.json")
     vault = str(tmp_path / "vault" / "install.json")
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", worktrees)
@@ -259,12 +308,14 @@ def test_vault_discovery_and_reads_do_not_inherit_worktrees_context(source, monk
     assert os.environ["COPILOT_EXTENSIONS_CONTEXT"] == worktrees
 
 
-def test_candidate_probe_keeps_caller_receipt_and_uses_bounded_stdin(source, monkeypatch, tmp_path):
+def test_candidate_probe_keeps_caller_receipt_and_uses_bounded_stdin(
+    source: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     worktrees = str(tmp_path / "worktrees" / "install.json")
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", worktrees)
-    captured = {}
+    captured: dict[str, Any] = {}
 
-    def probe(argv, tail, **kwargs):
+    def probe(argv: list[str], tail: list[str], **kwargs: Any) -> dict[str, Any]:
         captured.update(kwargs)
         assert os.environ["COPILOT_EXTENSIONS_CONTEXT"] == worktrees
         return {"version": 1, "ready": True, "cache_only": True, "roundtrip": True}
@@ -275,7 +326,9 @@ def test_candidate_probe_keeps_caller_receipt_and_uses_bounded_stdin(source, mon
     assert json.loads(captured["input_data"]) == source
 
 
-def test_real_bounded_probe_input_reaches_child_without_environment_replacement(source):
+def test_real_bounded_probe_input_reaches_child_without_environment_replacement(
+    source: dict[str, Any],
+) -> None:
     status, output = identity_vault._read_command_output(
         [sys.executable, "-c", "import sys;data=sys.stdin.buffer.read();print(len(data))"],
         input_data=json.dumps(source).encode(),
@@ -284,7 +337,7 @@ def test_real_bounded_probe_input_reaches_child_without_environment_replacement(
     assert int(output) == len(json.dumps(source).encode())
 
 
-def test_blocked_probe_input_is_contained_and_times_out():
+def test_blocked_probe_input_is_contained_and_times_out() -> None:
     import time
 
     started = time.monotonic()

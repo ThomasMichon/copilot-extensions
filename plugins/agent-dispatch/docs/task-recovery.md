@@ -210,7 +210,43 @@ qualified original custody remain explicitly unresolved. An empty history
 cannot produce `not_sent`. No force-clear, new wake, replacement conversation,
 second queue or automatic replay is introduced.
 
-### Explicit original-key settlement
+### Preview a legacy detached waiter
+
+```text
+agent-dispatch --shared legacy-waiter-preview <task-id> --generation <generation> --owner-ref <machine/project/worktree> --original-receipt <retained-launch.json>
+```
+
+This command reports Dispatch's retained waiter, recorded wake custody, and
+any refusal reasons without interpreting the recorded send state as a qualified
+receipt. With a
+retained original `run --detach` JSON result, the CLI sends only its task,
+waiter, and claim identity fields. Dispatch compares them to its retired
+waiter record. `retained_waiter_fields_match` reports agreement with Dispatch's
+record, not validation of the supplied project, record nonce, or claim nonce
+by their workspace owner. `original_claim_binding` is always `unverified`.
+A matching PID does not verify the process incarnation;
+the launch result does not carry the process start token. Omit the receipt to
+see the retained host and resume target without claiming a match. The
+preview compares host labels case-insensitively but does not infer that
+different aliases identify the same machine. Do not reconstruct a launch
+receipt from a current Worktrees claim.
+The client normalizes the receipt and verifies control readiness before
+uploading any receipt fields.
+
+The control-authenticated `POST /tasks/{task_id}/legacy-waiter-preview/{generation}`
+route is read-only. It takes `owner_ref` and an optional normalized `original`
+receipt in the body, rather than a command or argv. It cannot certify current
+workspace ownership, issue a cleanup revision, attest, release a claim, replay
+a wake, or start a process. `workspace_claim: unobserved` is not an absence or
+settlement claim. Target the configured shared coordinator with `--shared`,
+or name a coordinator with `--url` (or `AGENT_DISPATCH_URL` in legacy mode).
+A pinned URL other than the configured shared coordinator requires explicit
+control credentials. Preview does not discover a local endpoint, probe
+fallback listeners, or use ambient HTTP proxies. Python callers must supply
+an explicit transport they trust with the control credential, such as
+`httpx.HTTPTransport(trust_env=False)`.
+
+## Explicit original-key settlement
 
 Passive reconciliation remains the default. Separately authorized recovery may
 select `--settle-native-send` on that same command. Python `reconcile_wake` and

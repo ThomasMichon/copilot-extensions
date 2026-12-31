@@ -115,7 +115,7 @@ def _function(source: str, name: str, ps: bool = False) -> str:
     if len(starts) != 1:
         raise RuntimeError(f"Expected one native writer {name}; found {len(starts)}")
     lines = source[starts[0].end():].splitlines(keepends=True)
-    body = []
+    body: list[str] = []
     delimiter = None
     for line in lines:
         if delimiter is not None:
@@ -423,6 +423,35 @@ def _simple(payload: Path, root: Path, product: str, module: str) -> dict[str, t
         product + ".ps1": (_render_ps(ps, "ps1Content", values),),
         product + ".cmd": (_render_ps(ps, "cmdContent", values),),
     }
+    # Exact predecessors before footprint-follow (#16686) and ready-runtime Vault home propagation.
+    for name, current, previous in (
+        (
+            product,
+            '        if [ -n "$AGENT_RT_PY" ] && [ "$_name" = agent-vault ]; then\n'
+            '            export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"\n'
+            '            export AGENT_VAULT_HOME="$AGENT_RT_ROOT"\n'
+            '        fi\n',
+            "",
+        ),
+        (
+            product + ".ps1",
+            "    if (Test-Path -LiteralPath $_resolver) {\n"
+            "        $env:AGENT_RT_ROOT = $_root\n"
+            "        . $_resolver -TraceMode $TraceMode\n"
+            f"        if ($AgentRtPy -and $env:AGENT_RT_ROOT -and ('{product}' -ceq 'agent-vault')) {{\n"
+            "            $env:AGENT_VAULT_HOME = $env:AGENT_RT_ROOT\n"
+            "        }\n"
+            "    }\n",
+            "    if (Test-Path -LiteralPath $_resolver) { $env:AGENT_RT_ROOT = $_root; . $_resolver -TraceMode $TraceMode }\n",
+        ),
+        (product, 'if [ "$_name" = agent-vault ]; then export AGENT_VAULT_HOME="$_root"; fi\n', ""),
+        (
+            product + ".ps1",
+            f"if ('{product}' -ceq 'agent-vault') {{ $env:AGENT_VAULT_HOME = $_root }}\n",
+            "",
+        ),
+    ):
+        result[name] += tuple(body.replace(current, previous, 1) for body in result[name] if body.count(current) == 1)
     if product == "agent-ssh":
         writer = _function(ps_install, "Write-Binstubs", True)
         result[product] += tuple(_ps_array(writer, {
@@ -439,14 +468,14 @@ def _templates(payload: Path, root: Path, product: str, *,
         return _simple(payload, root, product, module)
     if product == "agent-worktrees":
         # Both native installers copy these exact payload-owned files.
-        return {name: (_read(payload / "bin" / name),) for name in (
+        commands: dict[str, tuple[str, ...]] = {name: (_read(payload / "bin" / name),) for name in (
             product, product + ".ps1", product + ".cmd",
             "agent-worktrees-update-entry.sh", "agent-worktrees-update-entry.ps1",
-        )} | {
-            "agent-worktrees-update-json.awk": (
-                _read(payload / "scripts" / "installation-context" / "json-query.awk"),
-            ),
-        }
+        )}
+        commands["agent-worktrees-update-json.awk"] = (
+            _read(payload / "scripts" / "installation-context" / "json-query.awk"),
+        )
+        return commands
     sh = _native(payload, product, "sh")
     ps = _native(payload, product, "ps1")
     sh_name = "deploy_binstub"
@@ -538,7 +567,128 @@ def _templates(payload: Path, root: Path, product: str, *,
                 _LOGGER_AUX_PRE_QUEUE_PS1.replace("__COMMAND__", name),
             )
         result[product + ".ps1"] += (_LOGGER_PRE_QUEUE_PS1,)
+    _add_pre_footprint_follow_variants(product, result)
     return result
+
+
+def _add_pre_footprint_follow_variants(product: str, result: dict[str, tuple[str, ...]]) -> None:
+    """Retain exact pre-#16686 binstub predecessors for in-place legacy upgrades."""
+    replacements: dict[str, tuple[tuple[str, str, str], ...]] = {
+        "agent-bridge": (
+            (
+                "agent-bridge",
+                '                _app_root="${AGENT_RT_ROOT:-$_root}"\n'
+                '                export AGENT_BRIDGE_INSTALL_DIR="$_app_root"\n'
+                '                export AGENT_BRIDGE_CONFIG_DIR="$_app_root"\n'
+                '                export AGENT_BRIDGE_CONNECT_LOG="$_app_root/logs/connect.log"\n',
+                '                export AGENT_BRIDGE_INSTALL_DIR="$_root"\n'
+                '                export AGENT_BRIDGE_CONFIG_DIR="$_root"\n'
+                '                export AGENT_BRIDGE_CONNECT_LOG="$_root/logs/connect.log"\n',
+            ),
+            (
+                "agent-bridge.ps1",
+                "                $_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }\n"
+                "                $env:AGENT_BRIDGE_INSTALL_DIR = $_appRoot\n"
+                "                $env:AGENT_BRIDGE_CONFIG_DIR = $_appRoot\n"
+                "                $env:AGENT_BRIDGE_CONNECT_LOG = Join-Path $_appRoot 'logs\\connect.log'\n",
+                "                $env:AGENT_BRIDGE_INSTALL_DIR = $_root\n"
+                "                $env:AGENT_BRIDGE_CONFIG_DIR = $_root\n"
+                "                $env:AGENT_BRIDGE_CONNECT_LOG = Join-Path $_root 'logs\\connect.log'\n",
+            ),
+        ),
+        "agent-containers": (
+            (
+                "agent-containers",
+                '                _app_root="${AGENT_RT_ROOT:-$_root}"\n'
+                '                export AGENT_CONTAINERS_HOME="$_app_root"\n'
+                '                export AGENT_CONTAINERS_STATE_DIR="$_app_root"\n',
+                '                export AGENT_CONTAINERS_HOME="$_root"\n'
+                '                export AGENT_CONTAINERS_STATE_DIR="$_root"\n',
+            ),
+            (
+                "agent-containers.ps1",
+                "                $_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }\n"
+                "                $env:AGENT_CONTAINERS_HOME = $_appRoot\n"
+                "                $env:AGENT_CONTAINERS_STATE_DIR = $_appRoot\n",
+                "                $env:AGENT_CONTAINERS_HOME = $_root\n"
+                "                $env:AGENT_CONTAINERS_STATE_DIR = $_root\n",
+            ),
+        ),
+        "agent-codespaces": (
+            (
+                "agent-codespaces.ps1",
+                "    if ($AgentRtPy -and $env:AGENT_RT_ROOT) {\n"
+                "        $env:AGENT_CODESPACES_HOME = $env:AGENT_RT_ROOT\n"
+                "    }\n",
+                "",
+            ),
+        ),
+        "agent-logger": (
+            (
+                "agent-logger",
+                '        if [ -n "$AGENT_RT_PY" ]; then\n'
+                '            export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"\n'
+                '            export AGENT_LOGGER_HOME="$AGENT_RT_ROOT"\n'
+                '        fi\n',
+                "",
+            ),
+            (
+                "agent-logger",
+                'if [ -n "$AGENT_RT_PY" ]; then\n'
+                '    export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"\n'
+                '    export AGENT_LOGGER_HOME="$AGENT_RT_ROOT"\n'
+                '    exec "$AGENT_RT_PY" -m agent_logger "$@"\n'
+                'fi\n',
+                '[ -n "$AGENT_RT_PY" ] && exec "$AGENT_RT_PY" -m agent_logger "$@"\n',
+            ),
+            (
+                "agent-logger.ps1",
+                "    if ($AgentRtPy -and $env:AGENT_RT_ROOT) {\n"
+                "        $env:AGENT_LOGGER_HOME = $env:AGENT_RT_ROOT\n"
+                "    }\n",
+                "",
+            ),
+        ),
+    }
+    for name, current, previous in replacements.get(product, ()):
+        if name in result:
+            result[name] += tuple(
+                body.replace(current, previous, 1) for body in result[name] if body.count(current) == 1
+            )
+    if product == "agent-codespaces" and "agent-codespaces" in result:
+        new_fn = (
+            "_resolve_python() {\n"
+            '    AGENT_RT_ROOT="$_root"\n'
+            '    AGENT_RT_PY=""\n'
+            '    _python=""\n'
+            '    local AGENT_RT_RESOLVE_TRACE_MODE="${1:-ready}"\n'
+            '    source "$_resolver"\n'
+            '    if [[ -n "$AGENT_RT_PY" ]]; then\n'
+            '        _python="$AGENT_RT_PY"\n'
+            '        export AGENT_RT_ROOT="${AGENT_RT_ROOT:-$_root}"\n'
+            '        export AGENT_CODESPACES_HOME="$AGENT_RT_ROOT"\n'
+            "    fi\n"
+            "}\n"
+        )
+        old_fn = (
+            "_resolve_python() {\n"
+            '    AGENT_RT_ROOT="$_root"\n'
+            '    AGENT_RT_PY=""\n'
+            '    local AGENT_RT_RESOLVE_TRACE_MODE="${1:-ready}"\n'
+            '    source "$_resolver"\n'
+            '    [[ -z "$AGENT_RT_PY" ]] || printf \'%s\\n\' "$AGENT_RT_PY"\n'
+            "}\n"
+        )
+        extra = []
+        for body in result["agent-codespaces"]:
+            if body.count(new_fn) == 1:
+                extra.append(
+                    body.replace(new_fn, old_fn, 1)
+                    .replace("\n_resolve_python normal\n", '\n_python="$(_resolve_python normal)"\n')
+                    .replace("\n_resolve_python\n", '\n_python="$(_resolve_python)"\n')
+                )
+        if extra:
+            result["agent-codespaces"] += tuple(extra)
 
 
 def _text(value: str) -> str:

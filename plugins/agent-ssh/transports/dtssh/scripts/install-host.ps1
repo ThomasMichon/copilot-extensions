@@ -54,6 +54,7 @@ $OpenSSHDir = Join-Path $env:LOCALAPPDATA 'OpenSSH-Win64'
 $ValidationOpenSSHDir = Join-Path $InstallDir 'validation-OpenSSH'
 $InstallerSrc = $PSCommandPath
 $InstallerDst = Join-Path $InstallDir 'install-host.ps1'
+$OpenSSHPrerequisitesSrc = Join-Path $PSScriptRoot 'openssh-prerequisites.ps1'
 $LauncherSrc = Join-Path $PSScriptRoot 'dtssh-host-launcher.ps1'
 $LauncherDst = Join-Path $InstallDir 'dtssh-host-launcher.ps1'
 $CompanionConfigPath = Join-Path $InstallDir 'dispatch-companion.json'
@@ -494,35 +495,9 @@ function Install-HostIdentityValidationTools {
     if (Get-SshKeygenExe) { return }
 
     Write-Host 'Installing a private ssh-keygen for dtssh host-identity validation...'
-    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } else { 'Win64' }
-    $asset = "OpenSSH-$arch.zip"
-    $downloadDir = Join-Path $InstallDir 'downloads'
-    New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
-    $zip = Join-Path $downloadDir "validation-$asset"
-    $release = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'agent-ssh-dtssh' }
-    $url = ($release.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1).browser_download_url
-    if (-not $url) { throw "Could not find $asset in latest Win32-OpenSSH release" }
-    Invoke-WebRequest $url -OutFile $zip
-    $staging = "$ValidationOpenSSHDir.staging-$PID"
-    try {
-        if (Test-Path -LiteralPath $staging) {
-            Remove-Item -LiteralPath $staging -Recurse -Force
-        }
-        New-Item -ItemType Directory -Path $staging | Out-Null
-        Expand-Archive $zip -DestinationPath $staging -Force
-        $landed = Join-Path $staging "OpenSSH-$arch"
-        if (-not (Test-Path -LiteralPath (Join-Path $landed 'ssh-keygen.exe'))) {
-            throw 'The OpenSSH archive did not contain ssh-keygen.exe.'
-        }
-        if (Test-Path -LiteralPath $ValidationOpenSSHDir) {
-            Remove-Item -LiteralPath $ValidationOpenSSHDir -Recurse -Force
-        }
-        Move-Item -LiteralPath $landed -Destination $ValidationOpenSSHDir
-    } finally {
-        if (Test-Path -LiteralPath $staging) {
-            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
+    [IO.Directory]::CreateDirectory($InstallDir) | Out-Null
+    . $OpenSSHPrerequisitesSrc
+    $null = Install-AgentSshOpenSSH -Destination $ValidationOpenSSHDir
     if (-not (Get-SshKeygenExe)) {
         throw 'ssh-keygen.exe is not available after the validation-tool install'
     }
@@ -533,19 +508,8 @@ function Install-OpenSSHBinaries {
     $sshKeygen = Get-SshKeygenExe
     if (-not $sshd -or -not $sshKeygen) {
         Write-Host "Installing no-admin Win32-OpenSSH binaries for dtssh's dedicated sshd..."
-        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } else { 'Win64' }
-        $asset = "OpenSSH-$arch.zip"
-        $downloadDir = Join-Path $InstallDir 'downloads'
-        New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
-        $zip = Join-Path $downloadDir $asset
-        $release = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -Headers @{ 'User-Agent' = 'agent-ssh-dtssh' }
-        $url = ($release.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1).browser_download_url
-        if (-not $url) { throw "Could not find $asset in latest Win32-OpenSSH release" }
-        Invoke-WebRequest $url -OutFile $zip
-        if (Test-Path $OpenSSHDir) { Remove-Item $OpenSSHDir -Recurse -Force }
-        Expand-Archive $zip -DestinationPath $env:LOCALAPPDATA -Force
-        $landed = Join-Path $env:LOCALAPPDATA "OpenSSH-$arch"
-        if ($landed -ne $OpenSSHDir -and (Test-Path $landed)) { Rename-Item $landed $OpenSSHDir }
+        . $OpenSSHPrerequisitesSrc
+        $null = Install-AgentSshOpenSSH -Destination $OpenSSHDir
         $sshd = Get-SshdExe
         $sshKeygen = Get-SshKeygenExe
     }
@@ -570,15 +534,133 @@ function Get-DevTunnelExe {
     return $null
 }
 
-function Test-DevTunnelLogin {
+function Install-ShimFreeDevTunnel {
+    <#
+      Put a real devtunnel.exe beside dtssh.exe when devtunnel otherwise only
+      resolves through a reparse point (the WinGet Links symlink). Windows
+      RedirectionGuard on hardened hosts (for example Dev Box) refuses to start
+      such a link from a non-interactive SSH or service logon ("untrusted mount
+      point"), which breaks every `ssh <alias>` ProxyCommand on the machine.
+      dtssh resolves devtunnel from PATH and the dtssh bin dir is on the User
+      PATH, so the sibling copy wins. Returns the sibling path when it is
+      current, otherwise $null. Never throws: a locked or missing target warns.
+    #>
+    param([Parameter(Mandatory)][string]$BinDir)
+    $sibling = Join-Path $BinDir 'devtunnel.exe'
+    $existing = if (Test-Path -LiteralPath $sibling) { $sibling } else { $null }
+    $other = @(Get-Command devtunnel -CommandType Application -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and -not [string]::Equals($_.Source, $sibling, [StringComparison]::OrdinalIgnoreCase) }) |
+        Select-Object -First 1
+    if (-not $other) { return $existing }
+    $item = Get-Item -LiteralPath $other.Source -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $existing }
+    # Follow the link text hop by hop: resolving the final target in one call
+    # traverses the link, which RedirectionGuard refuses as well.
+    $target = $item
+    for ($hop = 0; $target -and ($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $hop -lt 8; $hop++) {
+        $text = $target.LinkTarget
+        if (-not $text) { $target = $null; break }
+        if (-not [IO.Path]::IsPathRooted($text)) { $text = Join-Path (Split-Path -Parent $target.FullName) $text }
+        $target = Get-Item -LiteralPath $text -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $target -or -not $target.Exists -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Write-Warning "devtunnel resolves only through the link $($item.FullName) and its real binary was not found; over-SSH dtssh connections can fail with 'untrusted mount point'."
+        return $existing
+    }
+    try {
+        # Hashing reads both files, so it stays inside the recoverable boundary:
+        # a failure warns and keeps the existing copy instead of aborting.
+        if ($existing -and (Get-FileHash -LiteralPath $sibling -ErrorAction Stop).Hash -eq (Get-FileHash -LiteralPath $target.FullName -ErrorAction Stop).Hash) {
+            return $sibling
+        }
+        New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+        Copy-Item -LiteralPath $target.FullName -Destination $sibling -Force
+        Write-Host "Copied devtunnel.exe beside dtssh.exe from $($target.FullName) so it does not run through a WinGet Links link."
+        return $sibling
+    } catch {
+        Write-Warning "Could not refresh devtunnel.exe at ${sibling}: $($_.Exception.Message)"
+        return $existing
+    }
+}
+function Get-LauncherStatusPath {
+    param(
+        [string]$Directory = $InstallDir,
+        [string]$AliasName = $Alias,
+        [int]$ListenPort = $Port
+    )
+    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_')
+    if (-not $safe) { $safe = 'default' }
+    return Join-Path $Directory "launcher-status-$safe-$ListenPort.json"
+}
+
+function Test-DevTunnelAuthError {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return ($Text -match '(?i)(Entra ID login required|Unauthorized tunnel creation access|Anonymous does not have ''(?:create|host)'' access scope|\bLogin required\b|\bNot logged in\b|devtunnel user login|authentication (?:has )?expired|sign-?in (?:is )?required)')
+}
+
+function Get-DevTunnelAuthState {
     # dtssh has no `login --status` subcommand; query the bundled devtunnel CLI.
     param([Parameter(Mandatory)][string]$DtsshPath)
     $devtunnel = Get-DevTunnelExe -DtsshPath $DtsshPath
-    if (-not $devtunnel) { return $false }
+    if (-not $devtunnel) { return [pscustomobject]@{ State = 'unknown'; Detail = 'devtunnel CLI not found' } }
+    $prevPref = $ErrorActionPreference
     try {
-        $json = & $devtunnel user show --json 2>$null | Out-String
-        return ($json -match '"status"\s*:\s*"Logged in"')
-    } catch { return $false }
+        $ErrorActionPreference = 'Continue'
+        $raw = @(& $devtunnel user show --json 2>&1)
+        $exitCode = $LASTEXITCODE
+    } catch {
+        return [pscustomobject]@{ State = 'unknown'; Detail = "$_" }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    $text = ($raw | ForEach-Object { "$_" }) -join "`n"
+    try {
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
+        if ($parsed -and $parsed.PSObject.Properties['status']) {
+            $st = "$($parsed.status)".Trim()
+            if ($st -ceq 'Logged in') { return [pscustomobject]@{ State = 'authenticated'; Detail = 'Logged in' } }
+            if ($st -ceq 'Not logged in') { return [pscustomobject]@{ State = 'auth_required'; Detail = 'Not logged in' } }
+        }
+    } catch { }
+    if ($exitCode -ne 0 -and (Test-DevTunnelAuthError -Text $text)) {
+        $single = (($text -replace '[\r\n]+', ' ') -replace '\s+', ' ').Trim()
+        return [pscustomobject]@{ State = 'auth_required'; Detail = $single }
+    }
+    return [pscustomobject]@{ State = 'unknown'; Detail = '' }
+}
+
+function Read-LiveLauncherStatus {
+    $statusPath = Get-LauncherStatusPath
+    if (-not (Test-Path -LiteralPath $statusPath -PathType Leaf)) { return $null }
+    try {
+        $status = Get-Content -LiteralPath $statusPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    $isLive = $false
+    if ($status -and $status.PSObject.Properties['launcher_pid'] -and $status.launcher_pid) {
+        try {
+            $proc = Get-Process -Id ([int]$status.launcher_pid) -ErrorAction Stop
+            if ($proc -and -not $proc.HasExited) {
+                $recordedTicks = if ($status.PSObject.Properties['launcher_start_ticks']) { "$($status.launcher_start_ticks)" } else { '' }
+                if ($recordedTicks) {
+                    $actualTicks = $proc.StartTime.ToUniversalTime().Ticks.ToString()
+                    $isLive = ($actualTicks -ceq $recordedTicks)
+                }
+            }
+        } catch { $isLive = $false }
+    }
+    return [pscustomobject]@{
+        Path   = $statusPath
+        Status = $status
+        IsLive = $isLive
+    }
+}
+
+function Test-DevTunnelLogin {
+    param([Parameter(Mandatory)][string]$DtsshPath)
+    return ((Get-DevTunnelAuthState -DtsshPath $DtsshPath).State -eq 'authenticated')
 }
 
 function Assert-Login {
@@ -641,6 +723,10 @@ function Install-Shortcut {
         }
     }
     Copy-Item $LauncherSrc $LauncherDst -Force
+    $prerequisitesDst = Join-Path $InstallDir 'openssh-prerequisites.ps1'
+    if ([IO.Path]::GetFullPath($OpenSSHPrerequisitesSrc) -ne [IO.Path]::GetFullPath($prerequisitesDst)) {
+        Copy-Item -LiteralPath $OpenSSHPrerequisitesSrc -Destination $prerequisitesDst -Force
+    }
     if ([System.IO.Path]::GetFullPath($InstallerSrc) -ne
         [System.IO.Path]::GetFullPath($InstallerDst)) {
         Copy-Item $InstallerSrc $InstallerDst -Force
@@ -676,24 +762,47 @@ function Install-Shortcut {
 
 function Register-LogonTask {
     <#
-      Start the launcher at this user's logon from a per-user scheduled task.
-      Explorer runs Run-key and Startup-folder entries one after another, waiting
-      on each, so on a busy logon a Startup shortcut can fire many minutes after
-      sign-in -- the host stays unreachable all that time. A logon trigger fires
-      as the session starts. The task runs with the user's interactive token in
-      that session, as the shortcut did. A task whose trigger and principal name
-      this user needs no elevation (an any-user logon trigger does); where
-      policy still refuses it, this returns $false and the caller keeps the
-      Startup shortcut.
+      Start the launcher at this user's logon from a per-user scheduled task
+      (or at boot + logon under S4U when opted in via per-machine
+      ~/.copilot-extensions/windows-task-policy.json).
     #>
     param([Parameter(Mandatory)][string]$Execute, [Parameter(Mandatory)][string]$Argument)
     try {
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $logonType = 'Interactive'
+        $dtsshPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        if ($dtsshPolicyPath -and (Test-Path -LiteralPath $dtsshPolicyPath)) {
+            $dpItem = Get-Item -LiteralPath $dtsshPolicyPath -Force -ErrorAction Stop
+            if ($dpItem.PSIsContainer -or ($dpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $dpItem.Length -gt 16384) {
+                throw 'Windows task policy must be a bounded ordinary file'
+            }
+            $dpDoc = [IO.File]::ReadAllText($dpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($dpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+                $dpDoc.version -ne 1 -or
+                ($dpDoc.version -isnot [int] -and $dpDoc.version -isnot [long])) {
+                throw 'Unsupported windows-task-policy document'
+            }
+            $dpVal = ([string]$dpDoc.logon_type).Trim().ToLowerInvariant()
+            if ($dpVal -ceq 's4u') { $logonType = 'S4U' }
+            elseif ($dpVal -ceq 'interactive') { $logonType = 'Interactive' }
+            else { throw "Unsupported windows-task-policy logon_type: $($dpDoc.logon_type)" }
+        }
+        if ($logonType -ceq 'S4U') {
+            $trigger = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $user))
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        }
         $task = @{
             TaskName  = $LogonTaskName
             Action    = New-ScheduledTaskAction -Execute $Execute -Argument $Argument -WorkingDirectory $InstallDir
-            Trigger   = New-ScheduledTaskTrigger -AtLogOn -User $user
-            Principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+            Trigger   = $trigger
+            Principal = $principal
             Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
                 -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
             Description = 'agent-ssh-dtssh host launcher'
@@ -739,13 +848,34 @@ function Test-LogonTaskCurrent {
     }
     $actions = @($Task.Actions)
     $triggers = @($Task.Triggers)
-    # A disabled task or trigger never fires: it isn't a working launcher to keep.
-    return $Task.Settings.Enabled -and $triggers.Count -eq 1 -and $triggers[0].Enabled -and
+    $desiredLogon = 'Interactive'
+    $dtsshPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    if ($dtsshPolicyPath -and (Test-Path -LiteralPath $dtsshPolicyPath)) {
+        $dpItem = Get-Item -LiteralPath $dtsshPolicyPath -Force -ErrorAction Stop
+        if (-not $dpItem.PSIsContainer -and -not ($dpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $dpItem.Length -le 16384) {
+            $dpDoc = [IO.File]::ReadAllText($dpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($dpDoc.schema -ceq 'copilot-extensions.windows-task-policy' -and $dpDoc.version -eq 1 -and
+                (([string]$dpDoc.logon_type).Trim().ToLowerInvariant() -ceq 's4u')) {
+                $desiredLogon = 'S4U'
+            }
+        }
+    }
+    $logonTrigger = @($triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $_.Enabled })
+    $bootTrigger = @($triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled })
+    $triggersMatch = if ($desiredLogon -ceq 'S4U') {
+        $triggers.Count -eq 2 -and $logonTrigger.Count -eq 1 -and $bootTrigger.Count -eq 1 -and (& $isMe $logonTrigger[0].UserId)
+    } else {
+        $triggers.Count -eq 1 -and $logonTrigger.Count -eq 1 -and (& $isMe $logonTrigger[0].UserId)
+    }
+    return $Task.Settings.Enabled -and $triggersMatch -and
         $actions.Count -eq 1 -and $actions[0].Execute -eq $Execute -and $actions[0].Arguments -eq $Argument -and
         $actions[0].WorkingDirectory -eq $InstallDir -and
-        $triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and
-        (& $isMe $triggers[0].UserId) -and (& $isMe $Task.Principal.UserId) -and
-        "$($Task.Principal.LogonType)" -eq 'Interactive'
+        (& $isMe $Task.Principal.UserId) -and
+        "$($Task.Principal.LogonType)" -eq $desiredLogon
 }
 
 function Get-LogonTask {
@@ -818,6 +948,7 @@ function Assert-HostLauncherPython {
 
 function Start-HostLauncher {
     param([switch]$Foreground)
+    $script:LauncherWaitingForAuth = $false
     if (Get-HostProcess) { Write-Host "dtssh host already running"; return }
     Assert-HostLauncherPython
     if (-not (Test-Path $LauncherDst)) { throw "Launcher not installed: $LauncherDst" }
@@ -836,7 +967,8 @@ function Start-HostLauncher {
             -WindowStyle Hidden `
             -PassThru
         $deadline = (Get-Date).AddSeconds(40)
-        do {
+        $authWaitNoted = $false
+        while ($true) {
             if ($launcherProc.HasExited) {
                 throw "dtssh host did not stay running; check $InstallDir\dtssh-host.log"
             }
@@ -845,8 +977,20 @@ function Start-HostLauncher {
                 $launcherProc.WaitForExit()
                 return
             }
+            $liveStatus = Read-LiveLauncherStatus
+            $waitingForAuth = ($liveStatus -and $liveStatus.IsLive -and $liveStatus.Status.state -ceq 'auth_required')
+            if ($waitingForAuth) {
+                if (-not $authWaitNoted) {
+                    Write-Warning "dtssh host launcher is alive and waiting for Dev Tunnels sign-in; run 'dtssh login' to restore remote SSH access"
+                    $authWaitNoted = $true
+                }
+                $deadline = (Get-Date).AddSeconds(40)
+                Start-Sleep -Seconds 2
+                continue
+            }
+            if ((Get-Date) -ge $deadline) { break }
             Start-Sleep -Seconds 2
-        } while ((Get-Date) -lt $deadline)
+        }
         try {
             if (-not $launcherProc.HasExited) {
                 Stop-Process -Id $launcherProc.Id -Force -ErrorAction SilentlyContinue
@@ -870,6 +1014,12 @@ function Start-HostLauncher {
     $deadline = (Get-Date).AddSeconds(40)
     do {
         if (Get-HostProcess) { Write-Host "dtssh host started for $Alias on port $Port"; return }
+        $liveStatus = Read-LiveLauncherStatus
+        if ($liveStatus -and $liveStatus.IsLive -and $liveStatus.Status.state -ceq 'auth_required') {
+            $script:LauncherWaitingForAuth = $true
+            Write-Warning "dtssh host launcher is waiting for Dev Tunnels sign-in; run 'dtssh login' (host will start automatically once signed in)"
+            return
+        }
         Start-Sleep -Seconds 2
     } while ((Get-Date) -lt $deadline)
     Write-Warning "dtssh host did not stay running; check $InstallDir\dtssh-host.log"
@@ -938,13 +1088,15 @@ switch ($Action) {
         }
         Install-Dtssh -Force:($Action -eq 'update')
         Install-OpenSSHBinaries
+        Install-ShimFreeDevTunnel -BinDir $DtsshDir | Out-Null
         Assert-Login
         Install-Shortcut
         Write-DispatchCompanionConfig
         if (-not $NoStart) { Start-HostLauncher }
         # A fresh install creates its host key during first launch. Persist it
-        # immediately so the next convergence can restore the same identity.
-        if (-not $NoStart) { Wait-DtsshHostIdentity }
+        # immediately so the next convergence can restore the same identity,
+        # unless the detached launcher is explicitly waiting for Dev Tunnels sign-in.
+        if (-not $NoStart -and -not $script:LauncherWaitingForAuth) { Wait-DtsshHostIdentity }
         Write-Host "Done. On clients: dtssh discover; ssh $Alias"
     }
     'uninstall' {
@@ -976,14 +1128,70 @@ switch ($Action) {
             Start-HostLauncher -Foreground
         } else {
             Start-HostLauncher
-            Wait-DtsshHostIdentity
+            if (-not $script:LauncherWaitingForAuth) { Wait-DtsshHostIdentity }
         }
     }
     'stop' { Stop-Launcher; Stop-HostLauncher }
     'status' {
         if (Test-Path $DtsshExe) { Write-Host "dtssh: $(& $DtsshExe version 2>&1 | Select-Object -First 1)" } else { Write-Warning 'dtssh not installed' }
+        $authState = Get-DevTunnelAuthState -DtsshPath $DtsshExe
+        $launcherStatus = Read-LiveLauncherStatus
+        $tid = if ($Tunnel -and $Tunnel.Trim()) {
+            $Tunnel.Trim()
+        } else {
+            $rec = Join-Path $env:LOCALAPPDATA "dtssh\host\service-$Alias.tunnel"
+            if (Test-Path $rec) { (Get-Content $rec -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
+        }
+        $showAuthError = $false
+        $tunnelStatusLine = $null
+        if ($tid) {
+            $devtunnel = Get-DevTunnelExe -DtsshPath $DtsshExe
+            if ($devtunnel) {
+                $prevPref = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    $showRaw = @(& $devtunnel show $tid 2>&1)
+                    $showCode = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevPref
+                }
+                $showText = ($showRaw | ForEach-Object { "$_" }) -join "`n"
+                if ($showCode -ne 0 -and (Test-DevTunnelAuthError -Text $showText)) {
+                    $showAuthError = $true
+                    $tunnelStatusLine = "tunnel ${tid}: sign-in required (run 'dtssh login')"
+                } elseif ($showCode -eq 0 -and $showText -match 'Host connections\s*:\s*(\d+)') {
+                    $tunnelStatusLine = "tunnel ${tid}: $($Matches[1]) host connection(s)"
+                } else {
+                    $tunnelStatusLine = "tunnel: $tid"
+                }
+            } else {
+                $tunnelStatusLine = "tunnel: $tid (devtunnel CLI not found; cannot report host connections)"
+            }
+        }
+        $authRequired = (
+            $authState.State -ceq 'auth_required' -or
+            $showAuthError -or
+            ($launcherStatus -and $launcherStatus.IsLive -and $launcherStatus.Status.auth_required -eq $true)
+        )
+        if ($authRequired) {
+            $authDetail = if ($authState.State -ceq 'auth_required' -and $authState.Detail) {
+                $authState.Detail
+            } elseif ($launcherStatus -and $launcherStatus.IsLive -and $launcherStatus.Status.reason) {
+                "$($launcherStatus.Status.reason)"
+            } elseif ($showAuthError) {
+                'devtunnel show reported login required'
+            } else {
+                'sign-in expired or missing'
+            }
+            $retryHint = if ($launcherStatus -and $launcherStatus.IsLive -and $launcherStatus.Status.next_retry_at) {
+                "; next launcher check at $($launcherStatus.Status.next_retry_at)"
+            } else { '' }
+            Write-Warning "devtunnel sign-in required ($authDetail): run 'dtssh login' to restore remote SSH access$retryHint"
+        } elseif ($authState.State -ceq 'authenticated') {
+            Write-Host 'devtunnel auth: logged in'
+        }
         $sshd = Get-SshdExe; if ($sshd) { Write-Host "sshd: $sshd" } else { Write-Warning 'sshd not found' }
-        $running = @(Get-HostProcess); if ($running) { Write-Host "host running: $(@($running).ProcessId -join ',')" } else { Write-Warning 'host not running' }
+        $running = @(Get-HostProcess); if ($running) { Write-Host "host running: $(@($running).ProcessId -join ',')" } elseif ($authRequired) { Write-Warning "host not running (waiting for Dev Tunnels sign-in; run 'dtssh login')" } else { Write-Warning 'host not running' }
         $sshdUp = $false
         $c = $null
         try {
@@ -1009,25 +1217,22 @@ switch ($Action) {
             }
         } catch { $sshdUp = $false } finally { if ($c) { $c.Dispose() } }
         if ($sshdUp) { Write-Host "sshd serving: 127.0.0.1:$Port (SSH banner OK)" }
-        else {
+        elseif ($authRequired -and -not $running) {
+            Write-Warning "sshd NOT serving on :$Port -- dtssh host is paused until Dev Tunnels sign-in is restored (run 'dtssh login')"
+        } else {
             $est = @(Get-NetTCPConnection -LocalPort $Port -State Established -ErrorAction SilentlyContinue).Count
             Write-Warning "sshd NOT serving on :$Port -- accepts TCP but no SSH banner (dead sshd child #576, or a MaxStartups wedge: $est established pre-auth connection(s)). Remote reach is broken even if the tunnel shows connected; restart the host (install-host.ps1 stop; start)."
         }
         $wd = @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*agent-ssh-dtssh\dtssh-host-launcher.ps1*' })
         if ($wd) { Write-Host "watchdog running: $($wd.ProcessId -join ',')" } else { Write-Warning 'watchdog not running (host will not self-heal or restart on child exit)' }
-        $rec = Join-Path $env:LOCALAPPDATA "dtssh\host\service-$Alias.tunnel"
-        if (Test-Path $rec) {
-            $tid = (Get-Content $rec -Raw -ErrorAction SilentlyContinue).Trim()
-            if ($tid) {
-                $devtunnel = Get-DevTunnelExe
-                if ($devtunnel) {
-                    $show = & $devtunnel show $tid 2>&1 | Out-String
-                    if ($show -match 'Host connections\s*:\s*(\d+)') { Write-Host "tunnel ${tid}: $($Matches[1]) host connection(s)" } else { Write-Host "tunnel: $tid" }
-                } else {
-                    Write-Host "tunnel: $tid (devtunnel CLI not found; cannot report host connections)"
-                }
+        if ($launcherStatus) {
+            if ($launcherStatus.IsLive) {
+                Write-Host "launcher status: $($launcherStatus.Path) (state=$($launcherStatus.Status.state))"
+            } else {
+                Write-Host "launcher status: $($launcherStatus.Path) (stale/exited; last state=$($launcherStatus.Status.state))"
             }
         }
+        if ($tunnelStatusLine) { Write-Host $tunnelStatusLine }
         if (Test-Path $CompanionConfigPath) {
             Write-Host "dispatch companion config: $CompanionConfigPath"
         } else {

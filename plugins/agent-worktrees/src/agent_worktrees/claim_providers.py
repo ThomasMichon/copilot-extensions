@@ -18,13 +18,17 @@ registry (:mod:`agent_worktrees.claim_kinds_registry`) already used elsewhere
 in this same plugin: a contributing plugin drops a static template at
 ``<plugin_root>/claim-providers/<namespace>.json`` in its own payload (no
 sessionStart hook, no separate registration step -- the manifest ships with
-the plugin's own installed version and is always current). agent-worktrees
-scans the installed-plugins tree directly, verifies the contributing plugin's
-identity via ``plugin_activation.resolve_active_plugins()``, and resolves each
-declared command to the plugin's own **payload-local** binstub
-(``<plugin_root>/bin/<command>[.cmd]``) -- never an ambient ``PATH`` lookup of
-a higher-tier sibling, matching the marketplace-scoped-installations Phase 2
-payload-local-invocation policy.
+the plugin's own installed version and is always current). By default,
+agent-worktrees discovers active plugin roots from
+``plugin_activation.resolve_active_plugins()`` (preferring local directory
+marketplace roots over legacy ``installed-plugins`` roots for the same plugin),
+verifies each contributing plugin's identity against its selected live root,
+and resolves each declared command to the plugin's own **payload-local**
+binstub (``<plugin_root>/bin/<command>[.cmd]``) -- never an ambient ``PATH``
+lookup of a higher-tier sibling, matching the marketplace-scoped-installations
+Phase 2 payload-local-invocation policy. Callers and isolated tests may also
+pass an explicit ``plugins_root`` (or ``AGENT_WORKTREES_PLUGINS_DIR``) to scan
+a single legacy ``<plugins_root>/<marketplace>/<plugin>`` tree directly.
 
 Manifest schema (``<plugin_root>/claim-providers/<namespace>.json``)::
 
@@ -66,11 +70,13 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from agent_procutil import no_window_kwargs
-from dropin_registry import EntryDecision, EntryStatus, Finding, scan_directory
+from dropin_registry import EntryDecision, EntryStatus, Finding
 from plugin_activation import ActivationReport, resolve_active_plugins
 
+from . import config as cfg
+from ._claim_provider_discovery import discover_active_claim_providers
 from ._peer_launch import ContextRefused, PEERS
-from .claim_kinds_registry import installed_plugins_dir
+from .claim_kinds_registry import PLUGINS_ROOT_ENV, installed_plugins_dir
 from . import peer_launch_adapter
 
 log = logging.getLogger("agent-worktrees")
@@ -353,6 +359,9 @@ def _classify(
     path: Path,
     plugin_root: Path,
     activation: ActivationReport,
+    *,
+    expected_source: str | None = None,
+    expected_root: Path | None = None,
 ) -> EntryDecision[ClaimProviderManifest]:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -360,9 +369,12 @@ def _classify(
     except (OSError, json.JSONDecodeError, UnicodeDecodeError, ManifestError) as exc:
         return _inactive(path, "invalid-entry", detail=str(exc))
 
-    marketplace = plugin_root.parent.name
-    plugin_name = plugin_root.name
-    source = f"{plugin_name}@{marketplace}"
+    if expected_source is not None:
+        source = expected_source
+    else:
+        marketplace = plugin_root.parent.name
+        plugin_name = plugin_root.name
+        source = f"{plugin_name}@{marketplace}"
 
     if activation.authority.value == "indeterminate":
         return _indeterminate(path, detail="plugin activation evidence is indeterminate")
@@ -378,7 +390,9 @@ def _classify(
         canonical_root = plugin_root.resolve(strict=True)
     except OSError as exc:
         return _inactive(path, "missing-target", detail=str(exc))
-    if canonical_root not in expected_roots:
+    if canonical_root not in expected_roots or (
+        expected_root is not None and canonical_root != expected_root
+    ):
         return _inactive(
             path,
             "identity-mismatch",
@@ -419,61 +433,34 @@ def discover_claim_providers(
 ) -> tuple[dict[str, ClaimProviderManifest], tuple[Finding, ...]]:
     """Every valid ``claim-providers/*.json`` drop-in, keyed by namespace.
 
-    Never raises: an absent/unreadable plugins root, an absent
-    ``claim-providers`` subdirectory, or any single malformed manifest simply
-    yields no entry for that namespace, with a :class:`Finding` recorded for
-    diagnostics. The first plugin found (in deterministic sorted-path order)
+    When ``plugins_root`` is omitted (and ``AGENT_WORKTREES_PLUGINS_DIR`` is
+    unset), discovers manifests across the authoritative active plugin
+    ``live_roots`` returned by :func:`plugin_activation.resolve_active_plugins`
+    -- including local directory marketplaces such as ``main-marketplace`` --
+    preferring ``kind == "directory"`` roots over ``installed-plugins`` roots
+    within each plugin source while keeping deterministic source ordering
+    across plugins. When an explicit ``plugins_root`` (or
+    ``AGENT_WORKTREES_PLUGINS_DIR``) is supplied, scans only that directory's
+    ``<marketplace>/<plugin>`` entries.
+
+    Never raises: an absent/unreadable plugins root, an activation I/O error,
+    an absent ``claim-providers`` subdirectory, or any single malformed
+    manifest simply yields no entry for that namespace, with a :class:`Finding`
+    recorded for diagnostics. The first plugin found (in deterministic order)
     to declare a given namespace wins; a later duplicate is recorded as a
     finding rather than silently overriding the first.
     """
-    root = installed_plugins_dir(plugins_root)
-    providers: dict[str, ClaimProviderManifest] = {}
-    findings: list[Finding] = []
-    if not root.is_dir():
-        return providers, tuple(findings)
-    try:
-        plugin_dirs = sorted(p for p in root.glob("*/*") if p.is_dir())
-    except OSError:
-        return providers, tuple(findings)
-
-    activation_report: ActivationReport | None = None
-
-    def current_activation() -> ActivationReport:
-        nonlocal activation_report
-        if activation_report is None:
-            activation_report = resolve_active_plugins()
-        return activation_report
-
-    for plugin_dir in plugin_dirs:
-        claim_providers_dir = plugin_dir / CLAIM_PROVIDERS_SUBDIR
-        snapshot = scan_directory(
-            claim_providers_dir,
-            lambda path: _classify(path, plugin_dir, current_activation()),
-            registry=REGISTRY_NAME,
-            suffixes={".json"},
-        )
-        findings.extend(snapshot.findings)
-        for entry, decision in sorted(snapshot.decisions.items()):
-            if decision.value is None:
-                continue
-            manifest = decision.value
-            prior = providers.get(manifest.namespace)
-            if prior is not None:
-                findings.append(
-                    Finding(
-                        registry=REGISTRY_NAME,
-                        entry=entry,
-                        status="inactive",
-                        reason="duplicate",
-                        target=manifest.namespace,
-                        owner=manifest.plugin,
-                        remedy=f"Remove {entry} or the conflicting {prior.source_path}.",
-                        detail=f"namespace already claimed by {prior.source_path}",
-                    )
-                )
-                continue
-            providers[manifest.namespace] = manifest
-    return providers, tuple(findings)
+    return discover_active_claim_providers(
+        plugins_root,
+        plugins_root_env=PLUGINS_ROOT_ENV,
+        installed_plugins_dir_fn=installed_plugins_dir,
+        home_fn=cfg._home,
+        copilot_home_fn=cfg.copilot_home,
+        resolve_active_plugins_fn=resolve_active_plugins,
+        classify_fn=_classify,
+        registry_name=REGISTRY_NAME,
+        subdir=CLAIM_PROVIDERS_SUBDIR,
+    )
 
 
 def is_safe_argument(value: str) -> bool:
@@ -796,31 +783,39 @@ def resolve_claim_status(
     plugins_root: str | os.PathLike[str] | None = None,
     timeout: float = _CALLBACK_TIMEOUT_SECONDS,
     native_restart_policy: bool = False,
+    waiter_generation: int | None = None,
+    providers: dict[str, ClaimProviderManifest] | None = None,
 ) -> dict[str, Any]:
     """Best-effort claim status via the registered claim provider for ``ref``'s
     namespace. Never raises -- degrades to ``{"available": False, "reason":
     "..."}"`` on any absence, malformed manifest, or callback failure.
 
-    ``native_restart_policy`` requires a guarded payload and appends the opt-in
-    literal to both invocation routes. Unsupported callbacks never retry with
-    ordinary status; callers must validate the owner's versioned policy.
+    ``native_restart_policy`` and ``waiter_generation`` require a guarded
+    payload and append their opt-in literals to both invocation routes.
+    Unsupported callbacks never retry with ordinary status; callers must
+    validate the owner's versioned policy/status envelope.
     """
+    if waiter_generation is not None:
+        if native_restart_policy:
+            return {"available": False, "reason": "waiter_generation cannot combine with native_restart_policy"}
+        if type(waiter_generation) is not int or not 1 <= waiter_generation < 2**63:
+            return {"available": False, "reason": "waiter_generation must be a positive integer"}
     split = split_namespaced_ref(ref)
     if split is None:
         return {"available": False, "reason": "ref has no namespace prefix, or contains unsafe characters"}
     namespace, identifier = split
     if namespace == "worktree-scratch":
-        if native_restart_policy:
-            return {"available": False, "reason": "scratch does not implement native restart policy"}
+        if native_restart_policy or waiter_generation is not None:
+            return {"available": False, "reason": "scratch does not implement task policy callbacks"}
         from .artifact_scratch import callback_status
         return callback_status(ref)
     if namespace == "worktree-output":
-        if native_restart_policy:
-            return {"available": False, "reason": "user output does not implement native restart policy"}
+        if native_restart_policy or waiter_generation is not None:
+            return {"available": False, "reason": "user output does not implement task policy callbacks"}
         from .artifact_output import callback_status
         return callback_status(ref)
-    providers, _findings = discover_claim_providers(plugins_root)
-    provider = providers.get(namespace)
+    discovered = providers if providers is not None else discover_claim_providers(plugins_root)[0]
+    provider = discovered.get(namespace)
     if provider is None:
         return {
             "available": False,
@@ -831,16 +826,20 @@ def resolve_claim_status(
             "available": False,
             "reason": f"{provider.plugin} is a claim provider for '{namespace}:' but declares no status_command",
         }
-    if native_restart_policy and provider.no_self_provision_env is None:
-        return {"available": False, "reason": "restart policy requires a no-self-provision callback"}
+    if (native_restart_policy or waiter_generation is not None) and provider.no_self_provision_env is None:
+        return {"available": False, "reason": "guarded status callback requires a no-self-provision provider"}
     callback_args: tuple[str, ...] = ("claim-status", identifier)
+    extra_legacy: list[tuple[str, bool]] = [("claim-status", True), (identifier, False)]
     if native_restart_policy:
         callback_args += ("--native-restart-policy",)
+        extra_legacy.append(("--native-restart-policy", True))
+    if waiter_generation is not None:
+        gen_token = str(waiter_generation)
+        callback_args += ("--waiter-generation", gen_token)
+        extra_legacy.extend([("--waiter-generation", True), (gen_token, False)])
     legacy_command = build_provider_argv_for_manifest(
         provider,
-        ("claim-status", True),
-        (identifier, False),
-        *((("--native-restart-policy", True),) if native_restart_policy else ()),
+        *extra_legacy,
         kind="status",
     )
     if legacy_command is None:

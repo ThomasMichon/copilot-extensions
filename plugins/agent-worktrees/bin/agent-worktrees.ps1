@@ -75,6 +75,12 @@ function Get-AwTerminalHost {
         $hostScript = Join-Path $payload 'bin\terminal-launch.ps1'
         if (Test-Path -LiteralPath $hostScript -PathType Leaf) { return $hostScript }
     }
+    $runtimeHost = Join-Path $_root 'bin\terminal-launch.ps1'
+    if ((Test-Path -LiteralPath $runtimeHost -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_root 'scripts\daemon_instances.ps1') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_root 'scripts\daemon_instance_runtime.pyz') -PathType Leaf)) {
+        return $runtimeHost
+    }
     return $null
 }
 function Test-AwInteractiveConsole {
@@ -97,7 +103,11 @@ function Invoke-AwTerminalPython {
 function _resolve_aw_py {
     $resolver = Join-Path $_root 'bin\resolve-runtime.ps1'
     if (-not (Test-Path -LiteralPath $resolver -PathType Leaf)) { return $null }
+    $AwFenced = $null
     . $resolver
+    # A migration copy-window fence outlasted the resolver's wait: a missing $AwPy
+    # is not a missing install, so never provision or fall back to PATH python.
+    if ($AwFenced) { exit 75 }
     return $AwPy
 }
 function Get-AwPythonCache([string]$Python) {
@@ -124,7 +134,7 @@ print(json.dumps(arguments, ensure_ascii=True))
     return '-B'
 }
 $_py = _resolve_aw_py
-if ($_py) { $_cache = @(Get-AwPythonCache $_py); Invoke-AwTerminalPython $_py ($_cache + @('-m', 'agent_worktrees') + $args) @('-I', '-B', '-m', 'agent_worktrees', '--version'); exit $LASTEXITCODE }
+if ($_py) { $_cache = @(Get-AwPythonCache $_py); Invoke-AwTerminalPython $_py (@('-I', '-X', 'utf8') + $_cache + @('-m', 'agent_worktrees') + $args) @('-I', '-B', '-m', 'agent_worktrees', '--version'); exit $LASTEXITCODE }
 if ($env:AGENT_WORKTREES_INTERNAL_REQUIRE_RUNTIME) { exit 127 }
 if ($_awUpdateDiagnostic) {
     [Console]::Error.WriteLine('[agent-worktrees] selected update operation requires a provisioned runtime; use ordinary update to repair it.')
@@ -252,6 +262,6 @@ try {
     $mutex.Dispose()
 }
 $_py = _resolve_aw_py
-if ($_py) { $_cache = @(Get-AwPythonCache $_py); Invoke-AwTerminalPython $_py ($_cache + @('-m', 'agent_worktrees') + $args) @('-I', '-B', '-m', 'agent_worktrees', '--version'); exit $LASTEXITCODE }
+if ($_py) { $_cache = @(Get-AwPythonCache $_py); Invoke-AwTerminalPython $_py (@('-I', '-X', 'utf8') + $_cache + @('-m', 'agent_worktrees') + $args) @('-I', '-B', '-m', 'agent_worktrees', '--version'); exit $LASTEXITCODE }
 [Console]::Error.WriteLine('[agent-worktrees] provisioning did not yield a runtime. See the log above; retry, or run the installer manually.')
 exit 1

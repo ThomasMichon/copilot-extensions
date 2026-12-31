@@ -1,9 +1,9 @@
-# .github/agents/ado.mcp.yaml -- agent-mcp bridge config (reference example)
+# .copilot-extensions/agent-mcp/agents/ado.mcp.yaml -- agent-mcp bridge config (reference example)
 #
 # Canonical, copy-pasteable example of a repo-scoped MCP bridge config. Place it
-# next to the sub-agent at .github/agents/<name>.mcp.yaml and point the agent's
+# at .copilot-extensions/agent-mcp/agents/<name>.mcp.yaml and point the agent's
 # `mcp-servers` block at it (see the agent-mcp SKILL.md). Validate with:
-#   agent-mcp validate .github/agents/ado.mcp.yaml
+#   agent-mcp validate .copilot-extensions/agent-mcp/agents/ado.mcp.yaml
 
 server:
   type: http                       # http | stdio

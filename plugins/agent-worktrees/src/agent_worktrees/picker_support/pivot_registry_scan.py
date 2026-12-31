@@ -8,6 +8,7 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from dropin_registry import (
     EntryDecision,
@@ -51,7 +52,9 @@ from .pivot_registry_classify import (
     _remedy,
 )
 
-log = logging.getLogger("agent-worktrees")
+log = logging.getLogger("agent-worktrees.pivots")
+if not log.handlers:
+    log.addHandler(logging.NullHandler())
 
 
 def _withdraw_confirmed_disappearances(
@@ -159,6 +162,11 @@ def scan_pivot_registry(
                 advisory=True,
             )
         if schema is None:
+            if "plugin" in data or "template" in data:
+                entry_classes[str(entry)] = "managed-plugin"
+                return _classify_managed(
+                    entry, data, activation=activation, bridge=True
+                )
             entry_classes[str(entry)] = "operator"
             return _classify_unattributed(
                 entry,
@@ -277,7 +285,14 @@ def scan_pivot_registry(
 
 def warn_pivot_findings(report: PivotRegistryReport) -> None:
     """Emit bounded, fingerprint-deduplicated Picker registry warnings."""
-    batch = _WARNING_TRACKER.select(report.findings)
+    actionable: list[Finding] = []
+    for finding in report.findings:
+        if finding.status == "inactive" and finding.reason == "not-enabled":
+            target = f" target={finding.target}" if finding.target else ""
+            log.debug("%s entry=%s reason=%s%s", REGISTRY_NAME, finding.entry, finding.reason, target)
+            continue
+        actionable.append(finding)
+    batch = _WARNING_TRACKER.select(actionable)
     for finding in batch.emitted:
         target = f" target={finding.target}" if finding.target else ""
         log.warning(
@@ -428,7 +443,7 @@ def discover_pivots(base: str | os.PathLike[str] | None = None) -> list[Register
     ]
 
 
-def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot]) -> list[dict]:
+def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot]) -> list[dict[str, Any]]:
     """Weave registered pivots into the builtin order via their ``after`` hint.
 
     Returns a list of pivot descriptors (dicts) in final display order. Each is
@@ -437,7 +452,7 @@ def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot])
     their :class:`RegisteredPivot`. A registered pivot whose ``after`` matches
     no builtin is appended at the end (still shown, never dropped).
     """
-    descriptors: list[dict] = [
+    descriptors: list[dict[str, Any]] = [
         {"label": b, "kind": b.strip().lower(), "pivot": None} for b in builtins
     ]
     for reg in registered:

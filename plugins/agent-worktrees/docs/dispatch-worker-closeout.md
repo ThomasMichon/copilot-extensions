@@ -126,7 +126,11 @@ blocks this same claim. Other unsettled claims, unknown metadata and offered
 handoffs remain blocking; even PR claims need settlement by their normal owner.
 
 Every tracked PR is freshly read through the configured authority, including
-locally cached merges. An open, unmerged, incomplete or unobservable PR blocks.
+locally cached merges. A direct-push repository configures none, so a hosted
+Azure DevOps PR that names its own `origin` remote is read through the same
+read-only observation that `finalize` uses (see the
+[worktree lifecycle](worktree-lifecycle.md)). An open, unmerged, incomplete or
+unobservable PR blocks.
 Fresh merged heads feed the existing per-branch committed-content boundary
 check without modifying persisted PR metadata. Tracked branch revisions are
 fully qualified so a same-named tag cannot mask unpublished work. Only locally

@@ -5,12 +5,14 @@ from __future__ import annotations
 import copy
 import json
 import os
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 from configuration_context import context_from_owner, delivered_context, read_owner_context
+from configuration_context.footprint import (
+    application_root, retained_runtime_sdk, same_owner, worktrees_runtime_root,
+)
 from configuration_layers import compose, read_source
 
 from . import config as cfg
@@ -95,7 +97,8 @@ def owner_report(
     if not raw:
         peer = _knowledge_overlay._load_peer_launch()
         environment = peer.legacy_peer_environment(dict(os.environ))
-        environment["AGENT_HOME"] = str(cfg._agent_worktrees_home().parent)
+        if application_root("agent-index", origin=__file__) is None:
+            environment["AGENT_HOME"] = str(cfg._agent_worktrees_home().parent)
     fresh = read_owner_context(
         prefix, root, required=report is not None, environment=environment,
     )
@@ -103,18 +106,18 @@ def owner_report(
         context = context_from_owner(fresh)
         if own is not None and context["installation_cell"] != str(own["cellRoot"]):
             raise ValueError("configuration owner belongs to another installation cell")
-        if report is not None and (
-            context["repository_id"] != context_from_owner(report)["repository_id"]
-            or context["installation_cell"] != context_from_owner(report)["installation_cell"]
-        ):
+        if report is not None and not same_owner(context, context_from_owner(report)):
             raise ValueError("configuration projection differs from the current owner")
     return fresh
 
 
 def _legacy_owner_prefix(ready_owner_prefix: _ReadyOwnerPrefix) -> list[str]:
-    bootstrap = Path(sys.prefix) / ".runtime-bootstrap" / "versioned_runtime.py"
-    if bootstrap.is_file() and not bootstrap.is_symlink():
+    application = application_root("agent-index", origin=__file__)
+    bootstrap = retained_runtime_sdk()
+    if bootstrap is not None:
         path = bootstrap
+    elif application is not None:
+        return []
     else:
         payload = Path(__file__).resolve().parents[2]
         manifest = payload / "plugin.json"
@@ -130,9 +133,11 @@ def _legacy_owner_prefix(ready_owner_prefix: _ReadyOwnerPrefix) -> list[str]:
     qualify_resolver(path, "agent-index", "agent_index")
     peer = _knowledge_overlay._load_peer_launch()
     sdk = peer._load_primitive(path, "_index_configuration_versioned_runtime")
-    return ready_owner_prefix(
-        cfg._agent_worktrees_home().absolute(), "agent_worktrees", resolver=sdk.resolve_python,
+    runtime = (
+        worktrees_runtime_root(application) if application is not None
+        else cfg._agent_worktrees_home().absolute()
     )
+    return ready_owner_prefix(runtime, "agent_worktrees", resolver=sdk.resolve_python)
 
 
 def _repository_paths(root: Path) -> list[Path]:
@@ -165,8 +170,16 @@ def load_repository_layers(
         return {"values": merged, "provenance": {}, "layers": []}
     context = context_from_owner(report)
     context["base_root"] = str(root.absolute())
+    return explicit_repository_layers(root, context, Path(report["repository_machine_root"]), cfg.config_path().absolute(),
+                                      parser=parser, marketplace=cfg._repo_marketplace_overlay_path(root))
+
+
+def explicit_repository_layers(
+    root: Path, context: dict[str, Any], local: Path, machine_path: Path, *,
+    parser: Callable[[str], object] | None = None, marketplace: Path | None = None,
+) -> Composition:
     layers: list[Layer] = [{"id": "defaults", "tier": "defaults", "origin": "defaults", "values": {}}]
-    merged = {}
+    merged: dict[str, Any] = {}
 
     def append(owner: Path, path: Path, tier: str, origin: str) -> None:
         nonlocal merged
@@ -212,16 +225,13 @@ def load_repository_layers(
 
     for path in _repository_paths(root):
         append(root, path, "repository", "base")
-    marketplace = cfg._repo_marketplace_overlay_path(root)
     if marketplace is not None:
         append(root, marketplace, "repository", "base")
     if context["binding"] == "bound":
         knowledge = Path(context["knowledge_root"])
         for path in _repository_paths(knowledge):
             append(knowledge, path, "repository", "knowledge")
-    machine_path = cfg.config_path().absolute()
     append(machine_path.parent, machine_path, "machine", "local_machine")
-    local = Path(report["repository_machine_root"])
     for path in _repository_paths(local):
         append(local, path, "repository_machine", "repository_machine")
     result = compose(context, layers)

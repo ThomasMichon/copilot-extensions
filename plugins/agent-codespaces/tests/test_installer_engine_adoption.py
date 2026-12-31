@@ -71,12 +71,15 @@ PACKAGES = (
     "agent-single-instance-lease",
     "agent-remote-login-shell",
     "agent-update-driver",
+    "agent-process-telemetry",
+    "agent-cli-core",
+    "agent-killswitch",
     "agent-codespaces",
 )
 REAL_ADMISSION_CASES = (
     *((package, "ok") for package in PACKAGES),
     (PACKAGES[0], "sre"),
-    (PACKAGES[-2], "sre"),
+    ("agent-update-driver", "sre"),
     (PACKAGES[0], "fatal"),
     (PACKAGES[-1], "fatal"),
 )
@@ -90,6 +93,9 @@ VARIABLES = (
     "SINGLE_INSTANCE_LEASE_DIR",
     "REMOTE_LOGIN_SHELL_DIR",
     "UPDATE_DRIVER_DIR",
+    "PROCESS_TELEMETRY_DIR",
+    "CLI_CORE_DIR",
+    "KILLSWITCH_DIR",
     "PLUGIN_DIR",
 )
 PS_VARIABLES = (
@@ -102,6 +108,9 @@ PS_VARIABLES = (
     "SingleInstanceLeaseDir",
     "RemoteLoginShellDir",
     "UpdateDriverDir",
+    "ProcessTelemetryDir",
+    "CliCoreDir",
+    "KillswitchDir",
     "PluginDir",
 )
 pytestmark = [pytest.mark.timeout(installer_functional_timeout(60)), pytest.mark.installer_only]
@@ -564,7 +573,7 @@ if (-not (Deploy-Venv)) {{ exit 1 }}
 
 @pytest.mark.parametrize("ext", ["sh", "ps1"])
 @pytest.mark.parametrize("mode", ["sre", "missing-cfg", "corrupt", "fallback", "fatal"])
-def test_codespaces_deploy_venv_uses_shared_retry_and_fallback(tmp_path: Path, ext: str, mode: str) -> None:
+def test_codespaces_deploy_venv_retries_without_unmanaged_fallback(tmp_path: Path, ext: str, mode: str) -> None:
     if ext == "ps1" and PWSH is None:
         pytest.skip("pwsh unavailable")
     if ext == "sh" and os.name == "nt":
@@ -578,6 +587,8 @@ def test_codespaces_deploy_venv_uses_shared_retry_and_fallback(tmp_path: Path, e
     if ext == "sh":
         script = (
             _prelude(ext)
+            + f'. "{PLUGIN / "scripts" / "installer-bootstrap.sh"}"\n'
+            + _function(ext, "_create_application_venv")
             + _function(ext, "_versioned_slot_clean")
             + _function(ext, "deploy_venv")
             + f"""
@@ -606,6 +617,8 @@ _runtime_construction_finish || construction_rc=$?
         python_relative = "Scripts/python.exe" if os.name == "nt" else "bin/python"
         script = (
             _prelude(ext)
+            + f". '{PLUGIN / 'scripts' / 'installer-bootstrap.ps1'}'\n"
+            + _function(ext, "New-CodespacesApplicationVenv")
             + _function(ext, "Test-PythonVenv")
             + _function(ext, "Deploy-Venv")
             + f"""
@@ -623,12 +636,11 @@ if ($ErrorActionPreference -ne 'Stop') {{ throw 'preference leaked' }}
     log = tmp_path / "uv.jsonl"
     assert log.exists(), result.stdout + result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    assert bool(result.returncode) == (mode == "fatal"), result.stdout + result.stderr
-    assert calls[0] == ["venv", str(slot), "--python", "3.11", "--allow-existing"]
-    assert len(calls) == (2 if mode in ("fatal", "fallback") else 3)
-    if mode in ("fallback", "fatal"):
-        assert calls[-1] == ["venv", str(slot), "--allow-existing"]
-    elif ext == "ps1":
+    assert bool(result.returncode) == (mode in ("fatal", "fallback")), result.stdout + result.stderr
+    expected = ["venv", str(slot), "--python", "3.12", "--managed-python", "--allow-existing"]
+    assert all(call == expected for call in calls)
+    assert len(calls) == (1 if mode in ("fatal", "fallback") else 3)
+    if mode not in ("fallback", "fatal") and ext == "ps1":
         assert "retrying" in result.stderr
     if ext == "sh":
         assert not slot.exists()
@@ -670,7 +682,7 @@ def _attributed_library_sources(tmp_path: Path, layout: str) -> SourceLayout:
     for name in ("plugin.json", "pyproject.toml", "README.md"):
         shutil.copyfile(PLUGIN / name, payload / name)
     retained_scripts = (
-        "install.sh", "install.ps1", "installer-human-output.ps1", "install.human-output.json",
+        "install.sh", "install.ps1", "installer-human-output.ps1",
         "installer_dependency_policy.py", "installer_dependency_config.py",
         "installer_dependency_arguments.py", "installer_retained_content.py",
     )
@@ -911,9 +923,7 @@ def _run_library_orchestration(
         "trusted_source_roots": sorted(str(root) for root in roots),
         "arguments": {
             "closure": [
-                "--python", str(python),
-                *(argument for package, source in zip(PACKAGES, sources)
-                  for argument in ("--reinstall-package", package, str(source))),
+                "--python", str(python), str(sources[-1]),
                 "--quiet", "--link-mode", "copy",
             ]
         },
@@ -1153,9 +1163,7 @@ def test_codespaces_real_admission_replays_captured_source(
     matches = [record for record in records if _validate_admission_record(record, expected) == "closure"]
     assert matches and all(record == matches[0] for record in matches)
     record = dict(matches[0])
-    arguments = record["arguments"]
-    offset = arguments.index(package)
-    record["arguments"] = [*arguments[:2], "--reinstall-package", *arguments[offset:offset + 2], "--quiet"]
+    # The installer now admits one closure transaction; replay it as captured.
     policy = runpy.run_path(expected["policy"], run_name="real_admission_context")
     assert sorted(str(path) for path in policy["_anchor_roots"]()) == record["trusted_source_roots"]
     env = _env(tmp_path)
@@ -1164,7 +1172,7 @@ def test_codespaces_real_admission_replays_captured_source(
         name: str(source) for name, source in zip(PACKAGES, sources)
     })
     if mode != "ok":
-        env["TEST_UV_RETRY_SOURCE"] = package
+        env["TEST_UV_RETRY_SOURCE"] = PACKAGES[-1]
     original_files = {
         path: path.read_bytes()
         for root in map(Path, record["trusted_source_roots"])
@@ -1213,7 +1221,7 @@ def test_codespaces_admission_spy_refuses_incorrect_or_bypassed_calls(
         damaged.clear()
     elif fault == "source":
         arguments = damaged[0]["arguments"]
-        arguments[arguments.index(PACKAGES[-1]) + 1] = str(PLUGIN / "unrecognized-source")
+        arguments[arguments.index(expected["sources"][PACKAGES[-1]])] = str(PLUGIN / "unrecognized-source")
     elif fault == "roots":
         damaged[0]["trusted_source_roots"] = []
     elif fault == "editable":

@@ -7,7 +7,12 @@ keep identical output. ``show_ids`` is the only difference between the two forms
 
 from __future__ import annotations
 
-from agent_index.query_surface import clip, format_clusters, format_hits
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_index.query_surface import clip, format_clusters, format_hits, hit_to_dict
 
 _HIT = {
     "chunk_id": "c1",
@@ -51,6 +56,25 @@ def test_format_hits_missing_line_start_omits_location() -> None:
     out = format_hits([hit], "h")
     assert "docs/x.md [markdown/heading]" in out
     assert "(L" not in out
+
+
+@pytest.mark.parametrize("hit", [
+    _HIT, SimpleNamespace(**_HIT), {**_HIT, "metadata": None},
+])
+def test_requested_metadata_refuses_missing_or_invalid_values(hit: Any) -> None:
+    assert "metadata" not in hit_to_dict(hit)
+    with pytest.raises(TypeError, match="metadata must be an object"):
+        hit_to_dict(hit, include_metadata=True)
+
+
+@pytest.mark.parametrize("mapping", [False, True])
+def test_requested_metadata_copies_the_actual_stored_object(mapping: bool) -> None:
+    metadata = {"labels": ["ready"], "state": "open"}
+    value = {**_HIT, "metadata": metadata}
+    hit = value if mapping else SimpleNamespace(**value)
+    result = hit_to_dict(hit, include_metadata=True)
+    assert result["metadata"] == metadata
+    assert result["metadata"] is not metadata
 
 
 def test_format_clusters_shape() -> None:

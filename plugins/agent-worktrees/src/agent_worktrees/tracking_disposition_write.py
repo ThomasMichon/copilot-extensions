@@ -40,11 +40,12 @@ finding, round 2).
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from . import activity, resident_push, tracking, tracking_write
 
 
-def apply_status_disposition(args: dict) -> dict:
+def apply_status_disposition(args: dict[str, Any]) -> dict[str, Any]:
     """Registered as the ``status_disposition_write`` verb (see module
     docstring). ``args`` carries everything the transaction needs, computed
     by the call site (worktree id + record path already resolved, session id
@@ -134,6 +135,6 @@ def apply_status_disposition(args: dict) -> dict:
     }
 
 
-# v2 preserves paused fields; v3 explicitly selects full-title retention.
-# Requests without the selector retain the legacy short-title contract.
-tracking_write.register_verb("status_disposition_write", apply_status_disposition, version=3)
+# v2 preserves paused fields; v3 explicitly selects full-title retention;
+# v4 invalidates child-finalization proofs before reopening finalized records.
+tracking_write.register_verb("status_disposition_write", apply_status_disposition, version=4)

@@ -22,13 +22,20 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import yaml
 
 from ._predicate import validate_predicate
+from .config_placeholders import validate_command_placeholders
 from .config_routing import RoutingSpec as RoutingSpec, _deep_merge, _parse_routing
 from .home import default_home_dir
+from .repository_bridges import (
+    live_marketplace_roots as _live_marketplace_roots,
+    parse_owner_repo,
+    select_repository_bridge,
+)
+from .resilience_config import CatalogCacheSpec, parse_stdio_resilience, validate_stdio_resilience
 
 # Transport kinds (mirror MCP server-launch ``type`` values, plus ``cli`` --
 # the local CLI->MCP responder that has no upstream MCP at all).
@@ -75,7 +82,6 @@ DECORATOR_TYPES = ("filter", "rename", "defer", "code-mode", "storage", "transfo
 
 BRIDGES_DIR = default_home_dir() / "bridges"
 
-
 def _marketplace_roots() -> list[Path]:
     """Return explicit same-marketplace payload roots, when provided."""
     raw = os.environ.get("AGENT_MCP_MARKETPLACE_ROOT")
@@ -104,34 +110,6 @@ def _plugin_roots() -> list[Path]:
         return [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()]
     home = Path(os.environ.get("COPILOT_HOME", Path.home() / ".copilot"))
     return [home / "installed-plugins"]
-
-
-def _live_marketplace_roots(repository_root: Path | None = None) -> list[Path]:
-    """Return directory marketplace roots declared by the nearest workspace."""
-    workspace = repository_root if repository_root is not None else Path.cwd()
-    for root in (workspace, *workspace.parents):
-        settings = root / ".github" / "copilot" / "settings.json"
-        if not settings.is_file():
-            continue
-        try:
-            data = json.loads(settings.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        marketplaces = data.get("extraKnownMarketplaces")
-        if not isinstance(marketplaces, dict):
-            return []
-        found: list[Path] = []
-        for entry in marketplaces.values():
-            source = entry.get("source") if isinstance(entry, dict) else None
-            if not isinstance(source, dict) or source.get("source") != "directory":
-                continue
-            raw_path = source.get("path")
-            if not isinstance(raw_path, str) or not raw_path:
-                continue
-            path = Path(raw_path).expanduser()
-            found.append((root / path).resolve() if not path.is_absolute() else path)
-        return found
-    return []
 
 # Machine-local overlays use <home>/overrides/<id>.{yaml,yml,json}.
 # The key is the explicit id or filename stem without its trailing ".mcp".
@@ -182,6 +160,12 @@ class ServerSpec:
     # direct-terminate; ``tree`` reaps launcher grandchildren; ``none`` leaves a
     # self-managed upstream daemon alone.
     reap: str = "child"
+    # stdio resilience (opt-in; default preserves existing single-process lifecycle)
+    reconnect: str = "none"
+    lazy: bool = False
+    upstream_idle_timeout: float = 0.0
+    catalog_cache: CatalogCacheSpec = field(default_factory=CatalogCacheSpec)
+    retry_read_only_tools: list[str] = field(default_factory=list)
     # cli (CLI->MCP responder): a set of tool sidecar files to expose as MCP
     # tools, and an optional list of execution scopes this host is allowed to
     # run. A sidecar whose ``mcp.scope`` is set and not in ``scopes`` is neither
@@ -202,6 +186,14 @@ class ServerSpec:
         if self.npm:
             return " ".join(["npm:" + self.npm, *self.npm_args])
         return "(unconfigured)"
+
+    @property
+    def uses_resilient_stdio(self) -> bool:
+        """Whether any opt-in stdio reconnect/caching/idle-reap feature is active."""
+        return self.type == "stdio" and (
+            self.reconnect != "none" or self.lazy or self.upstream_idle_timeout > 0
+            or self.catalog_cache.enabled or bool(self.retry_read_only_tools)
+        )
 
     @property
     def protocol_is_auto(self) -> bool:
@@ -332,6 +324,13 @@ class BridgeConfig:
     # vault-sourced secrets into two env vars. Empty for the single-auth form.
     extra_auths: list[AuthSpec] = field(default_factory=list)
     routing: RoutingSpec | None = None
+    # Owning repository identity for repo-originated declarations (None for
+    # machine-hoisted definitions). Enables per-repo adapter duplication and
+    # preserves repository context across shared resident execution.
+    owner_repo: str | None = None
+    owner_repo_root: Path | None = None
+    # Sanitized PATH propagated from the invoking Copilot launch (runtime only).
+    inherited_path: str | None = None
     # Internal execution marker, never accepted from config input.
     routed_target: bool = False
 
@@ -482,7 +481,9 @@ def resolve_config_path(name_or_path: str, *, repository_root: Path | None = Non
     """Resolve a ``--config`` value or a bare bridge name to a file path.
 
     A value containing a path separator or an explicit extension is treated as a
-    path. A bare name resolves in order:
+    path. An in-repo path under ``.copilot-extensions/agent-mcp/agents/`` or the
+    deprecated ``.github/agents/`` selects the canonical file first, then the
+    legacy file with a deprecation notice. A bare name resolves in order:
 
     1. ``~/.agent-mcp/bridges/<name>.{yaml,yml,json}`` (user-space; explicit
        override wins first);
@@ -492,7 +493,8 @@ def resolve_config_path(name_or_path: str, *, repository_root: Path | None = Non
     """
     candidate = Path(name_or_path).expanduser()
     if candidate.suffix or os.sep in name_or_path or "/" in name_or_path:
-        return candidate if repository_root is None else repository_root / candidate
+        path = candidate if repository_root is None else repository_root / candidate
+        return select_repository_bridge(path)
     for ext in (".yaml", ".yml", ".json"):
         p = BRIDGES_DIR / f"{name_or_path}{ext}"
         if p.exists():
@@ -729,6 +731,7 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
         npm=npm,
         npm_args=npm_args,
         reap=str(raw_server.get("reap", "child")),
+        **parse_stdio_resilience(raw_server),
         tools_from=[str(p) for p in (raw_server.get("tools_from") or [])],
         scopes=[str(s) for s in (raw_server.get("scopes") or [])],
     )
@@ -756,7 +759,7 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
     # plugin-shipped sibling command with no PATH deploy) -- only when loaded from
     # a file (source_path known). ${python} resolves a per-OS interpreter and is
     # path-independent, so it expands even for a bare-dict parse.
-    base_dir = str(source_path.parent) if source_path is not None else None
+    base_dir = str(source_path.resolve().parent) if source_path is not None else None
     server.command = _expand_command_vars(server.command, base_dir)
     for spec in (*auth_specs, *url_secrets.values()):
         spec.command = _expand_command_vars(spec.command, base_dir)
@@ -768,6 +771,7 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
     )
 
     decorators = _parse_decorators(data.get("decorators"))
+    owner_repo, owner_repo_root = parse_owner_repo(data, source_path)
 
     cfg = BridgeConfig(
         server=server,
@@ -782,6 +786,8 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
         source_path=source_path,
         decorators=decorators,
         extra_auths=extra_auths,
+        owner_repo=owner_repo,
+        owner_repo_root=owner_repo_root,
     )
     errors = validate_config(cfg)
     if errors:
@@ -822,7 +828,8 @@ def _apply_overlay(data: dict[str, Any], path: Path) -> dict[str, Any]:
     config so a single host can vary any field without editing the shared file
     or exporting an environment variable. No overlay file -> ``data`` unchanged.
     """
-    return _deep_merge(data, _machine_overlay(data, path))
+    # Both arguments are mappings, so the recursive merge always yields a mapping.
+    return cast(dict[str, Any], _deep_merge(data, _machine_overlay(data, path)))
 
 
 def load_config(name_or_path: str, *, repository_root: Path | None = None) -> BridgeConfig:
@@ -866,6 +873,7 @@ def validate_config(cfg: BridgeConfig) -> list[str]:
         errors.append(
             f"server.reap is only meaningful for transport 'stdio' (got '{s.type}')"
         )
+    errors.extend(validate_stdio_resilience(s))
 
     # ``server.url_secrets`` -- ``${name}`` placeholders in the URL resolved at
     # spawn from these sources. Only meaningful for http, and the placeholders
@@ -965,6 +973,7 @@ def validate_config(cfg: BridgeConfig) -> list[str]:
     if cfg.timeout <= 0:
         errors.append("timeout must be > 0")
 
+    errors.extend(validate_command_placeholders(cfg))
     errors.extend(_validate_decorators(cfg.decorators))
     return errors
 
@@ -1048,7 +1057,7 @@ def _validate_input_gate_position(decorators: list[DecoratorSpec]) -> list[str]:
     return errors
 
 
-def _validate_gate(opts: dict, label: str) -> list[str]:
+def _validate_gate(opts: dict[str, Any], label: str) -> list[str]:
     """Validate a gate decorator (match_tools + preflight + allow_when + actions)."""
     errors: list[str] = []
     match_tools = opts.get("match_tools")
@@ -1077,7 +1086,7 @@ def _validate_gate(opts: dict, label: str) -> list[str]:
     return errors
 
 
-def _validate_input_gate(opts: dict, label: str) -> list[str]:
+def _validate_input_gate(opts: dict[str, Any], label: str) -> list[str]:
     """Validate an input_gate decorator (match_tools + deny_when + on_deny)."""
     errors: list[str] = []
     match_tools = opts.get("match_tools")
@@ -1093,7 +1102,7 @@ def _validate_input_gate(opts: dict, label: str) -> list[str]:
     return errors
 
 
-def _validate_transform_rules(opts: dict, label: str) -> list[str]:
+def _validate_transform_rules(opts: dict[str, Any], label: str) -> list[str]:
     """Validate a transform decorator's rules (a ``rules`` list or inline rule)."""
     raw = opts.get("rules")
     if raw is None:

@@ -62,9 +62,19 @@ function Start-Process {{
     Write-Host "start-process:$FilePath|$WorkingDirectory"
 }}
 """
-    script = prelude + _function("Start-DetachedHostLauncher") + "\n" + _function(
-        "Start-HostLauncher"
-    ) + "\n" + body
+    script = (
+        prelude
+        + _function("Get-LauncherStatusPath")
+        + "\n"
+        + _function("Read-LiveLauncherStatus")
+        + "\n"
+        + _function("Start-DetachedHostLauncher")
+        + "\n"
+        + _function("Start-HostLauncher")
+        + "\n"
+        + body
+    )
+    assert PWSH is not None
     proc = subprocess.run(
         [PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True, text=True, timeout=120, check=False,
@@ -73,7 +83,7 @@ function Start-Process {{
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
-def test_detached_start_goes_through_wmi_from_the_install_dir(tmp_path):
+def test_detached_start_goes_through_wmi_from_the_install_dir(tmp_path: Path) -> None:
     out = _run("""
 function Invoke-CimMethod {
     param($ClassName, $MethodName, $Arguments, $ErrorAction)
@@ -96,7 +106,7 @@ Start-HostLauncher
     assert "dtssh host started for box on port 2222" in out
 
 
-def test_detached_start_passes_the_callers_environment(tmp_path):
+def test_detached_start_passes_the_callers_environment(tmp_path: Path) -> None:
     """A WMI child gets the provider's environment unless one is supplied, and a
     supplied block replaces it: the caller's complete environment goes through
     Win32_ProcessStartup so the launcher resolves PATH/LOCALAPPDATA as the
@@ -121,7 +131,7 @@ Start-HostLauncher
 
 @pytest.mark.parametrize("failure", ["return [pscustomobject]@{ ReturnValue = 9; ProcessId = 0 }",
                                      "throw 'wmi unavailable'"])
-def test_contained_start_is_the_warned_last_resort(tmp_path, failure):
+def test_contained_start_is_the_warned_last_resort(tmp_path: Path, failure: str) -> None:
     out = _run(f"""
 function Invoke-CimMethod {{
     param($ClassName, $MethodName, $Arguments, $ErrorAction)
@@ -134,7 +144,7 @@ Start-HostLauncher 3>&1
     assert any("stops when this session ends" in line for line in out)
 
 
-def test_foreground_supervisor_never_uses_wmi(tmp_path):
+def test_foreground_supervisor_never_uses_wmi(tmp_path: Path) -> None:
     out = _run("""
 function Invoke-CimMethod { throw 'the foreground supervisor owns its child' }
 function Start-Process {
@@ -150,7 +160,69 @@ Start-HostLauncher -Foreground
     assert out[0] == f"start-process:conhost.exe|{tmp_path}"
 
 
-def _python_check(tmp_path: Path, path_dirs: list[Path]) -> subprocess.CompletedProcess:
+def test_foreground_supervisor_waits_through_auth_required_then_validates_identity(tmp_path: Path) -> None:
+    out = _run("""
+function Invoke-CimMethod { throw 'the foreground supervisor owns its child' }
+$script:ticks = 0
+$script:stopped = $false
+function Start-Process {
+    param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle, [switch]$PassThru)
+    $p = [pscustomobject]@{ HasExited = $false; Id = 5 }
+    $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { Write-Host 'waited-exit' }
+    return $p
+}
+function Stop-Process { param($Id, [switch]$Force, $ErrorAction) $script:stopped = $true }
+function Read-LiveLauncherStatus {
+    if ($script:ticks -lt 3) {
+        return [pscustomobject]@{
+            Path = 'status.json'; IsLive = $true
+            Status = [pscustomobject]@{ state = 'auth_required'; auth_required = $true }
+        }
+    }
+    return [pscustomobject]@{
+        Path = 'status.json'; IsLive = $true
+        Status = [pscustomobject]@{ state = 'starting'; auth_required = $false }
+    }
+}
+function Start-Sleep {
+    param($Seconds)
+    $script:ticks++
+    if ($script:ticks -ge 4) { $script:hostUp = $true }
+}
+function Wait-DtsshHostIdentity { Write-Host 'identity-validated' }
+Start-HostLauncher -Foreground 3>&1
+Write-Host "stopped:$($script:stopped)"
+""", tmp_path)
+
+    assert any("waiting for Dev Tunnels sign-in" in line for line in out)
+    assert "identity-validated" in out
+    assert "waited-exit" in out
+    assert "stopped:False" in out
+
+
+def test_detached_start_signals_auth_wait_to_defer_host_identity_validation(tmp_path: Path) -> None:
+    out = _run("""
+function Invoke-CimMethod {
+    param($ClassName, $MethodName, $Arguments, $ErrorAction)
+    return [pscustomobject]@{ ReturnValue = 0; ProcessId = 4321 }
+}
+function Start-Sleep { param($Seconds) }
+function Read-LiveLauncherStatus {
+    return [pscustomobject]@{
+        Path = 'status.json'; IsLive = $true
+        Status = [pscustomobject]@{ state = 'auth_required'; auth_required = $true }
+    }
+}
+Start-HostLauncher 3>&1
+Write-Host "waiting-auth:$($script:LauncherWaitingForAuth)"
+""", tmp_path)
+
+    assert any("dtssh login" in line for line in out)
+    assert "waiting-auth:True" in out
+
+
+def _python_check(tmp_path: Path, path_dirs: list[Path]) -> subprocess.CompletedProcess[str]:
+    assert PWSH is not None
     path = ";".join(str(d) for d in path_dirs) if os.name == "nt" else ":".join(str(d) for d in path_dirs)
     script = (
         "$ErrorActionPreference = 'Stop'\n"
@@ -167,7 +239,7 @@ def _python_check(tmp_path: Path, path_dirs: list[Path]) -> subprocess.Completed
 
 @pytest.mark.skipif(os.name != "nt", reason="the Store alias stub exists only on Windows")
 @pytest.mark.parametrize("stub", [True, False], ids=["store-alias-stub", "no-python"])
-def test_launch_refuses_a_store_alias_stub_with_the_python_remedy(tmp_path, stub):
+def test_launch_refuses_a_store_alias_stub_with_the_python_remedy(tmp_path: Path, stub: bool) -> None:
     stub_dir = tmp_path / "Microsoft" / "WindowsApps"
     stub_dir.mkdir(parents=True)
     if stub:
@@ -178,12 +250,12 @@ def test_launch_refuses_a_store_alias_stub_with_the_python_remedy(tmp_path, stub
     assert "python-ok" not in proc.stdout
 
 
-def test_launch_accepts_a_real_python(tmp_path):
+def test_launch_accepts_a_real_python(tmp_path: Path) -> None:
     proc = _python_check(tmp_path, [Path(sys.executable).parent])
     assert proc.returncode == 0, proc.stderr
     assert "python-ok" in proc.stdout
 
-def test_launch_python_probe_ignores_a_stale_pythonhome(tmp_path, monkeypatch):
+def test_launch_python_probe_ignores_a_stale_pythonhome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PYTHONHOME", str(tmp_path / "missing-python-home"))
     proc = _python_check(tmp_path, [Path(sys.executable).parent])
     assert proc.returncode == 0, proc.stderr

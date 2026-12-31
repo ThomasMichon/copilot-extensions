@@ -9,18 +9,20 @@ import os
 from pathlib import Path
 import sys
 import time
+from typing import Any, NoReturn, cast
 
 import pytest
 
 from agent_vault import cache_recovery, cli, identity_key
 from agent_vault.cache import PersistentCache
 from agent_vault.cache_dpapi import CacheProtectionError
+from agent_vault.ssh_key_files import _write
 
 pytest.importorskip("Cryptodome")
 
 
 @pytest.fixture
-def isolated(monkeypatch, tmp_path):
+def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     for name in tuple(os.environ):
         if name.startswith("AGENT_VAULT") or name in {"KPDB", "VAULT_GROUP"}:
             monkeypatch.delenv(name)
@@ -37,7 +39,7 @@ def isolated(monkeypatch, tmp_path):
     return root
 
 
-def corrupt(root):
+def corrupt(root: Path) -> dict[str, bytes]:
     cache = PersistentCache(root)
     assert cache.put("Example/old", "password", "retained original")
     cache._cache_file.write_bytes(b"unreadable original cache")
@@ -46,7 +48,7 @@ def corrupt(root):
 
 @pytest.mark.parametrize("kind", ["ciphertext", "schema"])
 @pytest.mark.parametrize("raw_key", [False, True])
-def test_invalid_fernet_never_becomes_an_empty_write(isolated, kind, raw_key):
+def test_invalid_fernet_never_becomes_an_empty_write(isolated: Path, kind: str, raw_key: bool) -> None:
     from agent_vault import kek
 
     cache = PersistentCache(isolated)
@@ -54,7 +56,9 @@ def test_invalid_fernet_never_becomes_an_empty_write(isolated, kind, raw_key):
     if kind == "ciphertext":
         cache._cache_file.write_bytes(b"invalid Fernet")
     else:
-        cache._cache_file.write_bytes(cache._get_fernet().encrypt(b'{"v":99,"entries":{}}'))
+        cipher = cache._get_fernet()
+        assert cipher is not None
+        cache._cache_file.write_bytes(cipher.encrypt(b'{"v":99,"entries":{}}'))
     if raw_key:
         cache._key_file.write_bytes(kek.unwrap_bytes(cache._key_file.read_bytes()))
     before = {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
@@ -64,7 +68,7 @@ def test_invalid_fernet_never_becomes_an_empty_write(isolated, kind, raw_key):
     assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
 
 
-def test_real_helper_preserves_pair_and_reopens_current_cache(isolated):
+def test_real_helper_preserves_pair_and_reopens_current_cache(isolated: Path) -> None:
     before = corrupt(isolated)
     cache = PersistentCache(isolated)
     result = cache.prepare()
@@ -80,7 +84,8 @@ def test_real_helper_preserves_pair_and_reopens_current_cache(isolated):
     assert reopened.get("Example/current", readonly=True) == "live"
     assert reopened.prepare() == result
     if os.name == "nt":
-        windows = cache_recovery.WindowsSecurity()
+        windows = cache_recovery._windows()
+        assert windows is not None
         for directory in (compartment.parent, compartment, snapshot, cache._base_dir):
             windows.require(directory, directory=True)
         windows.require(compartment / "recovery.json", directory=False)
@@ -89,9 +94,9 @@ def test_real_helper_preserves_pair_and_reopens_current_cache(isolated):
         assert all((snapshot / name).stat().st_mode & 0o777 == 0o600 for name in before)
 
 
-def test_compatible_cache_keeps_original_values_journals_and_unknown_fields(isolated):
+def test_compatible_cache_keeps_original_values_journals_and_unknown_fields(isolated: Path) -> None:
     cache = PersistentCache(isolated)
-    store = {
+    store: dict[str, Any] = {
         "v": 1, "extension": {"keep": True},
         "entries": {
             "Example/value": {"password": {"value": "current", "generation": 9, "future": 1}},
@@ -109,8 +114,8 @@ def test_compatible_cache_keeps_original_values_journals_and_unknown_fields(isol
 
 
 def test_compatible_assessment_does_not_make_offline_reads_require_vault_selection(
-    isolated, monkeypatch,
-):
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cache = PersistentCache(isolated)
     assert cache.put("Example/current", "password", "offline")
     assert cache.prepare() == {"state": "ready"}
@@ -118,7 +123,9 @@ def test_compatible_assessment_does_not_make_offline_reads_require_vault_selecti
     assert PersistentCache(isolated).get("Example/current", readonly=True) == "offline"
 
 
-def test_healthy_cache_population_retains_legacy_unconfigured_client_support(isolated, monkeypatch):
+def test_healthy_cache_population_retains_legacy_unconfigured_client_support(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cache = PersistentCache(isolated)
     assert cache.put("Example/current", "password", "offline")
     before = cache._cache_file.read_bytes()
@@ -129,7 +136,7 @@ def test_healthy_cache_population_retains_legacy_unconfigured_client_support(iso
     assert not (isolated / cache_recovery.DIRECTORY).exists()
 
 
-def test_recovery_never_overwrites_current_or_pending_records(isolated):
+def test_recovery_never_overwrites_current_or_pending_records(isolated: Path) -> None:
     corrupt(isolated)
     cache = PersistentCache(isolated)
     cache.prepare()
@@ -140,11 +147,13 @@ def test_recovery_never_overwrites_current_or_pending_records(isolated):
     assert not cache.recover_missing("Example/pending", "password", "stale", 1)
     assert cache._cache_file.read_bytes() == before
     assert cache.get("Example/current") == "newer"
-    assert cache.pending_replace("Example/pending", "password")["candidate"] == "candidate"
+    assert cast(dict[str, Any], cache.pending_replace("Example/pending", "password"))["candidate"] == "candidate"
 
 
 @pytest.mark.parametrize(("value", "generation"), [(42, 1), ("live", True), ("live", -1)])
-def test_recovery_rejects_malformed_live_values_without_mutation(isolated, value, generation):
+def test_recovery_rejects_malformed_live_values_without_mutation(
+    isolated: Path, value: Any, generation: int,
+) -> None:
     corrupt(isolated)
     cache = PersistentCache(isolated)
     cache.prepare()
@@ -153,14 +162,16 @@ def test_recovery_rejects_malformed_live_values_without_mutation(isolated, value
     assert cache._cache_file.read_bytes() == before
 
 
-def test_interrupted_publication_reuses_existing_current_bytes(isolated, monkeypatch):
+def test_interrupted_publication_reuses_existing_current_bytes(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     corrupt(isolated)
-    original_write = cache_recovery._write
+    original_write = _write
 
-    def interrupted(directory, target, value, windows):
+    def interrupted(directory: Path, target: Path, value: bytes, windows: Any) -> None:
         if target.name == "recovery.json":
             raise OSError("simulated publication interruption")
-        return original_write(directory, target, value, windows)
+        return cast(None, original_write(directory, target, value, windows))
 
     monkeypatch.setattr(cache_recovery, "_write", interrupted)
     with pytest.raises(OSError):
@@ -176,14 +187,16 @@ def test_interrupted_publication_reuses_existing_current_bytes(isolated, monkeyp
     assert resumed.get("Example/current") == "newer"
 
 
-def test_interrupted_activation_reuses_record_snapshot_and_current_journal(isolated, monkeypatch):
+def test_interrupted_activation_reuses_record_snapshot_and_current_journal(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     corrupt(isolated)
-    original_write = cache_recovery._write
+    original_write = _write
 
-    def interrupted(directory, target, value, windows):
+    def interrupted(directory: Path, target: Path, value: bytes, windows: Any) -> None:
         if target.name == "active.json":
             raise OSError("fixture activation interruption")
-        return original_write(directory, target, value, windows)
+        return cast(None, original_write(directory, target, value, windows))
 
     monkeypatch.setattr(cache_recovery, "_write", interrupted)
     with pytest.raises(OSError):
@@ -199,12 +212,14 @@ def test_interrupted_activation_reuses_record_snapshot_and_current_journal(isola
     assert resumed.prepare()["state"] == "recovering"
     assert (compartment / "recovery.json").read_bytes() == record
     assert resumed._cache_file.read_bytes() == current_bytes
-    assert resumed.pending_replace("Example/current", "password")["operation"] == 2
+    assert cast(dict[str, Any], resumed.pending_replace("Example/current", "password"))["operation"] == 2
     assert len(list(compartment.iterdir())) == snapshot_count + 1  # Coordination marker only.
     assert resumed.get("Example/current", readonly=True) is None
 
 
-def test_context_change_during_recovery_preserves_current_cache(isolated, monkeypatch):
+def test_context_change_during_recovery_preserves_current_cache(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     corrupt(isolated)
     cache = PersistentCache(isolated)
     cache.prepare()
@@ -214,7 +229,7 @@ def test_context_change_during_recovery_preserves_current_cache(isolated, monkey
     assert cache._cache_file.read_bytes() == before
 
 
-def test_actual_replacement_lock_is_finite_and_retained_in_place(isolated):
+def test_actual_replacement_lock_is_finite_and_retained_in_place(isolated: Path) -> None:
     before = corrupt(isolated)
     cache = PersistentCache(isolated)
     started = time.monotonic()
@@ -228,8 +243,8 @@ def test_actual_replacement_lock_is_finite_and_retained_in_place(isolated):
 
 
 def test_population_during_a_legacy_transaction_reports_a_bounded_failure(
-    isolated, monkeypatch, capsys,
-):
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     cache = PersistentCache(isolated)
     assert cache.put("Example/rotating", "password", "previous")
     monkeypatch.setattr(cli, "ensure_service", lambda: True)
@@ -243,7 +258,7 @@ def test_population_during_a_legacy_transaction_reports_a_bounded_failure(
     assert "candidate" not in output.out + output.err
 
 
-def test_recovered_readonly_read_never_recreates_a_missing_coordination_lock(isolated):
+def test_recovered_readonly_read_never_recreates_a_missing_coordination_lock(isolated: Path) -> None:
     corrupt(isolated)
     cache = PersistentCache(isolated)
     cache.prepare()
@@ -254,13 +269,13 @@ def test_recovered_readonly_read_never_recreates_a_missing_coordination_lock(iso
     assert not cache._replacement_lock_file.exists()
 
 
-def test_reentrant_replacement_guard_still_bounds_another_thread(isolated):
+def test_reentrant_replacement_guard_still_bounds_another_thread(isolated: Path) -> None:
     import threading
 
     cache = PersistentCache(isolated)
-    failures = []
+    failures: list[str] = []
 
-    def blocked():
+    def blocked() -> None:
         try:
             with cache.replacement_lock():
                 failures.append("unexpected acquisition")
@@ -277,8 +292,8 @@ def test_reentrant_replacement_guard_still_bounds_another_thread(isolated):
 
 @pytest.mark.parametrize("completed", [False, True])
 def test_rotation_spanning_adoption_keeps_coordination_and_pending_protection(
-    isolated, monkeypatch, completed,
-):
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, completed: bool,
+) -> None:
     legacy = PersistentCache(isolated)
     assert legacy.put("Example/rotating", "password", "previous", 1)
     # Model the already-running legacy writer, which cannot observe the selection.
@@ -299,12 +314,14 @@ def test_rotation_spanning_adoption_keeps_coordination_and_pending_protection(
         assert current.recover_missing("Example/rotating", "password", "candidate", 3)
         assert current.get("Example/rotating", readonly=True) == "candidate"
     else:
-        assert current.pending_replace("Example/rotating", "password")["operation"] == 2
+        assert cast(dict[str, Any], current.pending_replace("Example/rotating", "password"))["operation"] == 2
         assert not current.recover_missing("Example/rotating", "password", "previous", 1)
         assert current.get("Example/rotating", readonly=True) is None
 
 
-def test_real_helper_ignores_hostile_cwd_and_pythonpath(isolated, monkeypatch):
+def test_real_helper_ignores_hostile_cwd_and_pythonpath(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     corrupt(isolated)
     hostile = isolated.parent / "hostile"
     package = hostile / "agent_vault"
@@ -323,13 +340,14 @@ def test_real_helper_ignores_hostile_cwd_and_pythonpath(isolated, monkeypatch):
 
 @pytest.mark.skipif(os.name != "nt", reason="actual Windows deny-sharing handles")
 @pytest.mark.parametrize("name", ["credential-cache.lock", "credential-replacement.lock"])
-def test_exclusively_open_legacy_lock_does_not_veto_fresh_state(isolated, name):
+def test_exclusively_open_legacy_lock_does_not_veto_fresh_state(isolated: Path, name: str) -> None:
     import ctypes
 
     before = corrupt(isolated)
     path = isolated / name
     path.touch(exist_ok=True)
-    windows = cache_recovery.WindowsSecurity()
+    windows = cache_recovery._windows()
+    assert windows is not None
     handle = windows.kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x80, None)
     assert handle != ctypes.c_void_p(-1).value
     try:
@@ -347,11 +365,12 @@ def test_exclusively_open_legacy_lock_does_not_veto_fresh_state(isolated, name):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="actual Windows deny-sharing handle")
-def test_exclusively_open_original_retains_pending_coordination(isolated):
+def test_exclusively_open_original_retains_pending_coordination(isolated: Path) -> None:
     import ctypes
 
     before = corrupt(isolated)
-    windows = cache_recovery.WindowsSecurity()
+    windows = cache_recovery._windows()
+    assert windows is not None
     handle = windows.kernel.CreateFileW(
         str(isolated / "credential-cache.enc"), 0x80000000, 0, None, 3, 0x80, None,
     )
@@ -370,21 +389,24 @@ def test_exclusively_open_original_retains_pending_coordination(isolated):
     assert {name: (isolated / name).read_bytes() for name in before} == before
 
 
-def test_real_finite_owner_settles_blocked_decoder(isolated, monkeypatch):
+def test_real_finite_owner_settles_blocked_decoder(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_procutil.owned_process import run_caller_owned
 
     legacy = PersistentCache(isolated)
     assert legacy.put("Example/rotating", "password", "previous", 1)
     assert legacy.begin_replace("Example/rotating", "password", "candidate", 2)
     before = {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
-    calls = []
+    calls: list[list[str]] = []
 
-    def blocked(argv, **kwargs):
+    def blocked(argv: list[str], **kwargs: Any) -> Any:
         calls.append(argv)
-        kwargs["timeout"] = 0.3
         kwargs.pop("input_text")
         return run_caller_owned(
-            [sys.executable, "-c", "import time; time.sleep(60)"], **kwargs,
+            [sys.executable, "-c",
+             f"import time; print({cache_recovery._INSPECTION_READY!r}, end='', flush=True); time.sleep(60)"],
+            **kwargs,
         )
 
     monkeypatch.setattr("agent_procutil.owned_process.run_caller_owned", blocked)
@@ -399,20 +421,20 @@ def test_real_finite_owner_settles_blocked_decoder(isolated, monkeypatch):
     assert {name: (isolated / name).read_bytes() for name in before} == before
     monkeypatch.setattr("agent_procutil.owned_process.run_caller_owned", run_caller_owned)
     cache.prepare()
-    assert cache.pending_replace("Example/rotating", "password")["operation"] == 2
+    assert cast(dict[str, Any], cache.pending_replace("Example/rotating", "password"))["operation"] == 2
     assert cache.get("Example/rotating", readonly=True) is None
 
 
 def test_adoption_during_old_store_transaction_cannot_overwrite_current_journal(
-    isolated, monkeypatch,
-):
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     legacy = PersistentCache(isolated)
     assert legacy.put("Example/rotating", "password", "previous")
     stale = PersistentCache(isolated)
     read_store = stale._read_store
-    selected = []
+    selected: list[PersistentCache] = []
 
-    def publish_before_read(**kwargs):
+    def publish_before_read(**kwargs: Any) -> dict[str, Any]:
         current = PersistentCache(isolated)
         current.prepare()
         assert current._base_dir != isolated
@@ -425,7 +447,7 @@ def test_adoption_during_old_store_transaction_cannot_overwrite_current_journal(
     with legacy.replacement_lock():
         assert stale.put("Example/rotating", "password", "late old write")
     current = selected[0]
-    assert current.pending_replace("Example/rotating", "password")["operation"] == 2
+    assert cast(dict[str, Any], current.pending_replace("Example/rotating", "password"))["operation"] == 2
     assert current.get("Example/rotating", readonly=True) is None
 
 
@@ -436,8 +458,8 @@ def test_adoption_during_old_store_transaction_cannot_overwrite_current_journal(
     ("KPDB", "other.kdbx"),
 ])
 def test_changed_authority_never_falls_back_to_readable_originals(
-    isolated, monkeypatch, name, value,
-):
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: str,
+) -> None:
     original = PersistentCache(isolated)
     assert original.put("Example/shared", "password", "stale original", 1)
     preserved = {filename: (isolated / filename).read_bytes() for filename in cache_recovery.FILES}
@@ -469,7 +491,7 @@ def test_changed_authority_never_falls_back_to_readable_originals(
     }
 
 
-def test_missing_recovery_marker_never_exposes_originals(isolated):
+def test_missing_recovery_marker_never_exposes_originals(isolated: Path) -> None:
     corrupt(isolated)
     cache = PersistentCache(isolated)
     cache.prepare()
@@ -487,8 +509,8 @@ def test_missing_recovery_marker_never_exposes_originals(isolated):
 
 @pytest.mark.parametrize("error", [OSError, ImportError])
 def test_transient_original_read_failure_keeps_pending_journal_until_retry(
-    isolated, monkeypatch, error,
-):
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception],
+) -> None:
     legacy = PersistentCache(isolated)
     assert legacy.put("Example/rotating", "password", "previous", 1)
     assert legacy.begin_replace("Example/rotating", "password", "candidate", 2)
@@ -496,7 +518,7 @@ def test_transient_original_read_failure_keeps_pending_journal_until_retry(
     original_read = PersistentCache._read_store
     unavailable = True
 
-    def fail_original(self, **kwargs):
+    def fail_original(self: PersistentCache, **kwargs: Any) -> dict[str, Any]:
         if self._root_dir == isolated and unavailable:
             raise CacheProtectionError("fixture decoder failed") from error("fixture unavailable")
         return original_read(self, **kwargs)
@@ -511,13 +533,13 @@ def test_transient_original_read_failure_keeps_pending_journal_until_retry(
     assert not (current._base_dir.parent / "coordinated.json").exists()
     unavailable = False
     current.prepare()
-    assert current.pending_replace("Example/rotating", "password")["operation"] == 2
+    assert cast(dict[str, Any], current.pending_replace("Example/rotating", "password"))["operation"] == 2
     assert current.get("Example/rotating", readonly=True) is None
     assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
 
 
 @pytest.mark.skipif(os.name != "nt", reason="actual Windows deny-sharing handle")
-def test_lock_open_failure_does_not_break_optional_raw_key_migration(isolated):
+def test_lock_open_failure_does_not_break_optional_raw_key_migration(isolated: Path) -> None:
     import ctypes
     from agent_vault import kek
 
@@ -525,7 +547,8 @@ def test_lock_open_failure_does_not_break_optional_raw_key_migration(isolated):
     assert cache.put("Example/current", "password", "cached")
     key = kek.unwrap_bytes(cache._key_file.read_bytes())
     cache._key_file.write_bytes(key)
-    windows = cache_recovery.WindowsSecurity()
+    windows = cache_recovery._windows()
+    assert windows is not None
     handle = windows.kernel.CreateFileW(
         str(cache._lock_file), 0x80000000, 0, None, 3, 0x80, None,
     )
@@ -537,12 +560,12 @@ def test_lock_open_failure_does_not_break_optional_raw_key_migration(isolated):
         windows.kernel.CloseHandle(handle)
 
 
-def test_unknown_cleanup_is_not_a_fresh_start(isolated, monkeypatch):
+def test_unknown_cleanup_is_not_a_fresh_start(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_procutil.owned_process import OwnedCleanupError
 
     corrupt(isolated)
 
-    def unknown(*_args, **_kwargs):
+    def unknown(*_args: Any, **_kwargs: Any) -> NoReturn:
         raise OwnedCleanupError(None)
 
     monkeypatch.setattr("agent_procutil.owned_process.run_caller_owned", unknown)
@@ -551,7 +574,7 @@ def test_unknown_cleanup_is_not_a_fresh_start(isolated, monkeypatch):
     assert not list(isolated.glob(f"{cache_recovery.DIRECTORY}/*/recovery.json"))
 
 
-def test_malformed_selection_is_not_ignored(isolated):
+def test_malformed_selection_is_not_ignored(isolated: Path) -> None:
     corrupt(isolated)
     cache = PersistentCache(isolated)
     cache.prepare()
@@ -561,7 +584,7 @@ def test_malformed_selection_is_not_ignored(isolated):
         PersistentCache(isolated)
 
 
-def test_linked_selection_is_not_followed(isolated):
+def test_linked_selection_is_not_followed(isolated: Path) -> None:
     corrupt(isolated)
     cache = PersistentCache(isolated)
     cache.prepare()
@@ -573,7 +596,7 @@ def test_linked_selection_is_not_followed(isolated):
     assert marker.read_bytes() == original
 
 
-def test_current_selection_survives_a_real_cli_restart(isolated):
+def test_current_selection_survives_a_real_cli_restart(isolated: Path) -> None:
     from agent_procutil.owned_process import run_caller_owned
 
     corrupt(isolated)
@@ -591,7 +614,9 @@ def test_current_selection_survives_a_real_cli_restart(isolated):
     assert "private fixture value" not in result.stdout + result.stderr
 
 
-def test_cache_only_hit_never_rewraps_a_legacy_key(isolated, capsys):
+def test_cache_only_hit_never_rewraps_a_legacy_key(
+    isolated: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_vault import kek
 
     cache = PersistentCache(isolated)
@@ -604,34 +629,38 @@ def test_cache_only_hit_never_rewraps_a_legacy_key(isolated, capsys):
     assert not (isolated / cache_recovery.DIRECTORY).exists()
 
 
-def test_failed_key_migration_keeps_legacy_bytes_and_usable_value(isolated, monkeypatch):
-    from agent_vault import cache as cache_module, kek
+def test_failed_key_migration_keeps_legacy_bytes_and_usable_value(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_vault import kek
 
     cache = PersistentCache(isolated)
     assert cache.put("Example/current", "password", "cached")
     key = kek.unwrap_bytes(cache._key_file.read_bytes())
     cache._key_file.write_bytes(key)
-    original_replace = cache_module.os.replace
+    original_replace = os.replace
 
-    def fail_key(source, target):
+    def fail_key(source: Any, target: Any) -> None:
         if Path(target) == cache._key_file:
             raise OSError("fixture key publication failure")
         return original_replace(source, target)
 
-    monkeypatch.setattr(cache_module.os, "replace", fail_key)
+    monkeypatch.setattr(os, "replace", fail_key)
     assert cache.get("Example/current") == "cached"
     assert cache._key_file.read_bytes() == key
     assert not list(isolated.glob(".cache-key-*.tmp"))
 
 
 @pytest.mark.skipif(os.name != "nt", reason="actual Windows DPAPI fresh-cache fallback")
-def test_fresh_recovery_uses_dpapi_when_optional_backend_is_unavailable(isolated, monkeypatch):
+def test_fresh_recovery_uses_dpapi_when_optional_backend_is_unavailable(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_vault.cache_dpapi import MAGIC
 
     before = corrupt(isolated)
     original_import = builtins.__import__
 
-    def blocked(name, *args, **kwargs):
+    def blocked(name: str, *args: Any, **kwargs: Any) -> Any:
         if name.startswith("Cryptodome") or name == "protected_crypto":
             raise ImportError("fixture optional-backend absence")
         return original_import(name, *args, **kwargs)
@@ -646,7 +675,9 @@ def test_fresh_recovery_uses_dpapi_when_optional_backend_is_unavailable(isolated
     assert {name: (isolated / name).read_bytes() for name in before} == before
 
 
-def test_cache_only_and_status_do_not_start_recovery(isolated, monkeypatch, capsys):
+def test_cache_only_and_status_do_not_start_recovery(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     before = corrupt(isolated)
     monkeypatch.setattr(cli, "ensure_service", lambda: pytest.fail("read-only service activation"))
     with pytest.raises(CacheProtectionError):
@@ -660,13 +691,13 @@ def test_cache_only_and_status_do_not_start_recovery(isolated, monkeypatch, caps
 
 
 def test_population_uses_live_owner_and_preserves_a_racing_current_write(
-    isolated, monkeypatch, capsys,
-):
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     before = corrupt(isolated)
     monkeypatch.setattr(cli, "ensure_service", lambda: True)
-    requests = []
+    requests: list[dict[str, Any]] = []
 
-    def reply(request, timeout=None, **kwargs):
+    def reply(request: dict[str, Any], timeout: float | None = None, **kwargs: Any) -> dict[str, Any]:
         assert kwargs == {"strict_endpoint": True}
         requests.append(request)
         assert PersistentCache(isolated).put("Example/live", "password", "racing newer", 100)
@@ -682,15 +713,17 @@ def test_population_uses_live_owner_and_preserves_a_racing_current_write(
     assert "stale response" not in captured.out + captured.err
 
 
-def test_owner_setup_locked_wait_has_no_recovery_or_creation(isolated, monkeypatch, capsys):
+def test_owner_setup_locked_wait_has_no_recovery_or_creation(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     metadata = identity_key.source_context()
     root = Path(metadata["env"]["AGENT_VAULT_CACHE_DIR"])
     root.mkdir(parents=True)
     before = corrupt(root)
     monkeypatch.setattr(cli, "ensure_service", lambda: True)
-    requests = []
+    requests: list[dict[str, Any]] = []
 
-    def locked(request, **_kwargs):
+    def locked(request: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         requests.append(request)
         return {"ok": False, "code": "needs_unlock"}
 
@@ -703,16 +736,18 @@ def test_owner_setup_locked_wait_has_no_recovery_or_creation(isolated, monkeypat
     assert {name: (root / name).read_bytes() for name in before} == before
 
 
-def test_owner_setup_recovers_existing_key_without_rotation(isolated, monkeypatch, capsys):
+def test_owner_setup_recovers_existing_key_without_rotation(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     metadata = identity_key.source_context()
     root = Path(metadata["env"]["AGENT_VAULT_CACHE_DIR"])
     root.mkdir(parents=True)
     before = corrupt(root)
     key = base64.b64encode(bytes(range(32))).decode()
     monkeypatch.setattr(cli, "ensure_service", lambda: True)
-    requests = []
+    requests: list[dict[str, Any]] = []
 
-    def existing(request, **_kwargs):
+    def existing(request: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         requests.append(request)
         return {"ok": True, "status": "reused", "value": key, "generation": 5}
 

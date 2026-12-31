@@ -1,11 +1,13 @@
-"""Activated installed venvs must not shadow later external uninstall interpreters."""
+"""Activated installed venvs must not shadow the declared external uninstall owner."""
 from __future__ import annotations
 
 import json
 import os
+import runpy
 import shlex
 import shutil
 import subprocess
+import sys
 import venv
 from pathlib import Path
 
@@ -15,6 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
 BASH = str(GIT_BASH) if GIT_BASH.is_file() else shutil.which("bash")
 PWSH = shutil.which("pwsh")
+MANAGED_UNINSTALL = {"agent-machines", "agent-containers", "agent-logger", "agent-bridge"}
 SITES = (
     ("agent-bridge", "install.sh", "_bridge_uninstall_tool"),
     ("agent-bridge", "uninstall-runtime.sh", "_finite_runtime_uninstall"),
@@ -22,7 +25,6 @@ SITES = (
     ("agent-dispatch", "uninstall-runtime.sh", "_finite_stop_tool"),
     ("agent-vault", "uninstall-runtime.sh", "_finite_runtime_uninstall"),
     ("agent-vault", "uninstall-runtime.sh", "_finite_stop_tool"),
-    ("budget-guidance", "uninstall-runtime.sh", "_finite_runtime_uninstall"),
     ("agent-index", "install.sh", "_finite_index_uninstall"),
     ("agent-machines", "legacy-uninstall.sh", "legacy"),
     ("agent-containers", "legacy-uninstall.sh", "legacy"),
@@ -37,6 +39,10 @@ def _posix(path: Path) -> str:
     return "/" + value[0].lower() + value[2:] if os.name == "nt" else value
 
 
+def _ps_quote(value: object) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def _function(source: Path, name: str, powershell: bool = False) -> str:
     text = source.read_text(encoding="utf-8")
     start = text.index(f"function {name} {{" if powershell else f"{name}() {{")
@@ -46,7 +52,7 @@ def _function(source: Path, name: str, powershell: bool = False) -> str:
 def _run(command: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 - fixed native hosts and fixture-owned argument vectors
         command, cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
     )
 
 
@@ -70,7 +76,7 @@ def interpreters(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, 
     if os.name == "nt":
         if not PWSH:
             pytest.skip("PowerShell required for the native Windows metadata host")
-        quote = lambda value: "'" + str(value).replace("'", "''") + "'"  # noqa: E731
+        quote = _ps_quote
         result = _run(
             [PWSH, "-NoProfile", "-NonInteractive", "-Command",
              f"New-Item -ItemType Junction -Path {quote(alias)} -Target {quote(installed)} | Out-Null"],
@@ -112,6 +118,39 @@ def _payload(tmp_path: Path, plugin: str, root: Path) -> tuple[Path, Path, dict[
     home.mkdir()
     env.update(HOME=str(home), USERPROFILE=str(home), COPILOT_EXTENSIONS_TEST_CONTAINED="1",
                SHADOW_ROOT=str(root), SHADOW_RECEIPT=str(receipt))
+    if plugin in MANAGED_UNINSTALL:
+        previous = sys.path[:]
+        try:
+            owner = runpy.run_path(str(REPO / "tools/materialize_installer_engine.py"))
+            for source, target in owner["derived_file_pairs"](
+                REPO, tmp_path / "materialized",
+                copied_consumer=(REPO / "plugins" / plugin, payload),
+            ):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+            if plugin in {"agent-logger", "agent-bridge"}:
+                changes = owner["materialize_ref_into"](
+                    source_consumer_dir=REPO / "plugins" / plugin,
+                    dest_consumer_dir=payload, canonical_root=REPO,
+                    dest_root=tmp_path,
+                )
+                assert changes and not any(line.startswith("SKIP") for line in changes), changes
+            fixture = runpy.run_path(str(
+                REPO / "plugins/agent-machines/tests/managed_command_fixture.py",
+            ))
+            uv, _, store = fixture["prepared_python_inputs"]("cpython@3.12.16")
+            capture = runpy.run_path(str(
+                REPO / "plugins/agent-machines/tests/legacy_uninstall_fixture.py",
+            ))
+            capture["materialize_capture"](payload, source=REPO / "plugins" / plugin)
+        finally:
+            sys.path[:] = previous
+        for name in ("UV_INSTALL_DIR", "UV_UNMANAGED_INSTALL", "XDG_BIN_HOME", "XDG_DATA_HOME"):
+            env.pop(name, None)
+        env.update(
+            SHADOW_MANAGED_UV=str(uv), UV_PYTHON_INSTALL_DIR=str(store),
+            UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
+        )
     for name, actual in (
         ("installer_engine_uninstall.py", REPO / "libs" / "installer-engine" / "installer_engine_uninstall.py"),
         ("installer_engine_stop.py", REPO / "libs" / "installer-engine" / "installer_engine_stop.py"),
@@ -197,10 +236,21 @@ def test_activated_runtime_does_not_shadow_native_uninstall_metadata(
     if utility is None:
         utility = tmp_path / "utilities"
         utility.mkdir()
-        for name in ("dirname", "bash"):
+        utilities: tuple[str, ...] = ("dirname", "bash")
+        if plugin in MANAGED_UNINSTALL:
+            utilities += ("wc", "cat", "mktemp", "mkfifo", "sleep", "rm", "rmdir", "mkdir")
+        if plugin in {"agent-logger", "agent-bridge"}:
+            utilities += ("grep",)
+        for name in utilities:
             executable = shutil.which(name)
             assert executable is not None, f"Required native fixture utility missing: {name}"
             (utility / name).symlink_to(executable)
+    if plugin in MANAGED_UNINSTALL and availability != "none":
+        managed_tools = tmp_path / "managed tools"
+        managed_tools.mkdir()
+        source_uv = Path(env["SHADOW_MANAGED_UV"])
+        shutil.copy2(source_uv, managed_tools / source_uv.name)
+        directories.append(managed_tools)
     if utility is not None:
         directories.append(utility)
     if os.name == "nt" and PWSH:
@@ -214,6 +264,15 @@ def test_activated_runtime_does_not_shadow_native_uninstall_metadata(
         f"WorkingDirectory={_posix(root)}\n", encoding="utf-8",
     )
     source = REPO / "plugins" / plugin / "scripts" / filename
+    bootstrap = ""
+    if plugin == "agent-logger":
+        bootstrap = '. "$SCRIPT_DIR/installer-bootstrap.sh"'
+    if plugin == "agent-index":
+        if availability == "none":
+            bootstrap = "_bootstrap_python() { return 1; }"
+        else:
+            selected = _posix(external / binary / ("python.exe" if os.name == "nt" else "python"))
+            bootstrap = "_bootstrap_python() { printf '%s\\n' " + shlex.quote(selected) + "; }"
     script = tmp_path / "invoke.sh"
     script.write_text("\n".join((
         "set -euo pipefail",
@@ -222,7 +281,11 @@ def test_activated_runtime_does_not_shadow_native_uninstall_metadata(
         f"SCRIPT_DIR={shlex.quote(_posix(scripts))};PLUGIN_DIR=${{SCRIPT_DIR%/*}}",
         f"UNIT={shlex.quote(_posix(unit))};helper=$SCRIPT_DIR/installer_engine_uninstall.py",
         '_fail() { printf "%s\\n" "$1" >&2; }',
-        _function(source, "_uninstall_external_python"),
+        bootstrap,
+        _function(
+            source.with_name("uninstall-runtime.sh") if plugin == "agent-bridge" else source,
+            "_uninstall_external_python",
+        ),
         _body(source, kind),
         "echo metadata-complete",
     )), encoding="utf-8", newline="\n")
@@ -241,6 +304,7 @@ def test_activated_runtime_does_not_shadow_native_uninstall_metadata(
 def test_windows_legacy_uninstall_enumerates_all_external_candidates(
     tmp_path: Path, interpreters: tuple[Path, Path, Path, Path], plugin: str, availability: str,
 ) -> None:
+    assert PWSH is not None
     root, external, broken, alias = interpreters
     scripts, receipt, env = _payload(tmp_path, plugin, root)
     directories = [root / "versions" / "1.0.0" / "Scripts"]
@@ -250,11 +314,17 @@ def test_windows_legacy_uninstall_enumerates_all_external_candidates(
         directories.append(alias / "Scripts")
     if availability != "none":
         directories.append(external / "Scripts")
+    if plugin in MANAGED_UNINSTALL and availability != "none":
+        managed_tools = tmp_path / "managed tools"
+        managed_tools.mkdir()
+        source_uv = Path(env["SHADOW_MANAGED_UV"])
+        shutil.copy2(source_uv, managed_tools / source_uv.name)
+        directories.append(managed_tools)
     before = _state(root)
     source = REPO / "plugins" / plugin / "scripts" / "legacy-uninstall.ps1"
     helper = scripts / "installer_engine_uninstall.py"
-    quote = lambda value: "'" + str(value).replace("'", "''") + "'"  # noqa: E731
-    script = tmp_path / "invoke.ps1"
+    quote = _ps_quote
+    script = scripts / "invoke-test.ps1" if plugin in MANAGED_UNINSTALL else tmp_path / "invoke.ps1"
     script.write_text("\n".join((
         "$ErrorActionPreference='Stop'",
         f"$env:PATH={quote(os.pathsep.join(str(path) for path in directories))}",

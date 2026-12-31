@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from types import ModuleType
@@ -382,7 +383,7 @@ def admit_broker_removal(
 
     profile = args.payload / "scripts" / "uninstall-profile.json"
     options: _CleanupOptions = {}
-    if args.plugin == "agent-vault":
+    if controller_custody is not None:
         options["controller_custody"] = controller_custody
     cleanup(
         args.payload, args.plugin, args.root, str(args.shell),
@@ -400,9 +401,6 @@ def execute(args: argparse.Namespace) -> int:
         request = core.status(owner.request_id, root=owner.root)
         if not isinstance(request, core.Request):
             raise RuntimeError("Native installer did not resolve its exact execution request")
-        arguments = native_arguments(args)
-        environment = {**os.environ, **participant_environment()}
-        selectors = selector_context(args, environment)
         if request.state != "running":
             raise RuntimeError("Native installer has no running execution owner")
         if request.spec.backend == "plugin-native-install":
@@ -412,16 +410,28 @@ def execute(args: argparse.Namespace) -> int:
                 or request.spec.project != str(args.root.resolve())
             ):
                 raise RuntimeError("Native installation changed after driver admission")
-            admitted = {
-                key: value for key, value in request.spec.context if key in SELECTOR_KEYS
-            }
-            if admitted != selectors:
-                raise RuntimeError("Native installation selectors changed after driver admission")
+        elif request.spec.backend == "source-recovery":
+            argv = request.spec.argv
+            if (
+                len(argv) != 3 or argv[0] != "install"
+                or not all(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid) for oid in argv[1:])
+                or args.action not in {"install", "update", "init", "provision"}
+                or args.remove_broker or getattr(args, "cell_context", None) is not None
+                or "Purge" in args.options or getattr(args, "retained_runtime", None) is not None
+            ):
+                raise RuntimeError("Execution owner (source-recovery) does not authorize this native plugin action")
         elif request.spec.backend not in {
             "manager", "engine", "engine-stage-update", "engine-reconcile-plugins",
             "engine-launch-update", "owning-plugin-provision",
         }:
-            raise RuntimeError("Execution owner does not authorize native plugin installation")
+            raise RuntimeError(f"Execution owner does not authorize native plugin installation (backend={request.spec.backend!r})")
+        arguments = native_arguments(args)
+        environment = {**os.environ, **participant_environment()}
+        selectors = selector_context(args, environment)
+        if request.spec.backend == "plugin-native-install":
+            admitted = {key: value for key, value in request.spec.context if key in SELECTOR_KEYS}
+            if admitted != selectors:
+                raise RuntimeError("Native installation selectors changed after driver admission")
         owner.assert_owned()
         if args.remove_broker:
             if args.action != "uninstall" and not (

@@ -32,7 +32,67 @@ outside immutable runtime slots. The separately managed engine has its own
 installation identity in the shared user-cache home. Unsealed engines and
 older providers disable bytecode writes rather than minting invocation caches.
 
+Direct POSIX installer management admits its addressed application interpreter
+through prepared UV before starting, stopping or deploying it. Bare management
+uses the canonical completed current/LKG/newest selector; deployment retains its
+incoming interpreter and the engine keeps its independent runtime. UV selection
+honors `AGENT_INDEX_UV`, then an installer-selected `UV_COMMAND`, otherwise PATH
+or the prepared private `tool/uv`. An invalid explicit binding refuses without
+fallback, acquisition, private-tool removal or PATH changes. The admitted UV is
+passed to the isolated, bytecode-disabled command; admission failure stops
+dependent uninstall, ensure and deployment work. Existing healthy-service and
+warm-engine shortcuts, systemd ingress, direct-start session custody and native
+stop error handling remain with their current owners. This is not a new
+cross-platform supervisor or installed-host lifetime qualification.
+
+The non-Linux foreground `engine.sh` launcher also uses prepared-only exact UV
+admission. Its installed, engine-local shell resolver selects completed
+current/LKG/newest slots without first executing a stale interpreter; the
+legacy engine environment is used only when both selector paths are absent;
+dangling selector symlinks still request versioned resolution. The launcher
+retains editable engine environment settings, binds the prepared UV after that overlay, and execs isolated,
+bytecode-disabled Python with the original arguments and stdio. A finite portable
+native capture owner bounds admission to ten seconds and retires its UV group
+on cancellation or caller loss before application execution. The original
+foreground PID remains the application PID; capture adds no resident process.
+Missing support
+or admission refuses instead of acquiring prerequisites or invoking ambient
+Python. Linux's native selector custody remains separate; this adds no Darwin
+supervisor, restart policy or installed-host lifetime guarantee.
+
+Finite PowerShell uninstall selects its remover beside the already-addressed
+installer dependency policy. Raw canonical-reference sources and materialized
+payloads therefore use their own engine's current removal inventory, rather
+than a stale sibling helper left in the source tree.
+
+The container engine shim admits its default worker's current environment through
+prepared-only UV (`AGENT_INDEX_UV` when bound, otherwise PATH) before reserving
+an instance or creating a process. It starts isolated Python with the same cache
+policy; it performs no acquisition or repair. The optional JSON
+`AGENT_INDEX_ENGINE_WORKER_CMD` prefix remains authoritative and keeps its own
+interpreter policy. The shim retains its existing single-worker lock, health
+probe and idle/shutdown authority. Admission runs off the event loop, and caller
+cancellation waits for that bounded lookup to settle before releasing the lock.
+Ordinary admission failures return the existing worker-unavailable HTTP 503;
+unconfirmed native cleanup instead remains attached to the supervisor and
+escapes requests and shutdown without permitting a replacement lookup or worker.
+
 ## Incremental connector and reuse contracts
+
+External `providers.d` manifests are discovered independently at retrieval-server
+startup and in each admitted default indexing worker, under its existing writer
+boundary before connector resolution. Server registrations are process-local;
+a fresh worker does not inherit them. Discovery remains additive and logs skipped
+or colliding entries without replacing registered factories. Explicit consumer
+indexers, point executors and terminal no-ops do not run this bootstrap.
+An unavailable non-built-in source retains the ordinary source/task failure
+status and cannot authorize deletion. Legacy source names do not express an
+external-only selection or override the existing collision winner.
+
+[Explicit provider source selection](external-provider-selection.md) requires
+a manifest-backed factory before stores or connector construction, including
+hinted acquisition. Its actual-callable support is separate from standalone
+host admission; legacy source forms and hashes retain their meaning.
 
 The shared engine exposes additive, round-local
 [work counts](work-counts.md) for measured acquisition, chunk/checkpoint,
@@ -149,6 +209,23 @@ full path. Built-in Git revision snapshots use this journal as described below.
 External providers can opt into this same journal through the negotiated
 bridge below; no production provider is implicitly upgraded. There are no new
 state cursor owners, source locks or automatic full repairs.
+
+The built-in GitHub connector can explicitly opt into the existing hinted-page
+contract with Python `GitHubConnector(..., paged_hints=True)`. Its selected
+`discover_hints_page` callable advertises both v1 capabilities. Each unit reads
+one exact hinted item and one fresh comment page, accepting at most 100 comments.
+A larger declared discussion or a continuation link refuses rather than
+performing unbounded nested work. This limits logical acquisition requests, not
+response bytes, retry attempts or elapsed time. Completed items are retained by
+the existing journal; a reconstructed run reacquires only its interrupted item.
+The continuation binds the entire hint envelope, base polling checkpoint and
+connector recovery identity. Every page preserves that checkpoint and carries
+no tombstones. Empty hints complete without item acquisition.
+The constructor defaults to `paged_hints=False`, preserving default/legacy
+selection and the direct `discover_hints` API, including its multipage comments.
+No configured/ordinary caller is migrated. Durable recovery within larger
+discussions, immutable full coverage and authoritative deletion remain open;
+this is not a new snapshot capability or a complete-reconciliation certificate.
 
 GitHub ordinary polls use a fresh, **single page of at most 100 identities**
 updated since their committed timestamp, replaying the existing 60-second
@@ -368,8 +445,12 @@ It is checked before entries or paths are returned, protecting snapshot-derived
 tombstones as well as explicit deltas. These calls introduce neither new flags
 nor additional metadata probes; direct non-negotiated calls retain the legacy
 baseline. Old callers can ignore the additive echo and metadata; new callers
-handle supported rollback without guessing new syntax. Provider
-hint consumption remains unadvertised. These providers must retain the baseline
+handle supported rollback without guessing new syntax. Optional
+[external hint consumption](external-provider-hints.md) negotiates its own
+flat/page capabilities on this same boundary. Optional
+[external work observations](external-provider-work.md) retain separate
+diagnostic availability and never change acquisition admission.
+These providers must retain the baseline
 through the consumer-upgrade and provider-rollback window; retirement requires
 a separate contract revision.
 
@@ -812,7 +893,7 @@ real windowless parent and refuses visible windows or foreground transitions.
 | zdd routing table | `~/.agent-index/active.json` | active service endpoint |
 | Legacy rendezvous | `~/.agent-index/run/endpoint.json` | fallback diagnostics |
 | Durable index/task data | `~/.agent-index/data/` | shared across service versions |
-| Durable engine runtime | `~/.agent-index/engine/versions/<version-or-repair>` | independently selected, completed heavy embedding stack |
+| Durable engine runtime | Engine root: explicit `AGENT_INDEX_ENGINE_HOME`; else Manager's sibling `<apps>/agent-index-engine` once its `current-version` or `last-known-good` selector exists; else legacy `~/.agent-index/engine`. The selectors choose the active slot under `<root>/versions/<version>`. While the Manager root records no live engine, `stop`/`status` still find a live legacy `engine.pid`, but only when a loopback engine endpoint's `/health` reports that same PID and an interpreter inside the legacy root (rechecked before `stop` terminates it; a remote endpoint such as `host.docker.internal` never identifies a local process) | independently selected, completed heavy embedding stack |
 | Machine config | `~/.agent-index/config.yaml` or `AGENT_INDEX_CONFIG` | role, device, client endpoints |
 | Repo config | Checked-in defaults: `<repo>/.agent-index/config.yaml`; repo-local overlay: `<repo>/.copilot-extensions/agent-index/config.yaml` | corpus defaults, optional local indexer designation, and additive corpus overlays |
 
@@ -907,6 +988,43 @@ slot. POSIX permits only the standard `bin/python` venv symlink after validating
 its owned parent slot and resolved executable; all other linked/reparse runtime
 artifacts remain rejected. A partial or corrupt slot is never dispatched.
 
+The cell validator admits each package-origin probe through one prepared-only,
+offline UV lookup of that exact interpreter before importing application code.
+The explicit smoke builder's site-directory probe uses the same boundary.
+Both reuse the bundled stdlib process helpers and caller-owned capture, with a
+ten-second execution bound and 64 KiB limit on each output stream. Missing UV
+or helper support refuses rather than acquiring prerequisites or selecting a
+different environment. Unconfirmed native cleanup propagates with its original
+process/Job/resource custody and cannot trigger failed-candidate deletion.
+Settled output-limit and UTF-8 capture failures remain ordinary cell errors,
+so existing invalid-target rollback still runs. These capture diagnostics name
+the exception class without exposing captured child output.
+Other construction commands retain their existing installation owners.
+
+Regular cell environment creation now uses Installer Engine's resilient UV
+constructor with explicit managed runtime `3.11`, matching the current native
+Index policy rather than borrowing the bootstrap interpreter or ambient
+project/selector settings. Canonical bootstrap-environment helpers isolate
+the constructor child; UV storage, caller CWD/environment, slot receipts,
+health/profile checks and cleanup remain with their existing owners.
+Selected UV and shell paths are bound before the native child changes CWD.
+Progress goes to stderr, preserving coordinator JSON stdout. Windows headless
+commands explicitly retain the coordinator's redirected standard handles.
+Missing prerequisites or failed requested construction has no helper/system-Python or
+unversioned fallback. Explicit setup retains its acquisition policy; completed
+runtime use does not construct an environment. The smoke-test builder remains
+separate, and full declared-project/environment adoption is not implied.
+
+Cell dependency installation binds UV and the native shell before changing CWD,
+then admits the already selected application interpreter through the prepared
+process-helper capsule's exact-runtime UV owner. Missing prerequisites and
+ordinary admission failures become cell errors before dependency execution;
+uncertain native cleanup retains its original custody. The existing Installer
+Engine dependency-policy/resilience functions still own seasoning, captured
+resolver settings, retries and native execution. Only the admission lookup
+isolates UV selectors; package resolution keeps its actual configuration.
+Dependency progress uses stderr so it cannot contaminate coordinator JSON.
+
 The default durable tier now registers the same stable launchers with the
 lowest-privilege host mechanism that satisfies "restart on next logon without a
 live Copilot session": Windows writes HKCU Run entries for the service and
@@ -923,10 +1041,11 @@ The service binds `AGENT_INDEX_HOST` (default `127.0.0.1`) and
 
 | Endpoint | Meaning |
 |----------|---------|
-| `GET /health` | `{status: "passive"|"ok"|"draining"}` plus installation, PID, and instance token |
+| `GET /health` | `{status: "passive"|"ok"|"draining"}` plus installation, PID, instance token and optional-operation contracts |
 | `GET /status` | plugin/version, drain state, index counts/sources, indexing runner state |
 | `GET /search` | semantic + lexical search; degraded JSON if unavailable |
 | `GET /similar` | nearest neighbours for an indexed chunk |
+| `POST /search`, `POST /similar` | strict versioned read forms for existing-core selectors and optional stored metadata |
 | `GET /clusters` | near-duplicate cluster artifact |
 | `POST /reindex` | enqueue background indexing unless draining/deps missing |
 | `POST /reindex/hints` | strictly validate and durably union v1 acquisition hints or parked v2 point claims |
@@ -937,6 +1056,9 @@ The service binds `AGENT_INDEX_HOST` (default `127.0.0.1`) and
 
 Endpoint discovery is local: zdd `active.json` first, then legacy rendezvous.
 See `../../../docs/patterns/local-endpoint-discovery.md`.
+
+The [hosted query contract](hosted-query-reads.md) owns richer selectors,
+selected-peer negotiation, baseline GET compatibility and rollback refusal.
 
 ## CLI surface
 
@@ -982,6 +1104,20 @@ Source-aware stores use their existing domain receipt and durable index;
 legacy stores use Lance's actual unindexed-row metadata. Unknown coverage keeps
 maintenance due. Explicit full builds still run, and new content versions remain
 eligible for incremental maintenance and the existing failure/retry path.
+Before launching either kind of FTS child, prepared-only UV admission retains
+the selected application interpreter, using the bound `AGENT_INDEX_UV` when
+present. Current coverage and empty tables skip lookup. Public preparation holds
+the existing source exclusion while admitting the runtime before entering the
+durable writer, then scopes that selection to the rebuild. A no-effect refusal
+leaves the clean receipt unchanged; an earlier outer writer's uncertainty is
+not cleared. Per-store admission serialization covers cleanup checks, lookup
+and publication, so concurrent legacy callers cannot replace retained resources.
+The existing timed FTS lock still owns build serialization. Admission also precedes the source handoff and preserves the
+existing subprocess, timeout, isolation and file-lock owners. Failures
+propagate with their original cause, outside native
+FTS retry/full-build recovery: a later successful lookup cannot turn an ordinary
+incremental update into compaction and a full rebuild. Unconfirmed lookup
+cleanup retains its exact resources on the store and also blocks replacement.
 The source-aware incremental child updates only the content FTS index through
 the native index-only SDK, appending delta segments without compaction, version
 cleanup or unrelated scalar-index consolidation. Full builds and legacy workers
@@ -1348,7 +1484,9 @@ It must return a complete validated `SourceDelta` and preserve `last_commit`
 exactly, including `None`: targeted events do not prove coverage of intervening
 poll changes. An unchanged or changed polling cursor is not inferred from event
 IDs. Existing unadvertised workers still park hinted tasks after rollback.
-External CLI providers do not yet support hinted acquisition.
+External CLI providers can opt into the separately negotiated
+[flat/hinted-page contract](external-provider-hints.md); missing support still
+refuses required hint intent rather than downgrading it.
 
 For bounded in-process work, a connector can instead expose
 `discover_hints_page(hints, last_commit, cursor, *, cancel_check=None)`.

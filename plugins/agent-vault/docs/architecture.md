@@ -105,8 +105,22 @@ The resolver also supports legacy flat global keys (`kpdb`, `group`/`vault_group
 
 The daemon is local-only. It serves the same newline-framed JSON protocol over the transports that are available on the host:
 
-- POSIX: a Unix socket (`AGENT_VAULT_SOCKET`, default currently `/tmp/agent-vault-service.sock`) and a loopback TCP listener (`127.0.0.1:<resolved port>`, default `19999`). If TCP bind fails but the Unix socket is up, the daemon keeps serving over the socket.
-- Windows: loopback TCP plus a best-effort named pipe (`AGENT_VAULT_PIPE`, default `\\.\pipe\agent-vault`). The named pipe is the preferred advertised endpoint when it binds; TCP is advertised as an alternate for WSL/host-boundary callers.
+- POSIX: a Unix socket (`AGENT_VAULT_SOCKET`, default currently `/tmp/agent-vault-service.sock`) and an OS-assigned loopback TCP listener. If TCP bind fails but the Unix socket is up, the daemon keeps serving over the socket.
+- Windows: the named pipe (`AGENT_VAULT_PIPE`, default `\\.\pipe\agent-vault`) is required before readiness. Dynamic loopback TCP is advertised as an alternate for WSL/host-boundary callers.
+
+The resident checks launch custody before opening either listener. Windows
+requires an interactive logon in the user's interactive window station, not
+Session 0 or an S4U logon. Unix/WSL requires the serving user's runtime and
+rendezvous directories and refuses a foreign or redirected Unix socket. Use
+direct paths without parent-directory (`..`) components for these locations. When
+protected caching is enabled, startup verifies the primary store read-only;
+neither an in-memory cache nor an optional machine replica qualifies the
+resident as the primary cache owner. A new, empty store is allowed. The
+existing generation and single-writer leases serialize credential work during
+replacement. `ping` reports the receiving resident's serving-context and
+primary-cache startup check; an older peer without evidence is `unverified`.
+WSL callers require the Windows serving-context check when the selected route
+comes from the Windows rendezvous, not when it comes from a local Unix resident.
 
 On startup the daemon writes a rendezvous file at `~/.agent-vault/run/endpoint.json` (`AGENT_VAULT_RUN_DIR` overrides) using `src/agent_vault/rendezvous.py`. Clients resolve in this order:
 
@@ -116,7 +130,19 @@ On startup the daemon writes a rendezvous file at `~/.agent-vault/run/endpoint.j
 4. Legacy fixed Unix socket / TCP fallback.
 5. Registered extension transports. `before_builtin=True` transports run before built-ins; default transports run after built-ins fail.
 
-This matches the discovery/transport patterns while preserving the legacy fixed port for backward compatibility.
+Native listeners always bind an OS-assigned dynamic loopback TCP port
+(`127.0.0.1:0`) and advertise the actual bound port through rendezvous
+discovery, alongside the platform's OS-native local endpoint (Unix socket or
+Windows named pipe), with no firewall exposure. Static/fixed listener ports are
+not supported: retained `port` values in configuration files remain client
+compatibility fields only, and non-zero `--tcp-port`, `AGENT_VAULT_BIND_PORT`,
+or programmatic `start_service`/`ensure_service` port arguments are refused
+fail-closed.
+
+Ordinary commands retain legacy dialing for older services, but startup
+qualification requires a discovered endpoint or a selected extension transport.
+An unrelated Windows/WSL listener at the legacy TCP address cannot satisfy
+`start`, `ensure_service` or post-launch readiness.
 
 Detached startup retains the lexical absolute home selection for custody
 checks. A linked home or parent is refused before creating the runtime directory
@@ -141,7 +167,9 @@ cancellation.
 
 `src/agent_vault/service.py` caches KeePass master passwords per database path in the `KeePassXCBackend` instance. Defaults:
 
-- `VAULT_PASSWORD_TTL=3600`: after this many seconds the master password and credential-value cache for that database are cleared.
+- [Native password-lifetime startup policy](configuration.md#master-password-lifetime-startup-policy):
+  absolute expiry clears the master password and credential-value cache for that
+  database, independently of daemon persistence.
 - `VAULT_TIMEOUT=600`: service inactivity timeout, unless the daemon is launched with `--persistent` (the installer uses persistent mode for supervised services).
 - `VAULT_PROMPT_DISMISS_COOLDOWN=120`: suppresses repeated interactive prompt popups after a dismissal/timeout.
 
@@ -167,6 +195,9 @@ The daemon supports the actions registered in `VaultService.handle_request`:
 - Protected-cache metadata: `cache-maintenance`, with running support advertised
   by full `ping`; [provider-first contract](cache-maintenance.md).
 - Git HTTPS credential helper: `git-credential`, delegated to local Git Credential Manager for `VAULT_GCM_HOSTS` (default GitHub and Azure DevOps hosts), independent of KeePass unlock state.
+  A noninteractive Windows helper only contacts a running owner and never
+  prompts or starts a service. `CE_UPDATE_AUTH_DIAGNOSTICS=1` opts in to a
+  credential-free failure marker on stderr.
 - Envelope KEK: `seal`, `unseal`, `kek-list`, independent of KeePass unlock state.
 - Extension actions registered with `register_action`.
 
@@ -198,7 +229,7 @@ in `config.py`; the service retains its compatibility alias.
 
 ## Persistent cache and KEK storage
 
-The persistent cache (`src/agent_vault/cache.py`) is off unless `AGENT_VAULT_CACHE` is truthy or `AGENT_VAULT_CACHE_DIR` is set. When enabled and its encryption backend is available, `agent-vault get` checks the encrypted file cache before contacting the daemon, unless `--refresh` is used. `--cache-only` never contacts the service. Cache commands are `cache-populate`, `cache-status`, `cache-clear`, and `cache-verify` (which exits `2` when required entries are missing).
+The persistent cache (`src/agent_vault/cache.py`) is off unless `AGENT_VAULT_CACHE` is truthy, `AGENT_VAULT_CACHE_DIR` is set, or the native global `config.json` sets `"cache_enabled": true` (an explicit `AGENT_VAULT_CACHE` env var still takes precedence, including `0`/`false` to disable; repository `.agent-vault.json` cannot enable on-disk caching). When enabled and its encryption backend is available, `agent-vault get` checks the encrypted file cache before contacting the daemon, unless `--refresh` is used. `--cache-only` never contacts the service. Cache commands are `cache-populate`, `cache-status`, `cache-clear`, and `cache-verify` (which exits `2` when required entries are missing).
 
 The cache file lives under the configured cache dir, defaulting to a `cache` directory beside the global config. Its Fernet key is wrapped with `src/agent_vault/kek.py`: DPAPI per-user on Windows, `0600` raw wrapping on POSIX. This is a convenience layer for locked unattended reads, not a substitute for host security and disk encryption.
 
@@ -274,15 +305,15 @@ master passwords, so these commands work while the vault is locked.
 - **Default tier: 2 — scheduled activation**, layered around the tier-1
   user-mode ensure path. `install`/`update`/`start`/session-start readiness
   all converge on the same non-elevated daemon-start path (#1836); the
-  scheduled trigger below only adds a login/startup kick around it and is
-  never a prerequisite for `start` or `stop`.
+  scheduled trigger adds an at-logon start; it is not required for an
+  interactive start or stop. On Windows it also owns headless activation.
 - **Availability promise:** starts with the user's session; restarts on
   logon; does **not** survive full logout (the daemon exits when the
   session ends) and does **not** start before login. This matches the
   vault's own security posture — the unlocked master secret is memory-
   resident and deliberately does not persist across a real logout.
 - **Windows:** Scheduled Task `AgentVault`, `AtLogOn` trigger, 15-second
-  delay, non-elevated (`RunLevel Limited`), running the resolved
+  delay, interactive and non-elevated (`RunLevel Limited`), running the resolved
   version-slot Python via `conhost.exe --headless`.
 - **POSIX:** systemd **user** unit `agent-vault.service` (no system-level
   unit, no root requirement).
@@ -302,11 +333,24 @@ The POSIX installer writes a systemd user unit (`agent-vault.service`) when syst
 The installed helper selects the completed slot's shared OS-cache policy or
 disables bytecode writes for an unsealed or older provider before invoking
 `agent_vault.service`. The unit's selected runtime and captured configuration
-remain explicit; no resident cache collector is added.
+remain explicit; no resident cache collector is added. The POSIX unit carries
+the Unix socket path. It does not emit the Windows named-pipe directive.
 
-The Windows installer registers a Scheduled Task named `AgentVault`, triggered at logon with a 15-second delay, running the resolved version-slot Python through `conhost.exe --headless ... -m agent_vault.service --foreground --persistent`.
+The Windows installer can register an `AgentVault` scheduled task, triggered at
+logon with a 15-second delay. Its stable `service.ps1` launcher resolves the
+selected version slot at each start. The default task keeps its registered
+launcher when the install-footprint selector redirects the runtime.
+The Vault task does not inherit the machine's S4U preference. A headless
+`start` or selected-generation activation may ask the registered task to run;
+it first requires an enabled, limited interactive task registered to the current
+Vault user's Windows SID and whose only action runs
+this installation's launcher. It waits for the selected, verified resident
+and never spawns a Vault in the headless logon as fallback. If there is no
+usable task or signed-in desktop, start from the user's interactive session
+or repair the interactive task through normal installation management.
 
-`--no-service` / `-NoService` installs a client-only runtime. Even without supervision, the CLI can cold-start the daemon on demand.
+`--no-service` / `-NoService` installs a client-only runtime. Even without
+supervision, the CLI can cold-start from an eligible serving context.
 
 Cold-start and Windows self-daemonization use the shared resident launcher from
 the owned vault runtime directory. A pinned package-root bootstrap retains the

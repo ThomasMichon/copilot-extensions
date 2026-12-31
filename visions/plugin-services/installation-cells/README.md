@@ -4,8 +4,9 @@
   boundary for plugins that may share a name while arriving from independent
   marketplaces.
 - **Scope:** leaf
-- **Status:** Active
-- **Last revised:** 2026-08-25
+- **Status:** Superseded
+- **Last revised:** 2026-12-12
+- **Supersedes / superseded by:** Superseded by [`visions/installer/application-footprints/README.md`](../../installer/application-footprints/README.md), [`docs/INVARIANTS.md`](../../../docs/INVARIANTS.md), and [`docs/COMPATIBILITY.md`](../../../docs/COMPATIBILITY.md) (one active `~/.copilot-extensions/` installation footprint per OS user with `PATH`-first binstubs; `$COPILOT_EXTENSIONS_HOME` provides isolated test roots without per-marketplace cell isolation).
 - **Reality docs:** [`docs/architecture.md`](../../../docs/architecture.md) ·
   [`docs/install-contract.md`](../../../docs/install-contract.md)
 

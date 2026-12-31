@@ -33,11 +33,16 @@ import os
 import platform
 import tempfile
 import time
+from threading import Lock
+from typing import Any, cast
 from pathlib import Path
 
 # Bumped only on a breaking change to the on-disk shape; readers tolerate an
 # absent/unknown version (treat as legacy best-effort) so a rollout is safe.
 LOCK_SCHEMA = 1
+_EXIT_WARNING_LIMIT = 256
+_EXIT_WARNED_OWNERS: dict[tuple[int, str], None] = {}
+_EXIT_WARNED_LOCK = Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -109,12 +114,21 @@ def _start_time_darwin(pid: int) -> str | None:
     return birth_time(pid)
 
 
-def _start_time_windows(pid: int) -> str | None:
+_WIN_KERNEL32: Any = None
+_WIN_NT_QUERY: Any = None
+_WIN_NT_STRUCTS: tuple[Any, int] | None = None
+_WIN_NT_BUF_SIZE = 1 << 20
+
+
+def _win_kernel32() -> Any:
+    global _WIN_KERNEL32
     import ctypes
     from ctypes import wintypes
 
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    real_windll = getattr(ctypes, "WinDLL", None)
+    if _WIN_KERNEL32 is not None and _WIN_KERNEL32[0] is real_windll and real_windll is not None:
+        return _WIN_KERNEL32[1]
+    k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -127,7 +141,17 @@ def _start_time_windows(pid: int) -> str | None:
         ctypes.POINTER(wintypes.FILETIME),
     ]
     k32.GetProcessTimes.restype = wintypes.BOOL
+    if real_windll is not None:
+        _WIN_KERNEL32 = (real_windll, k32)
+    return k32
 
+
+def _start_time_windows(pid: int) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    k32 = _win_kernel32()
     handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return None
@@ -148,6 +172,93 @@ def _start_time_windows(pid: int) -> str | None:
         return None
     finally:
         k32.CloseHandle(handle)
+
+
+def windows_process_table() -> dict[int, dict[str, Any]] | None:
+    """Snapshot all Windows processes ``{pid: {ppid, name, start_time}}`` via one ``NtQuerySystemInformation`` call.
+
+    Returns ``None`` if the native NT query is unavailable so callers can fall
+    back to Toolhelp32 enumeration.
+    """
+    global _WIN_NT_QUERY, _WIN_NT_STRUCTS, _WIN_NT_BUF_SIZE
+    import ctypes
+    import ntpath
+    from ctypes import wintypes
+
+    try:
+        if _WIN_NT_STRUCTS is None:
+            class _UnicodeString(ctypes.Structure):
+                _fields_ = [
+                    ("length", wintypes.USHORT),
+                    ("maximum_length", wintypes.USHORT),
+                    ("buffer", ctypes.c_void_p),
+                ]
+
+            class _SystemProcessInfo(ctypes.Structure):
+                _fields_ = [
+                    ("next", wintypes.ULONG),
+                    ("threads", wintypes.ULONG),
+                    ("private", ctypes.c_longlong),
+                    ("faults", wintypes.ULONG),
+                    ("watermark", wintypes.ULONG),
+                    ("cycles", ctypes.c_ulonglong),
+                    ("created", ctypes.c_longlong),
+                    ("user", ctypes.c_longlong),
+                    ("kernel", ctypes.c_longlong),
+                    ("image", _UnicodeString),
+                    ("priority", ctypes.c_long),
+                    ("pid", ctypes.c_void_p),
+                    ("ppid", ctypes.c_void_p),
+                ]
+
+            _WIN_NT_STRUCTS = (_SystemProcessInfo, ctypes.sizeof(_SystemProcessInfo))
+
+        real_windll = getattr(ctypes, "WinDLL", None)
+        if _WIN_NT_QUERY is not None and _WIN_NT_QUERY[0] is real_windll and real_windll is not None:
+            query_fn: Any = _WIN_NT_QUERY[1]
+        else:
+            query = getattr(ctypes, "WinDLL")("ntdll", use_last_error=True).NtQuerySystemInformation
+            query.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+            query.restype = ctypes.c_long
+            if real_windll is not None:
+                _WIN_NT_QUERY = (real_windll, query)
+            query_fn = query
+        info_cls, struct_size = _WIN_NT_STRUCTS
+        size = _WIN_NT_BUF_SIZE
+        while True:
+            buf = ctypes.create_string_buffer(size)
+            needed = wintypes.ULONG()
+            status = query_fn(5, buf, size, ctypes.byref(needed))
+            if status == 0:
+                if size > _WIN_NT_BUF_SIZE:
+                    _WIN_NT_BUF_SIZE = size
+                break
+            if status & 0xFFFFFFFF != 0xC0000004 or size >= 1 << 26:
+                return None
+            size = max(size * 2, int(needed.value) + 65536)
+
+        table: dict[int, dict[str, Any]] = {}
+        offset = 0
+        while offset + struct_size <= size:
+            entry = info_cls.from_buffer(buf, offset)
+            pid = int(entry.pid or 0)
+            ppid = int(entry.ppid or 0)
+            if entry.image.buffer and entry.image.length:
+                raw = ctypes.string_at(entry.image.buffer, entry.image.length).decode("utf-16-le", errors="ignore")
+                name = ntpath.basename(raw).lower()
+            else:
+                name = ""
+            table[pid] = {
+                "ppid": ppid,
+                "name": name,
+                "start_time": str(entry.created) if entry.created else None,
+            }
+            if not entry.next:
+                break
+            offset += entry.next
+        return table
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _start_time_posix(pid: int) -> str | None:
@@ -172,20 +283,73 @@ def _start_time_posix(pid: int) -> str | None:
 # Lock file read / write / liveness / removal
 # ---------------------------------------------------------------------------
 
+_WINDOWS_REPLACE_ATTEMPTS = 20
+_WINDOWS_REPLACE_DELAY_S = 0.025
+_WINDOWS_RETRY_WINERRORS = frozenset({5, 32, 33})
+
+
+def _windows_replace_file(source: Path, target: Path) -> int:
+    """Replace ``target`` with ``source`` via ``ReplaceFileW``; return 0 or Win32 error."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    replace = k32.ReplaceFileW
+    replace.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+    ]
+    replace.restype = wintypes.BOOL
+    if replace(str(target), str(source), None, 0, None, None):
+        return 0
+    return int(getattr(ctypes, "get_last_error")())
+
+
+def _replace_lock_file(source: Path, target: Path) -> None:
+    """Atomically replace ``target`` with ``source``, tolerating Windows reader contention."""
+    if platform.system() != "Windows":
+        os.replace(str(source), str(target))
+        return
+    import ctypes
+
+    for attempt in range(_WINDOWS_REPLACE_ATTEMPTS):
+        try:
+            os.replace(str(source), str(target))
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in _WINDOWS_RETRY_WINERRORS:
+                raise
+            err = _windows_replace_file(source, target)
+            if err == 0:
+                return
+            if attempt == _WINDOWS_REPLACE_ATTEMPTS - 1:
+                if err in (2, 3):
+                    raise
+                raise cast(OSError, getattr(ctypes, "WinError")(err)) from exc
+            if err not in _WINDOWS_RETRY_WINERRORS and err not in (2, 3):
+                raise cast(OSError, getattr(ctypes, "WinError")(err)) from exc
+            time.sleep(_WINDOWS_REPLACE_DELAY_S)
+
+
 def write_lock(
-    path: Path | str, *, pid: int | None = None, extra: dict | None = None,
+    path: Path | str, *, pid: int | None = None, extra: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically write a provable-liveness lock file. Returns success.
 
     Records the owner ``pid`` (default: this process), its ``start_time`` token,
     a ``created_at`` epoch, and any ``extra`` fields (e.g. ``worktree_id``,
     ``session_id``). Written to a temp file in the same directory then
-    ``os.replace``d, so a reader never sees a torn file. Best-effort: returns
-    False (never raises) if the directory can't be created or the write fails.
+    atomically replaced, so a reader never sees a torn file. Best-effort:
+    returns False (never raises) if the directory can't be created or the write
+    fails.
     """
     p = Path(path)
     owner = os.getpid() if pid is None else pid
-    payload: dict = {
+    payload: dict[str, Any] = {
         "schema": LOCK_SCHEMA,
         "pid": owner,
         "start_time": process_start_time(owner),
@@ -200,7 +364,7 @@ def write_lock(
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f)
-            os.replace(tmp, str(p))
+            _replace_lock_file(Path(tmp), p)
         except OSError:
             try:
                 os.unlink(tmp)
@@ -212,10 +376,17 @@ def write_lock(
         return False
 
 
-def read_lock(path: Path | str) -> dict | None:
+def read_lock(path: Path | str) -> dict[str, Any] | None:
     """Parse a lock file's JSON payload, or None when absent/torn/unreadable."""
+    p = Path(path)
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        if platform.system() == "Windows":
+            from zdd.routing_persistence import open_reader
+
+            with open_reader(p) as handle:
+                text = handle.read()
+        else:
+            text = p.read_text(encoding="utf-8")
     except OSError:
         return None
     try:
@@ -225,7 +396,7 @@ def read_lock(path: Path | str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def lock_is_live(data: dict | None) -> bool:
+def lock_is_live(data: dict[str, Any] | None) -> bool:
     """Whether a parsed lock payload denotes a **currently live** owner.
 
     Live iff the recorded pid is still alive AND (its start-time is unknown, or
@@ -254,7 +425,7 @@ def lock_live(path: Path | str) -> bool:
     return lock_is_live(read_lock(path))
 
 
-def lock_is_running(data: dict | None) -> bool:
+def lock_is_running(data: dict[str, Any] | None) -> bool:
     """Keep unknown owners live, but reject a retained, already-exited process."""
     if not isinstance(data, dict) or not lock_is_live(data):
         return False
@@ -263,15 +434,25 @@ def lock_is_running(data: dict | None) -> bool:
         return True
     from zdd.process_exit import observe_original_exit
 
+    owner = data["pid"], str(birth)
     try:
-        return not observe_original_exit(data["pid"], birth)
+        exited = observe_original_exit(data["pid"], birth)
     except NotImplementedError:
         return True
     except (OSError, ValueError) as exc:
+        with _EXIT_WARNED_LOCK:
+            if owner in _EXIT_WARNED_OWNERS:
+                return True
+            if len(_EXIT_WARNED_OWNERS) >= _EXIT_WARNING_LIMIT:
+                del _EXIT_WARNED_OWNERS[next(iter(_EXIT_WARNED_OWNERS))]
+            _EXIT_WARNED_OWNERS[owner] = None
         logging.getLogger(__name__).warning(
             "Owner exit evidence unavailable; retaining liveness protection: %s", exc,
         )
         return True
+    with _EXIT_WARNED_LOCK:
+        _EXIT_WARNED_OWNERS.pop(owner, None)
+    return not exited
 
 
 def remove_lock(path: Path | str) -> None:

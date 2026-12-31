@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -19,11 +20,12 @@ from agent_worktrees import copilot_identity, copilot_identity_cli, output, repo
 
 
 @pytest.fixture
-def home(tmp_path: Path, monkeypatch) -> Path:
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Redirect ~ so the registry and Copilot config read/write under a tmp dir."""
-    monkeypatch.setattr(repos.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(copilot_identity.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(getattr(repos, "Path"), "home", lambda: tmp_path)
+    monkeypatch.setattr(getattr(copilot_identity, "Path"), "home", lambda: tmp_path)
     monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
     return tmp_path
 
 
@@ -46,7 +48,7 @@ def _write_copilot_config(home: Path, last_login: str | None) -> None:
 # resolve_copilot_account / copilot_account_for
 # ---------------------------------------------------------------------------
 
-def test_resolve_copilot_account_explicit_override(home: Path):
+def test_resolve_copilot_account_explicit_override(home: Path) -> None:
     _write_registry(
         home,
         "repos:\n"
@@ -59,7 +61,9 @@ def test_resolve_copilot_account_explicit_override(home: Path):
     assert repos.copilot_account_for("private-downstream-repo") == "ThomasMichon"
 
 
-def test_copilot_account_for_falls_back_to_machine_default(home: Path, monkeypatch):
+def test_copilot_account_for_falls_back_to_machine_default(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _write_registry(
         home,
         "repos:\n"
@@ -77,7 +81,9 @@ def test_copilot_account_for_falls_back_to_machine_default(home: Path, monkeypat
     assert repos.copilot_account_for("example-repo") == "owner_user_example"
 
 
-def test_copilot_account_for_none_when_nothing_set(home: Path, monkeypatch):
+def test_copilot_account_for_none_when_nothing_set(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _write_registry(
         home,
         "repos:\n"
@@ -91,7 +97,7 @@ def test_copilot_account_for_none_when_nothing_set(home: Path, monkeypatch):
     assert repos.copilot_account_for("some-repo") is None
 
 
-def test_set_and_unset_copilot_account(home: Path):
+def test_set_and_unset_copilot_account(home: Path) -> None:
     _write_registry(home, "repos:\n  demo:\n    class: worktree\n")
     assert repos.set_copilot_account("demo", "ThomasMichon") is True
     assert repos.copilot_account_for("demo") == "ThomasMichon"
@@ -105,12 +111,12 @@ def test_set_and_unset_copilot_account(home: Path):
 # current_login
 # ---------------------------------------------------------------------------
 
-def test_current_login_reads_last_logged_in_user(home: Path):
+def test_current_login_reads_last_logged_in_user(home: Path) -> None:
     _write_copilot_config(home, "owner_user_example")
     assert copilot_identity.current_login() == "owner_user_example"
 
 
-def test_current_login_none_when_missing(home: Path):
+def test_current_login_none_when_missing(home: Path) -> None:
     assert copilot_identity.current_login() is None
 
 
@@ -118,38 +124,42 @@ def test_current_login_none_when_missing(home: Path):
 # ensure_login
 # ---------------------------------------------------------------------------
 
-def test_ensure_login_already_correct_skips_subprocess(home: Path, monkeypatch):
+def test_ensure_login_already_correct_skips_subprocess(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _write_copilot_config(home, "owner_user_example")
 
-    def _boom(*_a, **_k):
+    def _boom(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("must not shell out when already correct")
 
-    monkeypatch.setattr(copilot_identity.subprocess, "run", _boom)
+    monkeypatch.setattr(getattr(copilot_identity, "subprocess"), "run", _boom)
     result = copilot_identity.ensure_login("owner_user_example")
     assert result.status == "already-correct"
     assert result.ok
 
 
-def test_ensure_login_no_target_is_a_noop(home: Path):
+def test_ensure_login_no_target_is_a_noop(home: Path) -> None:
     result = copilot_identity.ensure_login(None)
     assert result.status == "no-target"
     assert not result.ok
 
 
-def test_ensure_login_switches_via_gh_token(home: Path, monkeypatch):
+def test_ensure_login_switches_via_gh_token(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _write_copilot_config(home, "ThomasMichon")
-    monkeypatch.setattr(copilot_identity.shutil, "which", lambda _name: "/usr/bin/x")
+    monkeypatch.setattr(getattr(copilot_identity, "shutil"), "which", lambda _name: "/usr/bin/x")
     monkeypatch.setattr(copilot_identity, "other_copilot_sessions_running", lambda: 0)
 
-    calls = []
+    calls: list[tuple[list[str], dict[str, Any]]] = []
 
     class _Proc:
-        def __init__(self, returncode, stdout="", stderr=""):
+        def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
             self.returncode = returncode
             self.stdout = stdout
             self.stderr = stderr
 
-    def _run(cmd, **kwargs):
+    def _run(cmd: list[str], **kwargs: Any) -> _Proc:
         calls.append((cmd, kwargs))
         if cmd[:3] == ["gh", "auth", "token"]:
             return _Proc(0, stdout="fake-token-value\n")
@@ -158,7 +168,7 @@ def test_ensure_login_switches_via_gh_token(home: Path, monkeypatch):
             return _Proc(0, stdout="Signed in successfully as owner_user_example.\n")
         raise AssertionError(f"unexpected command: {cmd}")
 
-    monkeypatch.setattr(copilot_identity.subprocess, "run", _run)
+    monkeypatch.setattr(getattr(copilot_identity, "subprocess"), "run", _run)
     result = copilot_identity.ensure_login("owner_user_example")
     assert result.status == "switched"
     assert result.ok
@@ -168,9 +178,9 @@ def test_ensure_login_switches_via_gh_token(home: Path, monkeypatch):
     assert "fake-token-value" not in (result.detail or "")
 
 
-def test_ensure_login_no_cached_token(home: Path, monkeypatch):
+def test_ensure_login_no_cached_token(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_copilot_config(home, "ThomasMichon")
-    monkeypatch.setattr(copilot_identity.shutil, "which", lambda _name: "/usr/bin/x")
+    monkeypatch.setattr(getattr(copilot_identity, "shutil"), "which", lambda _name: "/usr/bin/x")
     monkeypatch.setattr(copilot_identity, "other_copilot_sessions_running", lambda: 0)
 
     class _Proc:
@@ -178,30 +188,34 @@ def test_ensure_login_no_cached_token(home: Path, monkeypatch):
         stdout = ""
         stderr = "not logged in as that user"
 
-    monkeypatch.setattr(copilot_identity.subprocess, "run", lambda *a, **k: _Proc())
+    monkeypatch.setattr(getattr(copilot_identity, "subprocess"), "run", lambda *a, **k: _Proc())
     result = copilot_identity.ensure_login("owner_user_example")
     assert result.status == "no-cached-token"
     assert not result.ok
 
 
-def test_ensure_login_dry_run_never_shells_out(home: Path, monkeypatch):
+def test_ensure_login_dry_run_never_shells_out(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _write_copilot_config(home, "ThomasMichon")
 
-    def _boom(*_a, **_k):
+    def _boom(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("dry-run must not shell out")
 
-    monkeypatch.setattr(copilot_identity.subprocess, "run", _boom)
+    monkeypatch.setattr(getattr(copilot_identity, "subprocess"), "run", _boom)
     result = copilot_identity.ensure_login("owner_user_example", dry_run=True)
     assert result.status == "switched"
     assert "dry-run" in result.detail
 
 
-def test_ensure_login_dry_run_bypasses_other_sessions_gate(home: Path, monkeypatch):
+def test_ensure_login_dry_run_bypasses_other_sessions_gate(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """dry-run must not even query for other running sessions -- it never
     shells out, and the gate itself is irrelevant to a pure preview."""
     _write_copilot_config(home, "ThomasMichon")
 
-    def _boom():
+    def _boom() -> int:
         raise AssertionError("dry-run must not check for other sessions")
 
     monkeypatch.setattr(copilot_identity, "other_copilot_sessions_running", _boom)
@@ -213,55 +227,61 @@ def test_ensure_login_dry_run_bypasses_other_sessions_gate(home: Path, monkeypat
 # The other-running-sessions safety gate
 # ---------------------------------------------------------------------------
 
-def test_ensure_login_refuses_switch_when_other_sessions_running(home: Path, monkeypatch):
+def test_ensure_login_refuses_switch_when_other_sessions_running(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Switching the shared ~/.copilot/config.json identity while another
     Copilot CLI process is running risks splicing that session's billing
     across accounts, invalidating its prompt cache, and auth errors -- this
     must refuse rather than silently switching underneath it."""
     _write_copilot_config(home, "ThomasMichon")
-    monkeypatch.setattr(copilot_identity.shutil, "which", lambda _name: "/usr/bin/x")
+    monkeypatch.setattr(getattr(copilot_identity, "shutil"), "which", lambda _name: "/usr/bin/x")
     monkeypatch.setattr(copilot_identity, "other_copilot_sessions_running", lambda: 3)
 
-    def _boom(*_a, **_k):
+    def _boom(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("must not shell out when the safety gate refuses")
 
-    monkeypatch.setattr(copilot_identity.subprocess, "run", _boom)
+    monkeypatch.setattr(getattr(copilot_identity, "subprocess"), "run", _boom)
     result = copilot_identity.ensure_login("owner_user_example")
     assert result.status == "other-sessions-active"
     assert not result.ok
     assert "3 other" in result.detail
 
 
-def test_ensure_login_force_overrides_other_sessions_gate(home: Path, monkeypatch):
+def test_ensure_login_force_overrides_other_sessions_gate(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _write_copilot_config(home, "ThomasMichon")
-    monkeypatch.setattr(copilot_identity.shutil, "which", lambda _name: "/usr/bin/x")
+    monkeypatch.setattr(getattr(copilot_identity, "shutil"), "which", lambda _name: "/usr/bin/x")
     monkeypatch.setattr(copilot_identity, "other_copilot_sessions_running", lambda: 3)
 
     class _Proc:
-        def __init__(self, returncode, stdout=""):
+        def __init__(self, returncode: int, stdout: str = "") -> None:
             self.returncode = returncode
             self.stdout = stdout
             self.stderr = ""
 
-    def _run(cmd, **kwargs):
+    def _run(cmd: list[str], **kwargs: Any) -> _Proc:
         if cmd[:3] == ["gh", "auth", "token"]:
             return _Proc(0, stdout="fake-token-value\n")
         if cmd[:2] == ["copilot", "login"]:
             return _Proc(0, stdout="Signed in successfully.\n")
         raise AssertionError(f"unexpected command: {cmd}")
 
-    monkeypatch.setattr(copilot_identity.subprocess, "run", _run)
+    monkeypatch.setattr(getattr(copilot_identity, "subprocess"), "run", _run)
     result = copilot_identity.ensure_login("owner_user_example", force=True)
     assert result.status == "switched"
     assert result.ok
 
 
-def test_ensure_login_no_gate_when_already_correct(home: Path, monkeypatch):
+def test_ensure_login_no_gate_when_already_correct(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The gate only matters when an actual switch would happen -- it must
     not even be consulted on the already-correct fast path."""
     _write_copilot_config(home, "owner_user_example")
 
-    def _boom():
+    def _boom() -> int:
         raise AssertionError("must not check for other sessions when already correct")
 
     monkeypatch.setattr(copilot_identity, "other_copilot_sessions_running", _boom)
@@ -293,14 +313,14 @@ def _write_machine_config(path: Path, extra_line: str = "") -> None:
     )
 
 
-def test_loader_copilot_identity_switch_defaults_false(home: Path):
+def test_loader_copilot_identity_switch_defaults_false(home: Path) -> None:
     cfgfile = home / "config.yaml"
     _write_machine_config(cfgfile)
     conf = cfg.load_config(cfgfile)
     assert conf.copilot_identity_switch_enabled is False
 
 
-def test_loader_copilot_identity_switch_true_from_global_tier(home: Path):
+def test_loader_copilot_identity_switch_true_from_global_tier(home: Path) -> None:
     global_dir = home / ".agent-worktrees"
     global_dir.mkdir(parents=True, exist_ok=True)
     (global_dir / "config.yaml").write_text(
@@ -313,7 +333,7 @@ def test_loader_copilot_identity_switch_true_from_global_tier(home: Path):
     assert conf.copilot_identity_switch_enabled is True
 
 
-def test_loader_copilot_identity_switch_machine_overrides_global(home: Path):
+def test_loader_copilot_identity_switch_machine_overrides_global(home: Path) -> None:
     global_dir = home / ".agent-worktrees"
     global_dir.mkdir(parents=True, exist_ok=True)
     (global_dir / "config.yaml").write_text(
@@ -335,7 +355,9 @@ def test_loader_copilot_identity_switch_machine_overrides_global(home: Path):
 # Config). Simulate that exact condition: no _ACTIVE_PROJECT set.
 # ---------------------------------------------------------------------------
 
-def test_switch_enabled_resolves_without_an_active_project(home: Path, monkeypatch):
+def test_switch_enabled_resolves_without_an_active_project(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", "")
     global_dir = home / ".agent-worktrees"
     global_dir.mkdir(parents=True, exist_ok=True)
@@ -345,7 +367,9 @@ def test_switch_enabled_resolves_without_an_active_project(home: Path, monkeypat
     assert copilot_identity.switch_enabled() is True
 
 
-def test_intended_account_resolves_without_an_active_project(home: Path, monkeypatch):
+def test_intended_account_resolves_without_an_active_project(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", "")
     global_dir = home / ".agent-worktrees"
     global_dir.mkdir(parents=True, exist_ok=True)
@@ -355,7 +379,9 @@ def test_intended_account_resolves_without_an_active_project(home: Path, monkeyp
     assert copilot_identity.intended_account(None) == "owner_user_example"
 
 
-def test_switch_enabled_machine_local_resolves_with_explicit_repo(home: Path, monkeypatch):
+def test_switch_enabled_machine_local_resolves_with_explicit_repo(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The no-project fallback must still consult the *machine-local* tier
     (not only global) when the caller passes its known --repo -- e.g.
     launch-session.ps1 always does -- overriding the global tier."""
@@ -371,7 +397,9 @@ def test_switch_enabled_machine_local_resolves_with_explicit_repo(home: Path, mo
     assert copilot_identity.switch_enabled("myproj") is True
 
 
-def test_switch_enabled_machine_local_config_d_dropin_resolves(home: Path, monkeypatch):
+def test_switch_enabled_machine_local_config_d_dropin_resolves(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A service-registered config.d drop-in (e.g. the vault pattern) must
     also be honored in the no-project fallback, same as the normal loader --
     not just an explicit machine-local config.yaml."""
@@ -393,7 +421,7 @@ def test_switch_enabled_machine_local_config_d_dropin_resolves(home: Path, monke
 # The config-file switch_enabled() gate (replaces an env-var opt-out)
 # ---------------------------------------------------------------------------
 
-def test_switch_enabled_defaults_false(home: Path, monkeypatch):
+def test_switch_enabled_defaults_false(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         cfg, "load_config",
         lambda *a, **k: cfg.Config(srcroot=str(home), machine="test", platform="windows"),
@@ -401,7 +429,9 @@ def test_switch_enabled_defaults_false(home: Path, monkeypatch):
     assert copilot_identity.switch_enabled() is False
 
 
-def test_switch_enabled_true_when_configured(home: Path, monkeypatch):
+def test_switch_enabled_true_when_configured(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         cfg, "load_config",
         lambda *a, **k: cfg.Config(
@@ -412,15 +442,19 @@ def test_switch_enabled_true_when_configured(home: Path, monkeypatch):
     assert copilot_identity.switch_enabled() is True
 
 
-def test_switch_enabled_fails_closed_on_config_error(home: Path, monkeypatch):
-    def _boom(*_a, **_k):
+def test_switch_enabled_fails_closed_on_config_error(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(*_a: Any, **_k: Any) -> Any:
         raise RuntimeError("config unreadable")
 
     monkeypatch.setattr(cfg, "load_config", _boom)
     assert copilot_identity.switch_enabled() is False
 
 
-def test_cli_ensure_is_noop_when_disabled(home: Path, monkeypatch):
+def test_cli_ensure_is_noop_when_disabled(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The CLI dispatch -- the single path both launch-session.ps1 and a
     manual invocation go through -- must short-circuit before ever minting a
     token, shelling out, or reading ~/.copilot/config.json, when the machine
@@ -434,10 +468,10 @@ def test_cli_ensure_is_noop_when_disabled(home: Path, monkeypatch):
         ),
     )
 
-    def _boom(*_a, **_k):
+    def _boom(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("must not shell out while switching is disabled")
 
-    monkeypatch.setattr(copilot_identity.subprocess, "run", _boom)
+    monkeypatch.setattr(getattr(copilot_identity, "subprocess"), "run", _boom)
     with output.capture_json_output() as buf:
         rc = copilot_identity_cli.cmd_copilot_identity_dispatch(["ensure", "--json"])
     assert rc == 0
@@ -447,7 +481,9 @@ def test_cli_ensure_is_noop_when_disabled(home: Path, monkeypatch):
     assert out["previous"] is None
 
 
-def test_cli_ensure_switches_when_enabled(home: Path, monkeypatch):
+def test_cli_ensure_switches_when_enabled(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _write_copilot_config(home, "ThomasMichon")
     monkeypatch.setattr(
         cfg, "load_config",
@@ -457,23 +493,23 @@ def test_cli_ensure_switches_when_enabled(home: Path, monkeypatch):
             copilot_identity_switch_enabled=True,
         ),
     )
-    monkeypatch.setattr(copilot_identity.shutil, "which", lambda _name: "/usr/bin/x")
+    monkeypatch.setattr(getattr(copilot_identity, "shutil"), "which", lambda _name: "/usr/bin/x")
     monkeypatch.setattr(copilot_identity, "other_copilot_sessions_running", lambda: 0)
 
     class _Proc:
-        def __init__(self, returncode, stdout=""):
+        def __init__(self, returncode: int, stdout: str = "") -> None:
             self.returncode = returncode
             self.stdout = stdout
             self.stderr = ""
 
-    def _run(cmd, **kwargs):
+    def _run(cmd: list[str], **kwargs: Any) -> _Proc:
         if cmd[:3] == ["gh", "auth", "token"]:
             return _Proc(0, stdout="fake-token-value\n")
         if cmd[:2] == ["copilot", "login"]:
             return _Proc(0, stdout="Signed in successfully.\n")
         raise AssertionError(f"unexpected command: {cmd}")
 
-    monkeypatch.setattr(copilot_identity.subprocess, "run", _run)
+    monkeypatch.setattr(getattr(copilot_identity, "subprocess"), "run", _run)
     with output.capture_json_output() as buf:
         rc = copilot_identity_cli.cmd_copilot_identity_dispatch(["ensure", "--json"])
     assert rc == 0

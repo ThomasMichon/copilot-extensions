@@ -1,0 +1,9 @@
+{
+  "comment": "Bind native read origins to release evidence and keep release publishers out of the local Manager toolkit",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

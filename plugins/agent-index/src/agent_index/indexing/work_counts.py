@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import wraps
-from typing import Callable, ParamSpec
+from typing import ParamSpec
 
 from agent_index.store.mutation_result import MutationResult
 
 P = ParamSpec("P")
+HTTP_PURPOSES = frozenset(
+    {"unclassified", "metadata", "identity_page", "item_body", "comment_page"}
+)
 
 
 @dataclass
@@ -31,6 +36,22 @@ class AcquisitionCounts:
     identity_records: int = 0
     item_body_records: int = 0
     comment_body_records: int = 0
+
+
+@dataclass
+class ExternalWorkCounts:
+    """Accepted child observations, separate from this process's measured work."""
+
+    calls_attempted: int = 0
+    calls_reported: int = 0
+    calls_unavailable: int = 0
+    http_observed_calls: int = 0
+    http_unobserved_calls: int = 0
+    http: dict[str, int] | None = None
+    http_by_purpose: dict[str, dict[str, int]] = field(default_factory=dict)
+    acquisition_by_source: dict[str, dict[str, int]] = field(default_factory=dict)
+    acquisition_observed_calls: dict[str, int] = field(default_factory=dict)
+    unavailable_causes: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -78,9 +99,18 @@ class WorkCounts:
     source_mutations: dict[str, list[MutationResult]] = field(default_factory=dict)
     http_by_purpose: dict[str, HttpCounts] = field(default_factory=dict)
     acquisition_by_source: dict[str, AcquisitionCounts] = field(default_factory=dict)
+    external_by_source: dict[str, ExternalWorkCounts] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self._external_scopes: dict[str, tuple[str, str, str]] = {}
 
     def model(self, model_id: str) -> ModelCounts:
         return self.models.setdefault(model_id, ModelCounts())
+
+    def bind_external_scope(self, source: str, scope: tuple[str, str, str]) -> bool:
+        """Keep diagnostic aggregation scoped without serializing endpoint/account identities."""
+        previous = self._external_scopes.setdefault(source, scope)
+        return previous == scope
 
 
 _current: ContextVar[WorkCounts | None] = ContextVar("index_work_counts", default=None)
@@ -108,9 +138,7 @@ def observe_http() -> HttpCounts | None:
 
 
 def observe_http_purpose(purpose: str) -> HttpCounts | None:
-    if not isinstance(purpose, str) or purpose not in {
-        "unclassified", "metadata", "identity_page", "item_body", "comment_page",
-    }:
+    if not isinstance(purpose, str) or purpose not in HTTP_PURPOSES:
         raise ValueError("Unsupported HTTP measurement purpose")
     counts = current_counts()
     if counts is None:
@@ -118,17 +146,25 @@ def observe_http_purpose(purpose: str) -> HttpCounts | None:
     return counts.http_by_purpose.setdefault(purpose, HttpCounts())
 
 
+@contextmanager
+def measure_work() -> Iterator[WorkCounts]:
+    """Own one synchronous measurement scope without deferring work to another."""
+    counts = WorkCounts()
+    token = _current.set(counts)
+    try:
+        yield counts
+    finally:
+        _current.reset(token)
+
+
 def measure_reindex(fn: Callable[P, dict[str, object]]) -> Callable[P, dict[str, object]]:
     """Attach a JSON-safe snapshot; reset even after cancellation or failure."""
+
     @wraps(fn)
     def measured(*args: P.args, **kwargs: P.kwargs) -> dict[str, object]:
-        counts = WorkCounts()
-        token = _current.set(counts)
-        try:
+        with measure_work() as counts:
             result = fn(*args, **kwargs)
             result["work_counts"] = asdict(counts)
             return result
-        finally:
-            _current.reset(token)
 
     return measured

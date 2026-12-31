@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,18 @@ def _mapping_observed(document: object, section: str) -> bool:
     )
 
 
+def _load_document(text: str, *, observe: bool) -> Any:
+    # Published observations keep their existing parser contract across versions.
+    if not observe:
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    import yaml
+
+    return yaml.safe_load(text)
+
+
 def load_base_repo_names(
     registry_root: Path, *, _observations: list[dict[str, str]] | None = None,
 ) -> set[str]:
@@ -49,9 +62,7 @@ def load_base_repo_names(
         _inventory_observation(_observations, source, "none", reason=type(exc).__name__)
         return set()
     try:
-        import yaml
-
-        data: Any = yaml.safe_load(text)
+        data = _load_document(text, observe=_observations is not None)
         projects = (data or {}).get("projects") or {}
         names: set[str] = {
             str(name) for name, meta in projects.items()
@@ -96,9 +107,7 @@ def _load_worktree_class_anchors(
         _inventory_observation(_observations, source, "none", reason=type(exc).__name__)
         return []
     try:
-        import yaml
-
-        data: Any = yaml.safe_load(text)
+        data = _load_document(text, observe=_observations is not None)
         anchors: list[dict[str, str]] = []
         repos = (data or {}).get("repos") or {}
         if isinstance(repos, dict):

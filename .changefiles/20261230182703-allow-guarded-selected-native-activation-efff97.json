@@ -1,0 +1,9 @@
+{
+  "comment": "Allow guarded selected native activation only after exact standby exit, a fresh invocation and receiver-observed writer continuity.",
+  "changes": [
+    {
+      "plugin": "libs/zdd",
+      "type": "dev"
+    }
+  ]
+}

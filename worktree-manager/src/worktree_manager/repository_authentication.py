@@ -9,11 +9,15 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
-from . import agent_plugin_runtime, engine_client
+from . import engine_client
 from .engine_environment import _engine_environment
+
+if TYPE_CHECKING:
+    from .production_picker.picker_tui.pivot_manifest import RegisteredPivot
 
 CONTRACT = "agent-worktrees.repository-authentication"
 PIVOT_NAME = "native-repository-authentication"
@@ -23,7 +27,7 @@ class InspectionError(ValueError):
     """A selected provider did not return its declared read contract."""
 
 
-def _runtime_command(command: list[str] | None):
+def _runtime_command(command: list[str] | None) -> tuple[str, str, str] | None:
     if command and command[1:] == ["-B", "-m", "agent_worktrees"]:
         return command[0], command[2], command[3]
     if (
@@ -34,7 +38,7 @@ def _runtime_command(command: list[str] | None):
     return None
 
 
-def _unsupported(reason: str) -> dict:
+def _unsupported(reason: str) -> dict[str, Any]:
     return {
         "entries": [{
             "id": "unsupported", "title": "Repository authentication inspection",
@@ -76,7 +80,7 @@ def _supports_configuration(command: list[str]) -> bool:
     )
 
 
-def _projection(result, project: str) -> dict:
+def _projection(result: subprocess.CompletedProcess[str], project: str) -> dict[str, Any]:
     try:
         data = json.loads(result.stdout)
         if (
@@ -87,7 +91,7 @@ def _projection(result, project: str) -> dict:
         ):
             raise ValueError
         target = data["target"]
-        projection = data["configuration"]
+        projection: object = data["configuration"]
         if (
             not isinstance(target, dict) or target.get("resource") != f"{project}/{project}"
             or not re.fullmatch(r"agent-worktrees:[a-f0-9]{64}", target.get("installation", ""))
@@ -116,8 +120,8 @@ def _projection(result, project: str) -> dict:
     return projection
 
 
-def inventory(project: str, *, engine_argv: list[str] | None = None) -> dict:
-    selected = agent_plugin_runtime.resolve_installed_plugin_command("agent-worktrees")
+def inventory(project: str, *, engine_argv: list[str] | None = None) -> dict[str, Any]:
+    selected = engine_client.installed_engine_command()
     requested = engine_argv if engine_argv is not None else engine_client.engine_base_command()
     # Unsealed legacy slots get a fresh cache namespace per resolution.
     # Only that owner-generated cache argument is irrelevant to runtime identity.
@@ -143,7 +147,7 @@ def inventory(project: str, *, engine_argv: list[str] | None = None) -> dict:
     return _projection(result, project)
 
 
-def configuration_pivot():
+def configuration_pivot() -> RegisteredPivot:
     from .production_picker.picker_tui.pivots import parse_manifest
 
     command = [sys.executable, "-B", "-m", "worktree_manager.repository_authentication"]

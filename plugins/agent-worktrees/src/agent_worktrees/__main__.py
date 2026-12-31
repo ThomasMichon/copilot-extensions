@@ -49,11 +49,13 @@ The ``agent-worktrees`` prefix is stripped for SSH compatibility
 from __future__ import annotations
 
 import sys as sys
-from . import pr_author_commands, terminal_launch as _terminal_launch
 
 if __name__ == "__main__":
-    _terminal_launch.exit_for_query()
-    _terminal_launch.validate_or_exit()
+    import os as _os
+    if _os.environ.get("CE_TERMINAL_CAPABILITY_QUERY") == "1" or _os.environ.get("CE_TERMINAL_LAUNCH"):
+        from . import terminal_launch as _terminal_launch
+        _terminal_launch.exit_for_query()
+        _terminal_launch.validate_or_exit()
     from .current_roster_entry import run_module_if_selected
     run_module_if_selected()
     if len(sys.argv) == 3 and sys.argv[1] == "--project":
@@ -62,6 +64,8 @@ if __name__ == "__main__":
         _resident_picker_result = _dispatch_resident_picker(sys.argv[1:])
         if _resident_picker_result is not None:
             raise SystemExit(_resident_picker_result)
+
+from . import pr_author_commands, terminal_launch as _terminal_launch
 
 import argparse
 import contextlib
@@ -77,7 +81,7 @@ import socket as _socket
 import subprocess as subprocess
 import threading as threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType
@@ -120,7 +124,7 @@ from . import (
     reclaim,
     sessions,
     sessions_pane_retire,  # noqa: F401 -- compatibility re-export (handoff_cutover.py tests patch m.sessions_pane_retire)
-    terminal_identity, tracking, tracking_lifecycle,
+    charter_metadata, startup_policy, terminal_identity, tracking, tracking_lifecycle,
 )
 procs = _procs_module
 
@@ -138,6 +142,7 @@ if TYPE_CHECKING:
     from single_instance_lease import SingleInstance
     from .config_cache import ConfigCacheSession
     from .closure_descriptor import ClosureDescriptor
+    from .downstream_obligations import DownstreamProjection, Observation
     from .prune import CleanupDisposition
     from .finalize_lock import FinalizeLock
     from .mux_link import ManagedMuxCache
@@ -237,7 +242,7 @@ if TYPE_CHECKING:
     )
     from .pr_state_cli import (
         cmd_set_pr as cmd_set_pr, cmd_pr_ready as cmd_pr_ready, cmd_pr_status as cmd_pr_status, cmd_pr_nudge
-        as cmd_pr_nudge, cmd_pr_complete as cmd_pr_complete, cmd_pr_abandon as cmd_pr_abandon, cmd_pr_diff as
+        as cmd_pr_nudge, cmd_pr_complete as cmd_pr_complete, cmd_pr_abandon as cmd_pr_abandon, cmd_pr_reconcile_creation as cmd_pr_reconcile_creation, cmd_pr_diff as
         cmd_pr_diff, cmd_pr_comment as cmd_pr_comment, cmd_pr_review as cmd_pr_review,
     )
     from .status_cli import cmd_status as cmd_status
@@ -412,10 +417,12 @@ if TYPE_CHECKING:
             disposition: CleanupDisposition, *, held_claims: int, open_follow_ups: int,
             evidence_mode: str = "refreshed", evidence_complete: bool = True,
             turn_count: int = 0, repo_fetch_fresh: bool = False, cross_machine_claims: int = 0,
-            finalized_checkout_current: bool = False, now: str | None = None,
+            finalized_checkout_current: bool = False, settled_sessions: int | None = None, now: str | None = None,
+            downstream: DownstreamProjection | None = None,
         ) -> ClosureDescriptor: ...
 
 
+from . import checkout_hydration_catalog as hydration_catalog
 from . import claimant as claimant_mod
 from . import config as cfg
 _cfg = cfg
@@ -425,7 +432,7 @@ from . import loop_governance as loop_governance_mod  # noqa: F401 -- compatibil
 from . import services as _svc
 from . import session_context as session_context_mod  # noqa: F401 -- compatibility re-export
 from . import state_root as state_root_mod  # noqa: F401 -- compatibility re-export
-from .copilot_launch_prefs import resolve_launch_pref_flags
+from .copilot_launch_prefs import normalize_bash_forwarding as _normalize_bash_forwarding, resolve_launch_pref_flags
 from .manager_launch_cli import cmd_launch as cmd_launch
 from .process_launcher import (
     apply_process_launcher as _apply_process_launcher, bind_execution_directory as _bind_execution_directory,
@@ -618,19 +625,17 @@ def _hosted_session_blocks_cleanup(record: tracking.WorktreeRecord) -> bool:
 def _build_active_paths(
     records: list[tracking.WorktreeRecord],
     session_ctx: sessions.SessionContext | None = None,
+    *, copilot_only: bool = True,
 ) -> set[str]:
-    """Build normalized paths owned by live sessions or guidance workers.
-
-    The mux check is **batched**: a single ``list-sessions`` snapshot
-    (:func:`sessions._list_mux_sessions`) is diffed against the records instead
-    of one ``has-session`` subprocess *per worktree*. On the picker-populate hot
-    path that collapses N mux spawns (each up to a 5 s timeout) into one, which
-    is the dominant Active-section cost; per-worktree probes are only a fallback.
-    """
+    """Build Copilot-active paths; cleanup can request the broader in-use set."""
     from . import local_cache_worker
     if session_ctx is None:
         session_ctx = sessions.scan_sessions_fast(records)
     active = {sessions._normalize_path(p) for p, sids in session_ctx.active_sessions.items() if sids}
+    if copilot_only:
+        return active
+    # Unknown ownership blocks mutation without being reported as ACTIVE.
+    active.update(session_ctx.unavailable_paths)
     for rec in records:
         if rec.worktree_path and (_hosted_session_blocks_cleanup(rec) or local_cache_worker.is_active(rec.worktree_path)):
             active.add(sessions._normalize_path(rec.worktree_path))
@@ -642,8 +647,7 @@ def _build_active_paths(
                 active.add(sessions._normalize_path(rec.worktree_path))
     else:
         # Unknown presence is not activity; cleanup has its own refusal gates.
-        # Only TMux may use per-session fallback; passive PSMux CLI execution
-        # can reap live servers during startup.
+        # Cleanup retains positive occupancy hints when listing is unavailable.
         for rec in records:
             if not rec.worktree_path:
                 continue
@@ -737,40 +741,13 @@ def _fresh_bound_live_hint(rec: tracking.WorktreeRecord) -> bool | None:
     return bool(live)
 
 
-def _apply_tracking_override(
-    rec: tracking.WorktreeRecord,
-    info: git_ops.WorktreeStateInfo,
-) -> git_ops.WorktreeStateInfo:
-    """Let tracking metadata override ambiguous git-state classification.
-
-    Finalized/complete/completed tracking overrides misleading zero-commit
-    UNUSED or squash-merged WIP classifications (#1447). ``finalize`` verifies
-    upstream content first; ``create-pr`` clears that terminal tracking status.
-
-    A **GONE** worktree's missing checkout is never masked.
-
-    ACTIVE liveness wins over durable finalization: hiding a reopened mux/lock
-    session as COMPLETED would strand its lifecycle controls (bb68/ca29).
-
-    Neither DIRTY state nor a positive ``dirty`` count may be masked.
-    Both checks matter: cached state can retain DIRTY with a zero count;
-    an ORPHAN classification can carry a positive count without DIRTY state.
-
-    Post-finalization edits are new, unlanded content, not a stale classifier
-    view of already-landed work. Masking them as COMPLETED would allow
-    ``cleanup --clean`` to delete them without ``--force``.
-    """
-    from .worktree_git_facts import apply_tracking_override
-
-    return apply_tracking_override(rec, info)
-
-
 def _classify_records(
     records: list[tracking.WorktreeRecord],
     session_ctx: sessions.SessionContext | None = None,
     *,
     daemon_filters: dict[str, Any] | None = None,
     cleanup_owner: ObservationOwner | None = None,
+    deadline: Any = None,
 ) -> dict[str, git_ops.WorktreeStateInfo]:
     """Classify each worktree's git state, keyed by worktree id.
 
@@ -818,8 +795,11 @@ def _classify_records(
     advisory only: any lease-layer failure (not contention) degrades to
     classifying live, exactly as before this guard existed.
     """
+    dl_kw: dict[str, Any] = {"deadline": deadline} if deadline is not None else {}
+    if deadline is not None and deadline.expired():
+        return {rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN) for rec in records}
     if cleanup_owner is not None and git_ops._windows_observation():
-        return _classify_records_live(records, session_ctx, cleanup_owner=cleanup_owner)
+        return _classify_records_live(records, session_ctx, cleanup_owner=cleanup_owner, **dl_kw)
     if daemon_filters is not None:
         try:
             project = cfg.project_name()
@@ -848,7 +828,7 @@ def _classify_records(
 
             def _fallback() -> dict[str, Any]:
                 return _serialize_classify_map(
-                    _classify_records_lease_guarded(records, session_ctx)
+                    _classify_records_lease_guarded(records, session_ctx, **dl_kw)
                 )
 
             raw = classify_daemon.classify_with_boot(
@@ -858,6 +838,7 @@ def _classify_records(
                 key=key,
                 payload=payload,
                 fallback=_fallback,
+                **dl_kw,
             )
             try:
                 decoded = _deserialize_classify_map(raw, strict=True)
@@ -870,8 +851,8 @@ def _classify_records(
             # transit) -- never render a partial/garbled state_map. Re-run
             # the unchanged lease-guarded path directly, exactly as if the
             # daemon had never answered at all.
-            return _classify_records_lease_guarded(records, session_ctx)
-    return _classify_records_lease_guarded(records, session_ctx)
+            return _classify_records_lease_guarded(records, session_ctx, **dl_kw)
+    return _classify_records_lease_guarded(records, session_ctx, **dl_kw)
 
 
 def _serialize_classify_map(
@@ -928,16 +909,21 @@ def _deserialize_classify_map(
 def _classify_records_lease_guarded(
     records: list[tracking.WorktreeRecord],
     session_ctx: sessions.SessionContext | None = None,
+    *,
+    deadline: Any = None,
 ) -> dict[str, git_ops.WorktreeStateInfo]:
     """The pre-#2323 lease-guarded classify path, factored out so
     :func:`_classify_records`'s daemon fast path can fall back to it
     directly."""
+    if deadline is not None and deadline.expired():
+        return {rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN) for rec in records}
+    dl_kw: dict[str, Any] = {"deadline": deadline} if deadline is not None else {}
     try:
         lock_dir = cfg.project_dir()
     except Exception:
         lock_dir = None
     if lock_dir is None:
-        return _classify_records_live(records, session_ctx)
+        return _classify_records_live(records, session_ctx, **dl_kw)
 
     from single_instance_lease import AlreadyRunningError, SingleInstance
     service = "classify"  # marketplace-isolation: allow legacy-compatibility
@@ -945,13 +931,14 @@ def _classify_records_lease_guarded(
     try:
         lease.acquire()
     except AlreadyRunningError:
-        return _classify_records_wait_then_cache(records, session_ctx, lease)
+        wait_kw: dict[str, Any] = {"timeout": deadline.capped(15.0)} if deadline is not None else {}
+        return _classify_records_wait_then_cache(records, session_ctx, lease, **wait_kw)
     except OSError:
         # The lease layer itself failed (e.g. can't create the lock file) --
         # never let an advisory optimization block correctness.
-        return _classify_records_live(records, session_ctx)
+        return _classify_records_live(records, session_ctx, **dl_kw)
     try:
-        return _classify_records_live(records, session_ctx)
+        return _classify_records_live(records, session_ctx, **dl_kw)
     finally:
         lease.release()
 
@@ -1031,6 +1018,7 @@ def _classify_records_live(
     *,
     repo: cfg.RepoConfig | None = None,
     cleanup_owner: ObservationOwner | None = None,
+    deadline: Any = None,
 ) -> dict[str, git_ops.WorktreeStateInfo]:
     """The actual ~5-git-calls-per-worktree batch classification.
 
@@ -1045,16 +1033,20 @@ def _classify_records_live(
         selected_repo = repo if repo is not None else cfg.load_config().default_repo
         return cleanup_owner.run_observation(
             project, selected_repo.anchor, None,
-            lambda: _classify_records_live(records, session_ctx, repo=selected_repo),
+            lambda: _classify_records_live(records, session_ctx, repo=selected_repo, deadline=deadline),
         )
     if repo is None:
         repo = cfg.load_config().default_repo
     active_paths = _build_active_paths(records, session_ctx)
-    return {
-        rec.worktree_id: _classify_one_record(
+    state_map: dict[str, git_ops.WorktreeStateInfo] = {}
+    for rec in records:
+        if deadline is not None and deadline.expired():
+            state_map[rec.worktree_id] = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
+            continue
+        state_map[rec.worktree_id] = _classify_one_record(
             rec, repo=repo, active_paths=active_paths, session_ctx=session_ctx
-        ) for rec in records
-    }
+        )
+    return state_map
 
 
 def _classify_records_wait_then_cache(
@@ -1148,7 +1140,7 @@ def _classify_one_record(
         fetch=False,
         active_paths=active_paths,
         session_turns=turns,
-        tracking_override=_apply_tracking_override,
+        tracking_override=worktree_git_facts.apply_tracking_override,
     )
 
 
@@ -1250,6 +1242,7 @@ def _worktree_to_dict(
     include_profile_assignment_history: bool = False,
     current_only: bool = False,
     claim_records: dict[tuple[str, str, str], tracking.WorktreeRecord] | None = None,
+    downstream_observation: Observation | None = None,
 ) -> dict[str, Any]:
     """Serialize a WorktreeRecord to a JSON-friendly dict.
 
@@ -1330,6 +1323,10 @@ def _worktree_to_dict(
     d["picker_hidden"] = rec.is_picker_hidden
     if rec.bound_agent:
         d["bound_agent"] = rec.bound_agent
+    if rec.sparse_mode:
+        d["sparse_mode"] = rec.sparse_mode
+    if rec.sparse_paths:
+        d["sparse_paths"] = list(rec.sparse_paths)
     if rec.dispatch_attempt is not None:
         d["dispatch_attempt"] = rec.dispatch_attempt.to_dict()
     # worktree-status-core: the agent-asserted disposition overlay so the Picker
@@ -1340,6 +1337,8 @@ def _worktree_to_dict(
     if rec.active_effort is not None:
         effort_state = effort_focus.inspect_effort(Path(rec.worktree_path), rec.active_effort)
         d["active_effort"] = effort_state.to_dict()
+    charter_metadata.attach_charter(d, rec)
+    startup_policy.attach_startup_state(d, rec)
     d["follow_up"] = rec.follow_up or bool(effort_state and effort_state.active)
     if rec.paused:
         d["paused"] = True
@@ -1379,6 +1378,8 @@ def _worktree_to_dict(
         d["pair_id"] = rec.pair_id
     if rec.pair_role:
         d["pair_role"] = rec.pair_role
+    if rec.pair_ref:
+        d["pair_ref"] = rec.pair_ref
     if rec.pair_kind:
         d["pair_kind"] = rec.pair_kind
     if rec.resources and not current_only:
@@ -1427,14 +1428,7 @@ def _worktree_to_dict(
             paired_sibling_final=prune.default_paired_sibling_final,
         )
         d["cleanup_bucket"] = _disposition.bucket
-        # Closure evidence and durable lifecycle display remain separate.
-        # "refreshed" requires a fetch to have both been requested AND
-        # succeeded (`state_info.fetch_requested and not
-        # state_info.fetch_failed`, Phase 5 follow-up) -- `fetch_failed`
-        # alone is insufficient, since it stays False when no fetch was ever
-        # attempted (every current caller here classifies with
-        # `fetch=False`), which would otherwise let an ordinary fetch-free
-        # `list --json --classify` masquerade as refreshed evidence.
+        # A local, fetch-free classification never confirms upstream freshness.
         _fetch_fresh = state_info.fetch_requested and not state_info.fetch_failed
         if _fetch_fresh:
             # Phase 9: this call's own fresh fetch also counts as current
@@ -1442,17 +1436,20 @@ def _worktree_to_dict(
             # the repo-scoped ledger rather than letting only this call
             # benefit from it.
             cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))(rec.repo)
-        from . import finalized_checkout
+        from . import downstream_obligations, finalized_checkout, session_lease
         assemble_closure_descriptor: _AssembleClosureDescriptor = getattr(prune, "assemble_closure_descriptor")
         d["closure"] = assemble_closure_descriptor(
             rec,
             state_info,
             _disposition,
-            held_claims=sum(1 for c in rec.resources if c.is_live),
+            held_claims=session_lease.effective_held_claim_count(rec), settled_sessions=session_lease.effective_settled_session_count(rec),
             open_follow_ups=cast(Callable[[tracking.WorktreeRecord], int], getattr(tracking, "effective_open_follow_up_count"))(rec),
             evidence_mode="refreshed" if _fetch_fresh else "cached",
             turn_count=_turns, repo_fetch_fresh=cast(Callable[[str], bool], getattr(tracking, "is_repo_fetch_fresh"))(rec.repo),
             cross_machine_claims=prune.cross_machine_claim_count(rec),
+            downstream=downstream_obligations.project(
+                rec, state_info.state, observation=downstream_observation,
+            ),
             finalized_checkout_current=(
                 (not git_ops._windows_observation() or state_info.state != git_ops.WorktreeState.UNKNOWN)
                 and finalized_checkout.matches(rec)
@@ -1494,12 +1491,16 @@ def _worktree_to_dict(
         # ``inuse.<pid>.lock`` (a bound Copilot process -- mux OR bare), and the
         # current durable head for this worktree. The Picker shows the head id
         # (so the operator can ``/resume`` it manually) and gates the Reclaim
-        # action on a live lock. Both stay off the dict when absent to keep it
-        # lean.
+        # action on a live lock. The explicit Boolean also qualifies a negative
+        # observation; live IDs remain omitted when absent.
         _live_ids = session_ctx.active_sessions.get(norm) or []
+        lock_unavailable = norm in session_ctx.unavailable_paths
+        d["session_lock_live"] = True if _live_ids else None if lock_unavailable else False
+        if lock_unavailable:
+            d["session_lock_observation_unavailable"] = True
+            d["ff_eligible"] = False
         if _live_ids:
             d["live_session_ids"] = list(_live_ids)
-            d["session_lock_live"] = True
         # Stale-lock residue: ``inuse.<pid>.lock`` file(s) whose pid is no longer
         # a live Copilot (crashed/killed without cleanup). Surfaced so the Picker
         # can offer Reclaim (file-only cleanup) for a worktree with no mux and no
@@ -2159,6 +2160,9 @@ def _build_launch_cmd(
     *,
     preflight: LaunchPreflight | None = None,
     fallback_copilot_path: str | None = None,
+    resume_session: str | None = None,
+    session_model: Any = None,
+    acp: bool = False,
 ) -> list[str]:
     """Build the launch command from config or fallback convention.
 
@@ -2336,45 +2340,42 @@ def _build_launch_cmd(
     generated = []
     native_options = native_option_tokens(cmd, passthrough_start=passthrough_start)
 
-    # Auto-approve everything so worktree sessions run without any
-    # confirmation prompts.  --allow-all is equivalent to
-    # --allow-all-tools --allow-all-paths --allow-all-urls, so a worktree
-    # session never stalls on a tool, path, or URL prompt.  Also force
-    # --experimental: Copilot CLI silently refuses to load SDK extensions
-    # without it, so default worktree launches/resumes must carry the flag
-    # explicitly for installed extensions to appear.  Skip ACP sessions for
-    # the all-permissions flag only (agent-bridge manages permissions over
-    # the protocol) and never duplicate a flag the caller already supplied.
-    # ACP detection inspects the complete command assembled so far (not just
-    # copilot_args/profile args), so a configured `launch` template that
-    # embeds `--acp` directly is detected too -- same class of gap as the
-    # duplicate-flag check below, applied uniformly.
+    # Auto-approve non-ACP sessions (--allow-all) and force --experimental so
+    # SDK extensions load. `is_acp` detects embedded `--acp` (keeping directory
+    # binding & PowerShell envelope packing when Bridge appends `--acp` later);
+    # `acp_launch` also covers producer-side ACP intent (`acp`, `--bridge`,
+    # `--native-resume-session`).
     is_acp = "--acp" in native_options
-    if not is_acp and not any(
+    acp_launch = (
+        is_acp
+        or acp
+        or bool(getattr(args, "native_resume_session", None))
+        or (bool(getattr(args, "bridge", False)) and bool(getattr(args, "json", False)))
+    )
+    if not acp_launch and not any(
         flag in native_options for flag in ("--allow-all-tools", "--allow-all", "--yolo")
     ):
         generated.append("--allow-all")
     if "--experimental" not in native_options:
         generated.append("--experimental")
 
-    # Re-express the persisted model/effort/context-tier preference
-    # (agent-machines' copilot.settings is the sole writer of
-    # ~/.copilot/settings.json) as explicit CLI flags. Copilot CLI has been
-    # observed to ignore the persisted settings values at startup, so every
-    # worktree create/resume launch must carry the facility's current
-    # preference explicitly rather than rely on the settings file alone.
-    # Never overrides a flag already present ANYWHERE in the command so far
-    # (a configured `launch` template may already embed one, not just
-    # `copilot_args`/profile args). Skipped for ACP sessions: Copilot ignores
-    # these CLI flags in ACP mode, and agent-bridge's ACP client carries
-    # model/effort through its own configuration path there instead (context
-    # tier is not yet carried through ACP -- a separate, tracked gap).
+    # Re-express persisted settings.json preferences without overriding explicit
+    # flags. For ACP sessions, suppress `--model`/`--reasoning-effort`/`--fusion-tier`
+    # (`--fusion-tier` fails under `--acp`; Bridge carries model/effort over ACP).
     if not is_acp:
-        generated.extend(resolve_launch_pref_flags(native_options))
+        resuming = bool(resume_session) or any(
+            flag in native_options for flag in ("--resume", "-r", "--continue")
+        )
+        from .session_model_state import native_option_args
+        generated.extend(resolve_launch_pref_flags(
+            native_option_args(cmd, passthrough_start=passthrough_start),
+            resuming=resuming, resume_session=resume_session, persisted_selection=session_model,
+            **({"acp": True} if acp_launch else {}),
+        ))
         cmd = bind_execution_directory(cmd, work_dir, LaunchPreflightError,
             passthrough_start=passthrough_start, native_suffix=generated)
     else:
-        cmd.extend(generated)
+        cmd = [*_normalize_bash_forwarding(cmd, passthrough_start), *generated]
 
     # Every resolved session command passes through one installed wrapper.
     # This gives optional sibling integrations a single pre-exec seam even for
@@ -2709,7 +2710,7 @@ def _cmd_status_write(
             },
             read_lock_data=lambda: _locks.read_lock(_monitor_lock_path()),
             ensure_monitor=_ensure_status_monitor if _status_monitor_enabled() else None,
-            min_version=3,  # Every disposition write reserializes the current title.
+            min_version=4 if follow_up is True else 3,  # v4 invalidates child-finalization proofs on reopen.
         )
     except tracking_write.ResidentRecoveryHeld as e: return tracking_write.refuse_recovery(e, json_output=getattr(args, "json", False))
     except tracking_write.AmbiguousWriteOutcome as e:
@@ -2839,13 +2840,15 @@ def _pending_handoff_retire_requests(
     worktree_id = getattr(record, "worktree_id", None)
     if not worktree_id:
         return []
-    # The rolling activity.jsonl log is bounded (age + a 64-event read cap); a worktree
-    # with more than 64 later cutovers -- or one revisited well past the log's retention
-    # window -- can silently drop an older handoff's spawn/retire evidence right out of
-    # view. Both "handoff_cutover_spawn" and "handoff_predecessor_retire" are stage-mapped
-    # (HANDOFF_STAGE_MAP stages 8 and 11), so they also land in the durable, unrotated per-
-    # project trace store (handoff_trace.py, Phase 3) -- merge it in as the completeness
-    # backstop the bounded log can't be.
+    candidates = [
+        h for h in (getattr(record, "handoffs", None) or ())
+        if getattr(h, "state", None) != "cancelled"
+        and str(getattr(h, "token", "") or "").strip()
+        and str(getattr(h, "successor", None) or getattr(h, "candidate", None) or "").strip()
+    ]
+    if not candidates:
+        return []
+    # Merge durable handoff_trace with rolling activity.jsonl (64-event cap).
     trace_events: list[dict[str, Any]] = []
     project = cfg.active_project()
     if project:
@@ -2938,16 +2941,13 @@ def _pending_handoff_retire_requests(
         )
         retired.add(token)
     requests: list[dict[str, Any]] = []
-    candidates = [h for h in record.handoffs if getattr(h, "state", None) != "cancelled"]
     for handoff in reversed(sorted(candidates, key=lambda h: getattr(h, "ordinal", 0))):
         token = str(getattr(handoff, "token", "") or "").strip()
-        if not token or token in retired:
+        if token in retired:
             continue
         successor_session = str(
             getattr(handoff, "successor", None) or getattr(handoff, "candidate", None) or ""
         ).strip()
-        if not successor_session:
-            continue
         spawn = spawned.get(token)
         if not spawn:
             continue
@@ -3186,12 +3186,12 @@ def _monitor_maybe_process_handoff_record(
 
     retire_request = _monitor_pending_handoff_predecessor_retire(record)
     if retire_request is not None:
-        _status_monitor_recheck(governance, "pre-mutation:handoff-predecessor-retire")
+        loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:handoff-predecessor-retire")
         _monitor_retire_handoff_predecessor(retire_request)
     request = _self_override("_monitor_pending_handoff_request", _smr._monitor_pending_handoff_request)(record)
     if request is None:
         return
-    _status_monitor_recheck(governance, "pre-mutation:handoff-cutover")
+    loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:handoff-cutover")
     _monitor_trigger_handoff_cutover(request)
 
 
@@ -3217,7 +3217,7 @@ def _monitor_sweep(
     roster_failure: Callable[[Exception], object] | None = None,
 ) -> int:
     """One coalescing pass over the Step 4 served-session union."""
-    from . import config_cache as _config_cache, list_cli as _list_cli, mux_status_link as _mux_status_link, resident_push as _resident_push, status_bar_cli as _status_bar_cli, status_monitor_runtime as _smr, status_updater_cli as _status_updater_cli
+    from . import config_cache as _config_cache, list_cli as _list_cli, mux_status_link as _mux_status_link, psmux_observation as _psmux_obs, resident_push as _resident_push, status_bar_cli as _status_bar_cli, status_monitor_runtime as _smr, status_updater_cli as _status_updater_cli
     from .worktrees_producer import publish_project_rosters
 
     _monitor_list_sessions = _self_override("_monitor_list_sessions", _smr._monitor_list_sessions)
@@ -3249,22 +3249,23 @@ def _monitor_sweep(
     live: dict[str, tuple[int, str]] = {}
     stale_sessions: list[str] = []
     if mux_bin:
-        observed_live = _monitor_list_sessions(mux_bin)
-        observed = publish_mux_observation(
-            mux_bin, observed_live, catalog_observer, lambda: publish_project_rosters(
-                picker_projects or set(), interval=interval, project_lock=project_lock,
-                lifecycle_priority=lifecycle_priority, governance=governance,
-                segment_cache=segment_cache, config_cache_for_project=config_cache_for_project,
-                roster_publisher=roster_publisher, warm_list_cache=_warm_list_cache_for_active_project,
-            ) if roster_publisher is not None else None, roster_failure,
-        )
+        with _psmux_obs.sweep_display_scope():
+            observed_live = _monitor_list_sessions(mux_bin)
+            observed = publish_mux_observation(
+                mux_bin, observed_live, catalog_observer, lambda: publish_project_rosters(
+                    picker_projects or set(), interval=interval, project_lock=project_lock,
+                    lifecycle_priority=lifecycle_priority, governance=governance,
+                    segment_cache=segment_cache, config_cache_for_project=config_cache_for_project,
+                    roster_publisher=roster_publisher, warm_list_cache=_warm_list_cache_for_active_project,
+                ) if roster_publisher is not None else None, roster_failure,
+            )
         if observed is not None:
             return observed
         live = cast(dict[str, tuple[int, str]], observed_live)
         from .status_monitor_discovery import discover_connected_worktrees
 
         def _before_discover() -> None:
-            _status_monitor_recheck(governance, "pre-mutation:discover-connected-mux")
+            loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:discover-connected-mux")
 
         registry.update(discover_connected_worktrees(
             live, mux_bin, managed_mux_cache, registered_paths=registry, registration_dir=reg_dir,
@@ -3277,7 +3278,7 @@ def _monitor_sweep(
         unmanaged_live_wt, stale_sessions = _monitor_unmanaged_live_sessions({n for n in live if n.startswith("wt-")}, registry, managed_entries, managed_mux_cache=managed_mux_cache)
         observed_sessions |= unmanaged_live_wt
     if stale_sessions:
-        _status_monitor_recheck(governance, "pre-mutation:prune-registry")
+        loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:prune-registry")
         _resident_push.notify_ended(registry, stale_sessions, live)
         _monitor_prune_registry_sessions(reg_dir, registry, stale_sessions, ctx_done, incarnations, published)
     if mux_bin:
@@ -3359,11 +3360,11 @@ def _monitor_sweep(
                     if segment_cache is not None:
                         segment_value = segment_cache.get(path)
                     else:
-                        _status_monitor_recheck(governance, "pre-mutation:render-status")
+                        loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:render-status")
                         segment_value = _render_status_segment(
                             path, fetch=False, plain=False, no_title=False, persist_title=True
                         )
-                except _StatusMonitorGovernanceDeferred:
+                except loop_governance_mod.StatusMonitorGovernanceDeferred:
                     raise
                 except getattr(git_ops, "push_timeout").ObservationCleanupError as error:
                     if segment_cache is None:
@@ -3383,7 +3384,7 @@ def _monitor_sweep(
                 if mux_bin and not cleanup_blocked:
                     try:
                         _monitor_maybe_trigger_handoff_cutover(path, governance=governance)
-                    except _StatusMonitorGovernanceDeferred:
+                    except loop_governance_mod.StatusMonitorGovernanceDeferred:
                         raise
                     except Exception:
                         pass
@@ -3412,14 +3413,14 @@ def _monitor_sweep(
             prefix=prefix,
             token=token,
             resolve_worktree_id=tracking.find_worktree_id_by_cwd,
-            before_publish=lambda: _status_monitor_recheck(governance, "pre-mutation:publish-status"),
+            before_publish=lambda: loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:publish-status"),
         )
         if manager_owned:
             if manager_result is not None and manager_result.get("context_published"):
                 ctx_done.add(sess)
             continue
         if manager_result is None:
-            _status_monitor_recheck(governance, "pre-mutation:publish-status")
+            loop_governance_mod.recheck_status_monitor(governance, "pre-mutation:publish-status")
             _publish("@aw_updater", token)
             _publish("@aw_updater_prefix", prefix)
             if context_value is not None and _publish("@aw_ctx", context_value):
@@ -3439,10 +3440,12 @@ def _monitor_sweep(
     # set" (served can miss a genuinely live session for reasons unrelated to
     # whether it is safe to act -- e.g. a stale project scope on this tick).
     if mux_bin:
-        scan_projects = list(warm_projects)
+        use_live_mux = getattr(sessions.has_mux_session, "__module__", "").endswith(".sessions")
+        scan_projects = [] if (use_live_mux and not any(n.startswith("wt-") for n in live)) else list(warm_projects)
         active_project = cfg.active_project()
-        if active_project and active_project not in scan_projects:
-            scan_projects.append(active_project)
+        if scan_projects or not use_live_mux or any(n.startswith("wt-") for n in live):
+            if active_project and active_project not in scan_projects:
+                scan_projects.append(active_project)
         for project in scan_projects:
             _wait_for_lifecycle_priority(lifecycle_priority)
             with project_lock if project_lock is not None else contextlib.nullcontext():
@@ -3452,35 +3455,34 @@ def _monitor_sweep(
                         continue
                     cfg.set_active_project(project)
                     config_scope = _config_cache.project_scope(config_cache_for_project, project)
-                    # One per-project config cache for the listing AND the handoff
-                    # processing below (a cutover spawn loads config per record).
+                    # One per-project config cache for the listing AND handoff processing.
                     with config_scope:
-                        records = tracking.list_records(cfg.tracking_dir())
+                        records = tracking.list_records(cfg.tracking_dir(), copy_records=False) if getattr(tracking.list_records, "__module__", "").endswith(".tracking") else tracking.list_records(cfg.tracking_dir())
                         for record in records:
+                            if not record.pending_handoffs and not any(
+                                getattr(h, "state", None) != "cancelled"
+                                for h in (getattr(record, "handoffs", None) or ())
+                            ):
+                                continue
                             worktree_path = getattr(record, "worktree_path", None)
                             if worktree_path:
                                 try:
-                                    if (
-                                        os.path.normcase(os.path.realpath(worktree_path))
-                                        in served_path_keys
-                                    ):
+                                    if os.path.normcase(os.path.realpath(worktree_path)) in served_path_keys:
                                         continue
                                 except (OSError, ValueError):
                                     pass
-                            if not record.pending_handoffs:
-                                retire_request = _monitor_pending_handoff_predecessor_retire(record)
-                                if retire_request is None:
-                                    continue
+                            if not record.pending_handoffs and _monitor_pending_handoff_predecessor_retire(record) is None:
+                                continue
                             try:
-                                if not sessions.has_mux_session(record.worktree_id):
+                                if not (sessions.mux_session_name(record.worktree_id) in live if use_live_mux else sessions.has_mux_session(record.worktree_id)):
                                     continue
                             except Exception:
                                 continue
                             if (segment_cache is not None and git_ops._windows_observation()
                                     and segment_cache.observation_blocked(project, worktree_path)):
                                 continue
-                            _monitor_maybe_process_handoff_record(record, governance=governance)
-                except _StatusMonitorGovernanceDeferred:
+                            import copy as _copy; _monitor_maybe_process_handoff_record(_copy.deepcopy(record), governance=governance)
+                except loop_governance_mod.StatusMonitorGovernanceDeferred:
                     raise
                 except Exception:
                     pass
@@ -3491,24 +3493,6 @@ def _monitor_sweep(
         roster_publisher=roster_publisher, warm_list_cache=_warm_list_cache_for_active_project,
     )
     return len(served)
-
-
-class _StatusMonitorGovernanceDeferred(RuntimeError):
-    """Raised when loop governance blocks a status-monitor mutation."""
-
-    def __init__(self, result: dict[str, Any]) -> None:
-        super().__init__(str(result.get("reason") or "governance blocked"))
-        self.result = result
-
-
-def _status_monitor_recheck(governance: loop_governance_mod.LoopGovernance | None, checkpoint: str) -> dict[str, Any] | None:
-    """Return the recheck result or raise when mutation is no longer allowed."""
-    if governance is None:
-        return None
-    result = governance.recheck(checkpoint)
-    if result is not None and result.get("status") != "ready":
-        raise _StatusMonitorGovernanceDeferred(result)
-    return result
 
 
 from .status_segment_cache import _StatusSegmentCache  # noqa: E402
@@ -4170,7 +4154,10 @@ class _ResidentHookPolicy:
     """Warm hook policy inputs that previously required per-event discovery."""
 
     def __init__(self, hook_client: ModuleType | None, ttl: float = 300.0) -> None:
+        from .native_tool_policy import snapshot_revision
+
         self.hook_client = hook_client
+        self.native_revision = snapshot_revision(hook_client)
         self.ttl = ttl
         self._anchors: tuple[float, tuple[int, int] | None, list[dict[str, Any]]] = (0.0, None, [])
         self._plugin_related_anchors: list[str] | None = None
@@ -4251,24 +4238,42 @@ class _ResidentHookPolicy:
         module = self._module("nudge_status.py")
         if module is None:
             return {}
-        cwd = _hook_payload_cwd(payload)
-        found = None
-        try:
-            wt_id = tracking.find_worktree_id_by_cwd(cwd)
-            path = cfg.tracking_dir() / f"{wt_id}.yaml" if wt_id else None
-            if wt_id and path and path.is_file():
-                found = (wt_id, path)
-        except Exception:
-            pass
+
+        def find_record(cwd: str, home: Path) -> tuple[str, Path] | None:
+            directory = module._follow(home, cfg.tracking_dir(), project=True)
+            if directory is None:
+                return None
+            wt_id = tracking.find_worktree_id_by_cwd(cwd, directory=directory)
+            path = directory / f"{wt_id}.yaml"
+            return (wt_id, path) if wt_id and path.is_file() else None
+
         try:
             forwarded = getattr(module, "forwarded_env", None)
             text = module.decide(
-                payload, env=forwarded(payload) if callable(forwarded) else None,
-                home=Path.home(), tracking_record=found, deadline=deadline
+                {**payload, "cwd": _hook_payload_cwd(payload)}, env=forwarded(payload) if callable(forwarded) else None,
+                home=Path.home(), tracking_lookup=find_record, deadline=deadline, resident=True,
             )
         except Exception:
             return {}
         return {"additionalContext": text} if text else {}
+
+    def binding_nudge(self, decide: Callable[..., Any], cwd: str, deadline: float | None) -> dict[str, Any]:
+        from contextlib import contextmanager
+
+        from .install_root import home_dir
+
+        @contextmanager
+        def follow_scope() -> Iterator[Callable[[Path], Path | None] | None]:
+            runtime = self._module("hook_runtime.py")
+            scope = getattr(runtime, "resident_writer_scope", None)
+            if runtime is None or not callable(scope):
+                yield None
+                return
+            home = home_dir()
+            with scope(home) as admitted:
+                yield (lambda path: runtime.follow_project_path(home, path)) if admitted else None
+
+        return cast(dict[str, Any], decide(cwd, deadline=deadline, scope=follow_scope()))
 
     def native_batch_targets(self, payload: dict[str, Any], *, include_shell: bool = False) -> list[str] | None:
         from .hook_ipc import HookUnavailable
@@ -4370,7 +4375,7 @@ def _resident_hook_decision(
                 for target in targets:
                     segment_cache.invalidate(target)
             advisory = policy.post(payload, deadline)
-            binding = _bind_nudge_decision(cwd, deadline=deadline) if (
+            binding = policy.binding_nudge(_bind_nudge_decision, cwd, deadline) if (
                 cfg.active_project() or not git_ops._windows_observation()
             ) else {}
             if advisory and binding:
@@ -4521,6 +4526,7 @@ def reap_one(
     """
     # Import the owner directly so cleanup stays cluster-free.
     from . import cleanup_gc_cli as _cleanup_gc_cli
+    from . import worktree_git_facts
 
     _revalidate_cleanup_safety = _self_override("_revalidate_cleanup_safety", _cleanup_gc_cli._revalidate_cleanup_safety)
 
@@ -4580,11 +4586,12 @@ def reap_one(
             default_branch=repo.default_branch,
             active_paths=active_paths,
         )
-        info = _apply_tracking_override(rec, info)
-    elif rec.status == "finalized":
+        info = worktree_git_facts.apply_tracking_override(rec, info)
+    elif rec.status == "finalized" and not hydration_catalog.is_dehydrated(rec):
         info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
-    else:
-        info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.GONE)
+    else:  # revalidation refuses a dehydrated checkout even with force
+        held = hydration_catalog.is_dehydrated(rec)
+        info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.DEHYDRATED if held else git_ops.WorktreeState.GONE)
 
     # An active session is never reaped, even with force.
     if info.state == git_ops.WorktreeState.ACTIVE:
@@ -5264,9 +5271,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import pr_cli, resolve_cli, session_binding_cli, session_inspection_cli, session_tracking_cli
     from . import handoff_successor_repair_cli
-    from . import agenda_cli, handoff_head_observation, owner_observation_cli, record_cli, worktree_data_cli
+    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, owner_observation_cli, record_cli, worktree_data_cli
 
     agenda_cli.add_parsers(sub)
+    checkout_hydration_cli.add_parsers(sub)
     owner_observation_cli.add_parsers(sub)
     handoff_head_observation.add_parsers(sub)
     worktree_data_cli.add_parsers(sub)
@@ -5296,15 +5304,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lease-seconds", type=int, default=_EXECUTION_LEG_RESERVATION_DEFAULT_SECONDS)
     p.add_argument("--json", action="store_true")
 
-    from . import attribution_prepare_cli
+    from . import attribution_prepare_cli, identity_github_cli, identity_vault_cli
     attribution_prepare_cli.add_parsers(sub)
-    from . import identity_vault_cli
+    identity_github_cli.add_parsers(sub)
     identity_vault_cli.add_parsers(sub)
     finalize_cli.add_parsers(sub)
     pr_state_cli.add_parsers(sub)
-
     status_cli.add_parsers(sub)
-
     status_bar_cli.add_parsers(sub)
     status_updater_cli.add_parsers(sub)
     status_monitor_cli.add_parsers(sub)
@@ -5313,6 +5319,8 @@ def build_parser() -> argparse.ArgumentParser:
     status_monitor_reap_stale.add_parsers(sub)
     pane_lifecycle.register_cli(sub)
     handoff_cli.add_parsers(sub)
+    from . import launch_seed_clear
+    launch_seed_clear.add_parsers(sub)
 
     copilot_cli.add_copilot_parser(sub)
 
@@ -5479,6 +5487,7 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'anchor-check': ('maintenance_cli', 'cmd_anchor_check'),
     'attribution-audit': ('finalize_cli', 'cmd_attribution_audit'),
     'attribution-prepare': ('attribution_prepare_cli', 'cmd_attribution_prepare'),
+    'identity-github': ('identity_github_cli', 'cmd_identity_github'),
     'identity-vault': ('identity_vault_cli', 'cmd_identity_vault'),
     'backfill-sessions': ('maintenance_cli', 'cmd_backfill_sessions'),
     'bind-nudge': ('session_binding_cli', 'cmd_bind_nudge'),
@@ -5506,8 +5515,10 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'effort-focus': ('session_metadata_cli', 'cmd_effort_focus'),
     'embody': ('handoff_cli', 'cmd_embody'),
     'bridge-seed-settle': ('handoff_cli', 'cmd_bridge_seed_settle'),
+    'launch-seed-clear': ('launch_seed_clear', 'clear_launch_seed'),
     'finalize': ('finalize_cli', 'cmd_finalize'),
     'follow-ups': ('follow_ups_cli', 'cmd_follow_ups'),
+    'closeout-plan': ('closeout_plan_cli', 'cmd_closeout_plan'),
     'gc': ('cleanup_gc_cli', 'cmd_gc'),
     'get': ('context_cli', 'cmd_get'),
     'picker-bootstrap': ('context_cli', 'cmd_picker_bootstrap'),
@@ -5541,18 +5552,18 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'pr-comment': ('pr_state_cli', 'cmd_pr_comment'),
     'pr-review': ('pr_state_cli', 'cmd_pr_review'),
     'pr-create': ('finalize_cli', 'cmd_create_pr'),
-    'pr-abandon': ('pr_state_cli', 'cmd_pr_abandon'),
+    'pr-abandon': ('pr_state_cli', 'cmd_pr_abandon'), 'pr-reconcile-creation': ('pr_state_cli', 'cmd_pr_reconcile_creation'),
     'pr-nudge': ('pr_state_cli', 'cmd_pr_nudge'),
     'pr-ready': ('pr_state_cli', 'cmd_pr_ready'),
     'pr-status': ('pr_state_cli', 'cmd_pr_status'),
-    'pre-launch': ('update_cli', 'cmd_pre_launch'), 'prepare-plugin-payloads': ('plugin_preparation', 'command'),
+    'pre-launch': ('update_cli', 'cmd_pre_launch'), 'prepare-plugin-payloads': ('plugin_preparation', 'command'), 'deploy-lease': ('deploy_lease', 'cmd_deploy_lease'), 'refresh-promoted-overlays': ('promoted_footprint_overlay', 'cmd_refresh_promoted_overlays'),
     'launch-update': ('update_launch_cli', 'cmd_launch_update'),
     'push-changes': ('finalize_cli', 'cmd_push_changes'),
     'reap-sessions': ('reap_cli', 'cmd_reap_sessions'),
     'reap-shells': ('reap_cli', 'cmd_reap_shells'), 'sweep-finished-sessions': ('cleanup_gc_cli', 'cmd_sweep_finished_sessions'), 'sweep-managed': ('cleanup_gc_cli', 'cmd_sweep_managed'),
     'recent-messages': ('session_tracking_cli', 'cmd_recent_messages'),
     'record': ('record_cli', 'cmd_record'),
-    'reclaim': ('reclaim_cli', 'cmd_reclaim'),
+    'reclaim': ('reclaim_cli', 'cmd_reclaim'), 'end-session': ('session_end', 'cmd_end_session'),
     'reconcile-binstubs': ('maintenance_cli', 'cmd_reconcile_binstubs'),
     'reconcile-plugins': ('update_cli', 'cmd_reconcile_request'),
     'reconcile-sessions': ('status_monitor_runtime', 'cmd_reconcile_sessions'),
@@ -5621,6 +5632,7 @@ _ALL_KNOWN_VERBS: frozenset[str] = frozenset(_LAZY_DISPATCH_TABLE.keys()) | froz
     "activity", "activity-log", "activity-prune-worker", "register-launch", "stage-update",
     "reconcile-marketplaces",
     "execution-leg", "copilot", "resolve", "handoff-trace", "identifiers",
+    "killswitch", "job", "space",
 })
 
 
@@ -5736,7 +5748,7 @@ def _load_full_command_surface() -> None:
     global cmd_git_merge_to_feature, cmd_git_sync, cmd_handoff_cutover, cmd_handoff_trace, cmd_handoffs_check, cmd_handoff_cutover_trigger, cmd_head_session, cmd_history_digest, cmd_hygiene
     global cmd_install, cmd_install_status, cmd_installer_readiness, cmd_knowledge_dispatch, cmd_link_succession, cmd_list, cmd_list_sessions, cmd_machine_context, cmd_repair_stale_anchor
     global cmd_mark_complete, cmd_note_handoff, cmd_cancel_handoff, cmd_picker, cmd_post_exit, cmd_pr_complete, cmd_pr_dispatch, cmd_pr_merge_dispatch, cmd_pr_nudge, cmd_pr_ready
-    global cmd_pr_abandon
+    global cmd_pr_abandon, cmd_pr_reconcile_creation
     global cmd_pr_diff, cmd_pr_comment, cmd_pr_review
     global cmd_pr_research_dispatch, cmd_pr_status, cmd_pr_watch_dispatch, cmd_pre_launch, cmd_push_changes, cmd_reap_sessions, cmd_reap_shells
     global cmd_recent_messages, cmd_reclaim, cmd_reconcile_binstubs, cmd_reconcile_marketplaces, cmd_reconcile_plugins, cmd_reconcile_sessions, cmd_register, cmd_register_project_entry
@@ -5867,7 +5879,7 @@ def _load_full_command_surface() -> None:
         cmd_attribution_audit, cmd_mark_complete,
     )
     from .pr_state_cli import (
-        cmd_set_pr, cmd_pr_ready, cmd_pr_status, cmd_pr_nudge, cmd_pr_complete, cmd_pr_abandon, cmd_pr_diff,
+        cmd_set_pr, cmd_pr_ready, cmd_pr_status, cmd_pr_nudge, cmd_pr_complete, cmd_pr_abandon, cmd_pr_reconcile_creation, cmd_pr_diff,
         cmd_pr_comment, cmd_pr_review,
     )
     from .status_cli import cmd_status
@@ -6000,8 +6012,9 @@ def _load_full_command_surface() -> None:
     from . import update_launch_cli
 
     from .session_observations_cli import cmd_session_attention, cmd_session_observations
-    from . import agenda_cli, handoff_head_observation, owner_observation_cli, worktree_data_cli
+    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, launch_seed_clear, owner_observation_cli, worktree_data_cli
     COMMAND_MAP = {
+        **dict.fromkeys(("dehydrate", "rehydrate", "hydration"), checkout_hydration_cli.cmd_hydration),
         "worktree-data-read": worktree_data_cli.cmd_worktree_data,
         "worktree-data-allocate": worktree_data_cli.cmd_worktree_data,
         "worktree-observations": owner_observation_cli.cmd_observations,
@@ -6022,13 +6035,14 @@ def _load_full_command_surface() -> None:
         "pr-create": cmd_create_pr,  # pr-* family alias (also rewritten pre-argparse)
         "attribution-audit": cmd_attribution_audit,
         "attribution-prepare": __import__(f"{__package__}.attribution_prepare_cli", fromlist=["cmd_attribution_prepare"]).cmd_attribution_prepare,
+        "identity-github": __import__(f"{__package__}.identity_github_cli", fromlist=["cmd_identity_github"]).cmd_identity_github,
         "identity-vault": __import__(f"{__package__}.identity_vault_cli", fromlist=["cmd_identity_vault"]).cmd_identity_vault,
         "set-pr": cmd_set_pr,
         "pr-ready": cmd_pr_ready,
         "pr-status": cmd_pr_status,
         "pr-nudge": cmd_pr_nudge,
         "pr-complete": cmd_pr_complete,
-        "pr-abandon": cmd_pr_abandon,
+        "pr-abandon": cmd_pr_abandon, "pr-reconcile-creation": cmd_pr_reconcile_creation,
         "pr-diff": cmd_pr_diff,
         "pr-comment": cmd_pr_comment,
         "pr-review": cmd_pr_review,
@@ -6051,6 +6065,7 @@ def _load_full_command_surface() -> None:
         "handoff-cutover-trigger": cmd_handoff_cutover_trigger,
         "embody": cmd_embody,
         "bridge-seed-settle": handoff_cli.cmd_bridge_seed_settle,
+        "launch-seed-clear": launch_seed_clear.clear_launch_seed,
         "copilot": cmd_copilot,
         "list": cmd_list,
         "claims": cmd_claims,
@@ -6059,6 +6074,7 @@ def _load_full_command_surface() -> None:
         "worktree-allocation": resource_producer_cli.cmd_worktree_allocation,
         "worktree-allocation-receive": resource_producer_cli.cmd_worktree_allocation_receive,
         "follow-ups": cmd_follow_ups,
+        "closeout-plan": __import__("agent_worktrees.closeout_plan_cli", fromlist=["cmd_closeout_plan"]).cmd_closeout_plan,
         "claimant-liveness": cmd_claimant_liveness,
         "codename-lookup": cmd_codename_lookup,
         "create": cmd_create,
@@ -6070,7 +6086,7 @@ def _load_full_command_surface() -> None:
         "reap-sessions": cmd_reap_sessions,
         "reap-shells": cmd_reap_shells, "sweep-finished-sessions": cmd_sweep_finished_sessions, "sweep-managed": cmd_sweep_managed,
         "reclaim": cmd_reclaim,
-        "remux": cmd_remux,
+        "remux": cmd_remux, "restore-mux": lambda a: __import__(f"{__package__}.reclaim_cli", fromlist=["cmd_restore_mux"]).cmd_restore_mux(a), "end-session": lambda a: __import__(f"{__package__}.session_end", fromlist=["cmd_end_session"]).cmd_end_session(a),
         "restart": cmd_restart,
         "sync": cmd_sync,
         "repair": cmd_repair,
@@ -6098,7 +6114,7 @@ def _load_full_command_surface() -> None:
         "launch-update": update_launch_cli.cmd_launch_update,
         "repair-stale-anchor": cmd_repair_stale_anchor,
         "stage-update": update_cli.cmd_stage_request,
-        "reconcile-marketplaces": cmd_reconcile_marketplaces,
+        "reconcile-marketplaces": cmd_reconcile_marketplaces, "deploy-lease": lambda a: __import__(f"{__package__}.deploy_lease", fromlist=["cmd_deploy_lease"]).cmd_deploy_lease(a), "refresh-promoted-overlays": lambda a: __import__(f"{__package__}.promoted_footprint_overlay", fromlist=["cmd_refresh_promoted_overlays"]).cmd_refresh_promoted_overlays(a),
         "reconcile-plugins": update_cli.cmd_reconcile_request,
         "uninstall-plugins": cmd_uninstall_plugins,
         "reconcile-binstubs": cmd_reconcile_binstubs,
@@ -6192,18 +6208,19 @@ def _print_boot_provenance() -> None:
 
     # 3. Plugin hook wired
     hook_found = False
-    plugins_root = home / ".copilot" / "installed-plugins"
+    plugins_root = cfg.copilot_home(fallback_home=home) / "installed-plugins"
     if plugins_root.is_dir():
         for hooks_json in plugins_root.rglob("hooks.json"):
             try:
                 data = json.loads(hooks_json.read_text(encoding="utf-8"))
                 hooks = data.get("hooks", {})
-                for hook_list in hooks.values():
-                    if not isinstance(hook_list, list):
-                        continue
-                    for hook in hook_list:
+                session_hooks = hooks.get("sessionStart", [])
+                if isinstance(session_hooks, list):
+                    for hook in session_hooks:
+                        if not isinstance(hook, dict):
+                            continue
                         cmd = (hook.get("powershell") or "") + (hook.get("bash") or "")
-                        if "bootstrap-check" in cmd:
+                        if "hook_client.py" in cmd or "write-session-guidance" in cmd:
                             hook_found = True
                             break
             except Exception:
@@ -6212,7 +6229,7 @@ def _print_boot_provenance() -> None:
         (
             "session-hook",
             hook_found,
-            "bootstrap-check wired in sessionStart"
+            "sessionStart hook wired"
             if hook_found
             else "sessionStart hook NOT FOUND",
         )
@@ -6324,12 +6341,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     if args_list and args_list[0] == "agent-worktrees":
         args_list = args_list[1:]
 
-    # Back-compat / family alias: `pr-create` is the pr-* family name for
-    # `create-pr` (Phase 4 of the pr-command-family effort). Rewrite it to the
-    # canonical verb before argparse so both spellings share one handler; the
-    # original `create-pr` stays fully live.
-    if args_list and args_list[0] == "pr-create":
-        args_list = ["create-pr", *args_list[1:]]
+    from . import cli_relearn
 
     # ── Resolve the active project + assumed CWD (git-like) ──────────────
     # Context is discovered from the current directory, or an explicit
@@ -6364,6 +6376,9 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             )
             return _route_to_sibling_plugin(_canon, _sib_project, args_list[1:])
 
+    args_list, _force_tty = cli_relearn.consume_force_tty(args_list)
+    args_list = cli_relearn.apply_migration_map(args_list)
+
     # --project has no effect on a machine-global verb (repos/accounts/picker/
     # --version/--help). Softly note a likely-mistaken explicit one (only when it
     # names an unregistered project) -- never bounce, and never require any
@@ -6383,19 +6398,19 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     except (OSError, ValueError, RuntimeError) as exc:
         return front_door_cli.project_resolution_failure(args_list, exc)
 
-    # No args → the binstub seam (Phase 6 / DQ7 / DQ8). A bare, no-args
-    # invocation is the human-facing path. The Manager now owns the transplanted
-    # production UX, so prefer it when healthy. The bundled Picker remains the
-    # rollback/fallback until the compatibility boundary is removed.
-    # Headless projects are never interactive, so they keep their CLI-only
-    # summary. Any args route programmatically to the CLI (below), never through
-    # this seam. A non-interactive invocation (no attached terminal) is checked
-    # ahead of both branches: opening the blocking Manager/Picker UI without a
-    # terminal to drive it risks a resident process nothing will ever close
-    # (copilot-extensions#2670) -- this takes priority over headless/Manager
-    # preference since it is a correctness guard, not a UX preference.
+    # No args -> human-facing Picker/Manager front door (guarded against
+    # headless/agent-session TUI hangs per #2670 and #16260).
     if not args_list:
-        return dispatch_bare_invocation(has_project)
+        return cli_relearn.run_bare_front_door(
+            has_project,
+            dispatch_bare_invocation,
+            force_tty=_force_tty,
+            is_noninteractive=_is_noninteractive_invocation,
+            is_headless=_is_headless_project,
+        )
+
+    if (_orch_rc := cli_relearn.dispatch_orchestration_verb(args_list)) is not None:
+        return _orch_rc
 
     # A project-requiring subcommand without any project context → balk
     # helpfully instead of raising a bare RuntimeError deep in load_config.
@@ -6407,33 +6422,17 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             return _dispatch_lazy("record", args_list)
         return cmd_help_unrouted(requested=args_list[0])
 
+    from . import pr_deprecation
+    pr_deprecation.maybe_warn(args_list)
+
     if args_list[0] == "pr-sweep":
         from .pr_sweep_cli import run_pr_sweep
         return run_pr_sweep(args_list[1:])
     # --version / -V → print version + build info + boot provenance
     if args_list[0] in ("--version", "-V"):
-        try:
-            from ._build_info import BUILD_INFO
-        except ImportError:
-            BUILD_INFO = {"version": "?.?.?", "commit": "unknown", "build_timestamp": "unknown"}
-        v = BUILD_INFO.get("runtime_version", BUILD_INFO.get("version", "?.?.?"))
-        c = BUILD_INFO.get("commit", "unknown")[:10]
-        ts = BUILD_INFO.get("build_timestamp", "unknown")
-        br = BUILD_INFO.get("branch", "unknown")
-        print(f"agent-worktrees {v}  commit {c}  branch {br}  built {ts}")
-        # Also show deploy manifest if available
-        manifest_path = cfg.install_dir() / "deploy-manifest.json"
-        if manifest_path.exists():
-            try:
-                m = json.loads(manifest_path.read_text())
-                dep_at = m.get("deployed_at", "?")
-                dirty = " (DIRTY)" if m.get("dirty") else ""
-                src = m.get("plugin_source", "?")
-                print(f"deployed {dep_at}{dirty}  source {src}")
-            except Exception:
-                pass
+        from .identity_read_entry import _run_version
 
-        # --version --source: extended boot provenance checks
+        _run_version()
         if len(args_list) > 1 and args_list[1] in ("--source", "--check"):
             _print_boot_provenance()
 
@@ -6469,9 +6468,12 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     # and the COMMAND_MAP fallback still need the cross-referencing cluster.
     # Explicit one-shot reads need no deferred lifecycle helpers.
     if args_list[0] == "pr-watch":
+        relearn_rc = cli_relearn.check_pr_watch_relearn(args_list[1:])
+        if relearn_rc is not None:
+            return relearn_rc
         from . import pr_cli
         if not (len(args_list) >= 4 and args_list[1] in ("snapshot", "status", "threads", "diff")
-                and "/" in args_list[2] and not args_list[2].startswith("-")) and args_list[1:2] not in (["inventory"], ["population"]):
+                and "/" in args_list[2] and not args_list[2].startswith("-")) and args_list[1:2] not in (["inventory"], ["population"], ["snapshot-batch"]):
             _ensure_cluster_loaded()
         try:
             return pr_cli.cmd_pr_watch_dispatch(args_list[1:])
@@ -6480,7 +6482,8 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             return 130
     if (
         args_list[0] not in {
-            "state-root", "coordination-readiness", "config-root", "knowledge", "refresh-guards",
+            "state-root", "coordination-readiness", "config-root", "knowledge",
+            "refresh-guards", "terminal", "lease",
         }
         and args_list[:2] not in (["repos", "list"], ["repos", "map"])
     ):
@@ -6664,6 +6667,8 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
         "fleet": ("list_views_cli", "run_fleet"),
         "reconcile": ("reconcile_cli", "run_reconcile"),
         "delegates": ("delegate_cli", "run_delegates"),
+        "startup-reconcile": ("startup_reconcile_cli", "run_startup_reconcile"),
+        "terminal": ("terminal_control_cli", "run_terminal_control"),
     }
     if args_list[0] in _manual_verb_modules:
         mod_name, func_name = _manual_verb_modules[args_list[0]]
@@ -6711,19 +6716,23 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     # non-existent namespaces (e.g. "worktrees") silently fall into
     # cmd_launch -> resolve, which may spawn an unwanted worktree.
     if not args_list[0].startswith("-"):
-        output.err(f"Unknown subcommand: {args_list[0]}")
-        output.err("Run 'agent-worktrees --help' for available commands.")
-        return 1
+        return cli_relearn.render_unknown_subcommand(
+            args_list[0], args_list[1:], list(_ALL_KNOWN_VERBS)
+        )
 
-    # Anything else (flags like --recovery, --no-update, or unknown) →
-    # default launch with passthrough
+    guarded_launch = cli_relearn.guard_agent_interactive_launch(
+        force_tty=_force_tty, passthrough_args=args_list
+    )
+    if guarded_launch is not None:
+        return guarded_launch
     return cmd_launch(args_list)
 
 
 def console_entry() -> None:
     """Compatibility entry retaining the root's late-bound main callable."""
+    from .consumer_telemetry import instrument
     from .current_roster_entry import run_legacy_console
-    run_legacy_console(main)
+    run_legacy_console(instrument(main))
 
 
 def __getattr__(name: str) -> Any:

@@ -48,6 +48,9 @@ class AccountFetchGrant:
     recipient: str
     host: str
     sources: tuple[AccountSourcePin, ...]
+    action: str = "get-github-token"
+    resource: str | None = None
+    tenant: str | None = None
 
     def __post_init__(self) -> None:
         if (type(self.sources) is not tuple or not 0 < len(self.sources) <= 32
@@ -55,17 +58,26 @@ class AccountFetchGrant:
                 or len({pin.controller for pin in self.sources}) != len(self.sources)):
             raise ValueError("invalid-account-fetch-grant")
         for pin in self.sources:
-            AccountSourceGrant(self.principal, **self.fields(pin))
+            AccountSourceGrant(
+                self.principal, **self.fields(pin),
+                resource=self.resource, tenant=self.tenant,
+            )
         self.key()
 
     def fields(self, pin: AccountSourcePin) -> dict[str, str]:
         return {
             "source": pin.source, "account": self.account, "recipient": self.recipient,
-            "host": self.host, "action": "get-github-token",
+            "host": self.host, "action": self.action,
         }
 
     def key(self) -> TokenKey:
         # These are request-selection dimensions, not asserted token scopes.
+        if self.action == "get-azure-token":
+            assert self.resource is not None and self.tenant is not None
+            return TokenKey(
+                "az-login", self.account, self.tenant, self.host, self.resource,
+                ("get-azure-token",), self.principal, self.binding,
+            )
         return TokenKey(
             "gh-auth", self.account, "not-applicable", self.host, self.host,
             ("get-github-token",), self.principal, self.binding,
@@ -107,14 +119,26 @@ class _ControllerProvider:
                 **fields, "fetch_contract": self.contract, "installationId": self.pin.installation,
                 "acquisition": "normal-fetch",
             }
+            if self.grant.action == "get-azure-token":
+                assert self.grant.resource is not None and self.grant.tenant is not None
+                expected["resource"] = self.grant.resource
+                expected["tenant"] = self.grant.tenant
             lease_keys = {
                 "lease_contract", "lease_id", "lease_issued_at",
                 "lease_expires_at", "lease_remaining_seconds",
             } if self.leased else set()
             if (type(value) is not dict
                     or set(value) != set(expected) | {"token", "token_expires_at"} | lease_keys
-                    or any(value[name] != item for name, item in expected.items())):
+                    or any(value[name] != item for name, item in expected.items())
+                    or type(value["token"]) is not str
+                    or not 0 < len(value["token"]) <= 16384
+                    or any(not 33 <= ord(char) < 127 for char in value["token"])):
                 raise ValueError
+            token_expires_at = value["token_expires_at"]
+            if self.grant.action == "get-azure-token":
+                if (type(token_expires_at) is not int
+                        or not time.time() < token_expires_at < 1e12):
+                    raise ValueError
             lease = None
             if self.leased:
                 if value["lease_contract"] != SOURCE_LEASE_CONTRACT:

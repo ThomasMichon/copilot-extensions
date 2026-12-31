@@ -1,5 +1,6 @@
 """Exercise production cleanup in a still-live PowerShell host."""
 
+from collections.abc import Callable
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ ENGINE = REPO / "libs" / "installer-engine"
 
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
 @pytest.mark.parametrize("state", ["absent", "loaded", "autoload", "negative-control"])
-def test_native_construction_cleanup_only_uses_loaded_functions(tmp_path, host, state):
+def test_native_construction_cleanup_only_uses_loaded_functions(tmp_path: Path, host: str, state: str) -> None:
     executable = shutil.which(host) if os.name == "nt" else None
     if executable is None:
         pytest.skip(f"native Windows {host} unavailable")
@@ -23,7 +24,7 @@ def test_native_construction_cleanup_only_uses_loaded_functions(tmp_path, host, 
     for name in (
         "agent-bridge", "agent-codespaces", "agent-dispatch", "agent-index",
         "agent-logger", "agent-pull-requests", "agent-ssh", "agent-vault",
-        "agent-worktrees", "budget-guidance",
+        "agent-worktrees",
     ):
         source = (REPO / "plugins" / name / "scripts" / "install.ps1").read_text(encoding="utf-8")
         matches = re.findall(
@@ -62,7 +63,7 @@ def test_native_construction_cleanup_only_uses_loaded_functions(tmp_path, host, 
     )
     result = subprocess.run(
         [executable, "-NoProfile", "-NonInteractive", "-File", str(runner)],
-        capture_output=True, text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True, text=True, timeout=15, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         env={
             **os.environ,
             "PSModulePath": str(modules) if state != "absent" else str(tmp_path / "empty"),
@@ -77,7 +78,7 @@ def test_native_construction_cleanup_only_uses_loaded_functions(tmp_path, host, 
         assert not (tmp_path / "autoload-marker").exists()
 
 
-def _purge_fixture(tmp_path):
+def _purge_fixture(tmp_path: Path) -> tuple[Path, Path]:
     root, outside = tmp_path / "runtime", tmp_path / "outside"
     (root / ".install-stage" / "owner").mkdir(parents=True)
     (root / ".install-stage" / "owner" / "running.ps1").write_text("active", encoding="utf-8")
@@ -92,7 +93,7 @@ def _purge_fixture(tmp_path):
     return root, outside
 
 
-def _purge_ps(tmp_path, host, root, body):
+def _purge_ps(tmp_path: Path, host: str, root: Path, body: str) -> subprocess.CompletedProcess[str]:
     executable = shutil.which(host)
     if os.name != "nt" or executable is None:
         pytest.skip(f"native Windows {host} unavailable")
@@ -106,13 +107,13 @@ def _purge_ps(tmp_path, host, root, body):
     return subprocess.run(
         [executable, "-NoProfile", "-NonInteractive", "-File", str(runner),
          str(ENGINE / "installer-engine.ps1"), str(root), str(tmp_path / "outside")],
-        capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True, text=True, timeout=30, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)},
     )
 
 
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
-def test_native_purge_keeps_lock_stage_and_junction_target(tmp_path, host):
+def test_native_purge_keeps_lock_stage_and_junction_target(tmp_path: Path, host: str) -> None:
     root, outside = _purge_fixture(tmp_path)
     result = _purge_ps(tmp_path, host, root, r"""
 New-Item -ItemType Junction -Path (Join-Path $Root 'versions\outside') -Target $Outside | Out-Null
@@ -143,7 +144,7 @@ try {
 
 
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
-def test_native_purge_reports_a_busy_runtime_file(tmp_path, host):
+def test_native_purge_reports_a_busy_runtime_file(tmp_path: Path, host: str) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_ps(tmp_path, host, root, r"""
 $busy = [IO.File]::Open((Join-Path $Root '.hidden-state'), 'Open', 'ReadWrite', 'None')
@@ -159,7 +160,7 @@ try {
 
 
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
-def test_native_purge_refuses_home_and_link_roots(tmp_path, host):
+def test_native_purge_refuses_home_and_link_roots(tmp_path: Path, host: str) -> None:
     root, outside = _purge_fixture(tmp_path)
     result = _purge_ps(tmp_path, host, root, r"""
 New-Item -ItemType Junction -Path (Join-Path (Split-Path $Root) 'linked-root') -Target $Outside | Out-Null
@@ -186,7 +187,7 @@ foreach ($unsafe in @($env:USERPROFILE, (Join-Path (Split-Path $Root) 'linked-ro
     assert (root / "versions" / "old" / "data").is_file()
 
 
-def _purge_bash(tmp_path, root, body):
+def _purge_bash(tmp_path: Path, root: Path, body: str) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash") if os.name != "nt" else None
     if bash is None:
         pytest.skip("native POSIX Bash required")
@@ -201,7 +202,7 @@ def _purge_bash(tmp_path, root, body):
 
 
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
-def test_native_selective_runtime_removal_preserves_state_and_is_idempotent(tmp_path, host):
+def test_native_selective_runtime_removal_preserves_state_and_is_idempotent(tmp_path: Path, host: str) -> None:
     root, outside = _purge_fixture(tmp_path)
     result = _purge_ps(tmp_path, host, root, r"""
 New-Item -ItemType Junction -Path (Join-Path $Root 'versions\outside') -Target $Outside | Out-Null
@@ -218,7 +219,7 @@ Remove-InstallRuntimeContent -InstallRoot $Root -EntryNames @('versions', '.venv
 
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
 @pytest.mark.parametrize("case", ["lower", "upper", "mixed"])
-def test_native_selective_removal_uses_filesystem_name_lookup(tmp_path, host, case):
+def test_native_selective_removal_uses_filesystem_name_lookup(tmp_path: Path, host: str, case: str) -> None:
     root, outside = _purge_fixture(tmp_path)
     spelling = {
         "lower": ("versions", ".venv", "deploy-manifest.json"),
@@ -248,7 +249,7 @@ Remove-InstallRuntimeContent -InstallRoot $Root -EntryNames @('versions', '.venv
 
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
 @pytest.mark.parametrize("selection", ["@()", "$null"])
-def test_native_empty_selection_never_becomes_a_purge(tmp_path, host, selection):
+def test_native_empty_selection_never_becomes_a_purge(tmp_path: Path, host: str, selection: str) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_ps(
         tmp_path, host, root,
@@ -262,7 +263,7 @@ def test_native_empty_selection_never_becomes_a_purge(tmp_path, host, selection)
 
 @pytest.mark.parametrize("host", ["powershell.exe", "pwsh"])
 @pytest.mark.parametrize("entry", ["../outside", "versions/old", ".", "..", ".install-stage", "versions*", ""])
-def test_native_selective_runtime_removal_validates_entire_list_first(tmp_path, host, entry):
+def test_native_selective_runtime_removal_validates_entire_list_first(tmp_path: Path, host: str, entry: str) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_ps(
         tmp_path, host, root,
@@ -274,7 +275,7 @@ def test_native_selective_runtime_removal_validates_entire_list_first(tmp_path, 
     assert (root / ".hidden-state").read_text() == "state"
 
 
-def test_posix_selective_runtime_removal_preserves_state_and_is_idempotent(tmp_path):
+def test_posix_selective_runtime_removal_preserves_state_and_is_idempotent(tmp_path: Path) -> None:
     root, outside = _purge_fixture(tmp_path)
     (root / "versions .venv").write_text("unselected operator content")
     result = _purge_bash(tmp_path, root, r"""
@@ -292,7 +293,7 @@ remove_install_runtime_content "$ROOT" versions .venv current-version
 
 
 @pytest.mark.parametrize("entry", ["../outside", "versions/old", ".", "..", ".install-stage", "versions*", ""])
-def test_posix_selective_runtime_removal_validates_entire_list_first(tmp_path, entry):
+def test_posix_selective_runtime_removal_validates_entire_list_first(tmp_path: Path, entry: str) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_bash(
         tmp_path, root, f"remove_install_runtime_content \"$ROOT\" versions '{entry}'",
@@ -303,7 +304,7 @@ def test_posix_selective_runtime_removal_validates_entire_list_first(tmp_path, e
     assert (root / ".hidden-state").read_text() == "state"
 
 
-def test_posix_purge_keeps_the_locked_inode_and_link_target(tmp_path):
+def test_posix_purge_keeps_the_locked_inode_and_link_target(tmp_path: Path) -> None:
     if shutil.which("flock") is None:
         pytest.skip("native flock unavailable")
     root, outside = _purge_fixture(tmp_path)
@@ -323,7 +324,7 @@ if flock -n 9; then echo 'purge replaced the held inode' >&2; exit 1; fi
     assert (outside / "sentinel").read_text(encoding="utf-8") == "outside"
 
 
-def test_posix_purge_keeps_the_live_pid_fallback(tmp_path):
+def test_posix_purge_keeps_the_live_pid_fallback(tmp_path: Path) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_bash(tmp_path, root, r"""
 rm "$ROOT/.install.lock.pid"
@@ -336,7 +337,7 @@ kill -0 "$$"
     assert (root / ".install.lock.pid").is_symlink()
 
 
-def test_posix_purge_propagates_removal_failure(tmp_path):
+def test_posix_purge_propagates_removal_failure(tmp_path: Path) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_bash(tmp_path, root, r"""
 rm() { return 23; }
@@ -349,7 +350,7 @@ echo 'unexpected-purge-success'
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["current", "negative-control"])
-def test_posix_purge_refuses_unreadable_root(tmp_path, monkeypatch, legacy):
+def test_posix_purge_refuses_unreadable_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
     check = (
         '    if [[ ! -r "$root" || ! -x "$root" ]]; then\n'
         "        printf '%s\\n' 'Runtime purge requires a readable and searchable install directory' >&2\n"
@@ -358,7 +359,7 @@ def test_posix_purge_refuses_unreadable_root(tmp_path, monkeypatch, legacy):
     )
     source = (ENGINE / "installer-engine.sh").read_text(encoding="utf-8")
     assert source.count(check) == 1
-    if os.name == "nt" or os.geteuid() == 0:
+    if sys.platform == "win32" or os.geteuid() == 0:
         pytest.skip("unprivileged native POSIX permission checks required")
     if shutil.which("flock") is None:
         pytest.skip("native flock unavailable")
@@ -387,7 +388,7 @@ echo 'unexpected-purge-success'
     assert (root / "versions" / "old" / "data").read_text(encoding="utf-8") == "runtime"
 
 
-def test_posix_purge_refuses_home_and_link_roots(tmp_path):
+def test_posix_purge_refuses_home_and_link_roots(tmp_path: Path) -> None:
     root, outside = _purge_fixture(tmp_path)
     result = _purge_bash(tmp_path, root, r"""
 ln -s "$OUTSIDE" "$OUTSIDE-link"
@@ -400,7 +401,7 @@ done
     assert (outside / "sentinel").read_text(encoding="utf-8") == "outside"
 
 
-def test_posix_purge_uses_the_physical_directory_holding_the_lock(tmp_path):
+def test_posix_purge_uses_the_physical_directory_holding_the_lock(tmp_path: Path) -> None:
     if shutil.which("flock") is None:
         pytest.skip("native flock unavailable")
     root, outside = _purge_fixture(tmp_path)
@@ -424,7 +425,7 @@ test "$(cat "$ROOT/runtime/sentinel")" = unrelated
     assert sorted(path.name for path in (outside / "runtime").iterdir()) == [".install.lock"]
 
 
-def test_posix_purge_preserves_trailing_newlines_in_the_root(tmp_path):
+def test_posix_purge_preserves_trailing_newlines_in_the_root(tmp_path: Path) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_bash(tmp_path, root, r"""
 requested="$ROOT"$'\n\n'
@@ -441,7 +442,7 @@ test -f "$ROOT/versions/old/data"
     assert sorted(path.name for path in root.with_name(root.name + "\n\n").iterdir()) == [".install.lock"]
 
 
-def test_posix_purge_preserves_trailing_newlines_in_home(tmp_path):
+def test_posix_purge_preserves_trailing_newlines_in_home(tmp_path: Path) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_bash(tmp_path, root, r"""
 HOME="$ROOT"$'\n\n'
@@ -457,7 +458,7 @@ test "$(cat "$HOME/sentinel")" = home
     assert root.with_name(root.name + "\n\n").joinpath("sentinel").read_text(encoding="utf-8") == "home"
 
 
-def test_posix_purge_ignores_cdpath_for_relative_roots(tmp_path):
+def test_posix_purge_ignores_cdpath_for_relative_roots(tmp_path: Path) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _purge_bash(tmp_path, root, r"""
 cd "$ROOT/.."
@@ -480,7 +481,9 @@ if remove_install_runtime_content "$HOME"; then exit 1; fi
     test_posix_purge_preserves_trailing_newlines_in_home,
     test_posix_purge_ignores_cdpath_for_relative_roots,
 ], ids=lambda regression: regression.__name__)
-def test_posix_purge_path_resolution_negative_controls(tmp_path, monkeypatch, regression):
+def test_posix_purge_path_resolution_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, regression: Callable[[Path], None],
+) -> None:
     source = (ENGINE / "installer-engine.sh").read_text(encoding="utf-8")
     for variable, argument, indent in (("root", "$root", 4), ("home", "$HOME", 8)):
         fixed = (
@@ -501,7 +504,7 @@ def test_posix_purge_path_resolution_negative_controls(tmp_path, monkeypatch, re
         regression(tmp_path / "probe")
 
 
-def test_posix_powershell_purge_compares_physical_home_identity(tmp_path):
+def test_posix_powershell_purge_compares_physical_home_identity(tmp_path: Path) -> None:
     if os.name == "nt" or (pwsh := shutil.which("pwsh")) is None:
         pytest.skip("native POSIX PowerShell required")
     root, _ = _purge_fixture(tmp_path)
@@ -552,7 +555,7 @@ Write-PurgeFixturePhase 'runtime-purge-finished'
             env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)},
         )
     except subprocess.TimeoutExpired as error:
-        phase_output = error.stderr or b""
+        phase_output: str | bytes = error.stderr or b""
         if isinstance(phase_output, bytes):
             phase_output = phase_output.decode("utf-8", errors="replace")
         print(
@@ -600,7 +603,7 @@ def test_posix_purge_timeout_retains_native_phase_output_and_original_exception(
     assert "purge-fixture: identity-started" in diagnostics
 
 
-def _uninstall_ps(tmp_path, name, *, preview=False, hold=False):
+def _uninstall_ps(tmp_path: Path, name: str, *, preview: bool = False, hold: bool = False) -> subprocess.CompletedProcess[str]:
     executable = shutil.which("pwsh") if os.name == "nt" else None
     if executable is None:
         pytest.skip("native Windows PowerShell required")
@@ -630,7 +633,7 @@ def _uninstall_ps(tmp_path, name, *, preview=False, hold=False):
         [executable, "-NoProfile", "-NonInteractive", "-File", str(runner),
          str(REPO / "plugins" / name / "scripts" / "install.ps1"),
          str(root), name, str(int(preview)), str(int(hold))],
-        capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True, text=True, timeout=30, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         env={
             **{key: value for key, value in os.environ.items()
                if not key.startswith("COPILOT_PLUGIN_") and key != "COPILOT_EXTENSIONS_CONTEXT"},
@@ -642,7 +645,7 @@ def _uninstall_ps(tmp_path, name, *, preview=False, hold=False):
 
 
 @pytest.mark.parametrize("name", ["agent-vault", "agent-ssh", "agent-pull-requests"])
-def test_actual_uninstall_preserves_coordination_and_removes_runtime(tmp_path, name):
+def test_actual_uninstall_preserves_coordination_and_removes_runtime(tmp_path: Path, name: str) -> None:
     root, outside = _purge_fixture(tmp_path)
     result = _uninstall_ps(tmp_path, name)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -653,7 +656,7 @@ def test_actual_uninstall_preserves_coordination_and_removes_runtime(tmp_path, n
 
 
 @pytest.mark.parametrize("name", ["agent-vault", "agent-ssh"])
-def test_actual_uninstall_refuses_the_existing_install_lock(tmp_path, name):
+def test_actual_uninstall_refuses_the_existing_install_lock(tmp_path: Path, name: str) -> None:
     root, _ = _purge_fixture(tmp_path)
     result = _uninstall_ps(tmp_path, name, hold=True)
     assert result.returncode != 0, result.stdout + result.stderr
@@ -662,7 +665,7 @@ def test_actual_uninstall_refuses_the_existing_install_lock(tmp_path, name):
 
 
 @pytest.mark.parametrize("name", ["agent-vault", "agent-ssh"])
-def test_actual_uninstall_preview_does_not_create_a_runtime(tmp_path, name):
+def test_actual_uninstall_preview_does_not_create_a_runtime(tmp_path: Path, name: str) -> None:
     result = _uninstall_ps(tmp_path, name, preview=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "dry run" in result.stdout
@@ -671,7 +674,7 @@ def test_actual_uninstall_preview_does_not_create_a_runtime(tmp_path, name):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows FileShare.None contract")
-def test_failed_construction_cleanup_releases_lock_in_same_powershell_host(tmp_path):
+def test_failed_construction_cleanup_releases_lock_in_same_powershell_host(tmp_path: Path) -> None:
     source = (
         Path(__file__).resolve().parents[1] / "plugins" / "agent-pull-requests"
         / "scripts" / "install.ps1"
@@ -696,9 +699,11 @@ def test_failed_construction_cleanup_releases_lock_in_same_powershell_host(tmp_p
         "Exit-InstallLock\n"
         "Write-Output 'same-host-lock-reacquired'\n"
     )
+    shell = shutil.which("powershell.exe")
+    assert shell
     result = subprocess.run(
-        [shutil.which("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+        [shell, "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, timeout=15, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == "same-host-lock-reacquired"

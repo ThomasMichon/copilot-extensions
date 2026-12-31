@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 from . import reclaim, sessions
 
@@ -170,7 +171,7 @@ def remux_bare_copilot(
     worktree_path: str | None = None,
     force_sudo: bool | None = None,
     verify_timeout: float = 6.0,
-) -> dict:
+) -> dict[str, Any]:
     """Reparent the bare Copilot bound to a worktree/session into its mux pane.
 
     Resolves the exact **bare** (``homing == "bare"``) Copilot bound to the
@@ -188,7 +189,7 @@ def remux_bare_copilot(
     ``ok`` is ``False`` with a human ``reason`` on any guard failure (wrong
     platform, reptyr missing, no bare target, mux/reptyr error). Never raises.
     """
-    def _fail(reason: str, **extra) -> dict:
+    def _fail(reason: str, **extra: Any) -> dict[str, Any]:
         return {"ok": False, "reason": reason, "worktree_id": worktree_id,
                 "session_id": session_id, "pid": None, "session": None,
                 "pane": None, "used_sudo": False, "verified": False, **extra}
@@ -251,7 +252,8 @@ def remux_bare_copilot(
     # setup-script wrapper) while keeping the identity-clean `env -u` prefix.
     no_wrapper = "/nonexistent-remux-no-wrapper"
     session_name = sessions.mux_session_name(wt_id)
-    if sessions.has_mux_session(wt_id):
+    created_session = not sessions.has_mux_session(wt_id)
+    if not created_session:
         argv = sessions.build_mux_new_window_argv(
             wt_id, work_dir, pane_cmd, pane_env or None,
             mux="tmux", pane_wrapper=no_wrapper)
@@ -270,6 +272,10 @@ def remux_bare_copilot(
             f"tmux rejected the reptyr pane: {r.stderr.strip() or r.returncode}",
             pid=pid, worktree_id=wt_id)
     pane = r.stdout.strip() or None
+    if created_session:
+        from . import mux_session_options
+
+        mux_session_options.apply_mux_session_options(session_name, mux="tmux")
 
     # Verify: poll until the process's controlling tty is a tmux pane (reptyr
     # has completed the hand-over) or the window closes.

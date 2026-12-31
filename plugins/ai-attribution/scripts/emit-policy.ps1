@@ -540,6 +540,33 @@ function Read-OperatorConfig(
     Read-PolicyConfig (Join-Path $ResolvedDirectory $RelativePath) 'operator'
 }
 
+# Leaf-only presence: a file, or a link (even a dangling one) at the path.
+function Test-ConfigPresent([string] $Path) {
+    if (Test-Path -LiteralPath $Path) { return $true }
+    try {
+        $Attributes = [int](New-Object IO.FileInfo $Path).Attributes
+        if ($Attributes -eq -1) { return $false }
+        return ($Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0
+    } catch {
+        return $false
+    }
+}
+
+# The repository config lives under .copilot-extensions/; the retired
+# .github/ location is still read, with a deprecation diagnostic, only when the
+# canonical file is absent. A present but unsafe canonical file never falls
+# back to the legacy one.
+function Read-RepoConfig {
+    $Canonical = Join-Path $script:RepoRoot '.copilot-extensions/ai-attribution/config.conf'
+    $Legacy = Join-Path $script:RepoRoot '.github/ai-attribution.conf'
+    if (Test-ConfigPresent $Canonical) {
+        Read-PolicyConfig $Canonical 'repo'
+    } elseif (Test-ConfigPresent $Legacy) {
+        Write-Diagnostic 'deprecated .github/ai-attribution.conf; move it to .copilot-extensions/ai-attribution/config.conf'
+        Read-PolicyConfig $Legacy 'repo'
+    }
+}
+
 function Invoke-Policy {
     try {
         if ($PSScriptRoot) {
@@ -617,7 +644,7 @@ function Invoke-Policy {
         Read-CustomInstructionConfigs
     }
 
-    Read-PolicyConfig (Join-Path $script:RepoRoot '.github/ai-attribution.conf') 'repo'
+    Read-RepoConfig
 
     $Kernel = "[owner: ai-attribution@$script:PluginVersion] Before publishing, determine the audience of this specific contribution and the repository's host. "
 
@@ -629,7 +656,7 @@ function Invoke-Policy {
     } else {
         $Kernel += "Disclosure turns on who this specific contribution addresses, not on who owns the repository: a self-authored PR/issue with no other party's content or participation yet, or an inline reply to an automated review bot's own comment thread (not a PR-level review/verdict), may omit disclosure; everything else -- a comment, reply, review, or verdict on a PR, issue, or thread another party authored or participates in, including one that also engages with bot findings -- requires a prominent one-line italicized AI-assistance disclosure at the top, in every repository, public or private, including one the operator owns. "
     }
-    $Kernel += 'Every public artifact must remain persona-neutral, use first-person singular and target-repo conventions, and be scrubbed of private/internal identifiers, credentials, paths, hosts, accounts, record IDs, and private rationale; use generic placeholders. Audit the live published surface after publication. '
+    $Kernel += 'Every public artifact must remain persona-neutral, use first-person singular and target-repo conventions, and be scrubbed of private/internal identifiers, credentials, paths, hosts, accounts, private record IDs, and private rationale. Legacy worktree IDs with machine names stay private; an approved public codename with its allocation suffix may equal the stored worktree ID. Audit the live published surface after publication. '
 
     if (-not $Account) {
         $Kernel += 'Ownership for the session-start repository is unresolved; treat any contribution there as addressing another party until verified otherwise. '

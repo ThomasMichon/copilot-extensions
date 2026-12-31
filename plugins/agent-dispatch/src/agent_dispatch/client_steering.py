@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import time
 import uuid
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from .client_transport import default_idempotent_retries
+from .client_transport import ConnectRetryClient, default_idempotent_retries
 from .client_errors import DispatchError, DispatchUpgradeRequired
 from .client_steering_requests import PreparedSteeringClientMixin
 from .steering import steer_request_fingerprint, steer_wake_message
@@ -25,20 +26,31 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
     Relies on ``self._unwrap`` and ``self._http`` from the composing class.
     """
 
-    def set_card(self, task_id: str, worker_id: str, *, card: dict) -> dict:
+    if TYPE_CHECKING:
+        _http: ConnectRetryClient
+
+        def _unwrap(self, resp: httpx.Response) -> Any: ...
+        def health(
+            self, repo: str | None = None, *, timeout: float | None = None,
+        ) -> dict[str, Any]: ...
+
+    def set_card(self, task_id: str, worker_id: str, *, card: dict[str, Any]) -> dict[str, Any]:
         """Attach a card to a held task (awaiting-steer if it carries a form)."""
-        return self._unwrap(
-            self._http.post(
-                f"/tasks/{task_id}/card",
-                json={"worker_id": worker_id, "card": card},
-            )
+        return cast(
+            dict[str, Any],
+            self._unwrap(
+                self._http.post(
+                    f"/tasks/{task_id}/card",
+                    json={"worker_id": worker_id, "card": card},
+                )
+            ),
         )
 
     def save_card_draft(
-        self, task_id: str, *, fields: dict, expected_revision: str | None = None,
+        self, task_id: str, *, fields: dict[str, Any], expected_revision: str | None = None,
         expected_draft_revision: str | None = None,
         expected_queue_id: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Persist an operator's not-yet-submitted draft answer. Never touches
         ``awaiting_steer``/status -- the task stays blocked exactly as before,
         durably visible from any surface/machine via ``get``/``card show``."""
@@ -47,30 +59,36 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
                 task_id, fields, expected_revision, expected_draft_revision,
                 clear=False, expected_queue_id=expected_queue_id,
             )
-        return self._unwrap(
-            self._http.post(
-                f"/tasks/{task_id}/card-draft",
-                json={"fields": fields},
-            )
+        return cast(
+            dict[str, Any],
+            self._unwrap(
+                self._http.post(
+                    f"/tasks/{task_id}/card-draft",
+                    json={"fields": fields},
+                )
+            ),
         )
 
     def clear_card_draft(
         self, task_id: str, *, expected_revision: str | None = None,
         expected_draft_revision: str | None = None,
         expected_queue_id: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Clear a task's saved draft. Never touches ``awaiting_steer``/status."""
         if any(v is not None for v in (expected_revision, expected_draft_revision, expected_queue_id)):
             return self._guarded_card_draft(
                 task_id, {}, expected_revision, expected_draft_revision,
                 clear=True, expected_queue_id=expected_queue_id,
             )
-        return self._unwrap(self._http.delete(f"/tasks/{task_id}/card-draft"))
+        return cast(
+            dict[str, Any],
+            self._unwrap(self._http.delete(f"/tasks/{task_id}/card-draft")),
+        )
 
     def _guarded_card_draft(
-        self, task_id: str, fields: dict, expected_revision: str | None,
+        self, task_id: str, fields: dict[str, Any], expected_revision: str | None,
         expected_draft_revision: str | None, *, clear: bool, expected_queue_id: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if not expected_revision or not expected_draft_revision:
             raise ValueError("both expected card and draft revisions are required")
         health = self.health()
@@ -143,15 +161,15 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         self,
         task_id: str,
         *,
-        fields: dict,
+        fields: dict[str, Any],
         sender: str | None = None,
         wake: bool = True,
         message: str | None = None,
         expected_status: str | None = None,
         expected_revision: str | None = None,
         idempotency_key: str | None = None,
-        expected_scope: dict | None = None,
-    ) -> dict:
+        expected_scope: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Submit an answer and ask the coordinator to resume the task owner.
 
         Generates (or reuses a caller-supplied) ``idempotency_key`` and
@@ -225,7 +243,7 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
                         raise DispatchError(
                             502, f"no verifiable steering acceptance for request {key!r}; inspect its receipt",
                         )
-                return result
+                return cast(dict[str, Any], result)
             except DispatchError as exc:
                 if guarded and exc.status_code in (404, 405) and exc.detail in (
                     "Not Found", "Method Not Allowed",
@@ -233,17 +251,22 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
                     raise DispatchUpgradeRequired("coordinator lacks guarded steering acceptance") from exc
                 raise
             except httpx.TimeoutException:
-                if attempt == attempts - 1:
+                rem_fn = getattr(self._http, "remaining_deadline", None)
+                rem = rem_fn() if callable(rem_fn) else None
+                if attempt == attempts - 1 or (rem is not None and rem <= delay):
                     raise
                 if not checked_capability:
                     checked_capability = True
                     if not self._coordinator_supports_steer_idempotency_key():
                         raise
+                rem = rem_fn() if callable(rem_fn) else None
+                if rem is not None and rem <= delay:
+                    raise
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _require_steering_acceptance(self) -> dict:
+    def _require_steering_acceptance(self) -> dict[str, Any]:
         health = self.health()
         version = health.get("steering_acceptance")
         if type(version) is not int or version < 1:
@@ -251,7 +274,7 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         return health
 
     @staticmethod
-    def _steer_acceptance(receipt: object, task_id: str, request_id: str) -> dict:
+    def _steer_acceptance(receipt: object, task_id: str, request_id: str) -> dict[str, Any]:
         accepted = receipt.get("acceptance") if isinstance(receipt, dict) else None
         wake = receipt.get("wake") if isinstance(receipt, dict) else None
         if not isinstance(accepted, dict) or (
@@ -269,8 +292,8 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         return accepted
 
     def steer_receipt(
-        self, task_id: str, request_id: str, *, expected_scope: dict | None = None,
-    ) -> dict:
+        self, task_id: str, request_id: str, *, expected_scope: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Inspect this exact request's acceptance, consumption and original wake."""
         health = self._require_steering_acceptance()
         path = f"/tasks/{task_id}/steer-receipt"
@@ -288,24 +311,30 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
         ):
             raise DispatchError(502, "no verifiable steering receipt scope")
         self._steer_acceptance(receipt, task_id, request_id)
-        return receipt
+        return cast(dict[str, Any], receipt)
 
     def steer_take(
         self, task_id: str, worker_id: str, *, all_pending: bool = False
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Consume the next pending steer (returns ``{task_id, steer}``; steer is
         the payload dict or ``None`` when the inbox is empty). With
         ``all_pending``, drains the inbox and returns ``{task_id, steers}``."""
-        return self._unwrap(
-            self._http.post(
-                f"/tasks/{task_id}/steer/take",
-                json={
-                    "worker_id": worker_id,
-                    "all_pending": all_pending,
-                },
-            )
+        return cast(
+            dict[str, Any],
+            self._unwrap(
+                self._http.post(
+                    f"/tasks/{task_id}/steer/take",
+                    json={
+                        "worker_id": worker_id,
+                        "all_pending": all_pending,
+                    },
+                )
+            ),
         )
 
-    def steer_log(self, task_id: str) -> list[dict]:
+    def steer_log(self, task_id: str) -> list[dict[str, Any]]:
         """The full steer inbox for a task (oldest first)."""
-        return self._unwrap(self._http.get(f"/tasks/{task_id}/steer-log"))
+        return cast(
+            list[dict[str, Any]],
+            self._unwrap(self._http.get(f"/tasks/{task_id}/steer-log")),
+        )

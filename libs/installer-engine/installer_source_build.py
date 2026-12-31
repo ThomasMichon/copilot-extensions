@@ -8,11 +8,12 @@ ordinary isolated-build path.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import ast
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -121,15 +122,9 @@ def _package_roots(plugin: Path, *, closed_wheels: bool = False) -> tuple[Path, 
     return tuple(sorted(roots))
 
 
-def _construction_hash(files: tuple[Path, ...], extras: tuple[str, ...],
-    local_packages: tuple[str, ...] | None = None,
-    *, on_progress: Callable[[], None] | None = None,
-    file_hashes: dict[Path, str] | None = None    ) -> str:
-
-    progress: _ProgressOptions = {"on_progress": on_progress} if on_progress is not None else {}
-    source_hash = runtime.fingerprint_source(
-        files, file_hashes=file_hashes, **progress,
-    )
+def _profile_hash(
+    source_hash: str, extras: tuple[str, ...], local_packages: tuple[str, ...] | None = None,
+) -> str:
     if not extras and local_packages is None:
         return source_hash
     profile: dict[str, object] = {"source_hash": source_hash, "extras": extras}
@@ -139,6 +134,15 @@ def _construction_hash(files: tuple[Path, ...], extras: tuple[str, ...],
         "schema": "installer-engine.dependency-profile", "version": 1,
         **profile,
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _construction_hash(files: tuple[Path, ...], extras: tuple[str, ...],
+    local_packages: tuple[str, ...] | None = None,
+    *, on_progress: Callable[[], None] | None = None,
+    file_hashes: dict[Path, str] | None = None    ) -> str:
+
+    progress: _ProgressOptions = {"on_progress": on_progress} if on_progress is not None else {}
+    return _profile_hash(runtime.fingerprint_source(files, file_hashes=file_hashes, **progress), extras, local_packages)
 
 
 def _wheel_construction_hash(source_hash: str, wheels: WheelInstallInputs | WheelReuseInputs | None) -> str:
@@ -213,6 +217,53 @@ def check_dev_owner(runtime: ModuleType, root: Path, owner: str) -> None:
             raise RuntimeError("Development construction requires this owner's explicit dev claim")
 
 
+def _package_name(root: Path) -> str:
+    name = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["name"]
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def frozen_procutil(inputs: FrozenInputs) -> ModuleType:
+    for root in inputs.packages:
+        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        if data["project"]["name"] == "agent-procutil":
+            return _load_procutil(root / "src" / "agent_procutil" / "__init__.py")
+    raise ValueError("Runtime inputs do not declare the canonical agent-procutil dependency")
+
+
+def _load_procutil(path: Path) -> ModuleType:
+    namespace = "_installer_procutil_" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+    spec = importlib.util.spec_from_file_location(namespace, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load frozen installer process ownership: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        for name in tuple(sys.modules):
+            if name == namespace or name.startswith(namespace + "."):
+                sys.modules.pop(name, None)
+        raise
+    return module
+
+
+@contextmanager
+def retained_inputs(
+    inputs: FrozenInputs, uv: Path, python: Path, *, refresh: bool,
+    timeout: float, engine: ModuleType,
+) -> Iterator[FrozenInputs]:
+    with ExitStack() as owner:
+        with engine._source_phase("retention", timeout, {}) as progress:
+            def completed() -> None:
+                engine._source_deadline(progress)
+                progress.renew()
+
+            frozen = owner.enter_context(engine._retained_input_graph(
+                inputs, uv, python, refresh=refresh, on_progress=completed,
+            ))
+        yield frozen
+
+
 @contextmanager
 def retained_input_graph(
     inputs: FrozenInputs, uv: Path, python: Path, *, refresh: bool,
@@ -231,13 +282,7 @@ def retained_input_graph(
                 **({"closed_wheel_source": True} if inputs.closed_wheel_source else {}),
             )
             if engine._wheel_construction_hash(
-                engine._construction_hash(
-                    engine._source_input_files(
-                        frozen.packages, closed_wheel_source=inputs.closed_wheel_source,
-                        on_progress=on_progress,
-                    ), inputs.extras,
-                    inputs.local_packages, on_progress=on_progress,
-                ),
+                _profile_hash(frozen.payload_hash, inputs.extras, inputs.local_packages),
                 inputs.wheel_inputs,
             ) != inputs.payload_hash:
                 raise RuntimeError("Runtime source changed before closed wheel construction")
@@ -260,9 +305,14 @@ def retained_input_graph(
                 )
         return
     files = engine._source_files(inputs.packages, on_progress=on_progress)
-    environment = dict(os.environ)
-    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
-        environment.pop(name, None)
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UV_NO_CACHE", "UV_LINK_MODE")
+    }
+    environment["UV_NO_CACHE"] = "0"
+    from installer_engine_health import clamp_same_volume_uv_cache, resolve_uv_working_directory
+    retention_cwd = resolve_uv_working_directory(inputs.plugin.resolve(), environment)
+    environment = clamp_same_volume_uv_cache(environment, python, cwd=retention_cwd)
     selected = engine._installed_packages(inputs)
     with engine.retain_uv_install(
         str(Path(engine._select_uv_executable(str(Path.cwd() / uv))).resolve(strict=True)),
@@ -413,14 +463,15 @@ def _source_progress(deadline: float | _SourceProgress) -> None:
 
 
 def _digest_file(
-    path: Path, limit: int, deadline: float | _SourceProgress, *, before: os.stat_result | None = None,
+    path: Path, limit: int, deadline: float | _SourceProgress, *,
+    before: os.stat_result | None = None, allow_hardlinks: bool = False,
 ) -> str:
     if before is None:
-        before = _ordinary(path)
+        before = _ordinary(path, allow_hardlinks=allow_hardlinks)
     with _open(path) as stream:
-        opened = _unchanged(path, before, stream)
+        opened = _unchanged(path, before, stream, allow_hardlinks=allow_hardlinks)
         digest, _size = _digest(stream, limit, _source_deadline(deadline))
-        _unchanged(path, before, stream, opened=opened)
+        _unchanged(path, before, stream, opened=opened, allow_hardlinks=allow_hardlinks)
     return digest
 
 
@@ -478,7 +529,7 @@ def _tree(
                 not installed and _ignored_source(relative, excluded)
             ):
                 continue
-            info = _ordinary(path)
+            info = _ordinary(path, allow_hardlinks=installed)
             if len(files) >= _MAX_SOURCE_FILES or info.st_size > _MAX_SOURCE_BYTES - total:
                 raise WheelError("source wheel input tree exceeds its byte or file budget")
             files.append((path, relative, info))
@@ -490,7 +541,7 @@ def _tree(
         digest = (
             _manifest_digest(path, info.st_size, deadline, before=info)
             if not installed and relative == Path("pyproject.toml")
-            else _digest_file(path, info.st_size, deadline, before=info)
+            else _digest_file(path, info.st_size, deadline, before=info, allow_hardlinks=installed)
         )
         return relative.as_posix(), (digest, stat.S_IMODE(info.st_mode))
 
@@ -528,10 +579,14 @@ def _eligibility(inputs: FrozenInputs) -> tuple[list[dict[str, Any]], str | None
     if any(
         name.upper().startswith(("UV_BUILD_", "UV_NO_BUILD", "UV_NO_BINARY", "UV_CONFIG_SETTINGS"))
         or name.upper() in {
-            "UV_CONSTRAINT", "UV_OVERRIDE", "UV_REQUIREMENT", "UV_NO_CACHE",
+            "UV_CONSTRAINT", "UV_OVERRIDE", "UV_REQUIREMENT",
             "UV_REFRESH", "UV_REFRESH_PACKAGE", "UV_REINSTALL", "UV_REINSTALL_PACKAGE",
         }
-        for name in environment
+        or (
+            name.upper() == "UV_NO_CACHE"
+            and value.strip().lower() not in ("", "0", "false", "no", "off")
+        )
+        for name, value in environment.items()
     ):
         return [], "custom-build-environment"
     config = tomllib.loads(Path(environment["UV_CONFIG_FILE"]).read_text(encoding="utf-8"))
@@ -763,10 +818,21 @@ def retained_source_wheels(
                 environment=transaction.environment, cwd=transaction.cwd,
             )
             python = tooling / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            from installer_engine_health import clamp_same_volume_uv_cache
+            tools_env = {
+                k: v for k, v in transaction.environment.items()
+                if k.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+            } | {"UV_NO_CACHE": "0"}
+            tools_cwd = str(transaction.cwd) if transaction.cwd is not None else None
+            tools_env = clamp_same_volume_uv_cache(tools_env, python, fallback_cache=cache, cwd=tools_cwd)
+            if "UV_CACHE_DIR" not in tools_env:
+                tools_env = clamp_same_volume_uv_cache(
+                    tools_env, python, fallback_cache=workspace / "uv-cache", cwd=tools_cwd,
+                )
             with retain_uv_install(
-                str(uv), ["--python", str(python), "--only-binary", ":all:", "--link-mode", "copy",
+                str(uv), ["--python", str(python), "--only-binary", ":all:", "--link-mode", "hardlink",
                           *requirements, *cutoffs],
-                env=transaction.environment, cwd=transaction.cwd, deadline=_source_deadline(progress),
+                env=tools_env, cwd=transaction.cwd, deadline=_source_deadline(progress),
             ) as admitted:
                 run(list(admitted.argv), environment=admitted.environment, cwd=admitted.cwd)
             observed = run(

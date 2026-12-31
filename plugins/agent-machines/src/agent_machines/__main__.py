@@ -33,6 +33,7 @@ from typing import Any, cast
 from . import cli_fleet_update
 from . import cli_git_config
 from . import cli_copilot
+from . import cli_maintenance
 from . import discover as _discover
 from . import identity as _identity
 from . import killswitch_cli
@@ -74,12 +75,7 @@ def _collect_native_reconcile_packages(
 ) -> tuple[list[RequirementPackage], str]:
     """Select the package scope shared by plan, validate, and restore."""
     if getattr(args, "all_projects", False):
-        packages = (
-            _collect_all_packages(machine, accepted_machines)
-            if accepted_machines is not None
-            else _collect_all_packages(machine)
-        )
-        return packages, "all-projects"
+        return _collect_all_packages(machine, accepted_machines), "all-projects"
     selector = getattr(args, "repo", None)
     if selector:
         candidate = _discover.resolve_registered_repo(selector)
@@ -99,7 +95,10 @@ def _collect_native_reconcile_packages(
             except _layout.NotGitRepositoryError as exc:
                 raise ManifestError(f"repo path {selector!r} is not a Git repository") from exc
     else:
-        repo_name, repo_path, repo_anchor = _layout.resolve_cwd_repo()
+        try:
+            repo_name, repo_path, repo_anchor = _layout.resolve_cwd_repo()
+        except _layout.NotGitRepositoryError:
+            return _collect_all_packages(machine, accepted_machines), "all-projects"
         project_repos = _discover.project_scope_repos(
             repo_name,
             repo_path,
@@ -147,11 +146,12 @@ def _collect_reconcile_packages(
     from .configuration import prepare_defaults
 
     packages, scope = _collect_native_reconcile_packages(args, machine, accepted_machines)
-    prepare = cast(
-        Callable[[list[RequirementPackage], str, tuple[str, ...] | None], list[RequirementPackage]],
-        prepare_defaults,
+    selector = getattr(args, "repo", None)
+    repo_root = (
+        (_discover.resolve_registered_repo(selector) or (None, Path(selector).expanduser()))[1]
+        if selector and scope.startswith("repo:") else None
     )
-    return prepare(packages, machine, accepted_machines), scope
+    return prepare_defaults(packages, machine, accepted_machines, repository_root=repo_root), scope
 
 
 def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIdentity:
@@ -172,7 +172,8 @@ def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIden
         topology_repos.extend(candidate.path for candidate in _discover.candidate_repos())
         try:
             topology_repos.append(_layout.resolve_cwd_repo()[2])
-        except _layout.NotGitRepositoryError:
+        except (_layout.NotGitRepositoryError, _layout.GitProbeError):
+            # CWD topology is optional; package scope is resolved separately.
             pass
     return _identity.resolve_machine(
         getattr(args, "machine", None),
@@ -229,6 +230,8 @@ def _cmd_discover(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    from . import storage_advice as _storage_advice
+
     identity = _resolve_machine_identity(args)
     machine = identity.canonical
     reports = _layout.inspect_layouts(
@@ -236,6 +239,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         repo=args.repo,
         accepted_machines=identity.accepted,
     )
+    storage_advisories = _storage_advice.inspect_windows_storage()
     ok = all(report.ok for report in reports)
     if args.json:
         print(
@@ -247,6 +251,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                     "machine_identity_warnings": list(identity.warnings),
                     "ok": ok,
                     "repos": [report.to_dict() for report in reports],
+                    "storage_advisories": storage_advisories,
                 },
                 indent=2,
             )
@@ -256,6 +261,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"doctor for {machine}")
     for warning in identity.warnings:
         print(f"  [advisory] machine-topology: {warning}")
+    for advisory in storage_advisories:
+        print(f"  [advisory] {advisory['code']}: {advisory['message']}")
     if not reports:
         print("  no adopted repos found")
         return 0
@@ -369,33 +376,9 @@ def _cmd_installer_readiness(args: argparse.Namespace) -> int:
 
 
 def _cmd_installation_repair(args: argparse.Namespace) -> int:
-    from .installation_repair import repair
-    from .installation_repair_admission import RepairAdmissionError
-    from .installation_repair_process import caller_owned_readiness
+    from .installation_repair_cli import command
 
-    try:
-        enclosing = getattr(args, "caller_owned_readiness", False)
-        if enclosing and (
-            not args.required or args.apply or args.confirm_restart or args.expected_plan_digest
-        ):
-            raise RepairAdmissionError("caller-owned readiness requires read-only required selection")
-        with caller_owned_readiness(enclosing):
-            result = repair(
-                args.project_root, modules=args.module, apply=args.apply,
-                required=args.required,
-                expected_plan_digest=args.expected_plan_digest,
-                readiness_timeout=args.readiness_timeout, installer_timeout=args.installer_timeout,
-                confirm_restart=args.confirm_restart,
-                readiness_only=enclosing,
-            )
-        result["callerOwnedReadiness"] = enclosing
-    except (RepairAdmissionError, ValueError) as error:
-        print(f"agent-machines: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(result, sort_keys=True))
-    if result["interrupted"]:
-        return 130
-    return 0 if result["status"] in {"discovered", "observed", "ready", "restart-confirmed"} else 2
+    return command(args)
 
 
 def _cmd_installation_configuration(args: argparse.Namespace) -> int:
@@ -474,7 +457,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         payload["machine_aliases"] = list(identity.accepted)
         payload["machine_identity_warnings"] = list(identity.warnings)
         print(json.dumps(payload, indent=2))
-        return 0 if result.ok else 2
+        return 5 if result.deferred else 0 if result.ok else 2
     header = "DRY-RUN (preview only; re-run with --apply to make changes)" if dry_run else "APPLY"
     print(f"restore [{header}] for {machine} [{scope}]  (drift-key {result.plan.drift_key})")
     _print_authority_decisions(result.plan.authority_decisions)
@@ -567,7 +550,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
                 f"  module {module_result.name} <- {owner}: skipped ({module_result.skipped_reason}) "
                 f"[authority {module_result.authority}; {module_result.authority_mode}]"
             )
-    return 0 if result.ok else 2
+    return 5 if result.deferred else 0 if result.ok else 2
 
 
 def _self_update_packages(
@@ -642,7 +625,7 @@ def _cmd_self_update_run(args: argparse.Namespace) -> int:
                 machine,
                 accepted_machines=identity.accepted,
             )
-            if args.tier == _self_update_state.SWEEP_TIER
+            if args.tier in (_self_update_state.SWEEP_TIER, _self_update_state.SSH_TIER)
             else None
         ),
     )
@@ -833,17 +816,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     def add_reconcile_scope(command: argparse.ArgumentParser) -> None:
+        command.description = (
+            "By default, use the adopted project and its directly required supplemental "
+            "repository, or just the current Git repository if it is not an adopted "
+            "project. Outside Git, use all projects."
+        )
         scope = command.add_mutually_exclusive_group()
         scope.add_argument(
             "--repo",
-            help="reconcile exactly one registered repo name or repository path "
-            "(default: adopted project containing CWD plus its required "
-            "supplemental repositories)",
+            help="reconcile exactly one repository by registered name or path",
         )
         scope.add_argument(
             "--all-projects",
             action="store_true",
-            help="reconcile the full machine-scoped adopted-project union",
+            help="reconcile all projects even from inside a Git repository",
         )
 
     plan = add("plan", _cmd_plan)
@@ -861,6 +847,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     installation_repair.add_argument("--apply", action="store_true")
     installation_repair.add_argument(
+        "--refresh", action="store_true",
+        help="on apply, run selected manifest installers even when readiness passes",
+    )
+    installation_repair.add_argument(
         "--caller-owned-readiness", action="store_true",
         help="read required modules inside the explicit caller's native containment",
     )
@@ -868,6 +858,10 @@ def _build_parser() -> argparse.ArgumentParser:
     installation_repair.add_argument(
         "--confirm-restart", metavar="PENDING_DIGEST",
         help="operator attestation that every restart in the exact pending batch completed",
+    )
+    installation_repair.add_argument(
+        "--confirm-cleanup", metavar="FENCE_DIGEST",
+        help="operator attestation that all transient actions in the exact fence are retired; never stops processes",
     )
     installation_repair.add_argument("--readiness-timeout", type=float, default=15)
     installation_repair.add_argument("--installer-timeout", type=float, default=300)
@@ -950,6 +944,7 @@ def _build_parser() -> argparse.ArgumentParser:
         current.add_argument("--json", action="store_true", help="emit JSON")
         current.set_defaults(func=func)
     cli_fleet_update.register_parser(sub)
+    cli_maintenance.register_parser(sub)
     killswitch_cli.register_parser(sub)
     pretool_killswitch.register_parser(sub)
     playwright = sub.add_parser("provision-playwright-cli")
@@ -970,15 +965,24 @@ def _build_parser() -> argparse.ArgumentParser:
     for verb in ("capture", "prune"):
         p = add(verb, _cmd_todo)
         p.set_defaults(verb=verb)
+    from .cli_convergence import augment_machines_parser
+
+    augment_machines_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .cli_convergence import rewrite_legacy_argv, validate_dry_run_and_format_guards
+
+    argv = rewrite_legacy_argv(argv)
     parser = _build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()
         return 0
+    guard_rc = validate_dry_run_and_format_guards(args)
+    if guard_rc is not None:
+        return guard_rc
     try:
         command = cast(Callable[[argparse.Namespace], int], args.func)
         return command(args)

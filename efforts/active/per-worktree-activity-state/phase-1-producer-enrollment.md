@@ -85,9 +85,14 @@ concurrent work before publication.
   validation of the actual generation-bound proof. Caller-supplied `True`
   is not an activation capability.
 - Use the sanctioned installer activation seam and existing registered
-  tracking-write implementation. Serialize competing activations and
-  revalidate generation ownership at the snapshot/commit boundary.
-  Backfill under global journal -> trace -> record lock ordering.
+  tracking-write implementation. Serialize competing activations via an
+  activation lease separate from shared-data locks, verify complete
+  producer-generation enrollment and legacy drain before snapshotting,
+  compute the backfilled slot state **lock-free**, and commit each slot
+  transition through a short atomic state update under `_RecordLock` /
+  the daemon write path after revalidating generation ownership (do not
+  hold global journal -> trace -> record locks across replay I/O, per
+  `proportionate-cooperation-safeguards`).
 - Mark each handoff ready only after its complete replay/save succeeds.
   A stale generation, failed drain, rollback to journal-only producers,
   unknown readiness version, invalid history, or I/O failure must not

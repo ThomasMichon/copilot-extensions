@@ -29,7 +29,7 @@ def read(
     provider = GiteaProvider()
     calls: list[int] = []
 
-    def request(method: str, url: str, token: str, *, payload: dict[str, Any] | None = None) -> tuple[int, str]:
+    def request(method: str, url: str, token: str, **_kwargs: object) -> tuple[int, str]:
         assert method == "GET"
         page = int(parse_qs(urlsplit(url).query)["page"][0])
         calls.append(page)
@@ -70,8 +70,9 @@ def test_server_clamped_short_pages_do_not_truncate_review_history(
 def test_malformed_later_page_never_returns_accumulated_reviews(
     monkeypatch: pytest.MonkeyPatch, invalid: object,
 ) -> None:
-    with pytest.raises(ProviderError, match="malformed reviews on page 2"):
+    with pytest.raises(ProviderError, match="malformed reviews on page 2") as error:
         read(monkeypatch, [[review(n) for n in range(1, 51)], invalid])
+    assert error.value.error_kind == "response_parse_failure" and not error.value.transient
 
 
 def test_empty_intermediate_review_page_cannot_certify_complete_history(
@@ -97,7 +98,7 @@ def test_empty_intermediate_review_page_cannot_certify_complete_history(
     wire = snapshot_payload(snap, "example/repo", 7, "gitea", "https://forge.example.test")
     assert wire["reviews"] == [] and wire["reviews_complete"] is None
     assert wire["updated_at"] == "2026-01-01T00:00:00Z"
-    monkeypatch.setattr(provider, "_curl_with_retry", lambda *args: (403, "{}"))
+    monkeypatch.setattr(provider, "_curl_with_retry", lambda *args, **kwargs: (403, "{}"))
     with pytest.raises(ProviderError, match="HTTP 403"):
         provider.get_snapshot(
             "example/repo", 7, api_base="https://forge.example.test", token="synthetic",

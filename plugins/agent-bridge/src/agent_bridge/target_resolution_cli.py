@@ -12,6 +12,7 @@ import sys
 from typing import Any, cast
 
 from .client import BridgeClientError, BridgeConnectionError
+from .discovery_sources import incomplete_owner_sources, named_sources
 
 
 class HydrationOutcomeUnknown(SystemExit):
@@ -25,13 +26,99 @@ class HydrationOutcomeUnknown(SystemExit):
         )
 
 
-def _require_complete(discovery: Any) -> None:
+def _source_project(
+    name: str, observation: Any, owner_projects: dict[str, str] | None,
+) -> str | None:
+    if isinstance(observation, dict):
+        observed = observation.get("project")
+        if isinstance(observed, str) and observed:
+            return observed
+    if owner_projects:
+        mapped = owner_projects.get(name)
+        if isinstance(mapped, str) and mapped:
+            return mapped
+    return None
+
+
+def _require_complete(
+    discovery: Any,
+    *,
+    project: str | None = None,
+    owner: str | None = None,
+    standalone_target: bool = False,
+    owner_projects: dict[str, str] | None = None,
+) -> None:
+    if not isinstance(discovery, dict) or discovery.get("availability") == "unavailable":
+        raise BridgeClientError(
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude another workspace owner",
+                **incomplete_owner_sources(discovery),
+            },
+        )
+    if discovery.get("completeness") == "complete":
+        return
+    if project is None and owner is None and not standalone_target:
+        raise BridgeClientError(
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude another workspace owner",
+                **incomplete_owner_sources(discovery),
+            },
+        )
     if (
-        not isinstance(discovery, dict) or discovery.get("completeness") != "complete"
-        or discovery.get("availability") == "unavailable"
+        (discovery.get("repository_inventory") or {}).get("availability") == "unavailable"
+        or (discovery.get("bridge_sessions") or {}).get("availability") == "unavailable"
     ):
         raise BridgeClientError(
-            503, {"reason": "target_inventory_incomplete", "detail": "Discovery cannot exclude another workspace owner"},
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude another workspace owner",
+                **incomplete_owner_sources(discovery),
+            },
+        )
+    if standalone_target and project is None:
+        return
+    per_owner = discovery.get("sources")
+    if not isinstance(per_owner, dict) or not per_owner:
+        if standalone_target:
+            return
+        raise BridgeClientError(
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude another workspace owner",
+                **incomplete_owner_sources(discovery),
+            },
+        )
+    matched = False
+    incomplete: list[tuple[str, Any]] = []
+    for name, obs in per_owner.items():
+        src_project = _source_project(name, obs, owner_projects)
+        if owner is not None and name == owner:
+            matched = True
+        elif project is not None and src_project == project:
+            matched = True
+        elif project is not None and src_project is not None:
+            continue
+        elif owner is not None and project is None and owner in per_owner and src_project is not None:
+            continue
+        if not isinstance(obs, dict) or obs.get("completeness") != "complete":
+            incomplete.append((name, obs))
+    if incomplete:
+        raise BridgeClientError(
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude another workspace owner",
+                **named_sources(incomplete),
+            },
+        )
+    if not matched and not standalone_target:
+        raise BridgeClientError(
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude another workspace owner",
+                **incomplete_owner_sources(discovery),
+            },
         )
 
 
@@ -112,8 +199,10 @@ def _successor(
     return predecessor
 
 
-def _hydrate(client: Any, target: str) -> dict[str, Any]:
+def _hydrate(client: Any, target: str, *, project: str | None = None) -> dict[str, Any]:
     try:
+        if project is not None:
+            return cast(dict[str, Any], client.hydrate_worktree(target, project=project))
         return cast(dict[str, Any], client.hydrate_worktree(target))
     except BridgeClientError as exc:
         if exc.status < 500:
@@ -128,8 +217,34 @@ def _hydrate(client: Any, target: str) -> dict[str, Any]:
         raise HydrationOutcomeUnknown(target) from exc
 
 
+def _standalone_host_blocks_resolution(
+    result: dict[str, Any], *, creating_agent: bool,
+) -> bool:
+    """Fail closed on failed standalone-host observations for unscoped handles.
+
+    Positively absent or available standalone host sources never block. A failed
+    observation still blocks unscoped handle resolution (where a live collision
+    cannot be ruled out), while explicit agent-profile creation is not blocked
+    unless a live target matched the handle directly (already refused with 409).
+    """
+    observation = result["sources"].get("standalone_session_host")
+    if not isinstance(observation, dict) or observation.get("availability") != "unavailable":
+        return False
+    return not creating_agent
+
+
 def resolve_workspace(
-    client: Any, target: str, *, exclude_session_id: str | None = None,
+    client: Any,
+    target: str,
+    *,
+    exclude_session_id: str | None = None,
+    project: str | None = None,
+    owner: str | None = None,
+    target_dir: str | None = None,
+    worktree_id: str | None = None,
+    creating_agent: bool = False,
+    standalone_target: bool = False,
+    owner_projects: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Hydrate a known workspace through its owner, or retain legacy resolution.
 
@@ -148,8 +263,20 @@ def resolve_workspace(
         return None
     matches = [item for item in result["targets"] if item["handle"] == target]
     workspaces = [item for item in matches if item["kind"] == "worktree"]
+    if project is not None and workspaces:
+        workspaces = [item for item in workspaces if item.get("project") in {project, None}]
+        if not workspaces and not creating_agent:
+            raise BridgeClientError(
+                404, {
+                    "reason": "workspace_project_mismatch",
+                    "detail": f"Workspace {target!r} does not belong to project {project!r}",
+                },
+            )
     if workspaces:
-        _require_complete(result["sources"].get("worktrees"))
+        _require_complete(
+            result["sources"].get("worktrees"),
+            project=project, owner=owner, owner_projects=owner_projects,
+        )
         identities = {
             (item.get("owner"), item.get("project"), item["worktree"].get("path"))
             for item in workspaces
@@ -161,7 +288,7 @@ def resolve_workspace(
         existing = _managed_projection(client, target, workspaces[0])
         if existing is not None and existing["session_id"] == exclude_session_id:
             return _successor(client, target, workspaces[0], existing)
-        return existing if existing is not None else _hydrate(client, target)
+        return existing if existing is not None else _hydrate(client, target, project=project)
     if any(item["kind"] in {"managed", "live", "session_host"} for item in matches):
         raise BridgeClientError(
             409, {
@@ -172,17 +299,32 @@ def resolve_workspace(
         )
     if _explicit_provider(target):
         return None
-    _require_complete(result["sources"].get("worktrees"))
-    if any(
-        observation.get("completeness") not in {"complete", None}
-        or observation.get("availability") == "unavailable"
-        for observation in result["sources"].values()
-    ) or any(
-        result["sources"].get(source, {}).get("availability") != "available"
-        for source in ("managed", "session_host", "extension")
-    ):
+    _require_complete(
+        result["sources"].get("worktrees"),
+        project=project, owner=owner, standalone_target=standalone_target,
+        owner_projects=owner_projects,
+    )
+    required = ("managed", "session_host", "extension")
+    incomplete = [
+        (source, observation) for source, observation in result["sources"].items()
+        if source not in {"worktrees", "standalone_session_host"} and (
+            observation.get("completeness") not in {"complete", None}
+            or observation.get("availability") == "unavailable"
+            or source in required and observation.get("availability") != "available"
+        )
+    ] + [
+        (source, {"availability": "missing"}) for source in required
+        if source not in result["sources"]
+    ]
+    if _standalone_host_blocks_resolution(result, creating_agent=creating_agent):
+        incomplete.append(("standalone_session_host", result["sources"]["standalone_session_host"]))
+    if incomplete:
         raise BridgeClientError(
-            503, {"reason": "target_inventory_incomplete", "detail": "Discovery cannot exclude an existing target"},
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude an existing target",
+                **named_sources(incomplete),
+            },
         )
     return None
 
@@ -241,13 +383,51 @@ def discover_mux(session: str, pin: str) -> dict[str, Any]:
     return observation
 
 
-def command(args: Any) -> None:
+def collect_target_catalog(
+    args: Any, *, include_local: bool = False, ensure: bool | None = None
+) -> dict[str, Any]:
+    """Collect the typed union catalog across sources before rendering."""
+    from . import __main__ as core
+    from .cli_ensure import resolve_ensure
+
+    effective_ensure = resolve_ensure(args, default=False if ensure is None else ensure)
+    client = core._get_client(ensure=effective_ensure)
+    result = client.list_targets(refresh=getattr(args, "refresh", False))
+    if include_local:
+        from .local_session_catalog import complete_catalog
+        result = complete_catalog(client, result)
+    status = getattr(args, "status", None)
+    if status in {"stopped", "ended", "failed"}:
+        targets = list(result["targets"])
+        represented = {
+            item["session"]["session_id"] for item in targets
+            if item["kind"] == "managed" and isinstance(item.get("session"), dict)
+        }
+        for session in client.list_sessions(status=status):
+            if session["session_id"] not in represented:
+                targets.append({
+                    "kind": "managed", "handle": session["session_id"],
+                    "sources": ["managed"], "session": session,
+                })
+                represented.add(session["session_id"])
+        result = {**result, "targets": targets}
+    if status:
+        selected = []
+        for item in result["targets"]:
+            value = item.get("session") or item.get("registration") or item.get("worktree") or {}
+            if status in {value.get("status"), value.get("turn_state")}:
+                selected.append(item)
+        result = {**result, "targets": selected}
+    if getattr(args, "discover_mux", None):
+        result = {**result, "sources": {**result["sources"], "pinned_mux": discover_mux(*args.discover_mux)}}
+    return result
+
+
+def command(args: Any, *, include_local: bool = False, ensure: bool | None = None) -> None:
     """List the typed union, preserving source availability in JSON output."""
     from . import __main__ as core
 
-    result = core._get_client(ensure=False).list_targets(refresh=args.refresh)
-    if getattr(args, "discover_mux", None):
-        result = {**result, "sources": {**result["sources"], "pinned_mux": discover_mux(*args.discover_mux)}}
+    result = collect_target_catalog(args, include_local=include_local, ensure=ensure)
     if args.json:
         core._json_out(result)
         return

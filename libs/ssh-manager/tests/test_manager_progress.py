@@ -1,5 +1,8 @@
 import asyncio
+import subprocess
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -8,27 +11,32 @@ from ssh_manager import manager as module
 
 
 class Process:
-    def __init__(self):
+    pid: int
+    communicate: Callable[..., Awaitable[tuple[bytes, bytes]]]
+
+    def __init__(self) -> None:
         self.stdout = asyncio.StreamReader()
         self.stderr = asyncio.StreamReader()
         self.stdin = None
-        self.returncode = None
+        self.returncode: int | None = None
 
-    async def wait(self):
+    async def wait(self) -> int:
         self.returncode = 0
         return 0
 
 
-def manager(monkeypatch, process):
+def manager(
+    monkeypatch: pytest.MonkeyPatch, process: Process,
+) -> tuple[module.ConnectionManager, SimpleNamespace]:
     item = module.ConnectionManager.__new__(module.ConnectionManager)
     info = SimpleNamespace(
         config=SimpleNamespace(ssh_target="fixture-alias"),
         env={}, multiplexed=True, child_processes=[],
     )
-    item._connections = {"fixture-alias": info}
+    item._connections = {"fixture-alias": cast(module.ConnectionInfo, info)}
     monkeypatch.setattr(item, "_mux_ssh_args", lambda info: [])
 
-    async def spawn(*args, **kwargs):
+    async def spawn(*args: object, **kwargs: object) -> Process:
         return process
 
     monkeypatch.setattr(module, "create_ssh_subprocess", spawn)
@@ -36,13 +44,15 @@ def manager(monkeypatch, process):
 
 
 @pytest.mark.asyncio
-async def test_existing_exec_boundary_forwards_output_before_command_completion(monkeypatch):
+async def test_existing_exec_boundary_forwards_output_before_command_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     process = Process()
     item, info = manager(monkeypatch, process)
     received = asyncio.Event()
-    updates = []
+    updates: list[tuple[str, bytes]] = []
 
-    def output(name, chunk):
+    def output(name: str, chunk: bytes) -> None:
         updates.append((name, chunk))
         received.set()
 
@@ -66,12 +76,14 @@ async def test_existing_exec_boundary_forwards_output_before_command_completion(
 
 
 @pytest.mark.asyncio
-async def test_callback_failure_preserves_error_and_owned_cleanup(monkeypatch):
+async def test_callback_failure_preserves_error_and_owned_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     process = Process()
     item, info = manager(monkeypatch, process)
-    terminated = []
+    terminated: list[Process] = []
 
-    async def terminate(child):
+    async def terminate(child: Process, **_kwargs: object) -> None:
         terminated.append(child)
         child.returncode = -1
         child.stdout.feed_eof()
@@ -80,7 +92,7 @@ async def test_callback_failure_preserves_error_and_owned_cleanup(monkeypatch):
     monkeypatch.setattr(module, "_terminate_process_tree", terminate)
     error = ValueError("progress observer failed")
 
-    def output(*args):
+    def output(*args: object) -> None:
         raise error
 
     process.stderr.feed_data(b"target update")
@@ -92,7 +104,9 @@ async def test_callback_failure_preserves_error_and_owned_cleanup(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_command_timeout_joins_cleanup_when_the_outer_caller_cancels(monkeypatch):
+async def test_command_timeout_joins_cleanup_when_the_outer_caller_cancels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import ssh_manager.process as process_module
 
     process = Process()
@@ -100,17 +114,17 @@ async def test_command_timeout_joins_cleanup_when_the_outer_caller_cancels(monke
     process.communicate = AsyncMock(side_effect=asyncio.TimeoutError)
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def wait():
+    async def wait() -> int:
         entered.set()
         await release.wait()
         process.returncode = -1
         return -1
 
-    process.wait = wait
+    monkeypatch.setattr(process, "wait", wait)
     item, info = manager(monkeypatch, process)
     monkeypatch.setattr(process_module, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(process_module.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
-    monkeypatch.setattr(module.subprocess, "run", Mock())
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(subprocess, "run", Mock())
     operation = asyncio.create_task(item.exec_command("fixture-alias", "fixture resolve"))
     try:
         await asyncio.wait_for(entered.wait(), timeout=1)
@@ -127,7 +141,9 @@ async def test_command_timeout_joins_cleanup_when_the_outer_caller_cancels(monke
 
 
 @pytest.mark.asyncio
-async def test_unconfirmed_cancel_cleanup_retains_the_original_child(monkeypatch):
+async def test_unconfirmed_cancel_cleanup_retains_the_original_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     process = Process()
     process.communicate = AsyncMock(side_effect=asyncio.CancelledError)
     item, info = manager(monkeypatch, process)

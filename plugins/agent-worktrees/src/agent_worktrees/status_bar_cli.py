@@ -9,15 +9,20 @@ from collections.abc import Callable
 import dataclasses
 import os
 import subprocess
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any, ParamSpec, Protocol, TypedDict, TypeVar, cast
 
 from . import config as cfg
-from . import closure_descriptor, git_ops, prune, push_timeout, sessions, tracking
+from . import (
+    closure_descriptor, downstream_obligations, git_classification_memo, git_ops, prune, push_timeout,
+    session_lease, sessions, tracking,
+)
 from . import tracking_claims, tracking_session_registry
 from . import output
 from . import worktree_identity
+from . import worktree_git_facts
 from . import segment_render_observation
 from .git_state_types import _GitProbeOptions
 from machine_transport import MachineEntry
@@ -96,12 +101,6 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
 
 
-def _apply_tracking_override(
-    record: tracking.WorktreeRecord, info: git_ops.WorktreeStateInfo,
-) -> git_ops.WorktreeStateInfo:
-    return _core_helper("_apply_tracking_override", _apply_tracking_override)(record, info)
-
-
 def _sync_status_tag(info: git_ops.WorktreeStateInfo) -> str:
     return _core_helper("_sync_status_tag", _sync_status_tag)(info)
 
@@ -128,6 +127,7 @@ _SEGMENT_STYLE: dict[git_ops.WorktreeState, tuple[str, str]] = {
     git_ops.WorktreeState.ORPHAN: ("colour129", "ORPHAN"),  # magenta
     git_ops.WorktreeState.ACTIVE: ("colour039", "ACTIVE"),  # blue
     git_ops.WorktreeState.GONE: ("colour238", "GONE"),  # dark grey
+    git_ops.WorktreeState.DEHYDRATED: ("colour244", "DEHYDRATED"),  # grey
     git_ops.WorktreeState.UNKNOWN: ("colour238", "?"),  # dark grey
 }
 
@@ -145,6 +145,7 @@ _SEGMENT_STYLE: dict[git_ops.WorktreeState, tuple[str, str]] = {
 _DESCRIPTOR_STYLE_BG: dict[str, str] = {
     "final": "colour034",  # green -- same as legacy FINAL
     "merged-blocked": "colour208",  # orange -- landed but blocked
+    "pr": "colour069",  # blue-violet -- published and open
     "active": "colour039",
     "dirty": "colour160",
     "wip": "colour178",
@@ -152,25 +153,57 @@ _DESCRIPTOR_STYLE_BG: dict[str, str] = {
     "convo": "colour037",
     "orphan": "colour129",
     "gone": "colour238",
+    "dehydrated": "colour244",
     "unknown": "colour238",
 }
 
 _SEGMENT_TITLE_MAX = 48
+_DEFAULT_LIST_RECORDS = tracking.list_records
 
 
-def _find_record_for_path(path: str) -> tracking.WorktreeRecord | None:
+def _find_record_for_path(
+    path: str, *, copy_result: bool = True,
+) -> tracking.WorktreeRecord | None:
     """Return the tracking record whose worktree path matches ``path``."""
     override = _core_helper("_find_record_for_path", _find_record_for_path)
     if override is not _find_record_for_path:
         return override(path)
     try:
         norm = sessions._normalize_path(path)
-        for r in tracking.list_records(cfg.tracking_dir()):
+        tracking_dir = cfg.tracking_dir()
+        if tracking.list_records is _DEFAULT_LIST_RECORDS:
+            candidate_name = Path(path).name
+            if (
+                candidate_name
+                and candidate_name not in (".", "..")
+                and "/" not in candidate_name
+                and "\\" not in candidate_name
+            ):
+                candidate = tracking_dir / f"{candidate_name}.yaml"
+                try:
+                    if candidate.is_file():
+                        direct = tracking.load_record(candidate, copy_result=False)
+                        if direct.worktree_path and sessions._normalize_path(direct.worktree_path) == norm:
+                            if not copy_result:
+                                return direct
+                            return tracking.load_record(
+                                direct.yaml_path, reporting_context=direct._reporting_context,
+                            )
+                except Exception:
+                    pass
+        # Scan read-only and copy only the match: the monitor runs this per
+        # served pane, and copying every record dominated each sweep.
+        for r in tracking.list_records(tracking_dir, copy_records=False):
             if r.worktree_path and sessions._normalize_path(r.worktree_path) == norm:
-                return r
+                if not copy_result:
+                    return r
+                return tracking.load_record(r.yaml_path, reporting_context=r._reporting_context)
     except Exception:
         pass
     return None
+
+
+_DEFAULT_FIND_RECORD_FOR_PATH = _find_record_for_path
 
 
 def _resolve_remote_default_branch(
@@ -214,6 +247,18 @@ def _resolve_remote_default_branch(
         git_ops._observation_deadline(observation_deadline)
         if git_ops._windows_observation() else None
     )
+
+    default_git = getattr(git_ops, "_DEFAULT_GIT", None)
+    if (
+        default_git is not None
+        and git_ops.git is default_git
+        and (deadline is None or time.monotonic() < deadline)
+    ):
+        resolved, local_branch = git_classification_memo.resolve_remote_default_branch_local(
+            Path(path), remote, config_default=config_default, check_candidates=not allow_remote,
+        )
+        if resolved:
+            return local_branch
 
     def _options(cap: float | None = None) -> _GitProbeOptions:
         return (
@@ -374,8 +419,29 @@ def _persist_segment_title(
     if (rec.title or "") == summary:
         return
     try:
-        rec.title = summary
-        tracking.save_record(rec)
+        if rec.yaml_path is not None and rec.yaml_path.is_file():
+            from . import record_machine_identity
+
+            writable = tracking.load_record(
+                rec.yaml_path, reporting_context=rec._reporting_context,
+            )
+            if (
+                record_machine_identity.subject_fence(writable, rec.yaml_path)
+                != record_machine_identity.subject_fence(rec, rec.yaml_path)
+                or writable.creation_nonce != rec.creation_nonce
+            ):
+                return
+            if getattr(writable, "title_asserted", False):
+                return
+            if (writable.status or "").lower() in ("finalized", "complete", "completed"):
+                return
+            if (writable.title or "") == summary:
+                return
+            writable.title = summary
+            tracking.save_record(writable)
+        else:
+            rec.title = summary
+            tracking.save_record(rec)
     except Exception:
         pass
 
@@ -390,7 +456,11 @@ def _segment_git_observation(
         anchor = getattr(repo, "anchor", None)
     except Exception:
         pass
-    rec = _find_record_for_path(target)
+    rec = (
+        _find_record_for_path(target, copy_result=False)
+        if _find_record_for_path is _DEFAULT_FIND_RECORD_FOR_PATH
+        else _find_record_for_path(target)
+    )
 
     def observe() -> _ObservationResult:
         branch = rec.branch if rec else "HEAD"
@@ -458,7 +528,8 @@ def _render_status_segment(
     ``prune.assemble_closure_descriptor``), ``UNUSED`` (clean, no work and
     no conversation since the fork point), ``CONVO`` (clean, no commits but
     the session held conversation turns -- annotated with the turn count),
-    ``WIP`` (clean, commits ahead whose content is not yet upstream),
+    ``WIP`` (clean, commits ahead without an open PR), ``PR`` (the worktree's
+    own published pull request is still open),
     ``ORPHAN`` (no merge base with upstream). ``<markers>`` is the
     descriptor's compact `` C<N>``/`` F<N>`` suffix -- held-claim / open-
     follow-up counts, present on ANY state (not just MERGED) when a
@@ -516,7 +587,7 @@ def _render_status_segment(
     if rec is not None and (
         info.state != git_ops.WorktreeState.UNKNOWN or not git_ops._windows_observation()
     ):
-        info = _apply_tracking_override(rec, info)
+        info = worktree_git_facts.apply_tracking_override(rec, info)
 
     # Session activity: scan once and reuse for both the turn-count
     # refinement and the title.  An UNUSED worktree (no commits) that held
@@ -554,7 +625,7 @@ def _render_status_segment(
         # down, remote unreachable) or a classification that short-circuited
         # before ever reaching the fetch step must not be treated as
         # authoritative current-state evidence either.
-        held_claims = sum(1 for c in rec.resources if c.is_live)
+        held_claims = session_lease.effective_held_claim_count(rec)
         open_follow_ups = tracking_claims.effective_open_follow_up_count(rec)
         disposition = prune.cleanup_disposition(
             rec, refined_info, turn_count=turns,
@@ -577,11 +648,13 @@ def _render_status_segment(
                 (info.state != git_ops.WorktreeState.UNKNOWN or not git_ops._windows_observation())
                 and finalized_checkout.matches(rec)
             ),
+            settled_sessions=session_lease.effective_settled_session_count(rec),
+            downstream=downstream_obligations.project(rec, refined_state),
         )
-        display_style = descriptor.display["style"] if descriptor.display else descriptor.style
+        display_style = descriptor.presentation["style"]
         bg = _DESCRIPTOR_STYLE_BG.get(display_style, "colour238")
         block_label = descriptor.display_compact
-        tag = f" {turns}\U0001f4ac" if refined_state == git_ops.WorktreeState.CONVO else sync
+        tag = f" {turns}\U0001f4ac" if descriptor.presentation["label"] == "CONVO" else sync
     else:
         # No tracking record -- held claims/follow-ups/disposition are
         # unknowable, so this falls back to the legacy raw-state label. A
@@ -667,7 +740,7 @@ def _status_segment_json(
     if rec is not None and (
         info.state != git_ops.WorktreeState.UNKNOWN or not git_ops._windows_observation()
     ):
-        info = _apply_tracking_override(rec, info)
+        info = worktree_git_facts.apply_tracking_override(rec, info)
 
     turns = 0
     if rec is not None:
@@ -685,7 +758,7 @@ def _status_segment_json(
 
     closure = None
     if rec is not None:
-        held_claims = sum(1 for c in rec.resources if c.is_live)
+        held_claims = session_lease.effective_held_claim_count(rec)
         open_follow_ups = tracking_claims.effective_open_follow_up_count(rec)
         disposition = prune.cleanup_disposition(
             rec, refined_info, turn_count=turns,
@@ -708,6 +781,8 @@ def _status_segment_json(
                 (info.state != git_ops.WorktreeState.UNKNOWN or not git_ops._windows_observation())
                 and finalized_checkout.matches(rec)
             ),
+            settled_sessions=session_lease.effective_settled_session_count(rec),
+            downstream=downstream_obligations.project(rec, refined_state),
         )
         closure = descriptor.to_dict()
 

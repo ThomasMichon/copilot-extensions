@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from pathlib import Path
 if TYPE_CHECKING:
     from zdd.routing import Endpoint
 
+import asyncio
 import json
 import os
+import signal
+import sqlite3
 import subprocess
 import sys
 import socket
@@ -390,3 +393,181 @@ def test_existing_passive_promotion_and_persistent_queue(config_file: Path) -> N
             assert app.state.task_store.get_pending_count() == 1
             assert runner.active_task_id is None
             assert (config.data / "tasks.db").is_file()
+
+
+def test_task_progress_reads_durable_queue_state(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_index.indexing.task_store import TaskStatus, TaskStore
+    from agent_index.server import build_app
+    from fastapi.testclient import TestClient
+
+    config = load_config(config_file)
+    with core_environment(config):
+        with TestClient(build_app(passive=True)) as client:
+            response = client.get("/tasks/000000000000")
+            assert response.status_code == 503
+            assert response.json()["detail"]["code"] == "service_passive"
+
+        app = build_app()
+        with TestClient(app) as client:
+            assert client.get("/health").json()["task_progress_contract"] == {
+                "version": 1, "transport": "poll", "stream_transport": "sse",
+            }
+            assert client.get("/tasks/000000000000").status_code == 404
+
+            def unavailable(_task_id: str) -> None:
+                raise sqlite3.OperationalError("private database detail")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(app.state.task_store, "get_task", unavailable)
+                response = client.get("/tasks/000000000000")
+                assert response.status_code == 503
+                assert response.headers["retry-after"] == "1"
+                assert response.json() == {"detail": "indexing task store unavailable"}
+
+            assert client.portal is not None
+            runner = app.state.task_runner
+
+            async def pause_dequeue() -> None:
+                await runner.drain(timeout=5, poll=0.1)
+
+            client.portal.call(pause_dequeue)
+            accepted = client.post("/reindex", json={"source": "git:fixture"}).json()
+            assert accepted["accepted"] is True
+            task_id = accepted["task"]["id"]
+            path = f"/tasks/{task_id}"
+            assert client.get(path).json()["status"] == "queued"
+            store = TaskStore(config.data / "tasks.db")
+            claimed = store.dequeue_next()
+            assert claimed is not None and claimed.id == task_id
+            store.update_progress(task_id, "crawling", 25.0, "private provider detail")
+            response = client.get(path)
+            response.raise_for_status()
+            assert response.headers["cache-control"] == "no-store"
+            snapshot = response.json()
+            assert set(snapshot) == {"id", "status", "progress", "attempt_count", "updated_at"}
+            assert snapshot["id"] == task_id
+            assert snapshot["progress"] == {"stage": "crawling", "percent": 25.0}
+            assert snapshot["status"] == "processing"
+            assert store.update_status(task_id, TaskStatus.FAILED, error="private failure detail")
+            failed = client.get(path).json()
+            assert failed == {**snapshot, "status": "failed", "updated_at": failed["updated_at"]}
+            assert failed["updated_at"] >= snapshot["updated_at"]
+            assert client.post("/drain", json={"timeout": 5}).json()["drained"] is True
+            response = client.get(path)
+            assert response.status_code == 503
+            assert response.json()["detail"]["code"] == "service_draining"
+
+        with TestClient(build_app()) as client:
+            assert client.get(path).json() == failed
+
+
+@pytest.mark.parametrize("shutdown", [
+    "http",
+    pytest.param("signal", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM")),
+])
+def test_native_task_events_follow_external_worker_writes(
+    config_file: Path, tmp_path: Path, shutdown: str,
+) -> None:
+    from agent_index.client import AgentIndexClient
+    from agent_index.indexing.task_store import TaskStatus, TaskStore
+
+    config = load_config(config_file)
+    store = TaskStore(config.data / "tasks.db")
+    task = store.enqueue(source="git:fixture")
+    claimed = store.dequeue_next()
+    assert claimed is not None and claimed.id == task.id
+    store.set_worker(task.id, os.getpid(), "isolated-worker-fixture", "test")
+    store.update_progress(task.id, "crawling", 25, "not part of the HTTP projection")
+    log_path = tmp_path / "task-events-host.log"
+    with (
+        log_path.open("w", encoding="utf-8") as output,
+        owned_python(
+            ["-m", "agent_index_service", "serve", "--config", str(config_file)],
+            cwd=tmp_path, stdout=output, stderr=output,
+        ) as process,
+    ):
+        route = _wait_route(process, config.routing)
+        endpoint = route.base_url
+        url = f"{endpoint}/tasks/{task.id}/events"
+        assert httpx.get(f"{endpoint}/tasks/unknown/events", timeout=5).status_code == 404
+        with httpx.stream("GET", url, timeout=8) as response:
+            response.raise_for_status()
+            assert response.headers["content-type"].startswith("text/event-stream")
+            assert response.headers["cache-control"] == "no-store"
+            lines = response.iter_lines()
+
+            def read_snapshot() -> dict[str, Any]:
+                assert next(lines) == "event: task_progress"
+                line = next(lines)
+                assert line.startswith("data: ")
+                assert next(lines) == ""
+                snapshot: dict[str, Any] = json.loads(line.removeprefix("data: "))
+                return snapshot
+
+            first = read_snapshot()
+            assert first["progress"] == {"stage": "crawling", "percent": 25.0}
+            store.update_progress(task.id, "embedding", 70, "not part of the HTTP projection")
+            assert read_snapshot()["progress"] == {"stage": "embedding", "percent": 70.0}
+            assert store.update_status(task.id, TaskStatus.COMPLETE)
+            final = read_snapshot()
+            assert final["status"] == "complete"
+            assert list(lines) == []
+        assert httpx.get(f"{endpoint}/tasks/{task.id}", timeout=5).json() == final
+        assert store.update_status(task.id, TaskStatus.PROCESSING)
+        with httpx.stream("GET", url, timeout=5) as response:
+            response.raise_for_status()
+            lines = response.iter_lines()
+            assert next(lines) == "event: task_progress"
+            assert json.loads(next(lines).removeprefix("data: "))["status"] == "processing"
+            assert next(lines) == ""
+            if shutdown == "signal":
+                process.send_signal(signal.SIGTERM)
+            else:
+                assert AgentIndexClient(endpoint).shutdown()["shutdown"] is True
+            assert list(lines) == []
+            process.wait(timeout=5)
+        assert process.returncode in ((0, -signal.SIGTERM) if shutdown == "signal" else (0,))
+    assert "Application shutdown complete" in log_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("block", ["read", "send"])
+def test_task_stream_deadline_releases_permit(
+    block: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_index import task_progress
+
+    slots = threading.BoundedSemaphore(1)
+    release_reader = threading.Event()
+    monkeypatch.setattr(task_progress, "_STREAM_SECONDS", 0.1)
+
+    def read() -> dict[str, Any]:
+        if block == "read":
+            release_reader.wait(timeout=2)
+        return {"status": "complete"}
+
+    async def exercise() -> None:
+        messages: list[MutableMapping[str, Any]] = []
+        stream = task_progress._TaskStream(read, slots, asyncio.Event(), lambda: False)
+
+        async def receive() -> dict[str, Any]:
+            raise AssertionError("ASGI 2.4 does not need a disconnect listener here")
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            if block == "send" and message.get("more_body"):
+                await asyncio.Event().wait()
+            messages.append(message)
+
+        try:
+            await asyncio.wait_for(stream({"type": "http", "asgi": {"spec_version": "2.4"}},
+                                          receive, send), timeout=1)
+            assert messages[0]["status"] == (503 if block == "read" else 200)
+            assert messages[-1]["type"] == "http.response.body"
+            assert not messages[-1].get("more_body")
+            assert slots.acquire(blocking=False)
+            slots.release()
+        finally:
+            release_reader.set()
+
+    asyncio.run(exercise())

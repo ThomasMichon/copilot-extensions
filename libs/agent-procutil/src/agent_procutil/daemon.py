@@ -16,9 +16,10 @@ from .daemon_broker import WindowsDaemonProcess
 
 if TYPE_CHECKING:
     from .daemon_instances import DaemonInstanceReceipt, DaemonInstanceSpec
+    _DaemonProcess = subprocess.Popen[Any] | WindowsDaemonProcess
+    _ProcessT = TypeVar("_ProcessT", bound=_DaemonProcess)
 
-_DaemonProcess = subprocess.Popen[Any] | WindowsDaemonProcess
-_ProcessT = TypeVar("_ProcessT", bound=_DaemonProcess)
+_EPHEMERAL_DAEMON_EXCLUDED_ENV = frozenset({"UPDATE_DRIVER_WITNESS"})
 
 
 def spawn_brokered_daemon(
@@ -201,7 +202,11 @@ def _spawn_daemon(
         if same[0] == same[1]:
             err_file = None
 
-    child_env = dict(os.environ if env is None else env)
+    child_env = {
+        key: value
+        for key, value in (os.environ if env is None else env).items()
+        if key.upper() not in _EPHEMERAL_DAEMON_EXCLUDED_ENV
+    }
     if env_overrides:
         child_env.update(env_overrides)
     from .daemon_instances import (
@@ -287,9 +292,22 @@ def _spawn_daemon(
     )
     @contextlib.contextmanager
     def diagnostic_stream(path: str) -> Iterator[BinaryIO]:
-        manager = pu._open_daemon_log(path)
+        from .log_rotation import (
+            open_append_daemon_log,
+            rotate_daemon_log_before_open,
+            rotate_open_daemon_log,
+        )
+
+        rotate_daemon_log_before_open(path)
+        use_win_append = (
+            sys.platform == "win32"
+            and getattr(pu._open_daemon_log, "__module__", None) == pu.__name__
+            and getattr(pu._open_daemon_log, "__name__", None) == "_open_daemon_log"
+        )
+        manager = open_append_daemon_log(path) if use_win_append else pu._open_daemon_log(path)
         stream = manager.__enter__()
         try:
+            rotate_open_daemon_log(path, stream)
             yield stream
         finally:
             try:

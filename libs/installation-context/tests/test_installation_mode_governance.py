@@ -693,10 +693,14 @@ def _runner_command(name: str, arguments: list[str]) -> list[str]:
     return [POWERSHELL, "-NoProfile", "-File", str(LIB / "installation-context.ps1"), *converted]
 
 
-def _run(name: str, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+def _run(
+    name: str, arguments: list[str], *, extra_env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     environment.pop("COPILOT_EXTENSIONS_CONTEXT", None)
     environment.pop("COPILOT_PLUGIN_ROOT", None)
+    environment.pop("COPILOT_EXTENSIONS_MAINTENANCE_TOKEN", None)
+    environment.update(extra_env or {})
     return subprocess.run(
         _runner_command(name, arguments),
         capture_output=True,
@@ -1315,6 +1319,66 @@ def test_maintenance_precedence_and_stale_sidecar(tmp_path: Path) -> None:
     )
     assert stale["status"] == "maintenance-blocked"
     assert stale["reason"] == "maintenance-stale"
+
+
+@pytest.mark.parametrize("runner", ALL_RUNNERS)
+def test_maintenance_owner_token_admits_only_its_own_commands(
+    tmp_path: Path, runner: str
+) -> None:
+    import secrets
+    import socket
+    from datetime import timedelta, timezone
+
+    layout = _cell_layout(tmp_path)
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    marker = Path(layout["plugin_root"]) / "maintenance"
+    marker.touch()
+    token = secrets.token_hex(32)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    def sidecar(expected_until: datetime) -> None:
+        _write_json(
+            marker.with_suffix(".json"),
+            {
+                "owner": "footprint-migrate",
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "reason": "maintenance",
+                "enteredAt": (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "expectedUntil": expected_until.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "token": token,
+            },
+        )
+
+    def status(offered: str | None) -> dict[str, Any]:
+        result = _run(
+            runner,
+            _cli_arguments(
+                layout, legacy, action="status", policy_path=tmp_path / "missing.json"
+            ),
+            extra_env=(
+                {"COPILOT_EXTENSIONS_MAINTENANCE_TOKEN": offered} if offered else None
+            ),
+        )
+        assert result.returncode == 0, result.stderr
+        assert token not in result.stdout + result.stderr
+        return cast(dict[str, Any], json.loads(result.stdout))
+
+    sidecar(now + timedelta(hours=1))
+    for offered in (None, "0" * 64, token[:-1]):
+        refused = status(offered)
+        assert refused["status"] == "maintenance-blocked"
+        assert refused["reason"] == "maintenance-active"
+    admitted = status(token)
+    assert admitted["status"] == "ready"
+    assert admitted["maintenance"]["state"] == "active"
+    assert set(admitted["maintenance"]) == {"state", "scope", "marker", "sidecar"}
+
+    sidecar(now - timedelta(seconds=30))
+    expired = status(token)
+    assert expired["status"] == "maintenance-blocked"
+    assert expired["reason"] == "maintenance-stale"
 
 
 def test_maintenance_status_reports_authorization_metadata(tmp_path: Path) -> None:

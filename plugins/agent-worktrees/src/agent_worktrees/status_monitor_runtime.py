@@ -607,11 +607,11 @@ def _daemon_environment() -> dict[str, str]:
     from agent_procutil import contained_test_mode
     from plugin_resolve.environment import fresh_user_environment
     from plugin_resolve.git import resolve_git
-    from .daemon_launch_context import build
+    from . import app_footprint, daemon_launch_context
 
-    return build(
+    return daemon_launch_context.build(
         env, refresh=os.name == "nt" and not contained_test_mode(),
-        fresh=fresh_user_environment, git=resolve_git,
+        fresh=fresh_user_environment, git=resolve_git, app_slot=app_footprint.current,
         auth_excluded=status_updater_cli._BACKGROUND_AUTH_ENV_KEYS,
         scoped=_DAEMON_SESSION_SCOPED_ENV_KEYS, paths=_DAEMON_PATH_ENV_KEYS,
     )
@@ -898,7 +898,7 @@ def _monitor_session_state_handoff_path(
     if not session_id:
         return None
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(session_id))[:160] or "unknown"
-    return Path.home() / ".copilot" / "session-state" / safe / "handoff-request.json"
+    return cfg.copilot_home() / "session-state" / safe / "handoff-request.json"
 
 
 def _monitor_read_session_state_handoff(

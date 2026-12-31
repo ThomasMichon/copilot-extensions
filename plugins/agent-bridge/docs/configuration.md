@@ -46,11 +46,14 @@ wrapping), not an owned path forwarded to a foreign script.
 Repair assessment and elevation retain the selected installation's exact task
 name; an available installed task-name binding must agree with that selection.
 
-A disabled existing task retains an independent startup hold: provisioning
-does not enable it, installer startup does not bypass it, and absence refuses to erase
-that intent. Deliberately clear the disabled intent before task retirement;
-absence is not a service-disable switch. Maintenance/automatic-update holds
-retain their existing owner and scope. No replacement supervisor is installed.
+A disabled task retains its startup hold. Provisioning does not enable it,
+installer startup does not bypass it, and `absent` does not remove it. If no
+local daemon is running, install and update can select a runtime without
+starting the service. If an update would have to stop and restart a running
+daemon, it refuses to stop it while the task is disabled. Enable the task
+explicitly to permit startup or task retirement. `absent` does not disable the
+service. Maintenance and automatic-update holds remain separate.
+No replacement supervisor is installed.
 
 ## Files and selectors
 
@@ -156,7 +159,8 @@ All defaults/types below come from `ServiceConfig` and its nested models:
 | `timeouts.codespace_boot`, `.ssh_connect`, `.session_start`, `.session_new`, `.command`, `.session_host_ready` | Numeric seconds `300`, `120`, `240`, `1200`, `1800`, `90`. |
 | `retention.enabled`, `.max_age_hours`, `.statuses`, `.vacuum`, `.vacuum_min_free_mb`, `.sweep_interval_hours` | true, numeric `168`, list `ended/failed/stopped`, true, numeric `128`, numeric `12`. Live sessions remain protected by native GC admission. |
 | `worktree_discovery_interval` | Numeric seconds `0` (on-demand). |
-| `agent_roster_cache_interval` | Finite numeric seconds `12`, minimum `1`. |
+| `agent_roster_cache_interval` | Finite numeric seconds `60`, minimum `1`; background roster rescan cadence while readers are active. |
+| `agent_roster_cache_idle_interval` | Finite numeric seconds `300`; rescan cadence after 5 minutes without a roster reader; a reader that no sweep has serviced yet keeps the active cadence. A value not above `agent_roster_cache_interval` disables idle backoff. The published freshness bound stays three active intervals; a reader after it waits briefly for a fresh scan. Provider discovery is reconciled on its own age bound, not on every tick: the loop wakes in time to finish a sweep already in progress (one namespace-resolver timeout plus a 2-second margin) and a discovery pass (up to the roster watchdog timeout, 60 seconds with the defaults) before discovery would cross the freshness bound (about every 110 seconds with the defaults; every tick when the bound is shorter than that reserve). |
 | `idle_shutdown_seconds` | Integer `0` (disabled). |
 | `enable_credential_relay` | Boolean true; service startup, not configuration reading, owns relay activation. |
 | `session_host_stale_reap_seconds` | Integer `0` (age bound disabled). |
@@ -165,6 +169,7 @@ All defaults/types below come from `ServiceConfig` and its nested models:
 | `session_host_unexpected_reap_seconds`, `session_host_active_reap_seconds` | Integers `60`, `1800` for supported legacy Hosts; new core ACP Hosts do not expire from disconnect/status alone. Existing native child custody remains required. |
 | `live_stall_interrupt_after_s` | Integer `900`; nonpositive disables threshold-based interruption. |
 | `session_modes` | Native `SessionModes` object; see `preference_models.py` and existing machine-config session-mode section. |
+| `acp_defaults` | Native `AcpDefaults` object (`model`, `reasoning_effort`, both optional non-empty strings; default unset). Optional `<config_dir>/acp-defaults.json` provides a machine-local JSON drop-in with the same schema, overridden per field by `config.yaml#acp_defaults` and in-repo `RepoBridgeConfig.acp_defaults`. |
 | `remote_acp`, `remote_acp_bindings`, `remote_acp_auth_sources` | Maps of target/binding/approval objects from `remote_acp_config.py`; protected remote relationship and credential-custody inputs. |
 | `local_execution_space` | Native execution identity selector from `execution_identity_models.py`, not hostname or portable preference. |
 | `preference_source` | `caller-settings` default or `target-settings`; protected preference-source contract inherited from `PreferencePolicyFields`. |

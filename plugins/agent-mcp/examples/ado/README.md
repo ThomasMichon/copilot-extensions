@@ -130,6 +130,6 @@ copilot --agent ado-transform --allow-all --experimental \
   -p 'List the 3 most recent PRs in example-web (Example-Web): id + title.'
 ```
 
-> In your own repo, co-locate the bridge config next to the agent (e.g.
-> `.github/agents/<name>.mcp.yaml`) and point `--config` at it — exactly the
+> In your own repo, put the bridge config at
+> `.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml` and point `--config` at it — exactly the
 > pattern these examples use, just under `examples/ado/` here.

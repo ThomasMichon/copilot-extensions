@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 from dropin_registry import EntryDecision, EntryStatus, Finding, ScanAuthority, ScanSnapshot
@@ -25,14 +26,14 @@ _configuration_spec.loader.exec_module(_configuration_sdk)
 
 
 @pytest.fixture
-def api(monkeypatch, source_code):
+def api(monkeypatch: Any, source_code: Any) -> Any:
     monkeypatch.setitem(sys.modules, "configuration_layers", _configuration_sdk)
     name = "promotion_related_acquisition"
-    package = ModuleType(name)
+    package: Any = ModuleType(name)
     package.__path__ = []
     monkeypatch.setitem(sys.modules, name, package)
 
-    def stub(child, **fields):
+    def stub(child: Any, **fields: Any) -> Any:
         if child == "related":
             fields.setdefault(
                 "_ConfigContributionAnchor",
@@ -40,13 +41,13 @@ def api(monkeypatch, source_code):
                     "directory_form": False, "source_layer": "", "state_repo": "",
                 }),
             )
-        module = ModuleType(f"{name}.{child}")
+        module: Any = ModuleType(f"{name}.{child}")
         module.__dict__.update(fields)
         monkeypatch.setitem(sys.modules, module.__name__, module)
         setattr(package, child, module)
         return module
 
-    def load(child):
+    def load(child: Any) -> Any:
         spec = importlib.util.spec_from_file_location(f"{name}.{child}", SOURCE / f"{child}.py")
         assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
@@ -56,6 +57,7 @@ def api(monkeypatch, source_code):
         return module
 
     load("acquisition_report")
+    load("project_context")
     probes = load("source_probes")
     related = load("related_acquisition")
     config = load("config_acquisition")
@@ -63,10 +65,10 @@ def api(monkeypatch, source_code):
 
 
 @pytest.fixture(scope="session")
-def source_code():
-    compiled = {}
+def source_code() -> Any:
+    compiled: dict[Any, Any] = {}
 
-    def code(child):
+    def code(child: Any) -> Any:
         if child not in compiled:
             path = SOURCE / f"{child}.py"
             compiled[child] = compile(path.read_bytes(), str(path), "exec")
@@ -76,13 +78,13 @@ def source_code():
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_targeted_cli_reuses_selected_sources_and_topology(api, monkeypatch, explicit):
+def test_targeted_cli_reuses_selected_sources_and_topology(api: Any, monkeypatch: Any, explicit: Any) -> Any:
     from collections import Counter
 
-    calls = Counter()
+    calls: Counter[str] = Counter()
     selected_config = SimpleNamespace(machine="local")
     machines = {"local": SimpleNamespace(key="local", execution_platform="windows")}
-    source_reads = []
+    source_reads: list[Any] = []
     entry = SimpleNamespace(
         owner="", summary="", locus=SimpleNamespace(preferred="local"),
         bound_state_root=False,
@@ -93,14 +95,14 @@ def test_targeted_cli_reuses_selected_sources_and_topology(api, monkeypatch, exp
         detect_platform=lambda: "windows",
     )
 
-    def load_machines(anchor, *, config=None):
+    def load_machines(anchor: Any, *, config: Any=None) -> Any:
         source_reads.append((anchor, config))
         if anchor == "missing":
             raise FileNotFoundError
         return machines
 
     cfg.load_machines_yaml = load_machines
-    captured = []
+    captured: list[Any] = []
     api.stub("output", _json_output=captured.append)
     api.stub("state_root")
     api.stub("status_updater_cli")
@@ -114,7 +116,7 @@ def test_targeted_cli_reuses_selected_sources_and_topology(api, monkeypatch, exp
         effective_ai_attribution=lambda entry: {},
     )
 
-    def build_resolution(entry, **kwargs):
+    def build_resolution(entry: Any, **kwargs: Any) -> Any:
         assert kwargs["machine_match"]("local", kwargs["current_machine"])
         return SimpleNamespace(
             name="target", locus_kind="local", target_machine="",
@@ -127,13 +129,13 @@ def test_targeted_cli_reuses_selected_sources_and_topology(api, monkeypatch, exp
     monkeypatch.setattr(cli, "_related_anchor", lambda rest: "base")
     monkeypatch.setattr(cli, "_related_machine_entry", lambda entries, name: entries.get(name))
 
-    def anchors(base):
+    def anchors(base: Any) -> Any:
         calls["sources"] += 1
         return ["missing", "base"]
 
     topology = cli._related_current_topology
 
-    def current_topology(anchors, base):
+    def current_topology(anchors: Any, base: Any) -> Any:
         calls["topology"] += 1
         return topology(anchors, base)
 
@@ -147,9 +149,9 @@ def test_targeted_cli_reuses_selected_sources_and_topology(api, monkeypatch, exp
 
 
 @pytest.fixture
-def bound_projection(api, monkeypatch):
+def bound_projection(api: Any, monkeypatch: Any) -> Any:
     class LogicalPath(str):
-        def resolve(self):
+        def resolve(self: Any) -> Any:
             return self
 
     @dataclass
@@ -169,9 +171,9 @@ def bound_projection(api, monkeypatch):
     )
     canonical = SimpleNamespace(repo_class="knowledge")
     root = LogicalPath("logical-knowledge")
-    calls = []
+    calls: list[Any] = []
 
-    def resolve(name):
+    def resolve(name: Any) -> Any:
         calls.append(name)
         return canonical, root
 
@@ -188,8 +190,8 @@ def bound_projection(api, monkeypatch):
 
 @pytest.mark.parametrize("repo_class", ["knowledge", "worktree"])
 def test_bound_projection_preserves_policy_source_without_native_acquisition(
-    bound_projection, repo_class,
-):
+    bound_projection: Any, repo_class: Any,
+) -> Any:
     fixture = bound_projection
     fixture.canonical.repo_class = repo_class
     previous = fixture.entry(
@@ -208,8 +210,8 @@ def test_bound_projection_preserves_policy_source_without_native_acquisition(
 
 @pytest.mark.parametrize("fault", ["class", "root", "ambiguous"])
 def test_bound_projection_uncertainty_never_leaves_a_false_positive(
-    bound_projection, fault,
-):
+    bound_projection: Any, fault: Any,
+) -> Any:
     fixture = bound_projection
     anchors = [fixture.anchor]
     if fault == "class":
@@ -223,7 +225,7 @@ def test_bound_projection_uncertainty_never_leaves_a_false_positive(
         other.source_layer = "knowledge"
         other.state_repo = "other-binding"
         anchors.append(other)
-    observations = []
+    observations: list[Any] = []
     merged = SimpleNamespace(related={
         "notes": fixture.entry(name="notes"),
         "unrelated": fixture.entry(name="unrelated"),
@@ -238,7 +240,7 @@ def test_bound_projection_uncertainty_never_leaves_a_false_positive(
         fixture.api.related._synthesize_bound_state(anchors, merged, None)
 
 
-def test_entry_uncertainty_survives_complete_activation_without_discarding_positive(api, monkeypatch):
+def test_entry_uncertainty_survives_complete_activation_without_discarding_positive(api: Any, monkeypatch: Any) -> Any:
     root = Path("synthetic-plugin")
     plugin = ActivePlugin("sample@example", "sample", "example", root, ("global",))
     finding = Finding("plugin-activation", "unknown@example", "indeterminate", "unreadable-source", detail="private settings body")
@@ -266,10 +268,11 @@ def test_entry_uncertainty_survives_complete_activation_without_discarding_posit
 
 @pytest.mark.parametrize("decision_status", [EntryStatus.INDETERMINATE, None, EntryStatus.ACTIVE],
                          ids=["entry-uncertain", "registry-unavailable", "registry-with-entry"])
-def test_retained_dropin_data_is_not_fresh_confirmed_positive(api, decision_status):
+def test_retained_dropin_data_is_not_fresh_confirmed_positive(api: Any, decision_status: Any) -> Any:
     entry, target = Path("synthetic-pointer"), Path("synthetic-target")
     finding = Finding("config.d", str(entry), "indeterminate", "unreadable-source", detail="private YAML body")
     contribution = SimpleNamespace(owner="sample@example", target=target, raw_config={"setting": "retained-value"})
+    decisions: dict[str, Any]
     if decision_status is EntryStatus.INDETERMINATE:
         decisions = {str(entry): EntryDecision.indeterminate(finding)}
     elif decision_status is EntryStatus.ACTIVE:
@@ -281,9 +284,9 @@ def test_retained_dropin_data_is_not_fresh_confirmed_positive(api, decision_stat
         findings=(finding,), active_entries={str(entry): contribution}, active_configs=[contribution],
         snapshot=ScanSnapshot("config.d", ScanAuthority.COMPLETE, decisions),
     )
-    calls = []
+    calls: list[Any] = []
 
-    def scan(*args, **kwargs):
+    def scan(*args: Any, **kwargs: Any) -> Any:
         calls.append("scan")
         return owner
 
@@ -302,10 +305,10 @@ def test_retained_dropin_data_is_not_fresh_confirmed_positive(api, decision_stat
     assert report.reusable is False
 
 
-def test_machine_root_resolution_failure_is_owner_uncertainty(api):
-    calls = []
+def test_machine_root_resolution_failure_is_owner_uncertainty(api: Any) -> Any:
+    calls: list[Any] = []
 
-    def project_dir(project=None):
+    def project_dir(project: Any=None) -> Any:
         calls.append(project)
         raise ValueError("synthetic private resolution failure")
 
@@ -320,16 +323,16 @@ def test_machine_root_resolution_failure_is_owner_uncertainty(api):
     assert report.reusable is False
 
 
-def test_machine_marker_failure_keeps_later_positive_and_marker_order(api, monkeypatch):
+def test_machine_marker_failure_keeps_later_positive_and_marker_order(api: Any, monkeypatch: Any) -> Any:
     import stat
 
     api.stub("config", project_dir=lambda project=None: "overlay")
     owner = api.load("machine_config")
-    calls = []
+    calls: list[Any] = []
     expected = [owner.os.path.join("overlay", marker) for marker in owner._MARKERS]
     original_stat = owner.os.stat
 
-    def observed_stat(path, *args, **kwargs):
+    def observed_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
         if path not in expected:
             return original_stat(path, *args, **kwargs)
         calls.append(path)
@@ -353,16 +356,16 @@ def test_machine_marker_failure_keeps_later_positive_and_marker_order(api, monke
 
 
 @pytest.mark.parametrize("marker_state", ["missing", "regular-file", "first-directory"])
-def test_machine_marker_classification_keeps_absence_and_short_circuit(api, monkeypatch, marker_state):
+def test_machine_marker_classification_keeps_absence_and_short_circuit(api: Any, monkeypatch: Any, marker_state: Any) -> Any:
     import stat
 
     api.stub("config", project_dir=lambda project=None: "overlay")
     owner = api.load("machine_config")
-    calls = []
+    calls: list[Any] = []
     expected = [owner.os.path.join("overlay", marker) for marker in owner._MARKERS]
     original_stat = owner.os.stat
 
-    def observed_stat(path, *args, **kwargs):
+    def observed_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
         if path not in expected:
             return original_stat(path, *args, **kwargs)
         calls.append(path)
@@ -387,12 +390,12 @@ def test_machine_marker_classification_keeps_absence_and_short_circuit(api, monk
 
 
 @pytest.mark.parametrize("fault_field", ["role", "delegate"])
-def test_related_entry_report_isolates_conversion_fault_at_field_boundary(api, monkeypatch, fault_field):
+def test_related_entry_report_isolates_conversion_fault_at_field_boundary(api: Any, monkeypatch: Any, fault_field: Any) -> Any:
     document = {"related": {
         "first": {}, "broken": {fault_field: 123}, "last": {},
     }}
 
-    def convert(value):
+    def convert(value: Any) -> Any:
         if value == 123:
             raise AttributeError("synthetic private conversion body")
         return ""
@@ -407,7 +410,7 @@ def test_related_entry_report_isolates_conversion_fault_at_field_boundary(api, m
         fields[name] = lambda value: None
     api.stub("related", **fields)
     monkeypatch.setattr(Path, "read_text", lambda *a, **k: "synthetic document")
-    observations = []
+    observations: list[Any] = []
     value = api.related.parse_file(Path("related.yaml"), observations)
     assert set(value.related) == {"first", "last"}
     assert any(o.authority is ScanAuthority.INDETERMINATE for o in observations)
@@ -417,16 +420,16 @@ def test_related_entry_report_isolates_conversion_fault_at_field_boundary(api, m
 
 
 @pytest.mark.parametrize("outcome", ["missing", "wrong-kind", "loop", "file"])
-def test_source_probe_classifies_one_following_stat_without_boolean_suppression(api, monkeypatch, outcome):
+def test_source_probe_classifies_one_following_stat_without_boolean_suppression(api: Any, monkeypatch: Any, outcome: Any) -> Any:
     import errno
     import os
     import stat
 
     path = Path("synthetic-source")
-    calls = []
+    calls: list[Any] = []
     original = os.stat
 
-    def observed(candidate, *args, **kwargs):
+    def observed(candidate: Any, *args: Any, **kwargs: Any) -> Any:
         if candidate != path:
             return original(candidate, *args, **kwargs)
         calls.append((candidate, args, kwargs))
@@ -437,7 +440,7 @@ def test_source_probe_classifies_one_following_stat_without_boolean_suppression(
         return SimpleNamespace(st_mode=stat.S_IFDIR if outcome == "wrong-kind" else stat.S_IFREG)
 
     monkeypatch.setattr(os, "stat", observed)
-    observations = []
+    observations: list[Any] = []
     assert api.probes.probe_source(path, "file", observations, "source") is (outcome == "file")
     assert calls == [(path, (), {})]
     if outcome == "loop":
@@ -451,7 +454,7 @@ def test_source_probe_classifies_one_following_stat_without_boolean_suppression(
     assert "private lookup body" not in repr(observations)
 
 
-def test_manifest_helpers_keep_later_positive_without_hiding_first_failure(api, monkeypatch):
+def test_manifest_helpers_keep_later_positive_without_hiding_first_failure(api: Any, monkeypatch: Any) -> Any:
     import errno
     import json
     import os
@@ -459,10 +462,10 @@ def test_manifest_helpers_keep_later_positive_without_hiding_first_failure(api, 
 
     root = Path("synthetic-plugin")
     first, second = root / "plugin.json", root / ".claude-plugin" / "plugin.json"
-    calls = []
+    calls: list[Any] = []
     original = os.stat
 
-    def observed(candidate, *args, **kwargs):
+    def observed(candidate: Any, *args: Any, **kwargs: Any) -> Any:
         if candidate not in (first, second):
             return original(candidate, *args, **kwargs)
         calls.append(candidate)
@@ -471,13 +474,13 @@ def test_manifest_helpers_keep_later_positive_without_hiding_first_failure(api, 
         return SimpleNamespace(st_mode=stat.S_IFREG)
 
     monkeypatch.setattr(os, "stat", observed)
-    observations = []
+    observations: list[Any] = []
     assert api.related.has_plugin_manifest(root, observations)
     assert calls == [first, second]
     assert observations[0].authority is ScanAuthority.INDETERMINATE
     calls.clear()
 
-    def read(candidate, *args, **kwargs):
+    def read(candidate: Any, *args: Any, **kwargs: Any) -> Any:
         calls.append(candidate)
         if candidate == first:
             raise OSError(errno.ELOOP, "private manifest body")
@@ -493,24 +496,24 @@ def test_manifest_helpers_keep_later_positive_without_hiding_first_failure(api, 
 
 
 @pytest.mark.parametrize("operation", ["installed-anchor", "anchor-key"])
-def test_resolution_helpers_keep_legacy_fallback_and_observe_failure_once(api, monkeypatch, operation):
+def test_resolution_helpers_keep_legacy_fallback_and_observe_failure_once(api: Any, monkeypatch: Any, operation: Any) -> Any:
     import errno
     import os
 
     anchor, installed = Path("synthetic-anchor"), Path("synthetic-installed")
     api.stub("related", _PluginContributionAnchor=type("PluginAnchor", (str,), {}),
              installed_plugins_root=lambda: installed)
-    calls = []
+    calls: list[Any] = []
     original = Path.resolve
 
-    def resolve(candidate, *args, **kwargs):
+    def resolve(candidate: Any, *args: Any, **kwargs: Any) -> Any:
         if candidate not in (anchor, installed):
             return original(candidate, *args, **kwargs)
         calls.append(candidate)
         raise OSError(errno.ELOOP, "private resolution body")
 
     monkeypatch.setattr(Path, "resolve", resolve)
-    observations = []
+    observations: list[Any] = []
     if operation == "installed-anchor":
         assert api.related.is_installed_plugin_anchor(anchor, observations) is False
         assert calls == [installed]
@@ -522,12 +525,12 @@ def test_resolution_helpers_keep_legacy_fallback_and_observe_failure_once(api, m
 
 
 
-def _default_root_owner(api, monkeypatch):
+def _default_root_owner(api: Any, monkeypatch: Any) -> Any:
     api.stub("config")
     environment = {"synthetic": "repository-identity-environment"}
     api.stub("git_ops", repository_identity_env=lambda: environment)
     api.stub("repos")
-    boundary = ModuleType("agent_procutil")
+    boundary: Any = ModuleType("agent_procutil")
     boundary.no_window_kwargs = lambda: {"creationflags": 1234}
     monkeypatch.setitem(sys.modules, "agent_procutil", boundary)
     sources = api.load("config_sources")
@@ -537,13 +540,13 @@ def _default_root_owner(api, monkeypatch):
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "os-error", "nonzero", "empty", "none-output", "success"])
-def test_default_git_root_owner_reports_one_unchanged_lookup_without_private_output(api, monkeypatch, outcome):
+def test_default_git_root_owner_reports_one_unchanged_lookup_without_private_output(api: Any, monkeypatch: Any, outcome: Any) -> Any:
     import subprocess
 
     _, owner, environment = _default_root_owner(api, monkeypatch)
-    calls = []
+    calls: list[Any] = []
 
-    def lookup(argv, **kwargs):
+    def lookup(argv: Any, **kwargs: Any) -> Any:
         calls.append((argv, kwargs))
         if outcome == "timeout":
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output="private Git output", stderr="private Git error")
@@ -571,7 +574,7 @@ def test_default_git_root_owner_reports_one_unchanged_lookup_without_private_out
 
 
 @pytest.mark.parametrize("selection", ["explicit", "timeout-fallback"])
-def test_config_sources_uses_root_owner_once_and_preserves_explicit_bypass(api, monkeypatch, selection):
+def test_config_sources_uses_root_owner_once_and_preserves_explicit_bypass(api: Any, monkeypatch: Any, selection: Any) -> Any:
     import subprocess
 
     sources, owner, _ = _default_root_owner(api, monkeypatch)
@@ -580,9 +583,9 @@ def test_config_sources_uses_root_owner_once_and_preserves_explicit_bypass(api, 
     ))
     api.stub("machine_config", machine_config_root=lambda *a, **k: None,
              machine_config_root_report=lambda *a, **k: sources.AcquisitionReport("machine", None, ()))
-    calls = []
+    calls: list[Any] = []
 
-    def lookup(argv, **kwargs):
+    def lookup(argv: Any, **kwargs: Any) -> Any:
         calls.append((argv, kwargs))
         if selection == "explicit":
             raise AssertionError("explicit base must not call Git")
@@ -600,11 +603,11 @@ def test_config_sources_uses_root_owner_once_and_preserves_explicit_bypass(api, 
 
 
 
-def test_default_root_fixture_loads_without_ambient_procutil(api, monkeypatch):
-    attempts = []
+def test_default_root_fixture_loads_without_ambient_procutil(api: Any, monkeypatch: Any) -> Any:
+    attempts: list[Any] = []
 
     class DenyRealProcutil:
-        def find_spec(self, fullname, path=None, target=None):
+        def find_spec(self: Any, fullname: Any, path: Any=None, target: Any=None) -> Any:
             if fullname == "agent_procutil":
                 attempts.append(fullname)
                 raise ModuleNotFoundError("real procutil is outside the pure boundary", name=fullname)
@@ -621,13 +624,13 @@ def test_default_root_fixture_loads_without_ambient_procutil(api, monkeypatch):
 
 
 
-def test_config_report_request_collection_restores_nested_failure_and_opaque_owners(api):
+def test_config_report_request_collection_restores_nested_failure_and_opaque_owners(api: Any) -> Any:
     value = object()
     failure = ValueError("synthetic private failure")
-    inner = []
-    calls = []
+    inner: list[Any] = []
+    calls: list[Any] = []
 
-    def load(path, **options):
+    def load(path: Any, **options: Any) -> Any:
         calls.append((path, options))
         api.config.full_load_started()
         api.config.opaque_source(str(path))
@@ -656,11 +659,11 @@ def test_config_report_request_collection_restores_nested_failure_and_opaque_own
     assert outer.reusable is False
 
 
-def test_config_report_unattributed_cached_value_is_not_replayed(api):
-    calls = []
+def test_config_report_unattributed_cached_value_is_not_replayed(api: Any) -> Any:
+    calls: list[Any] = []
     value = object()
 
-    def load(*args, **kwargs):
+    def load(*args: Any, **kwargs: Any) -> Any:
         calls.append((args, kwargs))
         return value
 
@@ -674,12 +677,12 @@ def test_config_report_unattributed_cached_value_is_not_replayed(api):
 
 
 @pytest.mark.parametrize("mode", ["absent", "empty", "malformed", "partial", "snapshot", "replacement"])
-def test_committed_config_report_preserves_canonical_acquisition_and_snapshot_metadata(api, monkeypatch, mode):
-    calls = []
+def test_committed_config_report_preserves_canonical_acquisition_and_snapshot_metadata(api: Any, monkeypatch: Any, mode: Any) -> Any:
+    calls: list[Any] = []
     text = {"empty": b"", "malformed": b"marker: [\n", "replacement": b"marker: \xff\n"}.get(mode, b"marker: fixture\n")
     packet = b"a" * 40 + b" blob " + str(len(text)).encode() + b"\n" + text + b"\n"
 
-    def git(*args, **kwargs):
+    def git(*args: Any, **kwargs: Any) -> Any:
         calls.append(args)
         if args[0] == "symbolic-ref":
             return SimpleNamespace(returncode=1 if mode == "absent" else 0,
@@ -693,9 +696,9 @@ def test_committed_config_report_preserves_canonical_acquisition_and_snapshot_me
 
     original_exists = api.config.source_exists
 
-    def absent(path, stage):
+    def absent(path: Any, stage: Any) -> Any:
         class AbsentPath(str):
-            def exists(self):
+            def exists(self: Any) -> Any:
                 return False
         return original_exists(AbsentPath(str(path)), stage)
 
@@ -722,7 +725,7 @@ def test_committed_config_report_preserves_canonical_acquisition_and_snapshot_me
 
 
 @pytest.mark.parametrize("mode", ["absent", "empty", "value", "malformed", "encoding", "unreadable"])
-def test_strict_mapping_owner_preserves_original_read_and_consumer_provenance(api, mode):
+def test_strict_mapping_owner_preserves_original_read_and_consumer_provenance(api: Any, mode: Any) -> Any:
     import errno
 
     api.stub("config")
@@ -732,17 +735,17 @@ def test_strict_mapping_owner_preserves_original_read_and_consumer_provenance(ap
     owner = api.load("repos_configuration_sources")
     api.stub("git_ops", git=lambda *a, **k: None)
     consumer = api.load("inrepo_config_source")
-    calls = []
+    calls: list[Any] = []
     failure = OSError(errno.ELOOP, "private native failure body")
     content = {"empty": b"", "malformed": b"private_setting: [\n", "encoding": b"\xff"}.get(
         mode, b"setting: private-value\n",
     )
 
     class SyntheticSource:
-        def __str__(self):
+        def __str__(self: Any) -> Any:
             return "synthetic-strict.yaml"
 
-        def read_bytes(self):
+        def read_bytes(self: Any) -> Any:
             calls.append("read")
             if mode == "absent":
                 raise FileNotFoundError("private disappearance body")
@@ -783,8 +786,8 @@ def test_strict_mapping_owner_preserves_original_read_and_consumer_provenance(ap
         ))
 
 
-def _registered_owner(api, monkeypatch):
-    sdk = ModuleType("config_migrate")
+def _registered_owner(api: Any, monkeypatch: Any) -> Any:
+    sdk: Any = ModuleType("config_migrate")
     sdk.ManagedFile = lambda *a, **k: None
     sdk.SchemaRegistry = lambda: SimpleNamespace(register=lambda *a, **k: None)
     sdk.migrate_doc = lambda doc, *args: (doc, False)
@@ -793,7 +796,10 @@ def _registered_owner(api, monkeypatch):
     migration = api.load("config_migrations")
 
     class Registry:
-        def __init__(self, **fields):
+        def __init__(self: Any, **fields: Any) -> None:
+            self.repos: dict[str, Any]
+            self.srcroot: dict[str, Any]
+            self.account_map: dict[str, Any]
             self.repos, self.srcroot, self.account_map = {}, {}, {}
             self.__dict__.update(fields)
 
@@ -808,11 +814,11 @@ def _registered_owner(api, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["absent", "empty", "partial", "fields", "malformed", "unreadable", "unattributed-migration"])
-def test_registered_owner_report_retains_original_acquisition_and_partial_values(api, monkeypatch, mode):
+def test_registered_owner_report_retains_original_acquisition_and_partial_values(api: Any, monkeypatch: Any, mode: Any) -> Any:
     owner, migration = _registered_owner(api, monkeypatch)
     if mode == "unattributed-migration":
         monkeypatch.setattr(migration, "migrate_loaded", lambda doc, schema_id: doc)
-    calls = []
+    calls: list[Any] = []
     content = {
         "empty": b"{}\n", "partial": b"repos:\n  good: {default_branch: dev}\n  bad: []\n",
         "fields": b"srcroot: []\naccount_map: []\nrepos:\n  good: {default_branch: dev}\n  lossy: {agent: maybe, tags: wrong, remote: [], visibility: unknown}\n",
@@ -820,14 +826,14 @@ def test_registered_owner_report_retains_original_acquisition_and_partial_values
     }.get(mode, b"{}\n")
 
     class SyntheticSource:
-        def __str__(self):
+        def __str__(self: Any) -> Any:
             return "synthetic-registry.yaml"
 
-        def resolve(self):
+        def resolve(self: Any) -> Any:
             calls.append("resolve")
             return self
 
-        def read_bytes(self):
+        def read_bytes(self: Any) -> Any:
             calls.append("read")
             if mode == "absent":
                 raise FileNotFoundError("private disappearance")
@@ -853,11 +859,12 @@ def test_registered_owner_report_retains_original_acquisition_and_partial_values
 
 
 @pytest.mark.parametrize("mode", ["unavailable", "error", "success", "unchanged"])
-def test_original_migration_branch_report_preserves_identity_without_second_attempt(api, monkeypatch, mode):
+def test_original_migration_branch_report_preserves_identity_without_second_attempt(api: Any, monkeypatch: Any, mode: Any) -> Any:
     _, migration = _registered_owner(api, monkeypatch)
+    calls: list[Any]
     original, changed, calls = {"private-setting": "private-value"}, {"schema_version": 1}, []
 
-    def migrate(doc, schema_id, registry):
+    def migrate(doc: Any, schema_id: Any, registry: Any) -> Any:
         calls.append(doc)
         if mode == "error":
             raise ValueError("private migration failure body")
@@ -876,10 +883,10 @@ def test_original_migration_branch_report_preserves_identity_without_second_atte
 
 
 @pytest.mark.parametrize("mode", ["owned", "failed", "replacement"])
-def test_registry_consumer_boundary_uses_only_original_request_observations(api, mode):
-    from promotion_related_acquisition.acquisition_report import observe
+def test_registry_consumer_boundary_uses_only_original_request_observations(api: Any, mode: Any) -> Any:
+    observe = getattr(sys.modules["promotion_related_acquisition.acquisition_report"], "observe")
 
-    calls = []
+    calls: list[Any] = []
     with api.config.capture_config_observations() as observations:
         observe(observations, "old-source", "repository-registry", ScanAuthority.COMPLETE)
         start = api.config.registry_call_started()
@@ -901,7 +908,7 @@ def test_registry_consumer_boundary_uses_only_original_request_observations(api,
     ("registry", "empty"), ("registry", "populated"), ("registry", "partial"),
     ("base", "empty"), ("base", "populated"), ("base", "partial"),
 ])
-def test_report_wrappers_retain_missing_owner_uncertainty_without_replay(api, monkeypatch, kind, mode):
+def test_report_wrappers_retain_missing_owner_uncertainty_without_replay(api: Any, monkeypatch: Any, kind: Any, mode: Any) -> Any:
     api.stub("config")
     api.stub("config_dropins", scan_config_dropin_registry=lambda *a, **k: None)
     registered, migration = _registered_owner(api, monkeypatch)
@@ -909,17 +916,17 @@ def test_report_wrappers_retain_missing_owner_uncertainty_without_replay(api, mo
     mapping = api.load("repos_configuration_sources")
     api.stub("git_ops", git=lambda *a, **k: pytest.fail("report replayed Git acquisition"))
     base = api.load("inrepo_config_source")
-    calls = []
+    calls: list[Any] = []
 
     class SyntheticSource:
-        def __str__(self):
+        def __str__(self: Any) -> Any:
             return "synthetic-replacement.yaml"
 
-        def read_bytes(self):
+        def read_bytes(self: Any) -> Any:
             calls.append("read")
             return b"{}\n"
 
-        def exists(self):
+        def exists(self: Any) -> Any:
             pytest.fail("report added a presence probe")
 
     path = SyntheticSource()
@@ -929,7 +936,7 @@ def test_report_wrappers_retain_missing_owner_uncertainty_without_replay(api, mo
     else:
         value = {} if mode == "empty" else {"marker": "available"}
 
-    def replacement(*args, **kwargs):
+    def replacement(*args: Any, **kwargs: Any) -> Any:
         calls.append("owner")
         if mode == "partial":
             transaction.read_bytes(path)
@@ -957,18 +964,18 @@ def test_report_wrappers_retain_missing_owner_uncertainty_without_replay(api, mo
 
 
 class _ProjectsSource:
-    def __init__(self, calls, content, *, present=True, error=None, on_read=None):
+    def __init__(self: Any, calls: Any, content: Any, *, present: Any=True, error: Any=None, on_read: Any=None) -> None:
         self.calls, self.content = calls, content
         self.present, self.error, self.on_read = present, error, on_read
 
-    def __str__(self):
+    def __str__(self: Any) -> Any:
         return "synthetic-projects.yaml"
 
-    def exists(self):
+    def exists(self: Any) -> Any:
         self.calls.append("exists")
         return self.present
 
-    def read_text(self, *, encoding):
+    def read_text(self: Any, *, encoding: Any) -> Any:
         assert encoding == "utf-8"
         self.calls.append("read")
         if self.error is not None:
@@ -978,7 +985,7 @@ class _ProjectsSource:
         return self.content
 
 
-def _projects_owner(api, monkeypatch):
+def _projects_owner(api: Any, monkeypatch: Any) -> Any:
     registered, migration = _registered_owner(api, monkeypatch)
     strict = api.load("strict_yaml")
     owner = api.load("projects_registry")
@@ -989,10 +996,12 @@ def _projects_owner(api, monkeypatch):
     "empty-document", "empty-mapping", "populated", "negative-exists", "read-error",
     "malformed", "invalid-shape", "migration-unavailable", "migration-error",
 ])
-def test_projects_owner_retains_original_acquisition_outcomes(api, monkeypatch, mode):
+def test_projects_owner_retains_original_acquisition_outcomes(api: Any, monkeypatch: Any, mode: Any) -> Any:
     import yaml
 
     owner, migration, strict, _ = _projects_owner(api, monkeypatch)
+    calls: list[Any]
+    decoded: list[Any]
     calls, decoded = [], []
     error = PermissionError("private original projects read")
     content = {
@@ -1003,13 +1012,13 @@ def test_projects_owner_retains_original_acquisition_outcomes(api, monkeypatch, 
                              error=error if mode == "read-error" else None)
     native_parse = strict._StrictLoader.get_single_data
 
-    def parse(loader):
+    def parse(loader: Any) -> Any:
         calls.append("parse")
         value = native_parse(loader)
         decoded.append(value)
         return value
 
-    def migrate(doc, schema_id, registry):
+    def migrate(doc: Any, schema_id: Any, registry: Any) -> Any:
         calls.append("migrate")
         assert schema_id == migration.SCHEMA_PROJECTS
         if mode == "migration-error":
@@ -1059,20 +1068,22 @@ def test_projects_owner_retains_original_acquisition_outcomes(api, monkeypatch, 
 
 
 @pytest.mark.parametrize("mode", ["repository-first", "projects-fallback", "repository-failure", "opaque-reader"])
-def test_adoption_defaults_keep_original_order_and_replacement_opacity(api, monkeypatch, mode):
+def test_adoption_defaults_keep_original_order_and_replacement_opacity(api: Any, monkeypatch: Any, mode: Any) -> Any:
     owner, _migration, _strict, registered = _projects_owner(api, monkeypatch)
+    calls: list[Any]
+    discarded: list[Any]
     calls, discarded = [], []
     branch = "registry" if mode == "repository-first" else ""
 
     class RepositorySource:
-        def __str__(self):
+        def __str__(self: Any) -> Any:
             return "synthetic-repos.yaml"
 
-        def resolve(self):
+        def resolve(self: Any) -> Any:
             calls.append("repository-resolve")
             return self
 
-        def read_bytes(self):
+        def read_bytes(self: Any) -> Any:
             calls.append("repository-read")
             return f"repos: {{sample: {{default_branch: '{branch}'}}}}\n".encode("utf-8")
 
@@ -1081,18 +1092,18 @@ def test_adoption_defaults_keep_original_order_and_replacement_opacity(api, monk
         calls, "schema_version: 2\nprojects: {sample: {default_branch: 42, base_repo: true}}\n",
     )
 
-    def repository():
+    def repository() -> Any:
         calls.append("repository")
         if mode == "repository-failure":
             raise PermissionError("private repository consumer failure")
         return registered.read_registry(repository_source)
 
-    def projects(path):
+    def projects(path: Any) -> Any:
         assert path is projects_source
         calls.append("projects")
         return owner.parse_projects_registry(projects_source)
 
-    def replacement(path):
+    def replacement(path: Any) -> Any:
         discarded.append(projects(path))
         return {"projects": {"sample": {"default_branch": "replacement", "base_repo": False}}}
 
@@ -1121,29 +1132,31 @@ def test_adoption_defaults_keep_original_order_and_replacement_opacity(api, monk
 
 
 @pytest.mark.parametrize("mode", ["same-globals-migration", "self-restoring-loader", "read-time-swap"])
-def test_projects_callbacks_bind_actual_callable_identity_and_selection(api, monkeypatch, mode):
+def test_projects_callbacks_bind_actual_callable_identity_and_selection(api: Any, monkeypatch: Any, mode: Any) -> Any:
     from types import FunctionType
 
     owner, migration, strict, _ = _projects_owner(api, monkeypatch)
+    calls: list[Any]
+    discarded: list[Any]
     calls, discarded = [], []
     value = {"schema_version": 2, "projects": {"sample": {"base_repo": True}}}
     native_loader = owner.load_projects_document
     native_parse = strict._StrictLoader.get_single_data
 
-    def parse(loader):
+    def parse(loader: Any) -> Any:
         calls.append("parse")
         return native_parse(loader)
 
-    def restore_loader(content):
+    def restore_loader(content: Any) -> Any:
         discarded.append(native_loader(content))
         monkeypatch.setattr(owner, "load_projects_document", native_loader)
         return value
 
-    def swapped_loader(content):
+    def swapped_loader(content: Any) -> Any:
         calls.append("replacement")
         return {"schema_version": 2, "projects": {"sample": {"base_repo": False}}}
 
-    def replacement_migration(doc, schema_id):
+    def replacement_migration(doc: Any, schema_id: Any) -> Any:
         namespace = globals()
         original = namespace["_ORIGINAL_MIGRATE_LOADED"](doc, schema_id)
         namespace["_cohort_discarded"].append(original)
@@ -1181,17 +1194,17 @@ def test_projects_callbacks_bind_actual_callable_identity_and_selection(api, mon
     assert api.config.current_observations() is None
 
 
-def _knowledge_owner(api, monkeypatch):
+def _knowledge_owner(api: Any, monkeypatch: Any) -> Any:
     import builtins
     import io
     import os
     import stat
 
-    boundary = ModuleType("agent_procutil")
+    boundary: Any = ModuleType("agent_procutil")
     boundary.no_window_kwargs = lambda: {"creationflags": 1234}
     monkeypatch.setitem(sys.modules, "agent_procutil", boundary)
     _registered_owner(api, monkeypatch)
-    transport = ModuleType("machine_transport")
+    transport: Any = ModuleType("machine_transport")
     for name in (
         "MachineEntry", "SSHEnvironment", "find_machine_entry", "machine_name", "detect_platform",
         "find_machine_metadata", "merge_machines_yaml", "normalize_machine_entries", "parse_machines_yaml_file",
@@ -1200,8 +1213,8 @@ def _knowledge_owner(api, monkeypatch):
     monkeypatch.setitem(sys.modules, "machine_transport", transport)
     for name in ("project_state", "machine_instructions"):
         api.stub(name)
-    registry = api.load("registry_paths")
-    monkeypatch.setattr(registry, "installation_context", lambda: {})
+    registry_paths = api.load("registry_paths")
+    monkeypatch.setattr(registry_paths, "installation_context", lambda: {})
     api.stub("publication_deadline", DEFAULT_PUSH_TIMEOUT=30, validate=lambda value: value)
     api.stub("codename_config", CodenameConfig=SimpleNamespace, parse_codename=lambda value: value)
     api.stub("pr_observation_config", ObservationConfig=SimpleNamespace, parse_observation=lambda value: value)
@@ -1211,9 +1224,9 @@ def _knowledge_owner(api, monkeypatch):
     api.load("pr_related_binding")
     api.stub("config_cache", ConfigCacheSession=SimpleNamespace,
              cached_load_config_scope=lambda: None, memoize_in_scope=lambda fn, *a, **k: fn(*a, **k))
-    calls = []
+    calls: list[Any] = []
 
-    def git(*args, **kwargs):
+    def git(*args: Any, **kwargs: Any) -> Any:
         calls.append(("git", str(kwargs["cwd"])))
         return SimpleNamespace(returncode=1, stdout="", stderr="")
 
@@ -1234,19 +1247,19 @@ def _knowledge_owner(api, monkeypatch):
     state = SimpleNamespace(registered=True, on_read=None, errors={}, parsed={})
     native_exists, native_stat, native_open, native_load = Path.exists, os.stat, builtins.open, owner.yaml.load
 
-    def exists(path):
+    def exists(path: Any) -> Any:
         if path.parts and path.parts[0] in (str(launch), str(knowledge)):
             calls.append(("exists", str(path)))
             return path in documents and documents[path] is not None
         return native_exists(path)
 
-    def source_stat(path, *args, **kwargs):
+    def source_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(path, (str, Path)) and Path(path) in documents:
             calls.append(("stat", str(path)))
             return SimpleNamespace(st_mode=stat.S_IFREG)
         return native_stat(path, *args, **kwargs)
 
-    def read(path, *args, **kwargs):
+    def read(path: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(path, (str, Path)) and Path(path) in documents:
             path = Path(path)
             calls.append(("read", str(path)))
@@ -1260,7 +1273,7 @@ def _knowledge_owner(api, monkeypatch):
             return stream
         return native_open(path, *args, **kwargs)
 
-    def parse(stream, *args, **kwargs):
+    def parse(stream: Any, *args: Any, **kwargs: Any) -> Any:
         name = getattr(stream, "name", None)
         path = Path(name) if name is not None else None
         if path in documents:
@@ -1271,7 +1284,7 @@ def _knowledge_owner(api, monkeypatch):
             state.parsed[path] = value
         return value
 
-    def registry():
+    def registry() -> Any:
         calls.append(("registry", "knowledge"))
         entry = SimpleNamespace(local_path=lambda platform: str(knowledge))
         return SimpleNamespace(repos={"knowledge": entry} if state.registered else {})
@@ -1286,7 +1299,7 @@ def _knowledge_owner(api, monkeypatch):
                            launch=launch_file, knowledge=knowledge_file)
 
 
-def _knowledge_report(api, source):
+def _knowledge_report(api: Any, source: Any) -> Any:
     owner = source.owner
     with api.config.capture_config_observations() as observations:
         value = api.config.knowledge_call(
@@ -1297,7 +1310,7 @@ def _knowledge_report(api, source):
 
 
 @pytest.mark.parametrize("mode", ["unbound", "stateful", "unregistered", "invalid-binding"])
-def test_knowledge_preference_owner_gate_decisions(api, monkeypatch, mode):
+def test_knowledge_preference_owner_gate_decisions(api: Any, monkeypatch: Any, mode: Any) -> Any:
     source = _knowledge_owner(api, monkeypatch)
     if mode == "unbound":
         source.machine["knowledge_repo"] = ""
@@ -1333,7 +1346,7 @@ def test_knowledge_preference_owner_gate_decisions(api, monkeypatch, mode):
 
 
 @pytest.mark.parametrize("mode", ["complete", "malformed", "missing", "denied"])
-def test_knowledge_preference_child_reads_preserve_values_and_uncertainty(api, monkeypatch, mode):
+def test_knowledge_preference_child_reads_preserve_values_and_uncertainty(api: Any, monkeypatch: Any, mode: Any) -> Any:
     source = _knowledge_owner(api, monkeypatch)
     if mode == "malformed":
         source.documents[source.knowledge] = "copilot_profiles: [\n"
@@ -1371,17 +1384,17 @@ def test_knowledge_preference_child_reads_preserve_values_and_uncertainty(api, m
     "late-selection", "same-globals-reader", "self-restoring-reader", "same-globals-resolver",
     "self-restoring-resolver", "same-globals-preferences", "self-restoring-preferences",
 ])
-def test_knowledge_preference_callbacks_capture_actual_selection(api, monkeypatch, mode):
+def test_knowledge_preference_callbacks_capture_actual_selection(api: Any, monkeypatch: Any, mode: Any) -> Any:
     from types import FunctionType
 
     source = _knowledge_owner(api, monkeypatch)
     owner = source.owner
     if mode == "late-selection":
-        def resolver(name, platform):
+        def resolver(name: Any, platform: Any) -> Any:
             source.calls.append(("replacement-resolver", name))
             return "synthetic-knowledge"
 
-        def on_read(path):
+        def on_read(path: Any) -> Any:
             if path == source.launch:
                 monkeypatch.setattr(owner, "_resolve_anchor_from_registry", resolver)
 
@@ -1393,7 +1406,7 @@ def test_knowledge_preference_callbacks_capture_actual_selection(api, monkeypatc
         }[mode.rsplit("-", 1)[1]]
         original = getattr(owner, callback_name)
 
-        def wrapper(*args, **kwargs):
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
             if mode.startswith("self-restoring"):
                 monkeypatch.setattr(owner, callback_name, original)
             return original(*args, **kwargs)
@@ -1419,33 +1432,34 @@ def test_knowledge_preference_callbacks_capture_actual_selection(api, monkeypatc
 
 
 @pytest.mark.parametrize("mode", ["unselected", "selected", "helper-error", "resolver-error", "bound-method"])
-def test_installation_context_original_decision_keeps_delegation_opaque(api, monkeypatch, mode):
+def test_installation_context_original_decision_keeps_delegation_opaque(api: Any, monkeypatch: Any, mode: Any) -> Any:
     import os
 
     registry = api.load("registry_paths")
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", " " if mode == "unselected" else "synthetic-context")
+    calls: list[Any]
     result, root, calls = {"marketplaceId": "example"}, Path("synthetic-payload"), []
     error = ValueError("private helper bytes") if mode == "helper-error" else PermissionError("private context bytes")
 
-    def resolve(**kwargs):
+    def resolve(**kwargs: Any) -> Any:
         calls.append("resolve")
         assert kwargs["payload_root"] is root and kwargs["environment"] is os.environ
         if mode == "resolver-error":
             raise error
         return result
 
-    def rebound(**kwargs):
+    def rebound(**kwargs: Any) -> Any:
         pytest.fail("resolver method was selected after payload-root argument evaluation")
 
     helper = SimpleNamespace(resolve_registry_context=resolve)
 
-    def select_helper():
+    def select_helper() -> Any:
         calls.append("helper")
         if mode == "helper-error":
             raise error
         return helper
 
-    def payload():
+    def payload() -> Any:
         calls.append("payload")
         if mode == "bound-method":
             helper.resolve_registry_context = rebound
@@ -1485,7 +1499,7 @@ def test_installation_context_original_decision_keeps_delegation_opaque(api, mon
 
 
 @pytest.mark.parametrize("mode", ["late-selection", "same-globals", "self-restoring", "nested-original"])
-def test_installation_context_config_call_qualifies_actual_selected_owner(api, monkeypatch, mode):
+def test_installation_context_config_call_qualifies_actual_selected_owner(api: Any, monkeypatch: Any, mode: Any) -> Any:
     from types import FunctionType
 
     source = _knowledge_owner(api, monkeypatch)
@@ -1493,9 +1507,10 @@ def test_installation_context_config_call_qualifies_actual_selected_owner(api, m
     registry = sys.modules[owner.__package__ + ".registry_paths"]
     original = registry._INSTALLATION_CONTEXT_OWNER
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "")
+    calls: list[Any]
     calls, base = [], {"headless": True}
 
-    def wrapper():
+    def wrapper() -> Any:
         calls.append("replacement")
         if mode == "self-restoring":
             monkeypatch.setattr(registry, "installation_context", original)
@@ -1509,7 +1524,7 @@ def test_installation_context_config_call_qualifies_actual_selected_owner(api, m
     )
     assert selected.__globals__ is original.__globals__
 
-    def base_read(*args, **kwargs):
+    def base_read(*args: Any, **kwargs: Any) -> Any:
         calls.append("base")
         monkeypatch.setattr(registry, "installation_context", selected)
         return base
@@ -1535,36 +1550,37 @@ def test_installation_context_config_call_qualifies_actual_selected_owner(api, m
     assert report.reusable is False and api.config.current_observations() is None
 
 
-def _control_plane_owner(api, monkeypatch):
+def _control_plane_owner(api: Any, monkeypatch: Any) -> Any:
+    calls: list[Any]
     calls, project, pr = [], object(), {"enabled": True}
     state = SimpleNamespace(anchor="control", plugins=["plugin"], error=None, rebind=False)
 
-    def discover():
+    def discover() -> Any:
         calls.append("discover")
         return state.anchor
 
-    def plugins():
+    def plugins() -> Any:
         calls.append("plugins")
         return state.plugins
 
-    def local_path():
+    def local_path() -> Any:
         calls.append("local")
         return "control"
 
-    def registry():
+    def registry() -> Any:
         calls.append("registry")
         return [SimpleNamespace(name="control", local_path=local_path)]
 
-    def rebound(*args, **kwargs):
+    def rebound(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("source callback was rebound after nested project argument evaluation")
 
-    def load_project(name, **kwargs):
+    def load_project(name: Any, **kwargs: Any) -> Any:
         calls.append(("project", name, kwargs))
         if state.rebind:
             monkeypatch.setattr(sources_module, "config_source_anchors", rebound)
         return project
 
-    def sources(config, *, base_anchor, family="configuration"):
+    def sources(config: Any, *, base_anchor: Any, family: Any="configuration") -> Any:
         if config is not project:
             assert family == "registry"
             calls.append("execution-sources")
@@ -1577,11 +1593,11 @@ def _control_plane_owner(api, monkeypatch):
         return [SimpleNamespace(anchor="control", origin="harness"),
                 SimpleNamespace(anchor="knowledge", origin="knowledge", state_repo="notes")]
 
-    def contribution(anchor, origin, *, state_repo=""):
+    def contribution(anchor: Any, origin: Any, *, state_repo: Any="") -> Any:
         assert state_repo == ("notes" if origin == "knowledge" else "")
         return f"{origin}:{anchor}"
 
-    def graft(anchors):
+    def graft(anchors: Any) -> Any:
         calls.append(("graft", tuple(anchors)))
         if state.error == "graft":
             raise ValueError("private graft body")
@@ -1589,9 +1605,13 @@ def _control_plane_owner(api, monkeypatch):
             "target": SimpleNamespace(pr=pr), "empty": SimpleNamespace(pr={}), "missing": SimpleNamespace(),
         })
 
+    def anchor_key(anchor: Any) -> Any:
+        calls.append(("key", anchor))
+        return anchor
+
     api.stub("machine_identity", configured_machine_binding=lambda *a: "fixture")
     api.stub("related", find_control_plane_anchor=discover, installed_plugin_related_anchors=plugins,
-             _anchor_key=lambda anchor: calls.append(("key", anchor)) or anchor,
+             _anchor_key=anchor_key,
              config_contribution_anchor=contribution, read_related_grafted=graft)
     sources_module = api.stub("state_root", config_source_anchors=sources)
     owner = _knowledge_owner(api, monkeypatch).owner
@@ -1603,7 +1623,7 @@ def _control_plane_owner(api, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["unselected", "selected-bound-callee"])
-def test_control_plane_original_decision_keeps_children_opaque(api, monkeypatch, mode):
+def test_control_plane_original_decision_keeps_children_opaque(api: Any, monkeypatch: Any, mode: Any) -> Any:
     source = _control_plane_owner(api, monkeypatch)
     if mode == "unselected":
         source.state.anchor, source.state.plugins = None, []
@@ -1631,7 +1651,7 @@ def test_control_plane_original_decision_keeps_children_opaque(api, monkeypatch,
 
 
 @pytest.mark.parametrize("mode", ["sources", "graft"], ids=["inner-fallback", "outer-caught"])
-def test_control_plane_caught_errors_preserve_fallback_and_sanitize(api, monkeypatch, mode):
+def test_control_plane_caught_errors_preserve_fallback_and_sanitize(api: Any, monkeypatch: Any, mode: Any) -> Any:
     source = _control_plane_owner(api, monkeypatch)
     source.state.error = mode
     with api.config.capture_config_observations() as observations:
@@ -1657,16 +1677,18 @@ def test_control_plane_caught_errors_preserve_fallback_and_sanitize(api, monkeyp
 
 
 @pytest.mark.parametrize("mode", ["same-globals", "self-restoring", "nested-original"])
-def test_control_plane_caller_qualifies_actual_selected_callback(api, monkeypatch, mode):
+def test_control_plane_caller_qualifies_actual_selected_callback(api: Any, monkeypatch: Any, mode: Any) -> Any:
     from types import FunctionType
 
     source = _control_plane_owner(api, monkeypatch)
+    calls: list[Any]
+    built: list[Any]
     owner, calls, built = source.owner, [], []
     original = owner._control_plane_related_pr_map
     replacement_pr = {"enabled": False}
     machine, global_path = Path("synthetic-machine.yaml"), Path("synthetic-global.yaml")
 
-    def wrapper():
+    def wrapper() -> Any:
         calls.append("replacement")
         if mode == "self-restoring":
             monkeypatch.setattr(owner, "_control_plane_related_pr_map", original)
@@ -1678,7 +1700,7 @@ def test_control_plane_caller_qualifies_actual_selected_callback(api, monkeypatc
     replacement = FunctionType(wrapper.__code__, original.__globals__, closure=wrapper.__closure__)
     assert replacement.__globals__ is original.__globals__
 
-    def read(path):
+    def read(path: Any) -> Any:
         calls.append(("yaml", path))
         if path == global_path:
             return {}
@@ -1687,11 +1709,11 @@ def test_control_plane_caller_qualifies_actual_selected_callback(api, monkeypatc
         return {"repo_name": "target", "platform": "windows", "machine": "fixture",
                 "repos": {"target": {"anchor": "target"}}}
 
-    def build(raw, anchor, worktree_root):
+    def build(raw: Any, anchor: Any, worktree_root: Any) -> Any:
         built.append(raw)
         return SimpleNamespace(anchor=anchor)
 
-    def premature():
+    def premature() -> Any:
         pytest.fail("control-plane callback was selected before config acquisition")
 
     monkeypatch.setattr(owner, "_control_plane_related_pr_map", premature)
@@ -1729,7 +1751,7 @@ def test_control_plane_caller_qualifies_actual_selected_callback(api, monkeypatc
 @pytest.mark.parametrize("override", [
     {}, {"copilot_plugin_profile": "alternate.json"}, {"copilot_plugin_profile": None},
 ], ids=["base", "override", "opt-out"])
-def test_tool_profile_native_repo_merge_preserves_selection_and_optout(api, monkeypatch, override):
+def test_tool_profile_native_repo_merge_preserves_selection_and_optout(api: Any, monkeypatch: Any, override: Any) -> Any:
     owner = _knowledge_owner(api, monkeypatch).owner
     api.load("config_sources")
     base = {"copilot_plugin_profile": "profiles/tools.json"}
@@ -1743,7 +1765,7 @@ def test_tool_profile_native_repo_merge_preserves_selection_and_optout(api, monk
 
 
 @pytest.mark.parametrize("value", [False, 3, [], ""], ids=["boolean", "number", "list", "empty"])
-def test_tool_profile_native_repo_parser_refuses_invalid_shapes(api, monkeypatch, value):
+def test_tool_profile_native_repo_parser_refuses_invalid_shapes(api: Any, monkeypatch: Any, value: Any) -> Any:
     owner = _knowledge_owner(api, monkeypatch).owner
     api.load("config_sources")
     with pytest.raises(ValueError, match="copilot_plugin_profile"):
@@ -1754,7 +1776,7 @@ def test_tool_profile_native_repo_parser_refuses_invalid_shapes(api, monkeypatch
     ({}, True), ({"require_application_readiness": False}, False),
     ({"require_application_readiness": True}, True),
 ], ids=["base", "disabled", "enabled"])
-def test_required_applications_native_repo_merge_retains_boolean_selection(api, monkeypatch, override, expected):
+def test_required_applications_native_repo_merge_retains_boolean_selection(api: Any, monkeypatch: Any, override: Any, expected: Any) -> Any:
     owner = _knowledge_owner(api, monkeypatch).owner
     api.load("config_sources")
     merged = owner._deep_merge({"require_application_readiness": True}, override)
@@ -1764,7 +1786,7 @@ def test_required_applications_native_repo_merge_retains_boolean_selection(api, 
 
 
 @pytest.mark.parametrize("value", ["false", 1, None], ids=["string", "number", "null"])
-def test_required_applications_native_repo_parser_refuses_nonbooleans(api, monkeypatch, value):
+def test_required_applications_native_repo_parser_refuses_nonbooleans(api: Any, monkeypatch: Any, value: Any) -> Any:
     owner = _knowledge_owner(api, monkeypatch).owner
     api.load("config_sources")
     with pytest.raises(ValueError, match="require_application_readiness"):
@@ -1773,7 +1795,7 @@ def test_required_applications_native_repo_parser_refuses_nonbooleans(api, monke
         )
 
 
-def test_tool_profile_does_not_graft_through_ordinary_preferences(api, monkeypatch):
+def test_tool_profile_does_not_graft_through_ordinary_preferences(api: Any, monkeypatch: Any) -> Any:
     _knowledge_owner(api, monkeypatch)
     composition = api.load("config_sources")
     result = composition.ordinary_preference_values(
@@ -1790,7 +1812,7 @@ def test_tool_profile_does_not_graft_through_ordinary_preferences(api, monkeypat
     "self-restoring-resolver", "self-restoring-registry", "late-argument-rebind",
     "absent-self-restoring-resolver",
 ])
-def test_execution_acquisition_original_decision_and_selected_callbacks(api, monkeypatch, mode):
+def test_execution_acquisition_original_decision_and_selected_callbacks(api: Any, monkeypatch: Any, mode: Any) -> Any:
     from dataclasses import dataclass
 
     @dataclass
@@ -1798,32 +1820,32 @@ def test_execution_acquisition_original_decision_and_selected_callbacks(api, mon
         machine: str
         default_repo: object
 
-    calls = []
+    calls: list[Any] = []
     roots = [Path("synthetic-first"), Path("synthetic-second")]
     present = roots[1] / "machines.yaml"
     value = Config("fixture", SimpleNamespace(anchor=str(roots[0])))
 
-    def sources(config, *, base_anchor, family):
+    def sources(config: Any, *, base_anchor: Any, family: Any) -> Any:
         assert config is value and base_anchor == str(roots[0]) and family == "registry"
         calls.append("sources")
         if mode == "source-failure":
             raise PermissionError("private source body")
         return [SimpleNamespace(anchor=str(root)) for root in roots]
 
-    def is_file(path):
+    def is_file(path: Any) -> Any:
         calls.append(("file", path))
         if mode == "presence-failure":
             raise ValueError("private presence body")
         return not mode.startswith("absent") and path == present
 
-    def registry(anchor, *, config):
+    def registry(anchor: Any, *, config: Any) -> Any:
         assert anchor == str(roots[1]) and config is value
         calls.append("registry")
         if mode == "registry-failure":
             raise FileNotFoundError("private registry body")
         return {"fixture": object()}
 
-    def resolver(candidate, *, guest, configured, load_entries, preserve_native_hostname=False):
+    def resolver(candidate: Any, *, guest: Any, configured: Any, load_entries: Any, preserve_native_hostname: Any=False) -> Any:
         assert candidate == "fixture" and not guest and configured
         assert preserve_native_hostname is (not mode.startswith("absent"))
         calls.append("resolver")
@@ -1840,8 +1862,8 @@ def test_execution_acquisition_original_decision_and_selected_callbacks(api, mon
         _EXECUTION_REGISTRY_OWNER=registry, _EXECUTION_MACHINE_OWNER=resolver,
     )
 
-    def restore(callback, original):
-        def wrapper(*args, **kwargs):
+    def restore(callback: Any, original: Any) -> Any:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
             calls.append("replacement")
             monkeypatch.setattr(identity, callback, original)
             return original(*args, **kwargs)
@@ -1852,17 +1874,17 @@ def test_execution_acquisition_original_decision_and_selected_callbacks(api, mon
     elif mode == "self-restoring-registry":
         restore("load_execution_registry", registry)
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("execution callback selected again after argument evaluation")
 
-    def platform():
+    def platform() -> Any:
         calls.append("platform")
         if mode == "late-argument-rebind":
             monkeypatch.setattr(identity, "resolve_execution_machine", forbidden)
             monkeypatch.setattr(identity, "load_execution_registry", forbidden)
         return "windows"
 
-    def fallback(*, value):
+    def fallback(*, value: Any) -> Any:
         calls.append("fallback")
         if mode == "absent-self-restoring-resolver":
             return identity.resolve_execution_machine(value, guest=False, configured=True, load_entries=None)
@@ -1883,7 +1905,7 @@ def test_execution_acquisition_original_decision_and_selected_callbacks(api, mon
             ) else "selected"
         )
         assert result.default_repo is value.default_repo
-    expected = ["sources"]
+    expected: list[Any] = ["sources"]
     if mode != "source-failure":
         expected.append(("file", roots[0] / ".agent-worktrees" / "machines.yaml"))
         if mode != "presence-failure":
@@ -1930,36 +1952,36 @@ def test_execution_acquisition_original_decision_and_selected_callbacks(api, mon
 
 
 @pytest.fixture
-def machine_registry_api(api, monkeypatch):
+def machine_registry_api(api: Any, monkeypatch: Any) -> Any:
     from pathlib import PurePosixPath
 
-    calls = []
-    present = set()
+    calls: list[Any] = []
+    present: set[Any] = set()
     entry = SimpleNamespace(ssh_environments=[SimpleNamespace(alias=""), SimpleNamespace(alias="ssh")])
 
     class RegistryPath(PurePosixPath):
-        def is_file(self):
+        def is_file(self: Any) -> Any:
             calls.append(("file", str(self)))
             return str(self) in present
 
-        def exists(self):
+        def exists(self: Any) -> Any:
             calls.append(("exists", str(self)))
             return str(self) in present
 
-    def parse(path, *, require_alias):
+    def parse(path: Any, *, require_alias: Any) -> Any:
         calls.append(("parse", str(path), require_alias))
         return {"shared": entry}
 
-    def merge(legacy, canonical):
+    def merge(legacy: Any, canonical: Any) -> Any:
         calls.append("merge")
         return {**(legacy or {}), **(canonical or {})}
 
-    def normalize(entries, *, observed_hostname):
+    def normalize(entries: Any, *, observed_hostname: Any) -> Any:
         assert observed_hostname == "fixture"
         calls.append("normalize")
         return entries
 
-    transport = ModuleType("machine_transport")
+    transport: Any = ModuleType("machine_transport")
     transport.parse_machines_yaml_file = parse
     transport.merge_machines_yaml = merge
     transport.normalize_machine_entries = normalize
@@ -1970,17 +1992,17 @@ def machine_registry_api(api, monkeypatch):
     ):
         setattr(transport, name, SimpleNamespace)
     monkeypatch.setitem(sys.modules, transport.__name__, transport)
-    registry = ModuleType("machine_transport.registry")
+    registry: Any = ModuleType("machine_transport.registry")
     registry.machine_identity_names = lambda entry, **kwargs: ()
     monkeypatch.setitem(sys.modules, registry.__name__, registry)
     owner = api.load("machine_registry_acquisition")
     monkeypatch.setattr(owner, "Path", RegistryPath)
 
-    def replace(value, *, ssh_environments):
+    def replace(value: Any, *, ssh_environments: Any) -> Any:
         calls.append(("environments", len(ssh_environments)))
         return value
 
-    def load_config(**kwargs):
+    def load_config(**kwargs: Any) -> Any:
         calls.append(("config", kwargs))
         raise ValueError("private registry config failure")
 
@@ -1999,7 +2021,7 @@ def machine_registry_api(api, monkeypatch):
 
 
 @pytest.mark.parametrize("require_alias", [False, True])
-def test_machine_registry_original_merge_is_once_and_report_remains_nonreusable(api, machine_registry_api, require_alias):
+def test_machine_registry_original_merge_is_once_and_report_remains_nonreusable(api: Any, machine_registry_api: Any, require_alias: Any) -> Any:
     source = machine_registry_api
     canonical, legacy = "registry/.agent-worktrees/machines.yaml", "registry/machines.yaml"
     source.present.update((canonical, legacy))
@@ -2016,15 +2038,15 @@ def test_machine_registry_original_merge_is_once_and_report_remains_nonreusable(
 
 
 @pytest.mark.parametrize("configured", [False, True])
-def test_execution_registry_selected_loader_cannot_hide_its_self_restoration(api, machine_registry_api, configured):
+def test_execution_registry_selected_loader_cannot_hide_its_self_restoration(api: Any, machine_registry_api: Any, configured: Any) -> Any:
     source = machine_registry_api
     source.present.add("registry/machines.yaml")
     identity = api.load("machine_identity")
     original = source.config.load_machines_yaml
-    selected = []
+    selected: list[Any] = []
     config = object() if configured else None
 
-    def replacement(*args, **kwargs):
+    def replacement(*args: Any, **kwargs: Any) -> Any:
         selected.append((args, kwargs))
         source.config.load_machines_yaml = original
         return original(*args, **kwargs)
@@ -2043,13 +2065,13 @@ def test_execution_registry_selected_loader_cannot_hide_its_self_restoration(api
 
 
 @pytest.mark.parametrize("mode", ["suppressed-config", "parser-failure"])
-def test_machine_registry_original_failures_keep_type_only_outcomes(api, machine_registry_api, mode):
+def test_machine_registry_original_failures_keep_type_only_outcomes(api: Any, machine_registry_api: Any, mode: Any) -> Any:
     source = machine_registry_api
     error = PermissionError("private registry parser failure")
     if mode == "parser-failure":
         source.present.add("registry/machines.yaml")
 
-        def parse(*args, **kwargs):
+        def parse(*args: Any, **kwargs: Any) -> Any:
             source.calls.append("failed-parse")
             raise error
 
@@ -2083,16 +2105,16 @@ def test_machine_registry_original_failures_keep_type_only_outcomes(api, machine
 
 
 @pytest.mark.parametrize("mode", ["self-restoring-parser", "argument-rebinding"])
-def test_machine_registry_selected_callback_identity_survives_rebinding(api, machine_registry_api, mode):
+def test_machine_registry_selected_callback_identity_survives_rebinding(api: Any, machine_registry_api: Any, mode: Any) -> Any:
     source = machine_registry_api
     source.present.add("registry/machines.yaml")
     original = source.config._parse_machines_yaml_file
     merge = source.config._mt_merge_machines_yaml
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("the merge callback was selected before parser argument evaluation")
 
-    def parser(*args, **kwargs):
+    def parser(*args: Any, **kwargs: Any) -> Any:
         if mode == "self-restoring-parser":
             source.config._parse_machines_yaml_file = original
         else:
@@ -2115,17 +2137,17 @@ def test_machine_registry_selected_callback_identity_survives_rebinding(api, mac
 
 
 @pytest.fixture
-def original_source_selection(api, monkeypatch):
+def original_source_selection(api: Any, monkeypatch: Any) -> Any:
     from pathlib import PurePosixPath
 
-    calls = []
+    calls: list[Any] = []
     state = SimpleNamespace(failure=None, present=True)
 
     class SourcePath(PurePosixPath):
-        def resolve(self):
+        def resolve(self: Any) -> Any:
             return self
 
-        def is_file(self):
+        def is_file(self: Any) -> Any:
             calls.append(("file", str(self)))
             if state.failure == "presence":
                 raise PermissionError("private source presence body")
@@ -2136,13 +2158,13 @@ def original_source_selection(api, monkeypatch):
         default_repo=SimpleNamespace(anchor="base", requires_external_state_root=True, stateless=True),
     )
 
-    def machine(base, *, project):
+    def machine(base: Any, *, project: Any) -> Any:
         calls.append(("machine", base, project))
         if state.failure == "machine":
             raise ValueError("private machine source body")
         return "local"
 
-    def knowledge(selected, **kwargs):
+    def knowledge(selected: Any, **kwargs: Any) -> Any:
         assert selected is config
         calls.append(("knowledge", kwargs))
         if state.failure == "knowledge":
@@ -2151,7 +2173,7 @@ def original_source_selection(api, monkeypatch):
             requires_external=True, bound=True, path="knowledge", repo="knowledge",
         )
 
-    def install_dir():
+    def install_dir() -> Any:
         calls.append("install")
         if state.failure == "install":
             raise ValueError("private install source body")
@@ -2168,12 +2190,12 @@ def original_source_selection(api, monkeypatch):
 
 
 @pytest.mark.parametrize("family", ["registry", "configuration"])
-def test_original_config_source_selection_records_order_without_diagnostic_replay(api, original_source_selection, family):
+def test_original_config_source_selection_records_order_without_diagnostic_replay(api: Any, original_source_selection: Any, family: Any) -> Any:
     source = original_source_selection
     with api.config.capture_config_observations() as observations:
         value = source.owner.config_source_anchors(source.config, base_anchor="base", family=family)
     knowledge_options = {} if family == "registry" else {"repo_override": "knowledge"}
-    expected = [("machine", "base", "sample"), ("knowledge", {**knowledge_options, "cwd": None})]
+    expected: list[Any] = [("machine", "base", "sample"), ("knowledge", {**knowledge_options, "cwd": None})]
     if family == "configuration":
         expected.extend(("install", ("file", "global/related.yaml")))
     assert source.calls == expected
@@ -2191,8 +2213,8 @@ def test_original_config_source_selection_records_order_without_diagnostic_repla
 
 @pytest.mark.parametrize("failure", ["machine", "knowledge", "install", "presence"])
 def test_original_config_source_selection_retains_fatal_errors_and_type_only_outcomes(
-    api, original_source_selection, failure,
-):
+    api: Any, original_source_selection: Any, failure: Any,
+) -> Any:
     from configuration_layers import ConfigurationError
 
     source = original_source_selection
@@ -2210,7 +2232,7 @@ def test_original_config_source_selection_retains_fatal_errors_and_type_only_out
     assert api.config.current_observations() is None
 
 
-def test_original_config_source_negative_probe_does_not_certify_absence(api, original_source_selection):
+def test_original_config_source_negative_probe_does_not_certify_absence(api: Any, original_source_selection: Any) -> Any:
     source = original_source_selection
     source.state.present = False
     with api.config.capture_config_observations() as observations:
@@ -2224,14 +2246,14 @@ def test_original_config_source_negative_probe_does_not_certify_absence(api, ori
 
 @pytest.mark.parametrize("mode", ["self-restoring", "same-globals", "nested-report"])
 def test_original_config_source_replaced_selection_cannot_borrow_nested_owner(
-    api, original_source_selection, monkeypatch, mode,
-):
+    api: Any, original_source_selection: Any, monkeypatch: Any, mode: Any,
+) -> Any:
     from types import FunctionType
 
     source = original_source_selection
     original = source.owner._config_source_anchors
 
-    def replacement(*args, **kwargs):
+    def replacement(*args: Any, **kwargs: Any) -> Any:
         if mode == "self-restoring":
             monkeypatch.setattr(source.owner, "_config_source_anchors", original)
         if mode == "nested-report":
@@ -2255,10 +2277,10 @@ def test_original_config_source_replaced_selection_cannot_borrow_nested_owner(
 
 
 @pytest.mark.parametrize("root", ["discovered", None], ids=["git-root", "default-fallback"])
-def test_original_config_source_default_root_preserves_one_value_lookup(api, original_source_selection, root):
+def test_original_config_source_default_root_preserves_one_value_lookup(api: Any, original_source_selection: Any, root: Any) -> Any:
     source = original_source_selection
 
-    def git_root(cwd):
+    def git_root(cwd: Any) -> Any:
         source.calls.append(("git-root", cwd))
         return root
 
@@ -2275,19 +2297,19 @@ def test_original_config_source_default_root_preserves_one_value_lookup(api, ori
 
 @pytest.mark.parametrize("mode", ["self-restoring", "argument-rebinding"])
 def test_registry_source_callback_keeps_original_binding_and_replacement_provenance(
-    api, machine_registry_api, monkeypatch, mode,
-):
+    api: Any, machine_registry_api: Any, monkeypatch: Any, mode: Any,
+) -> Any:
     source = machine_registry_api
     sources = api.load("config_sources")
-    selected = []
+    selected: list[Any] = []
     root = api.stub("state_root")
     source.present.add("knowledge/.agent-worktrees/machines.yaml")
     config = SimpleNamespace(default_repo=SimpleNamespace(anchor="registry"))
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("source callback was selected after argument evaluation")
 
-    def callback(value, **kwargs):
+    def callback(value: Any, **kwargs: Any) -> Any:
         assert value is config and kwargs == {"base_anchor": "registry", "family": "registry"}
         selected.append(mode)
         if mode == "self-restoring":
@@ -2297,7 +2319,7 @@ def test_registry_source_callback_keeps_original_binding_and_replacement_provena
     class Repo:
         calls = 0
 
-        def __str__(self):
+        def __str__(self: Any) -> Any:
             self.calls += 1
             if self.calls == 2 and mode == "argument-rebinding":
                 monkeypatch.setattr(root, "config_source_anchors", forbidden)

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -18,17 +21,156 @@ from .osutil import process_start_time
 CONTEXT_ENV = "AGENT_DRIVER_STARTUP_ADMISSION"
 _LIMIT = 1024 * 1024
 _REASON_LIMIT = 512
+_STARTUP_COMMITTED = b"\x01"
+_LOCAL_PATH_PATTERN = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\r\n'\",;)]+|\\\\[^\r\n'\",;)]+|/(?:Users|home|tmp|var|etc|mnt|opt)/[^\r\n'\",;)]+)"
+)
+
+
+def sanitize_refusal_reason(text: str) -> str:
+    """Return a bounded, single-line refusal reason without local path identifiers."""
+    scrubbed = _LOCAL_PATH_PATTERN.sub("<local-path>", text)
+    compact = " ".join(scrubbed.split())
+    return compact if len(compact) <= _REASON_LIMIT else compact[: _REASON_LIMIT - 3] + "..."
+
+
+def prepare_private_startup_platform() -> None:
+    """Require a tree owner for a Host that can be abandoned before indexing."""
+    if sys.platform.startswith("linux"):
+        return  # The receiving launcher preflights its pinned subreaper drain.
+    if sys.platform == "win32":
+        from ..winjob import setup_kill_on_close_job
+
+        if setup_kill_on_close_job(allow_breakaway=False):
+            return
+    raise RuntimeError("Private Session Host startup requires owned descendant cleanup")
+
+
+def write_startup_commit(writer: int) -> None:
+    if os.write(writer, _STARTUP_COMMITTED) != 1:
+        raise OSError("The Host did not receive its startup commitment")
+
+
+class StartupHandoff:
+    """An original launcher owns the only writer until its Host is indexed."""
+
+    def __init__(self) -> None:
+        self.reader: int | None
+        self._writer: int | None
+        self.reader, self._writer = os.pipe()
+
+    @property
+    def writer(self) -> int:
+        if self._writer is None:
+            raise RuntimeError("The Host startup handoff is already closed")
+        return self._writer
+
+    def close_reader(self) -> None:
+        if self.reader is not None:
+            reader, self.reader = self.reader, None
+            os.close(reader)
+
+    def close(self) -> None:
+        try:
+            self.close_reader()
+        finally:
+            if self._writer is not None:
+                writer, self._writer = self._writer, None
+                os.close(writer)
+
+    def commit(self) -> None:
+        try:
+            write_startup_commit(self.writer)
+        finally:
+            self.close()
+
+
+async def wait_for_startup_abandonment(
+    reader: int, *, stop: Callable[[], asyncio.Task[None]],
+) -> bool:
+    """Return true on commitment; on EOF, stop the owner before returning false."""
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[bool] = loop.create_future()
+    descriptor = os.dup(reader)
+
+    def publish(committed: bool) -> None:
+        if not result.done():
+            result.set_result(committed)
+
+    def receive() -> None:
+        try:
+            committed = os.read(descriptor, 1) == _STARTUP_COMMITTED
+        except OSError:
+            committed = False
+        finally:
+            os.close(descriptor)
+        try:
+            loop.call_soon_threadsafe(publish, committed)
+        except RuntimeError:
+            pass  # A normal Host shutdown may have closed the loop.
+
+    # A blocked pipe must not hold up executor shutdown or lock buffered stdin
+    # when explicit owner stop lets the Host exit with the writer still open.
+    try:
+        threading.Thread(target=receive, daemon=True).start()
+    except RuntimeError:
+        os.close(descriptor)
+        raise
+    if await result:
+        return True
+    await asyncio.shield(stop())
+    return False
+
+
+async def finish_host_tasks(
+    server: asyncio.Task[Any], child: asyncio.Task[Any], *,
+    host: Any, startup: asyncio.Task[bool] | None,
+    owner_stop: asyncio.Future[asyncio.Task[None]] | None, stop: Callable[[], asyncio.Task[None]] | None,
+    native_child: Any,
+) -> None:
+    if owner_stop is not None and owner_stop.done():
+        await asyncio.shield(owner_stop.result())
+        return
+    if startup is not None and not startup.done():
+        assert owner_stop is not None and stop is not None
+        async def watch_exit() -> None:
+            # asyncio publishes returncode independently of pipe EOF and wait().
+            while native_child.returncode is None:
+                await asyncio.sleep(0.025)
+
+        native_exit = asyncio.create_task(watch_exit())
+        try:
+            done, _ = await asyncio.wait(
+                (startup, owner_stop, native_exit, child, server), return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            native_exit.cancel()
+            await asyncio.gather(native_exit, return_exceptions=True)
+        if owner_stop in done:
+            await asyncio.shield(owner_stop.result())
+            return
+        # A terminal event racing unobserved commitment still owes our drain.
+        if startup not in done or child in done or server in done or native_child.returncode is not None:
+            await asyncio.shield(stop())
+            return
+    if startup is not None and not await startup:
+        return
+    done, _ = await asyncio.wait((server, child), return_when=asyncio.FIRST_COMPLETED)
+    for task in done:
+        if task is not server or not task.cancelled() or not host.closing:
+            await task
 
 
 def _bounded(text: str) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= _REASON_LIMIT else text[: _REASON_LIMIT - 3] + "..."
+    return sanitize_refusal_reason(text)
 
 
 def refusal_reason(exc: BaseException) -> str:
     """A bounded, single-line description of why the caller refused admission."""
     message = str(exc)
-    return _bounded(f"{type(exc).__name__}: {message}" if message else type(exc).__name__)
+    return sanitize_refusal_reason(
+        f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    )
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

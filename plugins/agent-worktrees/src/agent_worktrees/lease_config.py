@@ -29,9 +29,11 @@ owner via agent-worktrees' existing cross-account ``http.extraheader`` injection
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 from dataclasses import dataclass
+from typing import Any
 
 #: Hidden ref namespace -- a non-``heads``/non-``tags`` namespace GitHub accepts
 #: on push for repos you can write, so leases never appear as branches or tags.
@@ -48,7 +50,7 @@ class ConfigError(ValueError):
 class CoordinationReadinessError(ConfigError):
     """A new lease cannot be created under the current state-root identity."""
 
-    def __init__(self, readiness) -> None:
+    def __init__(self, readiness: Any) -> None:
         self.readiness = readiness
         super().__init__(readiness.error or readiness.code)
 
@@ -114,7 +116,7 @@ class LeaseSettings:
         return ttl
 
 
-def _resolve_bound_store_target(conf) -> tuple[str, str, str]:
+def _resolve_bound_store_target(conf: Any) -> tuple[str, str, str]:
     """Resolve the bound knowledge repository without consulting overrides."""
     from . import git_ops
     from . import repos as repos_mod
@@ -160,6 +162,30 @@ def _resolve_bound_store_target(conf) -> tuple[str, str, str]:
     )
 
 
+def _load_minimal_config() -> Any:
+    """Load config without foreign-repo PR overlays or Copilot launch prefs.
+
+    Lease origin and coordination-readiness checks read only ``knowledge_repo``,
+    ``repo_name``, and ``default_repo`` stateless/external-state flags. Skipping
+    control-plane PR grafts and knowledge preference overlays avoids active-
+    plugin scanning and extra committed-config git reads on the refusal path
+    while remaining compatible with zero-arg ``load_config`` test stubs.
+    """
+    from . import config as cfg
+
+    loader = cfg.load_config
+    params = inspect.signature(loader).parameters
+    if (
+        "include_control_plane_related_pr" in params
+        and "include_knowledge_preferences" in params
+    ):
+        return loader(
+            include_control_plane_related_pr=False,
+            include_knowledge_preferences=False,
+        )
+    return loader()
+
+
 def _resolve_store_target(
     origin: str | None = None,
 ) -> tuple[str, str | None, str | None]:
@@ -182,20 +208,17 @@ def _resolve_store_target(
     if override and override.strip():
         return override.strip(), None, None
 
-    from . import config as cfg
-
-    return _resolve_bound_store_target(cfg.load_config())
+    return _resolve_bound_store_target(_load_minimal_config())
 
 
 def _resolve_acquisition_store_target(
     origin: str | None = None,
 ) -> tuple[str, str | None, str | None]:
     """Resolve a store for new ownership after coordination preflight."""
-    from . import config as cfg
     from . import state_root
     from plugin_activation import normalize_remote
 
-    conf = cfg.load_config()
+    conf = _load_minimal_config()
     readiness = state_root.coordination_readiness(conf)
     if not readiness.ready:
         raise CoordinationReadinessError(readiness)

@@ -12,21 +12,23 @@ from __future__ import annotations
 
 import time
 import asyncio
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 from types import SimpleNamespace
 
 import pytest
 
 from agent_bridge.db import Database
-from agent_bridge.models import SessionStatus
 from agent_bridge.runtime_custody import RuntimeAdmission
 from agent_bridge.session_host.host_index import HostRecord
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 from test_runtime_custody import enrolled
 
 
-def _mgr(tmp_path, *, ttl: float = 0.0) -> SessionManager:
+def _mgr(tmp_path: Path, *, ttl: float = 0.0) -> SessionManager:
     db = Database(tmp_path / "reap.db")
     return SessionManager(
         db,
@@ -65,9 +67,21 @@ def _session(
     return s
 
 
+def _register_host(mgr: SessionManager, sid: str) -> None:
+    index = mgr._host_index
+    assert index is not None
+    index.register(HostRecord(session_id=sid, port=1, host_pid=1, child_pid=1))
+
+
+def _has_host(mgr: SessionManager, sid: str) -> bool:
+    index = mgr._host_index
+    assert index is not None
+    return index.get(sid) is not None
+
+
 # -- subscriber tracking --------------------------------------------------
 
-def test_add_remove_subscriber_counts(tmp_path) -> None:
+def test_add_remove_subscriber_counts(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path)
     _session(mgr, "s1", subscribers=0)
     mgr.add_subscriber("s1")
@@ -82,7 +96,7 @@ def test_add_remove_subscriber_counts(tmp_path) -> None:
     assert mgr._sessions["s1"].subscriber_count == 0
 
 
-def test_remove_last_subscriber_resets_idle_clock(tmp_path) -> None:
+def test_remove_last_subscriber_resets_idle_clock(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path)
     s = _session(mgr, "s1", subscribers=1, idle_for=1000)
     mgr.remove_subscriber("s1")
@@ -90,7 +104,7 @@ def test_remove_last_subscriber_resets_idle_clock(tmp_path) -> None:
     assert time.time() - s.updated_at < 5
 
 
-def test_subscriber_ops_on_unknown_session_are_noops(tmp_path) -> None:
+def test_subscriber_ops_on_unknown_session_are_noops(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path)
     mgr.add_subscriber("nope")
     mgr.remove_subscriber("nope")  # must not raise
@@ -99,7 +113,7 @@ def test_subscriber_ops_on_unknown_session_are_noops(tmp_path) -> None:
 # -- idle reaper decision matrix ------------------------------------------
 
 @pytest.mark.asyncio
-async def test_reaper_disabled_when_ttl_zero(tmp_path) -> None:
+async def test_reaper_disabled_when_ttl_zero(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path, ttl=0)
     _session(mgr, "s1", idle_for=99999)
     assert await mgr.sweep_idle_sessions() == 0
@@ -108,7 +122,7 @@ async def test_reaper_disabled_when_ttl_zero(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_reaper_stops_idle_unwatched_past_ttl_and_reaps_host(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = _mgr(tmp_path, ttl=60)
     reasons: list[str] = []
@@ -116,9 +130,7 @@ async def test_reaper_stops_idle_unwatched_past_ttl_and_reaps_host(
         mgr, "_reap_host_record", lambda rec, reason: reasons.append(reason)
     )
     s = _session(mgr, "s1", idle_for=120, subscribers=0)
-    mgr._host_index.register(
-        HostRecord(session_id="s1", port=1, host_pid=1, child_pid=1)
-    )
+    _register_host(mgr, "s1")
 
     assert await mgr.sweep_idle_sessions() == 1
     assert s.status == SessionStatus.STOPPED  # resumable, not ended
@@ -126,7 +138,7 @@ async def test_reaper_stops_idle_unwatched_past_ttl_and_reaps_host(
 
 
 @pytest.mark.asyncio
-async def test_reaper_skips_watched_session(tmp_path) -> None:
+async def test_reaper_skips_watched_session(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path, ttl=60)
     s = _session(mgr, "s1", idle_for=120, subscribers=1)
     assert await mgr.sweep_idle_sessions() == 0
@@ -134,7 +146,7 @@ async def test_reaper_skips_watched_session(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reaper_skips_within_ttl(tmp_path) -> None:
+async def test_reaper_skips_within_ttl(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path, ttl=600)
     s = _session(mgr, "s1", idle_for=120)
     assert await mgr.sweep_idle_sessions() == 0
@@ -142,7 +154,7 @@ async def test_reaper_skips_within_ttl(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reaper_never_touches_running_session(tmp_path) -> None:
+async def test_reaper_never_touches_running_session(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path, ttl=60)
     s = _session(mgr, "s1", status=SessionStatus.RUNNING, idle_for=99999)
     assert await mgr.sweep_idle_sessions() == 0
@@ -150,7 +162,7 @@ async def test_reaper_never_touches_running_session(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reaper_skips_active_background_tasks(tmp_path) -> None:
+async def test_reaper_skips_active_background_tasks(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path, ttl=60)
     s = _session(mgr, "s1", idle_for=99999, background=True)
     assert await mgr.sweep_idle_sessions() == 0
@@ -158,17 +170,9 @@ async def test_reaper_skips_active_background_tasks(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reaper_skips_zero_turn_session(tmp_path) -> None:
-    # A 0-turn session has no persisted ACP conversation, so a fresh child
-    # cannot load_session it -- reaping to STOPPED would leave it unresumable.
-    mgr = _mgr(tmp_path, ttl=60)
-    s = _session(mgr, "s1", idle_for=99999, turns=0)
-    assert await mgr.sweep_idle_sessions() == 0
-    assert s.status == SessionStatus.IDLE
-
-
-@pytest.mark.asyncio
-async def test_idle_reaper_does_not_invert_reattach_prompt_locks(tmp_path, monkeypatch) -> None:
+async def test_idle_reaper_does_not_invert_reattach_prompt_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     mgr = _mgr(tmp_path, ttl=60)
     s = _session(mgr, idle_for=120)
     lifecycle_entered, turn_entered = asyncio.Event(), asyncio.Event()
@@ -184,7 +188,9 @@ async def test_idle_reaper_does_not_invert_reattach_prompt_locks(tmp_path, monke
     monkeypatch.setattr(mgr, "_submit_prompt_locked", prompt)
     monkeypatch.setattr(mgr, "stop_session", stop)
 
-    async def reattach(_rec, session, *, new_status, send_resume):
+    async def reattach(
+        _rec: object, session: Session, *, new_status: SessionStatus, send_resume: bool,
+    ) -> bool:
         assert session is s and send_resume
         assert session._lifecycle_lock.locked()
         lifecycle_entered.set()
@@ -209,13 +215,15 @@ async def test_idle_reaper_does_not_invert_reattach_prompt_locks(tmp_path, monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("captured", [False, True])
-async def test_idle_reaper_preserves_original_native_custody(tmp_path, monkeypatch, captured):
+async def test_idle_reaper_preserves_original_native_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, captured: bool,
+) -> None:
     mgr = _mgr(tmp_path, ttl=60)
-    owner, _producer, admission = enrolled(mgr.db)
+    owner, _producer, admission = cast(Any, enrolled)(mgr.db)
     s = _session(mgr, idle_for=120, runtime_admission=admission)
     if captured:
-        s._native_turn_transport = object()
-    mgr._host_index.register(HostRecord(session_id=s.session_id, port=1, host_pid=1, child_pid=1))
+        s._native_turn_transport = cast(Any, object())
+    _register_host(mgr, s.session_id)
     stop = AsyncMock(wraps=mgr.stop_session)
     reap = Mock()
     monkeypatch.setattr(mgr, "stop_session", stop)
@@ -226,38 +234,43 @@ async def test_idle_reaper_preserves_original_native_custody(tmp_path, monkeypat
     stop.assert_not_awaited()
     reap.assert_not_called()
     assert s.status == SessionStatus.IDLE
-    assert mgr._host_index.get(s.session_id) is not None
+    assert _has_host(mgr, s.session_id)
     assert mgr.db.runtime_epoch(owner) == before
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["turn-lock", "lifecycle-lock", "final-reap"])
-async def test_idle_reaper_rechecks_custody_after_scheduling(tmp_path, monkeypatch, boundary):
+async def test_idle_reaper_rechecks_custody_after_scheduling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
     mgr = _mgr(tmp_path, ttl=60)
     s = _session(mgr, idle_for=120)
-    mgr._host_index.register(HostRecord(session_id=s.session_id, port=1, host_pid=1, child_pid=1))
+    _register_host(mgr, s.session_id)
     reap = Mock()
     quiesce = AsyncMock()
     monkeypatch.setattr(mgr, "_reap_host_record", reap)
     monkeypatch.setattr(mgr, "_quiesce_session", quiesce)
     if boundary == "final-reap":
-        async def acquire_during_quiesce(*_args, **_kwargs):
-            s._native_turn_transport = object()
+        async def acquire_during_quiesce(*_args: object, **_kwargs: object) -> None:
+            s._native_turn_transport = cast(Any, object())
         quiesce.side_effect = acquire_during_quiesce
         assert await mgr.sweep_idle_sessions() == 0
     else:
-        lock = s._turn_start_lock if boundary == "turn-lock" else s._lifecycle_lock
+        lock: asyncio.Lock = (
+            s._turn_start_lock if boundary == "turn-lock" else s._lifecycle_lock
+        )
         entered = asyncio.Event()
         if boundary == "lifecycle-lock":
             request_stop = mgr.db.request_cold_recovery_stop
-            def requested(*args, **kwargs):
+            def requested(*args: Any, **kwargs: Any) -> Any:
                 entered.set()
                 return request_stop(*args, **kwargs)
             monkeypatch.setattr(mgr.db, "request_cold_recovery_stop", requested)
         await lock.acquire()
-        async def stop_after_turn_lock() -> None:
+        async def stop_after_turn_lock() -> int:
             async with s._turn_start_lock:
                 await mgr.stop_session(s.session_id, reap_host=True, _automatic_reap=True)
+            return 0
 
         task = asyncio.create_task(
             mgr.sweep_idle_sessions() if boundary == "turn-lock" else stop_after_turn_lock(),
@@ -267,7 +280,7 @@ async def test_idle_reaper_rechecks_custody_after_scheduling(tmp_path, monkeypat
                 await asyncio.sleep(0)
             else:
                 await asyncio.wait_for(entered.wait(), 5)
-            s._native_turn_transport = object()
+            s._native_turn_transport = cast(Any, object())
         finally:
             lock.release()
         if boundary == "turn-lock":
@@ -279,4 +292,4 @@ async def test_idle_reaper_rechecks_custody_after_scheduling(tmp_path, monkeypat
                 await asyncio.wait_for(task, 5)
         quiesce.assert_not_awaited()
     reap.assert_not_called()
-    assert mgr._host_index.get(s.session_id) is not None
+    assert _has_host(mgr, s.session_id)

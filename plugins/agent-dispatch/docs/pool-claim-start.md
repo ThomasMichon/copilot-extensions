@@ -98,6 +98,16 @@ Owned creation also rechecks current task admission immediately before calling
 Bridge, including when hosting lookup retained a workspace but the task became
 held. A keyed recovery receipt cannot authorize a newly held task's launch.
 
+For a new, non-relationship-managed ordinary Bridge allocation, the caller
+requires `ordinary_allocation_nonce_versions: [1]` before creation. It sends
+the Worktrees owner's returned nonce as `pool_creation_nonce` and checks the
+reservation read-back. If an older preparation omitted the nonce, the provider
+can still retain it from Bridge's original keyed, sessionless creation receipt.
+Agent publication checks the current pool claim, original allocation cohort,
+workspace, attempt and nonce in the same transaction that stores the native.
+Conflicting or incomplete evidence stops publication before the first prompt.
+This does not create a task relationship or backfill already published agents.
+
 ### Conditional ordinary writer consumer
 
 The prepared-workspace provider can retain the same optional
@@ -553,6 +563,16 @@ the same 1/3/6/12-hour task-wide cooldown while preserving a later
 retained; the native attachment history is preserved. Late affirmation and
 stale queued sends refuse. Exhaustion is not physical stop, retirement,
 absence evidence or permission to free the slot.
+
+An unacknowledged [source-relevance closeout](task-relevance.md#automatic-next-moves)
+never blocks pool startup, retry, exhaustion or recovery: the body that starts
+becomes the closeout owner and receives the closeout wake instead of the goal.
+Before that, the reservation's supervisor may finalize an unstarted claim's
+worktree itself (finalize-first) and abandon the task without a worker. When
+the reservation is instead exhausted and retired with no live custody left,
+the ownerless obsolete task is abandoned at retirement. A pending startup retry
+accepts the exact relevance-abandoned incarnation as resolved, so the slot is
+freed.
 
 Non-pool interactive and supervised continuation retain their legacy behavior.
 Full installed, mixed-lane and cohort qualification remains an

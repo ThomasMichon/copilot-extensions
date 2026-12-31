@@ -1,7 +1,11 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 
@@ -14,12 +18,13 @@ from agent_bridge import session_lifecycle_cli as owner
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,code", [("ready", 0), ("partial", 3), ("failed", 3)])
-async def test_uses_owner_generation_without_compatibility_render(tmp_path, monkeypatch, status, code):
+async def test_uses_owner_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, code: int,
+) -> None:
     (tmp_path / ".git").mkdir()
     nested = tmp_path / "nested"
     nested.mkdir()
     monkeypatch.setattr(owner, "_agent_worktrees_launch_prefix", lambda **kw: ["owner", "retained"])
-    monkeypatch.setattr(legacy, "refresh_local_cache", AsyncMock(side_effect=AssertionError("duplicate renderer")))
     monkeypatch.setenv("AGENT_RT_ROOT", "foreign")
     value = {
         "status": status, "changed": 0, "unchanged": 2, "removed": 0,
@@ -46,16 +51,18 @@ async def test_uses_owner_generation_without_compatibility_render(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_standalone_compatibility_is_only_used_without_owner(tmp_path, monkeypatch):
+async def test_missing_owner_skips_without_a_local_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(owner, "_agent_worktrees_launch_prefix", lambda **kw: None)
-    fallback = AsyncMock(return_value=legacy.RefreshResult("ready"))
-    monkeypatch.setattr(legacy, "refresh_local_cache", fallback)
-    assert (await preparation.prepare_for_launch(tmp_path)).status == "ready"
-    fallback.assert_awaited_once_with(tmp_path)
+    monkeypatch.setattr(preparation, "_run_bounded_result", AsyncMock(side_effect=AssertionError("spawn")))
+    result = await preparation.prepare_for_launch(tmp_path)
+    assert result.status == "skipped"
+    assert not (tmp_path / ".github").exists()
 
 
 @pytest.mark.asyncio
-async def test_failed_owner_preserves_unknown_publication_counts(tmp_path, monkeypatch):
+async def test_failed_owner_preserves_unknown_publication_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(owner, "_agent_worktrees_launch_prefix", lambda **kw: ["owner"])
     value = {
         "status": "failed", "changed": 0, "unchanged": 0, "removed": 0,
@@ -71,19 +78,21 @@ async def test_failed_owner_preserves_unknown_publication_counts(tmp_path, monke
 
 
 @pytest.mark.asyncio
-async def test_refused_owner_never_falls_back_to_another_identity(tmp_path, monkeypatch):
+async def test_refused_owner_never_falls_back_to_another_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge import _peer_launch
 
-    def refused(**kwargs):
+    def refused(**kwargs: object) -> list[str]:
         raise _peer_launch.ContextRefused("wrong installation")
 
     monkeypatch.setattr(owner, "_agent_worktrees_launch_prefix", refused)
-    monkeypatch.setattr(legacy, "refresh_local_cache", AsyncMock(side_effect=AssertionError("fallback")))
+    monkeypatch.setattr(preparation, "_run_bounded_result", AsyncMock(side_effect=AssertionError("fallback")))
     assert (await preparation.prepare_for_launch(tmp_path)).status == "unavailable"
 
 
 @pytest.mark.asyncio
-async def test_owner_cancellation_propagates(tmp_path, monkeypatch):
+async def test_owner_cancellation_propagates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(owner, "_agent_worktrees_launch_prefix", lambda **kw: ["owner"])
     monkeypatch.setattr(preparation, "_run_bounded_result", AsyncMock(side_effect=asyncio.CancelledError()))
     with pytest.raises(asyncio.CancelledError):
@@ -92,7 +101,7 @@ async def test_owner_cancellation_propagates(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retire", [False, True])
-async def test_owned_group_retires_after_owner_failure(monkeypatch, retire):
+async def test_owned_group_retires_after_owner_failure(monkeypatch: pytest.MonkeyPatch, retire: bool) -> None:
     import agent_procutil
     import zdd.diagnostics
 
@@ -119,11 +128,13 @@ async def test_owned_group_retires_after_owner_failure(monkeypatch, retire):
     (None, 1234.5, False),
     ("darwin:1234.5", "denied", False),
 ])
-async def test_darwin_birth_identity_keeps_group_cleanup_bound(monkeypatch, expected, current, signals):
+async def test_darwin_birth_identity_keeps_group_cleanup_bound(
+    monkeypatch: pytest.MonkeyPatch, expected: str | None, current: float | str, signals: bool,
+) -> None:
     import psutil
     import signal
 
-    def process(pid):
+    def process(pid: int) -> SimpleNamespace:
         if current == "denied":
             raise psutil.AccessDenied(pid)
         return SimpleNamespace(create_time=lambda: current)
@@ -131,18 +142,20 @@ async def test_darwin_birth_identity_keeps_group_cleanup_bound(monkeypatch, expe
     monkeypatch.setattr(psutil, "Process", process)
     monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
     monkeypatch.setattr(legacy, "sys", SimpleNamespace(platform="darwin"))
-    killed = []
+    killed: list[int] = []
     monkeypatch.setattr(legacy, "os", SimpleNamespace(
         getpgid=lambda pid: 456,
         killpg=lambda pid, sig: killed.append(pid),
     ))
     child = SimpleNamespace(pid=123, returncode=0, wait=AsyncMock(return_value=0))
-    await legacy._kill_tree(child, None, expected)
+    await legacy._kill_tree(cast(asyncio.subprocess.Process, child), None, expected)
     assert killed == ([123] if signals else [])
 
 
 @pytest.mark.asyncio
-async def test_darwin_custody_unavailable_refuses_before_owner_spawn(tmp_path, monkeypatch):
+async def test_darwin_custody_unavailable_refuses_before_owner_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(owner, "_agent_worktrees_launch_prefix", lambda **kw: ["owner"])
     monkeypatch.setattr(preparation, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(preparation, "_process_start_time", lambda pid: None)
@@ -153,10 +166,12 @@ async def test_darwin_custody_unavailable_refuses_before_owner_spawn(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_already_reaped_owner_without_identity_refuses_unbounded_pipe_wait(monkeypatch):
+async def test_already_reaped_owner_without_identity_refuses_unbounded_pipe_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_procutil
 
-    async def inherited_pipes():
+    async def inherited_pipes() -> None:
         await asyncio.Event().wait()
 
     close = Mock()

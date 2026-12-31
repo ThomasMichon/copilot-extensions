@@ -17,6 +17,26 @@ from agent_pull_requests_service import local_client
 from agent_pull_requests_service.local_client import LocalClient, LocalClientError, LocalDeadlineExpired
 
 
+@pytest.mark.parametrize("capability", [{}, {"display_query": "future/v2"}])
+def test_display_query_refuses_unsupported_owner_without_post_or_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capability: dict[str, str],
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_http(_self: LocalClient, method: str, operation: str) -> dict[str, Any]:
+        calls.append((method, operation))
+        return {
+            "protocol": local_client.PROTOCOL, "namespace": "test", "repository_key": "a" * 64,
+            "continuing": True, "storage": "repository_cache_version:2",
+            "forge_writes": False, "task_emissions": False, **capability,
+        }
+
+    monkeypatch.setattr(LocalClient, "_http", fake_http)
+    with pytest.raises(LocalClientError, match="does not advertise display-query/v1"):
+        LocalClient(tmp_path / "local.sock", "test", "repository").display_query({})
+    assert calls == [("GET", "capabilities")]
+
+
 @pytest.mark.parametrize("status", ["cancelled", "expired"])
 def test_follow_drains_all_inactive_delivered_pages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str,
@@ -72,6 +92,45 @@ def test_follow_never_starts_ack_after_its_original_window(
         "--target", "repository", "--registration-id", "original", "--timeout", "1", "--ack",
     ]) == 0
     assert calls == ["events"]
+
+
+def test_local_client_refuses_exclude_authors_when_peer_omits_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_http(
+        _self: LocalClient, method: str, operation: str, _value: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        calls.append((method, operation))
+        return {
+            "protocol": local_client.PROTOCOL,
+            "namespace": "test",
+            "repository_key": "a" * 64,
+            "continuing": True,
+            "storage": "repository_cache_version:2",
+            "forge_writes": False,
+            "task_emissions": False,
+        }
+
+    monkeypatch.setattr(LocalClient, "_http", fake_http)
+    client = LocalClient(tmp_path / "local.sock", "test", "repository")
+    with pytest.raises(LocalClientError, match="author-exclusions profile unsupported"):
+        client.request("query", {"exclude_authors": ["maintainer-b"]})
+    assert calls == [("GET", "capabilities")]
+
+
+def test_async_client_freezes_and_detaches_exclude_authors_list() -> None:
+    from agent_pull_requests_service.async_local_client import _freeze_request
+
+    authors = ["Maintainer-B", "dependabot[BOT]"]
+    frozen = _freeze_request({"exclude_authors": authors, "limit": 10})
+    authors.append("mutated-later")
+    assert frozen == {"exclude_authors": ["Maintainer-B", "dependabot[BOT]"], "limit": 10}
+    with pytest.raises(LocalClientError):
+        _freeze_request({"exclude_authors": ["a"] * 65})
+    with pytest.raises(LocalClientError):
+        _freeze_request({"other_list": ["a"]})
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux local transport")

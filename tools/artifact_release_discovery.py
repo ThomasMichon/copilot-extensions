@@ -81,7 +81,7 @@ def is_not_found(result: subprocess.CompletedProcess[str]) -> bool:
 
 def tag_commit(repository: str, tag: str, *, runner: ReleaseRunner | None = None) -> str | None:
     invoke = runner or _gh
-    result = invoke(["api", f"repos/{repository}/git/ref/tags/{tag}"])
+    result = invoke(["api", f"repos/{repository}/git/ref/tags/{tag}"], verification=True)
     if result.returncode:
         if is_not_found(result):
             return None
@@ -100,7 +100,7 @@ def tag_commit(repository: str, tag: str, *, runner: ReleaseRunner | None = None
                 raise ValueError("tag does not resolve to a commit")
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             raise PromotionArtifactError(f"{tag}: invalid tag response") from exc
-        result = invoke(["api", f"repos/{repository}/git/tags/{sha}"])
+        result = invoke(["api", f"repos/{repository}/git/tags/{sha}"], verification=True)
     raise PromotionArtifactError(f"{tag}: annotated tag chain exceeds validation limit")
 
 

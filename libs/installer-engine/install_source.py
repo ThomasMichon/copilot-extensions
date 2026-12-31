@@ -36,7 +36,31 @@ APPLICATION_INSTALL_CONTRACT = {
     "schema": "copilot-extensions.prepared-application-install",
     "version": 1,
 }
-APPLICATION_INSTALL_CAPABILITIES = ("callback-timeouts/v1", "global-bin/v1", "closed-wheel-source/v1")
+APPLICATION_INSTALL_CAPABILITIES = ("callback-timeouts/v1", "global-bin/v1", "closed-wheel-source/v1", "runtime-scope/v1")
+
+
+_HEX_HASH = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_MOD_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+
+
+def _norm_pkg(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _closed_kw(flag: bool) -> dict[str, bool]:
+    return {"closed_wheel_source": True} if flag else {}
+
+
+def _is_linked(path: Path) -> bool:
+    return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _has_diagnostics(plugin: Path) -> bool:
+    return (plugin / "scripts" / "installer_diagnostics.py").is_file()
 
 
 class _ApplicationDeclarationConflict(_engine_module.ContentRepairRequired):
@@ -85,7 +109,7 @@ class ProjectSource:
             or composition.get("main_seed") != self.record.get("main_head")
             or any(
                 not isinstance(composition.get(key), str)
-                or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", composition[key]) is None
+                or _HEX_HASH.fullmatch(composition[key]) is None
                 for key in ("main_seed", "tree")
             )
         ):
@@ -94,7 +118,7 @@ class ProjectSource:
 
 
 def _read(path: Path) -> dict[str, Any]:
-    if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
+    if _is_linked(path):
         raise ValueError("installation input must not be linked")
     if not path.is_file() or path.stat().st_size > 4 << 20:
         raise ValueError("installation input is not a bounded ordinary document")
@@ -120,7 +144,7 @@ def _member(root: Path, name: object) -> Path:
     result = root
     for part in relative.parts:
         result /= part
-        if result.is_symlink() or getattr(result.lstat(), "st_file_attributes", 0) & 0x400:
+        if _is_linked(result):
             raise ValueError("installation input member must not be linked")
     return result
 
@@ -136,14 +160,10 @@ def select_project(snapshot: Path, component: str) -> ProjectSource:
     if (
         record.get("schema") != SCHEMA or type(record.get("version")) is not int
         or record["version"] != 1 or record.get("kind") not in {"main", "source"}
-        or record.get("kind") == "main" and record.get("main_head") is None
+        or (record.get("kind") == "main" and record.get("main_head") is None)
         or any(
-            not isinstance(record.get(key), str)
-            or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", record[key]) is None
-            for key in (
-                ("source_commit", "source_tree", "main_head")
-                if record.get("main_head") is not None else ("source_commit", "source_tree")
-            )
+            not isinstance(record.get(k), str) or _HEX_HASH.fullmatch(record[k]) is None
+            for k in (("source_commit", "source_tree", "main_head") if record.get("main_head") is not None else ("source_commit", "source_tree"))
         )
         or not isinstance(record.get("projects"), dict)
     ):
@@ -169,6 +189,21 @@ def select_project(snapshot: Path, component: str) -> ProjectSource:
     return selected
 
 
+def _verify_invocation_payload(payload: Path, selected: ProjectSource, component: str) -> bool:
+    sel_payload = getattr(selected, "payload", None)
+    if isinstance(sel_payload, Path):
+        try:
+            if not _is_linked(payload) and payload.resolve(strict=True) == sel_payload.resolve(strict=True):
+                return True
+        except OSError:
+            pass
+    return bool(
+        sources.read_source_identity(
+            payload, selected.identity.package_version, plugin=component,
+        ) == selected.identity
+    )
+
+
 def select(snapshot: Path) -> ProjectSource:
     return select_project(snapshot, "worktree-manager")
 
@@ -178,17 +213,18 @@ def wheel_inputs(
     profile_path: Path, wheel_directory: Path, *, deadline: float | None = None,
     expected_profile_sha256: str | None = None,
     retention_deadline: float | None = None,
+    read_only: bool = False,
 ) -> Iterator[WheelInstallInputs]:
     """Retain an independently admitted profile; this receiver grants no approval."""
     if not profile_path.is_absolute() or not wheel_directory.is_absolute():
         raise ValueError("wheel inputs require absolute profile and directory paths")
-    if wheel_directory.is_symlink() or getattr(wheel_directory.lstat(), "st_file_attributes", 0) & 0x400:
+    if _is_linked(wheel_directory):
         raise ValueError("wheel input directory must not be linked")
     deadline = deadline or time.monotonic() + 600
     profile = _read(profile_path)
-    if expected_profile_sha256 is not None and hashlib.sha256(json.dumps(
-        profile, sort_keys=True, separators=(",", ":"), allow_nan=False,
-    ).encode()).hexdigest() != expected_profile_sha256:
+    if expected_profile_sha256 is not None and hashlib.sha256(
+        _compact_json(profile).encode()
+    ).hexdigest() != expected_profile_sha256:
         raise ValueError("Native wheel profile changed after driver admission")
     rows = profile.get("wheels")
     if not isinstance(rows, list) or not rows or len(rows) > 256:
@@ -198,51 +234,53 @@ def wheel_inputs(
     for row in rows:
         if not isinstance(row, dict) or row.get("filename") in archives:
             raise ValueError("project wheel profile has invalid or duplicate inputs")
-        filename = row.get("filename")
+        filename, digest = row.get("filename"), row.get("sha256")
         if not isinstance(filename, str) or Path(filename).name != filename:
             raise ValueError("project wheel profile has an invalid filename")
-        digest = row.get("sha256")
         if not isinstance(digest, str):
             raise ValueError("project wheel profile has an invalid archive digest")
-        archives[filename] = _member(wheel_directory, filename)
-        expected[filename] = digest
+        archives[filename], expected[filename] = _member(wheel_directory, filename), digest
     limits = WheelLimits(
-        max_archive_bytes=128 << 20, max_expanded_bytes=1 << 30,
-        max_member_bytes=512 << 20, max_metadata_bytes=16 << 20,
-        max_members=100_000, max_tags=10_000, max_metadata_member_bytes=4 << 20,
+        max_archive_bytes=128 << 20, max_expanded_bytes=1 << 30, max_member_bytes=512 << 20,
+        max_metadata_bytes=16 << 20, max_members=100_000, max_tags=10_000, max_metadata_member_bytes=4 << 20,
     )
     with retain_wheel_inputs(
-        archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
-        max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
+        archives, expected, max_wheels=256, max_archive_bytes=128 << 20, max_total_bytes=512 << 20,
+        max_snapshot_bytes=1 << 30, deadline=deadline, read_only=read_only,
         **({"retention_deadline": retention_deadline} if retention_deadline is not None else {}),
     ) as retained:
+        from contextlib import closing
+        from installer_wheel_inputs import _inspect_row_list
+
         distributions: list[tuple[str, str, str, str]] = []
+        seen_names: set[str] = set()
         expanded = 0
-        for row in rows:
-            facts = inspect_archive(
-                retained.archives[row["filename"]], limits=limits, deadline=deadline,
-            )
-            expanded += facts.unpacked_size
-            if expanded > limits.max_expanded_bytes:
-                raise ValueError("project wheel closure exceeds its expanded byte budget")
-            if (
-                re.sub(r"[-_.]+", "-", facts.name).lower() != row.get("name")
-                or facts.version != row.get("version")
-                or facts.requires_python != row.get("requires_python")
-                or list(facts.requires_dist) != row.get("requires_dist")
-                or list(facts.provides_extras) != row.get("provides_extras")
-            ):
-                raise ValueError("project wheel metadata differs from its prepared profile")
-            distributions.append((
-                row["name"], row["version"], row["filename"], row["sha256"],
-            ))
-        inputs: WheelInstallInputs = engine.WheelInstallInputs(
-            retained, json.dumps(profile, sort_keys=True, separators=(",", ":"), allow_nan=False),
-            tuple(distributions),
-        )
-        inputs.verify()
+        with closing(_inspect_row_list(
+            rows, lambda r: inspect_archive(retained.archives[r["filename"]], limits=limits, deadline=deadline),
+        )) as inspected:
+            for row, facts in inspected:
+                expanded += facts.unpacked_size
+                if expanded > limits.max_expanded_bytes:
+                    raise ValueError("project wheel closure exceeds its expanded byte budget")
+                pkg_name = _norm_pkg(facts.name)
+                if (
+                    pkg_name != row.get("name")
+                    or facts.version != row.get("version")
+                    or facts.requires_python != row.get("requires_python")
+                    or list(facts.requires_dist) != row.get("requires_dist")
+                    or list(facts.provides_extras) != row.get("provides_extras")
+                ):
+                    raise ValueError("project wheel metadata differs from its prepared profile")
+                if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", pkg_name) is None or pkg_name in seen_names:
+                    raise ValueError("ambiguous wheel construction distribution set")
+                seen_names.add(pkg_name)
+                distributions.append((pkg_name, row["version"], row["filename"], row["sha256"]))
+        inputs: WheelInstallInputs = engine.WheelInstallInputs(retained, _compact_json(profile), tuple(distributions))
+        if not read_only:
+            inputs.verify()
         yield inputs
-        inputs.verify()
+        if not read_only:
+            inputs.verify()
         if _read(profile_path) != profile:
             raise ValueError("wheel profile changed during installation")
 
@@ -250,18 +288,17 @@ def wheel_inputs(
 @contextmanager
 def project_inputs(
     snapshot: Path, component: str, *, deadline: float | None = None,
-    retention_deadline: float | None = None,
+    retention_deadline: float | None = None, selected: ProjectSource | None = None, read_only: bool = False,
 ) -> Iterator[tuple[ProjectSource, WheelInstallInputs]]:
     """Hold the prepared complete wheel set through canonical installed health."""
-    selected = select_project(snapshot, component)
-    composition = selected.composition
-    project = selected.project
+    if selected is None:
+        selected = select_project(snapshot, component)
+    composition, project = selected.composition, selected.project
     if "profile" not in project or "wheel_inputs" not in project:
         raise ValueError("installation source has first-party inputs only; prepare its native wheel profile")
     with wheel_inputs(
-        _member(snapshot, project.get("profile")),
-        _member(snapshot, project["wheel_inputs"]), deadline=deadline,
-        retention_deadline=retention_deadline,
+        _member(snapshot, project.get("profile")), _member(snapshot, project["wheel_inputs"]),
+        deadline=deadline, retention_deadline=retention_deadline, read_only=read_only,
     ) as inputs:
         profile = inputs.receipt()["binding"]
         if profile.get("release") != {
@@ -270,20 +307,18 @@ def project_inputs(
         } or profile.get("component") != component:
             raise ValueError("project wheel profile differs from its source association")
         yield selected, inputs
-        inputs.verify()
+        if read_only:
+            return
         observed = select_project(snapshot, component)
-        if observed.identity != selected.identity:
-            raise ValueError("project source changed during installation")
-        if observed.source_descriptor != selected.source_descriptor:
-            raise ValueError("project repository provenance changed during installation")
-        if observed.composition != composition:
-            raise ValueError("project Git composition changed during installation")
-        if observed.closed_wheel_source != selected.closed_wheel_source:
-            raise ValueError("project input mode changed during installation")
-        if selected.closed_wheel_source and (
-            observed.project.get("source_artifact") != selected.project.get("source_artifact")
+        for mismatch, label in (
+            (observed.identity != selected.identity, "source"),
+            (observed.source_descriptor != selected.source_descriptor, "repository provenance"),
+            (observed.composition != composition, "Git composition"),
+            (observed.closed_wheel_source != selected.closed_wheel_source, "input mode"),
+            (selected.closed_wheel_source and observed.project.get("source_artifact") != selected.project.get("source_artifact"), "source/artifact association"),
         ):
-            raise ValueError("project source/artifact association changed during installation")
+            if mismatch:
+                raise ValueError(f"project {label} changed during installation")
 
 
 @contextmanager
@@ -294,10 +329,12 @@ def manager_inputs(
         yield inputs
 
 
-def _wheel_selection(
-    payload: Path, version: str, inputs: WheelInstallInputs, *, closed_wheel_source: bool = False,
-) -> dict[str, Any]:
-    inputs.verify()
+def _wheel_selection_facts(
+    payload: Path, version: str, inputs: WheelInstallInputs, *,
+    closed_wheel_source: bool = False, verified: bool = False,
+) -> tuple[dict[str, Any], str, tuple[Path, ...]]:
+    if not verified:
+        inputs.verify()
     receipt = inputs.receipt()
     packages = engine._package_roots(payload, **({"closed_wheels": True} if closed_wheel_source else {}))
     distributions = receipt["distributions"]
@@ -315,19 +352,29 @@ def _wheel_selection(
     extras = engine._selected_extras(payload, extras)
     from installer_provider_roots import from_profile
 
+    source_hash = engine._construction_hash(engine._source_input_files(
+        packages, closed_wheel_source=closed_wheel_source,
+    ), extras, local)
     return {
         "runtime_version": version + ".profile." + receipt["lock_id"][7:23],
-        "payload_hash": engine._wheel_construction_hash(
-            engine._construction_hash(engine._source_input_files(
-                packages, closed_wheel_source=closed_wheel_source,
-            ), extras, local), inputs,
-        ),
-        "extras": list(extras), "local_packages": list(local),
-        "provider_roots": from_profile(profile, core=name),
-    }
+        "payload_hash": engine._wheel_construction_hash(source_hash, inputs),
+        "extras": list(extras), "local_packages": list(local), "provider_roots": from_profile(profile, core=name),
+    }, source_hash, packages
 
 
-def wheel_selection(payload: Path, component: str, inputs: WheelInstallInputs) -> dict[str, Any]:
+def _wheel_selection(
+    payload: Path, version: str, inputs: WheelInstallInputs, *,
+    closed_wheel_source: bool = False, verified: bool = False,
+) -> dict[str, Any]:
+    selection, _source_hash, _packages = _wheel_selection_facts(
+        payload, version, inputs, closed_wheel_source=closed_wheel_source, verified=verified,
+    )
+    return selection
+
+
+def wheel_selection(
+    payload: Path, component: str, inputs: WheelInstallInputs, *, verified: bool = False,
+) -> dict[str, Any]:
     version = sources.payload_package_version(payload, component)
     if sources.read_source_identity(payload, version, plugin=component) is not None:
         raise ValueError("Source payloads require their installation-source association")
@@ -341,7 +388,7 @@ def wheel_selection(payload: Path, component: str, inputs: WheelInstallInputs) -
     }
     if any(environment.get(key) != value for key, value in actual.items()):
         raise ValueError("wheel profile target differs from the selected native interpreter")
-    selection = {"identity": {}, **_wheel_selection(payload, version, inputs)}
+    selection = {"identity": {}, **_wheel_selection(payload, version, inputs, verified=verified)}
     admitted = os.environ.get("COPILOT_EXTENSIONS_NATIVE_WHEEL_SELECTION")
     if admitted is not None and json.loads(admitted) != selection:
         raise ValueError("Native wheel selection changed after driver admission")
@@ -359,15 +406,9 @@ def native_current(root: Path, payload: Path, component: str) -> bool:
             return False
         slot = Path(engine._native_retained_path(engine.runtime.version_dir(root, current)))
         record = _read(slot / ".runtime-input-origins.json")
-        if (
-            record.get("schema") != "installer-engine.frozen-input-origins"
-            or type(record.get("version")) is not int or record["version"] != 2
-        ):
+        if record.get("schema") != "installer-engine.frozen-input-origins" or type(record.get("version")) is not int or record["version"] != 2:
             return False
-        inputs = WheelReuseInputs(
-            current, json.dumps(record["wheel_inputs"], sort_keys=True, separators=(",", ":"), allow_nan=False),
-            time.monotonic() + 60,
-        )
+        inputs = WheelReuseInputs(current, _compact_json(record["wheel_inputs"]), time.monotonic() + 60)
         receipt = inputs.receipt()
         name = engine._package_name(payload)
         from installer_provider_roots import check_construction
@@ -377,10 +418,7 @@ def native_current(root: Path, payload: Path, component: str) -> bool:
         if (
             name not in receipt["distributions"]
             or not isinstance(profile_wheels, list) or not 0 < len(profile_wheels) <= 256
-            or receipt["distributions"] != {
-                row["name"]: {key: row[key] for key in ("version", "filename", "sha256")}
-                for row in profile_wheels
-            }
+            or receipt["distributions"] != {row["name"]: {k: row[k] for k in ("version", "filename", "sha256")} for row in profile_wheels}
             or len(profile_wheels) != len(receipt["distributions"])
             or name not in record.get("local_packages", [])
             or record.get("extras", []) != list(engine._selected_extras(
@@ -388,10 +426,7 @@ def native_current(root: Path, payload: Path, component: str) -> bool:
             ))
         ):
             return False
-        if re.fullmatch(
-            re.escape(version + ".profile." + receipt["lock_id"][7:23])
-            + r"(?:[.+]repair\.[0-9a-f]{32})?", current,
-        ) is None:
+        if re.fullmatch(re.escape(version + ".profile." + receipt["lock_id"][7:23]) + r"(?:[.+]repair\.[0-9a-f]{32})?", current) is None:
             return False
         manifest = _read(root / "deploy-manifest.json")
         source = manifest.get("source", {})
@@ -404,20 +439,17 @@ def native_current(root: Path, payload: Path, component: str) -> bool:
             or manifest.get("runtime_version") != current or manifest.get("runtime_source")
         ):
             return False
-        # Selectors, payload identity, profile, manifest and completion are read
-        # afresh. Do not turn this startup hint into a second integrity scanner.
-        return engine.runtime.is_complete(
-            root, current, expect_hash=fingerprint,
-        ) and engine.runtime.slot_python(root, current) is not None
+        return engine.runtime.is_complete(root, current, expect_hash=fingerprint) and engine.runtime.slot_python(root, current) is not None
     except (OSError, KeyError, TypeError, ValueError):
         return False
 
 
-def native_selection(selected: ProjectSource, inputs: WheelInstallInputs) -> dict[str, Any]:
-    """Use the constructor's existing source/profile identity before native setup."""
-    selection = _wheel_selection(
+def _native_selection_facts(
+    selected: ProjectSource, inputs: WheelInstallInputs, *, verified: bool = False,
+) -> tuple[dict[str, Any], str, tuple[Path, ...]]:
+    selection, source_hash, packages = _wheel_selection_facts(
         selected.payload, selected.identity.runtime_version, inputs,
-        **({"closed_wheel_source": True} if selected.closed_wheel_source else {}),
+        verified=verified, **_closed_kw(selected.closed_wheel_source),
     )
     distributions = inputs.receipt()["distributions"]
     artifact = selected.project.get("artifact")
@@ -438,7 +470,7 @@ def native_selection(selected: ProjectSource, inputs: WheelInstallInputs) -> dic
     for row in artifacts:
         if not isinstance(row, dict) or not isinstance(row.get("name"), str):
             raise ValueError("native first-party wheel association is invalid")
-        package_name = re.sub(r"[-_.]+", "-", row["name"]).lower()
+        package_name = _norm_pkg(row["name"])
         if package_name in associated:
             raise ValueError("native first-party wheel associations are ambiguous")
         associated[package_name] = row
@@ -452,48 +484,53 @@ def native_selection(selected: ProjectSource, inputs: WheelInstallInputs) -> dic
         "identity": sources.manifest_fields(selected.identity),
         "source_descriptor": selected.source_descriptor,
         **selection,
-    }
+    }, source_hash, packages
 
 
-def application_inputs(selected: ProjectSource, inputs: WheelInstallInputs) -> dict[str, Any]:
+def native_selection(
+    selected: ProjectSource, inputs: WheelInstallInputs, *, verified: bool = False,
+) -> dict[str, Any]:
+    """Use the constructor's existing source/profile identity before native setup."""
+    selection, _source_hash, _packages = _native_selection_facts(selected, inputs, verified=verified)
+    return selection
+
+
+def application_inputs(
+    selected: ProjectSource, inputs: WheelInstallInputs, *,
+    facts: tuple[dict[str, Any], str, tuple[Path, ...]] | None = None,
+    verified: bool = False,
+) -> dict[str, Any]:
     """Carry the actual Source constructor's facts into a copyable application."""
-    selection = native_selection(selected, inputs)
-    packages = engine._package_roots(
-        selected.payload, **({"closed_wheels": True} if selected.closed_wheel_source else {}),
+    selection, source_hash, packages = (
+        facts if facts is not None else _native_selection_facts(selected, inputs, verified=verified)
     )
-    extras = tuple(selection["extras"])
     local = tuple(selection["local_packages"])
     return {
-        **{key: selection[key] for key in (
-            "identity", "runtime_version", "payload_hash", "extras", "local_packages",
-        )},
-        "source_hash": engine._construction_hash(engine._source_input_files(
-            packages, closed_wheel_source=selected.closed_wheel_source,
-        ), extras, local),
-        "wheel_inputs": inputs.receipt(),
-        "excluded_packages": sorted(
-            {engine._package_name(package) for package in packages} - set(local),
-        ),
+        **{key: selection[key] for key in ("identity", "runtime_version", "payload_hash", "extras", "local_packages")},
+        "source_hash": source_hash, "wheel_inputs": inputs.receipt(),
+        "excluded_packages": sorted({engine._package_name(package) for package in packages} - set(local)),
     }
+
+
+_DEFAULT_NATIVE_SELECTION = native_selection
+_DEFAULT_APPLICATION_INPUTS = application_inputs
 
 
 def install_application(
     snapshot: Path, component: str, payload: Path, root: Path, *,
     uv: Path, base_python: Path, health_module: str,
     expected_version: str, expected_hash: str, arguments: tuple[str, ...] = (),
-    repair: bool = False, global_bin: Path | None = None,
+    repair: bool = False, global_bin: Path | None = None, short_stage: bool = False,
+    selected: ProjectSource | None = None,
 ) -> dict[str, str]:
-    """Compose existing construction and application owners for a prepared source.
-
-    The caller retains independent source approval through this call. Snapshot
-    consistency and this adapter's contract declaration do not grant that trust.
-    Application callbacks retain service-specific setup, readiness and recovery.
-    """
+    """Compose construction and application owners under caller-owned source approval."""
+    if short_stage and (repair or arguments or global_bin is not None):
+        raise ValueError("Short staging does not publish commands, repair, or run application callbacks.")
     if base_python.resolve(strict=True) != Path(sys.executable).resolve(strict=True):
         raise ValueError("source construction must use its selected base interpreter")
     if not root.is_absolute() or not uv.is_absolute():
         raise ValueError("application installation requires absolute runtime and UV paths")
-    if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", health_module):
+    if not _MOD_RE.fullmatch(health_module):
         raise ValueError("source construction requires an ordinary application module")
     if (
         not isinstance(arguments, tuple) or len(arguments) > 64
@@ -501,10 +538,11 @@ def install_application(
         or sum(len(value.encode("utf-8")) for value in arguments) > 65536
     ):
         raise ValueError("application installation arguments exceed their contract")
-    preview = select_project(snapshot, component)
+    preview = selected if selected is not None else select_project(snapshot, component)
     if "application" not in preview.project:
         raise ValueError("application installation requires a prepared application project")
-    declaration = _read(_member(snapshot, preview.project["application"]) / "application.json")
+    preview_app = _member(snapshot, preview.project["application"])
+    declaration = _read(preview_app / "application.json")
     from runtime_application_install import (
         _validate_application, application_install_timeout,
         publication_directory, require_publication_selection,
@@ -512,19 +550,19 @@ def install_application(
 
     if global_bin is not None:
         publication_directory(global_bin, root=root)
-        require_publication_selection(_member(snapshot, preview.project["application"]) / "install.py")
+        require_publication_selection(preview_app / "install.py")
     _validate_application(declaration)
     install_timeout = application_install_timeout(declaration)
-    retention_options: dict[str, float] = {}
-    if "callback_timeout_seconds" in declaration:
-        # Keep acquisition bounded; reserve construction room before callback work.
-        retention_options["retention_deadline"] = time.monotonic() + 1200 + install_timeout
-    with project_inputs(snapshot, component, **retention_options) as (selected, inputs):
-        if sources.read_source_identity(
-            payload, selected.identity.package_version, plugin=component,
-        ) != selected.identity:
+    with project_inputs(
+        snapshot, component, retention_deadline=time.monotonic() + 1200 + install_timeout, selected=preview,
+    ) as (selected, inputs):
+        if not _verify_invocation_payload(payload, selected, component):
             raise ValueError("invocation payload differs from selected installation source")
-        selection = native_selection(selected, inputs)
+        if native_selection is _DEFAULT_NATIVE_SELECTION and application_inputs is _DEFAULT_APPLICATION_INPUTS:
+            facts = _native_selection_facts(selected, inputs, verified=True)
+            selection, app_inputs = facts[0], application_inputs(selected, inputs, facts=facts)
+        else:
+            selection, app_inputs = native_selection(selected, inputs), application_inputs(selected, inputs)
         if selection["payload_hash"] != expected_hash or selection["runtime_version"] != expected_version:
             raise ValueError("application source/profile selection changed before construction")
         if "application" not in selected.project:
@@ -532,14 +570,14 @@ def install_application(
         application = _member(snapshot, selected.project["application"])
         if selected.identity != preview.identity or _read(application / "application.json") != declaration:
             raise ValueError("application declaration changed during retained input admission")
-        if declaration.get("construction") != application_inputs(selected, inputs):
+        if declaration.get("construction") != app_inputs:
             raise ValueError("application declaration differs from its retained Source/profile")
         if declaration.get("name") == "worktree-manager":
             raise ValueError("Manager installation requires its existing native lifecycle")
         if global_bin is not None:
             require_publication_selection(application / "install.py")
         version = expected_version + (".repair." + uuid.uuid4().hex if repair else "")
-        if not repair:
+        if not repair and not short_stage:
             try:
                 current = engine.runtime.current_version(root)
             except ValueError:
@@ -548,27 +586,34 @@ def install_application(
                 version = current
 
         def validate(slot: Path) -> None:
+            repair_hint = "; select a distinct repair generation"
+            unreusable = "application declaration is not reusable" + repair_hint
             if global_bin is not None:
                 require_publication_selection(slot / "install.py")
             try:
                 installed = _read(slot / "application.json")
             except (FileNotFoundError, ValueError, UnicodeError) as error:
-                raise engine.ContentRepairRequired(
-                    "application declaration is not reusable; select a distinct repair generation"
-                ) from error
+                raise engine.ContentRepairRequired(unreusable) from error
             if installed != declaration:
-                from runtime_application_install import _validate_application
-
                 try:
                     _validate_application(installed)
                 except ValueError as error:
-                    raise engine.ContentRepairRequired(
-                        "application declaration is not reusable; select a distinct repair generation"
-                    ) from error
-                raise _ApplicationDeclarationConflict(
-                    "application declaration differs from its completed slot; "
-                    "select a distinct repair generation"
-                )
+                    raise engine.ContentRepairRequired(unreusable) from error
+                if (
+                    "runtime_scope" in declaration
+                    and "runtime_scope" not in installed
+                    and {k: v for k, v in declaration.items() if k != "runtime_scope"} == installed
+                ):
+                    raise engine.ContentRepairRequired("application declaration gained runtime_scope" + repair_hint)
+                if (
+                    component == "agent-containers"
+                    and declaration.get("name") == component
+                    and declaration.get("start") == []
+                    and installed.get("start") == ["__source-start"]
+                    and {**installed, "start": []} == declaration
+                ):
+                    raise engine.ContentRepairRequired("agent-containers removed its no-op start callback" + repair_hint)
+                raise _ApplicationDeclarationConflict("application declaration differs from its completed slot" + repair_hint)
 
         candidate_options: dict[str, object] = {"health_module": health_module}
         if component == "agent-worktrees":
@@ -593,12 +638,14 @@ def install_application(
                         local_packages=tuple(selection["local_packages"]), wheel_inputs=inputs,
                         application=application, process_retention=True, reuse_generations=False,
                         expected_source_identity=selection["identity"], validate_candidate=validate,
-                        **({"closed_wheel_source": True} if selected.closed_wheel_source else {}),
+                        diagnostics=_has_diagnostics(selected.payload),
+                        **_closed_kw(selected.closed_wheel_source),
+                        **({"short_application_slot": True} if short_stage else {}),
                     ))
                 except (engine.ContentRepairRequired, engine.HealthRepairRequired) as error:
                     if (
                         isinstance(error, _ApplicationDeclarationConflict)
-                        or repair or attempt or not existing
+                        or short_stage or repair or attempt or not existing
                     ):
                         raise
                     inputs.verify()
@@ -613,57 +660,46 @@ def install_application(
             if _read(application / "application.json") != declaration:
                 raise ValueError("prepared application declaration changed during construction")
             validate(candidate.slot)
-            if (
-                candidate.reused and not repair and not arguments
-                and not declaration.get("setup") and not declaration.get("start")
-            ):
+            if short_stage:
+                return {"state": "staged", "slot": str(candidate.slot), "version": version}
+            if candidate.reused and not repair and not arguments and not declaration.get("setup") and not declaration.get("start"):
                 from runtime_application_install import _publication_current
 
                 if _publication_current(candidate.slot, declaration, global_bin=global_bin):
                     inputs.verify()
                     validate(candidate.slot)
                     return {"state": "installed", "slot": str(candidate.slot)}
+            extend = getattr(inputs, "extend_retention", None)
+            if callable(extend):
+                extend(time.monotonic() + install_timeout + 60)
             frozen = engine.FrozenInputs(
                 candidate.frozen_plugin, engine._package_roots(
-                    candidate.frozen_plugin,
-                    **({"closed_wheels": True} if selected.closed_wheel_source else {}),
+                    candidate.frozen_plugin, **({"closed_wheels": True} if selected.closed_wheel_source else {}),
                 ),
-                candidate.payload_hash, wheel_inputs=inputs,
-                closed_wheel_source=selected.closed_wheel_source,
+                candidate.payload_hash, wheel_inputs=inputs, closed_wheel_source=selected.closed_wheel_source,
+                diagnostics=_has_diagnostics(candidate.frozen_plugin),
             )
-            python = candidate.slot / ".venv" / (
-                "Scripts/python.exe" if os.name == "nt" else "bin/python"
-            )
-            command = [
-                str(candidate.slot / "install.py"),
-                *(["--global-bin", str(global_bin)] if global_bin is not None else []),
-                "--", *arguments,
-            ]
+            python = candidate.slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            command = [str(candidate.slot / "install.py"), *(["--global-bin", str(global_bin)] if global_bin is not None else []), "--", *arguments]
             cwd = candidate.slot
             if os.name == "nt":
-                # CreateProcess rejects long cwd values, including native spelling.
-                # Enter the physical slot inside the same isolated interpreter.
                 command = [
-                    "-c", "import os,runpy,sys\n"
-                    f"os.chdir({engine._native_retained_path(candidate.slot)!r})\n"
-                    "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
+                    "-c", f"import os,runpy,sys\nos.chdir({engine._native_retained_path(candidate.slot)!r})\nrunpy.run_path(sys.argv.pop(1), run_name='__main__')",
                     *command,
                 ]
                 cwd = Path(candidate.slot.anchor)
             engine._child(
-                [
-                    str(engine._native_retained_path(python)), "-I", "-X", "utf8", "-B",
-                    *command,
-                ],
-                inputs=frozen, descriptor=candidate.descriptor,
-                timeout=install_timeout, cwd=cwd, candidate=candidate.slot,
-                allow_breakaway=True,
+                [str(engine._native_retained_path(python)), "-I", "-X", "utf8", "-B", *command],
+                inputs=frozen, descriptor=candidate.descriptor, timeout=install_timeout,
+                cwd=cwd, candidate=candidate.slot, allow_breakaway=True, isolate_wheel_deadline=True,
             )
             inputs.verify()
-            receipt = _read(candidate.slot / "install-success.json")
-            if receipt != {"state": "installed", "version": candidate.slot.name}:
+            if _read(candidate.slot / "install-success.json") != {"state": "installed", "version": candidate.slot.name}:
                 raise RuntimeError("application owner did not publish its installation result")
             return {"state": "installed", "slot": str(candidate.slot)}
+
+
+_DEFAULT_INSTALL_APPLICATION = install_application
 
 
 def native_session(
@@ -671,22 +707,24 @@ def native_session(
     uv: Path, base_python: Path, health_module: str,
     expected_version: str, expected_hash: str, repair: bool = False,
     health_callable: str | None = None,
+    selected: ProjectSource | None = None,
 ) -> int:
     """Retain a completed wheel candidate while its native owner settles setup."""
-    with project_inputs(snapshot, component) as (selected, inputs):
-        if sources.read_source_identity(
-            payload, selected.identity.package_version, plugin=component,
-        ) != selected.identity:
+    with project_inputs(snapshot, component, selected=selected) as (selected, inputs):
+        if not _verify_invocation_payload(payload, selected, component):
             raise ValueError("invocation payload differs from selected installation source")
         return _native_candidate_session(
-            selected.payload, root, inputs, native_selection(selected, inputs),
+            selected.payload, root, inputs, native_selection(selected, inputs, verified=True),
             uv=uv, base_python=base_python, health_module=health_module,
             health_callable=health_callable,
             expected_version=expected_version, expected_hash=expected_hash, repair=repair,
             application=_member(snapshot, selected.project["application"])
             if "application" in selected.project else None,
-            **({"closed_wheel_source": True} if selected.closed_wheel_source else {}),
+            **_closed_kw(selected.closed_wheel_source),
         )
+
+
+_DEFAULT_NATIVE_SESSION = native_session
 
 
 def _native_candidate_session(
@@ -699,7 +737,7 @@ def _native_candidate_session(
 ) -> int:
     if base_python.resolve(strict=True) != Path(sys.executable).resolve(strict=True):
         raise ValueError("native construction must use its selected base interpreter")
-    if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", health_module):
+    if not _MOD_RE.fullmatch(health_module):
         raise ValueError("native construction requires an ordinary application module")
     if health_callable is not None and not re.fullmatch(r"[A-Za-z_]\w*", health_callable):
         raise ValueError("native construction requires an ordinary health callable")
@@ -713,7 +751,7 @@ def _native_candidate_session(
         local_packages=tuple(selection["local_packages"]), wheel_inputs=inputs,
         application=application, process_retention=True, reuse_generations=False,
         nested_environment=nested_environment,
-        **({"closed_wheel_source": True} if closed_wheel_source else {}),
+        **_closed_kw(closed_wheel_source),
         expected_source_identity=selection["identity"],
     ) as candidate:
         if candidate.payload_hash != expected_hash:
@@ -730,17 +768,15 @@ def _native_candidate_session(
                 raise ValueError("native construction command must be an object")
             command = request.get("command")
             if command == "complete":
-                if request.get("payload_hash") != candidate.payload_hash or request.get(
-                    "retain_helpers", False,
-                ) is not True:
+                if request.get("payload_hash") != candidate.payload_hash or request.get("retain_helpers", False) is not True:
                     raise ValueError("native completion differs from its retained candidate")
                 inputs.verify()
-                print(json.dumps({"complete": True}), flush=True)
+                print('{"complete": true}', flush=True)
             elif command == "settled":
-                print(json.dumps({"settled": True}), flush=True)
+                print('{"settled": true}', flush=True)
                 return 0
             elif command == "abort":
-                print(json.dumps({"aborted": True, "candidate_retained": True}), flush=True)
+                print('{"aborted": true, "candidate_retained": true}', flush=True)
                 return 1
             else:
                 raise ValueError("unsupported native construction command")
@@ -750,118 +786,97 @@ def _native_candidate_session(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--install-source", type=Path)
-    source.add_argument("--wheel-profile", type=Path)
-    parser.add_argument("--wheel-directory", type=Path)
+    for flag in ("--install-source", "--wheel-profile"):
+        source.add_argument(flag, type=Path)
     parser.add_argument("--component", required=True)
-    parser.add_argument("--payload", type=Path)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--native-inputs", action="store_true")
-    mode.add_argument("--native-session", action="store_true")
-    mode.add_argument("--install-application", action="store_true")
-    mode.add_argument("--native-current", action="store_true")
-    parser.add_argument("--root", type=Path)
-    parser.add_argument("--uv", type=Path)
-    parser.add_argument("--base-python", type=Path)
-    parser.add_argument("--health-module")
-    parser.add_argument("--health-callable")
-    parser.add_argument("--expected-runtime-version")
-    parser.add_argument("--expected-payload-hash")
-    parser.add_argument("--repair", action="store_true")
-    parser.add_argument("--nested-environment", action="store_true")
-    parser.add_argument("--global-bin", type=Path)
+    for flag in ("--native-inputs", "--native-session", "--install-application", "--native-current"):
+        mode.add_argument(flag, action="store_true")
+    mode.add_argument("--stage-short-application", action="store_true",
+                      help="Explicitly stage an unpublished short application candidate")
+    for flag in ("--wheel-directory", "--payload", "--root", "--uv", "--base-python", "--global-bin"):
+        parser.add_argument(flag, type=Path)
+    for flag in ("--health-module", "--health-callable", "--expected-runtime-version", "--expected-payload-hash"):
+        parser.add_argument(flag)
+    for flag in ("--repair", "--nested-environment"):
+        parser.add_argument(flag, action="store_true")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    if args.global_bin is not None and not args.install_application:
-        parser.error("--global-bin requires --install-application")
-    if args.health_callable is not None and not args.native_session:
-        parser.error("--health-callable requires --native-session")
-    if args.arguments and (
-        not args.install_application or args.arguments[0] != "--"
+    for name, value in (
+        ("global-bin", args.global_bin is not None and not args.install_application),
+        ("health-callable", args.health_callable is not None and not args.native_session),
     ):
+        if value:
+            parser.error(f"--{name} requires --{'install-application' if name == 'global-bin' else 'native-session'}")
+    if args.arguments and (not args.install_application or args.arguments[0] != "--"):
         parser.error("application arguments require --install-application and a -- separator")
     if args.nested_environment and not (args.wheel_profile is not None and args.native_session):
         parser.error("--nested-environment requires a closed-wheel native construction session")
+    construction = (
+        args.root, args.uv, args.base_python, args.health_module,
+        args.expected_runtime_version, args.expected_payload_hash,
+    )
     if args.native_current:
         if (
             args.root is None or args.payload is None
-            or any(value is not None for value in (
-                args.install_source, args.wheel_profile, args.wheel_directory,
-                args.uv, args.base_python, args.health_module,
-                args.expected_runtime_version, args.expected_payload_hash,
-            )) or args.repair
+            or any(v is not None for v in (args.install_source, args.wheel_profile, args.wheel_directory, *construction[1:]))
+            or args.repair
         ):
             parser.error("native readiness requires only root, payload and component")
         return 0 if native_current(args.root, args.payload, args.component) else 1
     if args.install_source is None and args.wheel_profile is None:
         parser.error("select an installation source or closed-wheel profile")
+    common_kwargs: dict[str, Any] = {
+        "uv": args.uv, "base_python": args.base_python, "health_module": args.health_module,
+        "expected_version": args.expected_runtime_version, "expected_hash": args.expected_payload_hash, "repair": args.repair,
+    }
     if args.wheel_profile is not None:
         if args.wheel_directory is None or args.payload is None:
             parser.error("closed wheels require a profile, wheel directory and payload")
-        construction = (
-            args.root, args.uv, args.base_python, args.health_module,
-            args.expected_runtime_version, args.expected_payload_hash,
-        )
         if args.native_session:
-            if any(value is None for value in construction):
+            if any(v is None for v in construction):
                 parser.error("native construction requires root, uv, base Python, module and selection")
-        elif not args.native_inputs or any(value is not None for value in construction) or args.repair:
+        elif not args.native_inputs or any(v is not None for v in construction) or args.repair:
             parser.error("closed wheels require --native-inputs or --native-session")
-        with wheel_inputs(args.wheel_profile, args.wheel_directory) as inputs:
-            selection = wheel_selection(args.payload, args.component, inputs)
+        with wheel_inputs(args.wheel_profile, args.wheel_directory, read_only=args.native_inputs) as inputs:
+            selection = wheel_selection(args.payload, args.component, inputs, verified=True)
             if args.native_inputs:
-                print(json.dumps(selection, sort_keys=True, separators=(",", ":")))
+                print(_compact_json(selection))
                 return 0
             return _native_candidate_session(
-                args.payload, args.root, inputs, selection,
-                uv=args.uv, base_python=args.base_python, health_module=args.health_module,
-                health_callable=args.health_callable,
-                expected_version=args.expected_runtime_version, expected_hash=args.expected_payload_hash,
-                repair=args.repair,
-                nested_environment=args.nested_environment,
+                args.payload, args.root, inputs, selection, **common_kwargs,
+                health_callable=args.health_callable, nested_environment=args.nested_environment,
             )
     if args.wheel_directory is not None:
         parser.error("--wheel-directory requires --wheel-profile")
-    construction = (
-        args.root, args.uv, args.base_python, args.health_module,
-        args.expected_runtime_version, args.expected_payload_hash,
-    )
-    if args.native_session or args.install_application:
-        if args.payload is None or any(value is None for value in construction):
+    if args.native_session or args.install_application or args.stage_short_application:
+        if args.payload is None or any(v is None for v in construction):
             parser.error("construction requires payload, root, uv, base Python, module and selection")
-    elif any(value is not None for value in construction) or args.repair:
-        parser.error("construction arguments require --native-session or --install-application")
+    elif any(v is not None for v in construction) or args.repair:
+        parser.error("construction arguments require a native or application construction mode")
     selected = select_project(args.install_source, args.component)
-    if args.payload is not None and sources.read_source_identity(
-        args.payload, selected.identity.package_version, plugin=args.component,
-    ) != selected.identity:
+    if args.payload is not None and not _verify_invocation_payload(args.payload, selected, args.component):
         parser.error("invocation payload differs from selected installation source")
-    if args.install_application:
-        result = install_application(
-            args.install_source, args.component, args.payload, args.root,
-            uv=args.uv, base_python=args.base_python, health_module=args.health_module,
-            expected_version=args.expected_runtime_version, expected_hash=args.expected_payload_hash,
-            arguments=tuple(args.arguments[1:]), repair=args.repair,
-            **({"global_bin": args.global_bin} if args.global_bin is not None else {}),
-        )
-        print(json.dumps(result, sort_keys=True))
+    if args.install_application or args.stage_short_application:
+        kw: dict[str, Any] = {**common_kwargs, "arguments": tuple(args.arguments[1:])}
+        if args.stage_short_application:
+            kw["short_stage"] = True
+        if install_application is _DEFAULT_INSTALL_APPLICATION:
+            kw["selected"] = selected
+        if args.global_bin is not None:
+            kw["global_bin"] = args.global_bin
+        print(json.dumps(install_application(args.install_source, args.component, args.payload, args.root, **kw), sort_keys=True))
         return 0
     if args.native_session:
-        return native_session(
-            args.install_source, args.component, args.payload, args.root,
-            uv=args.uv, base_python=args.base_python, health_module=args.health_module,
-            expected_version=args.expected_runtime_version, expected_hash=args.expected_payload_hash,
-            repair=args.repair,
-            health_callable=args.health_callable,
-        )
+        kw = {**common_kwargs, "health_callable": args.health_callable}
+        if native_session is _DEFAULT_NATIVE_SESSION:
+            kw["selected"] = selected
+        return native_session(args.install_source, args.component, args.payload, args.root, **kw)
     if args.native_inputs:
-        with project_inputs(args.install_source, args.component) as (selected, inputs):
-            print(json.dumps(native_selection(selected, inputs), sort_keys=True, separators=(",", ":")))
+        with project_inputs(args.install_source, args.component, selected=selected, read_only=True) as (selected, inputs):
+            print(_compact_json(native_selection(selected, inputs, verified=True)))
         return 0
-    print(json.dumps({
-        "identity": sources.manifest_fields(selected.identity),
-        "source_descriptor": selected.source_descriptor,
-    }, sort_keys=True))
+    print(json.dumps({"identity": sources.manifest_fields(selected.identity), "source_descriptor": selected.source_descriptor}, sort_keys=True))
     return 0
 
 

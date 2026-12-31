@@ -13,6 +13,12 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 T = TypeVar("T")
+PROMOTION_UNIT_EXCLUSIONS = {
+    "test_release_hash_binds_generated_and_cached_bytes[__pycache__/cached.pyc]":
+        "loads bytecode the unit run cannot attribute to a source",
+    "test_release_hash_binds_generated_and_cached_bytes[.git/config]":
+        "reads actual Git storage",
+}
 
 
 def _load(name: str, path: Path) -> ModuleType:
@@ -30,7 +36,7 @@ _identity = _load(
 )
 _original = _load(
     "promotion_original_cell_installer",
-    ROOT / "plugins/agent-machines/tests/test_cell_installer.py",
+    ROOT / "tools/promotion_unit_originals/agent_machines_cell_installer.py",
 )
 
 

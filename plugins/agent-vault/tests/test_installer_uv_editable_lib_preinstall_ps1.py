@@ -114,7 +114,7 @@ def _make_libs(root: Path) -> None:
 
 
 @pytest.mark.parametrize("have_uv", [True, False])
-def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Path):
+def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Path) -> None:
     pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")
@@ -131,6 +131,9 @@ def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Pat
         assert "--python Invoke-StubVenvPython" in marker.read_text()
 
     installs = _installed_paths(marker)
+    if have_uv:  # uv resolves the libs via [tool.uv.sources] in the package install
+        assert not installs
+        return
     assert len(installs) == 4
     for resolved in installs:
         assert os.path.realpath(resolved).startswith(os.path.realpath(str(plugin_dir / "libs")))
@@ -139,7 +142,7 @@ def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Pat
 @pytest.mark.parametrize("have_uv", [True, False])
 def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
     have_uv: bool, tmp_path: Path
-):
+) -> None:
     pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")
@@ -158,6 +161,9 @@ def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
         assert "--python Invoke-StubVenvPython" in marker.read_text()
 
     installs = _installed_paths(marker)
+    if have_uv:  # uv resolves the libs via [tool.uv.sources] in the package install
+        assert not installs
+        return
     assert len(installs) == 4
     for resolved in installs:
         assert os.path.realpath(resolved).startswith(os.path.realpath(str(canonical)))

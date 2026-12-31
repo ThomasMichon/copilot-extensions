@@ -4,26 +4,22 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, cast
 
 from agent_procutil import no_window_kwargs
 from machine_transport import IdentityError, machine_identity_names, resolve_machine_selection
 
 from . import config as cfg
 from . import output, state_root as state_root_mod  # noqa: F401 - legacy module patch seam
-from . import status_updater_cli
 from .related_availability import MachineMatch
 from .related_acquisition import (
     _related_config_source_anchors_report as _related_config_source_anchors_report,
 )
 
 
-def _core():
-    from . import __main__ as core
-
-    return core
-
-
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     sub.add_parser("related", help="Per-project related repos (run 'related' for usage)")
 
 
@@ -88,18 +84,25 @@ def _related_anchor(rest: list[str]) -> str | None:
     explicit = _related_opt(rest, "--repo")
     if explicit:
         return explicit
-    try:
-        cp = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            **no_window_kwargs(),
-        )
-        if cp.returncode == 0 and cp.stdout.strip():
-            return cp.stdout.strip()
-    except Exception:
-        pass
+    from . import config_cache, invocation_project
+
+    if config_cache._current_session.get() is not None:
+        top = invocation_project._git_show_toplevel(invocation_project._safe_cwd())
+        if top is not None:
+            return str(top)
+    else:
+        try:
+            cp = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                **no_window_kwargs(),
+            )
+            if cp.returncode == 0 and cp.stdout.strip():
+                return cast(str, cp.stdout.strip())
+        except Exception:
+            pass
     try:
         return cfg.load_config().default_repo.anchor
     except Exception:
@@ -181,7 +184,35 @@ def _related_config_source_anchors(
 ) -> list[str]:
     from .related_acquisition import source_anchors
 
-    return source_anchors(base_anchor, installed_anchors=installed_anchors)
+    resolve = cast(Callable[..., list[str]], source_anchors)
+    return resolve(base_anchor, installed_anchors=installed_anchors)
+
+
+def _requested_source_anchors(rest: list[str], anchor: str) -> list[str]:
+    """Source anchors for ``anchor``; an explicit ``--repo`` scopes plugin contributions to it.
+
+    A caller naming the anchor (agent-bridge's layered view) reads only the
+    contributions of plugins active for that checkout: its own enables add a
+    contributor and its disables remove one. Like the unscoped discovery, a
+    failed activation read contributes no plugin layer.
+    """
+    if not _related_opt(rest, "--repo"):
+        return _related_config_source_anchors(anchor)
+    # Skip unscoped global plugin discovery when --repo scopes plugins to anchor,
+    # while preserving compatibility with 1-arg monkeypatches in tests.
+    try:
+        anchors = _related_config_source_anchors(anchor, installed_anchors=[])
+    except TypeError:
+        anchors = _related_config_source_anchors(anchor)
+    base = [a for a in anchors if not hasattr(a, "plugin_name")]
+    try:
+        from . import related
+
+        scoped = related.installed_plugin_related_anchors(project_root=Path(anchor))
+        existing = {related._anchor_key(a) for a in base}
+        return [*(a for a in scoped if related._anchor_key(a) not in existing), *base]
+    except Exception:
+        return base
 
 
 def _related_lookup_anchors(
@@ -191,15 +222,15 @@ def _related_lookup_anchors(
 ) -> tuple[list[str], bool]:
     from . import related
 
-    anchors = _related_config_source_anchors(anchor)
+    anchors = _requested_source_anchors(rest, anchor)
     if _related_opt(rest, "--repo"):
         return anchors, False
-    if related.get_related_grafted(anchors, name) is not None:
+    if related.get_related_grafted(cast("list[str | Path]", anchors), name) is not None:
         return anchors, False
     cp = related.find_control_plane_anchor()
     if cp and os.path.abspath(cp) != os.path.abspath(anchor):
         cp_anchors = _related_config_source_anchors(cp)
-        if related.get_related_grafted(cp_anchors, name) is not None:
+        if related.get_related_grafted(cast("list[str | Path]", cp_anchors), name) is not None:
             return cp_anchors, True
     return anchors, False
 
@@ -246,7 +277,7 @@ def _related_doctor(anchor: str, rest: list[str], json_out: bool) -> int:
     from . import related, repos
 
     anchors = _related_config_source_anchors(anchor)
-    rc = related.read_related_grafted(anchors)
+    rc = related.read_related_grafted(cast("list[str | Path]", anchors))
 
     current_machine, selected = _related_current_topology(anchors, anchor)
     machines_known_available = selected is not None
@@ -310,7 +341,7 @@ def _related_doctor(anchor: str, rest: list[str], json_out: bool) -> int:
     return 1 if has_error else 0
 
 
-def _render_related_findings(findings: list, current_machine: str) -> None:
+def _render_related_findings(findings: list[Any], current_machine: str) -> None:
     from . import related
 
     output.header(f"related doctor  (machine: {current_machine or '?'})")
@@ -347,7 +378,7 @@ def _related_conduct(anchor: str) -> int:
         return 0
 
     anchors = _related_config_source_anchors(anchor)
-    rel = related.read_related_grafted(anchors)
+    rel = related.read_related_grafted(cast("list[str | Path]", anchors))
     related_count = len(rel.related)
     if not config.repos and not related_count:
         return 0
@@ -379,10 +410,14 @@ def _related_conduct(anchor: str) -> int:
 
 
 def cmd_related_dispatch(argv: list[str]) -> int:
+    from contextlib import nullcontext
+
     from configuration_layers import ConfigurationError
 
+    scope = getattr(cfg, "cached_load_config_scope", nullcontext)
     try:
-        return _cmd_related_dispatch(argv)
+        with scope():
+            return _cmd_related_dispatch(argv)
     except ConfigurationError as error:
         if "--json" in argv:
             output._json_output({"error": str(error)})
@@ -395,6 +430,8 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
     """Route related subcommands (per-project related-repos index)."""
     from . import related, repos
 
+    e: related.RelatedEntry | None
+    entry: related.RelatedEntry | None
     if not argv or argv[0] in ("--help", "-h"):
         _related_usage()
         return 0 if argv else 1
@@ -413,7 +450,7 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
             cp = None
         base = cp or _related_anchor(rest)
         owners = (
-            related.owned_targets_grafted(_related_config_source_anchors(base))
+            related.owned_targets_grafted(cast("list[str | Path]", _related_config_source_anchors(base)))
             if base
             else []
         )
@@ -432,9 +469,13 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
     if not cfg.active_project():
         explicit = _related_opt(rest, "--repo")
         if explicit:
-            status_updater_cli._activate_project_for_path(explicit)
+            from .identity_read_entry import _activate_project_for_path_lightweight
+
+            _activate_project_for_path_lightweight(explicit)
         else:
-            project, _assumed = _core()._resolve_active_project(None)
+            from . import invocation_project
+
+            project, _assumed = invocation_project._resolve_active_project(None)
             if project:
                 cfg.set_active_project(project)
     if "--require-managed" in rest and not cfg.active_project():
@@ -453,8 +494,8 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
 
     if sub == "list":
         role = _related_opt(rest, "--role")
-        anchors = _related_config_source_anchors(anchor)
-        selected = related.read_related_grafted(anchors)
+        anchors = _requested_source_anchors(rest, anchor)
+        selected = related.read_related_grafted(cast("list[str | Path]", anchors))
         entries = sorted(selected.related.values(), key=lambda entry: entry.name)
         if role:
             entries = [entry for entry in entries if entry.role == related.normalize_role(role)]
@@ -476,6 +517,7 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
                             "audience": related.effective_audience(e),
                             "ai_attribution": related.effective_ai_attribution(e),
                             "provenance": related.entry_provenance(e),
+                            "plugins": e.plugins,
                             **({"state_root": related.state_root_policy(e)}
                                if e.bound_state_root else {}),
                             "locus": {
@@ -516,7 +558,7 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
             return 1
         name = rest[0]
         anchors, _via_cp = _related_lookup_anchors(rest, anchor, name)
-        e = related.get_related_grafted(anchors, name)
+        e = related.get_related_grafted(cast("list[str | Path]", anchors), name)
         if e is None:
             output.err(f"'{name}' is not a related repo.")
             return 1
@@ -536,6 +578,7 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
                     "audience_explicit": e.audience,
                     "ai_attribution": related.effective_ai_attribution(e),
                     "provenance": related.entry_provenance(e),
+                    "plugins": e.plugins,
                     **({"state_root": related.state_root_policy(e)}
                        if e.bound_state_root else {}),
                     "locus": {
@@ -597,7 +640,7 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
         name = rest[0]
         machines_csv = _related_opt(rest, "--machines", "") or ""
         machines = [m.strip() for m in machines_csv.split(",") if m.strip()]
-        codespace: dict = {}
+        codespace: dict[str, Any] = {}
         for flag, key in (
             ("--cs-repo", "repo"),
             ("--cs-machine", "machine"),
@@ -607,7 +650,7 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
             v = _related_opt(rest, flag)
             if v:
                 codespace[key] = v
-        container: dict = {}
+        container: dict[str, Any] = {}
         for flag, key in (
             ("--container-repo", "repo"),
             ("--container-workspace", "workspace_folder"),
@@ -677,7 +720,7 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
             return 1
         name = rest[0]
         anchors, _via_cp = _related_lookup_anchors(rest, anchor, name)
-        e = related.get_related_grafted(anchors, name)
+        e = related.get_related_grafted(cast("list[str | Path]", anchors), name)
         if e is None:
             output.err(f"'{name}' is not a related repo. Link it first: related add {name}")
             return 1
@@ -690,13 +733,13 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
     if sub == "primary":
         if rest and not rest[0].startswith("-"):
             name = rest[0]
-            if related.get_related_grafted(_related_config_source_anchors(anchor), name) is None:
+            if related.get_related_grafted(cast("list[str | Path]", _related_config_source_anchors(anchor)), name) is None:
                 output.err(f"'{name}' is not a related repo. Link it first.")
                 return 1
             related.set_primary(anchor, name)
             output.ok(f"primary = {name}")
         else:
-            print(related.get_primary_grafted(_related_config_source_anchors(anchor)) or "(unset)")
+            print(related.get_primary_grafted(cast("list[str | Path]", _related_config_source_anchors(anchor))) or "(unset)")
         return 0
 
     if sub == "resolve":
@@ -708,19 +751,19 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
             anchors, via_cp = _related_lookup_anchors(rest, anchor, name)
         else:
             anchors = _related_config_source_anchors(anchor)
-            name = related.get_primary_grafted(anchors)
+            name = related.get_primary_grafted(cast("list[str | Path]", anchors))
             via_cp = False
         if not name and not _related_opt(rest, "--repo"):
             cp = related.find_control_plane_anchor()
             if cp and os.path.abspath(cp) != os.path.abspath(anchor):
                 cp_anchors = _related_config_source_anchors(cp)
-                cp_primary = related.get_primary_grafted(cp_anchors)
+                cp_primary = related.get_primary_grafted(cast("list[str | Path]", cp_anchors))
                 if cp_primary:
                     anchors, name, via_cp = cp_anchors, cp_primary, True
         if not name:
             output.err("Usage: related resolve <name>  (or set a primary first)")
             return 1
-        entry = related.get_related_grafted(anchors, name)
+        entry = related.get_related_grafted(cast("list[str | Path]", anchors), name)
         if entry is None:
             output.err(f"'{name}' is not a related repo.")
             return 1
@@ -851,8 +894,8 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
         print()
         if resn.explore:
             print("  Explore (read/understand the code):")
-            for e in resn.explore:
-                print(f"    - {e}")
+            for item in resn.explore:
+                print(f"    - {item}")
             print()
         print("  Plan:")
         for s in resn.steps:

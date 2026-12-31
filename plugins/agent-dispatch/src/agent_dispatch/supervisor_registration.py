@@ -35,7 +35,9 @@ class UnsupportedKind(RuntimeError):
     """A registration whose kind the daemon cannot yet run in a subprocess."""
 
 
-def registration_scope(args: argparse.Namespace) -> tuple[str | None, str]:
+def registration_scope(
+    args: argparse.Namespace, *, env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str]:
     """Resolve the existing pool override or the master's machine/environment."""
     from .supervisor_pool_allocator import launch_scope
     from . import remote_dispatch
@@ -43,8 +45,9 @@ def registration_scope(args: argparse.Namespace) -> tuple[str | None, str]:
     if scope := launch_scope(args):
         return scope
     machine = getattr(args, "machine", None) or remote_dispatch.local_machine()
-    env = getattr(args, "env", None) or os.environ.get("AGENT_DISPATCH_ENV") or "default"
-    return machine, env
+    source_env = os.environ if env is None else env
+    env_name = getattr(args, "env", None) or source_env.get("AGENT_DISPATCH_ENV") or "default"
+    return machine, env_name
 
 
 def _is_connection_error(exc: BaseException) -> bool:
@@ -67,6 +70,17 @@ def _is_connection_error(exc: BaseException) -> bool:
     except Exception:  # pragma: no cover -- httpx is a hard dep in practice
         return False
     return isinstance(exc, httpx.TransportError)
+
+
+def _is_coordinator_demoted(exc: BaseException) -> bool:
+    """True when a draining coordinator explicitly reports it lost active route ownership."""
+    from .client_errors import DispatchError
+
+    return (
+        isinstance(exc, DispatchError)
+        and exc.status_code == 503
+        and exc.detail == "coordinator does not own the active route"
+    )
 
 
 def supervisor_lease_scope(machine: str | None, env: str) -> str:
@@ -153,7 +167,11 @@ def _self_update_settings() -> tuple[bool, float, float]:
 
 
 def _spawn_self_update_successor(
-    python_path: Any, respawn_argv: list[str], *, profile_binding: Mapping[str, str] | None = None,
+    python_path: Any,
+    respawn_argv: list[str],
+    *,
+    profile_binding: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
 ) -> None:
     """Fire-and-forget spawn of a successor daemon from *python_path*.
 
@@ -187,8 +205,9 @@ def _spawn_self_update_successor(
     from .procutil import spawn_dispatch_daemon
 
     cmd = [python_path, "-m", "agent_dispatch", *respawn_argv]
+    source_env = os.environ if base_env is None else base_env
     env = {
-        k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")
+        k: v for k, v in source_env.items() if k not in ("PYTHONPATH", "PYTHONHOME")
     }
     if profile_binding is not None:
         env.update(profile_binding)
@@ -411,6 +430,8 @@ def _lane_flags(spec: dict[str, Any]) -> list[str]:
         argv += ["--repo", str(spec["repo"])]
     for label in spec.get("labels", []) or []:
         argv += ["--label", str(label)]
+    for label in spec.get("reject_labels", []) or []:
+        argv += ["--reject-label", str(label)]
     argv += ["--max-concurrent", str(spec.get("max_concurrent", 1))]
     argv += ["--max-attempts", str(spec.get("max_attempts", 3))]
     for k, v in (spec.get("label_max_attempts") or {}).items():
@@ -430,6 +451,10 @@ def _lane_flags(spec: dict[str, Any]) -> list[str]:
         argv += ["--disposable-cli-label", str(label)]
     for label in spec.get("idle_nudge_exempt_labels", []) or []:
         argv += ["--idle-nudge-exempt-label", str(label)]
+    if spec.get("idle_nudge_interval") is not None:
+        argv += ["--idle-nudge-interval", str(spec["idle_nudge_interval"])]
+    if spec.get("wake_filter"):
+        argv += ["--wake-filter-command", json.dumps(list(spec["wake_filter"]))]
     if spec.get("no_pair"):
         argv.append("--no-pair")
     # Fleet dispatch: fan bodies across a pool of remote hosts, each driving the
@@ -461,6 +486,10 @@ def _lane_flags(spec: dict[str, Any]) -> list[str]:
         argv += ["--restricted-worker", json.dumps(spec["restricted_worker"])]
     if spec.get("charter"):
         argv += ["--charter", str(spec["charter"])]
+    if spec.get("model"):
+        argv += ["--model", str(spec["model"])]
+    if spec.get("reasoning_effort"):
+        argv += ["--reasoning-effort", str(spec["reasoning_effort"])]
     if spec.get("ci_repair_bindings") is not None:
         from .ci_repair_spawn import validate_admission_command, validate_bindings
 
@@ -562,6 +591,7 @@ def build_command(
             or "repository_issue_loop" in spec
             or "effort_driver_loop" in spec
             or "ci_repair" in spec
+            or "pr_service_reviewer" in spec
         ):
             holder = str(reg.get("machine") or platform.node() or "local")
             return base + [
@@ -593,6 +623,19 @@ class Launcher(Protocol):
     def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle: ...
 
 
+def settle_exited_registration_instance(proc: object) -> None:
+    """Best-effort settle the instance record of an already-exited registration child."""
+    receipt = getattr(proc, "instance_receipt", None)
+    if receipt is None:
+        return
+    from agent_procutil.daemon_instances import cleanup_instance
+
+    try:
+        cleanup_instance(receipt, terminate=False)
+    except Exception:
+        pass
+
+
 class SubprocessLauncher:
     """Run argv as a windowless child, lexically pinning its supplied cwd."""
 
@@ -600,15 +643,39 @@ class SubprocessLauncher:
         self.cwd = cwd
 
     def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle:
+        from .install_paths import install_dir
+        from .local_control_ipc import CONTROL_CREDENTIAL_ENV_KEYS, strip_control_credential_env
+
         root = Path(os.path.abspath(self.cwd or Path(__file__).parent))
+        command = list(cmd)
+        if (
+            os.name == "nt"
+            and len(command) >= 3
+            and Path(command[0]).name.lower() in ("python.exe", "pythonw.exe")
+            and "-m" in command
+            and not any(
+                isinstance(arg, str) and arg.startswith("agent_dispatch_install_dir=")
+                for arg in command
+            )
+        ):
+            module_index = command.index("-m")
+            if module_index + 1 < len(command) and command[module_index + 1] == "agent_dispatch":
+                command[1:1] = [
+                    "-X",
+                    "agent_dispatch_install_dir=" + str(Path(os.path.abspath(install_dir()))),
+                ]
+        spawn_kwargs: dict[str, Any] = {}
+        if any(k.upper() in CONTROL_CREDENTIAL_ENV_KEYS for k in os.environ):
+            spawn_kwargs["env"] = strip_control_credential_env(os.environ)
         handle: ProcHandle = spawn_instance(
-            cmd,
+            command,
             instance=DaemonInstanceSpec(
                 "agent-dispatch-registration", root,
                 Path(__file__).resolve(),
             ),
             stdin=subprocess.DEVNULL,
             cwd=str(root) if self.cwd else self.cwd,
+            **spawn_kwargs,
             **no_window_kwargs(),
         )
         return handle
@@ -625,7 +692,11 @@ class ManagedUnit:
     companion_resolution: CompanionResolution | None = None
     proc: ProcHandle | None = None
     started_at: float = 0.0
+    #: Timestamp when this unit's process was first observed exited (for rapid-crash detection).
+    crashed_at: float | None = None
     restarts: int = 0
+    #: Consecutive crashes occurring within the rapid-crash window (for exponential backoff).
+    rapid_crashes: int = 0
     #: When set, the earliest time a crashed unit may be restarted (backoff).
     restart_after: float = 0.0
     #: True once the unit exceeded ``max_restarts`` -- retained (so it is not
@@ -655,3 +726,5 @@ class ReconcileSummary:
     backing_off: list[str] = field(default_factory=list)
     #: Units retained after exhausting their restart budget.
     dead: list[str] = field(default_factory=list)
+    #: Latest supervisor progress frame for the runtime-status publisher.
+    progress: dict[str, Any] = field(default_factory=dict)

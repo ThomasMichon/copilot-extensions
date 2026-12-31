@@ -2,6 +2,21 @@
 
 [Back to the effort](README.md). The Plan and Validation Plan remain the completion gate.
 
+## 2026-12-01 - Standalone Worktrees setup and the suite failure boundary
+
+The Worktrees changes in #15187 merged into `dev`. A copied Windows wheel
+staged offline and published app and project commands from a separate suite
+registry. The reviewed Picker path uses the app's monitor root. This is not
+live monitor readiness, a release-qualified deployment or installed recovery.
+The [portfolio](portfolio-manifest.md#worktrees-setup-fixture) tracks outstanding
+grant revocation and creation-attempt receipt recovery separately.
+
+The Manager work that follows addresses the observed serial fail-fast path:
+when one app fails activation after the complete stage barrier, unrelated
+ready apps should finish and dependent apps should report why they did not
+run. Keep the existing request, deadline, slot retention and uncertain
+cleanup behavior. Do not retry an uncertain start to obtain a complete report.
+
 ## 2026-11-20 - Recover saved and cleared proposal drafts without the queue
 
 The original installed reader reconstructed the proposal but lost its saved
@@ -81,6 +96,8 @@ Staging the same source revisions with the configured package source succeeded;
 the exercised console scripts came from those separate non-editable installs.
 No offline installation, live service validation or rollout is claimed.
 
+- [2026-11-19 - Dispatch native provenance and cold-execution gates](<journal/2026/11.19 dispatch-native-provenance-and-cold-gates.md>)
+
 ## 2026-11-13 - Original application integration merged
 
 [Source and bounded native evidence](<journal/2026/11.13 canonical-application-integration.md>)
@@ -140,6 +157,7 @@ another producer implementation is not needed while this owner retains it.
 - [2026-10-31 - Independent replacement review corrections](<journal/2026/10.31 review-corrections.md>)
 - [2026-10-27 - Finite native footprints merged and macOS qualified](<journal/2026/10.27 native-runtime-removal.md>)
 - [2026-10-26 - State-preserving removal foundation](<journal/2026/10.26 runtime-removal.md>)
+- [2026-10-25 - Dispatch fixed-recipe prerequisite](<journal/2026/10.25 dispatch-first-use.md>)
 - [2026-10-25 - Bridge fixed-recipe prerequisite](<journal/2026/10.25 bridge-first-use.md>)
 - [2026-10-25 - Bridge legacy bootstrap adoption](<journal/2026/10.25 bridge-bootstrap.md>)
 - [2026-10-24 - Logger fixed-recipe prerequisite](<journal/2026/10.24 logger-first-use.md>)

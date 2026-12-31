@@ -58,9 +58,10 @@ export function createManagedSessionAdmission({ scriptsRoot, python, environment
     if (current(input)) return cached.result.admitted === true;
     if (pending?.key === identity) return pending.promise;
     const promise = Promise.resolve().then(async () => {
-      let selected = interpreter(python, environment);
+      const chosen = typeof python === "function" ? python() : python;
+      let selected = interpreter(chosen, environment);
       const systemRoot = environment.SystemRoot || environment.SYSTEMROOT;
-      if (selected === null && !python) {
+      if (selected === null && !chosen) {
         selected = await new Promise(resolve => {
           let shell, args;
           if (process.platform === "win32" && systemRoot) {

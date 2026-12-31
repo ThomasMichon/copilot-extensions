@@ -233,7 +233,12 @@ OWNER_MEMBERSHIP_PROTOCOL_VERSION = 52
 PORTABLE_MUX_CAPABILITY = "portable_mux"
 READONLY_PLUGIN_CONTROLS_CAPABILITY = "readonly_plugin_controls"
 PORTABLE_INBOX_CAPABILITY = "portable_inbox"
-HTTP_PROTOCOL_VERSION = 52
+SUBTREE_TARGETING_CAPABILITY = "subtree_targeting"
+SUBTREE_TARGETING_CAPABILITY_VERSION = 1
+# First version whose keyed workspace creation retains ``no_pair`` as immutable
+# request data and passes ``--no-pair`` to Agent Worktrees.
+KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION = 53
+HTTP_PROTOCOL_VERSION = 53
 
 # Oldest client HTTP-contract version this daemon still serves (the low end of
 # the supported range). Only ever raised after a deprecation window.

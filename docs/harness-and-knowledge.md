@@ -28,6 +28,42 @@ Configuration reads and state writes are different operations. Reading a
 knowledge configuration does not adopt a project, acquire a venue, start a
 service, install a runtime, authorize publication or transfer a resource claim.
 
+## Choose where a result must survive
+
+Stateless means **no personal state in the shared harness**, not that every
+file belongs in the knowledge repo. Classify by the next reader:
+
+| Need | Durable owner or destination |
+|---|---|
+| Resume this session | Host-managed checkpoint or handoff. Not a user deliverable. |
+| Reuse a personal decision in another session | Publish the decision in the bound private knowledge worktree through its normal review flow. |
+| Change the product or shared harness | The corresponding source repository, not the private state home. |
+| Give the user a report they can open elsewhere | The configured user-output destination. A private session draft is not delivery. |
+
+For example, one investigation can produce a temporary working note, a
+reviewed decision and a report. Save each only if needed. Send the report,
+not the session or the private decision history. See the
+[artifact lifecycle](../plugins/agent-conduct-guidance/docs/artifact-lifecycle.md#stage-deliver-verify).
+
+## Respect configured replacements
+
+Before using a built-in default for logging, planning, storage or another
+configurable behavior, ask that capability's owner for the effective choice
+in this harness and execution environment. Honor a supported replacement
+**instead of** also running the default. Preserve explicit opt-outs. A
+missing optional preference allows the documented default; a required
+choice that cannot be resolved is a visible gap, not consent to substitute.
+On another machine resolve again rather than reusing the last local path.
+Do not override mandatory host recovery or policy gates.
+
+For reports, the [storage policy](../plugins/agent-worktrees/docs/artifact-storage.md#user-output-policy)
+owns target and layout; the selected provider owns account and delivery.
+The portable target can be OneDrive without committing anyone's absolute
+path. For a confirmed local OneDrive sync folder, use an authorized
+[ordinary file copy](../plugins/agent-conduct-guidance/docs/artifact-lifecycle.md#local-onedrive-copy)
+and verify the result locally. OneDrive handles sync; a local copy alone
+does not prove cross-machine delivery.
+
 ## Four configuration tiers
 
 The shared composition contract orders ordinary behavior preferences from low
@@ -82,8 +118,8 @@ does not merge cells, registries, credentials, worktrees or service instances.
 
 The four tiers compose eligible preferences, not authority. Repository hosting
 and publication vetoes, contribution and review gates, credential custody,
-installation admission, current resource ownership and model eligibility retain
-their existing owners and checks. A higher preference cannot turn a protected
+installation admission and current resource ownership retain their existing
+owners and checks. A higher preference cannot turn a protected
 refusal into permission.
 
 Keep tokens, private keys and generated runtime descriptors out of committed
@@ -117,10 +153,10 @@ application boundary.
 | Plugin | Composed preference surface | Separate owner or exception |
 |--------|-----------------------------|-----------------------------|
 | [agent-worktrees](../plugins/agent-worktrees/docs/config-reference.md) | Eligible workflow preferences and related-repository configuration | Repository hosting, publication and contribution policy are not overrideable preferences. |
+| [Artifact storage](../plugins/agent-worktrees/docs/artifact-storage.md) | Supported portable output target and templates; machine-scoped roots | Resolution is not filesystem admission, transfer authority or a verified delivery receipt. |
 | [agent-pull-requests](../plugins/agent-pull-requests/docs/configuration.md) | Worktrees-owned PR configuration, through its native target resolver | No second PR configuration file or independent precedence engine. |
 | [agent-logger](../plugins/agent-logger/docs/config-reference.md) | Logging configuration through the selected origin's reader | Source/sink access, logging opt-in and scheduled-process ownership remain separate. |
 | [agent-index](../plugins/agent-index/docs/configuration.md) | Repository corpus and ordinary index configuration | Installation role, ready runtime selection and authorized corpus access remain separate. |
-| [agent-conduct-guidance](../plugins/agent-conduct-guidance/docs/configuration.md) | Model-routing preferences | Repository trust and demonstrated model eligibility remain separate. |
 | [agent-machines](../plugins/agent-machines/docs/configuration.md) | Eligible scalar `ensure-present` Copilot model/effort defaults | Live values win; collection rules, `enforce` constraints and resource authority retain their native semantics. |
 | [agent-ssh](../plugins/agent-ssh/docs/configuration.md) | Mesh configuration through the existing topology reader | Transport admission, logical execution identity and credential access remain separate. |
 | [agent-bridge](../plugins/agent-bridge/docs/configuration.md) | Ordinary machine/target configuration | Explicit configuration selection, adopted profiles, execution targets and live service custody retain their own rules. |

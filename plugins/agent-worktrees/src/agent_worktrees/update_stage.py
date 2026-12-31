@@ -42,6 +42,7 @@ redundant spawn when nothing is stale.
 from __future__ import annotations
 
 import errno
+import importlib
 import json
 import os
 import subprocess
@@ -51,6 +52,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 from single_instance_lease import AlreadyRunningError, SingleInstance
 
@@ -72,7 +74,7 @@ _FINGERPRINT_FILES = (
 
 # Upper bound on the marketplace download itself.
 _COPILOT_UPDATE_TIMEOUT = 90
-_HELD_LOCKS: dict[Path, tuple[SingleInstance, dict]] = {}
+_HELD_LOCKS: dict[Path, tuple[SingleInstance, dict[str, Any]]] = {}
 _LOCK_MUTEX = threading.Lock()
 _LOCK_PROTOCOL = "kernel-lease-v1"
 
@@ -172,14 +174,16 @@ def discover_plugin_dir(home: Path | None = None) -> tuple[Path | None, str]:
     to a ``_direct`` install. Only the marketplace layout is updatable via
     ``copilot plugin update``.
     """
-    home = home or Path.home()
+    from . import config as cfg
+
+    copilot_root = home / ".copilot" if home is not None else cfg.copilot_home()
     marketplace = (
-        home / ".copilot" / "installed-plugins" / "copilot-extensions"
+        copilot_root / "installed-plugins" / "copilot-extensions"
         / "agent-worktrees"
     )
     if marketplace.exists():
         return marketplace, "marketplace"
-    direct_root = home / ".copilot" / "installed-plugins" / "_direct"
+    direct_root = copilot_root / "installed-plugins" / "_direct"
     if direct_root.exists():
         for child in sorted(direct_root.iterdir()):
             manifest = child / "plugin.json"
@@ -194,10 +198,11 @@ def discover_plugin_dir(home: Path | None = None) -> tuple[Path | None, str]:
 
 
 def _construction_roots(plugin_dir: Path) -> set[Path]:
+    tomllib: Any
     try:
-        import tomllib
+        tomllib = importlib.import_module("tomllib")
     except ModuleNotFoundError:
-        import tomli as tomllib
+        tomllib = importlib.import_module("tomli")
 
     pending = [plugin_dir]
     roots: set[Path] = set()
@@ -276,7 +281,7 @@ def fingerprint(plugin_dir: Path, *, construction_inputs: bool = False) -> str:
 
     files = []
     if construction_inputs:
-        def scan_error(error):
+        def scan_error(error: OSError) -> None:
             raise error
 
         generated = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
@@ -353,7 +358,7 @@ def _run_copilot_update() -> tuple[bool, str]:
         return False, f"copilot plugin update error: {e}"
 
 
-def _resolve_before_fingerprint(prior: dict, plugin_dir: Path) -> tuple[str, str]:
+def _resolve_before_fingerprint(prior: dict[str, Any], plugin_dir: Path) -> tuple[str, str]:
     """Reuse the previous stage's recorded AFTER-fingerprint as this run's
     BEFORE-fingerprint when it is trustworthy, skipping one full-tree hash
     walk (roughly half the fingerprinting cost) in the common case where
@@ -389,7 +394,7 @@ def stage(
     status: Path | None = None,
     lock: Path | None = None,
     home: Path | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Perform one background staging pass and write the status file.
 
     Steps (all safe w.r.t. the running Picker's venv):
@@ -406,7 +411,7 @@ def stage(
     """
     status = status or status_path()
     lock = lock or lock_path()
-    result: dict = {"stage_done": False, "ts": time.time()}
+    result: dict[str, Any] = {"stage_done": False, "ts": time.time()}
 
     try:
         acquired = acquire_lock(lock)
@@ -480,7 +485,7 @@ def stage(
                 payload_ver and deployed_ver and payload_ver != deployed_ver
             )
             if plugin_changed or venv_drift:
-                deployment_diagnostic = reconcile.publication_diagnostic(
+                deployment_diagnostic = getattr(reconcile, "publication_diagnostic")(
                     "agent-worktrees", plugin_dir, runtime_root,
                     context=(
                         Path(installer_environment["COPILOT_EXTENSIONS_CONTEXT"])
@@ -529,7 +534,7 @@ def stage(
         release_lock(lock)
 
 
-def _write_status(status: Path, data: dict) -> None:
+def _write_status(status: Path, data: dict[str, Any]) -> None:
     """Publish a complete record atomically; never hide publication failures."""
     status.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{status.name}.", suffix=".tmp", dir=status.parent)
@@ -542,7 +547,7 @@ def _write_status(status: Path, data: dict) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def read_status(status: Path | None = None) -> dict:
+def read_status(status: Path | None = None) -> dict[str, Any]:
     """Read the last stage status (empty dict if missing/unreadable)."""
     status = status or status_path()
     try:
@@ -552,7 +557,7 @@ def read_status(status: Path | None = None) -> dict:
         return {}
 
 
-def _status_lock(prior: dict, path: Path) -> Path:
+def _status_lock(prior: dict[str, Any], path: Path) -> Path:
     if "stage_status" in prior or "stage_lock" in prior:
         owner_status, owner_lock = prior.get("stage_status"), prior.get("stage_lock")
         if (
@@ -567,7 +572,7 @@ def _status_lock(prior: dict, path: Path) -> Path:
     return lock_path()
 
 
-def application_status(status: Path | None = None) -> tuple[dict, Path | None, Path | None]:
+def application_status(status: Path | None = None) -> tuple[dict[str, Any], Path | None, Path | None]:
     """Keep staging's original state/lease pair separate from its deployment target."""
     try:
         path = status or status_path()
@@ -579,7 +584,7 @@ def application_status(status: Path | None = None) -> tuple[dict, Path | None, P
 
 
 def acknowledge_applied(
-    prior: dict, plugin_dir: Path, runtime_root: Path, applied_fingerprint: str,
+    prior: dict[str, Any], plugin_dir: Path, runtime_root: Path, applied_fingerprint: str,
     *, status: Path | None = None, lock: Path | None = None,
 ) -> None:
     """Reconcile only the consumed acquisition, under its existing writer lease."""
@@ -598,7 +603,7 @@ def acknowledge_applied(
             if status is None and isinstance(prior.get("stage_status"), str):
                 status = Path(prior["stage_status"])
             _observed, status, lock = application_status(status)
-            if lock is None:
+            if lock is None or status is None:
                 return
         else:
             status = status or status_path()
@@ -626,7 +631,7 @@ def acknowledge_applied(
         print(f"Update status acknowledgement unavailable: {error}", file=sys.stderr)
 
 
-def _obsolete_available(st: dict) -> bool:
+def _obsolete_available(st: dict[str, Any]) -> bool:
     """Reject historical version evidence without acquiring or hashing payloads."""
     from . import reconcile
 
@@ -687,7 +692,7 @@ def indicator_state(
     return "available" if st.get("plugin_changed") else "current"
 
 
-def cmd_stage_update(args) -> int:
+def cmd_stage_update(args: Any) -> int:
     """CLI: run one background staging pass (launcher backgrounds this)."""
     st = getattr(args, "status", None)
     if getattr(args, "indicator_state", False):

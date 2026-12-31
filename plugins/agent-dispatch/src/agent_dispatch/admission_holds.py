@@ -124,7 +124,7 @@ def supervisor_inhibited(owner: Supervisor, task: Mapping[str, object],
     if task.get("source") == "ci-repair":
         agents = ["ci-repair"]
     elif isinstance(body, FleetSpawner):
-        agents = [body.agent, "fleet-headless"] if body.headless else ["fleet-cli"]
+        agents = body.admission_agents(task, reservation)
     else:
         row = dict(task)
         interface = owner._spawn_attribute(row, "allocation_interface", "")

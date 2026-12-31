@@ -105,6 +105,14 @@ if ($Action -cne 'status') {
 }
 
 . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:PullRequestsInstallerSelection = $null
+if (-not $WheelProfile -and $env:OS -eq 'Windows_NT' -and
+    $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
+    $Action -in @('install', 'update', 'provision')) {
+    Initialize-PullRequestsBootstrap -Operation Prepare
+    $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:PullRequestsInstallerSelection.Python
+}
 
 if ($env:OS -eq 'Windows_NT' -and
     $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
@@ -114,9 +122,13 @@ if ($env:OS -eq 'Windows_NT' -and
         else { Join-Path $env:USERPROFILE '.agent-pull-requests' }
     $driverOptions = @()
     if ($Force) { $driverOptions += 'Force' }
+    $driverBootstrapPython = if ($script:PullRequestsInstallerSelection) {
+        $script:PullRequestsInstallerSelection.Python
+    } else { '' }
     $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
         -Plugin 'agent-pull-requests' -Action $Action -Options $driverOptions `
-        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv
+        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+        -BootstrapPython $driverBootstrapPython
     if (-not $driverEntry.Participant -or $driverEntry.ExitCode -ne 0) { exit $driverEntry.ExitCode }
     $driverPython = $driverEntry.Python
     $driverArguments = $driverEntry.Arguments
@@ -214,30 +226,101 @@ if (-not $env:COPILOT_PLUGIN_INSTALL_STAGED -or
                 # and log. The killed child's stage dir has a dead owner pid, so
                 # the next run's pid-guarded reap cleans it; its half-built slot
                 # has no completion marker, so it is tossed + rebuilt (retry).
-                # Deadline: <NAME>_INSTALL_DEADLINE_SEC, else
-                # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
+                # The default bounds output inactivity, not a progressing build
+                # followed by cutover. Explicit deadline overrides retain their
+                # elapsed-time meaning; <=0 disables.
                 $__wdDeadline = 480
                 $__wdEnvVar = (($__selfStageName -replace '[^A-Za-z0-9]+', '_').ToUpper()) + '_INSTALL_DEADLINE_SEC'
                 $__wdRaw = [Environment]::GetEnvironmentVariable($__wdEnvVar)
                 if (-not $__wdRaw) { $__wdRaw = $env:COPILOT_PLUGIN_INSTALL_DEADLINE_SEC }
                 if ($__wdRaw) { [void][int]::TryParse([string]$__wdRaw, [ref]$__wdDeadline) }
+                $__wdExplicit = [bool]$__wdRaw
+                if (Get-Variable -Name 'InstallerWatchdogDefaultApplied' -ValueOnly -ErrorAction SilentlyContinue) {
+                    $__wdExplicit = $false
+                }
                 $__selfStageArgs = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $__selfStagedEntry) + $__selfStageFwd |
                     ForEach-Object {
                         '"' + ([regex]::Replace(
                             [regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1'
                         )) + '"'
                     }) -join ' '
-                $__wdChild = Start-Process -FilePath $__selfStageExe -PassThru -NoNewWindow `
-                    -WorkingDirectory $env:USERPROFILE `
-                    -ArgumentList $__selfStageArgs
+                $__wdStart = New-Object System.Diagnostics.ProcessStartInfo
+                $__wdStart.FileName = $__selfStageExe
+                $__wdStart.Arguments = $__selfStageArgs
+                $__wdStart.WorkingDirectory = $env:USERPROFILE
+                $__wdStart.UseShellExecute = $false
+                $__wdStart.CreateNoWindow = $true
+                $__wdStart.RedirectStandardOutput = $true
+                $__wdStart.RedirectStandardError = $true
+                $__wdChild = [Diagnostics.Process]::Start($__wdStart)
                 # Windows PowerShell must retain the handle before waiting to preserve ExitCode.
                 $null = $__wdChild.Handle
-                if ($__wdDeadline -gt 0 -and -not $__wdChild.WaitForExit($__wdDeadline * 1000)) {
-                    try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
-                    try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                $__wdClock = [Diagnostics.Stopwatch]::StartNew()
+                $__wdLastOutput = 0L
+                $__wdRootExitAt = -1L
+                $__wdExpired = $false
+                $__wdFailure = $null
+                $__wdOutputCancel = New-Object System.Threading.CancellationTokenSource
+                $__wdPipes = @(
+                    @{ Stream = $__wdChild.StandardOutput.BaseStream; Sink = [Console]::OpenStandardOutput(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false },
+                    @{ Stream = $__wdChild.StandardError.BaseStream; Sink = [Console]::OpenStandardError(); Buffer = (New-Object byte[] 8192); Read = $null; Write = $null; Done = $false }
+                )
+                try {
+                    foreach ($__wdPipe in $__wdPipes) {
+                        $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                    }
+                    while ($true) {
+                        foreach ($__wdPipe in $__wdPipes) {
+                            if ($__wdPipe.Write -and $__wdPipe.Write.IsCompleted) {
+                                $null = $__wdPipe.Write.GetAwaiter().GetResult()
+                                $__wdPipe.Write = $null
+                                $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                $__wdPipe.Read = $__wdPipe.Stream.ReadAsync($__wdPipe.Buffer, 0, $__wdPipe.Buffer.Length)
+                            }
+                            if (-not $__wdPipe.Done -and -not $__wdPipe.Write -and $__wdPipe.Read.IsCompleted) {
+                                $__wdCount = $__wdPipe.Read.GetAwaiter().GetResult()
+                                if ($__wdCount -eq 0) {
+                                    $__wdPipe.Done = $true
+                                } else {
+                                    $__wdLastOutput = $__wdClock.ElapsedMilliseconds
+                                    $__wdPipe.Write = $__wdPipe.Sink.WriteAsync(
+                                        $__wdPipe.Buffer, 0, $__wdCount, $__wdOutputCancel.Token
+                                    )
+                                }
+                            }
+                        }
+                        if ($__wdChild.HasExited) {
+                            if ($__wdRootExitAt -lt 0) { $__wdRootExitAt = $__wdClock.ElapsedMilliseconds }
+                            # Descendants can retain inherited pipes after the installer has completed.
+                            if (($__wdPipes[0].Done -and $__wdPipes[1].Done) -or
+                                ($__wdClock.ElapsedMilliseconds - $__wdRootExitAt -ge 2000)) { break }
+                        } else {
+                            $__wdElapsed = $__wdClock.ElapsedMilliseconds
+                            if (-not $__wdExplicit) { $__wdElapsed -= $__wdLastOutput }
+                            if ($__wdDeadline -gt 0 -and $__wdElapsed -ge ([long]$__wdDeadline * 1000)) {
+                                $__wdExpired = $true
+                                break
+                            }
+                        }
+                        Start-Sleep -Milliseconds 20
+                    }
+                } catch {
+                    $__wdFailure = $_
+                } finally {
+                    if ($__wdExpired -or $__wdFailure) {
+                        try { & taskkill.exe /PID $__wdChild.Id /T /F 2>&1 | Out-Null } catch {}
+                        try { Stop-Process -Id $__wdChild.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    }
+                    $__wdOutputCancel.Cancel()
+                    foreach ($__wdPipe in $__wdPipes) { $__wdPipe.Stream.Dispose() }
+                    $__wdOutputCancel.Dispose()
+                }
+                if ($__wdFailure) { throw $__wdFailure }
+                if ($__wdExpired) {
                     $__wdLog = Join-Path (Join-Path $env:USERPROFILE ".$__selfStageName") 'reconcile.err.log'
                     try {
-                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s deadline (child pid {3}); killed tree. Slot lacks a completion marker -> will be tossed + retried. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir)
+                        $__wdKind = if ($__wdExplicit) { 'elapsed-time' } else { 'output-inactivity' }
+                        Add-Content -LiteralPath $__wdLog -Value ("[{0}] WATCHDOG-KILL {1}: install exceeded {2}s {5} deadline (child pid {3}); killed tree. Inspect incoming readiness and selections before retrying. Stage: {4}" -f ((Get-Date).ToUniversalTime().ToString('s') + 'Z'), $__selfStageName, $__wdDeadline, $__wdChild.Id, $__selfStageDir, $__wdKind)
                     } catch {}
                     exit 124
                 }
@@ -402,38 +485,37 @@ function Remove-ConsoleTrampolines {
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        # Windows venv layout first; `bin/python` is the POSIX layout pwsh sees off Windows.
-        if ($d) { foreach ($rel in 'Scripts\python.exe', 'bin/python') { $p = Join-Path $d $rel; if (Test-Path $p) { return $p } } }
-    }
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $launcher = (Get-Command py -ErrorAction Stop).Source
-        $exe = (Invoke-Hidden -FilePath $launcher -ArgList @('-3', '-c', 'import sys; print(sys.executable)')).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    # No working system Python found -- uv (already a hard install
-    # prerequisite, resolved earlier into $script:uvPath) can provision one
-    # on demand. Without this fallback, a genuinely python-less first
-    # install would compute no payload hash at all, write an unhashed
-    # completion marker, then find a REAL hash available on the very next
-    # run (once the venv's own python exists) -- wrongly reporting
-    # unchanged content as a payload conflict.
-    if ($script:uvPath) {
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $found = (& $script:uvPath python find 2>$null | Out-String).Trim()
-        if (-not $found) {
-            & $script:uvPath python install --quiet 2>$null | Out-Null
-            $found = (& $script:uvPath python find 2>$null | Out-String).Trim()
+    if (-not $script:PullRequestsInstallerSelection) { Initialize-PullRequestsBootstrap -Operation Inspect }
+    return $script:PullRequestsInstallerSelection.Python
+}
+
+function New-PullRequestsApplicationVenv {
+    $support = Get-PullRequestsInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
         }
-        $ErrorActionPreference = $prevEAP
-        if ($found -and (Test-Path $found)) { return $found }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.12' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
     }
-    return $null
 }
 
 function Get-SourceRuntimeIdentity {
@@ -666,7 +748,7 @@ function Get-GitInfo {
 function Install-HookFiles {
     $BinHookDir = Join-Path $InstallDir 'bin'
     if (-not (Test-Path $BinHookDir)) { New-Item -ItemType Directory -Path $BinHookDir -Force | Out-Null }
-    foreach ($h in @('killswitch_mutation.py', 'bootstrap-check.ps1', 'bootstrap-check.sh', 'bootstrap-killswitch-guard.ps1', 'bootstrap-killswitch-guard.sh')) {
+    foreach ($h in @('killswitch_mutation.py', 'bootstrap-check.ps1', 'bootstrap-check.sh', 'bootstrap-killswitch-json-query.awk', 'bootstrap-killswitch-uv.sh', 'bootstrap-killswitch-python-version.txt', 'bootstrap-killswitch-guard.ps1', 'bootstrap-killswitch-guard.sh')) {
         $hSrc = Join-Path $PSScriptRoot $h
         if (Test-Path $hSrc) { Copy-Item $hSrc (Join-Path $BinHookDir $h) -Force }
     }
@@ -791,6 +873,17 @@ function Invoke-Stamp {
     Write-Ok 'Stamped: agent-pull-requests binstub on PATH; runtime provisions on first use.'
 }
 
+if (-not $WheelProfile -and $Action -in @('install', 'update', 'provision')) {
+    if (-not $script:PullRequestsInstallerSelection) { Initialize-PullRequestsBootstrap -Operation Prepare }
+} elseif ($Action -eq 'stamp' -and (
+    (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+    (Test-Path -LiteralPath (Join-Path $PluginDir 'runtime-source.json')))) {
+    Initialize-PullRequestsBootstrap -Operation Inspect
+}
+if ($script:PullRequestsInstallerSelection) {
+    $script:uvPath = $script:PullRequestsInstallerSelection.Uv
+    $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:PullRequestsInstallerSelection.Python
+}
 if ($Action -eq 'uninstall') {
     . (Join-Path $PSScriptRoot 'uninstall-runtime.ps1')
     Invoke-StatePreservingUninstall -AdmissionOnly
@@ -843,15 +936,11 @@ try {
         exit 1
     }
 
-    $uvPath = if ($WheelProfile) { $WheelUv } else { Ensure-Uv -InstallRoot $InstallDir }
+    $uvPath = if ($WheelProfile) { $WheelUv } else { $script:PullRequestsInstallerSelection.Uv }
     if (-not $uvPath) {
         Write-Fail 'uv is required but could not be resolved or acquired'
         exit 1
     }
-    # Script-scoped so Get-BootstrapPython (defined earlier, but only ever
-    # CALLED after this point) can reach it as a last-resort Python
-    # provisioner without needing an explicit parameter threaded through
-    # every helper that transitively calls Get-BootstrapPython.
     $script:uvPath = $uvPath
     foreach ($dir in @($InstallDir, $LocalBin)) {
         if (-not (Test-Path $dir)) {
@@ -887,7 +976,7 @@ try {
 
     if (-not $slotAlreadyComplete) {
         if ($Force -or -not (Test-Path $VenvPython) -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-            if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.10' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
+            if (-not (New-PullRequestsApplicationVenv)) {
                 Write-Fail "Venv creation failed -- $VenvPython not found"
                 exit 1
             }
@@ -898,9 +987,7 @@ try {
 
         Remove-ConsoleTrampolines -VenvDir $VenvDir
         $pkgResult = Invoke-UvPipInstallResilient -UvCommand $uvPath -PayloadDirToScrub $PluginDir `
-            -Arguments @('--python', $VenvPython, "$PluginDir",
-                '--reinstall-package', 'agent-update-driver',
-                '--refresh-package', 'agent-update-driver', '--quiet')
+            -Arguments @('--python', $VenvPython, "$PluginDir", '--quiet')
         # install-contract:v3 versioned-venv / uv pip install marker: wrapper intentionally
         # keeps the shared contract seam literal while the vendored engine owns the helper body.
         if ($pkgResult.ExitCode -ne 0) {
@@ -958,6 +1045,38 @@ try {
     } else {
         Write-Fail 'Verification: module import failed'
         exit 1
+    }
+
+    $hasWatchState = (
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'watch-daemon.lock') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'agent-pull-requests-watch.lock') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $InstallDir 'watch-state') -PathType Container)
+    )
+    if ($hasWatchState) {
+        $prevPrHome = $env:AGENT_PULL_REQUESTS_HOME
+        $prevEAP = $ErrorActionPreference
+        try {
+            $env:AGENT_PULL_REQUESTS_HOME = $InstallDir
+            $ErrorActionPreference = 'Continue'
+            $restartOut = (& $LinkPython -m agent_pull_requests restart --if-running --json 2>&1 | Out-String)
+            $restartOk = ($LASTEXITCODE -eq 0)
+            if ($restartOk) {
+                if ($restartOut -like '*"restarted": true*') {
+                    Write-Ok 'Watch daemon restarted onto updated runtime'
+                }
+            } else {
+                Write-Fail 'Watch daemon restart failed after runtime activation'
+                if ($restartOut) { Write-Host $restartOut.Trim() }
+                exit 1
+            }
+        } finally {
+            $ErrorActionPreference = $prevEAP
+            if ($null -eq $prevPrHome) {
+                Remove-Item Env:AGENT_PULL_REQUESTS_HOME -ErrorAction SilentlyContinue
+            } else {
+                $env:AGENT_PULL_REQUESTS_HOME = $prevPrHome
+            }
+        }
     }
 
     if ($env:PATH -notlike "*$LocalBin*") {

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
+
+from agent_remote_driver.session_preferences import PreferenceApplicationError
 
 from ..acquisition_contract import AcquisitionRefused
 from ..models import ResumeSessionRequest, SessionInfo
@@ -38,27 +41,52 @@ async def resume_session(
             return JSONResponse({
                 **_session_info(session, mgr).model_dump(mode="json"), "retained_recovery": recovery,
             })
-        session = await mgr.resume_session(
-            session_id,
-            **({"worktree_writer": body.worktree_writer} if body and body.worktree_writer else {}),
-        )
-    except AcquisitionRefused as exc:
+        resume_kwargs: dict[str, Any] = {}
+        if body and body.worktree_writer:
+            resume_kwargs["worktree_writer"] = body.worktree_writer
+        if body and body.model is not None:
+            resume_kwargs["model"] = body.model
+        if body and body.effort is not None:
+            resume_kwargs["effort"] = body.effort
+        session = await mgr.resume_session(session_id, **resume_kwargs)
+    except (AcquisitionRefused, PreferenceApplicationError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DaemonDrainingError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        detail = exc.detail() if hasattr(exc, "detail") and callable(exc.detail) else str(exc)
+        raise HTTPException(status_code=409, detail=detail) from exc
     except ProviderTargetRefreshError as exc:
         raise HTTPException(
             status_code=502,
-            detail=ProviderTargetRefreshError.public_message,
+            detail=exc.public_message,
         ) from exc
-    except RuntimeError as exc:
+    except (ConnectionError, TimeoutError, asyncio.TimeoutError, RuntimeError) as exc:
+        from ..acp_diagnostics import connection_error_detail, unwrap_resume_error
+        from ..resume_preferences import unwrap_preference_error
+
+        pref_exc = unwrap_preference_error(exc)
+        if pref_exc is not None:
+            raise HTTPException(status_code=409, detail=str(pref_exc)) from exc
+        unwrapped = unwrap_resume_error(exc)
+        if isinstance(unwrapped, ConnectionError):
+            raise HTTPException(status_code=502, detail=connection_error_detail(unwrapped)) from exc
+        if isinstance(unwrapped, (TimeoutError, asyncio.TimeoutError)):
+            raise HTTPException(
+                status_code=504,
+                detail={"reason": "acp_resume_timeout", "detail": str(exc) or "ACP resume timed out"},
+            ) from exc
         raise HTTPException(status_code=500, detail=str(exc))
 
-    return _session_info(session, mgr)
+    info = _session_info(session, mgr)
+    if getattr(session, "resume_queued", False):
+        return JSONResponse(
+            status_code=202,
+            content={**info.model_dump(mode="json"), "stopping": True, "resume_queued": True},
+        )
+    return info
 
 
 @router.get("/{session_id}/retained-recovery/{operation_id:path}")

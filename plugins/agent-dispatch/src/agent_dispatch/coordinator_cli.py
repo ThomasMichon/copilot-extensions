@@ -19,8 +19,10 @@ import socket as _socket
 import sys
 import time
 import urllib.request as _urllib
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 if TYPE_CHECKING:
     from zdd.conditional import ConditionalCutover
@@ -29,37 +31,43 @@ from . import __version__
 from . import config as _config
 from .client import DispatchClient
 from .config import has_live_local_coordinator
+from .control_authority import ControlAuthority
 from .loop_commands import _resolve_cli_module
+from .netinfo import (
+    _resolve_bind_host_resilient as _resolve_bind_host_resilient,
+    resolve_coordinator_bind_host,
+)
 
 
-def _proxy(name: str):
+def _proxy(name: str) -> Callable[..., Any]:
     """Delegate to ``agent_dispatch.__main__.<name>`` via ``_resolve_cli_module``."""
 
-    def _fn(*args, **kwargs):
+    def _fn(*args: Any, **kwargs: Any) -> Any:
         return getattr(_resolve_cli_module(required=name), name)(*args, **kwargs)
 
     return _fn
 
 
-_emit = _proxy("_emit")
+_emit = cast(Callable[..., int], _proxy("_emit"))
 _ORIGINAL_CLIENT_TOKEN = _config.client_token
 _ORIGINAL_CONFIG_CLASS = _config.Config
+_T = TypeVar("_T")
 
 
-def _live_local_coordinator(**kwargs) -> bool:
+def _live_local_coordinator(**kwargs: Any) -> bool:
     """Honor ``agent_dispatch.__main__.has_live_local_coordinator`` monkeypatches."""
 
     cli = _resolve_cli_module()
     probe = getattr(cli, "has_live_local_coordinator", has_live_local_coordinator)
-    return probe(**kwargs)
+    return bool(probe(**kwargs))
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: _T) -> _T:
     """Prefer a monkeypatched ``agent_dispatch.__main__`` helper when present."""
 
     candidate = getattr(_resolve_cli_module(), name, None)
     if callable(candidate) and candidate is not local:
-        return candidate
+        return cast(_T, candidate)
     return local
 
 
@@ -73,11 +81,16 @@ def _client_token_value() -> str | None:
         and provider is not _ORIGINAL_CLIENT_TOKEN
         and provider is not _config.client_token
     ):
-        return provider()
+        return cast(str | None, provider())
     return _config.client_token()
 
 
-def _config_class():
+def _control_authority_from_env() -> ControlAuthority:
+    """Configured control authority, resolved on demand (never at startup)."""
+    return ControlAuthority.from_env()
+
+
+def _config_class() -> type[_config.Config]:
     """Honor an explicit ``agent_dispatch.__main__.Config`` compatibility patch."""
 
     cli = _resolve_cli_module()
@@ -87,11 +100,11 @@ def _config_class():
         and candidate is not _ORIGINAL_CONFIG_CLASS
         and candidate is not _config.Config
     ):
-        return candidate
+        return cast(type[_config.Config], candidate)
     return _config.Config
 
 
-def _federation_rendezvous(args: argparse.Namespace):
+def _federation_rendezvous(args: argparse.Namespace) -> Any:
     """Resolve the rendezvous a federation command targets: an explicit ``--url``,
     else the hosted (shared) coordinator. Errors loudly when neither exists."""
     from .federation_runner import build_rendezvous, hosted_rendezvous
@@ -154,15 +167,112 @@ def _cmd_federation_status(args: argparse.Namespace) -> int:
 def _cmd_installer_readiness(args: argparse.Namespace) -> int:
     from .installer_readiness import emit, evaluate
 
-    def probe() -> dict:
+    def probe() -> dict[str, Any]:
         with _resolve_cli_module()._client(args, ensure=False) as client:
-            return client.health()
+            return cast(dict[str, Any], client.health())
 
     return emit(evaluate(probe))
 
 
 def _cmd_health(args: argparse.Namespace) -> int:
     return _emit(_resolve_cli_module()._client(args, ensure=False).health())
+
+
+def _cmd_control_readiness(args: argparse.Namespace) -> int:
+    """Explicit, read-only, redacted control-authority readiness probe."""
+    from .client_authority import client_authority
+    from .client_control import local_control_transport_for_args
+    from .control_readiness import (
+        CONTROL_READINESS_PATH,
+        ControlSourceProbe,
+        _auth_headers,
+        _result,
+        emit,
+        evaluate_control_readiness,
+        resolve_control_source,
+    )
+
+    cli = _resolve_cli_module()
+    authority = client_authority(args)
+    explicit_url = getattr(args, "url", None)
+    explicit_token = getattr(args, "token", None)
+    discovery = {"token": explicit_token} if explicit_token else {}
+    shared_flag = bool(getattr(args, "shared", False))
+    use_shared_control = False
+
+    if not explicit_url and not shared_flag and authority in {"local", "legacy"}:
+        local_transport = local_control_transport_for_args(args, use_shared_control=False)
+        if local_transport is not None:
+            local_probe = ControlSourceProbe(
+                source="local_os_peer", configured=True, present=True, token=None,
+            )
+            with cli.DispatchClient(
+                local_transport.base_url,
+                token=None,
+                control_token=None,
+                transport=local_transport,
+            ) as client:
+                def local_request_probe(_control_token: str | None) -> Any:
+                    return client._http.get(CONTROL_READINESS_PATH)
+
+                result = evaluate_control_readiness(
+                    local_probe, request_probe=local_request_probe, has_data_token=False,
+                )
+            return emit(result)
+
+    if explicit_url:
+        url = str(explicit_url)
+        data_token = explicit_token or _config.client_token()
+        use_shared_control = shared_flag or authority == "central"
+    elif authority == "local":
+        url = _config.client_url(local=True, **discovery)
+        data_token = explicit_token or _config.client_token()
+    elif authority == "central" or shared_flag:
+        surl = _config.shared_url()
+        use_shared_control = True
+        if not surl:
+            probe = resolve_control_source(args, shared=True)
+            return emit(
+                _result(
+                    probe,
+                    ready=False,
+                    authorized=False,
+                    server_control_configured=None,
+                    status="coordinator_unreachable",
+                    retryable=False,
+                    diagnostic="no shared coordinator URL configured",
+                )
+            )
+        url = surl
+        # Control-only central probes do not require an ordinary shared data
+        # bearer because GET /control-readiness accepts the control bearer alone.
+        data_token = explicit_token or _config.shared_token()
+    else:
+        surl = _config.shared_url()
+        if surl and not _config.primary_responsive(lambda: _live_local_coordinator(**discovery)):
+            url = surl
+            data_token = explicit_token or _config.shared_token()
+            use_shared_control = True
+        else:
+            url = _config.client_url(**discovery)
+            data_token = explicit_token or _config.client_token()
+
+    probe = resolve_control_source(args, shared=use_shared_control)
+    if data_token and not (
+        data_token.isascii() and "\r" not in data_token and "\n" not in data_token
+    ):
+        data_token = None
+    with cli.DispatchClient(url, token=data_token, control_token=None) as client:
+        def request_probe(control_token: str | None) -> Any:
+            headers = _auth_headers(control_token) if control_token is not None else None
+            return client._http.get(CONTROL_READINESS_PATH, headers=headers)
+
+        result = evaluate_control_readiness(
+            probe,
+            request_probe=request_probe,
+            has_data_token=bool(data_token),
+        )
+    return emit(result)
 
 
 def _cmd_print_endpoint(args: argparse.Namespace) -> int:
@@ -172,20 +282,25 @@ def _cmd_print_endpoint(args: argparse.Namespace) -> int:
     to discover the dynamic loopback port to port-forward to for SSH failover.
     Local-only: it reports *this* host's coordinator, never a failover target.
     """
-    print(_resolve_cli_module().client_url())
+    print(_resolve_cli_module().client_url(**({"token": args.token} if getattr(args, "token", None) else {})))
     return 0
 
 
 @daemon_entrypoint("agent-dispatch-coordinator", source=__file__, purpose="production")
 def _cmd_serve(args: argparse.Namespace) -> int:
-    from .logging_setup import configure_file_logging
+    if sys.platform == "linux":
+        from .native_passive_start import run_if_pending
+
+        if run_if_pending():
+            return 0
+    from .logging_setup import configure_coordinator_logging
     from .server import CoordinatorAlreadyLiveError, serve
 
     # This daemon normally runs headless (pythonw.exe, no console) -- without
     # this, every log.info/log.warning/log.exception call across the package
     # is silently dropped. See logging_setup's module docstring
     # (copilot-extensions#4978).
-    configure_file_logging("coordinator")
+    configure_coordinator_logging()
 
     passive = bool(getattr(args, "passive", False))
     force = bool(getattr(args, "force", False))
@@ -208,7 +323,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         port=args.port or base.port,
         db_path=args.db or base.db_path,
         token=effective_token,
-        control_token=getattr(args, "control_token", None) or _config.resolve_control_token(),
+        control_token=getattr(args, "control_token", None) or _control_authority_from_env(),
         sweep_interval=base.sweep_interval,
         orphan_grace=base.orphan_grace,
         handoff_fallback_enabled=base.handoff_fallback_enabled,
@@ -306,8 +421,8 @@ def _reap_superseded_coordinators(result: Any) -> None:
 
 
 def _reap_abandoned_passive_impl(
-    record: dict | None, *, grace_seconds: float | None = None,
-) -> dict:
+    record: dict[str, Any] | None, *, grace_seconds: float | None = None,
+) -> dict[str, Any]:
     """Retire a passive daemon stranded by an abandoned cutover (#5195)."""
     from .reap import reap_abandoned_passive_backstop
 
@@ -316,16 +431,21 @@ def _reap_abandoned_passive_impl(
     )
 
 
-def _reap_abandoned_passive(record: dict | None, *, grace_seconds: float | None = None) -> dict:
+def _reap_abandoned_passive(
+    record: dict[str, Any] | None, *, grace_seconds: float | None = None,
+) -> dict[str, Any]:
     return _reap_abandoned_passive_impl(record, grace_seconds=grace_seconds)
 
 
 def _add_cutover_flags(p: argparse.ArgumentParser) -> None:
     """Flags shared by the ``deploy`` and ``_cutover`` subparsers."""
+    from .source_coordinator_options import ExplicitHealthTimeoutAction
+
     p.add_argument(
         "--health-timeout",
         type=float,
         default=60.0,
+        action=ExplicitHealthTimeoutAction,
         help="seconds to wait for the new coordinator's /health to "
         "report ready before rolling back",
     )
@@ -353,15 +473,21 @@ def _cmd_cutover(
     routing_dir: Path | None = None, install_root: Path | None = None,
     source_replacement: bool = False,
     source_environment: dict[str, str] | None = None,
-    reconcile_existing: bool = False, result_sink=None,
+    source_bind_host: str | None = None,
+    reconcile_existing: bool = False,
+    result_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """Zero-downtime graceful cutover -- shared by ``deploy`` and ``_cutover``."""
     from zdd import breadcrumb, routing
     from zdd.cutover import CutoverOrchestrator
     from .action_controls import action_decision
-    from .install_paths import INSTALL_DIR_ENV, install_dir
+    from .install_paths import INSTALL_DIR_ENV, coordinator_host_pin, install_dir
+    from .source_coordinator_options import acquire_cutover_lock, admit_cutover_route
+    from .windows_coordinator_owner import CoordinatorTokenContextError
     if source_replacement and reconcile_existing:
         raise ValueError("coordinator replacement modes cannot be combined")
+    if source_bind_host is not None and not source_replacement:
+        raise ValueError("only Source startup can supply a captured bind host")
     if source_replacement:
         from .source_start import require_selected_source
 
@@ -478,6 +604,16 @@ def _cmd_cutover(
     effective_env[routing_key] = str(captured_routing_dir)
     os.environ.update(effective_env)
     cfg = _config.load_config()
+    pinned_host = coordinator_host_pin(effective_env)
+    if source_bind_host is not None and pinned_host is not None and source_bind_host != pinned_host:
+        return refusal("captured Source bind host disagrees with the configured host")
+    if not reconcile_existing and not getattr(args, "recover", False):
+        bind_host = (
+            resolve_coordinator_bind_host(cfg.host, pinned_host, env=effective_env, retry=not source_replacement)
+            if source_bind_host is None else source_bind_host
+        )
+        if bind_host != cfg.host:
+            cfg = replace(cfg, host=bind_host)
     token = _client_token_value()
     wildcard_v4 = ".".join(("0", "0", "0", "0"))
     host = cfg.host if cfg.host not in (wildcard_v4, "", "::", "[::]") else "127.0.0.1"
@@ -488,7 +624,7 @@ def _cmd_cutover(
 
         host = _loopback(host)
     routing_bind = "::" if cfg.host == "[::]" else cfg.host
-    spawned = {}
+    spawned: dict[int, Any] = {}
 
     def pick_free_port() -> int:
         family = _socket.AF_INET6 if ":" in host else _socket.AF_INET
@@ -496,7 +632,7 @@ def _cmd_cutover(
             sock.bind((host, 0))
             return int(sock.getsockname()[1])
 
-    def spawn_passive(port: int):
+    def spawn_passive(port: int) -> Any:
         from .procutil import resolve_own_runtime_python, spawn_dispatch_daemon
 
         # Never bare `_sys.executable`: a self-relaunch site must target the
@@ -548,7 +684,10 @@ def _cmd_cutover(
         )
         from .cutover_process import CoordinatorProcess, is_windows
 
-        handle = CoordinatorProcess(launcher) if is_windows() else launcher
+        handle = (
+            CoordinatorProcess(launcher, require_same_token=source_replacement or reconcile_existing)
+            if is_windows() else launcher
+        )
         spawned[port] = handle
         return handle
 
@@ -569,7 +708,7 @@ def _cmd_cutover(
         except Exception:
             return False
 
-    def make_client(base_url: str):
+    def make_client(base_url: str) -> DispatchClient:
         return DispatchClient(base_url, token=token, timeout=float(args.drain_timeout) + 60.0)
 
     def liveness_check(check_host: str, port: int) -> bool:
@@ -578,75 +717,64 @@ def _cmd_cutover(
             if token:
                 req.add_header("Authorization", f"Bearer {token}")
             with _urllib.urlopen(req, timeout=2) as resp:  # noqa: S310 -- loopback
-                return resp.status == 200
+                return bool(resp.status == 200)
         except Exception:
             return False
 
-    from .single_instance import SingleInstance, read_holder_pid
-
-    routing_lock_path = _config.coordinator_start_lock_path(captured_routing_dir)
-    routing_lock = SingleInstance(routing_lock_path)
-    acquired = routing_lock.acquire()
-    wait_budget = min(30.0, args.health_timeout) if reconcile_existing else 30.0
-    if not acquired:
-        deadline = core_time.monotonic() + wait_budget
-        while (remaining := deadline - core_time.monotonic()) > 0:
-            core_time.sleep(min(0.5, remaining))
-            acquired = routing_lock.acquire()
-            if acquired:
-                break
-    if not acquired:
-        holder_pid = read_holder_pid(routing_lock_path)
-        holder_note = f" (held by pid {holder_pid})" if holder_pid else ""
-        print(
-            "agent-dispatch: another process is concurrently starting or "
-            f"cutting over a coordinator on this host{holder_note}; refusing "
-            f"to race it for the active route after waiting {wait_budget:g}s for it to "
-            "finish. Retry once it finishes, or -- if that process is "
-            "genuinely wedged, not just slow -- terminate it externally "
-            "first.",
-            file=sys.stderr,
-        )
+    routing_lock = acquire_cutover_lock(
+        captured_routing_dir, args,
+        source_replacement=source_replacement, reconcile_existing=reconcile_existing,
+        clock=core_time,
+    )
+    if routing_lock is None:
         return 2
     try:
         if not admitted():
             return 3
+        try:
+            admitted_table = admit_cutover_route(
+                captured_routing_dir, source_replacement=source_replacement,
+                reconcile_existing=reconcile_existing, recover=getattr(args, "recover", False),
+            )
+        except CoordinatorTokenContextError as route_error:
+            return refusal(str(route_error))
         if source_replacement or reconcile_existing:
             from .source_start import run_coordinator
 
-            options = {}
+            options: dict[str, Any] = (
+                {} if admitted_table is None else {"expected_table": admitted_table}
+            )
+            if source_replacement and sys.platform == "win32" and pinned_host is None:
+                options["allow_legacy_loopback_incumbent"] = True
             if reconcile_existing:
-                from .coordinator_observation import observe
-                from .source_start import require_selected_generation
+                from .source_coordinator_options import reconcile_options
 
-                expected_table = routing.read_table(captured_routing_dir, strict=True) or {}
-                observe(
-                    cfg, captured_routing_dir, run_dir=_config.run_dir(), token=token,
-                    environment=effective_env, timeout=args.health_timeout, require_behavior=False,
-                )
-                if (routing.read_table(captured_routing_dir, strict=True) or {}) != expected_table:
-                    raise RuntimeError("coordinator preflight route changed")
-
-                def confirm_inactive(_table):
-                    return observe(
-                        cfg, captured_routing_dir, run_dir=_config.run_dir(), token=token,
-                        environment=effective_env, timeout=args.health_timeout, require_behavior=False,
-                    ) == {"state": "inactive", "generation": None}
-
-                options = {
-                    "verify_selected": require_selected_generation, "start_if_missing": False,
-                    "confirm_inactive": confirm_inactive, "expected_table": expected_table,
-                }
-            result = run_coordinator(
+                try:
+                    options = reconcile_options(
+                        cfg, captured_routing_dir, token=token, environment=effective_env,
+                        timeout=args.health_timeout, admitted_table=admitted_table,
+                    )
+                except CoordinatorTokenContextError as token_error:
+                    return refusal(str(token_error))
+            run_selected = cast(Callable[..., dict[str, Any]], run_coordinator)
+            source_result = run_selected(
                 cfg, captured_routing_dir, token=token,
                 spawn_passive=spawn_passive, pick_free_port=pick_free_port,
                 timeout=args.health_timeout, **options,
             )
             if result_sink is None:
-                _emit(result)
+                _emit(source_result)
             else:
-                result_sink(result)
-            return 0 if result.get("ok") is True else 1
+                result_sink(source_result)
+            if source_result.get("ok") is True:
+                return 0
+            if (
+                source_replacement
+                and source_result.get("rolled_back") is True
+                and source_result.get("successor_exit_confirmed") is True
+            ):
+                return 78
+            return 1
         _pre_recovery_breadcrumb = breadcrumb.read_breadcrumb(captured_routing_dir)
         recovery = breadcrumb.recover_stale_cutover(
             captured_routing_dir, make_client, health_check=liveness_check
@@ -678,14 +806,12 @@ def _cmd_cutover(
                 file=sys.stderr,
             )
 
+        from .publication_lease import ordinary_coordinated_routing
         orch = CutoverOrchestrator(
-            captured_routing_dir,
-            bind=routing_bind,
-            version=__version__,
-            spawn_passive=spawn_passive,
-            health_check=health_check,
-            make_client=make_client,
-            pick_free_port=pick_free_port,
+            captured_routing_dir, bind=routing_bind, version=__version__,
+            spawn_passive=spawn_passive, health_check=health_check,
+            make_client=make_client, pick_free_port=pick_free_port,
+            routing_mod=ordinary_coordinated_routing(routing, policy_root, __version__),
         )
         result = orch.run(
             health_timeout=args.health_timeout,
@@ -713,50 +839,10 @@ def _cmd_cutover(
 def _resolve_serve_host(args: argparse.Namespace, base: _config.Config) -> str:
     """The host the coordinator binds when ``agent-dispatch serve`` runs."""
     if args.host:
-        return args.host
-    if "AGENT_DISPATCH_HOST" in os.environ:
-        return base.host
-    if sys.platform == "win32":
-        from .netinfo import resolve_bind_host
+        return cast(str, args.host)
+    from .install_paths import coordinator_host_pin
 
-        return _resolve_bind_host_resilient(resolve_bind_host)
-    return base.host
-
-
-def _resolve_bind_host_resilient(
-    resolver,
-    *,
-    retries: int | None = None,
-    delay: float | None = None,
-    sleep=None,
-    log=None,
-):
-    """Resolve the Windows bind host, tolerating a logon-before-WSL race (#2889)."""
-    if retries is None:
-        retries = int(os.environ.get("AGENT_DISPATCH_BIND_RETRIES", "20"))
-    if delay is None:
-        delay = float(os.environ.get("AGENT_DISPATCH_BIND_RETRY_DELAY", "3"))
-    if sleep is None:
-        sleep = time.sleep
-    if log is None:
-
-        def log(msg: str) -> None:
-            print(msg, file=sys.stderr, flush=True)
-
-    retries = max(1, retries)
-    last_err: RuntimeError | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            return resolver()
-        except RuntimeError as exc:
-            last_err = exc
-            log(
-                "agent-dispatch: bind host not resolvable yet "
-                f"(attempt {attempt}/{retries}): {exc}"
-            )
-            if attempt < retries:
-                sleep(delay)
-    raise last_err  # type: ignore[misc]
+    return resolve_coordinator_bind_host(base.host, coordinator_host_pin(os.environ))
 
 
 def _cmd_retire_supervisors(args: argparse.Namespace) -> int:
@@ -782,7 +868,9 @@ def _cmd_retire_supervisors(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
-def register_coordinator_commands(sub) -> None:
+def register_coordinator_commands(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
     p = sub.add_parser("serve", help="run the per-host coordinator")
     p.add_argument("--host")
     p.add_argument("--port", type=int)
@@ -882,6 +970,12 @@ def register_coordinator_commands(sub) -> None:
 
     p = sub.add_parser("health", help="check coordinator health")
     p.set_defaults(func=_cmd_health)
+
+    p = sub.add_parser(
+        "control-readiness",
+        help="verify configured control authority against the read-only control probe",
+    )
+    p.set_defaults(func=_cmd_control_readiness)
 
     p = sub.add_parser(
         "installer-readiness",

@@ -10,6 +10,13 @@
 - **Sub-issues:** #9709 (bounded assignment/startup documentation and repair design);
   #10267 (neutral-service managed lane admission)
 
+## Goal
+
+Make Dispatch task execution and review reliable without replacing its existing
+queue, supervisor, native-session, Worktrees or resource owners. Retain every
+existing Plan and Validation obligation, adding the bounded operator direction:
+"Tasks which represent work-lane claims don't need workers auto-allocated."
+
 ## Guiding Intent
 
 Make Dispatch task execution and review reliable without replacing its existing
@@ -128,6 +135,15 @@ checked credit, source-specific custodian and evidence tier remains binding.
 
 ## Request
 
+The bounded [#14943](https://github.com/ThomasMichon/copilot-extensions/issues/14943)
+amendment retains this operator direction: "Tasks which represent work-lane
+claims don't need workers auto-allocated." The operator accepted the proposed
+separation from explicit execution requests: "Sounds good. Make those updates".
+The implementation and validation design is recorded in the
+[coordination-claim slice](plan-assignment-startup.md#coordination-claims-and-explicit-execution).
+It extends this effort's scope without replacing its existing Guiding Intent,
+assignments or completion gates.
+
 The [current submission contract](submission-closeout-amendment.md) and
 [assignment/startup amendment](assignment-startup-amendment.md) govern the current
 work. The [original request](background.md#request) and
@@ -171,6 +187,12 @@ named accepted objective; a component's relocation does not complete it.
 ### Continuing slice - Pool-owned assignment/startup and retry eligibility
 
 [Full retained checklist](plan-assignment-startup.md#continuing-slice---pool-owned-assignmentstartup-and-retry-eligibility).
+
+### Coordination claims and explicit execution
+
+- [x] Resolve the bounded [#14943 Plan and local validation](plan-assignment-startup.md#coordination-claims-and-explicit-execution),
+      including its [global acceptance](validation.md#coordination-claim-acceptance).
+      This slice does not absorb unrelated lifecycle work or activate any pool.
 
 ### Phase 1 — The monitor vocabulary only (data only, no `Status`/table change)
 
@@ -219,6 +241,36 @@ COMPLETED/CONFIRMED terminology. Current work uses SUBMITTED/COMPLETED under the
 [task-conversation amendment](task-conversation-amendment.md); no old enum is restored.
 
 ## Journal
+
+2026-11-28: The #14943 bounded coordination-claim slice is qualified through
+reviewed source, promoted-content comparison and authorized running-provider
+smokes on two Linux installations. Coordination claims retained manual ownership
+and requeue semantics, reservation admission refused allocation, and both
+synthetic records completed with zero reservations. An explicit delegated inert
+control still starts in the isolated running-coordinator test, now also covering
+owner-loss recovery and durable reopen. No optional pool was activated; the
+obsolete lane's retirement survived update. The unrelated legacy supervisor
+fixture finding remains recorded in #14943; this is not a full-suite or
+whole-parent completion claim.
+
+2026-11-28: #14947 merged after current-head approval and required green CI.
+Its intent boundary covers reservation, supervisor, satellite and handoff
+fallback allocation, including missing-intent projections after coordinator
+rollback and saturated occupancy windows. Strict checking passes on both
+platform targets. The next bounded step is promoted-content verification and
+authorized installed-provider acceptance; the parent effort remains Active.
+
+2026-11-27: The #14943 intent amendment merged in #14944 after current-head
+approval and green CI. Its bounded implementation now adds durable execution
+intent, allocation refusal, backward-compatible creation and conditional
+caller support. Local queue, transport, supervisor and inert running-coordinator
+controls pass; source review/merge, release and installed acceptance are still
+pending. Incumbent parent work and owners remain unchanged.
+
+2026-11-27: Proposed #14943's coordination-claim boundary in the vision and
+this existing effort before implementation. The slice owner owns that bounded
+change only; source tests, installed acceptance and legacy-lane disposition
+remain pending. No runtime, task, registration or service was changed.
 
 The proposed finite #13203 receiving amendment adds explicit captured-state
 verdict/stamp fencing and deterministic race/control acceptance to this same

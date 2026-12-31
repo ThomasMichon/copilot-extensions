@@ -1,14 +1,16 @@
 """Selected-account capacity admission and its side-effect-free decisions."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import os
 import subprocess
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .config import CodespacesConfig
     from .lifecycle import CodespaceInfo
     from .pool import PoolMember
 
@@ -19,7 +21,7 @@ ALLOC_RECYCLE = "recycle"
 ALLOC_PRESSURE = "pressure"
 
 
-def _environment_context(ambient: str, *, timeout: float = 10) -> tuple[str, dict]:
+def _environment_context(ambient: str, *, timeout: float = 10) -> tuple[str, dict[str, str]]:
     from agent_procutil import no_window_kwargs
 
     environment = dict(os.environ, GH_HOST="github.com")
@@ -66,11 +68,11 @@ def verified_account_token(
             pass
         else:
             if login.casefold() == account.casefold():
-                return environment["GH_TOKEN"]
+                return str(environment["GH_TOKEN"])
     return None
 
 
-def allocation_context(repo: str) -> tuple[str, dict]:
+def allocation_context(repo: str) -> tuple[str, dict[str, str]]:
     from . import gh_account
     from .driving_worktrees import current_workstream_account
     from .owner_inventory import qualified_environment
@@ -97,7 +99,7 @@ def allocation_context(repo: str) -> tuple[str, dict]:
 
 
 def list_account_codespaces(
-    account: str, *, environment: dict | None = None,
+    account: str, *, environment: dict[str, str] | None = None,
     allow_partial: bool = False,
 ) -> list[CodespaceInfo]:
     """Credential-pinned inventory; partial views cannot admit new compute."""
@@ -121,8 +123,8 @@ def list_account_codespaces(
 
 
 def creation_environment(
-    repo: str, account: str | None, environment: dict | None = None,
-) -> tuple[str | None, dict | None]:
+    repo: str, account: str | None, environment: dict[str, str] | None = None,
+) -> tuple[str | None, dict[str, str] | None]:
     if environment is not None:
         if not account:
             raise RuntimeError("An admitted environment requires a verified account")
@@ -137,7 +139,7 @@ def creation_environment(
     return None, None
 
 
-def intended_cores(config, repo: str) -> int:
+def intended_cores(config: CodespacesConfig, repo: str) -> int:
     """Resolve the configured creation tier; unknown cost admits no new compute."""
     try:
         from .config import RepoConfig
@@ -151,7 +153,7 @@ def intended_cores(config, repo: str) -> int:
 
 
 def plan_creation(
-    repo: str, config, account: str, environment: dict, *,
+    repo: str, config: CodespacesConfig, account: str, environment: dict[str, str], *,
     branch: str | None = None, new_cores: int | None = None,
     budget_cores: int | None = None, stale_after: float | None = None,
     allow_sequential: bool = True,
@@ -160,7 +162,7 @@ def plan_creation(
     from . import pool
     from .driving_worktrees import current_workstream_identity, resolve_current_workstream_boxes
     from . import coordination, reuse
-    from .worktrees import ContextRefused
+    from ._peer_launch import ContextRefused
 
     try:
         local, pending = reuse.local_custody_snapshot()
@@ -171,7 +173,16 @@ def plan_creation(
             action=ALLOC_PRESSURE, codespace=None,
             reason="local CodeSpace custody is unconfirmed; reconcile retained claims before creation",
         )
-    shared = coordination.list_leases(strict=True)
+    try:
+        shared = coordination.list_leases(strict=True, raise_on_timeout=True)
+    except coordination.LeaseTimeoutError as exc:
+        return AllocationDecision(
+            action=ALLOC_PRESSURE, codespace=None,
+            reason=(
+                f"shared lease listing timed out ({exc}); "
+                "retry or check lease store connectivity before creating"
+            ),
+        )
 
     members, budget = pool.build_pool(
         account=account, environment=environment,
@@ -219,10 +230,12 @@ def plan_creation(
     )
 
 
-def quota_rescue_admitted(name: str, account: str | None, environment: dict | None, budget_cores: int) -> bool:
+def quota_rescue_admitted(
+    name: str, account: str | None, environment: dict[str, str] | None, budget_cores: int,
+) -> bool:
     """Require fresh known headroom before a quota rescue can wake a venue."""
     from . import pool
-    from .worktrees import ContextRefused
+    from ._peer_launch import ContextRefused
 
     if not account:
         return False
@@ -244,7 +257,13 @@ def quota_rescue_admitted(name: str, account: str | None, environment: dict | No
     )
 
 
-def pool_inventory(rows, account, environment, *, listing):
+def pool_inventory(
+    rows: list[CodespaceInfo] | None,
+    account: str | None,
+    environment: dict[str, str] | None,
+    *,
+    listing: Callable[[], list[CodespaceInfo]],
+) -> tuple[list[CodespaceInfo], dict[str, int], bool]:
     supplied = rows is not None
     if rows is None:
         rows = list_account_codespaces(account, environment=environment, allow_partial=True) if account else listing()
@@ -258,17 +277,25 @@ def pool_inventory(rows, account, environment, *, listing):
     return rows, counts, complete or (not account and supplied and len(counts) <= 1)
 
 
-def stop_context(name, account, token, *, listing, status_lookup):
+def stop_context(
+    name: str,
+    account: str | None,
+    token: str | None,
+    *,
+    listing: Callable[[], list[CodespaceInfo]],
+    status_lookup: Callable[..., tuple[bool, str | None]],
+) -> tuple[str | None, dict[str, str] | None, str | None]:
     """Keep an explicitly selected stop's lookup and mutation on one credential."""
     from . import gh_account
-    from .worktrees import ContextRefused
+    from ._peer_launch import ContextRefused
 
     if account is not None:
         if token is None:
             from .owner_inventory import qualified_environment
 
-            environment = qualified_environment(account)
-            token = environment["GH_TOKEN"]
+            qualified_env = qualified_environment(account)
+            token = qualified_env["GH_TOKEN"]
+            environment: dict[str, str] | None = qualified_env
         else:
             environment = dict(os.environ, GH_HOST="github.com")
             environment["GH_TOKEN"] = token
@@ -312,7 +339,7 @@ class Budget:
     owned_inventory_complete: bool = True
     owned_by_account: dict[str, int] = field(default_factory=dict)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "total_cores": self.total_cores,
             "spent_cores": self.spent_cores,
@@ -344,8 +371,8 @@ class AllocationDecision:
     needed_cores: int = 0
     requires_reservation: bool = False
 
-    def to_dict(self) -> dict:
-        d: dict = {
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
             "action": self.action,
             "codespace": self.codespace,
             "reason": self.reason,

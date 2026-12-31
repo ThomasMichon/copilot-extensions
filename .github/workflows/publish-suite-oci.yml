@@ -1,0 +1,267 @@
+name: Publish Suite OCI Release
+
+on:
+  workflow_run:
+    workflows:
+      - "Validate and promote dev to main"
+    types:
+      - completed
+  push:
+    branches:
+      - main
+    paths:
+      - services/**
+      - fleet-manager/**
+      - libs/**
+      - plugins/**
+      - worktree-manager/pyproject.toml
+      - .dockerignore
+      - tools/build-suite-oci-release.py
+      - tools/publish_suite_oci.py
+      - .github/workflows/publish-suite-oci.yml
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Optional release identifier (defaults to vYYYY.MM.DD-<short-sha>)
+        required: false
+        default: ""
+        type: string
+      target_sha:
+        description: Optional 40-hex commit SHA on origin/main (defaults to workflow HEAD on main)
+        required: false
+        default: ""
+        type: string
+      publish_github_release:
+        description: Attach signed suite-release.json and suite-release.lock.json to an immutable GitHub Release
+        required: false
+        default: true
+        type: boolean
+      skip_if_unchanged:
+        description: Skip publishing when target_sha already has a release or no OCI-relevant paths changed since the last suite-oci-* release
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: publish-suite-oci-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Build, smoke-test, push GHCR OCI images, and sign suite-release
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    environment: suite-oci-release
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Require trusted main branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Suite OCI release publication is restricted to refs/heads/main (got $GITHUB_REF)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: "0"
+          persist-credentials: false
+
+      - name: Resolve immutable main commit and release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+          INPUT_SKIP_IF_UNCHANGED: ${{ inputs.skip_if_unchanged }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          KEY_ID_VAR: ${{ vars.SUITE_RELEASE_KEY_ID }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if [ -n "$INPUT_TARGET_SHA" ]; then
+            if ! [[ "$INPUT_TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::target_sha must be a 40-character lowercase hex SHA."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$INPUT_TARGET_SHA" refs/remotes/origin/main; then
+              echo "::error::target_sha $INPUT_TARGET_SHA is not an ancestor of origin/main."
+              exit 1
+            fi
+            COMMIT="$INPUT_TARGET_SHA"
+            git checkout --detach "$COMMIT"
+          elif [ "$EVENT_NAME" = "workflow_run" ]; then
+            COMMIT="$(git rev-parse refs/remotes/origin/main)"
+            git checkout --detach "$COMMIT"
+          else
+            COMMIT="$(git rev-parse HEAD)"
+          fi
+
+          SKIP_PUBLISH="false"
+          if [ "$EVENT_NAME" = "workflow_run" ] || [ "$INPUT_SKIP_IF_UNCHANGED" = "true" ]; then
+            EXACT_MATCH="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq ".[] | select((.tag_name | startswith(\"suite-oci-\")) and (.draft | not) and .target_commitish == \"${COMMIT}\") | .tag_name" 2>/dev/null | head -n 1 || true)"
+            LAST_PUBLISHED_SHA="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq '.[] | select((.tag_name | startswith("suite-oci-")) and (.draft | not)) | .target_commitish' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$EXACT_MATCH" ]; then
+              echo "::notice::Main commit ${COMMIT} already has published suite release ${EXACT_MATCH}; skipping."
+              SKIP_PUBLISH="true"
+            elif [[ "$LAST_PUBLISHED_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${LAST_PUBLISHED_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --name-only "$LAST_PUBLISHED_SHA" "$COMMIT" -- \
+                services fleet-manager libs plugins worktree-manager/pyproject.toml .dockerignore \
+                tools/build-suite-oci-release.py tools/publish_suite_oci.py .github/workflows/publish-suite-oci.yml)"
+              if [ -z "$CHANGED" ]; then
+                echo "::notice::No OCI-relevant paths changed between ${LAST_PUBLISHED_SHA} and ${COMMIT}; skipping."
+                SKIP_PUBLISH="true"
+              fi
+            fi
+          fi
+
+          SHORT="${COMMIT:0:10}"
+          if [ -n "$INPUT_RELEASE_ID" ]; then
+            RELEASE_ID="$INPUT_RELEASE_ID"
+          else
+            RELEASE_ID="v$(date -u +%Y.%m.%d)-${SHORT}"
+          fi
+          if ! [[ "$RELEASE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "::error::Invalid release_id: $RELEASE_ID"
+            exit 1
+          fi
+          OWNER_LOWER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          REGISTRY="ghcr.io/${OWNER_LOWER}"
+          KEY_ID="${KEY_ID_VAR:-suite-release-ci}"
+          {
+            echo "skip_publish=${SKIP_PUBLISH}"
+            echo "commit=${COMMIT}"
+            echo "release_id=${RELEASE_ID}"
+            echo "registry=${REGISTRY}"
+            echo "key_id=${KEY_ID}"
+            echo "release_tag=suite-oci-${RELEASE_ID}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Refuse overwriting an existing immutable release ID or tag
+        if: steps.meta.outputs.skip_publish != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")" ]; then
+            echo "::error::Immutable tag ${RELEASE_TAG} already exists on origin; use a new release_id."
+            exit 1
+          fi
+          STATUS="$(gh api -i "repos/${REPO}/releases/tags/${RELEASE_TAG}" 2>&1 | head -n 1 || true)"
+          if [[ "$STATUS" == *" 200 "* ]]; then
+            echo "::error::Immutable release ${RELEASE_TAG} already exists; use a new release_id instead of overwriting published artifacts."
+            exit 1
+          elif [[ "$STATUS" != *" 404 "* ]]; then
+            echo "::error::Unexpected GitHub Releases lookup response for ${RELEASE_TAG}: ${STATUS}"
+            exit 1
+          fi
+          if [ ! -f fleet-manager/suite-oci-base.json ] || [ ! -f tools/publish_suite_oci.py ]; then
+            echo "::error::Target commit ${COMMIT} is missing required OCI publisher configuration."
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.meta.outputs.skip_publish != 'true'
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v9.0.0
+        if: steps.meta.outputs.skip_publish != 'true'
+        with:
+          version: "0.12.6"
+          enable-cache: true
+
+      - name: Install seasoned signing dependencies (7-day cutoff)
+        if: steps.meta.outputs.skip_publish != 'true'
+        run: |
+          python tools/seasoned_uv.py --uv uv -- --system --only-binary :all: cryptography
+
+      - name: Ensure Podman is available
+        if: steps.meta.outputs.skip_publish != 'true'
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq podman
+          fi
+          podman --version
+
+      - name: Validate signing key before any registry writes
+        if: steps.meta.outputs.skip_publish != 'true'
+        env:
+          SIGNING_KEY_B64: ${{ secrets.SUITE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, sys
+          sys.path.insert(0, "tools")
+          from publish_suite_oci import validate_signing_key_b64
+          validate_signing_key_b64(os.environ.get("SIGNING_KEY_B64", ""))
+          print("Validated Ed25519 signing key format before build/push.")
+          PY
+
+      - name: Log in to GHCR
+        if: steps.meta.outputs.skip_publish != 'true'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "$GHCR_USER" --password-stdin
+
+      - name: Build, smoke-test, push, and Ed25519-sign suite release
+        if: steps.meta.outputs.skip_publish != 'true'
+        env:
+          RELEASE_ID: ${{ steps.meta.outputs.release_id }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          REGISTRY: ${{ steps.meta.outputs.registry }}
+          KEY_ID: ${{ steps.meta.outputs.key_id }}
+          SIGNING_KEY_B64: ${{ secrets.SUITE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          python tools/publish_suite_oci.py \
+            --release-id "$RELEASE_ID" \
+            --git-commit "$COMMIT" \
+            --registry "$REGISTRY" \
+            --base-config fleet-manager/suite-oci-base.json \
+            --key-id "$KEY_ID" \
+            --work-dir "$RUNNER_TEMP/suite-oci"
+          cat "$RUNNER_TEMP/suite-oci/out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload signed suite-release artifacts
+        if: steps.meta.outputs.skip_publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: suite-oci-release-${{ steps.meta.outputs.release_id }}
+          path: ${{ runner.temp }}/suite-oci/out/
+          retention-days: 90
+
+      - name: Publish immutable GitHub Release with signed suite-release assets
+        if: steps.meta.outputs.skip_publish != 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish_github_release == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.meta.outputs.release_id }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/suite-oci/out"
+          LOCK_SHA="$(python -c "import json; print(json.load(open('$OUT_DIR/suite-release.lock.json'))['suite_release_sha256'])")"
+          NOTES="Signed OCI suite release \`${RELEASE_ID}\` from \`${COMMIT}\`.\n\n\`Fleet.spec.releaseLock\`: \`${LOCK_SHA}\`"
+          gh release create "$RELEASE_TAG" \
+            "$OUT_DIR/suite-release.json" \
+            "$OUT_DIR/suite-release.lock.json" \
+            "$OUT_DIR/pushed-digests.json" \
+            --target "$COMMIT" \
+            --title "Suite OCI Release ${RELEASE_ID}" \
+            --notes "$(printf '%b' "$NOTES")"

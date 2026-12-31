@@ -177,3 +177,127 @@ async def test_real_distinct_keys_reverse_forward_peer_route_and_denied_bind() -
             server.close()
             await server.wait_closed()
         assert cast(subprocess.Popen[bytes], relay.process).returncode is not None
+
+
+async def _assert_local_forward_denied(
+    port: int, output: BinaryIO,
+) -> None:
+    reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 5)
+    try:
+        writer.write(b"denied-forward-probe")
+        await writer.drain()
+        data = await asyncio.wait_for(reader.read(64), 5)
+        assert data == b"", f"expected server-side denial EOF, got {data!r}"
+    except ConnectionError:
+        pass
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    deadline = time.monotonic() + 5
+    text = ""
+    while time.monotonic() < deadline:
+        output.seek(0)
+        text = output.read(65536).decode("utf-8", errors="replace")
+        if "administratively prohibited" in text:
+            return
+        await asyncio.sleep(0.02)
+    pytest.fail("Expected server-side local-forward denial in ssh stderr: " + text)
+
+
+async def test_real_directional_keys_enforce_client_only_and_inbound_only_isolation() -> None:
+    import pwd
+
+    assert cast(PosixOperations, os).geteuid() != 0, "Native acceptance must run as its actual non-root login account"
+    assert all(shutil.which(name) for name in ("ssh", "sshd", "ssh-keygen"))
+    assert Path("/run/sshd").is_dir()
+    account = cast(AccountLookup, pwd).getpwuid(cast(PosixOperations, os).geteuid())
+    with tempfile.TemporaryDirectory(prefix=".ce-ssh-native-dir-", dir=account.pw_dir) as temporary:
+        root = Path(temporary)
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        value = document(state)
+        ports: list[int] = []
+        while len(set(ports)) != 7:
+            ports = [free_port() for _ in range(7)]
+        # worker-a: client-only (outbound-only, reverse_port=None); worker-b: inbound-only.
+        value["policy"]["machines"][0].update(role="client-only", inbound=False, outbound=True)
+        value["bindings"][0]["reverse_port"] = None
+        value["policy"]["machines"][1].update(inbound=True, outbound=False)
+        value["bindings"][1]["reverse_port"] = ports[0]
+        selected = {
+            "sshd": str(Path(cast(str, shutil.which("sshd"))).resolve()),
+            "ssh_keygen": str(Path(cast(str, shutil.which("ssh-keygen"))).resolve()),
+            "host_key_file": str(root / "relay-host"),
+            "host_public_key": generate(root, "relay-host"),
+            "listen_host": "127.0.0.1", "port": ports[2], "user": account.pw_name,
+        }
+        value["relay"] = selected
+        store = DirectoryStore(ServiceConfig.from_dict(value))
+        store.enroll(value["bindings"][0]["principal"], {
+            "request_id": "native-dir-0",
+            "machine": value["bindings"][0]["machine"],
+            "environment": value["bindings"][0]["environment"],
+            "generation": 1,
+            "public_key": generate(root, "login-0"),
+            "host_key": None,
+            "relay_public_key": generate(root, "relay-0"),
+        })
+        store.enroll(value["bindings"][1]["principal"], {
+            "request_id": "native-dir-1",
+            "machine": value["bindings"][1]["machine"],
+            "environment": value["bindings"][1]["environment"],
+            "generation": 1,
+            "public_key": generate(root, "login-1"),
+            "host_key": generate(root, "target-host-1"),
+            "relay_public_key": generate(root, "relay-1"),
+        })
+        (root / "known_hosts").write_text(
+            f'[127.0.0.1]:{ports[2]} {selected["host_public_key"]}\n', encoding="ascii",
+        )
+        relay = NativeRelay(store)
+        stop, ready = asyncio.Event(), asyncio.Event()
+        owner = asyncio.create_task(relay.run(stop, ready))
+
+        async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                data = await reader.read(256)
+                writer.write(data)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(echo, "127.0.0.1", ports[5])
+        try:
+            await wait_ready(owner, ready)
+            # Inbound-only worker-b can bind its own reverse listener.
+            with client(root, selected, "relay-1",
+                        "-R", f"127.0.0.1:{ports[0]}:127.0.0.1:{ports[5]}") as inbound_peer:
+                await authenticated(*inbound_peer)
+                # Client-only worker-a can open a local forward to worker-b's port.
+                with client(root, selected, "relay-0",
+                            "-L", f"127.0.0.1:{ports[3]}:127.0.0.1:{ports[0]}") as client_open:
+                    await authenticated(*client_open)
+                    await payload(ports[3], b"directional-client-only-payload")
+                # Client-only worker-a cannot create reverse listeners on loopback or sentinel.
+                for denied_spec in (
+                    f"127.0.0.1:{ports[1]}:127.0.0.1:{ports[5]}",
+                    f"deny.invalid:1:127.0.0.1:{ports[5]}",
+                ):
+                    with client(root, selected, "relay-0", "-R", denied_spec) as denied_listen:
+                        await authenticated(*denied_listen, refused=True)
+                # Inbound-only worker-b cannot open local forwarding channels (checked on connect).
+                for local_port, target_spec in (
+                    (ports[4], f"127.0.0.1:{ports[0]}"),
+                    (ports[6], "deny.invalid:1"),
+                ):
+                    with client(root, selected, "relay-1",
+                                "-L", f"127.0.0.1:{local_port}:{target_spec}") as denied_open:
+                        await authenticated(*denied_open)
+                        await _assert_local_forward_denied(local_port, denied_open[1])
+        finally:
+            stop.set()
+            await asyncio.wait_for(owner, 10)
+            server.close()
+            await server.wait_closed()
+        assert cast(subprocess.Popen[bytes], relay.process).returncode is not None

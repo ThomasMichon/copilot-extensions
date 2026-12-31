@@ -11,8 +11,10 @@ import re
 import time
 from typing import Any, cast
 
+from .repository_contract import RepositoryIdentity
 from .repository_subscriptions import (
-    RESPONSE_BYTES, RepositoryHistoryGap, RepositoryRequestConflict, _integer, _page, _text,
+    RESPONSE_BYTES, RepositoryHistoryGap, RepositoryRequestConflict,
+    _event_excluded, _integer, _page, _text,
 )
 
 PROTOCOL = "agent-pull-requests.repository-stream/v1"
@@ -93,19 +95,39 @@ class RepositoryStream:
             after = row["acknowledged"] if self.after is None else self.after
             if not row["acknowledged"] <= after <= row["delivered"]:
                 raise RepositoryHistoryGap("original stream delivery position unavailable")
+            target_repo_row = next((
+                item for item in state["repositories"]
+                if RepositoryIdentity.parse(item["identity"]).key == self.key
+            ), None)
+            target_floor = (
+                int(target_repo_row["inventory"].get("history_floor") or 0)
+                if target_repo_row is not None else 0
+            )
+            if target_floor and after < target_floor:
+                raise RepositoryHistoryGap("event history gap; rebaseline from query before resuming")
             status = "cancelled" if row["cancelled"] else (
                 "expired" if row["expires_at"] <= now else "active"
             )
+            raw_excluded = row["request"].get("exclude_authors")
+            excluded_tuple = tuple(raw_excluded) if isinstance(raw_excluded, list) else ()
+            excluded_set = frozenset(excluded_tuple)
             events = [event for event in state["events"] if (
                 event["target"] == self.key and event["sequence"] > after
                 and (status == "active" or event["sequence"] <= row["delivered"])
+                and not _event_excluded(event, excluded_set)
             )]
             batch = events[:self.limit]
             sequence = batch[-1]["sequence"] if batch else after
             cursor = f"v1.{self.scope}.{sequence}"
-            pulls = _page(state, self.identity, limit=self.limit, now=now)
-            actions = page(state, self.identity, self.consumer, reviewer=self.reviewer,
-                           now=now, limit=self.limit, max_age_seconds=self.age)
+            pulls = _page(
+                state, self.identity, limit=self.limit, now=now,
+                exclude_authors=excluded_tuple,
+            )
+            actions = page(
+                state, self.identity, self.consumer, reviewer=self.reviewer,
+                now=now, limit=self.limit, max_age_seconds=self.age,
+                exclude_authors=list(excluded_tuple) if excluded_tuple else None,
+            )
             common = {
                 "protocol": PROTOCOL, "namespace": self.identity.namespace,
                 "repository_key": self.key, "consumer": self.consumer,

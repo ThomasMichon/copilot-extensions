@@ -5,18 +5,24 @@ from __future__ import annotations
 import json
 import subprocess
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError
 
-from .native_command import NativeCommandUnavailable, run_observation_command as run_command
 from .filtered_state import Checkpoint, Document
-from .repository_contract import RepositoryIdentity
+from .native_command import NativeCommandUnavailable
+from .native_command import run_observation_command as run_command
+from .read_allowance import decode_decision
+from .repository_contract import RepositoryIdentity, endpoint_matches
 from .watch_replay_store import ReplayCallerExpired, json_object
 
 if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding
+
+_Failure = Literal[
+    "native-unavailable", "native-wall-timeout", "native-cleanup-delayed", "native-process-error",
+]
 
 
 class RepositoryNativeUnsupported(ValueError):
@@ -26,8 +32,9 @@ class RepositoryNativeUnsupported(ValueError):
 class RepositoryNativeUnavailable(ValueError):
     """Settled read loss retains whether executing bounds were qualified."""
 
-    def __init__(self, *, qualified: bool) -> None:
+    def __init__(self, *, qualified: bool, failure: _Failure = "native-unavailable") -> None:
         self.qualified = qualified
+        self.failure = failure
         super().__init__("native repository read unavailable")
 
 
@@ -46,9 +53,16 @@ def _invoke(
         result = run_command(argv, timeout=timeout, budget=budget)
     except (OwnedCleanupError, ReplayCallerExpired):
         raise
-    except (OSError, subprocess.SubprocessError, NativeCommandUnavailable):
+    except (OSError, subprocess.SubprocessError, NativeCommandUnavailable) as error:
         checkpoint()
-        raise RepositoryNativeUnavailable(qualified=qualified) from None
+        failure: _Failure
+        if isinstance(error, subprocess.TimeoutExpired):
+            failure = "native-wall-timeout"
+        elif isinstance(error, NativeCommandUnavailable):
+            failure = "native-cleanup-delayed"
+        else:
+            failure = "native-process-error"
+        raise RepositoryNativeUnavailable(qualified=qualified, failure=failure) from None
     checkpoint()
     return result
 
@@ -79,6 +93,16 @@ def qualify(binding: NativeObservationBinding, *, checkpoint: Checkpoint) -> Non
         or not 1 <= support["snapshot_capture_bytes"] <= 1_048_584
     ):
         raise RepositoryNativeUnsupported("selected native repository observation unsupported")
+    if binding.snapshot_batch is not None:
+        from .snapshot_batch_native import qualify as qualify_batch
+        qualify_batch(support.get("snapshot_batch"))
+    if binding.inventory_query is not None:
+        from .inventory_query_native import qualify as qualify_inventory
+        qualify_inventory(support.get("inventory_query"))
+    if binding.read_allowance is not None and (
+        support.get("read_admission") != "agent-worktrees.pr-read-admission/v1"
+    ):
+        raise RepositoryNativeUnsupported("selected native read admission evidence unsupported")
     checkpoint()
 
 
@@ -94,6 +118,7 @@ def inventory(
         *prefix, "pr-watch", "inventory", identity.repo,
         "--config", cast(str, binding.inventory_config),
         "--credential-command", json.dumps(binding.credential_command),
+        *(["--read-admission"] if binding.read_allowance is not None else []),
         "--max-pages", "4", "--max-pulls", "200", "--seconds", "60", "--json",
     ], timeout=60, checkpoint=checkpoint, qualified=True)
     if result.returncode:
@@ -103,13 +128,17 @@ def inventory(
     except (ValueError, UnicodeError, RecursionError):
         raise RepositoryNativeUnavailable(qualified=True) from None
     if (
-        set(value) != {"schema", "version", "provider", "api_base", "repo", "outcome",
-                       "numbers", "pages", "error", "max_pages", "max_pulls"}
+        set(value) - ({"next_eligible_at", "read_deferral"} if binding.read_allowance is not None
+                      else {"next_eligible_at"}) != {
+            "schema", "version", "provider", "api_base", "repo", "outcome",
+            "numbers", "pages", "error", "max_pages", "max_pulls",
+        }
         or value["schema"] != "agent-worktrees.pr-inventory"
         or type(value["version"]) is not int or value["version"] != 1
-        or (value["provider"], value["api_base"], value["repo"]) != (
-            identity.provider, identity.endpoint, identity.repo,
+        or (value["provider"], value["repo"]) != (
+            identity.provider, identity.repo,
         )
+        or not endpoint_matches(identity.provider, value["api_base"], identity.endpoint)
         or value["outcome"] not in ("complete", "partial", "unavailable")
         or type(value["pages"]) is not int or not 0 <= value["pages"] <= 4
         or value["max_pages"] != 4 or value["max_pulls"] != 200
@@ -120,7 +149,16 @@ def inventory(
         or value["outcome"] == "unavailable" and value["numbers"]
         or value["outcome"] == "complete" and (value["pages"] < 1 or value["error"])
         or value["outcome"] != "complete" and not value["error"]
+        or "next_eligible_at" in value and (
+            value["outcome"] != "unavailable" or value["pages"] != 0
+            or value["error"] != "local-admission-deferred"
+            or type(value["next_eligible_at"]) is not int
+            or not 0 < value["next_eligible_at"] <= 253402300799
+        )
     ):
         raise RepositoryNativeUnavailable(qualified=True)
+    if "read_deferral" in value:
+        if value["error"] != "local-admission-deferred" or decode_decision(value.get("read_deferral")) is None:
+            raise RepositoryNativeUnavailable(qualified=True)
     checkpoint()
     return value

@@ -22,11 +22,15 @@ from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
 
 from . import _daemon_instance_clock as lease_clock
-from ._daemon_instance_io import read_cursor, read_record, write_cursor, write_record
+from ._daemon_instance_io import (
+    expanded_path as _expanded_path, file_lock,
+    read_cursor, read_record, write_cursor, write_record,
+)
 from ._daemon_instance_owner import assert_path_owner, mkdir_private, open_private
 from ._daemon_instance_identity import (
     birth_identity, delete_owned_file, identity_state, path_identity, retire_self, stop_identity,
 )
+from ._daemon_instance_reconcile import confirm_tree_settled, reconcile as collect, settle_resident
 from ._daemon_instance_records import (
     ProcessIdentity, admit_for_process, bind_for_process, finish_for_process, reserve_for_process,
 )
@@ -50,6 +54,7 @@ class _OwnerFields(TypedDict):
 
 class _OwnerContext(_OwnerFields, total=False):
     qualification_deadline: float
+    native_bootstrap: int
 
 
 class _DeadlineOptions(TypedDict, total=False):
@@ -154,28 +159,6 @@ def _plain(path: Path, *, directory: bool = False, owned: bool = True) -> os.sta
     return info
 
 
-def _expanded_path(path: Path) -> Path:
-    if sys.platform != "win32" or ".." in path.parts:
-        return path
-    import ctypes
-    from ctypes import wintypes
-
-    # Expand DOS names without following junctions or symbolic links.
-    expand = ctypes.WinDLL("kernel32", use_last_error=True).GetLongPathNameW
-    expand.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-    expand.restype = wintypes.DWORD
-    size = expand(str(path), None, 0)
-    if not size:
-        raise ctypes.WinError(ctypes.get_last_error())
-    buffer = ctypes.create_unicode_buffer(size)
-    length = expand(str(path), buffer, size)
-    if not length:
-        raise ctypes.WinError(ctypes.get_last_error())
-    if length >= size:
-        raise OSError("daemon path changed during name expansion")
-    return Path(buffer.value)
-
-
 def _root(path: Path, *, create: bool = False) -> Path:
     path = Path(path)
     if not path.is_absolute():
@@ -198,10 +181,12 @@ def _root(path: Path, *, create: bool = False) -> Path:
     return expanded
 
 
-def _runtime_anchor(path: Path) -> Path:
+def _runtime_anchor(path: Path, *, create: bool = True) -> Path:
     path = Path(path)
     if not path.exists():
-        return _root(path, create=True)
+        if create:
+            return _root(path, create=True)
+        raise FileNotFoundError(path)
     if not path.is_absolute():
         raise OSError("daemon runtime anchor is redirected")
     expanded = _expanded_path(path)
@@ -276,53 +261,29 @@ def _file_lock(
     path: Path, *, wait_seconds: float = 0, guard: _CustodyLock | None = None,
     nonblocking: bool = False, deadline: float | None = None,
 ) -> Iterator[None]:
-    guard = _local_lock if guard is None else guard
-    with _local_custody(guard, deadline=deadline, nonblocking=nonblocking):
-        try:
-            _plain(path)
-        except FileNotFoundError:
-            pass
-        _remaining(deadline)
-        descriptor = open_private(
-            path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600,
-        )
-        try:
-            with os.fdopen(descriptor, "r+b", buffering=0) as stream:
-                before = os.fstat(stream.fileno())
-                if not os.path.samestat(before, _plain(path)):
-                    raise OSError("daemon instance lock replaced")
-                lock_deadline = _monotonic_clock() + wait_seconds
-                if deadline is not None:
-                    lock_deadline = min(lock_deadline, deadline)
-                while True:
-                    try:
-                        _remaining(deadline)
-                        if sys.platform == "win32":
-                            import msvcrt
-                            stream.seek(1 << 30)
-                            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                        else:
-                            import fcntl
-                            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except OSError as error:
-                        if error.errno not in (errno.EACCES, errno.EAGAIN) or _monotonic_clock() >= lock_deadline:
-                            raise
-                        _pause.wait(max(0, min(.005, lock_deadline - _monotonic_clock())))
-                if not os.path.samestat(before, _plain(path)):
-                    raise OSError("daemon instance lock replaced")
-                _remaining(deadline)
-                yield
-        except BaseException:
-            raise
+    with file_lock(
+        path, custody=_local_custody(
+            _local_lock if guard is None else guard, deadline=deadline, nonblocking=nonblocking,
+        ),
+        plain=_plain, remaining=_remaining, open_private=open_private,
+        clock=_monotonic_clock, pause=_pause.wait, wait_seconds=wait_seconds, deadline=deadline,
+    ):
+        yield
 
 
 def _read(path: Path) -> dict[str, str]:
     return read_record(path, plain=_plain, maximum=_MAX_RECORD, identity=_ID)
 
 
-def _write(path: Path, record: dict[str, str]) -> None:
-    write_record(path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private)
+def _write(path: Path, record: dict[str, str], *, deadline: float | None = None) -> None:
+    _remaining(deadline)
+    if deadline is None:
+        write_record(path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private)
+    else:
+        write_record(
+            path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private,
+            remaining=lambda: _remaining(deadline) or 0.0,
+        )
 
 
 def source_provenance(source: Path) -> tuple[Path, str]:
@@ -420,6 +381,10 @@ def finish_failed_launch(
 
 
 def _expire(record: dict[str, str], now: float) -> bool:
+    if "bootstrap_protocol" in record:
+        from ._daemon_instance_bootstrap import expired, monotonic as bootstrap_monotonic
+
+        return expired(record, wall=now, monotonic=bootstrap_monotonic())
     if record["purpose"] == "production":
         return False
     if sys.platform.startswith("linux") or record.get("schema") == "2":
@@ -516,6 +481,10 @@ def renew(receipt: DaemonInstanceReceipt) -> None:
             record["deadline_mono"] = str(min(monotonic + float(record["ttl"]), hard))
         elif _expire(record, now):
             raise ValueError("expired daemon lease cannot be revived")
+        if "bootstrap_protocol" in record:
+            from ._daemon_instance_bootstrap import monotonic as bootstrap_monotonic, renew as renew_bootstrap
+
+            renew_bootstrap(record, wall=now, monotonic=bootstrap_monotonic())
         record.update(deadline=str(min(now + float(record["ttl"]), float(record["hard_deadline"]))),
                       updated=str(now))
         _write(path, record)
@@ -568,6 +537,7 @@ def test_lifecycle(
         "purpose": purpose, "ttl": policy.ttl_seconds,
         "max_lifetime": policy.max_lifetime_seconds,
         "next_renew": 0,
+        "native_bootstrap": 1,
     }
     if deadline is not None:
         context["qualification_deadline"] = deadline
@@ -606,8 +576,12 @@ def test_lifecycle(
                     if sys.platform.startswith("linux") or current.get("schema") == "2":
                         lease_deadline, _ = lease_clock.bounds(current)
                         current["deadline_mono"] = str(min(_monotonic_clock(), lease_deadline))
+                    if "bootstrap_protocol" in current:
+                        from ._daemon_instance_bootstrap import expire_lease, monotonic as bootstrap_monotonic
+
+                        expire_lease(current, bootstrap_monotonic())
                     current["deadline"] = str(min(_wall_clock(), float(current["deadline"])))
-                    _write(path, current)
+                    _write(path, current, deadline=deadline)
                 outcome = cleanup(
                     receipt, **options,
                 )
@@ -669,7 +643,19 @@ def _observe_expiry() -> None:
                 ):
                     continue
                 try:
-                    if sys.platform.startswith("linux") or record.get("schema") == "2":
+                    if "bootstrap_protocol" in record:
+                        from ._daemon_instance_bootstrap import (
+                            bounds as bootstrap_bounds, monotonic as bootstrap_monotonic,
+                        )
+
+                        bootstrap = bootstrap_bounds(record)
+                        if not bootstrap.lease_hard:
+                            continue
+                        remaining = min(
+                            min(bootstrap.lease_deadline, bootstrap.hard) - bootstrap_monotonic(),
+                            float(record["deadline"]) - _wall_clock(),
+                        )
+                    elif sys.platform.startswith("linux") or record.get("schema") == "2":
                         deadline, _ = lease_clock.bounds(record)
                         remaining = deadline - _monotonic_clock()
                     else:
@@ -727,6 +713,8 @@ def _observe_expiry() -> None:
 def add_artifact(receipt: DaemonInstanceReceipt, artifact: Path) -> None:
     with _locked(receipt, wait_seconds=1) as path:
         record = _read(path)
+        if "bootstrap_protocol" in record:
+            raise ValueError("finite native bootstrap instances do not own application artifacts")
         if (record.get("pid"), record.get("birth")) != (str(os.getpid()), birth_identity(os.getpid())):
             raise ValueError("daemon artifact custody belongs to the admitted process")
         root = Path(record["runtime_root"])
@@ -805,7 +793,7 @@ def inspect(root: str | os.PathLike[str] | None = None) -> list[dict[str, str]]:
 def cleanup(
     receipt: DaemonInstanceReceipt, *, terminate: bool = True, stop_timeout: float = 5,
     _caller_pid: int | None = None, deadline: float | None = None,
-    runtime_root: str | os.PathLike[str] | None = None,
+    runtime_root: str | os.PathLike[str] | None = None, _collection: bool = False,
 ) -> InstanceCleanupResult:
     options: _DeadlineOptions = {"deadline": deadline} if deadline is not None else {}
     removed: list[str] = []
@@ -836,6 +824,15 @@ def cleanup(
                 return result("held", "launch-outcome-unknown")
             if record.get("protected", "0") != "0":
                 return result("held", "protected-work")
+            bootstrap = "bootstrap_protocol" in record
+            if bootstrap:
+                from ._daemon_instance_bootstrap import bounds as bootstrap_bounds
+
+                bootstrap_bounds(record)
+            if _collection and (
+                settled := settle_resident(sys.modules[__name__], path, record, deadline, removed)
+            ):
+                return result(*settled)
             if record.get("lifecycle") == "finite-worker" and record["purpose"] == "production":
                 if record.get("spawn_failure"):
                     return result("held", "spawn-failure-held")
@@ -850,9 +847,15 @@ def cleanup(
                 return result("settled", "finite-worker-exit-observed")
             root = Path(record["runtime_root"])
             _plain(root, directory=True, owned=False)
-            if root.resolve(strict=True) != root or path_identity(root) != (
-                record["runtime_device"], record["runtime_inode"],
-            ):
+            if bootstrap:
+                from ._daemon_instance_bootstrap import runtime_identity_matches
+
+                runtime_matches = runtime_identity_matches(root, record)
+            else:
+                runtime_matches = path_identity(root) == (
+                    record["runtime_device"], record["runtime_inode"],
+                )
+            if root.resolve(strict=True) != root or not runtime_matches:
                 return result("held", "runtime-root-changed")
             count = int(record["artifact_count"])
             if not 0 <= count <= 64:
@@ -895,19 +898,8 @@ def cleanup(
                     ):
                         return result("held", "descendant-settlement-unconfirmed")
                     _remaining(deadline)
-                if record.get("tree_settled") != "1":
-                    try:
-                        proof = _read(witness)
-                    except (OSError, ValueError):
-                        return result("held", "descendant-settlement-unconfirmed")
-                    if proof.get("tree_settled") != "1" or any(
-                        proof.get(key) != record[key] for key in (
-                            "pid", "birth", "supervisor_pid", "supervisor_birth",
-                        )
-                    ):
-                        return result("held", "descendant-settlement-unconfirmed")
-                    record["tree_settled"] = "1"
-                    _write(path, record)
+                if not confirm_tree_settled(sys.modules[__name__], path, record, deadline):
+                    return result("held", "descendant-settlement-unconfirmed")
                 state = identity_state(int(record["pid"]), record["birth"])
                 if state != "dead":
                     return result("held", "process-" + state)
@@ -923,7 +915,7 @@ def cleanup(
                 _remaining(deadline)
             _remaining(deadline)
             record["state"] = "cleaning"
-            _write(path, record)
+            _write(path, record, deadline=deadline)
             for artifact in artifacts:
                 _remaining(deadline)
                 _plain(artifact)
@@ -976,11 +968,17 @@ def _read_cursor(root: Path, runtime_root: str | os.PathLike[str] | None = None)
 
 
 def _write_cursor(
-    root: Path, key: str, runtime_root: str | os.PathLike[str] | None = None,
+    root: Path, key: str, runtime_root: str | os.PathLike[str] | None = None, *,
+    deadline: float | None = None,
 ) -> None:
+    # The cursor records progress already made, so publish it even after the
+    # reconciliation deadline, but never spend sharing retries past it.
+    options = {} if deadline is None else {
+        "remaining": lambda: max(0.0, deadline - _monotonic_clock()),
+    }
     write_cursor(
         _cursor_path(root, runtime_root), key, plain=_plain, header=_CURSOR_HEADER,
-        open_private=open_private,
+        open_private=open_private, **options,
     )
 
 
@@ -989,8 +987,6 @@ def reconcile(
     _caller_pid: int | None = None, terminate: bool = False,
     runtime_root: str | os.PathLike[str] | None = None,
 ) -> list[InstanceCleanupResult]:
-    from ._daemon_instance_reconcile import reconcile as collect
-
     return collect(
         sys.modules[__name__], root, limit, max_seconds,
         _caller_pid=_caller_pid, terminate=terminate, runtime_root=runtime_root,

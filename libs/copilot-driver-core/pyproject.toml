@@ -8,7 +8,7 @@ version = "0.1.0-dev1"
 description = "Independent Copilot execution core and reattachable Session Host"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "agent-procutil",
     "agent-repository-policy",
@@ -23,6 +23,11 @@ sdk = [
 ]
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/agent_remote_driver/**/*.mjs" },
+    { file = "src/agent_remote_driver/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [tool.uv.sources]

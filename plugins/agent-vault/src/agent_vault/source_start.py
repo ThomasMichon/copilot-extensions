@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 
 from agent_procutil._daemon_instance_identity import runtime_slot_paths
+from agent_procutil._short_runtime_slot import is_short_runtime_name
 
 from . import config, configuration
 
@@ -46,8 +47,13 @@ def require_selected_slot() -> None:
     runtime = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = runtime
     spec.loader.exec_module(runtime)
-    complete = getattr(runtime, "is_complete", None)
-    if not callable(complete) or not complete(root, generation):
+    if is_short_runtime_name(slot.name):
+        complete = getattr(runtime, "_complete_at", None)
+        target = slot
+    else:
+        complete = getattr(runtime, "is_complete", None)
+        target = root
+    if not callable(complete) or not complete(target, generation):
         raise ValueError("application startup requires canonical complete construction")
 
 
@@ -58,10 +64,20 @@ def command(args: argparse.Namespace) -> int:
             return 0
         from .service_generation import ensure_selected
 
-        if not configuration.runtime_enabled():
-            print("Agent Vault is inactive; runtime activation requires enabled=true.", file=sys.stderr)
-            return 2
-        if not ensure_selected():
+        try:
+            enabled = configuration.runtime_activation()
+        except configuration.ActivationUnresolved as error:
+            print(
+                f"Error: Agent Vault configuration could not be resolved: {error}",
+                file=sys.stderr,
+            )
+            return 3
+        if not enabled:
+            # The documented contract: the runtime stays inactive until
+            # configuration opts in, so activation succeeds and starts nothing.
+            print("Agent Vault stays inactive: configuration does not opt in (enabled=false).")
+            return 0
+        if not ensure_selected(timeout=300.0):
             print("Error: selected Vault generation is not ready for credential work.", file=sys.stderr)
             return 1
         require_selected_slot()

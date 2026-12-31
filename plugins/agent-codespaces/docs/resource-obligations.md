@@ -121,3 +121,29 @@ an unjournaled legacy entry is absent or already released; a failed read cannot.
 Unknown owner resolution, shared release or settlement retains local custody and
 reports failure, rather than silently dropping the record or settling a newer
 borrower's obligation. Tokenless standalone claims preserve local-only release.
+
+### Fencing-token mismatch (same holder, diverged token)
+
+Every `lease renew` rotates the shared L2 fencing token. Both
+`lease.mirror_disposition()` and `lease.heartbeat()` write the rotated token
+back to `leases.json` from unpruned records (only when the local token still
+matches the token that was renewed). If a local claim and shared lease still
+disagree on their fencing token — for example after an older runtime's
+unpersisted renewal or a crash between renewal and local writeback —
+`claim_return._release_claim()` keeps the fencing check intact, retains the
+local claim, and classifies the mismatch without exposing raw token values:
+
+1. **Do not force-delete, force-release, or hand-edit fencing tokens.** Matching
+   holder and `lease_id` names do not override fencing-token authority.
+2. **Inspect read-only:** run `agent-worktrees lease inspect codespace <name>`
+   and `agent-codespaces list --json`, and read `leases.json` directly without
+   modifying it (avoid `agent-codespaces leases`, which prunes expired local
+   claims that lack pending return progress), to confirm whether the shared
+   lease is held by the same holder (and whether it is live or expired) or has
+   moved to another owner.
+3. **Verify remote liveness and preserve work:** check bridge/session status and
+   uncommitted or unpushed repository work inside `<name>` before shutting down
+   or tearing down any connection.
+4. **Escalate to the explicit owner:** if authority cannot be re-established
+   through normal lease renewal or owner-confirmed handoff, keep the CodeSpace
+   and local claim retained and ask the operator/owner for explicit direction.

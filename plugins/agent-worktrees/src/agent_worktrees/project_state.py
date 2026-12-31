@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -162,7 +163,7 @@ def existing_adoption_state(project: str, remote: str) -> Path | None:
     return identity.state_root
 
 
-def _receipt(identity: RepositoryIdentity) -> dict:
+def _receipt(identity: RepositoryIdentity) -> dict[str, str | int]:
     return {
         "schema": IDENTITY_SCHEMA,
         "version": IDENTITY_VERSION,
@@ -212,7 +213,7 @@ def _validate_receipt(
 
 def _publish_receipt(temporary: Path, receipt_path: Path) -> bool:
     """Atomically publish complete receipt bytes without replacing an owner."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
 
         move_file = ctypes.WinDLL(
@@ -295,7 +296,10 @@ def ensure_project_state(project: str) -> Path:
 
 
 def project_state_root(project: str, legacy_root: Path) -> Path:
-    """Return exact legacy state or one validated cell-local project root."""
+    """Return the active app, cell or legacy project namespace."""
+    from .app_footprint import current
+    if (app := current()) is not None:
+        return app.project(project)
     if not namespaced():
         return legacy_root
     return _cell_state_root(project)

@@ -43,6 +43,11 @@ def _freeze_request(payload: dict[str, Any] | None) -> dict[str, Any] | None:
     for key, value in payload.items():
         if type(key) is not str or len(key) > 64:
             raise LocalClientError("bounded scalar local request required")
+        if key == "exclude_authors" and type(value) is list:
+            if len(value) > 64 or any(type(item) is not str or len(item) > 128 for item in value):
+                raise LocalClientError("bounded scalar local request required")
+            result[key] = list(value)
+            continue
         if type(value) is str:
             valid = len(value) <= 512
         elif type(value) is int:
@@ -179,6 +184,8 @@ class AsyncBoundRepositoryClient:
         assert operation is not None and payload is not None and selected.binding is not None
         if operation == "next-actions" and not selected.reviewer_actions:
             raise LocalClientError("selected local reviewer-action profile unsupported")
+        if "exclude_authors" in payload and not selected.author_exclusions:
+            raise LocalClientError("selected local author-exclusions profile unsupported")
         value = await self._http("POST", operation, selected._envelope(payload))
         result = value.get("result")
         if value.get("repository_key") != selected.binding["repository_key"] or not isinstance(result, dict):

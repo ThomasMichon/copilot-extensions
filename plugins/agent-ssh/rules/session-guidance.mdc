@@ -1,0 +1,6 @@
+---
+description: 'Find SSH profiles and transports'
+alwaysApply: true
+---
+
+Prefer `agent-ssh` on PATH for mesh aliases and profiles. Read `agent-ssh session-snapshot --json` with `AGENT_SSH_NO_SELFPROVISION=1` scoped to the command. Local evidence is not connectivity; unavailable is not an empty mesh. Use `doctor` for diagnosis.

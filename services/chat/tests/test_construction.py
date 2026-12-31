@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import os
 from pathlib import Path
@@ -26,9 +26,9 @@ def test_construction_floor_refuses_before_resource_loading(monkeypatch: pytest.
     def refuse() -> NoReturn:
         pytest.fail("unsupported bootstrap must not load or inspect construction resources")
 
-    monkeypatch.setattr(construction, "installed_catalog", refuse)
-    with pytest.raises(ClientError) as caught:
-        construction._engine()
+    monkeypatch.setattr(construction, "_construction_catalog", refuse)
+    with pytest.raises(ClientError) as caught, construction._construction(installer=True):
+        pytest.fail("unsupported construction was entered")
     assert caught.value.code == "construction_python_unavailable"
 
 
@@ -39,13 +39,11 @@ def test_construction_floor_refuses_before_resource_loading(monkeypatch: pytest.
 ])
 def test_occupied_import_scope_is_not_replaced(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.setattr(construction.sys, "version_info", (3, 11))
-    monkeypatch.setattr(construction, "installed_catalog", lambda: {})
-    monkeypatch.setattr(construction, "_ENGINE", None)
     foreign = ModuleType(name)
     monkeypatch.setitem(sys.modules, name, foreign)
     before = dict(sys.modules)
-    with pytest.raises(ClientError) as caught:
-        construction._engine()
+    with pytest.raises(ClientError) as caught, construction._construction(installer=True):
+        pytest.fail("foreign construction was entered")
     assert caught.value.code == "construction_import_conflict"
     assert dict(sys.modules) == before
 
@@ -63,7 +61,8 @@ def test_client_policy_delegates_one_canonical_candidate(
         calls.append("settled")
 
     monkeypatch.setattr(
-        construction, "_engine", lambda: SimpleNamespace(numbered_candidate=numbered_candidate),
+        construction, "_construction",
+        lambda **_: nullcontext(SimpleNamespace(engine=SimpleNamespace(numbered_candidate=numbered_candidate))),
     )
     arguments: CandidateArguments = {
         "project": tmp_path / "project", "uv": tmp_path / "uv", "python": tmp_path / "python",
@@ -91,7 +90,7 @@ def test_client_policy_delegates_one_canonical_candidate(
         assert calls[-1] == "settled" and not root.exists()
 
 
-def installed_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, bytes]:
+def installed_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, bytes, SimpleNamespace]:
     slot = tmp_path / "versions" / "1.2.3"
     package = slot / "site" / "agent_chat_service"
     package.mkdir(parents=True)
@@ -103,12 +102,17 @@ def installed_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
             name: hashlib.sha256(value).hexdigest() for name in construction._BOOTSTRAP
         },
     }
-    monkeypatch.setattr(construction, "installed_catalog", lambda: catalog)
-    return slot, value
+    held = SimpleNamespace(
+        catalog=catalog, sources=dict.fromkeys(construction._BOOTSTRAP, value),
+        runtime=construction.importlib.import_module("agent_chat_service._versioned_runtime"),
+        launcher=construction.importlib.import_module("agent_chat_service.runtime_launcher"),
+    )
+    monkeypatch.setattr(construction, "_construction", lambda: nullcontext(held))
+    return slot, value, held
 
 
 def test_completed_slot_cannot_prepare_bootstrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    slot, _ = installed_slot(tmp_path, monkeypatch)
+    slot, _, held = installed_slot(tmp_path, monkeypatch)
     marker = slot / "completion"
     marker.touch()
     claimed_slot = slot / ".." / slot.name
@@ -118,7 +122,7 @@ def test_completed_slot_cannot_prepare_bootstrap(tmp_path: Path, monkeypatch: py
         claimed_slot = slot
     runtime: Any = ModuleType("agent_chat_service._versioned_runtime")
     runtime.marker_path = lambda root, version: marker
-    monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
+    held.runtime = runtime
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     for rejected_slot in (str(foreign), "relative", None):
@@ -135,7 +139,7 @@ def test_completed_slot_cannot_prepare_bootstrap(tmp_path: Path, monkeypatch: py
 def test_installed_health_refuses_bootstrap_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str,
 ) -> None:
-    slot, value = installed_slot(tmp_path, monkeypatch)
+    slot, value, held = installed_slot(tmp_path, monkeypatch)
     if os.name == "nt":
         monkeypatch.setattr(construction.sys, "prefix", "\\\\?\\" + str(slot))
     bootstrap = slot / ".runtime-bootstrap"
@@ -164,8 +168,7 @@ def test_installed_health_refuses_bootstrap_drift(
         modules[name] = module
     construction.validate_client()
     construction.validate_service()
-    runtime = construction.importlib.import_module("agent_chat_service._versioned_runtime")
-    runtime.mark_complete(slot.parent.parent, slot.name, payload_hash="synthetic-inputs")
+    held.runtime.mark_complete(slot.parent.parent, slot.name, payload_hash="synthetic-inputs")
     construction.validate_client()
     construction.validate_service()
     generation = bootstrap / "runtime-generation"

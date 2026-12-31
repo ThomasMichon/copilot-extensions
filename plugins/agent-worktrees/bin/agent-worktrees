@@ -34,8 +34,12 @@ done
 _awroot="$HOME/.agent-worktrees"
 _aw_exec_resolved() {
   AW_PY=""
+  AW_FENCED=""
   [ -f "$_awroot/bin/resolve-runtime.sh" ] || return 1
   . "$_awroot/bin/resolve-runtime.sh"
+  # A migration copy-window fence outlasted the resolver's wait: an empty AW_PY
+  # here is not a missing install, so never provision or fall back to PATH python.
+  [ -z "${AW_FENCED:-}" ] || exit 75
   [ -n "$AW_PY" ] || return 1
   _aw_cache_root="$_awroot"
   case "$AW_PY" in
@@ -59,10 +63,10 @@ sys.stdout.buffer.write("\n".join(arguments).encode("utf-8"))
   case "$_aw_selected_cache" in
     '-X
 pycache_prefix='*)
-      exec "$AW_PY" -X "${_aw_selected_cache#*
+      exec "$AW_PY" -I -X utf8 -X "${_aw_selected_cache#*
 }" -m agent_worktrees "$@" ;;
   esac
-  exec "$AW_PY" -B -m agent_worktrees "$@"
+  exec "$AW_PY" -I -X utf8 -B -m agent_worktrees "$@"
 }
 _aw_exec_resolved "$@"
 if [ -n "${AGENT_WORKTREES_INTERNAL_REQUIRE_RUNTIME:-}" ]; then exit 127; fi
@@ -79,11 +83,27 @@ fi
 # launcher install. Announce (human line + machine-readable ::agent-provisioning::
 # so a caller can extend its timeout), lock-serialize, fail-fast. Opt out with
 # AGENT_WORKTREES_NO_SELFPROVISION=1 (then falls through to a PATH python).
-if [ -z "${AGENT_WORKTREES_NO_SELFPROVISION:-}" ]; then
-  mkdir -p "$_awroot" 2>/dev/null || true
-  _awstatus="$_awroot/.provision-status"
-  _awinstall="$(cat "$_awroot/payload-dir" 2>/dev/null)/scripts/install.sh"
-  [ -f "$_awinstall" ] || _awinstall="$(ls "$HOME"/.copilot/installed-plugins/*/agent-worktrees/scripts/install.sh 2>/dev/null | head -n1)"
+_aw_select_installer() {
+  # A recorded snapshot pointer is the host's explicit selection: use it or
+  # fail closed (parity with agent-worktrees.ps1), never fall back past it.
+  if [ -e "$_awroot/payload-dir" ]; then
+    _awsnap="$(cat "$_awroot/payload-dir" 2>/dev/null | tr -d '\r\n')"
+    if [ -z "$_awsnap" ]; then
+      printf '%s\n' "[agent-worktrees] selected snapshot is unreadable; run explicit bootstrap or '<repo> update'." >&2
+      exit 126
+    fi
+    _awinstall="$_awsnap/scripts/install.sh"
+    if [ ! -f "$_awinstall" ]; then
+      printf '%s\n' "[agent-worktrees] selected snapshot installer is unavailable; run explicit bootstrap or '<repo> update'." >&2
+      exit 126
+    fi
+    return 0
+  fi
+  if [ -n "$_awsnap" ]; then
+    printf '%s\n' "[agent-worktrees] selected snapshot changed while waiting; retry." >&2
+    exit 126
+  fi
+  _awinstall="$(ls "$HOME"/.copilot/installed-plugins/*/agent-worktrees/scripts/install.sh 2>/dev/null | head -n1)"
   # A `copilot plugin install <repo>:<path>` direct (non-marketplace) install
   # has no nested `agent-worktrees/` segment: it lands at
   # `installed-plugins/_direct/<owner>--<repo>--<subpath-with-dashes>/`, which
@@ -93,38 +113,48 @@ if [ -z "${AGENT_WORKTREES_NO_SELFPROVISION:-}" ]; then
   # the substring anywhere, so an unrelated direct-installed plugin whose
   # name merely contains "agent-worktrees" elsewhere can never be selected.
   [ -f "$_awinstall" ] || _awinstall="$(ls "$HOME"/.copilot/installed-plugins/_direct/*-agent-worktrees/scripts/install.sh 2>/dev/null | head -n1)"
-  if [ -f "$_awinstall" ]; then
-    printf '%s\n' "[agent-worktrees] runtime not provisioned -- provisioning on first use (may take ~30-120s: acquires uv + builds a venv). Do not kill; extend your timeout." >&2
-    printf '::agent-provisioning:: plugin=agent-worktrees eta_seconds=120 reason=first-use status=%s\n' "$_awstatus" >&2
-    # Serialize concurrent first calls where flock is available (POSIX boxes);
-    # on git-sh/Windows (no flock) provisioning is idempotent enough to race.
-    if command -v flock >/dev/null 2>&1; then
-      # `exec 9>file 2>/dev/null` with no command is a BARE exec: every
-      # listed redirection (including `2>/dev/null`) becomes permanent for
-      # the rest of this shell, silently nulling all subsequent stderr --
-      # every provisioning/failure message below this point, every time
-      # `flock` is available. Scoping the redirection to a `{ ...; }` group
-      # restores stderr once the group ends while fd 9 (needed by `flock 9`
-      # right after) stays open, same as a bare exec.
-      { exec 9>"$_awroot/.provision.lock"; } 2>/dev/null || true
-      flock 9 2>/dev/null || true
-      # Re-resolve after acquiring the lock: another process may have finished.
-      _aw_exec_resolved "$@"
-    fi
-    printf 'provisioning %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$_awstatus" 2>/dev/null || true
-    # install.sh is bash (self-staging); run it under bash, not this sh.
-    bash "$_awinstall" provision >&2
-    _awrc=$?
-    if [ "$_awrc" -eq 0 ]; then
-      printf 'ready %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$_awstatus" 2>/dev/null || true
-      _aw_exec_resolved "$@"
-      _awrc=1
-      printf '%s\n' "[agent-worktrees] provisioning reported success but no marker-resolved runtime is available." >&2
-    else
-      printf '%s\n' "[agent-worktrees] provisioning FAILED (rc=$_awrc). See the log above; retry, or run: bash \"$_awinstall\" provision" >&2
-    fi
-    printf 'failed rc=%s %s\n' "$_awrc" "$(date -u +%FT%TZ 2>/dev/null)" > "$_awstatus" 2>/dev/null || true
-    exit "${_awrc:-1}"
+  if [ ! -f "$_awinstall" ]; then
+    printf '%s\n' "[agent-worktrees] runtime not provisioned and no installed plugin installer was found; run explicit bootstrap or '<repo> update'." >&2
+    exit 127
   fi
+}
+if [ -z "${AGENT_WORKTREES_NO_SELFPROVISION:-}" ]; then
+  mkdir -p "$_awroot" 2>/dev/null || true
+  _awstatus="$_awroot/.provision-status"
+  _awsnap=""
+  _aw_select_installer
+  printf '%s\n' "[agent-worktrees] runtime not provisioned -- provisioning on first use (may take ~30-120s: acquires uv + builds a venv). Do not kill; extend your timeout." >&2
+  printf '::agent-provisioning:: plugin=agent-worktrees eta_seconds=120 reason=first-use status=%s\n' "$_awstatus" >&2
+  # Serialize concurrent first calls where flock is available (POSIX boxes);
+  # on git-sh/Windows (no flock) provisioning is idempotent enough to race.
+  if command -v flock >/dev/null 2>&1; then
+    # `exec 9>file 2>/dev/null` with no command is a BARE exec: every
+    # listed redirection (including `2>/dev/null`) becomes permanent for
+    # the rest of this shell, silently nulling all subsequent stderr --
+    # every provisioning/failure message below this point, every time
+    # `flock` is available. Scoping the redirection to a `{ ...; }` group
+    # restores stderr once the group ends while fd 9 (needed by `flock 9`
+    # right after) stays open, same as a bare exec.
+    { exec 9>"$_awroot/.provision.lock"; } 2>/dev/null || true
+    flock 9 2>/dev/null || true
+    # Re-resolve after acquiring the lock: another process may have finished,
+    # or changed the selected snapshot while this one waited.
+    _aw_exec_resolved "$@"
+    _aw_select_installer
+  fi
+  printf 'provisioning %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$_awstatus" 2>/dev/null || true
+  # install.sh is bash (self-staging); run it under bash, not this sh.
+  bash "$_awinstall" provision >&2
+  _awrc=$?
+  if [ "$_awrc" -eq 0 ]; then
+    printf 'ready %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$_awstatus" 2>/dev/null || true
+    _aw_exec_resolved "$@"
+    _awrc=1
+    printf '%s\n' "[agent-worktrees] provisioning reported success but no marker-resolved runtime is available." >&2
+  else
+    printf '%s\n' "[agent-worktrees] provisioning FAILED (rc=$_awrc). See the log above; retry, or run: bash \"$_awinstall\" provision" >&2
+  fi
+  printf 'failed rc=%s %s\n' "$_awrc" "$(date -u +%FT%TZ 2>/dev/null)" > "$_awstatus" 2>/dev/null || true
+  exit "${_awrc:-1}"
 fi
 exec python -m agent_worktrees "$@"  # runtime-resolution: allow -- confined-host last resort when self-provisioning is opted out (AGENT_WORKTREES_NO_SELFPROVISION); marker/slot resolution + self-provision are tried first above

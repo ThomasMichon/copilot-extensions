@@ -7,8 +7,10 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from .coordinator_auth import _make_control_auth
+from .control_authority import as_control_authority
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .events import EventBus
+from .legacy_waiter_preview import OWNER_PATTERN, OriginalWaiterClaim, preview
 from .queue import TaskQueue
 from .queue_records import TaskError
 
@@ -16,6 +18,7 @@ RECOVERY_CONTRACT = {
     "protocol": "task_recovery/v1",
     "operations": [
         "detach_agent", "reset_proposed", "reset_queued", "reconcile_wake", "settle_wake",
+        "legacy_waiter_preview",
     ],
 }
 
@@ -40,8 +43,15 @@ class ReconcileWakeBody(BaseModel):
     settle_native_send: bool = Field(default=False, strict=True)
 
 
+class LegacyWaiterPreviewBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    owner_ref: str = Field(strict=True, min_length=1, max_length=386, pattern=OWNER_PATTERN)
+    original: OriginalWaiterClaim | None = None
+
+
 def register_task_recovery_routes(
-    app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: str | None,
+    app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: ControlTokenLike,
 ) -> None:
     control = _make_control_auth(
         control_token, lambda kind, detail: bus.publish({"type": kind, **detail}),
@@ -57,7 +67,7 @@ def register_task_recovery_routes(
             return {
                 **queue.task_diagnostics(task_id),
                 "authority": {
-                    "recovery_control_configured": bool(control_token),
+                    "recovery_control_configured": as_control_authority(control_token).configured,
                     "required": "coordinator control authority",
                 },
             }
@@ -87,3 +97,14 @@ def register_task_recovery_routes(
         if not result["replayed"]:
             bus.publish({"type": "task.wake_reconciled", **result})
         return result
+
+    @app.post(
+        "/tasks/{task_id}/legacy-waiter-preview/{generation}", dependencies=[Depends(control)],
+    )
+    def legacy_waiter_preview(
+        task_id: str, generation: int, body: LegacyWaiterPreviewBody,
+    ) -> dict[str, Any]:
+        try:
+            return preview(queue, task_id, generation, body.owner_ref, body.original)
+        except TaskError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc

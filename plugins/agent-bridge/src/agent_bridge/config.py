@@ -15,6 +15,12 @@ from pydantic import ValidationError
 
 from .install_paths import effective_config_dir, legacy_install_dir, normalized_path
 from .models import RepoBridgeConfig, ServiceConfig
+from .acp_defaults import (
+    ACP_DEFAULTS_FILENAME as ACP_DEFAULTS_FILENAME,
+    find_repo_root as find_repo_root,
+    load_acp_defaults as load_acp_defaults,
+    load_acp_defaults_file as _load_acp_defaults_file,
+)
 from .config_write import atomic_write_config, config_file_lock
 
 log = logging.getLogger("agent-bridge")
@@ -173,6 +179,10 @@ def load_config(*, strict: bool = False) -> ServiceConfig:
                 raise ValueError(
                     "Invalid session_modes configuration; refusing preference fallback"
                 ) from exc
+            if isinstance(data, dict) and "acp_defaults" in data:
+                raise ValueError(
+                    "Invalid acp_defaults configuration; refusing preference fallback"
+                ) from exc
             if isinstance(exc, ValidationError) and any(
                 error["loc"] and str(error["loc"][0]).startswith("remote_acp")
                 for error in exc.errors()
@@ -193,6 +203,12 @@ def load_config(*, strict: bool = False) -> ServiceConfig:
             if isinstance(data, dict) and any(str(key).startswith("remote_acp") for key in data):
                 raise ValueError(
                     "Invalid remote ACP configuration; refusing configuration fallback",
+                ) from None
+            if isinstance(data, dict) and (
+                "federation" in data or "federated_endpoint" in data or "hub" in data
+            ):
+                raise ValueError(
+                    "Invalid federation configuration; refusing configuration fallback",
                 ) from None
             if (
                 not isinstance(data, dict)
@@ -436,7 +452,6 @@ def _state_root_machines_yaml(repo: Path) -> str | None:
         kroot / "machines.yaml",
         kroot / ".agent-worktrees" / "machines.yaml",  # marketplace-isolation: allow registry
         kroot / "config" / "machines.yaml",
-        kroot / ".github" / "machines.yaml",
     ]:
         if candidate.is_file():
             return str(candidate)
@@ -536,7 +551,6 @@ def adopt_topology(
             repo / "machines.yaml",
             repo / ".agent-worktrees" / "machines.yaml",  # marketplace-isolation: allow registry
             repo / "config" / "machines.yaml",
-            repo / ".github" / "machines.yaml",
         ]:
             if candidate.is_file():
                 machines_yaml = str(candidate)
@@ -610,7 +624,12 @@ def validate_config() -> list[str]:
 
     for name, profile in cfg.topologies.items():
         if profile.machines_yaml and not Path(profile.machines_yaml).expanduser().is_file():
-            issues.append(f"topologies.{name}.machines_yaml: file not found: {profile.machines_yaml}")
+            from .topology import retired_machines_yaml_hint
+
+            issues.append(
+                f"topologies.{name}.machines_yaml: file not found: {profile.machines_yaml}"
+                f"{retired_machines_yaml_hint(profile.machines_yaml, name)}"
+            )
         if profile.agents_config and not Path(profile.agents_config).expanduser().is_file():
             issues.append(f"topologies.{name}.agents_config: file not found: {profile.agents_config}")
         if not profile.machines_yaml and not profile.agents_config:
@@ -619,5 +638,12 @@ def validate_config() -> list[str]:
     db_path = Path(cfg.db_path).expanduser()
     if not db_path.parent.is_dir():
         issues.append(f"db_path parent directory does not exist: {db_path.parent}")
+
+    acp_defaults_path = config_dir() / ACP_DEFAULTS_FILENAME
+    if acp_defaults_path.is_file():
+        try:
+            _load_acp_defaults_file(acp_defaults_path)
+        except Exception as exc:
+            issues.append(f"{ACP_DEFAULTS_FILENAME}: invalid ACP defaults: {exc}")
 
     return issues

@@ -3,6 +3,10 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/fleet_contracts/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -11,7 +15,7 @@ version = "0.1.0-dev1"
 description = "Strict, bounded portable machine-fleet driver and service-routing contracts"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = []
 
 [tool.setuptools.packages.find]

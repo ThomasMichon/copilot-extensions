@@ -14,6 +14,9 @@ from typing import Any, cast
 
 import httpx
 
+# The placement audit is optional diagnostics; never let it hold the cycle for a full request timeout.
+PLACEMENT_DECISION_TIMEOUT_SECONDS = 2.0
+
 
 def require_session_origin_support(contract: dict[str, Any], requested: str | None = None) -> None:
     from .client_errors import DispatchError
@@ -79,6 +82,7 @@ class SpawnReservationClientMixin:
         driver: str | None = None, allocation_project: str | None = None,
         worktree_path: str | None = None,
         creation_nonce: str | None = None,
+        pool_creation_nonce: str | None = None,
         worktree_writer_requirement: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
@@ -105,6 +109,7 @@ class SpawnReservationClientMixin:
                 "allocation_project": allocation_project, "worktree_path": worktree_path,
                 **({"execution_machine": execution_machine} if execution_machine is not None else {}),
                 **({"creation_nonce": creation_nonce} if creation_nonce is not None else {}),
+                **({"pool_creation_nonce": pool_creation_nonce} if pool_creation_nonce is not None else {}),
                 **({"worktree_writer_requirement": worktree_writer_requirement}
                    if worktree_writer_requirement is not None else {}),
             },
@@ -313,3 +318,10 @@ class SpawnReservationClientMixin:
 
     def get_reservation(self, key: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._unwrap(self._http.get(f"/spawn-reservations/{key}")))
+
+    def record_placement_decision(self, key: str, decision: dict[str, Any]) -> dict[str, Any]:
+        """Append a fleet placement decision to the reservation's task events."""
+        return cast("dict[str, Any]", self._unwrap(self._http.post(
+            f"/spawn-reservations/{key}/placement-decision", json=decision,
+            timeout=PLACEMENT_DECISION_TIMEOUT_SECONDS,
+        )))

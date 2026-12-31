@@ -54,6 +54,10 @@ class ServiceConfig:
 
     @classmethod
     def from_dict(cls, value: Document) -> ServiceConfig:
+        if isinstance(value, dict) and value.get("schema") == "agent-ssh.native-receiver":
+            from .native_receiver import NativeReceiverConfig
+
+            return NativeReceiverConfig.from_dict(value)
         value = decode(canonical(value))
         record(value, "agent-ssh.service", {
             "revision", "data_dir", "fleet", "gateway", "slot", "controller",
@@ -115,8 +119,8 @@ class ServiceConfig:
                   and decision["controller"] == value["controller"], "controller-mismatch")
             if "relay" in value and decision["state"] == "configured":
                 check(not decision["host_path"], "native-relay-host-mediation-unsupported")
-                check(decision["effective_inbound"] and decision["effective_outbound"],
-                      "native-relay-requires-bidirectional-policy")
+                check(decision["effective_inbound"] or decision["effective_outbound"],
+                      "native-relay-requires-directional-policy")
             port = row["reverse_port"]
             if port is not None:
                 integer(port, "SSH reverse port", minimum=1, maximum=65535)

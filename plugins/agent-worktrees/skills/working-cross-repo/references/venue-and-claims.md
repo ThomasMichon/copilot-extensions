@@ -18,9 +18,9 @@ interop.
 
 ## A cross-repo PR you open is an obligation on your worktree — journal it
 
-When you open a PR in *another* repo via `<agent-worktrees catalog argv[0]>
+When you open a PR in *another* repo via `agent-worktrees
 create-pr --repo <foreign> --from-branch <branch>` (a branch already pushed
-there by some other process) or `<agent-pull-requests catalog argv[0]>
+there by some other process) or `agent-pull-requests
 create --repo <foreign> --head <branch>`, it is auto-journaled onto the
 CALLING worktree's own ledger — no manual step needed; `finalize` already
 knows that cross-repo work is still open.
@@ -31,7 +31,7 @@ Record it as a claim yourself so the gate keeps you accountable, then settle
 it when the PR merges:
 
 ```
-aw='<agent-worktrees catalog argv[0]>'
+aw='agent-worktrees'
 "$aw" claims add pr <pr-url> --owner-ref "$("$aw" get owner-ref)"
 # when it merges/closes:
 "$aw" claims settle <pr-url>     # (sweep spares pr-kind — manual)

@@ -25,6 +25,7 @@ def _held(message: str) -> AcquisitionRefused:
 
 async def resume(
     request: Any, worktree_id: str, mode: str, *, metadata_only: bool = False,
+    expected_native: str | None = None, project: str | None = None,
 ) -> JSONResponse | None:
     """Recover discovered keyed metadata before the generic native-import path."""
     from . import retained_metadata_recovery as metadata
@@ -42,6 +43,11 @@ async def resume(
         "AND json_extract(worktree_json,'$.id')=?",
         (worktree_id,),
     )
+    if project is not None:
+        rows = [
+            row for row in rows
+            if _binding(dict(row))[0].project == project
+        ]
     if not rows:
         return None
     if len(rows) != 1:
@@ -59,16 +65,28 @@ async def resume(
                 and native_for(original, session.session_id) == session.acp_session_id
             ):
                 return None
+    if expected_native is not None and expected_native != original["native_session_id"]:
+        raise _held("The selected conversation does not match the retained native owner")
     if mode != "acp":
         raise _held("Missing keyed metadata requires its original ACP recovery owner")
     resolver = request.app.state.resolver
-    owner, entry = await getattr(worktrees, "_find_cached_worktree_entry")(
-        worktree_id, resolver, cache=worktrees.cache_for_app(request.app),
-    )
     scope, _writer = _binding(original)
-    config = resolver.agents.get(owner)
+    if project is not None:
+        cache = worktrees.cache_for_app(request.app).get_all()
+        matched = [
+            (candidate_owner, candidate_entry)
+            for candidate_owner, entries in cache.items()
+            if getattr(resolver.agents.get(candidate_owner), "project", None) == project
+            for candidate_entry in entries if candidate_entry.id == worktree_id
+        ]
+        owner, entry = matched[0] if len(matched) == 1 else (None, None)
+    else:
+        owner, entry = await getattr(worktrees, "_find_cached_worktree_entry")(
+            worktree_id, resolver, cache=worktrees.cache_for_app(request.app),
+        )
+    config = resolver.agents.get(owner) if owner is not None else None
     if (
-        entry is None or config is None or entry.path != scope.worktree_path
+        owner is None or entry is None or config is None or entry.path != scope.worktree_path
         or config.project != scope.project or transport_identity(resolver, owner) != ("local", None)
     ):
         raise _held("The discovered workspace does not match its original keyed owner")
@@ -82,6 +100,8 @@ async def resume(
         if refreshed is None:
             raise _held("The original keyed journal disappeared during ordinary resume")
         original = refreshed
+        if expected_native is not None and expected_native != original["native_session_id"]:
+            raise _held("The retained native owner changed before recovery")
 
         async def observe_head() -> dict[str, Any]:
             async with retained(db, original):
@@ -96,6 +116,7 @@ async def resume(
             if (
                 head.get("tracked") is not True or head.get("state") != "active"
                 or head.get("head_session") != original["native_session_id"]
+                or expected_native is not None and head.get("head_session") != expected_native
                 or head.get("pending_handoffs") or type(head.get("head_revision")) is not int
             ):
                 raise _held("Ordinary resume requires the unchanged authoritative native head")

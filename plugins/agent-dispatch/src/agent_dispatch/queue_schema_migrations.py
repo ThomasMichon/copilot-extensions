@@ -53,6 +53,23 @@ def run_queue_schema_migrations(
             # this exact column after our PRAGMA snapshot.
             if "duplicate column name" not in str(exc).lower():
                 raise
+    # Every entry into ``suspended`` starts a new suspension, whichever path
+    # performed it, so a supervisor's dormant-grace window can restart on an
+    # unobserved resume -> re-suspend without a generation change.
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS tasks_suspended_at_marker"
+        " AFTER UPDATE OF status ON tasks"
+        " WHEN NEW.status = 'suspended' AND OLD.status IS NOT 'suspended'"
+        " BEGIN UPDATE tasks SET suspended_at = NEW.updated_at WHERE id = NEW.id; END"
+    )
+    # An owner re-suspending an already-suspended task rewrites its monitor
+    # columns in place; that is also a new suspension.
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS tasks_resuspended_at_marker"
+        " AFTER UPDATE OF monitor_kind, monitor_not_before ON tasks"
+        " WHEN NEW.status = 'suspended' AND OLD.status = 'suspended'"
+        " BEGIN UPDATE tasks SET suspended_at = NEW.updated_at WHERE id = NEW.id; END"
+    )
     # Canonicalize legacy lane spellings before the repo-scoped unique
     # dedup index is installed. The previous global dedup index already
     # prevented active duplicate keys, so normalization cannot expose an
@@ -92,6 +109,19 @@ def run_queue_schema_migrations(
                      "WHERE status='queued' AND kind='finite'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_repo ON tasks(repo)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_category_created ON tasks(category, created_at)")
+    # Newest-first and oldest-first task listing / claim scans avoid full-table
+    # scans and temp B-tree sorts on historical abandoned/completed rows.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_status_created_at ON tasks(status, created_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_repo_created_at ON tasks(repo, created_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_repo_status_created_at"
+        " ON tasks(repo, status, created_at DESC)"
+    )
     # Sentinel-backfill rows created before ``repo`` became required so a
     # legacy task never leaks into a real repo's default-scoped views.
     # Idempotent: after the first run there are no NULL-repo rows (create
@@ -277,6 +307,7 @@ def run_queue_schema_migrations(
     run_waiter_columns = {r["name"] for r in conn.execute("PRAGMA table_info(run_waiters)")}
     for name, declaration in (
         ("kind", "TEXT NOT NULL DEFAULT 'process'"),
+        ("release_exclusive", "INTEGER NOT NULL DEFAULT 0"),
         ("delegation_json", "TEXT"),
         ("feed_admission_json", "TEXT"),
         ("event_id", "TEXT"),
@@ -468,61 +499,6 @@ def run_queue_schema_migrations(
         "  reserved_at REAL NOT NULL,"
         "  updated_at REAL NOT NULL"
         ")"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS routing_assignments ("
-        "  schema_version INTEGER NOT NULL,"
-        "  assignment_id TEXT PRIMARY KEY,"
-        "  task_id TEXT NOT NULL,"
-        "  attempt INTEGER NOT NULL,"
-        "  parent_assignment_id TEXT,"
-        "  purpose TEXT NOT NULL,"
-        "  selected_model TEXT NOT NULL,"
-        "  eligibility_state TEXT NOT NULL,"
-        "  selection_reason TEXT NOT NULL,"
-        "  execution_surface TEXT NOT NULL,"
-        "  containment_profile_ref TEXT,"
-        "  trial_ref TEXT,"
-        "  decision_ref TEXT NOT NULL,"
-        "  coordinator_session_ref TEXT,"
-        "  worker_session_ref TEXT,"
-        "  state TEXT NOT NULL,"
-        "  terminal_disposition TEXT,"
-        "  reason_code TEXT,"
-        "  created_at REAL NOT NULL,"
-        "  updated_at REAL NOT NULL,"
-        "  UNIQUE(task_id, attempt)"
-        ")"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_routing_assignments_task "
-        "ON routing_assignments(task_id, attempt)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS routing_assignment_events ("
-        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        "  event_id TEXT NOT NULL UNIQUE,"
-        "  assignment_id TEXT NOT NULL,"
-        "  event_type TEXT NOT NULL,"
-        "  occurred_at REAL NOT NULL,"
-        "  from_state TEXT,"
-        "  to_state TEXT NOT NULL,"
-        "  actor_role TEXT NOT NULL,"
-        "  reason_code TEXT,"
-        "  worker_session_ref TEXT,"
-        "  provider TEXT,"
-        "  provider_billing_event_ref TEXT"
-        ")"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_routing_events_assignment "
-        "ON routing_assignment_events(assignment_id, occurred_at)"
-    )
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_billing_ref "
-        "ON routing_assignment_events(provider, provider_billing_event_ref) "
-        "WHERE provider IS NOT NULL "
-        "AND provider_billing_event_ref IS NOT NULL"
     )
     reservation_columns = {
         row["name"]
@@ -724,6 +700,42 @@ def run_queue_schema_migrations(
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_spawn_res_allocation"
         " ON spawn_reservations(allocation_reservation_key)"
+    )
+    # Supervisors poll for reservations awaiting native release or holding a
+    # conclusion. Both are rare, so these indexes keep each poll from reading
+    # every historical reservation that shares the requested state.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_native_release_pending"
+        " ON spawn_reservations(native_release_pending, state)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_conclusion"
+        " ON spawn_reservations(conclusion_state, state) WHERE conclusion_state IS NOT NULL"
+    )
+    # Pool accountability groups all reservation history by task; covering the
+    # grouped columns avoids one table-row read per historical reservation.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_task_creation"
+        " ON spawn_reservations(task_id, creation_key)"
+    )
+    # Latest-attempt lookups (latest_reservation, list_reservations latest_only)
+    # and newest-first reservation scans avoid O(N^2) table lookups and temp sorts.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_task_attempt"
+        " ON spawn_reservations(task_id, attempt DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_reserved_at"
+        " ON spawn_reservations(reserved_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_state_reserved_at"
+        " ON spawn_reservations(state, reserved_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_conclusion_state_reserved_at"
+        " ON spawn_reservations(conclusion_state, state, reserved_at DESC)"
+        " WHERE conclusion_state IS NOT NULL"
     )
     conn.execute("BEGIN IMMEDIATE")
     try:

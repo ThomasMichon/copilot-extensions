@@ -82,24 +82,29 @@ def execute(client: Any, args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd(args: argparse.Namespace) -> None:
     from . import __main__ as core
+    from .cli_ensure import resolve_ensure
 
     if args.reconcile != bool(args.consumer_incarnation):
         raise SystemExit("--reconcile and --consumer-incarnation must be supplied together")
     try:
-        result = execute(core._get_client(ensure=False), args)
+        result = execute(core._get_client(ensure=resolve_ensure(args, default=bool(args.reconcile))), args)
     except (BridgeClientError, BridgeConnectionError, OSError) as exc:
-        print(
-            json.dumps(
-                {
-                    "schema": SCHEMA,
-                    "version": VERSION,
-                    "status": "unavailable",
-                    "error": str(exc)
-                    if isinstance(exc, BridgeClientError)
-                    else "Bridge read failed",
-                }
+        from .cli_ensure import classify_unavailable_reason, last_client_endpoint
+
+        endpoint, forwarded = last_client_endpoint()
+        payload: dict[str, Any] = {
+            "schema": SCHEMA,
+            "version": VERSION,
+            "status": "unavailable",
+            "error": str(exc)
+            if isinstance(exc, BridgeClientError)
+            else "Bridge read failed",
+        }
+        if not isinstance(exc, BridgeClientError):
+            payload["reason"] = classify_unavailable_reason(
+                exc, endpoint=endpoint, forwarded=forwarded,
             )
-        )
+        print(json.dumps(payload))
         raise SystemExit(3) from exc
     print(json.dumps(result))
 

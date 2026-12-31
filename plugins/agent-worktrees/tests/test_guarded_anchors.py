@@ -378,7 +378,7 @@ def test_native_and_resident_share_file_only_decisions_and_live_controls(tmp_pat
     monkeypatch.setattr(repos, "read_registry", lambda **k: pytest.fail("hook read registry"))
     monkeypatch.setattr(related, "installed_plugin_related_anchors", lambda: pytest.fail("hook read plugins"))
     monkeypatch.setattr(related, "list_related_grafted", lambda *a: pytest.fail("hook read topology"))
-    policy = main._ResidentHookPolicy(SimpleNamespace(
+    policy = main._ResidentHookPolicy(SimpleNamespace(  # type: ignore[arg-type]
         _merge_pre_decisions=lambda before, decision: {**before, **decision},
     ))
     monkeypatch.setattr(policy, "_module", lambda name: guard if name == "cross_repo_guard.py" else None)
@@ -685,7 +685,7 @@ def test_git_native_relative_overrides_match_parser_targets(tmp_path: Path) -> N
         env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    _command, _args, targets, _overridden = guard._git_invocation(
+    _command, _args, targets, _overridden = guard._shell_helpers().git_invocation(
         f"git --git-dir .git --work-tree . -C '{target}' rev-parse",
         str(source), "powershell",
     )
@@ -784,21 +784,30 @@ def producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
     )
 
 
-def test_original_anchor_inventory_uses_original_files_and_managed_project_refresh(producer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("json_registry", [False, True], ids=["yaml", "json"])
+def test_original_anchor_inventory_uses_original_files_and_managed_project_refresh(
+    producer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, json_registry: bool,
+) -> None:
     from agent_worktrees.repos_registry_transaction import revision
 
     p = producer
     p.root.mkdir()
     source = p.root / "repos.yaml"
-    source.write_text(
-        'repos:\n  target:\n    class: worktree\n'
-        '    windows: "C:\\\\Source\\\\target"\n    linux: /source/\U0001f4c4\n'
-        '  knowledge:\n    class: knowledge\n    linux: /source/knowledge\n',
-        encoding="utf-8",
-    )
+    if json_registry:
+        source.write_text(json.dumps({"repos": {
+            "target": {"class": "worktree", "windows": "C:\\Source\\target", "linux": "/source/\U0001f4c4"},
+            "knowledge": {"class": "knowledge", "linux": "/source/knowledge"},
+        }}, ensure_ascii=False), encoding="utf-8")
+    else:
+        source.write_text(
+            'repos:\n  target:\n    class: worktree\n'
+            '    windows: "C:\\\\Source\\\\target"\n    linux: /source/\U0001f4c4\n'
+            '  knowledge:\n    class: knowledge\n    linux: /source/knowledge\n',
+            encoding="utf-8",
+        )
     p.registry._baseline = (str(source.resolve()), revision(source.read_bytes()))
     projects = p.root / "projects.yaml"
-    projects.write_text("projects: {}\n", encoding="utf-8")
+    projects.write_text('{"projects": {}}\n' if json_registry else "projects: {}\n", encoding="utf-8")
     p.module.refresh(p.callers, registry_root=p.root)
     before = p.reader.read_map(p.callers[0], p.root)
     assert before.anchor_inventory["status"] == "observed"
@@ -867,6 +876,106 @@ def test_producer_keeps_directional_callers_and_withdraws_removed_policy(produce
     data = json.loads(p.reader.map_path(p.callers[0], p.root).read_bytes())
     assert data["qualification"] == "managed-observation"
     assert "source_revision" not in data  # No invented stable owner-input proof.
+
+
+@pytest.mark.parametrize(("posture", "reason"), [
+    ("base", ""),
+    ("worktree", "is a shared anchor"),
+    ("reference", "is registered read-only"),
+    ("elevated", "requires an elevated execution venue"),
+])
+def test_machine_wide_delegation_is_relative_to_registered_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, posture: str, reason: str,
+) -> None:
+    from dropin_registry import ScanAuthority
+
+    from agent_worktrees import config, guarded_anchors, installer, related, related_acquisition
+    from agent_worktrees.acquisition_report import AcquisitionReport, SourceObservation
+
+    root = tmp_path / ".agent-worktrees"
+    root.mkdir()
+    product = _repo(tmp_path / "product")
+    harness = _repo(tmp_path / "harness")
+    other = _repo(tmp_path / "other")
+    caller = product
+    if posture == "worktree":
+        caller = tmp_path / "linked"
+        caller.mkdir()
+        gitdir = product / ".git" / "worktrees" / "branch"
+        gitdir.mkdir(parents=True)
+        (gitdir / "HEAD").write_text("ref: refs/heads/branch\n", encoding="utf-8")
+        (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+        (caller / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+
+    paths = {"product": product, "product-alias": product, "harness": harness, "other": other}
+    (root / "repos.yaml").write_text(json.dumps({"repos": {
+        name: {
+            "class": ("reference" if posture == "reference" else "worktree") if name == "product" else "singleton",
+            repos._current_platform(): str(path),
+        }
+        for name, path in paths.items()
+    }}), encoding="utf-8")
+    (root / "projects.yaml").write_text(json.dumps({"projects": {
+        "product": {"base_repo": posture != "worktree", "elevated": posture == "elevated"},
+    }}), encoding="utf-8")
+    (root / "related.yaml").write_text(
+        "related:\n"
+        "  product:\n    delegate: {via: agent-codespaces}\n"
+        "  product-alias:\n    delegate: {via: agent-bridge}\n"
+        "  other:\n    delegate: {via: agent-containers}\n",
+        encoding="utf-8",
+    )
+    machine_source = related.config_contribution_anchor(root, "machine", directory_form=True)
+    source = AcquisitionReport("sources", [machine_source], (
+        SourceObservation(str(root), "related-source-order", ScanAuthority.COMPLETE),
+    ))
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: root / "projects.yaml")
+    monkeypatch.setattr(config, "load_config", lambda *a, **k: None)
+    monkeypatch.setattr(guarded_anchors, "resolve_active_plugins", lambda **k: None)
+    monkeypatch.setattr(related_acquisition, "_related_config_source_anchors_report", lambda *a, **k: source)
+
+    callers = [caller, harness] if caller == product else [caller, harness, product]
+    assert guarded_anchors.refresh(callers, registry_root=root)["published"] == len(callers)
+    reader = _load("guarded_anchor_map")
+    guard = _load("cross_repo_guard")
+    for checkout, delegated in [(caller, ["other"]), (harness, ["other", "product", "product-alias"])]:
+        view = reader.read_map(checkout, root)
+        assert view.status == "ready", view.reason
+        assert not view.posture_errors
+        assert [row["name"] for row in view.roots] == delegated
+    if posture == "worktree":
+        assert any(row["name"] == "product" and row["posture"] == "worktree"
+                   for row in reader.read_map(caller, root).postures)
+
+    def decide(
+        checkout: Path, tool: str, args: dict[str, str], *, elevated: bool = False,
+    ) -> dict[str, str] | None:
+        return cast("dict[str, str] | None", guard.decide(
+            {"toolName": tool, "cwd": str(checkout), "toolArgs": args},
+            env={}, home=tmp_path, caller_elevated=elevated,
+        ))
+
+    local_edit = {"path": "new.txt"}
+    if posture in {"base", "worktree"}:
+        assert decide(caller, "edit", local_edit) is None
+        assert decide(caller, "powershell", {"command": "git commit -m update"}) is None
+    if reason:
+        blocked = decide(caller, "edit", {"path": str(product / "new.txt")})
+        assert blocked is not None and blocked["permissionDecision"] == "deny"
+        assert reason in blocked["permissionDecisionReason"]
+    if posture == "worktree":
+        anchor_edit = decide(product, "edit", local_edit)
+        assert anchor_edit is not None and anchor_edit["permissionDecision"] == "deny"
+        assert reason in anchor_edit["permissionDecisionReason"]
+    if posture == "elevated":
+        assert decide(caller, "edit", local_edit, elevated=True) is None
+
+    unrelated_edit = decide(caller, "edit", {"path": str(other / "new.txt")})
+    assert unrelated_edit is not None and unrelated_edit["permissionDecision"] == "deny"
+    assert "'other' is an agent-guarded repo" in unrelated_edit["permissionDecisionReason"]
+    foreign_edit = decide(harness, "edit", {"path": str(caller / "new.txt")})
+    assert foreign_edit is not None and foreign_edit["permissionDecision"] == "deny"
+    assert "'product' is an agent-guarded repo" in foreign_edit["permissionDecisionReason"]
 
 
 def test_preparation_does_not_recompute_other_prepared_callers(producer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1097,6 +1206,7 @@ def test_execution_completion_preserves_guard_publication_findings(producer: Sim
     p = producer
     original = config.load_config
     machine = "fixture"
+    monkeypatch.setattr(config, "detect_platform", lambda: "windows")
     monkeypatch.setattr(state_root, "config_source_anchors", lambda cfg, **kwargs: [
         SimpleNamespace(anchor=cfg.default_repo.anchor),
     ])
@@ -1539,6 +1649,51 @@ def test_initial_resident_preparation_refreshes_views_and_reports_unavailability
     p.module.prepare_resident()
     assert "initial preparation failed (fail-open)" in capsys.readouterr().err
     assert all(p.reader.read_map(caller, p.root).status == "unusable" for caller in p.callers)
+
+
+def test_resident_preparation_runs_in_background_without_blocking_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from agent_worktrees import guarded_anchors
+
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_refresh(*_a: Any, **_k: Any) -> dict[str, Any]:
+        assert release.wait(10)
+        finished.set()
+        return {"published": 0, "generation": "g"}
+
+    monkeypatch.setattr(guarded_anchors, "refresh", slow_refresh)
+    thread = guarded_anchors.start_resident_preparation()
+    assert thread.daemon and thread.is_alive() and not finished.is_set()
+    release.set()
+    thread.join(10)
+    assert finished.is_set() and not thread.is_alive()
+
+
+def test_settle_resident_preparation_waits_bounded_and_reports_unfinished(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import threading
+
+    from agent_worktrees import guarded_anchors
+
+    release = threading.Event()
+
+    def slow_refresh(*_a: Any, **_k: Any) -> dict[str, Any]:
+        assert release.wait(10)
+        return {"published": 0, "generation": "g"}
+
+    monkeypatch.setattr(guarded_anchors, "refresh", slow_refresh)
+    thread = guarded_anchors.start_resident_preparation()
+    assert guarded_anchors.settle_resident_preparation(thread, timeout=0.05) is False
+    assert "unfinished at retirement" in capsys.readouterr().err
+    release.set()
+    assert guarded_anchors.settle_resident_preparation(thread, timeout=10) is True
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize("refuse", [False, True])

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,11 @@ class ExecutionSpaceError(RuntimeError):
     """An ownership mutation has no unambiguous local execution-space identity."""
 
 
+class OwnedChildParentUnprovenError(ExecutionSpaceError):
+    """Local linked child record passed platform, relocation, and allocation checks,
+    but its parent worktree could not be proven from the current working directory."""
+
+
 # Serializes ``require_project_record_mutation``'s resolution of a NAMED
 # project's config: ``cfg.load_project_config`` temporarily mutates the
 # process-global active-project state (set, load, restore). Concurrent
@@ -25,12 +32,24 @@ class ExecutionSpaceError(RuntimeError):
 _project_config_lock = threading.Lock()
 
 
+def _platform_name() -> str:
+    from . import config as cfg
+
+    detector: Callable[[], str] = vars(cfg)["detect_platform"]
+    return detector()
+
+
+def _hostname() -> str:
+    from . import config as cfg
+
+    reader: Callable[[], str] = vars(cfg)["socket"].gethostname
+    return reader()
+
+
 def detect_legacy_machine(entries: dict[str, MachineEntry], hostname: str) -> str:
     if any(entry.execution_platform for entry in entries.values()):
-        from .config import detect_platform
-
         entry = find_machine_entry(
-            entries, hostname, reject_ambiguous=True, execution_platform=detect_platform(),
+            entries, hostname, reject_ambiguous=True, execution_platform=_platform_name(),
         )
         if entry is not None and entry.legacy_key:
             return entry.key
@@ -62,11 +81,11 @@ def canonicalize_legacy_config(config: Any, *, configured: bool = False) -> Any:
         entries = cfg.load_machines_yaml(repo.anchor, config=config)
     except FileNotFoundError:
         return config
-    selected = resolve_machine_selection(entries, config.machine, cfg.detect_platform())
+    selected = resolve_machine_selection(entries, config.machine, _platform_name())
     entry = selected.entry
     if (
         configured and entry is not None and not entry.execution_platform
-        and cfg.detect_platform() != "wsl"
+        and _platform_name() != "wsl"
         and not split_machine_environment(config.machine).environment
     ):
         return config
@@ -81,7 +100,7 @@ def resolve_owner_record_path(owner_ref: str, config: Any) -> tuple[Path | None,
     from . import config as cfg, legacy_wsl_record_locality, retained_checkout, tracking
 
     parsed = tracking.parse_claim_ref(owner_ref)
-    if parsed is None or not parsed.is_qualified:
+    if parsed is None or not parsed.is_qualified or parsed.machine is None:
         return (
             None, "",
             f"--owner-ref must be a qualified machine/project/worktree_id ref (got {owner_ref!r})",
@@ -93,10 +112,10 @@ def resolve_owner_record_path(owner_ref: str, config: Any) -> tuple[Path | None,
     if legacy is not None:
         return legacy, parsed.worktree_id, None
     try:
-        local = require_owner_identity(parsed.machine, config)
+        is_local = require_owner_identity(parsed.machine, config)
     except ExecutionSpaceError as exc:
         return None, parsed.worktree_id, str(exc)
-    if not local:
+    if not is_local:
         error = (
             "cross-space owner ledger mutation is unsupported"
             if _requires_scoped_identity(registry_for_config(config), config.machine, parsed.machine)
@@ -130,6 +149,7 @@ def settle_parent_obligation(record: Any, config: Any, worktree_id: str, *, outp
         local_child = retained_checkout.is_local(record, config)
         caller_key = record.execution_machine if local_child else current_execution_context(config).execution_machine
         local_parent = retained_checkout.resolve_owner(owner, config, child=record)
+        parent_path: Path | None
         if local_parent is not None:
             parent_path, legacy_parent = local_parent, False
         elif owner.machine in (config.machine, caller_key):
@@ -140,7 +160,7 @@ def settle_parent_obligation(record: Any, config: Any, worktree_id: str, *, outp
             legacy_parent = parent_path is not None
             if parent_path is None:
                 return
-        if not parent_path.exists():
+        if parent_path is None or not parent_path.exists():
             return
         snapshot = tracking.load_record(parent_path)
         closed_candidates = [
@@ -183,13 +203,15 @@ def settle_parent_obligation(record: Any, config: Any, worktree_id: str, *, outp
             if not local_child and not require_owner_identity(caller_key, receiving_config):
                 raise ExecutionSpaceError("caller is not local to the parent receiving execution space")
             child_ref = (
-                parent.pair_ref if paired_child else ordinary_claim.ref if ordinary_child
+                parent.pair_ref if paired_child else ordinary_claim.ref if ordinary_child and ordinary_claim is not None
                 else tracking.format_claim_ref(
                     getattr(record, "execution_machine", record.machine), config.repo_name, worktree_id,
                 )
             )
-            if ordinary_child and not ordinary_claim.is_live:
+            if ordinary_child and ordinary_claim is not None and not ordinary_claim.is_live:
                 return
+            if child_ref is None:
+                raise ExecutionSpaceError("paired child reference is unavailable")
             if child_ref == paired_claims.paired_ref(parent) and any(
                 c.ref == child_ref and c.kind == "worktree" and c.state == obligations.RELEASED
                 for c in parent.resources
@@ -201,8 +223,11 @@ def settle_parent_obligation(record: Any, config: Any, worktree_id: str, *, outp
             if settled is None:
                 current_child = tracking.parse_claim_ref(child_ref)
                 for claim in parent.resources:
-                    if claim.kind == "worktree" and legacy_wsl_record_locality.claim_refs_equivalent(
-                        tracking.parse_claim_ref(claim.ref), current_child, config=config,
+                    if claim.kind != "worktree":
+                        continue
+                    parsed_claim = tracking.parse_claim_ref(claim.ref)
+                    if current_child is not None and parsed_claim is not None and legacy_wsl_record_locality.claim_refs_equivalent(
+                        parsed_claim, current_child, config=config,
                     ):
                         settled = tracking.settle_resource_claim(
                             parent, claim.ref, obligations.AT_REST, save=False,
@@ -255,9 +280,7 @@ def _require_registered_current_space(config: Any, current: MachineEntry | None)
             "owned mutation requires the current registered execution-space key "
             "in machine configuration"
         )
-    from .config import detect_platform
-
-    platform = detect_platform()
+    platform = _platform_name()
     if current.execution_platform != platform or getattr(config, "platform", None) != platform:
         raise ExecutionSpaceError(
             "configured execution-space key and platform must match the current execution platform"
@@ -268,13 +291,11 @@ def _require_registered_current_space(config: Any, current: MachineEntry | None)
 def _current_execution_context(
     config: Any, entries: dict[str, MachineEntry],
 ) -> LocalExecutionContext:
-    from . import config as cfg
-
-    platform = cfg.detect_platform()
+    platform = _platform_name()
     try:
         binding = getattr(config, "configured_machine", None)
         context = resolve_local_execution_context(
-            entries, hostname=cfg.socket.gethostname(), environment=platform,
+            entries, hostname=_hostname(), environment=platform,
             configured_machine=binding,
         )
         if binding is None and config.machine.casefold() not in {
@@ -298,8 +319,10 @@ def current_execution_context(config: Any) -> LocalExecutionContext:
     return _current_execution_context(config, registry_for_config(config))
 
 
-def require_owner_identity(owner: str, config: Any, *, canonical_ref: bool = True) -> bool:
+def require_owner_identity(owner: str | None, config: Any, *, canonical_ref: bool = True) -> bool:
     """Return whether an owner is local; reject ambiguous legacy scope names."""
+    if owner is None:
+        raise ExecutionSpaceError("owner identity is unavailable")
     entries = registry_for_config(config)
     context = _current_execution_context(config, entries)
     if context.customization_key is None and owner == context.execution_machine:
@@ -335,9 +358,9 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
 
     retired_owner_authorized = retired_owner_finalization.authorizes(record, config)
     reporting = getattr(record, "_reporting_context", None) is not None
-    if reporting and record._reporting_context.environment != cfg.detect_platform():
+    if reporting and record._reporting_context.environment != _platform_name():
         raise ExecutionSpaceError("reporter observations belong to another execution platform")
-    if not reporting and getattr(record, "platform", cfg.detect_platform()) != cfg.detect_platform():
+    if not reporting and getattr(record, "platform", _platform_name()) != _platform_name():
         raise ExecutionSpaceError(
             "record snapshot identity/platform belongs to a different execution space/platform; "
             "native execution platform required"
@@ -361,6 +384,10 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
     from . import retained_checkout
 
     local_record = retained_checkout.is_local(record, config)
+    if not local_record:
+        from .paired_cleanup_state import authorizes_retired_member
+
+        local_record = authorizes_retired_member(record, config)
     if not local_record:
         require_current_execution_space(config)
     if (
@@ -393,9 +420,43 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
             if owner is None or not owner.is_qualified:
                 raise ExecutionSpaceError("owned record has an unqualified owner reference")
             if not has_receiving_allocation and retained_checkout.resolve_owner(owner, config, child=record) is None:
-                if not retired_owner_authorized:
-                    raise ExecutionSpaceError(
-                        "owned local record requires its original receiving allocation or proven local parent"
+                from .paired_cleanup_state import authorizes_retired_parent
+
+                retired_finalized_parent = (
+                    retained_checkout.retired_finalized_cleanup_active()
+                    and getattr(record, "status", None) == "finalized"
+                    and retained_checkout.resolve_retired_finalized_owner(owner, config, child=record) is not None
+                )
+                if not (retired_owner_authorized or authorizes_retired_parent(record, config) or retired_finalized_parent):
+                    is_paired_companion_link = (
+                        getattr(record, "is_paired", False)
+                        and (
+                            getattr(record, "pair_role", None) != "harness"
+                            or record.owner_ref == getattr(record, "pair_ref", None)
+                            or (getattr(record, "pair_claim_ref", None) is not None and owner == record.pair_claim_ref)
+                        )
+                    )
+                    if is_paired_companion_link:
+                        guidance = (
+                            "Next step: inspect the paired worktree state and run "
+                            "'agent-worktrees --project <harness-repo> cleanup --worktree-id <harness-id> --paired' "
+                            "for joint pair cleanup."
+                        )
+                    elif owner.session:
+                        guidance = (
+                            f"Next step: inspect parent worktree '{owner.project}/{owner.worktree_id}' "
+                            "and confirm it is finalized with its claim settled before retrying cleanup, "
+                            f"or run 'agent-worktrees -p {record.repo} doctor --repair-orphaned-owner "
+                            f"{record.worktree_id} --fix' if the parent record is permanently gone."
+                        )
+                    else:
+                        guidance = (
+                            f"Next step: run 'agent-worktrees finalize {record.worktree_id} --recover-retired-owner "
+                            f"{record.owner_ref}' (archived parent) or 'agent-worktrees -p {record.repo} doctor "
+                            f"--repair-orphaned-owner {record.worktree_id} --fix' (missing parent)."
+                        )
+                    raise OwnedChildParentUnprovenError(
+                        f"owned local record requires its original receiving allocation or proven local parent. {guidance}"
                     )
         return
     if reporting:
@@ -408,9 +469,9 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
 
     identity = record_machine_identity.machine_identity(record)
     if identity is not None:
-        from .config import detect_platform, project_dir
+        from .config import project_dir
 
-        if identity.environment != detect_platform() or identity.environment != config.platform:
+        if identity.environment != _platform_name() or identity.environment != config.platform:
             raise ExecutionSpaceError("record belongs to a different execution space/platform")
         context = _current_execution_context(config, entries)
         if (
@@ -455,6 +516,8 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
         legacy_ref = tracking.parse_claim_ref(
             tracking.format_claim_ref(record.machine, record.repo, record.worktree_id),
         )
+        if legacy_ref is None:
+            raise ExecutionSpaceError("legacy record identity is unavailable")
         legacy_path = resolve_legacy_wsl_owner_ref(legacy_ref, config)
     if legacy_path is not None:
         proven = tracking.load_record(legacy_path)
@@ -492,11 +555,9 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
         raise ExecutionSpaceError(
             f"record {record.worktree_id!r} belongs to a different execution space"
         )
-    from .config import detect_platform
-
     if (
         getattr(record, "platform", None) != config.platform
-        or record.platform != detect_platform()
+        or record.platform != _platform_name()
     ):
         raise ExecutionSpaceError(
             f"record {record.worktree_id!r} has a different or unproven execution platform"
@@ -535,7 +596,7 @@ def require_project_record_mutation(record: Any) -> None:
     require_record_mutation(record, project_record_config(record))
 
 
-def require_cleanup_identity(record: Any, anchor: str | Path) -> None:
+def require_cleanup_identity(record: Any, anchor: str | Path) -> bool:
     """Require tuple authority before considering legacy registry fallbacks.
 
     Resolves authority for ``record.repo`` (receiving-side), never ambient
@@ -543,31 +604,53 @@ def require_cleanup_identity(record: Any, anchor: str | Path) -> None:
     the record being cleaned, and an ambient config pointing at an
     unscoped/legacy registry would make ``require_record_mutation``
     silently no-op, letting a foreign record be reaped.
+
+    Returns whether the record is a verified retired checkout outside
+    today's root: cleanup may then retire only its ledger, never a path or
+    branch that now exists under that identity.
     """
     from . import config as cfg, record_machine_identity, retained_checkout
 
     if record_machine_identity.machine_identity(record) is not None:
         config = project_record_config(record)
-        require_record_mutation(record, config)
+        with (
+            retained_checkout.retired_finalized_cleanup_scope()
+            if getattr(record, "status", None) == "finalized"
+            else contextlib.nullcontext()
+        ):
+            require_record_mutation(record, config)
         root = Path(config.default_repo.worktree_root).expanduser()
         checkout = Path(record.worktree_path)
         current_namespace = (
             checkout == root / record.worktree_id
             and checkout.resolve() == root.resolve() / record.worktree_id
         )
-        if (
-            record.worktree_id != "@anchor" and getattr(record, "checkout_managed", True) and not current_namespace
-            and retained_checkout.recorded_branch_matches(record, config) is not True
-        ):
-            raise ExecutionSpaceError("retained checkout branch conflicts with its receiving incarnation")
-        return
+        outside = (
+            record.worktree_id != "@anchor" and getattr(record, "checkout_managed", True)
+            and not current_namespace
+        )
+        if outside and retained_checkout.recorded_branch_matches(record, config) is True:
+            return False
+        retired = outside and retained_checkout.retired_matches(record, config)
+        if outside and not retired:
+            from .paired_cleanup_state import authorizes_retired_member
+
+            if not authorizes_retired_member(record, config):
+                raise ExecutionSpaceError("retained checkout branch conflicts with its receiving incarnation")
+        return retired
 
     try:
         entries = cfg.load_machines_yaml(anchor)
     except FileNotFoundError:
-        return
+        return False
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
         raise ExecutionSpaceError(f"execution-space registry is invalid: {exc}") from exc
     if not any(entry.execution_platform for entry in entries.values()):
-        return
-    require_project_record_mutation(record)
+        return False
+    with (
+        retained_checkout.retired_finalized_cleanup_scope()
+        if getattr(record, "status", None) == "finalized"
+        else contextlib.nullcontext()
+    ):
+        require_project_record_mutation(record)
+    return False

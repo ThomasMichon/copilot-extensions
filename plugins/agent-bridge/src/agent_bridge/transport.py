@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -17,15 +18,19 @@ import shlex
 import shutil
 import signal
 import sys
-import time
 from typing import Any
 
 from agent_procutil import no_window_flags
-from ssh_manager import SSHProfileSource, get_default_manager
+from agent_remote_driver.windows_env import windows_spawn_env
+from ssh_manager import ConnectionManager, SSHProfileSource, get_default_manager
 
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .local_launch_arguments import append_local_launch_arguments as _append_local_launch_arguments
+from .local_launch_env import apply_local_launch_env_defaults as _apply_local_launch_env_defaults
+from .local_launch_env import prepare_direct_launch_env_defaults
+from .posix_fd_state import POWERSHELL_SCRUB, scrub_posix_fd_state
 from .procgroup import safe_killpg, terminate_windows_tree
+from . import resolver_job
 from .relay_state import get_live_relay_port
 from .resolver_diagnostics import (
     can_retry_legacy_resolve,
@@ -37,6 +42,9 @@ from .session_lifecycle_cli import (
     _agent_worktrees_launch_prefix,
 )
 from .spawn_target import PluginRef as PluginRef, SpawnTarget as SpawnTarget
+from .ssh_auth_hooks import (
+    RELAY_HOOK_NAME as RELAY_HOOK_NAME, connect_with_auth_hooks, open_auth_stdio, plan_auth_hooks,
+)
 from .windows_ssh_launch import (
     _WINDOWS_INLINE_COMMAND_LIMIT as _WINDOWS_INLINE_COMMAND_LIMIT,
     _WINDOWS_SSH_SHELLS,
@@ -47,12 +55,6 @@ from .windows_ssh_launch import (
 from .stale_launcher import _reresolve_stale_interpreter as _reresolve_stale_interpreter
 
 log = logging.getLogger("agent-bridge")
-
-# Auth hook that reverse-forwards the credential relay over SSH. Its port is
-# sourced from the daemon's *live* relay (get_live_relay_port) rather than a
-# static machines.yaml value, so the relay's actually-bound port is honored and
-# machines.yaml need not hardcode the port per machine.
-RELAY_HOOK_NAME = "git-credential-relay"
 
 # Max bytes for a single newline-delimited ACP JSON-RPC frame read from an agent
 # subprocess's stdout. asyncio's StreamReader defaults to 64 KiB per line, which
@@ -201,7 +203,7 @@ async def _resolve_worktree(
     # inside the target repo, so without --project it fails "could not resolve a
     # project".
     base_args = list(prefix)
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.project and target.uses_worktree_owner:
         base_args += ["--project", target.project]
     base_args += ["resolve", "--json", "--no-resume"]
     if target.native_resume_id:
@@ -212,15 +214,14 @@ async def _resolve_worktree(
     else:
         base_args.append("--new")
 
-    # --bridge marks an agent-owned worktree; optional caller metadata records
-    # its origin. A stale resolver must not retry by dropping supplied metadata.
-    new_extra: list[str] = []
+    # --bridge declares ACP launch intent (and kind=bridge with --new);
+    # stale resolvers never retry by dropping supplied caller metadata.
+    bridge_extra: list[str] = ["--bridge"]
     if creating_new:
-        new_extra.append("--bridge")
         if target.caller_worktree:
-            new_extra.extend(["--caller-worktree", target.caller_worktree])
+            bridge_extra.extend(["--caller-worktree", target.caller_worktree])
         if target.caller_owner_ref:
-            new_extra.extend(["--owner-ref", target.caller_owner_ref])
+            bridge_extra.extend(["--owner-ref", target.caller_owner_ref])
 
     async def _run(extra: list[str]) -> tuple[int, bytes, bytes]:
         argv = base_args + extra
@@ -231,30 +232,50 @@ async def _resolve_worktree(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
-            creationflags=_creation_flags(),
+            creationflags=_creation_flags() | resolver_job.suspended_flag(),
+            # Own process group on POSIX so a cancelled resolve can kill the
+            # whole resolver tree (git included), not just the direct child.
+            start_new_session=sys.platform != "win32",
         )
+        try:
+            job = resolver_job.contain(p)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(asyncio.wait_for(p.wait(), 5))
+            raise
+        birth = resolver_job.birth(p)
         from .startup_progress import current, preparation_output
-        if current() is None:
-            out, err = await p.communicate()
-        else:
-            from agent_procutil.streaming import communicate_progress
-            out, err = await communicate_progress(
-                p, on_output=lambda name, chunk: preparation_output(
-                    chunk, parse_phase=name == "stderr",
-                ),
-            )
+        try:
+            if current() is None:
+                out, err = await p.communicate()
+            else:
+                from agent_procutil.streaming import communicate_progress
+                out, err = await communicate_progress(
+                    p, on_output=lambda name, chunk: preparation_output(
+                        chunk, parse_phase=name == "stderr",
+                    ),
+                )
+        except BaseException:
+            # A caller timeout cancels this await but not the child. Kill the
+            # resolver tree so a retry does not pile up behind a still-running
+            # (possibly hung) earlier resolver.
+            log.warning("Cleaning up unfinished worktree resolver pid=%s", p.pid)
+            await asyncio.shield(resolver_job.kill(p, birth, job))
+            raise
+        if job is not None:
+            resolver_job.release(job)
         if p.returncode is None:  # communicate() has always reaped the child
             raise RuntimeError("Worktree resolve exited without a status")
         return p.returncode, out, err
 
     # The shared compatibility policy never discards supplied caller metadata.
-    returncode, stdout, stderr = await _run(new_extra)
-    if creating_new and new_extra and can_retry_legacy_resolve(
+    returncode, stdout, stderr = await _run(bridge_extra)
+    if bridge_extra and can_retry_legacy_resolve(
         exit_code=returncode,
         stdout=stdout.decode(errors="replace"),
         stderr=stderr.decode(errors="replace"),
-        caller_owner_ref=target.caller_owner_ref,
-        caller_worktree=target.caller_worktree,
+        caller_owner_ref=target.caller_owner_ref if creating_new else None,
+        caller_worktree=target.caller_worktree if creating_new else None,
     ):
         log.info("local agent-worktrees lacks new resolve flags; retrying bare")
         returncode, stdout, stderr = await _run([])
@@ -394,8 +415,9 @@ async def _resolve_worktree_remote(
     else:
         base_args.append("--new")
 
-    # New-worktree extras a version-skewed remote may not recognize. The
-    # legacy fallback is limited to requests with no caller ownership metadata.
+    # Only remote creation sends `--bridge` (existing lookups discard the
+    # command; SSH launch already passes `--acp --stdio`). Legacy fallback
+    # never drops caller ownership metadata.
     new_extra: list[str] = []
     if creating_new:
         new_extra.append("--bridge")
@@ -500,20 +522,11 @@ exit 1
 
 
 async def resolve_local_launch(
-    target: SpawnTarget,
-    *,
-    tracker: ConnectTracker | None = None,
-    session_id: str = "",
-    prepare_plugins: bool = True,
+    target: SpawnTarget, *, tracker: ConnectTracker | None = None,
+    session_id: str = "", prepare_plugins: bool = True,
+    before_plugin_preparation: Any = None,
 ) -> tuple[list[str], str | None, dict[str, str]]:
-    """Resolve a local spawn into a concrete launch plan ``(args, cwd, env)``.
-
-    Extracted from :func:`spawn_local` so the same worktree-resolve + arg-building
-    logic can feed either a directly-owned child (``spawn_local``) or a
-    **Session-Host-owned** child (the session_host launcher). Returns the argv
-    (already batch-wrapped on Windows), the working directory, and the full child
-    environment.
-    """
+    """Resolve a local spawn into a concrete launch plan ``(args, cwd, env)``."""
     from .hosting_policy import require_path_hosting, require_target_hosting
 
     await require_target_hosting(target)
@@ -522,10 +535,11 @@ async def resolve_local_launch(
     # Strip bridge's venv vars so child processes use their own Python
     env.pop("VIRTUAL_ENV", None)
     env.pop("PYTHONHOME", None)
+    scrub_posix_fd_state(env)
     env.update(target.env)
     record_path = None
 
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.uses_worktree_owner:
         # Stage 6: create/resume the worktree. Failures propagate (no retry).
         with tracker.stage(ConnectStage.WORKTREE, f"project={target.project}"):
             plan = await _resolve_worktree(target, env)
@@ -556,7 +570,19 @@ async def resolve_local_launch(
         cmd = [copilot]
         work_dir = target.cwd
 
+    if target.subdir and work_dir:
+        from .subtree_targeting import resolve_local_subdir, retarget_managed_launch_cmd
+
+        base_work_dir = work_dir
+        work_dir = resolve_local_subdir(base_work_dir, target.subdir)
+        cmd = retarget_managed_launch_cmd(cmd, base_work_dir, work_dir)
     require_path_hosting(work_dir)
+    if before_plugin_preparation is not None:
+        import inspect
+
+        hook_res = before_plugin_preparation(target, work_dir)
+        if inspect.isawaitable(hook_res):
+            await hook_res
     native_args = target.copilot_args
     if (
         prepare_plugins and target.type == "local" and target.local_plugin_preparation
@@ -583,6 +609,13 @@ async def resolve_local_launch(
             native_args = _prepared_plugin_args(target, replacement)
             if target.elevated:
                 target.cwd = work_dir
+    if not target.uses_worktree_owner:
+        # Project launches receive these defaults from agent-worktrees' launch env.
+        env = await prepare_direct_launch_env_defaults(env, work_dir, native_args, target)
+    elif target.prepared_plugins is not None:
+        _apply_local_launch_env_defaults(
+            env, work_dir, plugin_args=native_args, include_rotation=False,
+        )
     # Assemble once after plugin preparation; envelope arguments are not an argv suffix.
     args = _append_local_launch_arguments(
         cmd, ["--acp", "--stdio", *native_args],
@@ -633,7 +666,7 @@ async def spawn_local(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=work_dir or None,
-        env=env,
+        env=windows_spawn_env(env),
         creationflags=_creation_flags(),
         start_new_session=(sys.platform != "win32"),
         limit=_ACP_STDIO_LIMIT_BYTES,
@@ -679,7 +712,9 @@ def _guarded_windows_script(target: SpawnTarget, session_id: str = "") -> str:
     check = [target.project, *policy_check_args(target.cwd)]
     quoted = " ".join("'" + arg.replace("'", "''") + "'" for arg in check)
     command = _unguarded_remote_cmd(target, session_id, raw_windows_script=True)
+    # The receiving sshd's descriptor carrier must not reach Copilot's own ssh.
     return (
+        f"{POWERSHELL_SCRUB}"
         f"$ErrorActionPreference = 'Stop'; & {quoted} | Out-Null; "
         "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "
         "$ErrorActionPreference = 'Continue'; "
@@ -717,7 +752,7 @@ def _unguarded_remote_cmd(
     copilot = target.copilot_path or "copilot"
     breadcrumb = _breadcrumb_prelude(session_id)
 
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.project and target.uses_worktree_owner:
         # ``--json`` marks the launch as non-interactive: it forces the
         # binstub's ``resolve`` step to skip the TTY picker and resolve the
         # worktree deterministically (by ``--worktree-id`` or ``--new``).
@@ -881,33 +916,22 @@ def _effective_auth_hooks(hooks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-async def spawn_ssh(
+async def prepare_ssh_launch(
     target: SpawnTarget,
     *,
     tracker: ConnectTracker | None = None,
     connect_timeout: float | None = None,
     session_id: str = "",
-) -> AgentProcess:
-    """Spawn a Copilot ACP agent on a remote machine via SSH.
+) -> tuple[ConnectionManager, str, list[str]]:
+    """Prepare a remote Copilot ACP launch over SSH without opening its channel.
 
-    Uses ssh-manager's ConnectionManager for ControlMaster multiplexing.
-    The manager maintains a persistent master connection per host, and
-    subsequent ACP sessions multiplex over it (on Unix). On Windows,
-    falls back to direct SSH (no multiplexing).
-
-    Auth hooks from the machine topology are applied automatically:
-    - Port forwards (-R) are passed to the master connection
-    - Environment variables are injected into the remote command
-    - Local service liveness is checked before connecting
-
-    SSH hardening (BatchMode, -T, ConnectTimeout, ServerAliveInterval)
-    is handled by ssh-manager's base args.
-
-    When ``connect_timeout`` is set, the SSH connect (stage SSH_TO_TARGET) is
-    retried with backoff until the deadline -- patience for a booting
-    codespace / wake-on-LAN / ProxyJump host. Without it, a single attempt is
-    made (fast fail), preserving legacy behavior. ``tracker`` records
-    per-stage checkpoints.
+    Returns ``(manager, remote_cmd, port_forwards)``: the connected ssh-manager
+    ConnectionManager, the remote launch command and the live auth-hook ``-R``
+    forwards. Auth hooks are applied (forwards to the master connection, env
+    into the remote command, local liveness checked first); ssh-manager's base
+    args carry the SSH hardening. With ``connect_timeout`` the SSH connect
+    (stage SSH_TO_TARGET) retries with backoff until the deadline; without it,
+    one fast attempt is made. ``tracker`` records per-stage checkpoints.
     """
     from .hosting_policy import require_target_hosting
 
@@ -921,45 +945,15 @@ async def spawn_ssh(
     # The local auth-relay port liveness is the early-warning signal -- if it is
     # down, remote auth cannot work.
     tracker.started(ConnectStage.TARGET_AUTH_ENV, f"host={target.host}")
-    port_forwards: list[str] = []
-    auth_env: dict[str, str] = {}
-    dead_ports: list[int] = []
-    for hook in _effective_auth_hooks(target.auth_hooks):
-        local_port = hook.get("local_port", 0)
-        remote_port = hook.get("remote_port") or local_port
-        hook_name = hook.get("name", "unknown")
-        if local_port:
-            if not _check_port_alive(local_port):
-                dead_ports.append(local_port)
-                log.warning(
-                    "Auth hook '%s': local port %d is not listening -- "
-                    "skipping port forward (auth may not work on remote)",
-                    hook_name, local_port,
-                )
-            else:
-                port_forwards.append(f"-R {remote_port}:127.0.0.1:{local_port}")
-                log.info(
-                    "Auth hook '%s': forwarding remote:%d -> local:%d",
-                    hook_name, remote_port, local_port,
-                )
-        hook_env = hook.get("env", {})
-        if hook_env:
-            auth_env.update(hook_env)
-            log.info(
-                "Auth hook '%s': injecting env vars: %s",
-                hook_name, list(hook_env.keys()),
-            )
-    if dead_ports:
-        tracker.failed(
-            ConnectStage.TARGET_AUTH_ENV,
-            f"auth relay local port(s) not listening: {dead_ports}",
-            retryable=False,
-        )
-    else:
-        tracker.reached(
-            ConnectStage.TARGET_AUTH_ENV,
-            f"forwards={len(port_forwards)} env={list(auth_env.keys())}",
-        )
+    manager = get_default_manager()
+    hooks = plan_auth_hooks(
+        _effective_auth_hooks(target.auth_hooks),
+        tracker=tracker,
+        port_alive=_check_port_alive,
+        explicit_remote_loopback=manager.platform.supports_control_master,
+    )
+    port_forwards = hooks.forwards
+    auth_env = hooks.env
 
     # Merge auth env into target env (auth hooks have lowest precedence)
     if auth_env:
@@ -967,71 +961,20 @@ async def spawn_ssh(
         merged.update(target.env)
         target.env = merged
 
-    manager = get_default_manager()
-    source = SSHProfileSource(host_alias=target.host)
-
-    # Stage 3: establish the SSH connection -- patient (retry to deadline) when
-    # connect_timeout is set, else a single fast attempt.
-    tracker.started(ConnectStage.SSH_TO_TARGET, f"host={target.host}")
-    deadline = (time.monotonic() + connect_timeout) if connect_timeout else None
-    attempt = 0
-    backoff = 2.0
-    while True:
-        attempt += 1
-        try:
-            await manager.ensure_connected(
-                target.host, source, port_forwards=port_forwards or None,
-            )
-            tracker.reached(
-                ConnectStage.SSH_TO_TARGET, f"host={target.host} attempt={attempt}"
-            )
-            break
-        except (ConnectionError, TimeoutError) as exc:
-            # Transient: the host may still be booting / waking. Retry until the
-            # deadline, then fail fast with a staged, retryable error.
-            now = time.monotonic()
-            if deadline is None or now + backoff >= deadline:
-                tracker.failed(
-                    ConnectStage.SSH_TO_TARGET,
-                    f"Failed to establish SSH connection to {target.host}: {exc}",
-                    retryable=True,
-                )
-                raise ConnectError(
-                    ConnectStage.SSH_TO_TARGET,
-                    f"Failed to establish SSH connection to {target.host}: {exc}",
-                    retryable=True,
-                    cause=exc,
-                ) from exc
-            log.info(
-                "SSH connect to %s not ready (attempt %d): %s -- retrying in %.0fs",
-                target.host, attempt, exc, backoff,
-            )
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 1.5, 15.0)
+    await connect_with_auth_hooks(
+        manager, target.host, SSHProfileSource(host_alias=target.host), hooks, tracker, connect_timeout,
+    )
 
     # Bind the worktree identity for remote sessions (parity with the local
-    # spawn path). Resolve the remote worktree up-front so worktree_id + cwd
-    # persist onto the session target -- otherwise SSH sessions store a null
-    # worktree_id and never link back to their worktree, which breaks the
-    # bridge's session<->worktree linkage (managed/live state, duplicate NF
-    # cards). ``resolve --new`` creates the worktree; _build_remote_cmd then
-    # takes its resume branch (--worktree-id) so the binstub launches into the
-    # just-created worktree (no second worktree).
-    #
-    # A resolve failure, or a resolve that returns an incomplete plan (missing
-    # either ``worktree_id`` or ``work_dir``), fails the whole connect attempt
-    # (see below) instead of degrading to a direct launch in an unmanaged,
-    # non-worktree directory -- a degraded launch there just fails a second
-    # time with an unrelated-looking error (an immediate "Connection closed",
-    # or an ACP handshake timeout), hiding the real stage-6 cause. The plan's
-    # ``worktree_id``/``work_dir`` are authoritative over any pre-populated
-    # ``target.cwd`` (e.g. a static ``cwd:`` carried from agent config): a
-    # stale or unrelated configured cwd must never silently substitute for the
-    # just-resolved worktree checkout.
+    # spawn path): resolve up-front so worktree_id + cwd persist onto the
+    # session target and link it to its worktree. ``resolve --new`` creates the
+    # worktree; _build_remote_cmd then takes its resume branch (--worktree-id).
+    # A failed or incomplete resolve fails the connect instead of degrading to
+    # an unmanaged directory (which only fails later with a misleading error).
+    # The plan's ``worktree_id``/``work_dir`` override any configured cwd.
     plan_environment = {}
     if (
-        target.project
-        and (not target.explicit_cwd or target.native_resume_id)
+        target.uses_worktree_owner
         and (
             not target.worktree_id or not target.cwd
             or target.static_plugin_args is not None
@@ -1105,7 +1048,7 @@ async def spawn_ssh(
 
         environment = {**target.env, **plan_environment}
         if target.copilot_path and (
-            not target.project or (target.explicit_cwd and not target.native_resume_id)
+            not target.uses_worktree_owner
         ):
             environment["COPILOT_PATH"] = target.copilot_path
         with tracker.stage(ConnectStage.TARGET_BINSTUB, "prepare receiver repository plugins"):
@@ -1122,9 +1065,24 @@ async def spawn_ssh(
                 manager, launch_target,
                 _guarded_windows_script(launch_target, session_id),
             )
-    log.info("Spawning SSH agent on %s: %s", target.host, remote_cmd)
+    log.info("Prepared SSH agent launch on %s: %s", target.host, remote_cmd)
+    return manager, remote_cmd, port_forwards
 
-    proc = await manager.open_stdio_channel(target.host, remote_cmd)
+
+async def spawn_ssh(
+    target: SpawnTarget,
+    *,
+    tracker: ConnectTracker | None = None,
+    connect_timeout: float | None = None,
+    session_id: str = "",
+) -> AgentProcess:
+    """Run :func:`prepare_ssh_launch`'s command over the manager's stdio channel."""
+    tracker = tracker or ConnectTracker(session_id=session_id)
+    manager, remote_cmd, forwards = await prepare_ssh_launch(
+        target, tracker=tracker, connect_timeout=connect_timeout, session_id=session_id,
+    )
+    assert target.host is not None
+    proc = await open_auth_stdio(manager, target.host, remote_cmd, forwards, tracker)
     return AgentProcess(proc, target)
 
 
@@ -1171,6 +1129,7 @@ def _is_agent_containers_target(target: SpawnTarget) -> bool:
 
 
 _CONTAINERS_POLICY_CONTEXT_ENV = "AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT"
+_CONTAINERS_EXEC_SUBDIR_ENV = "AGENT_CONTAINERS_EXEC_SUBDIR"
 
 
 def _declares_driver_exec_policy(target: SpawnTarget) -> bool:
@@ -1187,14 +1146,12 @@ def _declares_driver_exec_policy(target: SpawnTarget) -> bool:
     return True
 
 
-async def spawn_raw(
-    target: SpawnTarget,
-    *,
-    tracker: ConnectTracker | None = None,
-    session_id: str = "",
-) -> AgentProcess:
-    """Spawn an ACP agent via a raw command (provider agents that handle
-    their own transport, e.g. agent-codespaces wraps SSH + copilot launch)."""
+async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[str, str]]:
+    """Resolve a command target's ``(argv, env)`` without spawning it.
+
+    Command targets are provider agents that own their transport (e.g.
+    agent-codespaces wraps SSH + copilot launch) or elevated launches.
+    """
     from .hosting_policy import require_target_hosting
 
     await require_target_hosting(target)
@@ -1209,12 +1166,14 @@ async def spawn_raw(
     # Fail soft with an actionable error rather than a raw connection failure.
     from . import elevated
     _relay_agent = elevated.relay_agent_for(target.spawn_command)
+    relay_env: dict[str, str] = {}
     if _relay_agent is not None:
         loop = asyncio.get_running_loop()
         try:
-            target.spawn_command = await loop.run_in_executor(
+            relay = await loop.run_in_executor(
                 None, lambda: elevated.rekick_relay_command(_relay_agent)
             )
+            target.spawn_command, relay_env = relay
         except Exception as exc:
             raise RuntimeError(
                 f"elevated sub-daemon for '{_relay_agent}' is not running and "
@@ -1224,37 +1183,50 @@ async def spawn_raw(
             ) from exc
 
     env = os.environ.copy()
-    # Strip bridge's venv vars so child processes use their own Python
-    env.pop("VIRTUAL_ENV", None)
-    env.pop("PYTHONHOME", None)
-    env.update(target.env)
+    # Children use their own Python, and never inherit the bridge's relay token.
+    for name in ("VIRTUAL_ENV", "PYTHONHOME", elevated.ACP_CONNECT_TOKEN_ENV):
+        env.pop(name, None)
+    scrub_posix_fd_state(env)
+    env.update({**target.env, **relay_env})
 
     spawn_command = _reresolve_stale_interpreter(list(target.spawn_command))
-    if _is_agent_containers_target(target) and target.copilot_args:
-        # Forwarded via env, not trailing argv: on Windows the wrapper is
-        # often a `.cmd` shim that `_wrap_batch_for_windows` below routes
-        # through `cmd.exe`, which reparses metacharacters in argv but
-        # passes the environment block through untouched -- so this is the
-        # only reparsing-safe channel regardless of which binstub a given
-        # install resolves to. `agent-containers exec`'s own CLI reads this
-        # var (see AGENT_CONTAINERS_EXEC_COPILOT_ARGS in its resolver.py).
-        env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"] = json.dumps(target.copilot_args)
+    copilot_args = list(target.copilot_args)
     env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
+    env.pop(_CONTAINERS_EXEC_SUBDIR_ENV, None)
+    if _is_agent_containers_target(target):
+        from ._container_provider_env import apply_container_provider_env
+        apply_container_provider_env(target.venue, env)
     if _is_agent_containers_target(target) and _declares_driver_exec_policy(target):
-        # A driver-exec member has no Session Host to run the portable
-        # receiver, so its exec wrapper runs it, bound to this installation.
         from .portable_policy import selected_context
+        from .venue_plugins import prepare_driver_exec_plugins
 
         env[_CONTAINERS_POLICY_CONTEXT_ENV] = await asyncio.to_thread(selected_context)
+        for directory in await prepare_driver_exec_plugins(target):
+            copilot_args.extend(("--plugin-dir", directory))
+    if _is_agent_containers_target(target) and target.subdir:
+        from .subtree_targeting import apply_container_exec_subdir_env
+        apply_container_exec_subdir_env(target, env)
+    if _is_agent_containers_target(target) and copilot_args:
+        env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"] = json.dumps(copilot_args)
     args = _wrap_batch_for_windows(spawn_command, env)
-    log.info("Spawning command agent: %s", " ".join(args))
+    log.info("Prepared command agent launch: %s", " ".join(args))
+    return args, env
 
+
+async def spawn_raw(
+    target: SpawnTarget,
+    *,
+    tracker: ConnectTracker | None = None,
+    session_id: str = "",
+) -> AgentProcess:
+    """Spawn :func:`prepare_command_launch`'s command as a directly owned child."""
+    args, env = await prepare_command_launch(target)
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=env,
+        env=windows_spawn_env(env),
         creationflags=_creation_flags(),
         start_new_session=(sys.platform != "win32"),
         limit=_ACP_STDIO_LIMIT_BYTES,

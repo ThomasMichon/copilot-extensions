@@ -1,10 +1,7 @@
 {
   "name": "budget-guidance",
-  "description": "Current usage and quota lookup with attributable provider-neutral readings, sustainable monthly pace estimates and optional economy advice. Credential-free foreground-session captures; no request blocking, model selection or delegation strategy.",
+  "description": "Read monthly quota and usage from the requesting Copilot session on demand.",
   "version": "0.1.0-dev16",
-  "runtimeScope": "universal",
-  "hooks": "hooks.json",
-  "sessionContext": "session-context.json",
   "author": {
     "name": "Thomas Michon"
   },
@@ -12,12 +9,8 @@
   "repository": "https://github.com/ThomasMichon/copilot-extensions",
   "license": "MIT",
   "keywords": [
-    "budget",
+    "quota",
     "usage",
-    "economy",
-    "guidance"
-  ],
-  "skills": [
-    "skills/"
+    "sdk-extension"
   ]
 }

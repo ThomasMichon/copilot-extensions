@@ -159,6 +159,34 @@ def test_fresh_daemon_retains_only_selected_gh_directory(
     assert inherited["PATH"] == os.pathsep.join(("portable", "unrelated-stale-bin"))
 
 
+def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
+    from agent_worktrees.daemon_launch_context import build
+
+    keys = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA")
+    selected = {key: str(tmp_path / "selected-profile" / key) for key in keys}
+    other = {key: str(tmp_path / "os-profile" / key) for key in keys}
+    inherited = {**selected, "PATH": str(tmp_path / "empty-bin")}
+    probes: list[object | None] = []
+
+    def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
+        return {**other, **overrides}
+
+    def launch(*, slot: object | None, refresh: bool = True) -> dict[str, str]:
+        def probe() -> object | None:
+            probes.append(slot)
+            return slot
+
+        return build(inherited, refresh=refresh, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
+                     auth_excluded=(), scoped=(), paths=(), app_slot=probe)
+
+    kept, refreshed = launch(slot=tmp_path / "slot"), launch(slot=None)
+    assert {key: kept[key] for key in keys} == selected
+    assert {key: refreshed[key] for key in keys} == other
+    probes.clear()
+    launch(slot=tmp_path / "slot", refresh=False)
+    assert probes == []
+
+
 def test_contained_daemon_never_replaces_sandbox_roots(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
@@ -169,6 +197,61 @@ def test_contained_daemon_never_replaces_sandbox_roots(
     monkeypatch.setattr(environment, "fresh_user_environment",
                         lambda **kw: pytest.fail("must not escape the isolated test environment"))
     assert runtime._daemon_environment() == inherited
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("report_key", ["AGENT_CONFIGURATION_CONTEXT", "Agent_Configuration_Context"])
+def test_monitor_drops_operation_report_but_keeps_installation_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refresh: bool, report_key: str,
+) -> None:
+    inherited = {
+        "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PATH": "fixture",
+        report_key: '{"version":1,"state_root":{"status":"unbound"}}',
+        "COPILOT_EXTENSIONS_CONTEXT": "selected-cell",
+    }
+    monkeypatch.setattr(runtime, "_core_helper", lambda name, local: local)
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", path=os.path))
+    monkeypatch.setattr(agent_procutil, "contained_test_mode", lambda: not refresh)
+    monkeypatch.setattr(status_updater_cli, "_background_environment", lambda: inherited.copy())
+    monkeypatch.setattr(git_discovery, "resolve_git", lambda **kw: str(tmp_path / "git.exe"))
+    calls = []
+
+    def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
+        calls.append(dict(overrides))
+        return {**inherited, **overrides, "AGENT_CONFIGURATION_CONTEXT": "os-report"}
+
+    monkeypatch.setattr(environment, "fresh_user_environment", fresh)
+    result = runtime._daemon_environment()
+    assert not any(key.upper() == "AGENT_CONFIGURATION_CONTEXT" for key in result)
+    assert result["COPILOT_EXTENSIONS_CONTEXT"] == "selected-cell"
+    assert report_key in inherited
+    assert len(calls) == int(refresh)
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("witness_key", ["UPDATE_DRIVER_WITNESS", "Update_Driver_Witness"])
+def test_monitor_drops_ephemeral_update_driver_witness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refresh: bool, witness_key: str,
+) -> None:
+    inherited = {
+        "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PATH": "fixture",
+        witness_key: '{"version":1,"request_id":"req-ephemeral"}',
+        "COPILOT_EXTENSIONS_CONTEXT": "selected-cell",
+    }
+    monkeypatch.setattr(runtime, "_core_helper", lambda name, local: local)
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", path=os.path))
+    monkeypatch.setattr(agent_procutil, "contained_test_mode", lambda: not refresh)
+    monkeypatch.setattr(status_updater_cli, "_background_environment", lambda: inherited.copy())
+    monkeypatch.setattr(git_discovery, "resolve_git", lambda **kw: str(tmp_path / "git.exe"))
+    monkeypatch.setattr(
+        environment,
+        "fresh_user_environment",
+        lambda *, overrides: {**inherited, **overrides, "UPDATE_DRIVER_WITNESS": "os-witness"},
+    )
+    result = runtime._daemon_environment()
+    assert not any(key.upper() == "UPDATE_DRIVER_WITNESS" for key in result)
+    assert result["COPILOT_EXTENSIONS_CONTEXT"] == "selected-cell"
+    assert witness_key in inherited
 
 
 @pytest.mark.parametrize("selection", ["portable/git.exe", "git.exe"])
@@ -217,6 +300,7 @@ def test_native_fresh_environment_real_leased_daemon_git(
         "PATH": os.pathsep.join((str(portable), str(tmp_path / "stale-bin"))),
         "WORKTREE_MANAGER_ROOT": str(tmp_path / "selected-manager"),
         "COPILOT_AGENT_SESSION_ID": "fixture-session",
+        "AGENT_CONFIGURATION_CONTEXT": '{"version":1,"state_root":{"status":"unbound"}}',
         "AGENT_WORKTREES_AHP_AUTH_TOKEN": "fixture-secret",
         "GH_CONFIG_DIR": str(tmp_path / "selected-gh"),
         "GH_HOST": "github.example.invalid",
@@ -250,7 +334,8 @@ def test_native_fresh_environment_real_leased_daemon_git(
         "selected=resolve_git();"
         "r=subprocess.run([selected,'--version'],capture_output=True,text=True);"
         "excluded=not any(k in os.environ for k in "
-        "['GH_TOKEN','GITHUB_TOKEN','COPILOT_AGENT_SESSION_ID','AGENT_WORKTREES_AHP_AUTH_TOKEN']);"
+        "['GH_TOKEN','GITHUB_TOKEN','COPILOT_AGENT_SESSION_ID','AGENT_WORKTREES_AHP_AUTH_TOKEN',"
+        "'AGENT_CONFIGURATION_CONTEXT']);"
         "open(sys.argv[1],'w').write(json.dumps({'exit':r.returncode,'version':r.stdout,"
         "'git':selected,'home':os.environ.get('AGENT_HOME'),"
         "'manager':os.environ.get('WORKTREE_MANAGER_ROOT'),"

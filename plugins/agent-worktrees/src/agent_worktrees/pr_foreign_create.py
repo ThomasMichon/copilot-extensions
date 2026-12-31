@@ -25,6 +25,11 @@ not a full tracked-PR record.
 """
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
+import yaml
+
 from . import claim_history, config as cfg, obligations, pr_config, pr_ops, tracking
 from .codename import is_valid_handle
 from .providers import attribution as attr
@@ -37,6 +42,130 @@ from .pr_ops import _ensure_pr_claim
 #: verbatim, never the cross-provider "open" literal every other provider
 #: uses, so an unnormalized ADO PR would silently open unclaimed.
 _OPEN_STATE_ALIASES = {"active": "open"}
+
+_INELIGIBLE_CLAIMANT_STATUSES = frozenset({"finalizing", "orphaned", "archived"})
+
+
+def _claimant_ineligibility_reason(
+    worktree_id: str,
+    fresh: tracking.WorktreeRecord | None,
+    pre_record: tracking.WorktreeRecord | None,
+    *,
+    require_record: bool,
+) -> str | None:
+    if require_record and pre_record is None:
+        return (
+            f"Selected claimant worktree {worktree_id!r} had no tracking record "
+            "at entry; refusing qualified foreign PR creation before calling the provider."
+        )
+    if fresh is None:
+        if pre_record is not None or require_record:
+            return (
+                f"Selected claimant worktree {worktree_id!r} no longer has a "
+                "tracking record; refusing foreign PR creation before calling the provider."
+            )
+        return None
+    if pre_record is not None:
+        if (fresh.worktree_id, fresh.repo, fresh.branch, fresh.worktree_path) != (
+            pre_record.worktree_id, pre_record.repo, pre_record.branch, pre_record.worktree_path,
+        ):
+            return (
+                f"Selected claimant worktree {worktree_id!r} identity changed "
+                "before PR creation; reload it before retrying."
+            )
+        if (
+            fresh.machine, fresh.execution_machine, fresh.creation_nonce, fresh.started_at,
+        ) != (
+            pre_record.machine, pre_record.execution_machine, pre_record.creation_nonce, pre_record.started_at,
+        ):
+            return (
+                f"Selected claimant worktree {worktree_id!r} incarnation changed "
+                "before PR creation; reload it before retrying."
+            )
+    if getattr(fresh, "reaped_at", None):
+        return (
+            f"Selected claimant worktree {worktree_id!r} is retired/reaped; "
+            "refusing foreign PR creation before calling the provider."
+        )
+    if fresh.status in _INELIGIBLE_CLAIMANT_STATUSES or (
+        fresh.kind in tracking.MANAGED_KINDS and fresh.status in {"complete", "completed"}
+    ):
+        return (
+            f"Selected claimant worktree {worktree_id!r} is {fresh.status} "
+            "and ineligible to accept a new PR claim; refusing foreign PR "
+            "creation before calling the provider."
+        )
+    return None
+
+
+def _resolve_reporting_context_unlocked(
+    rec_path: Path,
+    pre_record: tracking.WorktreeRecord | None,
+    repo_name: str,
+) -> Any:
+    """Resolve or reuse reporting context before acquiring the sidecar lock."""
+    if pre_record is not None:
+        existing = getattr(pre_record, "_reporting_context", None)
+        if existing is not None:
+            return existing
+    from machine_transport import resolve_local_execution_context
+    from . import record_reporting
+
+    try:
+        return record_reporting.local_context(rec_path, repo_name)
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        observed = resolve_local_execution_context(
+            {},
+            hostname=record_reporting._hostname(),
+            environment=record_reporting._platform(),
+        )
+        return record_reporting.UnavailableReportingContext(**vars(observed))
+
+
+def _revalidate_claimant_before_create(
+    rec_path: Path,
+    worktree_id: str,
+    pre_record: tracking.WorktreeRecord | None,
+    *,
+    require_record: bool,
+    repo_name: str,
+) -> str | None:
+    """Re-check claimant identity and eligibility at the short record-lock boundary.
+
+    Always resolves reporting context before locking and releases ``_RecordLock``
+    before returning so no local lock is ever held across discovery or the
+    provider network call.
+    """
+    if require_record and pre_record is None:
+        return _claimant_ineligibility_reason(
+            worktree_id, None, pre_record, require_record=require_record,
+        )
+    if pre_record is None and not require_record and not rec_path.exists():
+        return None
+    if not rec_path.parent.exists():
+        return _claimant_ineligibility_reason(
+            worktree_id, None, pre_record, require_record=require_record,
+        )
+    reporting_context = _resolve_reporting_context_unlocked(rec_path, pre_record, repo_name)
+    try:
+        with tracking._RecordLock(rec_path, require_sidecar=True):
+            fresh = (
+                tracking.load_record(rec_path, reporting_context=reporting_context)
+                if rec_path.exists() else None
+            )
+            return _claimant_ineligibility_reason(
+                worktree_id, fresh, pre_record, require_record=require_record,
+            )
+    except TimeoutError:
+        return (
+            f"Selected claimant worktree {worktree_id!r} record is busy; "
+            "refusing foreign PR creation before calling the provider."
+        )
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, yaml.YAMLError) as exc:
+        return (
+            f"Selected claimant worktree {worktree_id!r} record could not be "
+            f"verified before PR creation: {exc}"
+        )
 
 
 def create_foreign_pr_from_branch(
@@ -55,7 +184,7 @@ def create_foreign_pr_from_branch(
     publication_labels: tuple[str, ...] = (),
     source_workspace: str | None = None,
     expected_head: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Open a PR on ``target_repo`` from ``from_branch`` (already pushed
     there by some other process) and claim it onto ``worktree_id``'s own
     ledger. Returns a result dict shaped like ``create_pr``'s own
@@ -100,6 +229,14 @@ def create_foreign_pr_from_branch(
         }
 
     repo_cfg = resolution.repo_config
+    if repo_cfg is None:
+        return {
+            "error": (
+                f"'{target_repo}' is not a registered repo this machine can "
+                "resolve a PR binding for"
+            ),
+            "repo": target_repo,
+        }
     prcfg = repo_cfg.pr
     if origin is not None:
         try:
@@ -116,6 +253,18 @@ def create_foreign_pr_from_branch(
             ),
             "repo": target_repo,
         }
+    from .providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        enforce_mutation_allowed,
+    )
+    try:
+        enforce_mutation_allowed(
+            "create_pull",
+            provider=prcfg.provider,
+            shadow_only=bool(getattr(prcfg, "shadow_only", False)),
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        return {"error": str(exc), "repo": target_repo, "status": "not-attempted"}
     base_branch = base or repo_cfg.default_branch
 
     if bool(source_workspace) != bool(expected_head):
@@ -154,25 +303,27 @@ def create_foreign_pr_from_branch(
         prcfg.source_attribution if attribution is None else attribution
     )
     if effective_attribution == "codename":
-        # Same provenance gate the local path's codename-mode branch
-        # applies (`attribution.may_publish_codename`): a codename from a
-        # CUSTOM wordlist only publishes when this repo has explicitly
-        # opted into source attribution (`source_attribution_configured`);
-        # the bare implicit default never does, closing exactly the
-        # custom-vocabulary-leak case that check exists to prevent. This
-        # lean no-checkout path never attempts a live codename BACKFILL on
-        # a missing/invalid codename (unlike the local path) -- it
-        # degrades to no marker rather than guessing or crashing.
-        if is_valid_handle(codename) and attr.may_publish_codename(
-            codename_source=(
-                getattr(pre_record, "codename_source", None) if pre_record else None
-            ),
+        from . import identity_marker
+
+        strict_err = identity_marker.preflight_codename_encryption(
+            pre_record,
+            effective_attribution=effective_attribution,
+            source_attribution_configured=prcfg.source_attribution_configured,
+            allow_missing_codename=False,
+        )
+        if strict_err:
+            return {"error": strict_err, "repo": target_repo}
+        if pre_record is not None and is_valid_handle(codename) and attr.may_publish_codename(
+            codename_source=getattr(pre_record, "codename_source", None),
             source_attribution_configured=prcfg.source_attribution_configured,
         ):
             from . import root_chain
-            marker = root_chain.build_codename_marker_with_root(
-                codename, pre_record, config,
-            )
+            try:
+                marker = root_chain.build_codename_marker_with_root(
+                    codename, pre_record, config,
+                )
+            except identity_marker.IdentityMarkerError as exc:
+                return {"error": str(exc), "repo": target_repo}
             full_body = attr.append_marker(body or "", marker)
         else:
             full_body = attr.strip_marker(body or "")
@@ -245,7 +396,7 @@ def create_foreign_pr_from_branch(
                     ),
                     "repo": target_repo,
                 }
-            if source_workspace:
+            if source_workspace and expected_head is not None:
                 from . import pr_foreign_checks
                 try:
                     evidence = pr_foreign_checks.qualify(
@@ -254,19 +405,28 @@ def create_foreign_pr_from_branch(
                     )
                 except ValueError as exc:
                     return {"error": str(exc), "repo": target_repo}
+            claimant_err = _revalidate_claimant_before_create(
+                rec_path,
+                worktree_id,
+                pre_record,
+                require_record=bool(source_workspace and expected_head is not None),
+                repo_name=config.repo_name,
+            )
+            if claimant_err is not None:
+                return {"error": claimant_err, "repo": target_repo}
             creation_attempted = True
             pull = provider.create_pull(scope, token=token)
     except (providers.ProviderError, OSError) as e:
-        result = {"error": str(e), "repo": target_repo}
+        err_result: dict[str, Any] = {"error": str(e), "repo": target_repo}
         if creation_attempted:
-            result.update(
+            err_result.update(
                 publication_state="unknown", head=from_branch, base=base_branch,
                 recovery="Reconcile the existing source PR before retrying; do not force a new PR.",
             )
-        return result
+        return err_result
 
     normalized_state = _OPEN_STATE_ALIASES.get(pull.state, pull.state) or "open"
-    result: dict = {
+    result: dict[str, Any] = {
         "repo": target_repo,
         "url": pull.url,
         "number": pull.number,
@@ -303,8 +463,14 @@ def create_foreign_pr_from_branch(
         # lock and does real I/O, and holding this worktree's record lock
         # across that risks starving a concurrent `require_sidecar=True`
         # updater into a timeout.
+        post_reporting_context = _resolve_reporting_context_unlocked(
+            rec_path, pre_record, config.repo_name,
+        )
         with tracking._RecordLock(rec_path, require_sidecar=True):
-            record = tracking.load_record(rec_path) if rec_path.exists() else None
+            record = (
+                tracking.load_record(rec_path, reporting_context=post_reporting_context)
+                if rec_path.exists() else None
+            )
             if record is None:
                 raise FileNotFoundError(f"no tracking record for {worktree_id!r}")
             target_pr = tracking.PRRecord(

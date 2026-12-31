@@ -5,26 +5,25 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 import agent_worktrees.__main__ as main
+from agent_worktrees import config as cfg
 from agent_worktrees import knowledge_plugins as kp
+from agent_worktrees import repos as repos_mod
+from agent_worktrees import state_root
 
-
-@pytest.fixture(autouse=True)
-def isolate_instruction_namespace_preparation(monkeypatch):
-    # Real Git companion preparation is covered by test_local_cache_refresh.
-    from agent_worktrees import local_cache_refresh
-
-    monkeypatch.setattr(local_cache_refresh, "prepare_companion_instructions", lambda knowledge: None)
+if TYPE_CHECKING:
+    from multiprocessing.synchronize import Barrier
 
 
 def _concurrent_compose_worker(
     harness_path: str,
     knowledge_path: str,
     iterations: int,
-    barrier,
+    barrier: Barrier,
 ) -> None:
     """Spawn-safe overlay writer used on both Windows and POSIX."""
     for _ in range(iterations):
@@ -33,7 +32,7 @@ def _concurrent_compose_worker(
 
 
 def _write_settings(
-    repo: Path, data: dict, *, local: bool = False, claude: bool = False
+    repo: Path, data: dict[str, Any], *, local: bool = False, claude: bool = False
 ) -> None:
     directory = repo / ".claude" if claude else repo / ".github" / "copilot"
     directory.mkdir(parents=True, exist_ok=True)
@@ -41,29 +40,34 @@ def _write_settings(
     (directory / name).write_text(json.dumps(data), encoding="utf-8")
 
 
-def _read_overlay(harness: Path) -> dict:
-    return json.loads(
+def _read_overlay(harness: Path) -> dict[str, Any]:
+    overlay: dict[str, Any] = json.loads(
         (harness / ".github" / "copilot" / "settings.local.json").read_text(
             encoding="utf-8"
         )
     )
+    return overlay
+
+
+def _config(knowledge_repo: str) -> cfg.Config:
+    return cast("cfg.Config", SimpleNamespace(knowledge_repo=knowledge_repo))
 
 
 def _pair_resolution(
     harness: Path, knowledge: Path, *, knowledge_repo: str = "private"
-):
-    return kp.state_root.StatePair(
+) -> state_root.StatePair:
+    return state_root.StatePair(
         paired=True,
         pair_id="pair-1",
         pair_ref="machine/private/wt-k",
         pair_kind="worktree",
-        current=kp.state_root.PairCheckout(
+        current=state_root.PairCheckout(
             role="harness",
             path=str(harness),
             repo="harness",
             worktree_id="wt-h",
         ),
-        sibling=kp.state_root.PairCheckout(
+        sibling=state_root.PairCheckout(
             role="knowledge",
             path=str(knowledge),
             repo=knowledge_repo,
@@ -73,8 +77,8 @@ def _pair_resolution(
 
 
 def test_paired_compose_uses_knowledge_worktree_and_carries_remote(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness-worktree"
     knowledge = tmp_path / "knowledge-worktree"
     harness.mkdir()
@@ -125,10 +129,10 @@ def test_paired_compose_uses_knowledge_worktree_and_carries_remote(
         local=True,
     )
     resolution = _pair_resolution(harness, knowledge)
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
     summary = kp.compose_from_pair(
-        cwd=harness, config=SimpleNamespace(knowledge_repo="private")
+        cwd=harness, config=_config("private")
     )
     overlay = _read_overlay(harness)
 
@@ -148,7 +152,7 @@ def test_paired_compose_uses_knowledge_worktree_and_carries_remote(
     assert overlay["enabledPlugins"]["mine@unmanaged"] is True
 
 
-def test_compose_excludes_knowledge_self_harness_plugin(tmp_path: Path):
+def test_compose_excludes_knowledge_self_harness_plugin(tmp_path: Path) -> None:
     """A knowledge repo's own `*-harness` plugin never grafts into the harness.
 
     It is the knowledge repo's self-referential maintenance surface (same
@@ -184,7 +188,7 @@ def test_compose_excludes_knowledge_self_harness_plugin(tmp_path: Path):
     assert "knowledge-harness@personal" not in summary["conflicts"]["enabled_plugins"]
 
 
-def test_compose_preserves_unowned_legacy_self_harness_enable(tmp_path: Path):
+def test_compose_preserves_unowned_legacy_self_harness_enable(tmp_path: Path) -> None:
     """Legacy marketplace compatibility does not prove ownership of an enable.
 
     Exclude the personal contribution without deleting an unreceipted choice.
@@ -234,7 +238,7 @@ def test_compose_preserves_unowned_legacy_self_harness_enable(tmp_path: Path):
     assert "knowledge-harness@personal" not in overlay[kp._OVERLAY_KEY]["enabledPlugins"]
 
 
-def test_repointed_knowledge_retires_old_managed_entries(tmp_path: Path):
+def test_repointed_knowledge_retires_old_managed_entries(tmp_path: Path) -> None:
     harness = tmp_path / "harness"
     first = tmp_path / "knowledge-one"
     second = tmp_path / "knowledge-two"
@@ -276,7 +280,7 @@ def test_repointed_knowledge_retires_old_managed_entries(tmp_path: Path):
 
 def test_same_pair_recompose_converges_advanced_source_and_preserves_unmanaged(
     tmp_path: Path,
-):
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -337,8 +341,8 @@ def test_same_pair_recompose_converges_advanced_source_and_preserves_unmanaged(
 
 
 def test_legacy_anchor_overlay_is_adopted_and_repointed_to_pair(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness"
     anchor = tmp_path / "knowledge-anchor"
     worktree = tmp_path / "knowledge-worktree"
@@ -392,11 +396,11 @@ def test_legacy_anchor_overlay_is_adopted_and_repointed_to_pair(
     )
 
     resolution = _pair_resolution(harness, worktree)
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
-    monkeypatch.setattr(kp.repos_mod, "resolve_path", lambda _name: str(anchor))
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(repos_mod, "resolve_path", lambda _name: str(anchor))
 
     kp.compose_from_pair(
-        cwd=harness, config=SimpleNamespace(knowledge_repo="private")
+        cwd=harness, config=_config("private")
     )
     overlay = _read_overlay(harness)
     assert Path(
@@ -409,7 +413,7 @@ def test_legacy_anchor_overlay_is_adopted_and_repointed_to_pair(
 
 def test_markerless_operator_local_marketplace_and_extra_enable_are_preserved(
     tmp_path: Path,
-):
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     operator = tmp_path / "operator-marketplace"
@@ -461,7 +465,7 @@ def test_markerless_operator_local_marketplace_and_extra_enable_are_preserved(
     }
 
 
-def test_markerless_legacy_false_disable_is_preserved(tmp_path: Path):
+def test_markerless_legacy_false_disable_is_preserved(tmp_path: Path) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -501,7 +505,7 @@ def test_markerless_legacy_false_disable_is_preserved(tmp_path: Path):
     assert summary["enabled_plugins"] == []
 
 
-def test_markerless_legacy_stale_extra_enable_is_preserved(tmp_path: Path):
+def test_markerless_legacy_stale_extra_enable_is_preserved(tmp_path: Path) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -547,7 +551,7 @@ def test_markerless_legacy_stale_extra_enable_is_preserved(tmp_path: Path):
 
 def test_marked_overlay_preserves_modified_and_unmanaged_local_namespace(
     tmp_path: Path,
-):
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -594,7 +598,7 @@ def test_marked_overlay_preserves_modified_and_unmanaged_local_namespace(
     ]
 
 
-def test_unmanaged_collision_is_preserved(tmp_path: Path):
+def test_unmanaged_collision_is_preserved(tmp_path: Path) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -629,7 +633,7 @@ def test_unmanaged_collision_is_preserved(tmp_path: Path):
     assert summary["conflicts"]["enabled_plugins"] == ["skill@mine"]
 
 
-def test_knowledge_true_overrides_harness_committed_opt_in_false(tmp_path: Path):
+def test_knowledge_true_overrides_harness_committed_opt_in_false(tmp_path: Path) -> None:
     """A harness plugin shipped `defaultEnabled: false` (opt-in) is exactly what
     a knowledge repo's own `true` should be able to turn on -- that's the whole
     point of an opt-in flag (see AGENTS.md / CONTRIBUTING.md capability-design
@@ -673,7 +677,7 @@ def test_knowledge_true_overrides_harness_committed_opt_in_false(tmp_path: Path)
     ]
 
 
-def test_knowledge_true_does_not_duplicate_harness_committed_true(tmp_path: Path):
+def test_knowledge_true_does_not_duplicate_harness_committed_true(tmp_path: Path) -> None:
     """A plugin already `true` in the harness's own committed settings needs no
     duplicate entry in the overlay, and is not reported as a conflict either."""
     harness = tmp_path / "harness"
@@ -706,7 +710,7 @@ def test_knowledge_true_does_not_duplicate_harness_committed_true(tmp_path: Path
     assert summary["enabled_plugins"] == []
 
 
-def test_claude_local_marketplace_and_disable_are_conflicts(tmp_path: Path):
+def test_claude_local_marketplace_and_disable_are_conflicts(tmp_path: Path) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -757,7 +761,7 @@ def test_claude_local_marketplace_and_disable_are_conflicts(tmp_path: Path):
     ]
 
 
-def test_native_committed_settings_override_claude_local_conflicts(tmp_path: Path):
+def test_native_committed_settings_override_claude_local_conflicts(tmp_path: Path) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -800,7 +804,7 @@ def test_native_committed_settings_override_claude_local_conflicts(tmp_path: Pat
 
 def test_harness_committed_marketplace_collision_still_allows_opt_in_override(
     tmp_path: Path,
-):
+) -> None:
     """A knowledge-repo marketplace redeclaration that merely collides with the
     harness's own *committed* marketplace name (no operator/native override
     involved) must not block that marketplace's `name@...` enabledPlugins
@@ -843,7 +847,7 @@ def test_harness_committed_marketplace_collision_still_allows_opt_in_override(
 
 def test_operator_local_marketplace_collision_still_blocks_override(
     tmp_path: Path,
-):
+) -> None:
     """Unlike a purely committed-tier collision, a collision where the
     operator's own local/native settings.local.json also redefines the
     marketplace remains a genuine, unresolved conflict and must still block
@@ -891,14 +895,14 @@ def test_operator_local_marketplace_collision_still_blocks_override(
 
 
 def test_unpaired_resolution_is_successful_noop_without_writing(
-    tmp_path: Path, monkeypatch
-):
-    resolution = kp.state_root.StatePair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolution = state_root.StatePair(
         paired=False, error="current directory is not a tracked worktree"
     )
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
     summary = kp.compose_from_pair(
-        cwd=tmp_path, config=SimpleNamespace(knowledge_repo="private")
+        cwd=tmp_path, config=_config("private")
     )
     assert summary == {
         "action": "no-op",
@@ -910,7 +914,7 @@ def test_unpaired_resolution_is_successful_noop_without_writing(
     assert not (tmp_path / ".github" / "copilot" / "settings.local.json").exists()
 
 
-def test_stale_pair_retires_exact_managed_overlay(tmp_path: Path, monkeypatch):
+def test_stale_pair_retires_exact_managed_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -925,10 +929,10 @@ def test_stale_pair_retires_exact_managed_overlay(tmp_path: Path, monkeypatch):
         },
     )
     kp.compose(harness, knowledge, pair_id="pair-1", pair_kind="worktree")
-    resolution = kp.state_root.StatePair(
+    resolution = state_root.StatePair(
         paired=True,
         pair_id="pair-1",
-        current=kp.state_root.PairCheckout(
+        current=state_root.PairCheckout(
             role="harness",
             path=str(harness),
             repo="harness",
@@ -936,10 +940,10 @@ def test_stale_pair_retires_exact_managed_overlay(tmp_path: Path, monkeypatch):
         ),
         error="paired sibling 'machine/private/wt-k' has no local record",
     )
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
     summary = kp.compose_from_pair(
-        cwd=harness, config=SimpleNamespace(knowledge_repo="private")
+        cwd=harness, config=_config("private")
     )
     assert summary["action"] == "retired"
     assert summary["pair_error"] == (
@@ -953,15 +957,15 @@ def test_stale_pair_retires_exact_managed_overlay(tmp_path: Path, monkeypatch):
     assert not (harness / ".github" / "copilot" / "settings.local.json").exists()
     assert (
         kp.compose_from_pair(
-            cwd=harness, config=SimpleNamespace(knowledge_repo="private")
+            cwd=harness, config=_config("private")
         )["action"]
         == "no-op"
     )
 
 
 def test_removed_pair_retires_overlay_only_for_tracked_stateless_harness(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -976,9 +980,9 @@ def test_removed_pair_retires_overlay_only_for_tracked_stateless_harness(
         },
     )
     kp.compose(harness, knowledge, pair_id="removed-pair", pair_kind="worktree")
-    resolution = kp.state_root.StatePair(
+    resolution = state_root.StatePair(
         paired=False,
-        current=kp.state_root.PairCheckout(
+        current=state_root.PairCheckout(
             role="",
             path=str(harness),
             repo="harness",
@@ -986,13 +990,13 @@ def test_removed_pair_retires_overlay_only_for_tracked_stateless_harness(
         ),
         error="worktree 'wt-h' is not paired",
     )
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
     config = SimpleNamespace(
         knowledge_repo="private",
         repos={"harness": SimpleNamespace(stateless=True)},
     )
 
-    summary = kp.compose_from_pair(cwd=harness, config=config)
+    summary = kp.compose_from_pair(cwd=harness, config=cast("cfg.Config", config))
     assert summary["action"] == "retired"
     assert summary["pair_error"] == "worktree 'wt-h' is not paired"
     assert summary["file_removed"] is True
@@ -1007,11 +1011,11 @@ def test_removed_pair_retires_overlay_only_for_tracked_stateless_harness(
 )
 def test_mismatch_or_unbound_pair_retires_managed_overlay(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     binding: str,
     knowledge_repo: str,
     message: str,
-):
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge-old"
     harness.mkdir()
@@ -1029,10 +1033,10 @@ def test_mismatch_or_unbound_pair_retires_managed_overlay(
     resolution = _pair_resolution(
         harness, knowledge, knowledge_repo=knowledge_repo
     )
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
     summary = kp.compose_from_pair(
-        cwd=harness, config=SimpleNamespace(knowledge_repo=binding)
+        cwd=harness, config=_config(binding)
     )
     assert summary["action"] == "retired"
     assert message in summary["pair_error"]
@@ -1048,11 +1052,11 @@ def test_mismatch_or_unbound_pair_retires_managed_overlay(
 )
 def test_pair_requires_live_binding_and_knowledge_identity(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     binding: str,
     knowledge_repo: str,
     message: str,
-):
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -1060,10 +1064,10 @@ def test_pair_requires_live_binding_and_knowledge_identity(
     resolution = _pair_resolution(
         harness, knowledge, knowledge_repo=knowledge_repo
     )
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
     summary = kp.compose_from_pair(
-        cwd=harness, config=SimpleNamespace(knowledge_repo=binding)
+        cwd=harness, config=_config(binding)
     )
     assert summary["action"] == "no-op"
     assert message in summary["pair_error"]
@@ -1071,8 +1075,8 @@ def test_pair_requires_live_binding_and_knowledge_identity(
 
 
 def test_compose_from_pair_disabled_withholds_composition(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`compose_knowledge_plugins: false` withholds composition entirely.
 
     The pair remains valid (`paired: True`) -- only plugin grafting is
@@ -1092,13 +1096,13 @@ def test_compose_from_pair_disabled_withholds_composition(
         },
     )
     resolution = _pair_resolution(harness, knowledge)
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
     config = SimpleNamespace(
         knowledge_repo="private",
         repos={"harness": SimpleNamespace(compose_knowledge_plugins=False)},
     )
 
-    summary = kp.compose_from_pair(cwd=harness, config=config)
+    summary = kp.compose_from_pair(cwd=harness, config=cast("cfg.Config", config))
 
     assert summary["action"] == "disabled"
     assert summary["paired"] is True
@@ -1106,8 +1110,8 @@ def test_compose_from_pair_disabled_withholds_composition(
 
 
 def test_compose_from_pair_disabled_retires_prior_composition(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Turning the toggle off after a prior compose retires what it added."""
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
@@ -1129,13 +1133,13 @@ def test_compose_from_pair_disabled_retires_prior_composition(
     )
 
     resolution = _pair_resolution(harness, knowledge)
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
     config = SimpleNamespace(
         knowledge_repo="private",
         repos={"harness": SimpleNamespace(compose_knowledge_plugins=False)},
     )
 
-    summary = kp.compose_from_pair(cwd=harness, config=config)
+    summary = kp.compose_from_pair(cwd=harness, config=cast("cfg.Config", config))
 
     assert summary["action"] == "disabled"
     assert summary["changed"] is True
@@ -1146,8 +1150,8 @@ def test_compose_from_pair_disabled_retires_prior_composition(
 
 
 def test_stale_retirement_preserves_modified_managed_value(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -1169,10 +1173,10 @@ def test_stale_retirement_preserves_modified_managed_value(
     overlay["extraKnownMarketplaces"]["personal"] = operator_value
     overlay["theme"] = "operator-choice"
     _write_settings(harness, overlay, local=True)
-    resolution = kp.state_root.StatePair(
+    resolution = state_root.StatePair(
         paired=True,
         pair_id="pair-1",
-        current=kp.state_root.PairCheckout(
+        current=state_root.PairCheckout(
             role="harness",
             path=str(harness),
             repo="harness",
@@ -1180,10 +1184,10 @@ def test_stale_retirement_preserves_modified_managed_value(
         ),
         error="paired sibling disappeared",
     )
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
     summary = kp.compose_from_pair(
-        cwd=harness, config=SimpleNamespace(knowledge_repo="private")
+        cwd=harness, config=_config("private")
     )
     overlay = _read_overlay(harness)
     assert summary["action"] == "retired"
@@ -1195,8 +1199,8 @@ def test_stale_retirement_preserves_modified_managed_value(
 
 
 def test_unpaired_harness_does_not_retire_anchor_overlay(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge-anchor"
     harness.mkdir()
@@ -1212,9 +1216,9 @@ def test_unpaired_harness_does_not_retire_anchor_overlay(
     )
     kp.compose(harness, knowledge)
     before = _read_overlay(harness)
-    resolution = kp.state_root.StatePair(
+    resolution = state_root.StatePair(
         paired=False,
-        current=kp.state_root.PairCheckout(
+        current=state_root.PairCheckout(
             role="harness",
             path=str(harness),
             repo="harness",
@@ -1222,10 +1226,10 @@ def test_unpaired_harness_does_not_retire_anchor_overlay(
         ),
         error="worktree 'wt-h' is not paired",
     )
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
     summary = kp.compose_from_pair(
-        cwd=harness, config=SimpleNamespace(knowledge_repo="private")
+        cwd=harness, config=_config("private")
     )
     assert summary["action"] == "no-op"
     assert summary["retired"] is False
@@ -1233,16 +1237,16 @@ def test_unpaired_harness_does_not_retire_anchor_overlay(
 
 
 def test_stale_pair_with_malformed_overlay_is_hard_failure(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness"
     output = harness / ".github" / "copilot" / "settings.local.json"
     output.parent.mkdir(parents=True)
     output.write_text("{ malformed", encoding="utf-8")
-    resolution = kp.state_root.StatePair(
+    resolution = state_root.StatePair(
         paired=True,
         pair_id="pair-1",
-        current=kp.state_root.PairCheckout(
+        current=state_root.PairCheckout(
             role="harness",
             path=str(harness),
             repo="harness",
@@ -1250,18 +1254,18 @@ def test_stale_pair_with_malformed_overlay_is_hard_failure(
         ),
         error="paired sibling disappeared",
     )
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
     with pytest.raises(kp.KnowledgePluginError, match="cannot read existing"):
         kp.compose_from_pair(
-            cwd=harness, config=SimpleNamespace(knowledge_repo="private")
+            cwd=harness, config=_config("private")
         )
     assert output.read_text(encoding="utf-8") == "{ malformed"
 
 
 def test_config_load_failure_preserves_pair_owned_overlay(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -1279,12 +1283,12 @@ def test_config_load_failure_preserves_pair_owned_overlay(
     output = harness / ".github" / "copilot" / "settings.local.json"
     before = output.read_bytes()
     resolution = _pair_resolution(harness, knowledge)
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
-    def _fail_config(*_args, **_kwargs):
+    def _fail_config(*_args: object, **_kwargs: object) -> None:
         raise OSError("config denied")
 
-    monkeypatch.setattr(kp.cfg, "load_config", _fail_config)
+    monkeypatch.setattr(cfg, "load_config", _fail_config)
 
     with pytest.raises(kp.KnowledgePluginError, match="config denied"):
         kp.compose_from_pair(cwd=harness)
@@ -1292,8 +1296,8 @@ def test_config_load_failure_preserves_pair_owned_overlay(
 
 
 def test_cli_json_distinguishes_safe_noop_from_unsanitized_error(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     safe = {
         "action": "no-op",
         "paired": False,
@@ -1305,7 +1309,7 @@ def test_cli_json_distinguishes_safe_noop_from_unsanitized_error(
     assert main.cmd_knowledge_dispatch(["compose-plugins", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == safe
 
-    def _fail(**_kwargs):
+    def _fail(**_kwargs: object) -> None:
         raise kp.KnowledgePluginError("unsafe malformed overlay")
 
     monkeypatch.setattr(kp, "compose_from_pair", _fail)
@@ -1319,29 +1323,29 @@ def test_cli_json_distinguishes_safe_noop_from_unsanitized_error(
 
 
 def test_pair_config_loads_by_harness_record_for_bare_resume(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
     knowledge.mkdir()
     resolution = _pair_resolution(harness, knowledge)
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
-    monkeypatch.setattr(kp.cfg, "project_dir", lambda name: tmp_path / f".{name}")
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(cfg, "project_dir", lambda name: tmp_path / f".{name}")
     loaded_paths: list[Path] = []
 
-    def _load(path):
+    def _load(path: Path) -> SimpleNamespace:
         loaded_paths.append(path)
         return SimpleNamespace(knowledge_repo="private")
 
-    monkeypatch.setattr(kp.cfg, "load_config", _load)
+    monkeypatch.setattr(cfg, "load_config", _load)
 
     pair = kp.resolve_pair(cwd=harness)
     assert pair.harness_path == harness.resolve()
     assert loaded_paths == [tmp_path / ".harness" / "config.yaml"]
 
 
-def test_existing_malformed_local_settings_are_never_replaced(tmp_path: Path):
+def test_existing_malformed_local_settings_are_never_replaced(tmp_path: Path) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     output = harness / ".github" / "copilot" / "settings.local.json"
@@ -1356,7 +1360,7 @@ def test_existing_malformed_local_settings_are_never_replaced(tmp_path: Path):
 
 def test_explicit_compose_rejects_identical_checkout_paths_before_reading(
     tmp_path: Path,
-):
+) -> None:
     checkout = tmp_path / "checkout"
     source = checkout / ".github" / "copilot" / "settings.json"
     source.parent.mkdir(parents=True)
@@ -1372,21 +1376,21 @@ def test_explicit_compose_rejects_identical_checkout_paths_before_reading(
 
 
 def test_pair_rejects_identical_checkout_paths_without_retiring_overlay(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     checkout = tmp_path / "checkout"
     output = checkout / ".github" / "copilot" / "settings.local.json"
     output.parent.mkdir(parents=True)
     before = b'{"operator": "unchanged"}\n'
     output.write_bytes(before)
     resolution = _pair_resolution(checkout, checkout / ".." / "checkout")
-    monkeypatch.setattr(kp.state_root, "resolve_pair", lambda *_a, **_k: resolution)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda *_a, **_k: resolution)
 
     with pytest.raises(
         kp.KnowledgePairIntegrityError, match="resolve to the same path"
     ):
         kp.compose_from_pair(
-            cwd=checkout, config=SimpleNamespace(knowledge_repo="private")
+            cwd=checkout, config=_config("private")
         )
 
     assert output.read_bytes() == before
@@ -1403,7 +1407,7 @@ def test_pair_rejects_identical_checkout_paths_without_retiring_overlay(
 )
 def test_malformed_knowledge_source_tier_preserves_overlay(
     tmp_path: Path, relative_path: Path
-):
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     source = knowledge / relative_path
@@ -1420,7 +1424,9 @@ def test_malformed_knowledge_source_tier_preserves_overlay(
     assert output.read_bytes() == before
 
 
-def test_unreadable_knowledge_source_preserves_overlay(tmp_path: Path, monkeypatch):
+def test_unreadable_knowledge_source_preserves_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     source = knowledge / ".github" / "copilot" / "settings.json"
@@ -1432,7 +1438,7 @@ def test_unreadable_knowledge_source_preserves_overlay(tmp_path: Path, monkeypat
     output.write_bytes(before)
     original_read_text = Path.read_text
 
-    def _read_text(path: Path, *args, **kwargs):
+    def _read_text(path: Path, *args: Any, **kwargs: Any) -> str:
         if path == source:
             raise PermissionError("denied")
         return original_read_text(path, *args, **kwargs)
@@ -1448,8 +1454,8 @@ def test_unreadable_knowledge_source_preserves_overlay(tmp_path: Path, monkeypat
 @pytest.mark.parametrize("source_kind", ["directory", "local"])
 @pytest.mark.parametrize("raw_path", [None, 42, " \t"])
 def test_invalid_local_marketplace_path_preserves_overlay(
-    tmp_path: Path, source_kind: str, raw_path
-):
+    tmp_path: Path, source_kind: str, raw_path: object
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     source = knowledge / ".github" / "copilot" / "settings.json"
@@ -1491,8 +1497,8 @@ def test_invalid_local_marketplace_path_preserves_overlay(
     ],
 )
 def test_invalid_marketplace_source_shape_preserves_overlay(
-    tmp_path: Path, source_definition
-):
+    tmp_path: Path, source_definition: object
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     source = knowledge / ".github" / "copilot" / "settings.json"
@@ -1519,7 +1525,7 @@ def test_invalid_marketplace_source_shape_preserves_overlay(
     assert output.read_bytes() == before
 
 
-def test_malformed_legacy_source_preserves_markerless_overlay(tmp_path: Path):
+def test_malformed_legacy_source_preserves_markerless_overlay(tmp_path: Path) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     legacy = tmp_path / "legacy"
@@ -1550,7 +1556,7 @@ def test_malformed_legacy_source_preserves_markerless_overlay(tmp_path: Path):
 )
 def test_malformed_harness_source_tier_preserves_overlay(
     tmp_path: Path, relative_path: Path
-):
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     knowledge.mkdir()
@@ -1569,8 +1575,8 @@ def test_malformed_harness_source_tier_preserves_overlay(
 
 
 def test_main_explicit_paths_compose_from_neutral_directory(
-    tmp_path: Path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     neutral = tmp_path / "neutral"
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
@@ -1608,8 +1614,8 @@ def test_main_explicit_paths_compose_from_neutral_directory(
 
 
 def test_main_neutral_cwd_pair_mode_activates_path_project(
-    tmp_path: Path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     neutral = tmp_path / "neutral"
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
@@ -1620,21 +1626,24 @@ def test_main_neutral_cwd_pair_mode_activates_path_project(
     resolution = _pair_resolution(harness, knowledge)
     monkeypatch.chdir(neutral)
 
-    def _git_toplevel(path):
+    def _git_toplevel(path: Path) -> Path:
         assert path == harness
         return harness
 
     monkeypatch.setattr(main, "_git_toplevel", _git_toplevel)
     monkeypatch.setattr(main, "_reverse_lookup_project", lambda _anchor: "harness")
 
-    def _resolve(config=None, *, cwd=None):
-        assert main.cfg.active_project() == "harness"
+    def _resolve(
+        config: cfg.Config | None = None, *, cwd: str | None = None
+    ) -> state_root.StatePair:
+        assert cfg.active_project() == "harness"
+        assert cwd is not None
         assert Path(cwd) == harness
         return resolution
 
-    monkeypatch.setattr(kp.state_root, "resolve_pair", _resolve)
+    monkeypatch.setattr(state_root, "resolve_pair", _resolve)
     monkeypatch.setattr(
-        kp.cfg,
+        cfg,
         "load_config",
         lambda *_a, **_k: SimpleNamespace(knowledge_repo="private"),
     )
@@ -1645,12 +1654,12 @@ def test_main_neutral_cwd_pair_mode_activates_path_project(
 
     assert rc == 0
     assert json.loads(capsys.readouterr().out)["paired"] is True
-    assert main.cfg.active_project() == "harness"
+    assert cfg.active_project() == "harness"
 
 
 def test_main_default_pair_mode_activates_process_cwd(
-    tmp_path: Path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -1658,21 +1667,24 @@ def test_main_default_pair_mode_activates_process_cwd(
     resolution = _pair_resolution(harness, knowledge)
     monkeypatch.chdir(harness)
 
-    def _git_toplevel(path):
+    def _git_toplevel(path: Path) -> Path:
         assert path == harness
         return harness
 
     monkeypatch.setattr(main, "_git_toplevel", _git_toplevel)
     monkeypatch.setattr(main, "_reverse_lookup_project", lambda _anchor: "harness")
 
-    def _resolve(config=None, *, cwd=None):
-        assert main.cfg.active_project() == "harness"
+    def _resolve(
+        config: cfg.Config | None = None, *, cwd: str | None = None
+    ) -> state_root.StatePair:
+        assert cfg.active_project() == "harness"
+        assert cwd is not None
         assert Path(cwd) == harness
         return resolution
 
-    monkeypatch.setattr(kp.state_root, "resolve_pair", _resolve)
+    monkeypatch.setattr(state_root, "resolve_pair", _resolve)
     monkeypatch.setattr(
-        kp.cfg,
+        cfg,
         "load_config",
         lambda *_a, **_k: SimpleNamespace(knowledge_repo="private"),
     )
@@ -1681,12 +1693,12 @@ def test_main_default_pair_mode_activates_process_cwd(
 
     assert rc == 0
     assert json.loads(capsys.readouterr().out)["paired"] is True
-    assert main.cfg.active_project() == "harness"
+    assert cfg.active_project() == "harness"
 
 
 def test_knowledge_no_project_surface_preserves_explicit_project(
-    tmp_path: Path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     harness = tmp_path / "harness"
     knowledge = tmp_path / "knowledge"
     harness.mkdir()
@@ -1696,13 +1708,15 @@ def test_knowledge_no_project_surface_preserves_explicit_project(
         main, "_resolve_active_project", lambda _name: ("launcher-project", None)
     )
 
-    def _resolve(config=None, *, cwd=None):
-        assert main.cfg.active_project() == "launcher-project"
+    def _resolve(
+        config: cfg.Config | None = None, *, cwd: str | None = None
+    ) -> state_root.StatePair:
+        assert cfg.active_project() == "launcher-project"
         return resolution
 
-    monkeypatch.setattr(kp.state_root, "resolve_pair", _resolve)
+    monkeypatch.setattr(state_root, "resolve_pair", _resolve)
     monkeypatch.setattr(
-        kp.cfg,
+        cfg,
         "load_config",
         lambda *_a, **_k: SimpleNamespace(knowledge_repo="private"),
     )
@@ -1721,10 +1735,10 @@ def test_knowledge_no_project_surface_preserves_explicit_project(
 
     assert rc == 0
     assert json.loads(capsys.readouterr().out)["paired"] is True
-    assert main.cfg.active_project() == "launcher-project"
+    assert cfg.active_project() == "launcher-project"
 
 
-def test_concurrent_compose_is_cross_process_atomic(tmp_path: Path):
+def test_concurrent_compose_is_cross_process_atomic(tmp_path: Path) -> None:
     import multiprocessing as mp
 
     harness = tmp_path / "harness"

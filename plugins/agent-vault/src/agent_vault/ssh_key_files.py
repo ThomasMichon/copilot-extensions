@@ -4,27 +4,127 @@ from __future__ import annotations
 
 import ctypes
 from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
 import hashlib
 import os
+import re
 import stat
 import time
 import uuid
 from pathlib import Path
+from typing import Any, cast
+
+_SDDL_RE = re.compile(r"\AO:([A-Za-z0-9-]+)D:([A-Z]*)(.*)\Z")
+_ACE_RE = re.compile(r"\(([^()]*)\)")
+_DACL_FLAG_TOKENS = ("AR", "AI", "P")
+_ACE_FLAG_TOKENS = frozenset({"CI", "OI", "NP", "IO", "ID", "SA", "FA"})
+_AceTuple = tuple[str, frozenset[str], str, str, str, str]
+_ParsedSddl = tuple[str, frozenset[str], frozenset[_AceTuple]]
+
+
+class SecurityDescriptorError(PermissionError):
+    """Windows security descriptor does not satisfy the owner-private policy."""
+
+
+class SecurityDescriptorUnavailableError(OSError):
+    """Windows security descriptor could not be queried for the target path."""
+
+
+def _parse_dacl_flags(text: str) -> frozenset[str] | None:
+    flags: set[str] = set()
+    position = 0
+    while position < len(text):
+        for token in _DACL_FLAG_TOKENS:
+            if text.startswith(token, position):
+                flags.add(token)
+                position += len(token)
+                break
+        else:
+            return None
+    return frozenset(flags)
+
+
+def _parse_ace_flags(text: str) -> frozenset[str] | None:
+    if len(text) % 2:
+        return None
+    tokens = [text[index:index + 2] for index in range(0, len(text), 2)]
+    if any(token not in _ACE_FLAG_TOKENS for token in tokens):
+        return None
+    return frozenset(tokens)
+
+
+def _parse_sddl(text: str) -> _ParsedSddl | None:
+    matched = _SDDL_RE.match(text)
+    if matched is None:
+        return None
+    owner, dacl_flags_text, aces_text = matched.groups()
+    dacl_flags = _parse_dacl_flags(dacl_flags_text)
+    if dacl_flags is None:
+        return None
+    aces: set[_AceTuple] = set()
+    position = 0
+    while position < len(aces_text):
+        ace_match = _ACE_RE.match(aces_text, position)
+        if ace_match is None:
+            return None
+        position = ace_match.end()
+        parts = ace_match.group(1).split(";")
+        if len(parts) != 6:
+            return None
+        ace_type, ace_flags_text, rights, obj_guid, inherit_guid, account_sid = parts
+        if not ace_type or not rights or not account_sid:
+            return None
+        ace_flags = _parse_ace_flags(ace_flags_text)
+        if ace_flags is None:
+            return None
+        aces.add((ace_type, ace_flags, rights, obj_guid, inherit_guid, account_sid))
+    return owner, dacl_flags, frozenset(aces)
+
+
+def _descriptors_match(actual: str, expected: str) -> bool:
+    """Compare Win32-canonicalized SDDL strings semantically.
+
+    Requires matching owner, protected DACL (``P``), only benign ``AI``
+    control-flag variation, and the exact expected set of allow ACEs
+    regardless of ACE order.
+    """
+    parsed_actual = _parse_sddl(actual)
+    parsed_expected = _parse_sddl(expected)
+    if parsed_actual is None or parsed_expected is None:
+        return False
+    actual_owner, actual_flags, actual_aces = parsed_actual
+    expected_owner, expected_flags, expected_aces = parsed_expected
+    if actual_owner != expected_owner:
+        return False
+    if "P" not in expected_flags or not (expected_flags <= actual_flags <= (expected_flags | {"AI"})):
+        return False
+    if not expected_aces or any(ace[0] != "A" for ace in expected_aces):
+        return False
+    return actual_aces == expected_aces
+
+
+def _win_last_error() -> int:
+    return int(getattr(ctypes, "get_last_error")())
+
+
+def _win_error(code: int) -> OSError:
+    return cast(OSError, getattr(ctypes, "WinError")(code))
 
 
 class WindowsSecurity:
     """Create native objects with their final owner/DACL, before any secret write."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         from ctypes import wintypes as w
 
         class Attributes(ctypes.Structure):
             _fields_ = [("length", w.DWORD), ("descriptor", w.LPVOID), ("inherit", w.BOOL)]
 
         self.attributes_type = Attributes
-        self.security = ctypes.WinDLL("advapi32", use_last_error=True)
-        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        signatures = {
+        win_dll = getattr(ctypes, "WinDLL")
+        self.security: Any = win_dll("advapi32", use_last_error=True)
+        self.kernel: Any = win_dll("kernel32", use_last_error=True)
+        signatures: dict[str, tuple[Sequence[Any], Any]] = {
             "OpenProcessToken": ([w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)], w.BOOL),
             "GetTokenInformation": (
                 [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD)], w.BOOL,
@@ -42,8 +142,8 @@ class WindowsSecurity:
         }
         for name, (arguments, result) in signatures.items():
             function = getattr(self.security, name)
-            function.argtypes, function.restype = arguments, result
-        for name, arguments, result in (
+            function.argtypes, function.restype = list(arguments), result
+        kernel_signatures: tuple[tuple[str, Sequence[Any], Any], ...] = (
             ("GetCurrentProcess", [], w.HANDLE),
             ("CloseHandle", [w.HANDLE], w.BOOL),
             ("LocalFree", [w.LPVOID], w.LPVOID),
@@ -56,9 +156,10 @@ class WindowsSecurity:
             ("CreateMutexW", [ctypes.POINTER(Attributes), w.BOOL, w.LPCWSTR], w.HANDLE),
             ("WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD),
             ("ReleaseMutex", [w.HANDLE], w.BOOL),
-        ):
+        )
+        for name, arguments, result in kernel_signatures:
             function = getattr(self.kernel, name)
-            function.argtypes, function.restype = arguments, result
+            function.argtypes, function.restype = list(arguments), result
         token = w.HANDLE()
         self.checked(self.security.OpenProcessToken(
             self.kernel.GetCurrentProcess(), 8, ctypes.byref(token),
@@ -66,7 +167,7 @@ class WindowsSecurity:
         try:
             size = w.DWORD()
             self.security.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
-            if ctypes.get_last_error() != 122 or not size.value:
+            if _win_last_error() != 122 or not size.value:
                 raise OSError("Cannot determine the SSH key account")
             user = ctypes.create_string_buffer(size.value)
             self.checked(self.security.GetTokenInformation(
@@ -76,22 +177,24 @@ class WindowsSecurity:
             text = w.LPWSTR()
             self.checked(self.security.ConvertSidToStringSidW(sid, ctypes.byref(text)))
             try:
-                self.sid = text.value
+                if text.value is None:
+                    raise OSError("Cannot determine the SSH key account")
+                self.sid: str = text.value
             finally:
                 self.kernel.LocalFree(text)
         finally:
             self.kernel.CloseHandle(token)
 
     @staticmethod
-    def checked(ok):
+    def checked(ok: Any) -> None:
         if not ok:
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _win_error(_win_last_error())
 
     def descriptor(self, directory: bool) -> str:
         flags = "OICI" if directory else ""
         return f"O:{self.sid}D:P(A;{flags};FA;;;{self.sid})(A;{flags};FA;;;SY)"
 
-    def _descriptor_text(self, descriptor) -> str:
+    def _descriptor_text(self, descriptor: Any) -> str:
         from ctypes import wintypes as w
 
         text = w.LPWSTR()
@@ -99,11 +202,13 @@ class WindowsSecurity:
             descriptor, 1, 5, ctypes.byref(text), None,
         ))
         try:
+            if text.value is None:
+                raise SecurityDescriptorUnavailableError("SSH key security descriptor unavailable")
             return text.value
         finally:
             self.kernel.LocalFree(text)
 
-    def create(self, path: Path, *, directory: bool):
+    def create(self, path: Path, *, directory: bool) -> int | None:
         from ctypes import wintypes as w
 
         descriptor = w.LPVOID()
@@ -116,56 +221,60 @@ class WindowsSecurity:
             )
             if directory:
                 if not self.kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)):
-                    error = ctypes.get_last_error()
+                    error = _win_last_error()
                     if error != 183:
-                        raise ctypes.WinError(error)
+                        raise _win_error(error)
                 return None
             handle = self.kernel.CreateFileW(
                 str(path), 0x40000000, 1, ctypes.byref(attributes), 1, 0x80, None,
             )
             if handle == ctypes.c_void_p(-1).value:
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _win_error(_win_last_error())
             import msvcrt
 
             try:
-                return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+                open_osfhandle = getattr(msvcrt, "open_osfhandle")
+                return int(open_osfhandle(handle, os.O_WRONLY | getattr(os, "O_BINARY", 0)))
             except OSError:
                 self.kernel.CloseHandle(handle)
                 raise
         finally:
             self.kernel.LocalFree(descriptor)
 
-    def require(self, path: Path, *, directory: bool):
+    def require(self, path: Path, *, directory: bool) -> None:
         from ctypes import wintypes as w
 
         size = w.DWORD()
         self.security.GetFileSecurityW(str(path), 5, None, 0, ctypes.byref(size))
-        if ctypes.get_last_error() != 122 or not size.value:
-            raise OSError("SSH key security descriptor unavailable")
+        if _win_last_error() != 122 or not size.value:
+            raise SecurityDescriptorUnavailableError("SSH key security descriptor unavailable")
         descriptor = ctypes.create_string_buffer(size.value)
-        self.checked(self.security.GetFileSecurityW(
+        if not self.security.GetFileSecurityW(
             str(path), 5, descriptor, size, ctypes.byref(size),
-        ))
+        ):
+            raise SecurityDescriptorUnavailableError("SSH key security descriptor unavailable")
         expected = w.LPVOID()
         self.checked(self.security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             self.descriptor(directory), 1, ctypes.byref(expected), None,
         ))
         try:
-            if self._descriptor_text(descriptor) != self._descriptor_text(expected):
-                raise PermissionError("SSH key location is not owner-private")
+            if not _descriptors_match(
+                self._descriptor_text(descriptor), self._descriptor_text(expected),
+            ):
+                raise SecurityDescriptorError("SSH key location is not owner-private")
         finally:
             self.kernel.LocalFree(expected)
 
-    def publish(self, source: Path, target: Path):
+    def publish(self, source: Path, target: Path) -> None:
         # WRITE_THROUGH, deliberately without REPLACE_EXISTING.
         if not self.kernel.MoveFileExW(str(source), str(target), 8):
-            error = ctypes.get_last_error()
+            error = _win_last_error()
             if error in (80, 183):
                 raise FileExistsError("SSH key destination already exists")
-            raise ctypes.WinError(error)
+            raise _win_error(error)
 
     @contextmanager
-    def publication_lock(self, directory: Path):
+    def publication_lock(self, directory: Path) -> Iterator[None]:
         from ctypes import wintypes as w
 
         info = _ordinary(directory, directory=True)
@@ -186,7 +295,7 @@ class WindowsSecurity:
             if result == 258:
                 raise TimeoutError("SSH key directory is busy")
             if result not in (0, 128):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _win_error(_win_last_error())
             try:
                 yield
             finally:
@@ -195,28 +304,32 @@ class WindowsSecurity:
             self.kernel.CloseHandle(handle)
 
 
-def _ordinary(path: Path, *, directory: bool):
+def _ordinary(path: Path, *, directory: bool) -> os.stat_result:
     info = path.lstat()
     expected = stat.S_ISDIR if directory else stat.S_ISREG
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
     if (
         not expected(info.st_mode)
-        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or getattr(info, "st_file_attributes", 0) & reparse_flag
         or (not directory and info.st_nlink != 1)
     ):
         raise PermissionError("SSH key location must not be a link or special file")
     return info
 
 
-def _require(path: Path, windows, *, directory: bool):
+def _require(path: Path, windows: WindowsSecurity | None, *, directory: bool) -> os.stat_result:
     info = _ordinary(path, directory=directory)
     if windows:
         windows.require(path, directory=directory)
-    elif info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != (0o700 if directory else 0o600):
+    elif (
+        info.st_uid != int(getattr(os, "getuid")())
+        or stat.S_IMODE(info.st_mode) != (0o700 if directory else 0o600)
+    ):
         raise PermissionError("SSH key location is not owner-private")
     return info
 
 
-def _read(path: Path, windows) -> bytes:
+def _read(path: Path, windows: WindowsSecurity | None) -> bytes:
     before = _require(path, windows, directory=False)
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     with os.fdopen(descriptor, "rb") as handle:
@@ -231,7 +344,7 @@ def _read(path: Path, windows) -> bytes:
     return value
 
 
-def _sync(directory: Path):
+def _sync(directory: Path) -> None:
     if os.name != "nt":
         descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
@@ -240,12 +353,14 @@ def _sync(directory: Path):
             os.close(descriptor)
 
 
-def _write(directory: Path, target: Path, value: bytes, windows):
+def _write(directory: Path, target: Path, value: bytes, windows: WindowsSecurity | None) -> None:
     temporary = directory / (".ssh-key-" + uuid.uuid4().hex + ".tmp")
     descriptor = (
         windows.create(temporary, directory=False) if windows
         else os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     )
+    if descriptor is None:
+        raise OSError("SSH key temporary file could not be opened")
     try:
         with os.fdopen(descriptor, "wb") as handle:
             _require(temporary, windows, directory=False)
@@ -268,7 +383,9 @@ def _write(directory: Path, target: Path, value: bytes, windows):
 
 
 @contextmanager
-def _publication_lock(directory: Path, windows=None):
+def _publication_lock(
+    directory: Path, windows: WindowsSecurity | None = None,
+) -> Iterator[None]:
     if os.name == "nt":
         with (windows or WindowsSecurity()).publication_lock(directory):
             yield
@@ -280,7 +397,9 @@ def _publication_lock(directory: Path, windows=None):
         deadline = time.monotonic() + 5.0
         while True:
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                getattr(fcntl, "flock")(
+                    descriptor, getattr(fcntl, "LOCK_EX") | getattr(fcntl, "LOCK_NB"),
+                )
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -291,7 +410,7 @@ def _publication_lock(directory: Path, windows=None):
         os.close(descriptor)
 
 
-def install(directory: Path, private: bytes, public: bytes) -> dict:
+def install(directory: Path, private: bytes, public: bytes) -> dict[str, str]:
     """Publish canonical files exclusively; matching partial pairs may be completed."""
     directory = Path(os.path.abspath(directory.expanduser()))
     windows = WindowsSecurity() if os.name == "nt" else None
@@ -310,7 +429,9 @@ def install(directory: Path, private: bytes, public: bytes) -> dict:
         return _install_pair(directory, private, public, windows)
 
 
-def _install_pair(directory: Path, private: bytes, public: bytes, windows) -> dict:
+def _install_pair(
+    directory: Path, private: bytes, public: bytes, windows: WindowsSecurity | None,
+) -> dict[str, str]:
     files = {
         directory / "id_ed25519": private,
         directory / "id_ed25519.pub": public,

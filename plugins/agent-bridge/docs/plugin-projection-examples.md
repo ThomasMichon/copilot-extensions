@@ -200,7 +200,7 @@ target-local source remains an explicit operator choice, not an automatically
 rebased path.
 
 The linked-worktree regression in
-[`test_sibling_worktree_plugins.py`](../tests/test_sibling_worktree_plugins.py)
+[`test_sibling_worktree_plugins.py`](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/test_sibling_worktree_plugins.py)
 creates different committed parent/child revisions and exercises ordinary ACP,
 the CLI acquisition preparation request, copy-mode preparation, and an
 independent on-disk settings consumer. Repeat preparation observes child edits

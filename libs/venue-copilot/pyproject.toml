@@ -3,6 +3,10 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/venue_copilot/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -14,7 +18,7 @@ version = "0.1.0-dev15"
 description = "Provider-agnostic reserve/connect/release orchestration for a venue's CLI-mode `copilot` verb"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]

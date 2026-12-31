@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time as clock
 import types
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from contextlib import contextmanager
 from datetime import date, datetime, time
 from pathlib import Path, PureWindowsPath
@@ -28,8 +28,12 @@ if TYPE_CHECKING:
         check_compile_projection as check_compile_projection,
         cutoff_arguments as cutoff_arguments,
         cutoff_value as cutoff_value,
+        immutable_install_arguments as immutable_install_arguments,
+        merge_config as merge_config,
         package_cutoffs as package_cutoffs,
         resolver_configuration as resolver_configuration,
+        run_uv_settings_probe as run_uv_settings_probe,
+        working_directory as working_directory,
     )
 
 _Path = str | os.PathLike[str]
@@ -154,10 +158,16 @@ class _ProjectDocument(TypedDict):
     project: _ProjectMetadata
     tool: dict[str, dict[str, dict[str, object]]]
 
-_arguments_path = Path(__file__).with_name("installer_dependency_arguments.py")
-_arguments = types.ModuleType(__name__ + "_arguments")
-_arguments.__file__ = str(_arguments_path)
-exec(compile(_arguments_path.read_bytes(), str(_arguments_path), "exec"), _arguments.__dict__)
+def _companion(member: str, suffix: str, retained: types.ModuleType | None) -> types.ModuleType:
+    if retained is None:
+        path = Path(__file__).with_name(member)
+        retained = types.ModuleType(__name__ + suffix)
+        retained.__file__ = str(path)
+        exec(compile(path.read_bytes(), str(path), "exec"), retained.__dict__)
+    return retained
+
+
+_arguments = _companion("installer_dependency_arguments.py", "_arguments", globals().get("_retained_arguments"))
 argument_pairs = cast(_ArgumentPairs, _arguments.argument_pairs)
 balanced = cast(_RawBalanced, _arguments.balanced)
 uv_command = cast(_UVCommand, _arguments.uv_command)
@@ -166,32 +176,56 @@ if not TYPE_CHECKING:
     check_compile_projection = _arguments.check_compile_projection
     cutoff_arguments = _arguments.cutoff_arguments
     cutoff_value = _arguments.cutoff_value
+    immutable_install_arguments = _arguments.immutable_install_arguments
+    merge_config = _arguments.merge_config
     package_cutoffs = _arguments.package_cutoffs
     resolver_configuration = _arguments.resolver_configuration
+    run_uv_settings_probe = _arguments.run_uv_settings_probe
+    working_directory = _arguments.working_directory
 
 _WINDOWS = os.name == "nt"
+_TRUE_VALUES = {"y", "yes", "t", "true", "on", "1"}
+_FALSE_VALUES = {"n", "no", "f", "false", "off", "0"}
 
 
-def immutable_install_arguments(
-    arguments: Iterable[str], pairs: Sequence[tuple[str, str]], *, error_type: _Error,
-) -> list[str]:
-    if any(option in ("-e", "--editable") for option, _ in pairs):
-        raise error_type("deployed runtimes require non-editable immutable versioned slots")
-    if any(option == "--link-mode" and value != "copy" for option, value in pairs):
-        raise error_type("deployed runtimes require copied installation artifacts")
-    result = list(arguments)
-    if not any(option == "--link-mode" for option, _ in pairs):
-        result.extend(["--link-mode", "copy"])
-    return result
+def require_system_config_provider(
+    uv: str, environment: Mapping[str, str], *, deadline: float | None = None,
+    error_type: _Error, cwd: Path | None = None,
+) -> str:
+    """Do not reinterpret an option that the selected UV would silently ignore."""
+    flag = environment.get("UV_NO_SYSTEM_CONFIG")
+    if flag is None:
+        return uv
+    if flag.lower() not in _TRUE_VALUES | _FALSE_VALUES:
+        raise error_type("UV_NO_SYSTEM_CONFIG must contain a supported boolean value")
+    if flag.lower() in _FALSE_VALUES:
+        return uv
+    if not uv:
+        raise error_type("UV_NO_SYSTEM_CONFIG requires its selected UV provider")
+    if not _WINDOWS:
+        uv = _arguments.uv_launch_path(uv, environment, cwd, error_type=error_type)
+    elif not Path(uv).is_absolute():
+        uv = _arguments.uv_launch_path(uv, environment, None, windows=True, error_type=error_type)
+        uv = select_uv_executable(uv, error_type=error_type)
+    try:
+        result = subprocess.run(
+            [uv, "--version"], env=dict(environment),
+            cwd=_arguments.uv_process_cwd(cwd, windows=_WINDOWS), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=remaining_timeout(deadline, error_type=error_type, cap=30),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if _WINDOWS else 0,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        raise error_type("Cannot qualify UV_NO_SYSTEM_CONFIG support") from exc
+    version = re.fullmatch(r"uv ([0-9]+)\.([0-9]+)\.([0-9]+)(?: \([^\r\n]*\))?\s*", result.stdout)
+    if result.returncode or version is None or tuple(map(int, version.group(1, 2, 3))) < (0, 11, 16):
+        raise error_type("UV_NO_SYSTEM_CONFIG requires UV 0.11.16 or newer")
+    return uv
 
 
-_content_path = Path(__file__).with_name("installer_retained_content.py")
-_content = types.ModuleType(__name__ + "_content")
-_content.__file__ = str(_content_path)
-exec(compile(_content_path.read_bytes(), str(_content_path), "exec"), _content.__dict__)
+_content = _companion("installer_retained_content.py", "_content", globals().get("_retained_content"))
 bounded_content_map = cast(_ContentMap, _content.bounded_content_map)
-retained_source_hashes = cast(_SourceHashes, _content.retained_source_hashes)
-verify_retained_sources = retained_source_hashes
+verify_retained_sources = retained_source_hashes = cast(_SourceHashes, _content.retained_source_hashes)
 
 
 
@@ -252,6 +286,8 @@ def prepare_uv_install(
     settings_timeout: float, headless: int, value_options: Set[str],
 ) -> list[str]:
     remaining_timeout(deadline, error_type=error_type)
+    uv = select_uv(uv)
+    uv = require_system_config_provider(uv, environment, cwd=cwd, deadline=deadline, error_type=error_type)
     if native_target and environment.get("UV_PYTHON_PLATFORM"):
         raise error_type("native source lock export cannot override its selected target")
     if operation in ("compile", "source-compile"):
@@ -261,7 +297,6 @@ def prepare_uv_install(
         **({"operation": operation} if operation != "install" else {}),
     )
     remaining_timeout(deadline, error_type=error_type)
-    uv = select_uv(uv)
     probe_arguments = [arg for arg in arguments if arg != "--quiet" and not re.fullmatch(r"-q+", arg)]
     native_operation = "compile" if operation == "source-compile" else operation
     command, probe_cwd = uv_command(
@@ -269,17 +304,13 @@ def prepare_uv_install(
         operation=native_operation, windows=os.name == "nt", argument_pairs=argument_pairs,
         value_options=value_options,
     )
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, env=environment, cwd=probe_cwd,
-            timeout=remaining_timeout(deadline, error_type=error_type, cap=settings_timeout),
-            creationflags=headless,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise error_type("UV seasoning configuration probe failed or timed out") from exc
+    result = run_uv_settings_probe(
+        command, environment=environment, cwd=cwd, probe_cwd=probe_cwd,
+        operation=native_operation,
+        timeout=remaining_timeout(deadline, error_type=error_type, cap=settings_timeout),
+        headless=headless, error_type=error_type, run=subprocess.run, monotonic=clock.monotonic,
+    )
     remaining_timeout(deadline, error_type=error_type)
-    if result.returncode:
-        raise error_type("UV seasoning configuration probe failed")
     admitted = cutoff(result.stdout, now=now, _operation=native_operation)
     if native_operation == "compile":
         check_compile_projection(
@@ -391,8 +422,10 @@ def report_cleanup_error(error: BaseException) -> None:
 
 
 def native_retained_path(path: _Path) -> str:
+    if os.name != "nt":
+        return str(Path(path).absolute())
     value = os.path.abspath(path)
-    if os.name != "nt" or value.startswith("\\\\?\\"):
+    if value.startswith("\\\\?\\"):
         return value
     return "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
 
@@ -501,6 +534,16 @@ def retain_local_exclusions(
     names = tuple(re.sub(r"[-_.]+", "-", name).lower() for name in excluded_local_packages)
     if len(set(names)) != len(names):
         raise error_type("excluded local packages contain duplicate names")
+    environment = retained_options.get("env")
+    environment = captured_environment(
+        os.environ if environment is None else environment, windows=_WINDOWS, error_type=error_type,
+    )
+    retained_options["env"] = environment
+    uv = select_uv_executable(uv, error_type=error_type)
+    uv = require_system_config_provider(
+        uv, environment, cwd=retained_options.get("cwd"),
+        deadline=retained_options.get("deadline"), error_type=error_type,
+    )
     if not names:
         with retain(uv, arguments, **retained_options) as transaction:
             yield transaction
@@ -597,14 +640,18 @@ def config_inputs(
     argument_pairs: _Pairs, toml: _Toml, error_type: _Error,
 ) -> list[tuple[Path, bool]]:
     pairs = dict(argument_pairs(arguments))
-    if "--no-config" in pairs or environment.get("UV_NO_CONFIG", "").lower() in ("1", "true"):
-        return []
     explicit = pairs.get("--config-file") or environment.get("UV_CONFIG_FILE")
     if explicit:
         return [(base / explicit, False)]
+    if "--no-config" in pairs or environment.get("UV_NO_CONFIG", "").lower() in _TRUE_VALUES:
+        return []
+    system_flag = environment.get("UV_NO_SYSTEM_CONFIG")
+    if system_flag is not None and system_flag.lower() not in _TRUE_VALUES | _FALSE_VALUES:
+        raise error_type("UV_NO_SYSTEM_CONFIG must contain a supported boolean value")
+    no_system = system_flag is not None and system_flag.lower() in _TRUE_VALUES
     candidates = []
     project = base / (pairs.get("--project") or environment.get("UV_PROJECT") or ".")
-    if "--isolated" not in pairs and environment.get("UV_ISOLATED", "").lower() not in ("1", "true"):
+    if "--isolated" not in pairs and environment.get("UV_ISOLATED", "").lower() not in _TRUE_VALUES:
         for directory in (project, *project.parents):
             uv = directory / "uv.toml"
             manifest = directory / "pyproject.toml"
@@ -623,7 +670,7 @@ def config_inputs(
     if os.name == "nt":
         if environment.get("APPDATA"):
             candidates.append((Path(environment["APPDATA"]) / "uv" / "uv.toml", False))
-        if environment.get("SYSTEMDRIVE"):
+        if not no_system and environment.get("SYSTEMDRIVE"):
             candidates.append((
                 Path(environment["SYSTEMDRIVE"] + "\\") / "ProgramData" / "uv" / "uv.toml", False,
             ))
@@ -632,15 +679,16 @@ def config_inputs(
             Path(environment.get("HOME") or Path.home()) / ".config"
         )) / "uv" / "uv.toml"
         candidates.append((user, False))
-        system = Path("/etc/uv/uv.toml")
-        for config_directory in (environment.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":"):
-            if not config_directory:
-                break
-            candidate = base / config_directory / "uv" / "uv.toml"
-            if candidate.is_file():
-                system = candidate
-                break
-        candidates.append((system, False))
+        if not no_system:
+            system = Path("/etc/uv/uv.toml")
+            for config_directory in (environment.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":"):
+                if not config_directory:
+                    continue
+                candidate = base / config_directory / "uv" / "uv.toml"
+                if candidate.is_file():
+                    system = candidate
+                    break
+            candidates.append((system, False))
     return [(path, is_project) for path, is_project in candidates if path.is_file()]
 
 
@@ -888,19 +936,14 @@ def _toml_value(value: object, error_type: _Error) -> str:
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     if isinstance(value, list):
-        return "[" + ", ".join(_toml_value(item, error_type) for item in cast(list[object], value)) + "]"
+        return "[" + ", ".join(_toml_value(i, error_type) for i in cast(list[object], value)) + "]"
     if isinstance(value, dict):
-        return "{" + ", ".join(
-            json.dumps(key) + " = " + _toml_value(item, error_type)
-            for key, item in cast(dict[str, object], value).items()
-        ) + "}"
+        return "{" + ", ".join(json.dumps(k) + " = " + _toml_value(v, error_type) for k, v in cast(dict[str, object], value).items()) + "}"
     raise error_type("dependency input TOML value cannot be retained")
 
 
 def write_toml(path: Path, data: Mapping[str, object], *, error_type: _Error) -> None:
-    text = "\n".join(
-        json.dumps(key) + " = " + _toml_value(value, error_type) for key, value in data.items()
-    )
+    text = "\n".join(json.dumps(k) + " = " + _toml_value(v, error_type) for k, v in data.items())
     # The private snapshot can contain credential-bearing index settings.
     if path.exists():
         os.chmod(path, 0o600)
@@ -913,46 +956,45 @@ def private_retained_root(parent: Path, *, error_type: _Error, name: str = "inpu
     if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name) is None:
         raise error_type("private dependency-input directory requires one ordinary name")
     root = parent / name
-    if os.name != "nt":
+    if sys.platform != "win32":
         root.mkdir(mode=0o700)
         return root
     import ctypes
-    from ctypes import wintypes
+    from ctypes import wintypes as w
 
     class SecurityAttributes(ctypes.Structure):
-        _fields_ = [("length", wintypes.DWORD), ("descriptor", wintypes.LPVOID), ("inherit", wintypes.BOOL)]
+        _fields_ = [("length", w.DWORD), ("descriptor", w.LPVOID), ("inherit", w.BOOL)]
 
     advapi = cast(_WindowsLibrary, getattr(ctypes, "WinDLL"))("advapi32", use_last_error=True)
     kernel = cast(_WindowsLibrary, getattr(ctypes, "WinDLL"))("kernel32", use_last_error=True)
-    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID), wintypes.LPVOID]
-    convert.restype = wintypes.BOOL
-    create = kernel.CreateDirectoryW
-    create.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes)]
-    create.restype = wintypes.BOOL
-    kernel.LocalFree.argtypes = [wintypes.LPVOID]
-    kernel.LocalFree.restype = wintypes.LPVOID
-    descriptor = wintypes.LPVOID()
-    # Protected, owner-only DACL propagates to both files and directories.
-    if not convert("D:P(A;OICI;FA;;;OW)", 1, ctypes.byref(descriptor), None):
-        raise error_type("private dependency-input permissions could not be constructed")
+    for lib, fn, args, res in (
+        (kernel, "GetCurrentProcess", [], w.HANDLE), (kernel, "CloseHandle", [w.HANDLE], w.BOOL),
+        (kernel, "LocalFree", [w.LPVOID], w.LPVOID), (kernel, "CreateDirectoryW", [w.LPCWSTR, ctypes.POINTER(SecurityAttributes)], w.BOOL),
+        (advapi, "OpenProcessToken", [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)], w.BOOL),
+        (advapi, "GetTokenInformation", [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD)], w.BOOL),
+        (advapi, "ConvertSidToStringSidW", [w.LPVOID, ctypes.POINTER(w.LPWSTR)], w.BOOL),
+        (advapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), w.LPVOID], w.BOOL),
+    ):
+        getattr(lib, fn).argtypes, getattr(lib, fn).restype = args, res
+    token, sid_text, descriptor, needed = w.HANDLE(), w.LPWSTR(), w.LPVOID(), w.DWORD()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise error_type("private dependency-input account identity could not be read")
     try:
-        attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
-        if not create(native_retained_path(root), ctypes.byref(attributes)):
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        buf = ctypes.create_string_buffer(needed.value)
+        if not needed.value or not advapi.GetTokenInformation(token, 1, buf, needed, ctypes.byref(needed)):
+            raise error_type("private dependency-input account identity could not be read")
+        if not advapi.ConvertSidToStringSidW(ctypes.cast(buf, ctypes.POINTER(w.LPVOID)).contents.value, ctypes.byref(sid_text)):
+            raise error_type("private dependency-input account SID could not be formatted")
+        # Pin Owner + inheritable access to TokenUser (not OW) for S4U compatibility.
+        sddl = f"O:{sid_text.value}D:P(A;OICI;FA;;;{sid_text.value})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor), None):
+            raise error_type("private dependency-input permissions could not be constructed")
+        if not kernel.CreateDirectoryW(native_retained_path(root), ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False))):
             raise error_type("private dependency-input directory could not be created")
     finally:
-        kernel.LocalFree(descriptor)
+        for ptr in (descriptor, ctypes.cast(sid_text, w.LPVOID) if sid_text else None):
+            if ptr:
+                kernel.LocalFree(ptr)
+        kernel.CloseHandle(token)
     return root
-
-
-def merge_config(high: Mapping[str, object], low: Mapping[str, object]) -> dict[str, object]:
-    result = dict(low)
-    for key, value in high.items():
-        previous = result.get(key)
-        if isinstance(value, dict) and isinstance(previous, dict):
-            result[key] = merge_config(cast(dict[str, object], value), cast(dict[str, object], previous))
-        elif isinstance(value, list) and isinstance(previous, list):
-            result[key] = [*cast(list[object], value), *cast(list[object], previous)]
-        else:
-            result[key] = value
-    return result

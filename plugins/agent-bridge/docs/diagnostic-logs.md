@@ -12,6 +12,40 @@ The inventory also exposes known native stdout/stderr, lifecycle, boot-trace
 **not managed by this application handler**. Session/event databases and
 ownership receipts are authoritative state, not log-expiry targets.
 
+## Command-entry evidence
+
+The required-context runtime gate selects its packaged `command-errors.pyz`
+for ordinary commands. The existing same-interpreter entry owner retains
+nonzero module exits, exception classes and explicit producer-shaped reports
+without redirecting streams, spawning a supervisor or changing application
+arguments. POSIX still replaces the shell with the selected interpreter.
+The isolated versioned-readiness probe keeps its separate launch protocol.
+Daemon identity checks recognize the fixed absolute archive entry and exact
+Bridge protocol, not an archive name buried in another process's arguments.
+
+This evidence is independent of daemon application logs:
+`~/.copilot-extensions/logs/diagnostics/commands/command-errors.jsonl`.
+The shared [command evidence contract](../../../libs/process-telemetry/README.md)
+owns bounded `recent` discovery through the archive, privacy and retention.
+Argument values, stdin, raw exception values and arbitrary console output are
+not archived. Parser failures retain the actual nonzero result, not potentially
+private diagnostic text. On Windows they additionally retain a fixed parser
+classification. On that platform the archive's bounded
+stdlib adapter also observes error-level logs, worker-thread exceptions and
+unraisable exceptions as metadata, including exit-zero reports. Caught errors
+without one of these reports still need their own explicit producer adapter.
+POSIX automatic reports are not activated in this slice; it retains the
+existing explicit/terminal evidence without changing native fork or signal
+owners. Archive `recent` metadata makes that reader-platform support explicit.
+
+An absent archive warns before invoking the original module. A failing archive
+or application is never retried. PowerShell additionally retains its existing
+native completion record, so a failed module can produce evidence at both
+boundaries. Missing storage warns without replacing the primary error.
+Abrupt process termination and unobservable interpreter/exec failures remain
+incomplete coverage, not successful command evidence. No new receiver options
+or service activation are required.
+
 ## Actual owner and compatibility
 
 The explicit daemon `start` entrypoint adopts both existing Bridge logger
@@ -90,6 +124,18 @@ returns do not prove durable persisted records. The in-process owner also has
 another process's write health. None of these observations establishes serving
 generation, activation success, process authority or rollout permission.
 
+## Provider target refresh failures
+
+If a stopped session's request overrides are missing or invalid, or the
+provider target cannot be resolved, Bridge logs a warning and records a
+`provider_target_refresh_failed` event in the session history. Provider
+configuration details stay out of the HTTP response and event. If the running
+runtime differs from the selected slot, or the session records a newer Bridge
+version, the HTTP 502 and event name both versions and recommend running
+`agent-bridge service restart`.
+
+## Serving watchdog
+
 An independently observed serving-watchdog stall remains a separate unresolved
 boundary. These source tests prove the bounded logging path under controlled
 contention/storage/history/shutdown cases; they neither identify that stall's
@@ -109,7 +155,9 @@ record. Missing/unavailable, invalid, full, contended or closed sinks are
 lossy and never gate supervision, replacement scheduling or exit.
 
 The worker appends to `<effective-config-root>/agent-bridge-watchdog.log`, with
-the originating PID and epoch-nanosecond timestamp. A replacement request is
+the originating PID and epoch-nanosecond timestamp, and rotates that file in
+place once it reaches the shared daemon-log size cap (default `10 MiB`, `3`
+numbered `.1`–`.3` backups via `agent_procutil.log_rotation`). A replacement request is
 **offered before launching** the replacement, but durable persistence before
 replacement or hard exit is not guaranteed. Native stdout/stderr setup cannot
 truncate this separate file; abrupt exit can still lose accepted records.
@@ -121,9 +169,22 @@ work without flush or join. Initialization is attempted once per process; no
 closed, failed or blocked writer is replaced, even if its thread later stops.
 A storage stall can occupy only that one writer while watchdog decisions
 continue. No collector service/process is added. This emergency file remains
-separate from the application queue, has no automatic age retention and creates
-no missing parent. Discovery through `logs` includes it; its existence does not
-establish a stall's cause or successful recovery.
+separate from the application queue, has bounded size-based rotation rather than
+time-based age retention, and creates no missing parent. Discovery through
+`logs` includes it (including rotated `.1`–`.N` segments via `*.log*`); its
+existence does not establish a stall's cause or successful recovery.
+
+Native `agent-bridge.log` and `agent-bridge-err.log` capture files (and the
+elevated sub-daemon's `elevated-daemon.log`) are likewise size-rotated in place
+(default `10 MiB` per segment, `3` backups `.1`–`.3`, configurable via
+`COPILOT_EXTENSIONS_DAEMON_LOG_MAX_BYTES` and
+`COPILOT_EXTENSIONS_DAEMON_LOG_BACKUPS`) both when `agent_procutil.spawn_daemon`
+opens them at launch and periodically off the serving thread while the daemon
+runs (independently of session-maintenance readiness or database reaping). Each
+daemon role rotates only capture logs whose open stream descriptors it owns, and
+rotations are serialized per path across threads and processes. `agent-bridge
+logs` discovery remains read-only and enumerates rotated segments via the
+existing `*.log*` patterns.
 
 The generated Windows `start-agent-bridge.ps1 -ResolveOnly` prints its actual
 selected interpreter and exits before PID handling, CWD/environment changes,

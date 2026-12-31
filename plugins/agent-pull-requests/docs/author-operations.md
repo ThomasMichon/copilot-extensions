@@ -15,13 +15,72 @@ on `PATH` or a package version is not a capability response.
 <PR command> wait --repo project/repository --number 42 --timeout 600 --worktrees-command <Worktrees command> --json
 ```
 
-The claimant remains the invoking managed worktree. The explicit registered
+The claimant remains the invoking managed worktree, or an explicit
+`--claimant-dir <abs-path>` pointing at that tracked worktree when invoking
+from an arbitrary working directory. The explicit registered
 target selects provider, endpoint, credentials, configured base and publication
 policy; it never inherits the caller's unrelated merge rights. New author
 operations are advertised individually by `pr-author-capabilities` schema 1.
 The frontend checks that actual response before the dependent operation.
 Missing or older peers refuse: no raw forge fallback, automatic update,
 credential workaround or silent switch to GitHub.
+
+The read-only native `author-capabilities --repo ... --json` probe also
+works outside an adopted checkout when the slug identifies one registered
+target. It loads only that repository's effective policy, including related
+control-plane overrides, and does not acquire a claimant or load sibling
+repository policies. A registered target without a local path can use an
+explicit machine-local or related PR binding. This is not a fallback for an
+unavailable configured checkout. An explicit project without a checkout must
+prove its own binding; it cannot borrow another repository's policy. Missing
+or ambiguous bindings report their reason. For incomplete or malformed policy
+inputs, the probe reports `policy_evidence: "incomplete"` and advertises no
+operations instead of enabling them from a lower-priority layer. Author
+mutations still require their existing claimant and operation checks.
+
+## One-shot status when a federated read times out
+
+`master_timeout` means the managed read could not confirm the PR's state;
+it does not mean the reviewer is stalled or the PR has no verdict. In
+`status` and `wait` JSON, `retryable: true` on a single-PR query timeout
+allows a later read within existing backoff and time limits. It does not
+replay the timed-out request or extend a deadline. `refresh_hint_sent: true`
+means the master acknowledged a hint before the recovery query failed; it
+does not attest to fresh facts. A hint without an acknowledgment is not
+safe to replay on the basis of these fields.
+
+For a one-shot comparison or when the managed read remains unavailable, use
+the explicit `status --repo ... --number ... --worktrees-command ... --json`
+form above. It reads through the selected Worktrees owner without consulting
+or updating the federated snapshot. Treat this as a separate observation, not
+as a managed watch transition, and do not replace the watch with a direct
+polling loop. Verify the full current head and the target's configured
+review, checks, thread and consent gates before any later write. Older
+clients may report `retryable: false` for this timeout; the explicit native
+read is independent of that diagnostic.
+
+## Arbitrary-CWD claimant custody (`--claimant-dir`)
+
+Native `author-capabilities`, `create`, `update`, `push`, `ready`, `nudge`,
+`resolve-thread`, `reopen-thread`, `comment`, `review`, `merge`, `complete`,
+`cancel-creation`, and `associations` accept `--claimant-dir <abs-path>`.
+`author-capabilities` advertises this frontend support via
+`frontend.claimant-dir: true` (plus `frontend.comment-post: true` and
+`frontend.review-submit: true` for candidate-fenced GitHub/Gitea feedback).
+
+Before any capability probe or Worktrees dispatch, the frontend validates that
+`--claimant-dir` is an absolute path to an existing directory without control
+characters; invalid paths refuse locally while preserving each command's
+versioned `not-attempted` failure envelope. When valid, the frontend anchors
+any relative caller file/workspace paths (`--body-file`, `--source-workspace`,
+`--workspace`, `--config`) against the caller's original working directory,
+strips inherited `GIT_*` repository selector environment variables (`GIT_DIR`,
+`GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_PREFIX`), and spawns the selected
+Worktrees runtime inside `cwd=<claimant-dir>` so Worktrees resolves claimant
+custody and project policy strictly from that directory. Passing a non-worktree
+directory still refuses mutation inside Worktrees with no CWD fallback. A
+read-only capability report does not attest claimant custody.
 
 ## GitHub and Gitea title and description updates
 
@@ -120,10 +179,36 @@ configuration option.
 Author exports preserve the target's configured automated `reviewer` binding;
 they do not grant a worker arbitrary reviewer selection.
 
-PATs are not required. Without an explicitly selected or already inherited
-compatibility credential, ADO operations reuse the existing Azure CLI/Entra
-authentication path. This workflow does not acquire a PAT, change credentials
-or require new token configuration.
+PATs are not required. The legacy ADO path reuses its existing Azure CLI/Entra
+authentication when no compatibility credential is selected. That is not proof
+that a remote worker can use a host credential relay; guest Azure CLI login is
+not a substitute for an approved relay adapter.
+
+### Typed source-push observation
+
+The native `push` command additionally accepts
+`--credential-command <trusted-non-secret-JSON-argv>`. Before use, discover
+`frontend.source-push-observe-credentials: true` and
+`operations.source-push-observe-credentials: true` from `author-capabilities`
+against the selected frontend and Worktrees runtime. These are additive
+schema-1 declarations, independent of package versions.
+
+The frontend checks the receiver capability before forwarding the option.
+Missing support, an unsupported provider or rollback refuses before dispatch,
+without credential acquisition, effectful syntax probing or another publisher.
+Old callers that omit this selection retain their existing route.
+The response must include the exact `provider_observed_head` as well as native
+Git readback before the frontend can confirm success.
+
+The [Worktrees contract](../../agent-worktrees/docs/pr-publication-checks.md#typed-ado-observation-alongside-source-push)
+keeps immutable worker policy, claimant custody and native Git credentials
+separate from observe-only ADO credentials. No raw token, token environment
+override, local Azure CLI fallback or new secret store is used on the selected
+typed read path. The argv names the existing authorized owner; it never
+contains a token. Other author operations do not inherit this credential, and
+activated publication-origin labels cannot be combined with it.
+Lost or failed provider readback after transport retains the original
+`pushed`/`unknown` outcome; observe and reconcile, never automatically push again.
 
 ## Local source reconciliation is not finalization
 
@@ -172,10 +257,11 @@ the new effectful syntax. Source support is not installed/platform acceptance.
 ## Draft readiness is not merge consent
 
 Native `ready` requires the selected Worktrees runtime's optional
-`operations.draft-ready: true` capability. The initial explicit-target owner
-supports enabled Azure DevOps bindings. It invokes Worktrees'
-`pr-author-ready`, not tracked `pr-ready`; the latter retains its original
-tracked selection and legacy hold-release behavior.
+`operations.draft-ready: true` capability. The explicit-target owner supports
+enabled Azure DevOps and GitHub bindings (Gitea draft state is title-prefix
+coupled and stays unsupported here). It invokes Worktrees' `pr-author-ready`,
+not tracked `pr-ready`; the latter retains its original tracked selection and
+legacy hold-release behavior.
 
 The explicit author operation reads the selected PR's actual repository,
 number, active lifecycle and boolean native draft state before a single
@@ -230,50 +316,60 @@ request; no fresh verdict does not prove that the earlier request failed.
 ```
 
 Requires the selected runtime's optional `operations.thread-resolve: true`,
-initially enabled ADO bindings only, and the invoking claimant worktree.
+enabled Azure DevOps or GitHub bindings, and the invoking claimant worktree.
 Worktrees' owner is `pr-thread-resolve` with the same target, native thread,
 expectations and operation ID. Neither command accepts bulk selection,
-tracked selectors or provider/account overrides. GitHub/Gitea are unsupported;
-their legacy bulk resolvers are never an effectful fallback.
+tracked selectors or provider/account overrides. Azure DevOps requires a
+positive numeric native thread ID; GitHub requires an opaque GraphQL thread
+node ID (`PRRT_...`) and refuses bare numeric display indexes. Gitea remains
+unsupported; legacy bulk resolvers are never an effectful fallback.
 
 Obtain expectations from a fresh native `threads` report. Its additive
 `resolution_candidate` has `available`, `changed`, `candidate` and `error`.
-Only `available: true` supplies `candidate.fingerprint`. Version 1 hashes
-the canonical endpoint, target project/repository/PR, source project/repository,
-both refs, head/base/common commits and current source iteration.
+Only `available: true` supplies `candidate.fingerprint`. On ADO, version 1
+hashes the canonical endpoint, target project/repository/PR, source
+project/repository, both refs, head/base/common commits and current source
+iteration; on GitHub, version 1 hashes the normalized endpoint, target
+repository/PR node IDs and slug/number, source repository/owner, both refs and
+head/base commits.
 An unavailable result may retain `observed_candidate` separately.
 Missing native count/nested-comment evidence, ambiguous IDs or candidate movement
 cannot supply an expectation, even when the baseline report is complete or exits 0.
 Use the selected native thread's existing `fingerprint` for `--expected-thread`;
 a display index is not a native identity.
 
-The owner requires actual authenticated principal and effective native read/PR
-contribution permissions at repository and target branch. It brackets complete
-candidate/thread reads and rechecks before dispatch. Only a live active discussion
-with native iteration association qualifies; closed, pending, deleted and
+The owner requires actual authenticated principal and effective native
+permissions (ADO read/PR contribution at repository and target branch; GitHub
+thread `viewerCanResolve`/`viewerCanUnresolve`, falling back to repository
+`ADMIN`/`MAINTAIN`/`WRITE`/`TRIAGE` permission or PR authorship only when those
+fields are absent, on an `OPEN` PR). It brackets complete candidate/thread reads and rechecks before
+dispatch. Only a live active/unresolved discussion qualifies (on ADO, with
+native iteration association); resolved, closed, pending, deleted and
 system/vote-only threads refuse. Comment ownership is not a substitute for native
 action authority. Capability reporting grants no operator authorization.
 
-The sole intended effect is `{"status":"closed"}` on that thread, through the
-existing remediation owner and consumed-before-write ledger. No reply, marker
-comment, sibling resolution, vote, consent, hold, merge, source or claim is changed.
+The sole intended effect is `{"status":"closed"}` on ADO or
+`resolveReviewThread` on GitHub for that exact thread, through the existing
+consumed-before-write ledger. No reply, marker comment, sibling resolution,
+vote, consent, hold, merge, source or claim is changed.
 `agent-worktrees.pr-thread-resolve`, version 1, retains exact requested identity,
 operation ID, provider/principal, expected/observed evidence, `reason`, `error`
 and `actions.resolution.status`. Only `confirmed` has `ok: true` and exit 0.
 `not-attempted`, authoritative `failed` and `unknown` exit nonzero.
 
 This is **preflight plus readback, not atomic compare-and-swap**. Confirmation
-requires the authoritative same-thread response, unchanged candidate and closed
-readback with no content/identity change except status and native thread-update
-timestamp. Comment authors, bodies and timestamps may not change.
+requires the authoritative same-thread response, unchanged candidate and
+resolved/closed readback with no content/identity change except resolution
+status (and native thread-update timestamp on ADO). Comment authors, bodies and
+timestamps may not change.
 Lost, malformed, timed-out, late or changed readback stays unknown, even if a later
-read sees a closed thread. Keep the same operation ID: consumed keys reconcile
-read-only, and conflicting actor/candidate/thread bindings refuse. There is no
-automatic second PATCH, synthetic attribution comment or alternate transport.
-Valid owner envelopes, additive fields and nonzero exits are preserved; lost
-frontend output is unknown, not a retry instruction. Isolated source controls
-do not qualify native Windows, installed/account/HTTP or three-provider lifecycle
-acceptance.
+read sees a closed or resolved thread. Keep the same operation ID: consumed keys
+reconcile read-only, and conflicting actor/candidate/thread bindings refuse.
+There is no automatic second mutation, synthetic attribution comment or
+alternate transport. Valid owner envelopes, additive fields and nonzero exits
+are preserved; lost frontend output is unknown, not a retry instruction.
+Isolated source controls do not qualify native Windows, installed/account/HTTP
+or three-provider lifecycle acceptance.
 
 ## Selected native thread reopening
 
@@ -282,18 +378,21 @@ acceptance.
 ```
 
 Requires the selected runtime's optional `operations.thread-reopen: true`,
-initially enabled ADO bindings only. Worktrees' `pr-thread-reopen` takes the
+enabled Azure DevOps or GitHub bindings. Worktrees' `pr-thread-reopen` takes the
 same selection and expectations. Reuse the fresh report, full candidate,
-native principal/permission and iteration requirements described for
-[resolution](#selected-native-thread-resolution); neither capability nor native
-permission supplies operator effect authority.
+native principal/permission and provider-specific thread-ID requirements
+described for [resolution](#selected-native-thread-resolution); neither
+capability nor native permission supplies operator effect authority.
 
-Only a live discussion in native `fixed`, `wontFix`, `closed` or `byDesign`
-state qualifies. Active, pending, unknown, deleted, system/vote-only,
-incomplete or stale evidence refuses. The sole intended effect is
-`{"status":"active"}` on that thread; it does not reopen the PR, reply,
-edit comments, vote, release holds, grant consent, merge or change siblings.
-Legacy resolution commands and status choices keep their meanings.
+Only a live resolved discussion qualifies (ADO native `fixed`, `wontFix`,
+`closed` or `byDesign`; GitHub `isResolved: true` on an `OPEN` PR). Active,
+unresolved, pending, unknown, deleted, system/vote-only, incomplete or stale
+evidence refuses. The sole intended effect is `{"status":"active"}` on ADO or
+`unresolveReviewThread` on GitHub for that exact thread (GitHub readback status
+is `active`, or `outdated` when the thread remains outdated); it does not
+reopen the PR, reply, edit comments, vote, release holds, grant consent, merge
+or change siblings. Legacy resolution commands and status choices keep their
+meanings.
 
 `agent-worktrees.pr-thread-reopen`, version 1, retains the same selected
 identity/evidence fields, with `actions.reopening.status`. Only `confirmed`

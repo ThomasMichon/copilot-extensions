@@ -5,9 +5,12 @@ Return to [`reviewing-customizations`](../SKILL.md#session-guidance-conformance)
 Use this runbook to migrate an adopting repository or a plugin-suite repository
 to the current ambient-guidance contract:
 
-1. **Current reliable path:** checked-in static pointer plus plugin-owned
-   exact-session guidance file.
-2. **Static-only policy:** reviewed checked-in projection with no dynamic hook.
+1. **Current facts:** a static rule naming the owning CLI and purpose.
+   Prefer a narrow, non-mutating query at decision time. For a launch-only
+   fact or existing machine reader, preserve the pointer and bounded
+   exact-session record until equivalent delivery is verified.
+2. **Static-only policy:** always-applied plugin rule (`rules/<topic>.mdc`)
+   with no dynamic hook.
 3. **Output-free operational hook:** bootstrap, registration, or another
    side effect explicitly classified as `context: none`.
 4. **Future path:** direct plugin-owned `additionalContext` only after native
@@ -21,8 +24,8 @@ valid conformance option.
 
 ### 1. Update the plugin payloads first
 
-Use the repository's normal plugin update/install workflow. Do not synchronize
-projections from stale installed payloads.
+Use the repository's normal plugin update/install workflow. Plugin rules load
+from the installed payload; the repository keeps no checked-in copy of them.
 
 ### 2. Disable the retired authority at repository precedence
 
@@ -42,19 +45,13 @@ Remove `.context-injection/config.yaml` and any repository-owned custom
 aggregator, adapter, wrapper, resolver, cache, or spill configuration. Keep
 historical effort/log evidence unchanged.
 
-### 3. Synchronize every enabled projection
+### 3. Remove retired checked-in projections
 
-Run from the adopting repository:
-
-```bash
-python3 <skill-dir>/scripts/manage-instruction-projections.py sync <repo-root>
-python3 <skill-dir>/scripts/manage-instruction-projections.py \
-  scan <repo-root> --from-settings --json
-```
-
-Review the complete transaction. Every declared destination must be
-provenance-marked and locked; unmarked local files, ownership conflicts, stale
-locks, and budget excess are blocking.
+Static instruction projection is retired. Remove checked-in copies of plugin
+guidance (for example `.github/instructions/<plugin>/` selectors) and any
+projection lock or fallback files through an ordinary repository change.
+Under `.github/copilot/`, keep only files the Copilot host reads, such as
+`settings.json`. Keep hand-authored repository instructions.
 
 ### 4. Scan the settings-derived plugin roster
 
@@ -95,8 +92,9 @@ open without a fabricated value.
 ### 1. Inventory the complete marketplace roster
 
 Derive the plugin list from the marketplace catalog. Do not maintain an
-adopter-specific allowlist. For every plugin with `sessionStart`, classify each
-hook as:
+adopter-specific allowlist. Trace registration, including delegated writers:
+an empty hook array does not prove that a plugin has no writer. Separate
+current facts available by CLI from launch records. Classify each contribution:
 
 - exact-session guidance writer;
 - static-only policy;
@@ -107,22 +105,26 @@ Unclassified and legacy-direct hooks fail the migration.
 
 ### 2. Conform dynamic guidance plugins
 
-Use this shape only for facts computed at session start. Remove a writer whose
+Require a named consumer and explain why a scoped CLI read cannot serve it.
+Compare fresh, resumed, untrusted, disabled and stripped-PATH fixtures;
+check missing and stale data and preserve launcher, binding, activation
+and recovery behavior. Do not retire machine input on evidence that prose
+is redundant. Remove a writer whose
 output is entirely static: keep standing policy and critical safeguards in a
-declared static projection (§3), and move task-specific reference material
+plugin rule (§3), and move task-specific reference material
 (definitions, trigger phrases, procedures, plugin-internal paths) into the
 owning skill.
 
 A dynamic guidance plugin ships:
 
-- `instruction-projections.json`;
-- a minimal `instructions/<topic>.instructions.md` pointer template;
-- an output-free `sessionStart` wrapper;
+- a minimal always-applied `rules/session-guidance.mdc` pointer rule;
+- a route through the owning output-free `sessionStart` path (not a
+  redundant hook when an existing launcher invokes the writer);
 - a bounded, atomic, path-contained writer using the hook payload's
   `sessionId` and `cwd`;
-- plugin-owned emitters invoked fresh by that writer; and
+- plugin-owned facts with explicit source, scope and freshness; and
 - tests for malformed input, containment, stale replacement, byte budget,
-  cross-platform wrappers, hook registration, and projection declaration.
+  cross-platform wrappers, hook registration, and the pointer rule.
 
 The writer emits exactly `{}`. A classification manifest may retain a
 historical schema name for compatibility, but it contains
@@ -130,7 +132,7 @@ historical schema name for compatibility, but it contains
 
 ### 3. Conform static-only and operational plugins
 
-A static-only policy plugin declares and tests its checked-in projection and
+A static-only policy plugin ships and tests its always-applied plugin rule and
 registers no dynamic guidance hook.
 
 A bootstrap, registration, readiness, or lifecycle hook either carries a
@@ -157,16 +159,16 @@ may not.
 
 ### 5. Enforce the roster mechanically
 
-The suite guard should derive expectations from manifests and projection
-templates. It must prove:
+The suite guard should derive expectations from manifests and plugin rules.
+It must prove:
 
 - every output-free declaration is complete and has no contributors;
-- every dynamic pointer projection has an exact-session writer;
+- every dynamic pointer rule has an exact-session writer;
 - no retired adapter file exists in any marketplace plugin;
 - no output-free hook invokes an aggregate producer; and
 - the marketplace, plugin manifests, package versions, and docs agree.
 
-Run the plugin suites, projection scan, settings-aware strict customization
+Run the plugin suites, settings-aware strict customization
 scan, marketplace/version/docs consistency checks, and install-contract guards.
 
 ## Future Native Composition
@@ -177,7 +179,7 @@ When native host composition becomes eligible:
 2. Prove every independent `additionalContext` value survives fresh, resume,
    non-interactive, ACP, and supported remote launch paths.
 3. Activate direct plugin-owned output in a reviewed migration.
-4. Keep static fail-safes for hookless paths.
+4. Keep static plugin-rule fail-safes for hookless paths.
 5. Remove an exact-session compatibility pointer only after equivalent
    delivery is proven.
 

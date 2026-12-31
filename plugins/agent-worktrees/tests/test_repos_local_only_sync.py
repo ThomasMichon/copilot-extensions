@@ -128,7 +128,7 @@ def test_configured_remote_fetch_errors_are_preserved(
     assert repos.sync_repo(_entry(work), plat="windows") == ("error", detail)
 
     fetch.assert_called_once_with(
-        "origin", cwd=str(work), timeout=180, isolated_repository=True,
+        "origin", cwd=str(work), isolated_repository=True,
     )
 
 

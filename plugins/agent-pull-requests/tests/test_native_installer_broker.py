@@ -6,12 +6,17 @@ import importlib.util
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import tomllib
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "scripts"
@@ -20,33 +25,33 @@ PWSH = shutil.which("pwsh") or shutil.which("powershell")
 pytestmark = pytest.mark.guard
 
 
-def _function(name):
+def _function(name: str) -> str:
     return f"function {name} {{" + SOURCE.split(f"function {name} {{", 1)[1].split(
         "\n}", 1
     )[0] + "\n}"
 
 
-def _uninstall():
+def _uninstall() -> str:
     return SOURCE.rsplit("\n    if ($Action -eq 'uninstall') {", 1)[1].split(
         "\n        exit 0\n    }", 1,
     )[0]
 
 
-def _probe(body):
+def _probe(body: str) -> str:
     with tempfile.TemporaryDirectory(prefix="pr-native-probe-") as directory:
         script = Path(directory) / "probe.ps1"
         script.write_text("$ErrorActionPreference='Stop'\n" + body + "\nexit 0\n", encoding="utf-8")
         result = subprocess.run(  # noqa: S603 - fixed interpreter, repository-owned inert mocks
-            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)],
+            [str(PWSH), "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)],
             capture_output=True, text=True, timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout.strip()
 
 
 @pytest.mark.skipif(PWSH is None, reason="PowerShell unavailable")
-def test_pull_requests_native_installer_parses_without_execution():
+def test_pull_requests_native_installer_parses_without_execution() -> None:
     path = str(SCRIPTS / "install.ps1").replace("'", "''")
     _probe(f"""
 $tokens=$null
@@ -56,10 +61,11 @@ if ($errors.Count) {{ throw ($errors | Out-String) }}
 """)
 
 
-def test_pull_requests_driver_recipe_is_closed_and_shipped():
+def test_pull_requests_driver_recipe_is_closed_and_shipped() -> None:
     path = SCRIPTS / "installer_driver.py"
     assert path.is_file(), "canonical installer-engine adopter sync is required"
     spec = importlib.util.spec_from_file_location("_pull_requests_broker_driver", path)
+    assert spec is not None and spec.loader is not None
     adapter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(adapter)
     assert adapter.RECIPES["agent-pull-requests"] == frozenset({"Force"})
@@ -75,7 +81,7 @@ def test_pull_requests_driver_recipe_is_closed_and_shipped():
             adapter.native_arguments(args)
 
 
-def test_legacy_driver_admission_does_not_absorb_cell_or_read_only_actions():
+def test_legacy_driver_admission_does_not_absorb_cell_or_read_only_actions() -> None:
     assert SOURCE.index("if ($cellRequested)") < SOURCE.index("-Plugin 'agent-pull-requests'")
     assert SOURCE.index("-Plugin 'agent-pull-requests'") < SOURCE.index(
         "# === install-contract:v4 self-stage"
@@ -87,7 +93,7 @@ def test_legacy_driver_admission_does_not_absorb_cell_or_read_only_actions():
     assert "if ($Force) { $driverOptions += 'Force' }" in SOURCE
 
 
-def test_pull_requests_completes_before_selection_and_removes_before_deletion():
+def test_pull_requests_completes_before_selection_and_removes_before_deletion() -> None:
     complete = _function("Invoke-VersionedMarkComplete")
     assert "-RetainHelpers" in complete
     activate = _function("Invoke-VersionedActivate")
@@ -100,18 +106,19 @@ def test_pull_requests_completes_before_selection_and_removes_before_deletion():
     assert "Stop-RuntimeConstruction" in SOURCE
 
 
-def test_pull_requests_declares_local_execution_driver_closure():
+def test_pull_requests_declares_local_execution_driver_closure() -> None:
     project = tomllib.loads((PLUGIN / "pyproject.toml").read_text(encoding="utf-8"))
     assert "agent-update-driver" in project["project"]["dependencies"]
     assert project["tool"]["uv"]["sources"]["agent-update-driver"]["path"] == (
         "../../libs/update-driver"
     )
-    assert "'--reinstall-package', 'agent-update-driver'" in SOURCE
-    assert "'--refresh-package', 'agent-update-driver'" in SOURCE
+    # The vendored lib's [tool.uv] cache-keys rebuild it on source change.
+    assert "--reinstall-package" not in SOURCE
+    assert "--refresh-package" not in SOURCE
 
 
 @pytest.mark.skipif(PWSH is None, reason="PowerShell unavailable")
-def test_pull_requests_completion_failure_blocks_selection():
+def test_pull_requests_completion_failure_blocks_selection() -> None:
     activate = _function("Invoke-VersionedActivate").replace(
         "$PSScriptRoot", "'C:\\fixture\\scripts'"
     )
@@ -134,7 +141,7 @@ $script:Events | ConvertTo-Json -Compress
 
 
 @pytest.mark.skipif(PWSH is None, reason="PowerShell unavailable")
-def test_pull_requests_uninstall_removal_failure_preserves_launchers_and_runtime():
+def test_pull_requests_uninstall_removal_failure_preserves_launchers_and_runtime() -> None:
     body = _uninstall().replace(
         ". (Join-Path $PSScriptRoot 'uninstall-runtime.ps1')",
         "function Invoke-StatePreservingUninstall { param([switch]$AdmissionOnly); "
@@ -156,7 +163,7 @@ try { Invoke-FixtureUninstall; throw 'missing refusal' } catch {
 
 
 @pytest.mark.skipif(PWSH is None, reason="PowerShell unavailable")
-def test_pull_requests_reused_slot_executes_completion_without_adoption_before_publication():
+def test_pull_requests_reused_slot_executes_completion_without_adoption_before_publication() -> None:
     activate = _function("Invoke-VersionedActivate").replace(
         "$PSScriptRoot", "'C:\\fixture\\scripts'"
     )

@@ -8,13 +8,15 @@ from collections.abc import Awaitable, Callable
 from functools import wraps
 import time
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from .models import SessionStatus
+from .session_state import publish
+from .session_status import SessionStatus
 from .acquisition_worktree_writer import (
     current, handoff_state, lineage_errors, require_target, session_writer,
 )
 from .acquisition_contract import AcquisitionRefused
+from .pending_stop import StopUnconfirmedError
 from .session_manager import DaemonDrainingError, Session, _workspace_key, log
 
 if TYPE_CHECKING:
@@ -52,6 +54,7 @@ class _SessionHandoffMixin:
         predecessor and successor at once, so the spawn-then-retire cutover does
         not apply (their retire-before-spawn variant is deferred, mirroring the
         guard in ``handoff_session``)."""
+        self = cast("SessionManager", self)
         if not self._auto_handoff.enabled:
             return False
         if session._native_turn_transport is not None:
@@ -82,7 +85,8 @@ class _SessionHandoffMixin:
         under -- and re-evaluated on its next settle. The prompt-triggered path
         (`submit_or_queue_prompt`) bypasses this and hands off directly, because
         the sender is explicitly asking for the next turn."""
-        if not session._handoff_pending:
+        self = cast("SessionManager", self)
+        if not session._handoff_pending or session._stop_settling:
             return
         if session._stop_requested:  # a cooperative stop's notice settled: the stop comes next
             session._handoff_pending = False
@@ -104,12 +108,18 @@ class _SessionHandoffMixin:
         task.add_done_callback(self._auto_handoff_tasks.discard)
 
     async def _run_auto_handoff(self, session_id: str) -> None:
-        """Perform a policy-driven handoff and migrate any durably-queued
-        follow-ups onto the successor, so no prompt is stranded on the retired
-        predecessor. Best-effort: a failed handoff logs and leaves the
+        """Perform a policy-driven handoff and migrate unbound legacy follow-ups.
+        Managed inputs retain their original native binding and receipt.
+        Best-effort: a failed handoff logs and leaves the
         predecessor current (``handoff_session`` never orphans the worktree)."""
+        self = cast("SessionManager", self)
         try:
-            pending = self._db.list_pending_prompts(session_id)
+            pending = [dict(row) for row in self._db.execute_read(
+                "SELECT p.* FROM pending_prompts p WHERE p.session_id=? "
+                "AND NOT EXISTS (SELECT 1 FROM managed_message_receipts m WHERE m.queue_id=p.id) "
+                "ORDER BY p.id",
+                (session_id,),
+            )]
         except Exception:
             pending = []
         try:
@@ -179,6 +189,7 @@ class _SessionHandoffMixin:
     def _synthesize_handoff_brief(self, session: Session) -> str:
         """Fallback brief built from session-side state, used when the child
         cannot author one (dead client, errored turn, empty reply)."""
+        self = cast("SessionManager", self)
         rows = self._db.execute_read(
             "SELECT prompt FROM turns WHERE session_id=? ORDER BY turn_index ASC "
             "LIMIT 1",
@@ -212,6 +223,7 @@ class _SessionHandoffMixin:
         the duration and restored to IDLE afterward so watchdogs and the
         concurrency guard see a coherent state.
         """
+        self = cast("SessionManager", self)
         turn_index = session.turn_count
         native_owner = session._native_turn_transport
         if native_owner is None:
@@ -219,19 +231,21 @@ class _SessionHandoffMixin:
 
             require_unassociated_session(self, session, operation="handoff prompt")
         native_attempt = native_owner.attempt(turn_index, prompt) if native_owner is not None else None
-        custody = ({
-            "runtime_admission": native_owner.admission, "native_consumer": native_owner.consumer,
-        } if native_owner is not None else {})
         now = time.time()
-        self._db.create_turn(session.session_id, turn_index, prompt, now, **custody)
+        self._db.create_turn(
+            session.session_id, turn_index, prompt, now,
+            runtime_admission=native_owner.admission if native_owner is not None else None,
+            native_consumer=native_owner.consumer if native_owner is not None else None,
+        )
         session.turn_count += 1
-        session.status = SessionStatus.RUNNING
+        publish(session, status=SessionStatus.RUNNING)
         session.last_output_at = now
         self._db.update_session_status(
             session.session_id, SessionStatus.RUNNING.value, now
         )
         result: dict[str, Any] | None = None
         try:
+            assert session.client is not None
             result = await (
                 session.client.send_prompt(prompt) if native_attempt is None
                 else native_attempt.owner.client.send_prompt(prompt, native_attempt=native_attempt)
@@ -245,7 +259,7 @@ class _SessionHandoffMixin:
             )
             raise
         finally:
-            session.status = SessionStatus.IDLE
+            publish(session, status=SessionStatus.IDLE)
             self._db.update_session_status(
                 session.session_id, SessionStatus.IDLE.value, time.time()
             )
@@ -303,6 +317,7 @@ class _SessionHandoffMixin:
         create any dependency on Copilot CLI extensions being active in the
         hosted child.
         """
+        self = cast("SessionManager", self)
         if self._draining:
             raise DaemonDrainingError("handoff")
         session_id = self._resolve_ref(session_id) or session_id
@@ -361,7 +376,7 @@ class _SessionHandoffMixin:
                     f"Session {session_id} has no live child and no ACP id -- "
                     "cannot hand off"
                 )
-            session.status = SessionStatus.STOPPED
+            publish(session, status=SessionStatus.STOPPED)
             await self.resume_session(session_id, drain=False)
             hosting_fence = hosting_fence.after_authorized_resume(self)
 
@@ -433,10 +448,10 @@ class _SessionHandoffMixin:
             if successor.status == SessionStatus.STOPPED and successor.acp_session_id:
                 successor = await self.resume_session(successor.session_id, drain=False)
         else:
-            start_options = {}
+            from .placement_resume import handoff_anchor_kwargs
+
             if retained is not None:
                 handoff_state(self._db, session_id, stage="spawning")
-                start_options["creation_session_id"] = retained["successor_id"]
             successor = await self.start_session(
                 session.target,
                 agent_name=session.agent_name,
@@ -445,7 +460,9 @@ class _SessionHandoffMixin:
                 mcp_servers=[dict(server) for server in session.mcp_servers],
                 model=session.model_override,
                 effort=session.effort_override,
-                **start_options,
+                replace_session_id=session_id,
+                creation_session_id=retained["successor_id"] if retained is not None else None,
+                **handoff_anchor_kwargs(self._db, session),
             )
         if successor.status != SessionStatus.IDLE:
             # Spawn failed -- retain the predecessor and surface the failure so
@@ -474,6 +491,7 @@ class _SessionHandoffMixin:
         # 3. Persist the two-way succession link.
         now = time.time()
         self._db.link_succession(session_id, successor.session_id, now)
+        session.successor_id = successor.session_id
 
         # 3b. Phase 4b (worktree-self-knowledge): write the succession into the
         #     agent-worktrees GROUND LAYER -- the authoritative, single-owner
@@ -562,7 +580,12 @@ class _SessionHandoffMixin:
             with contextlib.suppress(Exception):
                 await self.stop_session(session_id, force=True)
         else:
-            await self.stop_session(session_id, force=True)
+            try:
+                await self.stop_session(session_id, force=True)
+            except StopUnconfirmedError as exc:
+                raise AcquisitionRefused(
+                    "handoff_pending", "original predecessor retirement is unconfirmed",
+                ) from exc
             if session.status != SessionStatus.STOPPED:
                 raise AcquisitionRefused("handoff_pending", "original predecessor retirement is unconfirmed")
             handoff_state(self._db, session_id, stage="completed")

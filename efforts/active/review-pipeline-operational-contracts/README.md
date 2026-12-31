@@ -57,9 +57,9 @@ Source inspection found bridge installers can reach a completion summary after
 cutover refusal/rollback. The unified updater already has installer exit-code
 boundaries; success must not depend on stdout wording or installed-slot markers.
 
-Control-only calls correctly fail with absent/wrong client authority, but there
-is no explicit, credential-safe client proof before a requested mutation.
-Existing ordinary worker credentials must not gain control privileges.
+Before the readiness change, control-only calls refused absent or wrong
+authority, but clients could not verify it without attempting an operation.
+Ordinary worker credentials must not gain control privileges.
 
 #6266 reports seven terminal-host descendants where the fixture permits one.
 The production spawn already uses the shared windowless helper; source alone
@@ -79,19 +79,19 @@ and negative controls before implementation.
       issue ownership. Keep every publication self-contained and neutral.
 
 ### Phase 1 - Truthful serving activation
-- [ ] Preserve existing cutover result vocabulary and process exit boundaries;
+- [x] Preserve existing cutover result vocabulary and process exit boundaries;
       verify actual serving generation/version/readiness before completed rollout.
-- [ ] Report installed-but-not-activated as explicit partial/failure, including
+- [x] Report installed-but-not-activated as explicit partial/failure, including
       rollback; propagate it through the parent update result.
-- [ ] Preserve routine non-forcing cutover, active-turn ownership, generation
+- [x] Preserve routine non-forcing cutover, active-turn ownership, generation
       fences and pre-commit rollback/post-commit forward semantics on both shells.
 
 ### Phase 2 - Read-only control readiness
-- [ ] Add explicit `agent-dispatch control-readiness` with bounded/redacted
+- [x] Add explicit `agent-dispatch control-readiness` with bounded/redacted
       configuration source/presence and authenticated authority proof.
-- [ ] Add a dedicated read-only control-guarded probe rather than test by
+- [x] Add a dedicated read-only control-guarded probe rather than test by
       transition; preserve ordinary bearer and absent server-authority refusal.
-- [ ] No service-env discovery, automatic credential copying, configuration
+- [x] No service-env discovery, automatic credential copying, configuration
       mutation, elevated fallback or auth material in output/argv.
 
 ### Phase 3 - Windows terminal-host boundary
@@ -103,6 +103,7 @@ and negative controls before implementation.
       single-hidden-tree and containment/lifetime assertions.
 - [ ] Missing native prerequisites require a recorded Blocked state/evidence on
       #6266, not a weakened assertion, retry loop or completion claim.
+      See the [retained capacity evidence](journal/history.md#2026-10-20---bounded-census-correction-merged-native-causality-retained).
 
 ### Phase 4 - Contract adoption
 - [ ] Update owning patterns/architecture/skills and portable negative examples.
@@ -117,12 +118,12 @@ and negative controls before implementation.
 - [x] Reused root/intermediate parent controls fail before the census correction;
       conservative unavailable-identity, multiple-real-host and bounded native
       interpreter/console controls pass after it (#7310, 21 cases).
-- [ ] Both installer shells: busy/rollback/old serving version or failed
+- [x] Both installer shells: busy/rollback/old serving version or failed
       readiness cannot report completed activation; successful cutover proves
       expected version/protocol and parent result propagation.
-- [ ] No routine force/cancel, stale installer promotion, or active-session
+- [x] No routine force/cancel, stale installer promotion, or active-session
       interruption introduced by rollback or result handling.
-- [ ] Control readiness covers absent/wrong/worker credentials, missing server
+- [x] Control readiness covers absent/wrong/worker credentials, missing server
       authority, command nonzero/empty/timeout and authorized direct/command
       sources, with no queue/config/generation/receipt effects or secrets.
 - [ ] #6266 reproduction/fix preserves the exact native process-window-focus
@@ -132,72 +133,12 @@ and negative controls before implementation.
 - [ ] Public content contains no adopter-private identifiers, paths or rationale.
       Activation/rollout claims name verified evidence, not installed markers.
 
-## Proposal
-
-The [operational contract proposal](design.md) defines the activation,
-authority-readiness and Windows process boundaries for review before
-implementation.
-
 ## Journal
 
-### 2026-10-20 - Bounded census correction merged; native causality retained
-
-- #7310 merged as `77e5d33d537968073d11ea3303c2715076717bac` after current-head
-  Copilot approval with no open findings and required checks passed. The source
-  worktree pulled forward and the Plan records only that bounded completion.
-- The historical hosted seven-host occurrence still needs discriminating native
-  evidence. Its hosted Python was 3.12.10; the existing local source run used
-  3.11.16, with the same psmux 3.3.8. The exact-version context comparison used
-  worktree-local Python 3.12.10 after the existing interpreter lookup failed,
-  without bin links or registry registration: 22 focused/native cases passed.
-  One paired corrected/original numeric-census native control also passed
-  (two cases); its temporary control was removed afterward. Neither reproduced
-  the historical seven-host occurrence or established its cause.
-- The remaining exact-context evidence is blocked on enrolled native Windows
-  container capacity in the existing portfolio (#1303), not on another local
-  retry. Keep #6266 open, preserve its claim and continue owner coordination;
-  do not reactivate a disabled hosted job or call local non-reproduction fixed.
-- Activation/readiness scope, exact Windows process/window/focus acceptance,
-  containing external-lane qualification and authorized rollout remain open.
-
-### 2026-10-20 - Windows census attribution correction
-
-- Two fail-first controls reproduce false inclusion of a terminal host older
-  than its current numeric root or intermediate parent. Toolhelp parent PIDs
-  survive the original parent's exit and can name a later unrelated process.
-- The fixture now rejects only ancestry disproved by Windows creation times.
-  Unavailable identities remain conservatively included; a second real terminal
-  host still counts. Production launch flags, the one-hidden-host bound, zero
-  visible-window/focus assertions and all process deadlines remain unchanged.
-- A contained native run observed one hidden root console across all eight
-  existing psmux cycles. This does not establish the exact hosted seven-host
-  cause or close #6266. Recurrence evidence includes terminal birth/parent and
-  baseline observations plus the probe's actual console membership.
-- Hosted Windows integration is currently unenrolled in the reviewed periodic
-  portfolio. Do not reactivate a disabled workflow or treat relocated/skipped
-  tests as a repair. Exact hosted causality and native containing-lane evidence
-  remain open; publication/review of this bounded correction is still required.
-
-### 2026-10-19 - Reviewed proposal and prerequisite source reconciled
-
-- Proposal #6457 merged as `4ec7f4c5d`; the original Draft/proposal-review
-  status is superseded. Adjacent receipt support #6420 (`66423aed2`) and
-  backed publication recovery #7089 (`c81ed22bb`) are also merged.
-  Their former review waits are historical, not current blockers.
-- Next: the Contracts coordinator must reconcile the retained source/journal
-  responsibilities with the receipt and lifecycle owners, verify containing
-  releases separately, then select the truthful serving-activation slice.
-  Do not repeat the completed prerequisite changes or absorb another owner's
-  operational recovery.
-- Truthful activation, read-only control readiness, the unchanged Windows
-  process/window boundary and all contract-adoption validation remain open.
-  Source merge establishes neither serving activation nor authorized rollout.
-
-### 2026-10-12 - Proposal
-
-- #6274 claimed the generic campaign; reused #6266 rather than another tracker.
-- Four independent evidence reports and one plan critique informed owner
-  boundaries. Truthful activation precedes ergonomics; no implementation yet.
+- [2026-12-24 - Activation and control-readiness release evidence](journal/2026-12-24-released-contracts.md):
+  Phase 1 and 2 source and focused validation are complete. Runtime adoption
+  and the Windows terminal-host qualification remain open.
+- [2026-10-12 to 2026-10-20 - Proposal, prerequisites, and Windows census](journal/history.md).
 
 ## See Also
 

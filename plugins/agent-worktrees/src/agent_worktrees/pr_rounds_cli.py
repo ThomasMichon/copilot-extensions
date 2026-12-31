@@ -14,9 +14,10 @@ def _parser() -> argparse.ArgumentParser:
         prog="agent-worktrees pr rounds",
         description=(
             "How a PR's review/fix rounds are trending: one round per head the reviewer "
-            "reviewed, measured by the open plus previously missed findings it reported. "
-            "Stops a loop that isn't converging. Exit 0 continue (or done), 20 plateau, "
-            "21 round cap, 12 unknown, 2 usage."),
+            "reviewed, measured by open plus previously missed findings. Only rounds with "
+            "findings count toward the cap. Split or narrow the PR if it reaches the cap. "
+            "Exit 0 continue (or done), 20 plateau, 21 round cap, 12 unknown "
+            "(unparseable finding counts or failed or mixed read), 2 usage."),
     )
     p.add_argument("operands", nargs="*",
                    help="<owner/name> <number>, a PR <number> in this project's repo, or a "
@@ -24,7 +25,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--reviewer", default=None,
                    help="whose reviews make the rounds (default: Copilot's pull-request reviewer)")
     p.add_argument("--max-rounds", type=int, default=pr_rounds.DEFAULT_MAX_ROUNDS,
-                   help=f"stop after this many rounds (default {pr_rounds.DEFAULT_MAX_ROUNDS})")
+                   help=f"stop after this many rounds with findings (default {pr_rounds.DEFAULT_MAX_ROUNDS})")
     p.add_argument("--plateau-passes", type=int, default=pr_rounds.DEFAULT_PLATEAU_PASSES,
                    help="stop when this many rounds in a row don't improve on the best before "
                         f"them (default {pr_rounds.DEFAULT_PLATEAU_PASSES}; 0 turns it off)")

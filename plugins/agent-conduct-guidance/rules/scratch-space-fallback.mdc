@@ -1,0 +1,8 @@
+---
+description: 'Keep scratch private and attributable'
+alwaysApply: true
+---
+
+[owner: agent-conduct-guidance] Follow space organization preferences and user-configured routes over defaults. Use `managing-artifacts` for delivery (verify destination; session staging != delivery) and `using-scratch-space` for scratch.
+- Keep worktrees and shared roots free of disorganized `notes/`, prompt copies, and loose files (they block finalize). Put durable private knowledge in a timestamped folder or effort `journal/` in its bound home; use `session_artifacts` or session `files/` only when retention/sharing permit (no secrets, checkouts, builds).
+- Put scratch in a private timestamped, worktree-stamped dir outside checkouts with `scratch-owner.json` (existing owner, time, purpose, retention -- not a lease or deletion permission). Scope per-invocation temp there, preserve global settings and framework-owned artifacts, clean owned scratch under deletion-confirmation policy, and leave unknown custody untouched.

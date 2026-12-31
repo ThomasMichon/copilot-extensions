@@ -16,8 +16,10 @@ from agent_procutil import no_window_kwargs
 from agent_remote_driver.mux_creation import is_psmux
 
 from . import config as cfg
-from . import installer, mux_link, mux_status_link, sessions, tracking
+from . import config_cache, installer, mux_link, mux_status_link, sessions, tracking
 from .observation_progress import capture_inventory
+
+_DEFAULT_LIST_RECORDS = tracking.list_records
 
 LOG = logging.getLogger(__name__)
 _last_session: str | None = None
@@ -31,7 +33,13 @@ def list_sessions(mux_bin: str) -> dict[str, tuple[int, str]] | None:
 
     if is_psmux(mux_bin):
         from agent_remote_driver.mux_observation import list_psmux
+        from . import psmux_observation
 
+        if (
+            list_psmux is psmux_observation._DEFAULT_LIST_PSMUX
+            and psmux_observation.in_sweep_display_scope()
+        ):
+            return psmux_observation.list_session_memberships_for_sweep()
         observed = list_psmux()
         if observed is None or any(o.status not in {"present", "absent"} for o in observed.values()):
             return None
@@ -139,10 +147,17 @@ def _tracked_worktrees() -> Iterator[tuple[str, tracking.WorktreeRecord]]:
     projects = installer.read_projects_registry().get("projects", {})
     if not isinstance(projects, dict):
         return
-    for project in projects:
-        for record in tracking.list_records(cfg.tracking_dir(project)):
-            if record.status not in {"archived", "finalized"}:
-                yield project, record
+    with config_cache.cached_load_config_scope():
+        for project in projects:
+            tracking_dir = cfg.tracking_dir(project)
+            records = (
+                tracking.list_records(tracking_dir, copy_records=False)
+                if tracking.list_records is _DEFAULT_LIST_RECORDS
+                else tracking.list_records(tracking_dir)
+            )
+            for record in records:
+                if record.status not in {"archived", "finalized"}:
+                    yield project, record
 
 
 def discover_via_manager(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -167,6 +182,7 @@ def _initialize_standalone_presentation(mux_bin: str, name: str) -> bool:
         "status": "on", "status-interval": "15",
         "status-left-length": "100", "status-left": "#{@aw_ctx} ",
         "status-right-length": "150", "status-right": "#{@aw_seg} %H:%M ",
+        "window-status-format": " ", "window-status-current-format": " ",
     }
     applied = [_monitor_mux_set(mux_bin, name, option, value) for option, value in options.items()]
     return all(applied)

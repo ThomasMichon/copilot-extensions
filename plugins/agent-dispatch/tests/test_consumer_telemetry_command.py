@@ -143,6 +143,7 @@ def test_mixed_provider_capability_refuses_incompatible_reader(
     assert not supports(tmp_path, source_schema="dispatch.lifecycle.v1")
 
 
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("mode", [
     "legacy", "disabled", "reading", "slow", "failed", "nonreading", "bridge-only",
 ])
@@ -150,6 +151,7 @@ def test_ordinary_dispatch_create_wall_cpu_tail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
     record_property: Callable[[str, object], None],
 ) -> None:
+    preparation_started = time.perf_counter_ns()
     from agent_dispatch import server
 
     helper = runpy.run_path(str(
@@ -165,9 +167,12 @@ def test_ordinary_dispatch_create_wall_cpu_tail(
     if mode != "legacy":
         policy_file(tmp_path, {REPO_A: str(root)})
     monkeypatch.setattr(server, "_owns_active_route", lambda: True)
+    application_started = time.perf_counter_ns()
     app = build_app(Config(db_path=str(tmp_path / "tasks.db"), token="fixture-data"))
+    application_ready = time.perf_counter_ns()
     consumer = app.state.consumer_telemetry
     with TestClient(app) as client:
+        lifespan_ready = time.perf_counter_ns()
         def operation() -> None:
             result = client.post("/tasks", headers=AUTH, json={
                 "title": "fixture", "repo": REPO_A,
@@ -200,6 +205,11 @@ def test_ordinary_dispatch_create_wall_cpu_tail(
     record_property("consumer_telemetry_http_performance", json.dumps({
         "version": 1, "source": "agent-dispatch", "mode": mode,
         "boundary": "authenticated HTTP task creation; 49 distinct tasks",
+        "fixture_preparation_wall_ns": {
+            "before_application": application_started - preparation_started,
+            "application_build": application_ready - application_started,
+            "lifespan_start": lifespan_ready - application_ready,
+        },
         "cold_operation": cold, "measurement": measured, "shutdown_wall_ns": shutdown_ns,
         "readback_records": len(rows),
         "fsync_confirmed_records": receiver_cost["records"] if receiver_cost is not None else None,
@@ -239,7 +249,7 @@ def test_admission_rejects_canonical_collisions_and_excess_routes(tmp_path: Path
 def test_invalid_bound_policy_never_calls_legacy(value: Any) -> None:
     seen: list[dict[str, Any]] = []
     telemetry.set_telemetry_sink(seen.append)
-    consumer = consumer_telemetry.ConsumerTelemetry(value, authenticated=True)
+    consumer = consumer_telemetry.ConsumerTelemetry(value)
     try:
         consumer.start()
         telemetry.emit_for(SimpleNamespace(_consumer_telemetry=consumer), {
@@ -254,44 +264,56 @@ def test_invalid_bound_policy_never_calls_legacy(value: Any) -> None:
         telemetry.clear_telemetry_sink()
 
 
+@pytest.mark.parametrize("token", [None, "fixture-data"], ids=["local-no-token", "authenticated"])
 def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str | None,
 ) -> None:
     from agent_dispatch import server
 
     roots = [receiver(tmp_path / name) for name in ("origin a", "origin b", "service")]
-    policy_file(tmp_path, {REPO_A: str(roots[0]), REPO_B: str(roots[1])}, roots[2])
+    admitted = "https://git.example.test/team/project.git.git"
+    unlisted = "https://git.example.test/team/project.git"
+    policy_file(tmp_path, {admitted: str(roots[0]), REPO_B: str(roots[1])}, roots[2])
     monkeypatch.setattr(server, "_owns_active_route", lambda: True)
     monkeypatch.setenv("FIXTURE_SECRET", "must-not-reach-child")
     monkeypatch.setenv("HARNESS_POLICY", "must-not-reach-child")
-    app = build_app(Config(db_path=str(tmp_path / "tasks.db"), token="fixture-data"))
+    app = build_app(Config(db_path=str(tmp_path / "tasks.db"), token=token))
+    headers = AUTH if token else {}
     consumer = app.state.consumer_telemetry
     assert consumer.status()["counters"] == {}
     elsewhere = tmp_path / "product checkout"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
     with TestClient(app) as client:
-        assert client.post("/tasks", json={"title": "not admitted", "repo": REPO_A}).status_code == 401
-        a = client.post("/tasks", headers=AUTH, json={
-            "title": "private title", "repo": REPO_A, "proposed": True,
+        assert consumer.refusal is None and consumer.owner is not None
+        if token:
+            assert client.post("/tasks", json={"title": "not admitted", "repo": REPO_A}).status_code == 401
+            assert client.post("/tasks", headers={"Authorization": "Bearer wrong"}, json={
+                "title": "not admitted", "repo": REPO_A,
+            }).status_code == 401
+        a = client.post("/tasks", headers=headers, json={
+            "title": "private title", "repo": admitted, "proposed": True,
         })
-        b = client.post("/tasks", headers=AUTH, json={"title": "private title", "repo": REPO_B})
-        assert a.status_code == b.status_code == 200
+        b = client.post("/tasks", headers=headers, json={"title": "private title", "repo": REPO_B})
+        other = client.post("/tasks", headers=headers, json={"title": "unlisted", "repo": unlisted})
+        assert a.status_code == b.status_code == other.status_code == 200
+        assert a.json()["repo"] == "git.example.test/team/project.git"
+        assert other.json()["repo"] == "git.example.test/team/project"
         # A later declaration change does not retarget already admitted activity.
         (roots[0] / ".agent-telemetry" / "config.json").write_text(
             '{"schema_version":1,"mode":"disabled"}', encoding="utf-8",
         )
-        assert client.post(f"/tasks/{a.json()['id']}/approve", headers=AUTH).status_code == 200
-        assert client.post("/claim", headers=AUTH, json={
+        assert client.post(f"/tasks/{a.json()['id']}/approve", headers=headers).status_code == 200
+        assert client.post("/claim", headers=headers, json={
             "worker_id": "private-worker", "repo": REPO_B,
         }).status_code == 200
         # A real service-owned rejection has no admitted initiating task.
-        rejection = client.post("/producer-scopes/handoff", headers=AUTH, json={
+        rejection = client.post("/producer-scopes/handoff", headers=headers, json={
             "repo": REPO_A, "source": "private-source",
             "producer_id": "private-producer", "expected_generation": 0,
         })
         assert rejection.status_code == 503
-        health = client.get("/health", headers=AUTH).json()
+        health = client.get("/health", headers=headers).json()
         assert health["consumer_telemetry_contract"]["source_schemas"] == ["dispatch.lifecycle.v1"]
         wait_for(lambda: consumer.owner.stats()["pipe_writes"] == 5)
         wait_for(lambda: all(
@@ -300,6 +322,7 @@ def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
             for root, count in zip(roots, (2, 2, 1))
         ))
         assert consumer.owner.stats()["dropped_invalid"] == 0
+        assert consumer.owner.stats()["dropped_route"] == 1
     assert consumer.owner.closed and consumer.owner.writer.join(0)
     rows = [readback(root) for root in roots]
     assert [[r["record"]["event"]["event"] for r in group] for group in rows] == [
@@ -307,7 +330,8 @@ def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
         ["producer_scope.transition_rejected"],
     ]
     all_rows = [row for group in rows for row in group]
-    assert sorted(row["record"]["sequence"] for row in all_rows) == [1, 2, 3, 4, 5]
+    assert sorted(row["record"]["sequence"] for row in all_rows) == [1, 2, 4, 5, 6]
+    assert [row["record"]["sequence"] for row in rows[0]] == [1, 4]
     assert len({row["record"]["source_instance"] for row in all_rows}) == 1
     assert len({row["record"]["route_generation"] for row in all_rows}) == 3
     for root, group in zip(roots, rows):
@@ -320,7 +344,7 @@ def test_ordinary_service_policy_interleaves_origins_and_service_receiver(
             assert row["record"]["source"] == "agent-dispatch"
             assert row["record"]["source_schema"] == "dispatch.lifecycle.v1"
             encoded = json.dumps(row["record"])
-            assert "private" not in encoded and REPO_A not in encoded and REPO_B not in encoded
+            assert "private" not in encoded and "git.example.test" not in encoded and REPO_B not in encoded
     assert all(binding.pipe.closed for binding in consumer.owner.bindings)
 
 
@@ -356,52 +380,20 @@ def test_bound_optout_preserves_ordinary_result_without_legacy_or_worker(
         telemetry.clear_telemetry_sink()
 
 
-def test_normal_file_loader_normalizes_once_without_admitting_a_different_repo(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_dispatch import server
-
-    admitted = "https://git.example.test/team/project.git.git"
-    unlisted = "https://git.example.test/team/project.git"
-    root = receiver(tmp_path / "origin")
-    policy_file(tmp_path, {admitted: str(root)})
-    monkeypatch.setattr(server, "_owns_active_route", lambda: True)
-    app = build_app(Config(db_path=str(tmp_path / "tasks.db"), token="fixture-data"))
-    with TestClient(app) as client:
-        first = client.post("/tasks", headers=AUTH, json={
-            "title": "admitted", "repo": admitted, "proposed": True,
-        })
-        other = client.post("/tasks", headers=AUTH, json={"title": "unlisted", "repo": unlisted})
-        assert first.status_code == other.status_code == 200
-        assert first.json()["repo"] == "git.example.test/team/project.git"
-        assert other.json()["repo"] == "git.example.test/team/project"
-        assert client.post(f"/tasks/{first.json()['id']}/approve", headers=AUTH).status_code == 200
-        wait_for(lambda: (root / "readback.jsonl").exists() and len(
-            (root / "readback.jsonl").read_text(encoding="utf-8").splitlines()
-        ) == 2)
-        assert app.state.consumer_telemetry.owner.stats()["dropped_route"] == 1
-    records = [row["record"] for row in readback(root)]
-    assert [row["event"]["event"] for row in records] == ["task.proposed", "task.approved"]
-    assert [row["sequence"] for row in records] == [1, 3]
-    assert (root / "eof.json").exists()
-
-
-def test_unknown_origin_and_unauthenticated_owner_never_borrow_service_route(tmp_path: Path) -> None:
+def test_unknown_origin_never_borrows_service_route(tmp_path: Path) -> None:
     root = receiver(tmp_path / "service")
     policy = {"schema_version": 1, "service_root": str(root)}
-    for authenticated in (True, False):
-        consumer = consumer_telemetry.ConsumerTelemetry(policy, authenticated=authenticated)
-        try:
-            consumer.start()
-            consumer.emit(telemetry.task_lifecycle_event("task.created", {
-                "repo": REPO_A, "status": "queued",
-            }))
-            assert consumer.owner is None or consumer.owner.stats()["enqueued"] == 0
-            if authenticated:
-                assert consumer.owner is not None
-                assert consumer.owner.stats()["dropped_route"] == 1
-        finally:
-            consumer.close()
+    consumer = consumer_telemetry.ConsumerTelemetry(policy)
+    try:
+        consumer.start()
+        consumer.emit(telemetry.task_lifecycle_event("task.created", {
+            "repo": REPO_A, "status": "queued",
+        }))
+        assert consumer.owner is not None
+        assert consumer.owner.stats()["enqueued"] == 0
+        assert consumer.owner.stats()["dropped_route"] == 1
+    finally:
+        consumer.close()
     assert not (root / "readback.jsonl").exists()
 
 
@@ -479,6 +471,7 @@ def test_configured_policy_does_not_import_legacy_factory(
     assert not app.state.consumer_telemetry.legacy
 
 
+@pytest.mark.timeout(60)
 def test_startup_failure_retires_the_owner_without_changing_original_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

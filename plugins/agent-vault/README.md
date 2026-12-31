@@ -2,9 +2,16 @@
 
 [Configuration reference](docs/configuration.md)
 
+[OCI registry credentials](docs/registry-credentials.md) describes the
+read-only Docker-protocol helper and repository-scoped Skopeo copy command.
+
 [Opt-in federated account-source relay](docs/federated-relay.md) documents the
 existing service's Controller-channel source slice and its remaining native
 distribution/adoption gates. Local-only setup remains independent.
+
+[Central cached-read source slice](docs/central-read.md) describes the
+default-off scoped broker and local protected outage backup. It does not
+add an installed endpoint or activation option.
 
 Enabling this plugin exposes its guidance and commands, not its runtime.
 Automatic bootstrap, install/update participation and ordinary command
@@ -53,6 +60,24 @@ diagnostics do not imply request acceptance. Missing/incompatible packaged
 support and cold namespaced or unsupported-platform calls require explicit
 repair/management rather than a foreground fallback. Managed-publication,
 pinned-read and no-self-provision refusals remain in force.
+Completed-runtime foreground entry and pinned identity-cache validation first
+admit that exact application interpreter through prepared-only managed UV.
+This is independent of the command's bootstrap interpreter and neither acquires
+Python nor changes the selected slot. Missing UV or native admission support
+refuses before either application entry, without another provisioning attempt.
+Configuration-root/context selection, pin ownership, activation and readiness
+policy remain unchanged.
+Ordinary module forwarding uses the payload-local `scripts/command-errors.pyz`
+owner with the same admitted interpreter and isolation options. Gate failures
+use the packaged native fixed-cause helper without runtime acquisition.
+Canonical command-error discovery exposes bounded durable evidence; Windows
+additionally has qualified automatic entry/error-report scopes, while POSIX
+automatic workers remain off. Readiness and invocation-contract reads keep
+their isolated probe, and configuration-empty/first-use branches keep their
+existing policy. No credentials, argv, stdin, environment, output or exception
+values enter these records. Missing optional evidence assets report unavailable
+coverage and preserve the original command; wrapper return is not Vault request
+acceptance or service readiness.
 The legacy session bootstrap uses that same owner for its first stamp and
 version-drift provisioning, without a separate installer PID/reaping guard.
 It returns only `{}` and a diagnostic launch acknowledgement within its hook
@@ -63,15 +88,13 @@ remain no-ops; no-self-provision and pinned reads explicitly defer publication.
 Missing/older driver support refuses without an inline installer.
 The POSIX hook retains its existing metadata-Python prerequisite and no-Python
 no-op. Activation reads use the payload's bundled configuration SDK and the
-selected completed runtime interpreter when available, retaining ambient
-Python discovery for cold payloads. Cold activation qualifies an existing
-Python 3.10+ reader rather than accepting the first unsupported PATH winner;
-Windows reuses read-only canonical native discovery and headless capture.
-This neither raises Vault's floor to the installer's 3.11 tooling floor nor
-installs Python, changes PATH or invokes an installer to select the reader.
-The canonical installation-context
-bootstrap keeps its independent platform prerequisites (currently Python
-on PATH on Windows). No Vault runtime or backend is installed for this read. Cold
+selected completed runtime interpreter when available. Cold payloads inspect
+the declared, already prepared UV-managed bootstrap interpreter on both
+platforms, without PATH Python, launcher or system-installation fallback.
+The [activation contract](docs/configuration.md#runtime-activation) owns the
+prerequisite and refusal details. Reads neither acquire Python, change PATH nor
+invoke an installer. The canonical installation-context bootstrap retains its
+independent prerequisite contract. No Vault runtime or backend is installed for this read. Cold
 bootstrap requires the qualified Windows or Linux native driver, not stock
 legacy Bash/macOS. The independent session-guidance writer is unchanged.
 Explicit installer entry points remain separate, unadopted callers.
@@ -89,6 +112,10 @@ The native qualification portfolio is documented in `libs/update-driver/README.m
    the runtime is missing; the stamped binstub queues full provisioning on first
    use. Neither action runs its installer in the hook/calling command. To use
    the separate explicit management entry point from a checkout:
+
+   Its bootstrap prerequisite owner must first have prepared the interpreter
+   declared by `installer-instance-python-version.txt`; activation inspection
+   will not acquire a missing interpreter.
 
    ```powershell
    pwsh -File plugins\agent-vault\scripts\install.ps1 -Action install
@@ -141,6 +168,11 @@ first use constructs it; an existing runtime remains active after stamping.
 Use `provision` or `update` to apply a changed profile before using its capabilities.
 The installation-owned `runtime-profile.json` preserves selection across ordinary
 updates. With no explicit or recorded selection, existing base setup is unchanged.
+The declared source-target provider also answers the existing read-only
+`--application-profile --root <root>` query with the retained profile and its
+application extras. It does not construct a runtime or inspect credentials;
+an absent profile reports `base` without creating state. Older providers that
+lack this action remain an explicit inventory error until their tooling updates.
 Use `base` explicitly to select a new base runtime without optional dependencies;
 existing encrypted-cache/KEK consumers may still need an SSH profile.
 Profile construction requires an existing Python 3.11+ bootstrap interpreter.
@@ -240,12 +272,33 @@ The POSIX stamp path refuses directory-preparation failures before changing the
 payload pointer, including when invoked by a conditional caller.
 Service-enabled POSIX install/update callers refuse failed directory preparation,
 unit construction or publication before reconciling systemd or reporting success.
-Unit contents are staged before replacement. Client-only and unavailable-systemd
-skips, and the documented warning-only unsupported-manager behavior, remain
-best-effort and never require a host service in the regression fixtures.
+Unit contents are staged before replacement. Client-only setup skips service
+enrollment; missing systemd or an unsupported manager cannot report service
+readiness. Regression fixtures never require a host service.
 Custom askpass and service-unit publication also refuses directory and
 symlink-to-directory destinations and invalid staging types; colliding
 directories are preserved rather than treated as move containers.
+
+The systemd service entrypoint binds the setup-selected absolute UV executable
+and verifies the addressed managed application interpreter without downloads
+before entering the existing cache-policy/service wrapper. The native selector
+retains bounded child custody and preserves the service PID, handoff stdin,
+arguments and configuration environment. Neither Python nor UV must be on the
+service manager's PATH. Missing prepared support or a refused runtime selection
+fails closed; explicit installation management prepares or refreshes the binding.
+Support assets and the UV binding are published before the atomic entrypoint
+replacement. Client-only setup does not publish this service closure.
+
+The Windows task launcher likewise binds setup's absolute UV executable and
+verifies the freshly resolved application interpreter before cache, capability
+or service Python runs. It publishes the canonical native capture and selection
+helpers before atomically replacing `service.ps1`; unchanged files retain their
+timestamps. Ordinary launch does not acquire Python or discover UV through the
+task's PATH. Missing preparation fails before application Python, while task
+preservation, disabled startup holds, selected configuration and native
+default-owner arguments retain their existing policy.
+`tests/test_managed_service_launcher_ps1.py` exercises the real producer and
+offline launch on Windows PowerShell and PowerShell Core without task mutation.
 
 Installed first-use wrappers and payload dispatchers enforce the shared
 [publication boundary](../../libs/installation-context/README.md) before cold
@@ -336,6 +389,14 @@ agent-vault which
 agent-vault which --json
 ```
 
+Native TCP listeners use OS-assigned loopback ports and publish their actual
+address in `run/endpoint.json`; named pipes and Unix sockets remain preferred.
+The historical default port, including a retained `19999` setting, no longer
+reserves a shared Windows/WSL TCP address. Explicit non-default configured ports
+and service `--tcp-port` overrides remain available. Clients discover the
+running endpoint without a configuration edit. Startup never treats an
+undiscovered legacy TCP listener as proof that the selected service is running.
+
 ## Daily use
 
 ```bash
@@ -350,6 +411,9 @@ agent-vault list Personal -R -f
 agent-vault show "API/OpenAI" -s
 agent-vault lock
 ```
+
+Passwords supplied to `add` or `set-password` must be single-line. For a
+multi-line value, use a single-line encoding or store it as an attachment.
 
 For API requests, let a supported authenticated CLI/MCP tool hold the credential.
 For generic gaps, use [URL-bound authenticated curl](docs/authenticated-http.md)
@@ -366,10 +430,10 @@ Supported built-in command groups:
 | Entries | `get`, `batch-get`, `has`, `search`, `list`/`ls`, `show`, `add`, `set-password`, `set-username`, `remove`/`rm`, `move`/`mv`, `copy`/`cp` |
 | Authenticated HTTP | `curl -- <supported curl arguments>` (explicit URL binding, no caller-visible credential) |
 | SSH keys | `import-key`, `export-key`, `ssh-key prepare --entry SSH/node-a`, `ssh-key install --entry SSH/node-a --directory <absolute-path>` |
-| Service | `ping`, `start`, `stop`, `lock`, `unlock` (`--terminal`/`--here`) |
+| Service | `ping`, `start`, `stop`, `lock`, `unlock` (`--terminal`/`--here`), `diagnostics` |
 | Config | `which`, `vault list`, `vault add`, `vault set-default`, `vault remove` |
 | Git HTTPS credentials | `git-credential get|store|erase` (delegates allowlisted hosts to local Git Credential Manager) |
-| Persistent cache | `cache-populate`, `cache-status`, `cache-clear`, `cache-verify`, `cache-machine-prepare` |
+| Persistent cache | `cache-populate`, `cache-status`, `cache-clear`, `cache-verify`, `cache-inspect`, `cache-machine-prepare` |
 | Envelope KEK | `seal`, `unseal`, `kek-list` |
 | Shared owner key | `identity-key context --json`, `identity-key setup --entry Identity/PR-attribution` |
 
@@ -417,7 +481,9 @@ implicit host-profile attachment import is not supported.
 Missing/withdrawn support refuses without mutation; rollback between discovery
 and execution still cannot invoke the older mutating action.
 Preferred extension transports keep their priority. To carry this mutation,
-their existing `register_transport` call must opt into `single_attempt=True`,
+their `register_transport` call must provide a
+[resolved-connector binder](docs/cache-warming.md#transport-owner-binding)
+and opt into `single_attempt=True`,
 promising one pinned route/owner and at most one send per callback invocation,
 without internal retry or post-send fallback. Legacy callbacks remain usable
 for ordinary reads but refuse this import before receiving private bytes.
@@ -797,7 +863,11 @@ terminal windows, including when their parent is a windowless service. Explicit
 password dialogs remain visible; console suppression does not enable prompting,
 detach children from their caller or change credential stdin/output handling.
 
-- The daemon keeps KeePass master passwords in memory **per database**. `VAULT_PASSWORD_TTL` controls the password TTL (default `3600` seconds). `agent-vault lock` drops the cached password immediately.
+- The daemon keeps KeePass master passwords in memory **per database**.
+  [Native startup policy](docs/configuration.md#master-password-lifetime-startup-policy)
+  selects their absolute lifetime, with `VAULT_PASSWORD_TTL` retaining explicit
+  override precedence and the generic default unchanged. `agent-vault lock`
+  drops the cached password immediately.
 - A Windows logon that cannot decrypt the selected DPAPI cache may read through
   the same selected service without modifying that cache. Successful ordinary
   reads emit a fixed `cache_decryption_unavailable` warning; service refusal is
@@ -836,12 +906,55 @@ detach children from their caller or change credential stdin/output handling.
 - Credential reads fail fast by default when locked: they return an actionable error instead of hanging on a hidden prompt. Use `agent-vault unlock`, `agent-vault unlock --terminal`, or `agent-vault get --prompt ...` when you want an interactive prompt.
 - Unlock-source extensions run before prompts, so a configured provider can satisfy locked reads without UI.
 - The CLI cold-starts the daemon when needed. Windows scheduling is opt-in via the native [`windows_scheduled_task` policy](docs/configuration.md#windows-scheduling-is-separate-from-activation); clean installs leave tasks absent and existing registrations are preserved by default. Linux/WSL installs retain the systemd user unit named `agent-vault.service` when systemd is available.
+  For a selected standalone Linux application, run `agent-vault enroll-boot --dry-run`
+  from the native configuration scope. If it reports a historical unit fingerprint,
+  pass it to `agent-vault enroll-boot --expect-sha256 <fingerprint>`. The historical
+  unit must already be disabled. Enrollment leaves its fragment and migration hold
+  intact, verifies the separate selected registration, and does not restart Vault.
+  Only the verified root-owned, distribution-wide `TimeoutStopFailureMode=abort`
+  policy is accepted as a drop-in; per-unit overrides still refuse enrollment.
+  The scoped boot entry lives at the application root and invokes the current
+  completed slot's foreground service, including after a retained-version rollback.
+  The unit explicitly binds the selected socket, PID file, and log to that root.
+  It retains the enrolled external Python across slot changes while that executable
+  is still intact. A missing or changed interpreter is reported, not silently replaced.
 - Windows updates start the incoming generation independently; the old build preferably settles work and retires itself. A bounded, ownership-checked central retirement handles stuck predecessors, but live credential children retain writer exclusion. Compatible private auth handoff preserves unexpired unlocked state without resetting its lifetime. See [runtime replacement](docs/runtime-replacement.md) for the contract, readiness distinction and remaining POSIX/systemd migration.
+- Disabled task autostart is preserved without skipping explicit service-enabled installation/update or installer `start`. Management success requires the selected generation to accept work, not merely an older daemon's healthy ping. POSIX update/start apply the same generation-readiness requirement; existing unit enrollment is preserved.
 - There is **no** `agent-vault doctor` subcommand today. Use `agent-vault ping`, `agent-vault which`, `agent-vault cache-status`, and the installer `status` action for troubleshooting.
+- `agent-vault diagnostics` reports the running service's resident memory, Python
+  runtime and garbage-collector counts, and cumulative per-action request
+  totals without starting a service. The service keeps no request history: the
+  action label set is bounded, only known built-in or registered extension
+  action names are kept (anything else counts as `(unrecognized)`), and no
+  request values are retained. The CLI first checks that the running service
+  advertises `diagnostics_versions` in its health-only ping and refuses an
+  older service without sending the request. Health-only pings and diagnostics
+  run on a small reserved worker pool, so they still answer while credential
+  requests occupy every shared worker. For memory
+  growth, run `--op trace-start` (optionally `--frames N`), then repeated
+  `--op trace-snapshot --top N` to see allocation sites that grew since the
+  previous snapshot, and `--op trace-stop` when done because tracing adds
+  overhead. `--op trim --collect` runs a full collection and, on Linux, asks
+  glibc to return free heap pages, reporting resident memory before and after.
+  `agent-vault ping` also shows the service's resident memory as `rss=... MiB`.
+
+### Short-lived provider token cache (`token-cache`)
+
+Separately from the KeePass-backed persistent credential cache below, `agent-vault token-cache` provides a standalone, cross-process cache for short-lived minted provider tokens (such as Azure CLI AAD tokens via `--provider az`). It does not require a KeePassXC database, an unlock ceremony, or `AGENT_VAULT_CACHE=1`, and is enabled by default for supported providers:
+
+```bash
+agent-vault token-cache get --provider az --resource <resource> --json
+printf '%s' "$TOKEN" | agent-vault token-cache put --provider custom --resource <resource> --ttl 600
+agent-vault token-cache invalidate --provider az --resource <resource> --json
+```
+
+- **Opt-out & storage overrides:** Set `AGENT_VAULT_DISABLE_TOKEN_CACHE=1` to disable caching, `AGENT_VAULT_TOKEN_CACHE_DIR=<dir>` to select a custom directory (which bypasses service IPC and operates directly on that directory), or `--no-service` to bypass service IPC on a single command.
+- **Protection & expiry guarantees:** Entries are encrypted with user-scoped DPAPI on Windows and stored in owner-private (`0700`/`0600`) files on POSIX, rejecting symlinked paths. Keys bind `(provider, resource, profile_fingerprint)` so account or subscription changes invalidate automatically. Lifetimes are capped by `min(expires_on, jwt.exp) - margin` and a 15-minute ceiling; expired or non-finite deadlines are rejected.
+- **Transport, revocation & fallback:** Service IPC is restricted to owner-gated `0600` Unix domain sockets (`unix`); loopback TCP and default-DACL Windows named pipes are refused with `token_cache_requires_owner_ipc`, so Windows uses DPAPI-encrypted disk storage (with callers using an in-process memory fast path) while POSIX uses `0600` Unix IPC with `0600` disk fallback. Invalidations serialize per-key `.rev` tombstone increments under a short cross-process file lock so overlapping invalidators cannot regress revisions and in-flight mints cannot republish revoked tokens. Published `get --json` responses expose `rev` and `rev_path` so callers can validate warm hits against the tombstone directly. When the resident service is stopped, transitioning (`service_transition`), refuses transport, or exceeds `--ipc-timeout` (default `30s` for `get` to allow cold single-flight minting, `5s` for `put`, `2s` for `invalidate`), `token-cache` falls back cleanly to the protected disk store.
 
 ## Persistent cache and sealed values
 
-The persistent cache is off by default. Enable it only when a locked, unattended process must reuse previously fetched values:
+The KeePass-backed persistent cache is off by default (separate from `token-cache` above). Enable it only when a locked, unattended process must reuse previously fetched values:
 
 ```bash
 export AGENT_VAULT_CACHE=1
@@ -930,6 +1043,10 @@ providers mutate the backend requires explicit cache invalidation/repopulation;
 retained service-cache state across that downgrade is not supported.
 A live read whose service-cache write fails reports additive
 `cache_warning: "service_cache_write_failed"`.
+
+For observation without maintenance, use `cache-inspect` against an existing
+selected service. Its [observation contract](docs/cache-observation.md) documents
+compatibility, metadata, partial results and protected-state guarantees.
 
 Successful unlocks also enqueue bounded service-owned warming of configured
 cache-source targets, without another unlock or a database scan. Existing `ping`
@@ -1081,7 +1198,8 @@ Set `VAULT_SUDO_ENTRY`; there is no default.
 
 - Plugin architecture: [`docs/architecture.md`](docs/architecture.md)
 - Usage skill: [`skills/agent-vault/SKILL.md`](skills/agent-vault/SKILL.md)
-- Setup skill: [`skills/agent-vault-setup/SKILL.md`](skills/agent-vault-setup/SKILL.md)
+- Setup skill: [`runbooks/agent-vault-setup/RUNBOOK.md`](runbooks/agent-vault-setup/RUNBOOK.md)
+- Native crypto qualification: [opt-in long-prefix recipe](tests/native/README.md), excluded from default test discovery.
 - Patterns referenced by the implementation: [`service-lifecycle-supervision`](../../docs/patterns/service-lifecycle-supervision.md), [`graceful-daemon-cutover`](../../docs/patterns/graceful-daemon-cutover.md), [`local-endpoint-discovery`](../../docs/patterns/local-endpoint-discovery.md), and [`service-transport`](../../docs/patterns/service-transport.md)
 
 ## Not in scope

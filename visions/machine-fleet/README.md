@@ -3,7 +3,7 @@
 - **Subject:** A driver-based fleet of machines and services coordinated through an optional central Gateway controller.
 - **Scope:** branch (cross-cutting child of agent-fabric)
 - **Status:** Active
-- **Last revised:** 2026-10-25
+- **Last revised:** 2026-12-17
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md), [`docs/configuration.md`](../../docs/configuration.md)
 
 ## Purpose & Intent
@@ -38,6 +38,16 @@ inside this fleet.
 The [Gateway child vision](gateway/README.md) defines repository-owned role
 slots and namespaces, authenticated outbound service channels, live desired-state
 reconciliation and reusable container/edge-adapter boundaries.
+
+### Declarative fleet containers and interactive/headless federation
+
+The [declarative fleet containers child vision](declarative-containers/README.md)
+defines the knowledge-repository Kubernetes-style fleet manifest for role
+assignments and persistent containers, license-clean rootless Podman + Komodo
+Periphery execution across Linux and WSL-backed Windows hosts, the
+user-interactive versus non-interactive authentication split (with an
+`agent-vault` Gateway client in every container), uniform container-to-Gateway
+reachability, and the ergonomics-first single-operator container trust posture.
 
 ### Standalone fleet-manager system
 
@@ -624,6 +634,18 @@ Records carry unambiguous timestamps and non-secret source attribution.
 Deployment diagnostics preserve the difference between candidate failure,
 rollback, commit, retirement and verified serving readiness; a successful
 intermediate stage never implies successful activation.
+
+Every supported command execution leaves a durable, discoverable trace, including
+successful invocations and bootstrap or runtime-selection failures before an
+application starts. Worktree launch and resume attempts remain reconstructable
+across their owning processes: what was attempted, which stages were reached,
+what diagnostics were observed and what outcome is actually known.
+A subsequent agent can investigate after the original terminal or session is
+gone, without an operator-pasted transcript. Caught errors and error reports
+with a successful process exit remain visible; missing completion evidence
+remains explicitly unknown. Capture preserves interaction, streaming, protocol
+output, primary results and privacy. Unavailable or incomplete tracing is
+explicit rather than an implied successful or error-free execution.
 
 Diagnostic logging uses a 30-day retention policy, enforced by elapsed age,
 not merely file count or size. Continuously running writers and quiet/restarted

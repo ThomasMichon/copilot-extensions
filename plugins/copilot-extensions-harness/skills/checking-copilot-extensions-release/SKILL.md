@@ -1,10 +1,6 @@
 ---
 name: checking-copilot-extensions-release
-description: >-
-  Checks whether a ThomasMichon/copilot-extensions PR's changes have reached main.
-  Use when asked "has this change made it into main", "has it moved from dev to
-  main", "is this available yet", or "can people try it out" about a
-  copilot-extensions PR.
+description: 'Verify whether a merged ThomasMichon/copilot-extensions PR''s effective changes have been promoted from dev to main at a pinned SHA.'
 ---
 
 # Check release availability

@@ -25,10 +25,8 @@ def sync_forward(worktree_id: str, config: Config, *, dry_run: bool = False) -> 
     """Rebase the worktree branch forward onto the updated remote default branch.
 
     Fetches the remote and rebases the *current* worktree branch onto
-    ``<remote>/<default>``.  Commits that were **squash-merged** upstream are
-    skipped by git as already-applied (so a just-merged PR's commits drop away),
-    while genuinely-new local commits are preserved on top.  This is the
-    "pull forward / build on top of the merged PR" primitive.
+    ``<remote>/<default>``.  When a merged PR head is verified upstream,
+    replay starts after that head, preserving newer local commits.
 
     Mid-flight only: it never finalizes, prunes, merges to the default branch, or
     pushes.  A dirty tree, a detached HEAD, a missing worktree/upstream, or a true
@@ -64,7 +62,7 @@ def sync_forward(worktree_id: str, config: Config, *, dry_run: bool = False) -> 
         output.dry_run(f"Would fetch from {remote}")
         output.dry_run(
             f"Would rebase {branch} onto {upstream} "
-            "(squash-merged commits drop as already-applied)"
+            "(skipping verified merged PR history)"
         )
         return True
 
@@ -79,11 +77,23 @@ def sync_forward(worktree_id: str, config: Config, *, dry_run: bool = False) -> 
         output.err(f"Upstream {upstream} not found after fetch.")
         return False
 
-    from . import config as cfg, pr_recovery, pr_routine_recovery
+    from . import config as cfg, pr_merged_boundary, pr_ops, pr_recovery, pr_routine_recovery
     from .providers.base import ProviderError
     try:
-        record = tracking.load_record(cfg.tracking_dir() / f"{worktree_id}.yaml")
+        record_path = cfg.tracking_dir() / f"{worktree_id}.yaml"
+        record = tracking.load_record(record_path)
         pr_routine_recovery.reconcile(config, record, cwd=worktree_path)
+        record = tracking.load_record(record_path)
+        pr = pr_recovery.selected_pr(worktree_id, branch, record)
+        if (
+            record is not None and repo.pr.enabled and pr is not None
+            and pr.state == "open" and pr.number and pr.head_sha
+            and git_ops.is_commit_ancestor(pr.head_sha, branch, cwd=worktree_path)
+            and not git_ops.is_commit_ancestor(pr.head_sha, upstream, cwd=worktree_path)
+            and pr_merged_boundary.matches_upstream_squash(pr.head_sha, upstream, cwd=worktree_path)
+        ):
+            pr_ops._reconcile_pr(record, pr, config, best_effort=True)
+            record = tracking.load_record(record_path)
         recovery = pr_recovery.prepare(
             worktree_id, branch, upstream, record, cwd=worktree_path,
         )
@@ -101,10 +111,23 @@ def sync_forward(worktree_id: str, config: Config, *, dry_run: bool = False) -> 
     print(f"Rebasing {branch} onto {upstream}...")
     try:
         pr_recovery.check_start(recovery, cwd=worktree_path)
+        merged_after: str | None = None
+        if not git_ops.is_commit_ancestor(recovery.target_head, recovery.local_head, cwd=worktree_path):
+            merged_pr = pr_merged_boundary.verified_merged_pr_head(
+                worktree_id, branch, recovery.target_head, record=record, cwd=worktree_path,
+            )
+            if merged_pr is not None:
+                merged_head, _ = merged_pr
+                published = recovery.published_head
+                if not published or (
+                    merged_head != published
+                    and git_ops.is_commit_ancestor(merged_head, published, cwd=worktree_path)
+                ):
+                    merged_after = merged_head
     except (OSError, ValueError, git_ops.GitError) as exc:
         output.err(f"Nothing rebased: {exc}")
         return False
-    if not git_ops.rebase(recovery.target_head, cwd=worktree_path):
+    if not git_ops.rebase(recovery.target_head, after=merged_after, cwd=worktree_path):
         output.err(
             f"Rebase of {branch} onto {upstream} hit a conflict and was aborted; "
             f"the branch is unchanged. Resolve by hand in the worktree "
@@ -155,6 +178,17 @@ def _is_ancestor(maybe_ancestor: str, ref: str, *, cwd: str | Path) -> bool:
     return r.returncode == 0
 
 
+def _dehydrated_feature(feature: str, worktree_path: str | Path, config: Config) -> bool:
+    """Refuse moving a branch retained by a dehydrated checkout (its only HEAD copy)."""
+    from . import checkout_hydration_catalog
+
+    holder = checkout_hydration_catalog.dehydrated_branch_holder(worktree_path, feature, config)
+    if holder:
+        output.err(f"{feature} is retained by dehydrated worktree {holder}; rehydrate it first.")
+        return True
+    return False
+
+
 def manage_feature_branch(
     worktree_id: str,
     config: Config,
@@ -196,6 +230,8 @@ def manage_feature_branch(
             f"it as a ref from the worktree branch, not while it is checked out."
         )
         return False
+    if _dehydrated_feature(feature, worktree_path, config):
+        return False
 
     # --- sync: pull the shared branch forward -----------------------------
     if sync:
@@ -223,11 +259,11 @@ def manage_feature_branch(
                 f"force it. Resolve by hand."
             )
             return False
-        r = git_ops.git(
-            "branch", "-f", feature, remote_feature, cwd=worktree_path, check=False,
-        )
-        if r.returncode != 0:
-            output.err(f"Failed to update {feature} to {remote_feature}: {r.stderr.strip()}")
+        # Fresh reservation check + ref write under the reservation lock: a
+        # dehydration that ran during the fetch must still win.
+        refused = git_ops.force_branch(feature, remote_feature, cwd=worktree_path, config=config)
+        if refused:
+            output.err(refused)
             return False
         print(f"[OK] {feature} synced to {remote_feature}.")
         return True
@@ -251,12 +287,15 @@ def manage_feature_branch(
                 f"'git merge-to-feature {name}' instead."
             )
             return False
-        r = git_ops.git("branch", "-f", feature, "HEAD", cwd=worktree_path, check=False)
+        refused = git_ops.force_branch(feature, "HEAD", cwd=worktree_path, config=config)
+        if refused:
+            output.err(refused)
+            return False
     else:
         r = git_ops.git("branch", feature, "HEAD", cwd=worktree_path, check=False)
-    if r.returncode != 0:
-        output.err(f"Failed to set {feature}: {r.stderr.strip()}")
-        return False
+        if r.returncode != 0:
+            output.err(f"Failed to set {feature}: {r.stderr.strip()}")
+            return False
     print(f"[OK] {feature} {'updated to' if exists else 'created at'} worktree HEAD.")
 
     if push:
@@ -312,6 +351,8 @@ def merge_to_feature(
     if branch == feature:
         output.err(f"Worktree is on '{feature}' itself; nothing to merge.")
         return False
+    if _dehydrated_feature(feature, worktree_path, config):
+        return False
     if not git_ops.is_clean(cwd=worktree_path):
         dirty = git_ops.get_dirty_files(cwd=worktree_path)
         output.err(
@@ -343,7 +384,10 @@ def merge_to_feature(
 
     # Track the latest remote feature locally (force-update is safe: it is not
     # checked out, and we are about to rebase onto it).
-    git_ops.git("branch", "-f", feature, remote_feature, cwd=worktree_path, check=False)
+    refused = git_ops.force_branch(feature, remote_feature, cwd=worktree_path, config=config)
+    if refused:
+        output.err(refused)
+        return False
 
     print(f"Rebasing {branch} onto {feature}...")
     if not git_ops.rebase(feature, cwd=worktree_path):
@@ -354,9 +398,9 @@ def merge_to_feature(
         return False
 
     # ff-merge: feature is now an ancestor of HEAD, so advancing it is a pure ff.
-    r = git_ops.git("branch", "-f", feature, "HEAD", cwd=worktree_path, check=False)
-    if r.returncode != 0:
-        output.err(f"Failed to fast-forward {feature}: {r.stderr.strip()}")
+    refused = git_ops.force_branch(feature, "HEAD", cwd=worktree_path, config=config)
+    if refused:
+        output.err(refused)
         return False
     print(f"[OK] {feature} fast-forwarded to {branch}.")
 

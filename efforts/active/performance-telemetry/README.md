@@ -294,7 +294,33 @@ collector edits, installed enrollment, reserved callers or process-custody chang
 The Journal records the separately admitted native source Logs/Metrics receipt.
 Independent campaign verification and installed/native-budget qualification remain open.
 
+**Vision-alignment steering (2026-12-04, `#15438`):** Align remaining hook
+telemetry and budget qualification with
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`consolidated-session-hooks-and-batched-discovery`,
+`proportionate-cooperation-safeguards`) and
+[`docs/patterns/hook-architecture.md`](../../../docs/patterns/hook-architecture.md):
+
+1. Measure `sessionStart` against the single consolidated `agent-worktrees`
+   pass (`#15387`–`#15423`: 32 -> 1), not a fleet of retired per-plugin
+   `bootstrap-check`/`register-*`/`write-session-guidance` hooks.
+2. Track `sessionEnd` explicitly against the host's **1.5 s total shutdown
+   ceiling** (binstub runtime `<= 1.0 s`), distinct from the 2 s composed
+   pre/post-tool hook ceiling.
+3. Capture `state-lock-busy` / shared-data lock-wait durations and persistent-
+   failure backoff activations as low-cardinality, non-blocking diagnostics so
+   regressions in lock discipline or polling backoff are directly observable.
+
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Proposal to align remaining hook measurement targets with the
+  consolidated `sessionStart` architecture (`#15387`–`#15423`), the host's
+  1.5 s `sessionEnd` shutdown ceiling (`<= 1.0 s` binstub runtime), and
+  non-blocking visibility into `state-lock-busy` and failure-backoff behavior
+  (`#15438`). Existing interface, admission, and `#8036` qualification gates
+  remain unchanged.
 
 ### 2026-10-23 — Native structured-signal correctness receipt
 

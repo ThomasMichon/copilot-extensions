@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .config import IS_WINDOWS as IS_WINDOWS, default_config_path, home_dir
+from .config import IS_WINDOWS as IS_WINDOWS, default_config_path, home_dir, native_cache_enabled_state
 from .config import normalize_entry
 from .credential_fields import canonical_field
 
@@ -30,6 +30,7 @@ _TRUTHY = {"1", "true", "yes", "on"}
 Store = dict[str, Any]
 if TYPE_CHECKING:
     from .cache_dpapi import DpapiCacheCipher
+    from .cache_write import CacheWriteReport
     from .protected_crypto import Fernet
 
 
@@ -49,15 +50,16 @@ def default_cache_dir() -> Path:
     return default_config_path().parent / "cache"
 
 
-def cache_enabled() -> bool:
-    """Report whether the persistent cache is switched on for this process.
+def cache_enabled_state() -> bool | None:
+    """Return True/False for confirmed cache enablement, or None when native config is unavailable."""
+    explicit = os.environ.get(CACHE_ENABLE_ENV)
+    if explicit is not None and explicit.strip():
+        return _truthy(explicit)
+    return True if os.environ.get(CACHE_DIR_ENV) else native_cache_enabled_state()
 
-    Enabled when ``AGENT_VAULT_CACHE`` is truthy or ``AGENT_VAULT_CACHE_DIR`` is
-    set. A configured directory implies intent, so it enables on its own.
-    """
-    return _truthy(os.environ.get(CACHE_ENABLE_ENV)) or bool(
-        os.environ.get(CACHE_DIR_ENV)
-    )
+
+def cache_enabled() -> bool:
+    return cache_enabled_state() is True
 
 
 def _path_exists(path: Path) -> bool:
@@ -91,6 +93,7 @@ class PersistentCache:
         self._replacement_state = threading.local()
         self._selection_mutex = threading.RLock()
         self._store_pinned = False
+        self._last_write_report: CacheWriteReport | None = None
         self._replacement_lock_file = base / "credential-replacement.lock"
         self._select_base(base)
         from .cache_recovery import CacheSelectionRequired
@@ -377,56 +380,15 @@ class PersistentCache:
         finally:
             self._replacement_mutex.release()
 
-    def _write_store_unlocked(self, store: Store) -> bool:
-        from .cache_machine import MachineReadStore, write_copy
+    def _write_store_unlocked(
+        self, store: Store, *, report: CacheWriteReport | None = None,
+    ) -> bool:
+        from .cache_write import CacheWriteReport, write_unlocked
 
-        if isinstance(store, MachineReadStore):
-            return False
-        f = self._get_fernet()
-        if f is None:
-            return False
-        self._base_dir.mkdir(parents=True, exist_ok=True)
-
-        import tempfile
-
-        try:
-            plaintext = json.dumps(store, separators=(",", ":")).encode()
-            ciphertext = f.encrypt(plaintext)
-            from . import kek
-            from .cache_dpapi import DpapiCacheCipher
-
-            if not isinstance(f, DpapiCacheCipher) and _path_exists(self._key_file):
-                blob = self._read_input(self._key_file)
-                if not kek.is_wrapped(blob):
-                    with contextlib.suppress(OSError, RuntimeError, ValueError):
-                        self._write_key(blob.strip())
-
-            fd, tmp_path = tempfile.mkstemp(
-                dir=str(self._base_dir), prefix=".cache-", suffix=".tmp"
-            )
-            try:
-                os.write(fd, ciphertext)
-                os.fsync(fd)
-                os.close(fd)
-                if not IS_WINDOWS:
-                    os.chmod(tmp_path, 0o600)
-                write_copy(self, store, ciphertext)
-                os.replace(tmp_path, str(self._cache_file))
-                if not IS_WINDOWS:
-                    directory_fd = os.open(self._base_dir, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
-            except Exception:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-                raise
-            return True
-        except Exception:
-            return False
+        active = report if report is not None else CacheWriteReport()
+        ok = write_unlocked(self, store, active)
+        self._last_write_report = None if ok else active
+        return ok
 
     def _write_store(self, store: Store) -> bool:
         try:
@@ -791,6 +753,7 @@ class PersistentCache:
         """
         if not self.enabled:
             return False
+        self._last_write_report = None
         try:
             with self._store_lock():
                 store = self._read_store(readonly=True, strict=True) if strict else self._read_store()
@@ -839,6 +802,7 @@ class PersistentCache:
             or generation is not None and (type(generation) is not int or generation < 0)
         ):
             return False
+        self._last_write_report = None
         from .cache_recovery import require_source
 
         try:
@@ -944,7 +908,7 @@ class PersistentCache:
             return False
 
     def status(self) -> Store:
-        """Return cache metadata (enabled, location, counts, staleness)."""
+        from .cache_protection import inspect
         self._refresh_selection()
         readable = True
         try:
@@ -989,6 +953,7 @@ class PersistentCache:
             "oldest": oldest,
             "newest": newest,
             "readable": readable,
+            "cache_protection": inspect(self, inspect_replica=True),
             "recovery": self._recovery,
         }
 

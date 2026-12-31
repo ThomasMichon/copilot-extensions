@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from typing import Any
 
-from .review_intent import intent
+from .review_intent import SUPPORTED_VERDICTS, intent
 from .review_workspace import _scope
 from .workspace_operations import PROTOCOL, supports_prepared_review
 from .workspace_selection import supports_selection
 from .workspace_tools import WorkspaceTools, WorkspaceToolUnavailable
+
+Document = dict[str, Any]
 
 
 class TrackedPublication:
@@ -24,7 +27,7 @@ class TrackedPublication:
 
     def __init__(
         self, host: WorkspaceTools, *, phase: str, worktree_id: str,
-        target: dict, native_scope: dict, request: dict,
+        target: Document, native_scope: Document, request: Document,
     ) -> None:
         if (
             not isinstance(host, WorkspaceTools) or phase not in ("preview", "submit", "recover")
@@ -48,16 +51,16 @@ class TrackedPublication:
         self.request = copy.deepcopy(request)
 
     @staticmethod
-    def _surface(selected: dict, command: str, body: str, event: str, *, recover: bool) -> None:
+    def _surface(selected: Document, command: str, body: str, event: str, *, recover: bool) -> None:
         actions = selected["actions"]
         kinds = [action["kind"] for action in actions]
         if command == "pr-comment":
             expected = ["comment"]
         elif command == "pr-review":
-            if not recover and event not in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
+            if not recover and event not in (*SUPPORTED_VERDICTS, "COMMENTED"):
                 raise ValueError("unsupported tracked review verdict")
             expected = (["comment"] if body else []) + (
-                ["verdict"] if event in ("APPROVED", "CHANGES_REQUESTED") else []
+                ["verdict"] if event in SUPPORTED_VERDICTS else []
             )
             if recover:
                 expected = kinds if kinds in (["comment"], ["verdict"], ["comment", "verdict"]) else []
@@ -68,10 +71,10 @@ class TrackedPublication:
         if not recover:
             text = next((action["body"] for action in actions if action["kind"] == "comment"), "")
             vote = next((action["verdict"] for action in actions if action["kind"] == "verdict"), "")
-            if text != body or vote != (event if event in ("APPROVED", "CHANGES_REQUESTED") else ""):
+            if text != body or vote != (event if event in SUPPORTED_VERDICTS else ""):
                 raise ValueError("tracked input differs from the exact selected body or verdict")
 
-    def _retained(self, response: dict, operation_id: str) -> dict:
+    def _retained(self, response: Document, operation_id: str) -> Document:
         if (
             not isinstance(response, dict) or response.get("protocol") != PROTOCOL
             or response.get("scope") != self.scope or type(response.get("result")) is not dict
@@ -87,7 +90,10 @@ class TrackedPublication:
             raise ValueError("retained tracked operation differs")
         return selected
 
-    async def _invoke(self, *, command: str, body: str, event: str, request: dict) -> dict:
+    async def _invoke(
+        self, *, command: str, body: str, event: str, request: Document,
+        expected_head: str = "",
+    ) -> Document:
         host = self.host.for_one_shot()
         capabilities = await host.capabilities()
         backend = capabilities.get("backend_contract") or {}
@@ -101,10 +107,18 @@ class TrackedPublication:
             raise WorkspaceToolUnavailable("tracked selected publication contract unavailable")
         if request.get("number") != self.scope["number"] or type(request.get("number")) is not int:
             raise ValueError("tracked request target differs")
+        expected = expected_head.strip()
+        if expected_head and not expected:
+            raise ValueError("tracked expected_head must not be blank")
         if self.phase != "recover":
             selected = intent(request.get("intent"), versions=(1,) if self.phase == "preview" else (2,))
             if selected["scope"] != self.scope:
                 raise ValueError("tracked intent differs from the bound native scope")
+            if expected and selected["revision"]["head_sha"].casefold() != expected.casefold():
+                raise ValueError(
+                    f"tracked review head_sha {selected['revision']['head_sha']!r} "
+                    f"differs from expected_head {expected!r}"
+                )
             self._surface(selected, command, body, event, recover=False)
             if self.phase == "submit":
                 retained = await host.invoke("inspect", {
@@ -121,6 +135,11 @@ class TrackedPublication:
         result = response["result"]
         if self.phase == "recover":
             selected = self._retained(response, request["operation_id"])
+            if expected and selected["revision"]["head_sha"].casefold() != expected.casefold():
+                raise ValueError(
+                    f"retained tracked review head_sha {selected['revision']['head_sha']!r} "
+                    f"differs from expected_head {expected!r}"
+                )
             self._surface(selected, command, body, event, recover=True)
         out = {
             "has_pr": True, "number": self.scope["number"], "repo": self.target["repo"],
@@ -131,15 +150,17 @@ class TrackedPublication:
         return out
 
     def execute(
-        self, *, worktree_id: str, target: dict | None,
-        command: str, body: str, event: str,
-    ) -> dict:
+        self, *, worktree_id: str, target: Document | None,
+        command: str, body: str, event: str, expected_head: str = "",
+    ) -> Document:
         if target is not None:
             target = {**target, "api_base": target["api_base"].rstrip("/")}
         if worktree_id != self.worktree_id or (
             self.phase != "recover" and target != self.target
         ) or (self.phase == "recover" and target is not None):
             raise ValueError("tracked target changed from the original publication binding")
+        if expected_head and not expected_head.strip():
+            raise ValueError("tracked expected_head must not be blank")
         # A synchronous CLI boundary must not take over a resident's running loop.
         try:
             asyncio.get_running_loop()
@@ -148,5 +169,6 @@ class TrackedPublication:
         else:
             raise WorkspaceToolUnavailable("tracked publication requires its synchronous CLI boundary")
         return asyncio.run(self._invoke(
-            command=command, body=body, event=event, request=copy.deepcopy(self.request),
+            command=command, body=body, event=event,
+            request=copy.deepcopy(self.request), expected_head=expected_head,
         ))

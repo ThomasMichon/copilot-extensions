@@ -26,9 +26,12 @@ WORKTREE_CHANGE_CAPABILITY = "worktree-change-v1"
 WORKTREE_CHANGE_KIND = "worktreeChanged"
 MIXED_BATCH_MUTATION_CAPABILITY = "mixed-hook-batch-mutation-v1"
 NATIVE_TOOL_POLICY_CAPABILITY = "native-tool-policy-v1"
+# A native pre-tool request carrying policyRevision is refused unless it matches
+# the policy sources this resident loaded.
+NATIVE_TOOL_POLICY_REVISION_CAPABILITY = "native-tool-policy-revision-v1"
 _CAPABILITIES = [
     "session-lifecycle-v1", "session-start-source-v1", "session-end-source-v1",
-    NATIVE_TOOL_POLICY_CAPABILITY,
+    NATIVE_TOOL_POLICY_CAPABILITY, NATIVE_TOOL_POLICY_REVISION_CAPABILITY,
 ]
 
 
@@ -139,9 +142,9 @@ class _Handler(socketserver.StreamRequestHandler):
                     or not raw.endswith(b"\n")
                     or not math.isfinite(deadline) or deadline - time.time() > 1.0
                 ):
-                    raise HookUnavailable
+                    raise HookUnavailable("invalid-native-policy-request")
             if deadline <= time.time():
-                raise HookUnavailable
+                raise HookUnavailable("deadline-expired")
             if self.server.admission_closed:
                 raise HookUnavailable(self.server.admission_closed_reason)
             raw_result = self.server.decide(kind, payload, deadline)
@@ -191,6 +194,7 @@ class HookIpcServer:
         self, decide: Decision, *, read_demand_admitted: Callable[[], bool] | None = None,
         read_demand_lock: _AdmissionLock | None = None,
         native_mutation_decide: Callable[[str, Payload, float], Payload | None] | None = None,
+        native_mutation_admitted: Callable[[Payload], bool] | None = None,
         worktree_changed: Callable[[str | None], None] | None = None,
     ) -> None:
         self.token = secrets.token_urlsafe(32)
@@ -210,6 +214,7 @@ class HookIpcServer:
         self._last_completed_hook: float | None = None
         self._read_demand_admitted = read_demand_admitted
         self._native_mutation_decide = native_mutation_decide
+        self._native_mutation_admitted = native_mutation_admitted
         self._worktree_changed = worktree_changed
         self._read_demand_lock: _AdmissionLock = (
             read_demand_lock if read_demand_lock is not None else threading.RLock()
@@ -310,6 +315,10 @@ class HookIpcServer:
         if (
             not math.isfinite(deadline) or not 0 < deadline - time.time() <= 1.0
             or self.server.admission_closed
+        ):
+            return
+        if self._native_mutation_admitted is not None and not self._native_mutation_admitted(
+            request["payload"],
         ):
             return
         if not self._read_demand_lock.acquire(timeout=0.05):

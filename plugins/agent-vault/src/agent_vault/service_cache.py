@@ -5,10 +5,10 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Iterator
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from . import config
-from .cache import PersistentCache, cache_enabled, get_cache as _raw_get_cache
+from .cache import PersistentCache, cache_enabled_state, get_cache as _raw_get_cache
 from .credential_fields import canonical_field
 from .service_cache_store import (
     PREFIX as PREFIX, RevocationChanged, ServiceCacheStore, binding_for as binding_for,
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from .service import VaultService
 
 UNAVAILABLE = "service_cache_unavailable; selected protected cache could not be used"
+WRITE_FAILED = "service_cache_write_failed"
 
 
 class ServiceCacheUnavailable(RuntimeError):
@@ -28,6 +29,10 @@ class ServiceCacheUnavailable(RuntimeError):
 
 class ReadAdmissionExpired(ServiceCacheUnavailable):
     """An internal caller's native-read admission budget expired."""
+
+
+class _RecordOptions(TypedDict, total=False):
+    readonly: bool
 
 
 def require_binding(service: VaultService, binding: str, *, refresh: bool = False) -> None:
@@ -69,7 +74,10 @@ def custody(
 @contextlib.contextmanager
 def backend_custody(persistent: PersistentCache, kpdb: str | None) -> Iterator[None]:
     with contextlib.ExitStack() as stack:
-        if cache_enabled() and kpdb:
+        state = cache_enabled_state()
+        if state is None and kpdb:
+            raise ServiceCacheUnavailable(UNAVAILABLE)
+        if state is True and kpdb:
             try:
                 stack.enter_context(service_cache_epochs.backend_guard(persistent, database_binding(kpdb)))
             except (OSError, RuntimeError, ValueError, ImportError) as exc:
@@ -85,12 +93,18 @@ def read(
     field: str,
     group: str | None,
     refresh: bool,
+    *,
+    persist: bool = True,
 ) -> str | None:
     with service._credential_lock:
         entry = config.normalize_entry(entry, group)
         field = canonical_field(field)
         key = (kpdb, entry, field)
-        selected = ServiceCacheStore(persistent, kpdb, group) if kpdb and cache_enabled() else None
+        state = cache_enabled_state()
+        if state is None and kpdb:
+            raise ServiceCacheUnavailable(UNAVAILABLE)
+        selected = ServiceCacheStore(persistent, kpdb, group) if kpdb and state is True else None
+        record_options: _RecordOptions = {} if persist else {"readonly": True}
         service._request_ctx.cache_warning = None
         binding = binding_for(kpdb, selected.group, entry, field) if selected is not None else ""
         if selected is not None:
@@ -99,12 +113,13 @@ def read(
             try:
                 # Even refresh observes pending revocation, but never deletes a
                 # caller's current legacy record or replacement journal.
-                record = selected.record(entry, field, canonical=True)
+                record = selected.record(entry, field, canonical=True, **record_options)
             except (OSError, RuntimeError, ValueError, ImportError) as exc:
                 raise ServiceCacheUnavailable(UNAVAILABLE) from exc
             if not refresh and record is not None:
-                service.cache[key] = record["value"]
-                service._credential_generations[key] = record["generation"]
+                if persist:
+                    service.cache[key] = record["value"]
+                    service._credential_generations[key] = record["generation"]
                 return cast(str, record["value"])
         elif not refresh:
             if key in service.cache:
@@ -121,27 +136,30 @@ def read(
             service._check_password_ttl()
             if selected is not None:
                 try:
-                    record = selected.record(entry, field, canonical=True)
+                    record = selected.record(entry, field, canonical=True, **record_options)
                 except (OSError, RuntimeError, ValueError, ImportError) as exc:
                     raise ServiceCacheUnavailable(UNAVAILABLE) from exc
                 if not refresh and record is not None:
-                    service.cache[key] = record["value"]
-                    service._credential_generations[key] = record["generation"]
+                    if persist:
+                        service.cache[key] = record["value"]
+                        service._credential_generations[key] = record["generation"]
                     return cast(str, record["value"])
             service._check_password_ttl()
-            if not service.ensure_unlocked(kpdb):
+            unlocked = service.ensure_unlocked(kpdb) if persist else service.cli.has_password(kpdb)
+            if not unlocked:
                 return None
             deadline = getattr(service._request_ctx, "cache_warm_deadline", None)
             if deadline is not None and time.monotonic() >= deadline:
                 raise ReadAdmissionExpired(UNAVAILABLE)
             value = service.cli.get_entry(kpdb, entry, field)
-            if value is not None:
+            if value is not None and persist:
                 generation = max(time.time_ns(), service._credential_generations.get(key, 0) + 1)
                 if selected is not None:
                     try:
                         written = selected.put(
                             entry, field, value, generation, canonical=True,
                             expected_revocation=revocation,
+                            report=getattr(service._request_ctx, "cache_write_report", None),
                         )
                     except RevocationChanged as exc:
                         raise ServiceCacheUnavailable(UNAVAILABLE) from exc
@@ -149,7 +167,7 @@ def read(
                         generation = written
                         service._blocked_service_cache.discard(binding)
                     else:
-                        service._request_ctx.cache_warning = "service_cache_write_failed"
+                        service._request_ctx.cache_warning = WRITE_FAILED
                         if record is not None and record["value"] != value:
                             service._blocked_service_cache.add(binding)
                 service.cache[key] = value
@@ -161,10 +179,11 @@ def invalidate_entry(
     persistent: PersistentCache, kpdb: str, entry: str, group: str | None,
     field: str | None = None, *, legacy: bool = True,
 ) -> bool:
-    if not cache_enabled():
-        return True
+    state = cache_enabled_state()
+    if state is None:
+        return False
     return ServiceCacheStore(persistent, kpdb, group).invalidate(
-        entry, field, legacy=legacy, canonical=True,
+        entry, field, legacy=(legacy or state is False), canonical=True,
     )
 
 
@@ -172,8 +191,11 @@ def remember_password(
     service: VaultService, persistent: PersistentCache, kpdb: str, entry: str,
     password: str, generation: int, operation: int | None,
 ) -> int | None:
-    if not cache_enabled():
+    state = cache_enabled_state()
+    if state is False:
         return generation
+    if state is None:
+        return None
     return ServiceCacheStore(
         persistent, kpdb, getattr(service._request_ctx, "group", None),
     ).put(entry, "password", password, generation, operation=operation, canonical=True)
@@ -194,13 +216,17 @@ def update_password_cache(
 
 
 def clear_memory(service: VaultService, kpdb: str, *entries: str) -> int:
+    from .keepassxc import canonical_kpdb
+
     targets = {config.normalize_entry(entry, "") for entry in entries}
+    canon = canonical_kpdb(kpdb)
     keys = [
-        key for key in service.cache
-        if key[0] == kpdb and config.normalize_entry(key[1], "") in targets
+        key for key in tuple(service.cache)
+        if key[0] in (kpdb, canon)
+        and config.normalize_entry(key[1], "") in targets
     ]
     for key in keys:
-        del service.cache[key]
+        service.cache.pop(key, None)
         service._credential_generations.pop(key, None)
     return len(keys)
 

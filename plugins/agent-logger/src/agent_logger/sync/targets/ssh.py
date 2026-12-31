@@ -77,14 +77,14 @@ class SshTarget(Target):
     name = "ssh"
 
     def _host(self) -> str:
-        return self.options.get("host", "")
+        return str(self.options.get("host", ""))
 
     def _remote_path(self) -> str:
-        return self.options.get("remote_path", "").rstrip("/")
+        return str(self.options.get("remote_path", "")).rstrip("/")
 
     def _proxy_jump(self) -> str:
         # ``ssh`` uses proxy_jump directly; ``ssh-tunnel`` reads tunnel_host.
-        return self.options.get("proxy_jump") or self.options.get("tunnel_host", "")
+        return str(self.options.get("proxy_jump") or self.options.get("tunnel_host", ""))
 
     def _ssh_opts(self) -> list[str]:
         opts = ["-o", "BatchMode=yes"]
@@ -110,6 +110,19 @@ class SshTarget(Target):
                 detail=(
                     "identity-admission unsupported for the ssh target: no "
                     "receiver-side atomic admission check exists yet"
+                ),
+            )
+        from agent_logger.sync.usage_evidence_protection import (
+            find_sharded_usage_evidence_session,
+        )
+
+        sharded_sid = find_sharded_usage_evidence_session(source, include_sessions)
+        if sharded_sid is not None:
+            return PushResult(
+                ok=False,
+                detail=(
+                    f"sharded v2 usage-evidence in session '{sharded_sid}' is not "
+                    f"supported by the {self.name} target (use local or onedrive)"
                 ),
             )
         host = self._host()
@@ -156,19 +169,25 @@ class SshTarget(Target):
                 # rsync/ssh diagnostics can also carry arbitrary (non-UTF-8)
                 # filename bytes, so use replacement rather than strict
                 # decoding -- a malformed byte must never crash the push.
-                decode_kwargs = (
-                    {"encoding": "utf-8", "errors": "replace"}
-                    if runtime.use_wsl
-                    else {"text": True}
-                )
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    timeout=_TIMEOUT,
-                    check=False,
-                    **decode_kwargs,
-                    **NO_WINDOW_KWARGS,
-                )
+                if runtime.use_wsl:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        timeout=_TIMEOUT,
+                        check=False,
+                        encoding="utf-8",
+                        errors="replace",
+                        **NO_WINDOW_KWARGS,
+                    )
+                else:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        timeout=_TIMEOUT,
+                        check=False,
+                        text=True,
+                        **NO_WINDOW_KWARGS,
+                    )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 return PushResult(ok=False, detail=f"rsync failed: {exc}")
             if proc.returncode != 0:

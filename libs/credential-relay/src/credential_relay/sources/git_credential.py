@@ -16,8 +16,10 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 log = logging.getLogger("agent-codespaces.relay.git-credential")
 
@@ -48,6 +50,16 @@ _NONINTERACTIVE_ENV = {
     "GCM_GUI_PROMPT": "false",
 }
 
+# Repository-scoped Git environment variables that would cause `git credential`
+# to read a caller repository's local `.git/config` rather than neutral user
+# configuration (matching the standalone serving relay daemon).
+_REPO_GIT_ENV_KEYS = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+})
+
 _DEFAULT_GITHUB_HOSTS = frozenset({"github.com"})
 
 
@@ -56,10 +68,67 @@ def _normalize_host(host: str | None) -> str:
 
 
 def _noninteractive_env() -> dict[str, str]:
-    """Return a copy of the process env with interactive prompts disabled."""
-    env = dict(os.environ)
+    """Return a copy of the process env with interactive prompts disabled
+    and repository-scoped Git selectors stripped."""
+    env = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in _REPO_GIT_ENV_KEYS
+    }
     env.update(_NONINTERACTIVE_ENV)
     return env
+
+
+def _is_git_repo_root(directory: Path) -> bool:
+    return (
+        (directory / ".git").exists()
+        or (
+            (directory / "HEAD").is_file()
+            and (directory / "objects").is_dir()
+            and (directory / "refs").is_dir()
+        )
+    )
+
+
+def _is_inside_git_repo(directory: Path) -> bool:
+    try:
+        resolved = directory.resolve()
+        return any(_is_git_repo_root(parent) for parent in (resolved, *resolved.parents))
+    except OSError:
+        return False
+
+
+def _neutral_git_cwd() -> str | None:
+    """Return a verified neutral non-repository directory for ``git credential``.
+
+    Running ``git credential`` in a caller's repository directory lets
+    repo-local ``.git/config`` and ``includeIf "gitdir:..."`` rules alter
+    credential resolution during host preflight even though the standalone
+    serving relay runs from a neutral directory. Returns ``None`` if no
+    verified non-repository directory can be found; callers must fail closed
+    rather than falling back to the ambient process CWD.
+    """
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path.home())
+    except (RuntimeError, OSError):
+        pass
+    try:
+        candidates.append(Path(tempfile.gettempdir()))
+    except OSError:
+        pass
+    roots: list[Path] = []
+    for candidate in candidates:
+        if candidate.anchor:
+            root = Path(candidate.anchor)
+            if root not in roots:
+                roots.append(root)
+    for candidate in (*candidates, *roots):
+        try:
+            if candidate.is_dir() and not _is_inside_git_repo(candidate):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
 
 
 def _powershell() -> str | None:
@@ -197,6 +266,9 @@ class GitCredentialSource:
                 )
                 result = None
 
+            if result is None:
+                result = await self._resolve_github_via_gh_auth(fields, timeout=timeout)
+
             # Cache successful responses
             if result and "password=" in result:
                 async with self._lock:
@@ -262,6 +334,60 @@ class GitCredentialSource:
             fields.get("username", ""),
         )
 
+    async def _resolve_github_via_gh_auth(
+        self, fields: dict[str, str], *, timeout: float = 15.0,
+    ) -> str | None:
+        """Fall back to ``gh auth token --hostname <host> --user <username>``
+        when ``git credential fill`` produces no password for a configured
+        GitHub host and an explicit GitHub username is known.
+
+        Never runs without an explicit username (preserving multi-account
+        ambiguity detection) and strips inherited token env vars so it never
+        leaks an unrelated ambient/active ``gh`` account's token.
+        """
+        if fields.get("protocol", "https").strip().lower() != "https":
+            return None
+        host = _normalize_host(fields.get("host"))
+        if host not in self._github_hosts:
+            return None
+        username = (fields.get("username") or "").strip()
+        if not username or any(ch.isspace() for ch in username) or any(ch.isspace() for ch in host):
+            return None
+        env = {
+            key: value for key, value in os.environ.items()
+            if key.upper() not in {
+                "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
+            }
+        }
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "gh", "auth", "token", "--hostname", host, "--user", username,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=_SUBPROCESS_FLAGS,
+                env=env,
+            )
+            stdout, _stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=min(max(timeout, 1.0), 15.0),
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            log.warning("gh auth token fallback timed out for %s", host)
+            return None
+        except FileNotFoundError:
+            return None
+        finally:
+            await _reap(proc)
+        if proc is None or proc.returncode != 0:
+            return None
+        token = stdout.decode(errors="replace").strip()
+        if not token or "\r" in token or "\n" in token:
+            return None
+        log.info("Resolved %s git credential via gh auth token fallback", host)
+        return f"protocol=https\nhost={host}\nusername={username}\npassword={token}\n\n"
+
     async def _run_git_credential(
         self, action: str, credential_input: str, *, timeout: float = 30.0,
     ) -> str | None:
@@ -274,6 +400,13 @@ class GitCredentialSource:
         self, action: str, credential_input: str, *, timeout: float = 30.0,
     ) -> str | None:
         """Run git credential directly; a timed-out or cancelled helper is killed."""
+        neutral_cwd = _neutral_git_cwd()
+        if neutral_cwd is None:
+            log.error(
+                "No verified non-repository working directory available for git credential %s",
+                action,
+            )
+            return None
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -282,6 +415,7 @@ class GitCredentialSource:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 creationflags=_SUBPROCESS_FLAGS,
+                cwd=neutral_cwd,
                 env=_noninteractive_env(),
             )
             stdout, stderr = await asyncio.wait_for(
@@ -319,13 +453,40 @@ class GitCredentialSource:
             log.error("PowerShell not found for WSL credential proxy")
             return None
 
-        # Build PowerShell command with array piping
+        neutral_cwd = _neutral_git_cwd()
+        if neutral_cwd is None:
+            log.error(
+                "No verified non-repository working directory available for PowerShell git credential fill",
+            )
+            return None
+
+        # Build PowerShell command with array piping from a verified non-repository Windows directory
         lines = [
             line for line in credential_input.strip().split("\n")
             if line.strip()
         ]
         ps_array = ",".join(f"'{line}'" for line in lines) + ",''"
-        ps_cmd = f"@({ps_array}) | git credential fill"
+        ps_cmd = (
+            "function _isGit([string]$p) { "
+            "$c = [System.IO.Path]::GetFullPath($p); "
+            "while ($c) { "
+            "if ((Test-Path -LiteralPath (Join-Path $c '.git')) -or ("
+            "(Test-Path -LiteralPath (Join-Path $c 'HEAD') -PathType Leaf) -and "
+            "(Test-Path -LiteralPath (Join-Path $c 'objects') -PathType Container) -and "
+            "(Test-Path -LiteralPath (Join-Path $c 'refs') -PathType Container))) "
+            "{ return $true }; "
+            "$parent = Split-Path -Parent $c; "
+            "if (-not $parent -or $parent -eq $c) { break }; "
+            "$c = $parent "
+            "}; return $false }; "
+            "$root = if ($env:SystemRoot) { [System.IO.Path]::GetPathRoot($env:SystemRoot) } else { $null }; "
+            "$neutral = @($env:USERPROFILE, $env:TEMP, $env:SystemRoot, $root) | "
+            "Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) -and -not (_isGit $_) } | "
+            "Select-Object -First 1; "
+            "if (-not $neutral) { exit 1 }; "
+            "Set-Location -LiteralPath $neutral; "
+            f"@({ps_array}) | git credential fill"
+        )
 
         proc = None
         try:
@@ -334,6 +495,7 @@ class GitCredentialSource:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=neutral_cwd,
                 env=_noninteractive_env(),
             )
             stdout, stderr = await asyncio.wait_for(

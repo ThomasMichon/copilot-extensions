@@ -9,20 +9,25 @@ from __future__ import annotations
 
 import asyncio
 import argparse
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import nullcontext
 from typing import Any, TypedDict, cast
 
 import pytest
 import yaml
 
 from agent_containers import __main__ as cli
-from agent_containers import external_driver, fleet, lifecycle, resolver, runtime_drivers
+from agent_containers import config as config_module
+from agent_containers import external_driver, fleet, lease, lifecycle, resolver, runtime_drivers
+from agent_containers import stage_ref
 from agent_containers.config import ContainersConfig, FleetConfig, load_config
 from agent_containers.external_driver import ExternalDriver, find_driver, scan_drivers
 from agent_containers.runtime_drivers import DockerDriver, DriverError
@@ -432,12 +437,287 @@ def test_docker_failure_still_raises_with_docker_fleets(fake: SimpleNamespace, n
         lifecycle.list_containers(config)
 
 
+def _recorded_runs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Record which public owned runner each protocol call uses, answering in-process."""
+    from agent_procutil import owned_process
+
+    calls: list[tuple[str, str]] = []
+    member = {"name": "example-1", "id": "a" * 12, "fleet": "example", "state": "running"}
+
+    def answer(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        body = {"protocolVersion": 1, "ok": True, "member": member,
+                "members": [member], "exitCode": 0}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
+
+    def installation_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # The JSON request still reaches the driver as bounded stdin.
+        payload = json.loads(cast(str, kwargs["input_text"]))
+        assert (payload.get("member") or payload)["name"] == "example-1"
+        calls.append((argv[-2], "installation"))
+        return answer(argv)
+
+    def strict_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((argv[-2], "strict"))
+        return answer(argv)
+
+    monkeypatch.setattr(owned_process, "run_installation_owned", installation_run)
+    monkeypatch.setattr(owned_process, "run_caller_owned", strict_run)
+    return calls
+
+
+@pytest.mark.parametrize("owns_relay", [True, False])
+def test_relay_owning_driver_lifecycle_verbs_allow_daemon_breakaway(
+    monkeypatch: pytest.MonkeyPatch, owns_relay: bool,
+) -> None:
+    calls = _recorded_runs(monkeypatch)
+    driver = ExternalDriver(
+        external_driver.DriverSpec("example-driver", ("example-driver",), "PATH"),
+        "example", driver_fleet(),
+    )
+    driver._capabilities = runtime_drivers.DriverCapabilities(
+        owns_relay=owns_relay, ssh_transport=False,
+    )
+    driver.provision(name="example-1", workspace_folder="/workspaces/example", exec_user="vscode")
+    driver.start("example-1")
+    driver.list_members()
+    driver.lookup_member("example-1", timeout=5.0)
+    driver.stop("example-1")
+    driver.exec("example-1", ["true"])
+    # Only relay-owning lifecycle verbs may let detached host daemons break away.
+    route = "installation" if owns_relay else "strict"
+    assert calls == [
+        ("provision", route), ("start", route), ("list", "strict"),
+        ("inspect", "strict"), ("stop", "strict"), ("exec", "strict"),
+    ]
+
+
+@pytest.mark.parametrize("verb", ["provision", "start"])
+def test_capabilities_failure_propagates_from_lifecycle_verbs(
+    fake: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, verb: str,
+) -> None:
+    monkeypatch.setenv("FAKE_DRIVER_FAIL", "capabilities:unsupported")
+    driver = runtime_drivers.driver_for_fleet(driver_config(), "example", driver_fleet())
+    assert isinstance(driver, ExternalDriver)
+    with pytest.raises(DriverError) as raised:
+        if verb == "provision":
+            driver.provision(name="example-1", workspace_folder="/w", exec_user="vscode")
+        else:
+            driver.start("example-1")
+    assert (raised.value.verb, raised.value.code) == ("capabilities", "unsupported")
+    assert [c["verb"] for c in fake.state()["calls"]] == ["capabilities"]
+
+
+def _set_member_fields(fake: SimpleNamespace, **fields: object) -> int:
+    """Overwrite fake member fields; return the current call count."""
+    path = fake.root / "state.json"
+    state = json.loads(path.read_text())
+    state["members"]["example-1"].update(fields)
+    path.write_text(json.dumps(state))
+    return len(state["calls"])
+
+
+def _verbs_since(fake: SimpleNamespace, before: int) -> list[str]:
+    calls = cast(list[dict[str, object]], fake.state()["calls"])
+    return [str(call["verb"]) for call in calls[before:]]
+
+
+@pytest.mark.parametrize("fields", [{"ready": False}, {"status": "created"}])
+def test_running_but_unready_member_is_started(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, object],
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    _set_member_fields(fake, **fields)
+    [member] = lifecycle.list_containers(config)
+    assert member.is_running and not external_driver.is_member_ready(member)
+
+    before = _set_member_fields(fake, **fields)
+    assert fleet.start(config, "example") == ["example-1"]
+    assert _verbs_since(fake, before).count("start") == 1
+    assert [external_driver.is_member_ready(c) for c in lifecycle.list_containers(config)] == [True]
+
+    before = _set_member_fields(fake, **fields)
+    asyncio.run(resolver.ContainerResolver().ensure_ready("example-1"))
+    assert _verbs_since(fake, before).count("start") == 1
+
+    _set_member_fields(fake, **fields)
+    assert fleet.down_fleet(config, "example").stopped == ["example-1"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"status": "Up 3 minutes"}, {"status": "Running"}, {"status": "running"},
+    {"status": "ready"}, {"ready": True},
+])
+def test_ready_running_member_is_not_restarted(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, object],
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    before = _set_member_fields(fake, **fields)
+    runtime_drivers.clear_bindings()
+    assert [external_driver.is_member_ready(c) for c in lifecycle.list_containers(config)] == [True]
+    assert lifecycle.inspect_state("example-1") == "running"
+    # Readiness is parsed from the member itself, never from capabilities.
+    assert "capabilities" not in _verbs_since(fake, before)
+    assert fleet.start(config, "example") == []
+    before = len(cast(list[object], fake.state()["calls"]))
+    asyncio.run(resolver.ContainerResolver().ensure_ready("example-1"))
+    # One live inspect supplies both state and readiness.
+    assert _verbs_since(fake, before) == ["inspect"]
+
+
+def test_member_readiness_is_bound_to_each_snapshot() -> None:
+    spec = external_driver.DriverSpec("example-driver", ("example-driver",), "PATH")
+    driver = ExternalDriver(spec, "example", driver_fleet())
+    payload: dict[str, object] = {
+        "name": "example-1", "id": "a" * 12, "fleet": "example", "state": "running",
+    }
+    # Same driver, name and id: a later-parsed opposite observation never
+    # rewrites an earlier snapshot, in either direction.
+    unready = driver._member({**payload, "ready": False})
+    ready = driver._member({**payload, "ready": True})
+    assert not external_driver.is_member_ready(unready)
+    assert external_driver.is_member_ready(ready)
+    created = driver._member({**payload, "status": "created"})
+    assert external_driver.is_member_ready(ready)
+    assert not external_driver.is_member_ready(created)
+    # Docker members carry no readiness and stay ready.
+    assert external_driver.is_member_ready(object())
+
+
+@pytest.mark.parametrize(("fields", "ready"), [
+    ({"state": "exited", "status": "Exited (0) 2 minutes ago"}, False),
+    ({"state": "exited", "ready": True}, False),
+    ({"ready": None}, True),
+    ({"ready": None, "status": "created"}, False),
+])
+def test_member_is_ready_only_when_running(fields: dict[str, object], ready: bool) -> None:
+    spec = external_driver.DriverSpec("example-driver", ("example-driver",), "PATH")
+    driver = ExternalDriver(spec, "example", driver_fleet())
+    payload: dict[str, object] = {
+        "name": "example-1", "id": "a" * 12, "fleet": "example", "state": "running", **fields,
+    }
+    assert external_driver.is_member_ready(driver._member(payload)) is ready
+
+
+@pytest.mark.parametrize("value", ["false", 1])
+def test_non_boolean_member_ready_is_a_protocol_error(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, value: object,
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    _set_member_fields(fake, ready=value)
+    driver = runtime_drivers.driver_for_fleet(config, "example", config.fleets["example"])
+    assert isinstance(driver, ExternalDriver)
+    with pytest.raises(DriverError) as raised:
+        driver.lookup_member("example-1", timeout=5.0)
+    assert raised.value.code == "protocol_error"
+
+
+def test_dispatch_honors_member_readiness_without_extra_calls(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_DRIVER_CAPS", json.dumps({"owns_relay": True}))
+    config = _write_config(tmp_path, monkeypatch, relay_enabled=True)
+    fleet.reconcile_up(config, "example")
+    monkeypatch.setattr(resolver, "payload_command_argv", lambda: ["/payload/bin/agent-containers"])
+    observed: dict[bool, tuple[object, list[str], list[str]]] = {}
+    for ready, fields in (
+        (False, {"ready": False, "status": "created"}),
+        (True, {"ready": True, "status": "Up 1 minute"}),
+    ):
+        before = _set_member_fields(fake, **fields)
+        runtime_drivers.clear_bindings()
+        spec = asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+        spec_verbs = _verbs_since(fake, before)
+        before = _set_member_fields(fake, **fields)
+        runtime_drivers.clear_bindings()
+        if ready:
+            resolver.resolve_live_exec_target("example-1", config=config)
+        else:
+            with pytest.raises(RuntimeError, match="is not ready"):
+                resolver.resolve_live_exec_target("example-1", config=config)
+        observed[ready] = (spec["venue"]["ready"], spec_verbs, _verbs_since(fake, before))
+    assert observed[False][0] is False and observed[True][0] is True
+    # Readiness is read from the snapshot each path already loads: no extra calls.
+    assert observed[False][1:] == observed[True][1:]
+    assert observed[True][1] == ["inspect", "capabilities"]
+
+
 # -- exec, streaming exec and copy ---------------------------------------
 
 
 def _provisioned(config: ContainersConfig) -> lifecycle.DockerContainerInfo:
     fleet.reconcile_up(config, "example")
     return {c.name: c for c in lifecycle.list_containers(config)}["example-1"]
+
+
+@posix_only
+def test_stage_ref_uses_pinned_protocol_copy_and_worker_readback(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = (fake.root / "members/example-1").resolve()
+    config = driver_config(size=1, workspace_folder=str(home / "work"))
+    member = _provisioned(config)
+    (home / "work").mkdir(exist_ok=True)
+    # The fake driver resolves guest-absolute copy targets below its member directory.
+    guest_home = home / home.relative_to(home.anchor)
+    guest_home.parent.mkdir(parents=True)
+    guest_home.symlink_to(home, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(resolver, "load_config", lambda: config)
+    monkeypatch.setattr(config_module, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(config_module, "ensure_state_dir", lambda: None)
+    monkeypatch.setattr(
+        lease, "get_lease", lambda name: SimpleNamespace(effort="task", acquired_at=1.0),
+    )
+    monkeypatch.setattr(lease, "session_admission", lambda *args, **kwargs: nullcontext())
+    source = tmp_path / "source"
+    source.write_bytes(b"fixture\x00\xff\n")
+
+    assert cli.main([
+        "stage-ref", member.name, "--effort", "task", "--expected-instance", member.container_id,
+        "--expected-runtime", runtime_drivers.runtime_identity(member.name),
+        "--file", str(source), "--json",
+    ]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    delivered = Path(receipt["path"])
+    assert delivered.is_relative_to(home)
+    assert not delivered.is_relative_to(home / "work")
+    assert stat.S_IMODE(delivered.parent.stat().st_mode) == 0o700
+    assert delivered.read_bytes() == source.read_bytes()
+    assert receipt["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    transfers = [c["request"] for c in fake.state()["calls"] if c["verb"] in {"copy-in", "exec"}]
+    assert all(call["id"] == member.container_id for call in transfers[-3:])
+
+
+@posix_only
+def test_stage_ref_guest_rejects_symlink_before_readback_or_cleanup(tmp_path: Path) -> None:
+    directory = tmp_path / "private"
+    directory.mkdir()
+    payload = b"synthetic"
+    input_file = directory / "input"
+    input_file.write_bytes(payload)
+    linked_dir = tmp_path / "linked-directory"
+    linked_dir.symlink_to(directory, target_is_directory=True)
+    linked_file = directory / "linked-file"
+    linked_file.symlink_to(input_file)
+    for path in (linked_file, linked_dir / "input"):
+        refused = subprocess.run(
+            ["sh", "-c", stage_ref._VERIFY, "stage-ref", str(path), str(len(payload))],
+            capture_output=True, timeout=10,
+        )
+        assert refused.returncode != 0 and not refused.stdout
+    refused = subprocess.run(
+        ["sh", "-c", stage_ref._REMOVE, "stage-ref", str(linked_dir)],
+        capture_output=True, timeout=10,
+    )
+    assert refused.returncode != 0
+    assert input_file.read_bytes() == payload
 
 
 @posix_only
@@ -471,6 +751,28 @@ def test_captured_exec_and_copy_route_through_driver(
     assert run_routed(["docker", "exec", "plain-1", "true"]) is None
     argv = ["docker", "exec", "-i", "-u", "root", "plain-1", "sshd"]
     assert stream_routed(argv) is argv
+
+
+@pytest.mark.parametrize("tty_flag", ["-t", "-it", "-ti", "--tty"])
+def test_external_stream_refuses_tty_without_changing_unrouted_docker(
+    fake: SimpleNamespace, no_docker: None, tty_flag: str,
+) -> None:
+    member = _provisioned(driver_config(size=1))
+    with pytest.raises(RuntimeError, match=r"streams stdio.*interactive terminal \(-t/--tty\)"):
+        stream_routed(["docker", "exec", tty_flag, member.container_id, "fixture-command"])
+
+    docker_argv = ["docker", "exec", tty_flag, "plain-1", "fixture-command"]
+    assert stream_routed(docker_argv) is docker_argv
+
+
+def test_external_stream_still_accepts_non_tty_interactive_flag(
+    fake: SimpleNamespace, no_docker: None,
+) -> None:
+    member = _provisioned(driver_config(size=1))
+    result = stream_routed(["docker", "exec", "-i", member.container_id, "fixture-command"])
+    assert result[:3] == [sys.executable, str(FAKE), "exec-stream"]
+    request = json.loads(result[result.index("--request") + 1])
+    assert request["argv"] == ["fixture-command"]
 
 
 @posix_only
@@ -537,14 +839,24 @@ def test_resolver_routes_driver_member_through_exec_wrapper(
     fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("FAKE_DRIVER_CAPS", json.dumps({"owns_relay": True}))
-    config = _write_config(tmp_path, monkeypatch, relay_enabled=True)
+    config = _write_config(tmp_path, monkeypatch, relay_enabled=True, size=3)
     fleet.reconcile_up(config, "example")
+    members = fake.state()["members"]
+    assert len(members) > 1
+    before = len(fake.state()["calls"])
+    runtime_drivers.clear_bindings()
 
     monkeypatch.setattr(resolver, "payload_command_argv", lambda: ["/payload/bin/agent-containers"])
     monkeypatch.setattr(resolver, "prepare_ssh_config", lambda *args: pytest.fail(
         "a driver-exec member must receive no SSH preparation"))
 
     spec = asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+    calls = fake.state()["calls"][before:]
+    assert [call["verb"] for call in calls] == ["inspect", "capabilities"]
+    assert calls[0]["request"]["name"] == "example-1"
+    assert calls[0]["request"]["fleet"] == "example"
+    assert runtime_drivers.owner_of("example-2") is None
+    assert runtime_drivers.owner_of(members["example-1"]["id"]) is None
     assert spec["spawn_command"][-3:] == ["exec", "--stdio", "example-1"]
     member = {c.name: c for c in lifecycle.list_containers(config)}["example-1"]
     # No SSH / Session Host projection: the venue declares the portable
@@ -555,17 +867,274 @@ def test_resolver_routes_driver_member_through_exec_wrapper(
     assert spec["venue"]["provider_command"] == ["/payload/bin/agent-containers"]
     assert member.container_id and spec["venue"]["instance_id"] == member.container_id
     assert spec["venue"]["workspace_folder"] == "/workspaces/example"
+    assert spec["venue"]["repo"] == "example-repo"
     assert spec["user"] == "vscode"
-    with pytest.raises(RuntimeError, match="cannot receive host plugin projection"):
-        resolver.add_related_plugins(spec, ["example-plugin"])
+    resolver.add_related_plugins(spec, ["example-plugin"])
+    assert spec["venue"]["related_plugins"] == [
+        {"source": "example-plugin", "enable": True},
+    ]
     venue = spec["venue"]
     assert venue["transport"] == "driver-exec"
     assert venue["driver"] == "example-driver"
     assert venue["capabilities"]["credential_relay"] is True
     assert venue["capabilities"]["session_host"] is False
+    assert venue["capabilities"]["driver_exec_env_staging"] is True
     assert venue["ready"] is True
     assert asyncio.run(resolver.ContainerResolver().target_repo("example-1")) == "example-repo"
     asyncio.run(resolver.ContainerResolver().ensure_ready("example-1"))
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {
+            "type": "command",
+            "security_profile": "restricted",
+            "venue": {
+                "transport": "provider-exec",
+                "security_profile": "restricted",
+                "configured_security_profile": "restricted",
+                "observed_security_profile": "restricted",
+                "effective_security_profile": "restricted",
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "restricted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "restricted",
+                "effective_security_profile": "restricted",
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "trusted",
+                "effective_security_profile": "trusted",
+                "dispatch_only": True,
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+            },
+        },
+    ],
+    ids=["restricted", "profile-mismatch", "dispatch-only", "missing-effective-profile"],
+)
+def test_add_related_plugins_refuses_non_trusted_or_restricted_specs(
+    spec: dict[str, Any],
+) -> None:
+    with pytest.raises(RuntimeError, match="Restricted containers cannot receive host plugin projection"):
+        resolver.add_related_plugins(spec, ["example-plugin"])
+    assert "related_plugins" not in spec.get("venue", {})
+
+
+def test_runtime_proxy_stage_and_cleanup_env_for_trusted_driver_exec(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_containers import driver_exec_env
+    from agent_containers.external_driver import ExternalDriver
+    from agent_containers.runtime_drivers import ExecResult
+
+    config = _write_config(tmp_path, monkeypatch, forward_gh_token=True, relay_enabled=False, size=1)
+    fleet.reconcile_up(config, "example")
+    spec = asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+    binding = spec["venue"]["runtime_proxy"]
+    member_id = fake.state()["members"]["example-1"]["id"]
+    exec_calls: list[dict[str, Any]] = []
+
+    def fake_driver_exec(
+        self: ExternalDriver,
+        name: str,
+        argv: list[str],
+        *,
+        user: str | None = None,
+        env: dict[str, str] | None = None,
+        workdir: str | None = None,
+        stdin: str | None = None,
+        timeout: float = 30.0,
+        instance_id: str | None = None,
+    ) -> ExecResult:
+        exec_calls.append({
+            "name": name, "instance_id": instance_id, "user": user,
+            "argv": list(argv), "stdin": stdin,
+        })
+        if argv and argv[0] == "env":
+            return ExecResult(0, "PATH=/usr/bin\n", "")
+        return ExecResult(0, "", "")
+
+    monkeypatch.setattr(driver_exec_env, "host_gh_token", lambda: "tok-private-market")
+    monkeypatch.setattr(ExternalDriver, "exec", fake_driver_exec)
+
+    # Exercise bound stage-env and bound cleanup-env from an initially empty
+    # routing registry through real write_remote_env / guard_cleanup_path /
+    # cleanup_remote_env -> run_routed -> ExternalDriver.exec (no_docker fails
+    # immediately if any call falls back to Docker).
+    runtime_drivers.clear_bindings()
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "stage-env", member_id, "vscode",
+    ]) == 0
+    remote_env = json.loads(capsys.readouterr().out)["remote_env"]
+    assert isinstance(remote_env, str) and remote_env.endswith(".env")
+    assert exec_calls and all(
+        call["name"] == "example-1" and call["instance_id"] == member_id
+        for call in exec_calls
+    )
+    assert any("tok-private-market" in (call["stdin"] or "") for call in exec_calls)
+
+    exec_calls.clear()
+    runtime_drivers.clear_bindings()
+    before_cleanup = len(fake.state()["calls"])
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "cleanup-env", member_id, "vscode", remote_env,
+    ]) == 0
+    driver_calls = fake.state()["calls"][before_cleanup:]
+    assert driver_calls[0]["verb"] == "inspect"
+    assert driver_calls[0]["request"]["name"] == "example-1"
+    assert exec_calls and all(
+        call["name"] == "example-1" and call["instance_id"] == member_id
+        for call in exec_calls
+    )
+    assert any(
+        any(remote_env in str(part) for part in call["argv"])
+        for call in exec_calls
+    )
+
+    # Missing host gh login must not fail stage-env (matches _launch_container_agent).
+    exec_calls.clear()
+    monkeypatch.setattr(driver_exec_env, "host_gh_token", lambda: None)
+    runtime_drivers.clear_bindings()
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "stage-env", member_id, "vscode",
+    ]) == 0
+    assert not any("GH_TOKEN" in (call["stdin"] or "") for call in exec_calls)
+
+
+def test_namespace_resolve_refuses_conflict_and_invalid_identity(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    runtime_drivers.clear_bindings()
+    monkeypatch.setenv("FAKE_DRIVER_FAIL", "inspect:conflict")
+    with pytest.raises(RuntimeError, match="inspect failed \\(conflict\\)"):
+        asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+
+    monkeypatch.delenv("FAKE_DRIVER_FAIL")
+    state = fake.state()
+    state["members"]["example-1"]["id"] = "invalid"
+    (fake.root / "state.json").write_text(json.dumps(state))
+    with pytest.raises(RuntimeError, match="inspect failed \\(protocol_error\\)"):
+        asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+    assert runtime_drivers.owner_of("example-1") is None
+
+
+def test_namespace_resolve_refuses_two_owning_driver_fleets(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other_root = tmp_path / "other-runtime"
+    config = _two_driver_config(tmp_path, monkeypatch, fake, ["--root", str(other_root)])
+    config.fleets["slow"].name_prefix = "example"
+    for name in ("example", "slow"):
+        driver = runtime_drivers.driver_for_fleet(config, name, config.fleets[name])
+        driver.provision(name="example-1", workspace_folder="/workspace", exec_user="vscode")
+    runtime_drivers.clear_bindings()
+    monkeypatch.setattr(resolver, "load_config", lambda: config)
+
+    with pytest.raises(RuntimeError, match="more than one runtime driver"):
+        asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+    assert runtime_drivers.owner_of("example-1") is None
+
+def test_scoped_provider_keeps_fleet_checkout_for_later_calls(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "controller checkout"
+    (repo / ".git").mkdir(parents=True)
+    home = tmp_path / "home"
+    plugin = home / ".copilot" / "installed-plugins" / "example" / "fleet"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text(json.dumps({"name": "fleet", "containersConfig": "fleets.yaml"}))
+    (plugin / "fleets.yaml").write_text(yaml.safe_dump({"fleets": {"example": {
+        "driver": "example-driver", "workspace_folder": "/workspaces/example", "relay_enabled": False,
+    }}}))
+    settings = repo / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"enabledPlugins": {"fleet@example": True}}))
+    (repo / "containers.yaml").write_text("fleets:\n  example:\n    exec_user: override\n")
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.setenv("AGENT_CONTAINERS_HOME", str(home / ".agent-containers"))
+    monkeypatch.delenv("AGENT_CONTAINERS_CONFIG", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))  # A missed fleet cannot reach host Docker.
+    member = _provisioned(driver_config(size=1))
+    cmd = [sys.executable, "-m", "agent_containers"]
+
+    def resolve(cwd: Path, *scope: str) -> dict[str, Any]:
+        run = subprocess.run([*cmd, *scope, "namespace-resolve", "example-1"],
+                             cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0, run.stderr
+        return cast(dict[str, Any], json.loads(run.stdout))
+
+    direct = resolve(repo)
+    scope = ["--fleet-repository", str(repo)]
+    scoped = resolve(tmp_path, *scope)
+    assert scoped["venue"]["instance_id"] == direct["venue"]["instance_id"] == member.container_id
+    assert scoped["venue"]["transport"] == "driver-exec" and scoped["user"] == "override"
+    assert scoped["venue"]["provider_command"][-2:] == scope
+    assert scoped["spawn_command"][-5:] == [*scope, "exec", "--stdio", "example-1"]
+
+
+@pytest.mark.parametrize("source", ["checkout", "explicit", "runtime"])
+def test_scoped_compatibility_launch_paths(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import patch
+    from agent_containers import config as config_mod, devcontainer_launch
+    from agent_containers._invoke import fleet_repository
+
+    root = tmp_path / "checkout"
+    runtime = tmp_path / "runtime"
+    root.mkdir()
+    runtime.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_mod, "RUNTIME_DIR", runtime)
+    monkeypatch.setattr(config_mod, "_configuration_report", lambda: None)
+    monkeypatch.delenv("AGENT_CONTAINERS_CONFIG", raising=False)
+    path = (root if source != "runtime" else runtime) / "containers.yaml"
+    path.write_text("fleets:\n  example:\n    devcontainer_path: .\n    devcontainer_config: nested/spec.json\n")
+    if source == "explicit":
+        monkeypatch.setenv("AGENT_CONTAINERS_CONFIG", str(path))
+    token = fleet_repository.set(root)
+    try:
+        selected = load_config(strict=True).fleets["example"]
+    finally:
+        fleet_repository.reset(token)
+    with patch("shutil.which", return_value="devcontainer"), patch.object(
+        subprocess, "run", return_value=SimpleNamespace(returncode=1, stderr="fixture stop"),
+    ) as launch, pytest.raises(RuntimeError, match="fixture stop"):
+        devcontainer_launch._devcontainer_up("example", selected, "example-1")
+    argv = launch.call_args.args[0]
+    base = root if source == "checkout" else Path(".")
+    assert Path(argv[argv.index("--workspace-folder") + 1]) == base
+    assert Path(argv[argv.index("--config") + 1]) == base / "nested" / "spec.json"
 
 
 def test_resolver_keeps_session_host_ssh_for_ssh_capable_driver(
@@ -574,9 +1143,13 @@ def test_resolver_keeps_session_host_ssh_for_ssh_capable_driver(
     from ssh_manager import SSHConfig
 
     monkeypatch.setenv("FAKE_DRIVER_CAPS", json.dumps({"ssh_transport": True}))
-    config = _write_config(tmp_path, monkeypatch, relay_enabled=False)
+    config = _write_config(tmp_path, monkeypatch, relay_enabled=False, size=2)
     fleet.reconcile_up(config, "example")
-    member = {c.name: c for c in lifecycle.list_containers(config)}["example-1"]
+    state = fake.state()
+    instance = state["members"]["example-1"]["id"]
+    state["members"]["example-2"]["id"] = instance
+    (fake.root / "state.json").write_text(json.dumps(state))
+    runtime_drivers.clear_bindings()
     prepared: list[str] = []
     monkeypatch.setattr(resolver, "payload_command_argv", lambda: ["/payload/bin/agent-containers"])
 
@@ -588,16 +1161,60 @@ def test_resolver_keeps_session_host_ssh_for_ssh_capable_driver(
 
     spec = asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
 
-    assert prepared == [f"example-1.{member.container_id}"]
+    assert prepared == [f"example-1.{instance}"]
     container = spec["container"]
     assert container["ssh"]["host_alias"] == "fixture"
     assert container["acp_command"]
-    assert container["instance_id"] == member.container_id
+    assert container["instance_id"] == instance
     assert container["portable_receiving_policy"] == {"version": 1}
     assert container["provider_command"] == ["/payload/bin/agent-containers"]
     assert "portable_receiving_policy" not in spec["venue"]
     assert spec["venue"]["transport"] == "ssh"
     assert spec["venue"]["capabilities"]["session_host"] is True
+    assert runtime_drivers.owner_of(instance) is None
+    assert _route(f"example-1.{instance}").instance_id == instance
+
+    lifecycle.list_containers(config)
+    asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+    with pytest.raises(RuntimeError, match="more than one runtime"):
+        runtime_drivers.owner_of(instance)
+
+
+@pytest.mark.parametrize("ssh_capable", [False, True], ids=["driver-exec", "changed-to-ssh"])
+def test_driver_exec_only_namespace_resolution_never_prepares_ssh(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], ssh_capable: bool,
+) -> None:
+    monkeypatch.setenv("FAKE_DRIVER_CAPS", json.dumps({"ssh_transport": ssh_capable}))
+    config = _write_config(tmp_path, monkeypatch, relay_enabled=False)
+    fleet.reconcile_up(config, "example")
+    runtime_drivers.clear_bindings()
+    monkeypatch.setattr(resolver, "prepare_ssh_config", lambda *args: pytest.fail(
+        "a policy-only resolution must not prepare SSH"))
+    before = len(fake.state()["calls"])
+
+    rc = cli.main(["namespace-resolve", "example-1", "--driver-exec-only"])
+
+    captured = capsys.readouterr()
+    if ssh_capable:
+        assert rc == 1 and not captured.out
+        assert "requires a driver-exec member; SSH was not prepared" in captured.err
+    else:
+        assert rc == 0
+        assert json.loads(captured.out)["venue"]["transport"] == "driver-exec"
+    assert [call["verb"] for call in fake.state()["calls"][before:]] == ["inspect", "capabilities"]
+
+
+def test_driver_exec_only_resolution_does_not_resolve_prepared_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_containers import dispatch_target
+
+    name = dispatch_target.reference("example-1", "a" * 64, "b" * 32)
+    monkeypatch.setattr(dispatch_target, "resolve", lambda *args: pytest.fail(
+        "a policy-only resolution must not enter prepared dispatch"))
+    with pytest.raises(RuntimeError, match="does not accept prepared dispatch"):
+        asyncio.run(resolver.ContainerResolver().resolve_spec(name, driver_exec_only=True))
 
 
 def test_resolver_fails_closed_on_missing_relay_capability(
@@ -741,6 +1358,11 @@ def test_lease_borrow_and_fleet_listing_cover_driver_members(
     assert {(c["name"], c["driver"]) for c in listed} == {
         ("example-1", "example-driver"), ("example-2", "example-driver"),
     }
+    assert all(
+        row["runtime_identity"] == runtime_drivers.runtime_identity(row["name"])
+        and row["runtime_identity"].startswith("driver:example-driver/example@")
+        for row in listed
+    )
 
 
 def test_borrow_grows_a_driver_fleet_through_the_driver(
@@ -987,6 +1609,40 @@ def test_runtime_proxy_serves_bridge_hosting_checks(
     assert cli.main(["runtime-proxy", "inspect", "plain-1"]) == 1  # never a Docker fallback
 
 
+def test_bound_proxy_verifies_current_fleet_registration_and_collisions(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    runtime = runtime_drivers.runtime_identity("example-1")
+    instance = fake.state()["members"]["example-1"]["id"]
+    before = len(fake.state()["calls"])
+    runtime_drivers.clear_bindings()
+
+    def command(fleet_name: str, expected_runtime: str, target: str) -> list[str]:
+        return ["runtime-proxy", "--fleet", fleet_name, "--member", "example-1",
+                "--expected-runtime", expected_runtime, "inspect", target]
+
+    for args, error in [
+        (command("wrong", runtime, instance), "unique configured runtime-driver fleet"),
+        (command("example", runtime + "0", instance), "Runtime registration changed"),
+        (command("example", runtime, instance[:-1]), "requires an exact member name and instance ID"),
+    ]:
+        assert cli.main(args) == 1
+        assert error in capsys.readouterr().err
+
+    monkeypatch.setattr(runtime_drivers, "_docker_id_for_name", lambda name: "d" * 64)
+    assert cli.main(command("example", runtime, instance)) == 1
+    assert "distinct Docker container" in capsys.readouterr().err
+
+    config.fleets["overlap"] = driver_fleet(name_prefix="example")
+    monkeypatch.setattr(config_module, "load_config", lambda *, strict=False: config)
+    assert cli.main(command("example", runtime, instance)) == 1
+    assert "unique configured runtime-driver fleet" in capsys.readouterr().err
+    assert len(fake.state()["calls"]) == before
+
+
 @pytest.mark.parametrize("denied", [False, True])
 def test_runtime_proxy_delivers_portable_policy_archive_to_real_driver_process(
     fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1041,8 +1697,8 @@ def test_session_host_state_reports_recreated_incarnation_missing(
 
 
 @posix_only
-def test_copilot_login_operations_route_through_driver(
-    fake: SimpleNamespace, no_docker: None, monkeypatch: pytest.MonkeyPatch,
+def test_copilot_login_config_read_routes_through_driver(
+    fake: SimpleNamespace, no_docker: None,
 ) -> None:
     from agent_containers import copilot_login
 
@@ -1052,18 +1708,6 @@ def test_copilot_login_operations_route_through_driver(
         capture_output=True, text=True, timeout=30,
     )
     assert (read.returncode, read.stdout) == (0, "config\n")
-    seen: list[list[str]] = []
-    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        seen.append(argv)
-        return subprocess.CompletedProcess(argv, 0)
-    monkeypatch.setattr(subprocess, "run", run)
-    copilot_login._run(
-        ["docker", "exec", "-it", "-u", "vscode", member.container_id, "copilot", "login"],
-        interactive=True,
-    )
-    request = json.loads(seen[0][seen[0].index("--request") + 1])
-    assert seen[0][2] == "exec-stream"
-    assert (request["id"], request["argv"]) == (member.container_id, ["copilot", "login"])
 
 
 def _two_driver_config(
@@ -1104,7 +1748,7 @@ def test_hung_driver_does_not_stall_a_healthy_member(
     fleet.reconcile_up(config, "example")
     member_id = _route("example-1").driver.list_members()[0].container_id
 
-    # A fresh runtime-proxy process (agent-bridge allows it 30s and passes the
+    # A fresh runtime-proxy process (agent-bridge allows it 70s and passes the
     # venue's fleet) asks only the member's own driver.
     runtime_drivers.clear_bindings()
     started = time.monotonic()
@@ -1513,6 +2157,9 @@ def test_fresh_scoped_lookup_refuses_a_docker_name_collision(
     with pytest.raises(RuntimeError, match="distinct Docker container"):
         resolver.resolve_live_exec_target("example-1", config=load_config(strict=True))
     runtime_drivers.clear_bindings()
+    with pytest.raises(RuntimeError, match="distinct Docker container"):
+        asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+    runtime_drivers.clear_bindings()
     assert cli.main(["session-host-prepare", "example-1"]) == 1
     assert "distinct Docker container" in capsys.readouterr().err
 
@@ -1530,6 +2177,31 @@ def test_fresh_scoped_lookup_refuses_a_docker_name_collision(
     docker_answers["id"] = driver_id
     target = resolver.resolve_live_exec_target("example-1", config=load_config(strict=True))
     assert target.container_id == f"example-1.{driver_id}"
+
+
+@pytest.mark.parametrize("lookup", ["scoped", "discovery"])
+def test_targeted_lookup_allows_slow_driver_within_deadline(
+    fake: SimpleNamespace, no_docker: None, monkeypatch: pytest.MonkeyPatch, lookup: str,
+) -> None:
+    config = driver_config()
+    fleet.reconcile_up(config, "example")
+    call = ExternalDriver.call
+
+    def slow_list(
+        self: ExternalDriver, verb: str, **kwargs: Any,
+    ) -> dict[str, Any]:
+        if verb == "list" and kwargs.get("timeout", 0) < 45:
+            raise DriverError(self.name, verb, "timeout", "listing needs 45s")
+        return call(self, verb, **kwargs)
+
+    monkeypatch.setattr(ExternalDriver, "call", slow_list)
+    runtime_drivers.clear_bindings()
+    if lookup == "scoped":
+        handled, member = runtime_drivers.scoped_member(config, "example-1")
+        assert handled and member is not None and member.name == "example-1"
+    else:
+        runtime_drivers.discover(config, member="example-1")
+    assert _route("example-1").driver.name == "example-driver"
 
 
 def test_hung_selected_driver_fails_within_the_targeted_budget(
@@ -1553,6 +2225,43 @@ def test_hung_selected_driver_fails_within_the_targeted_budget(
     assert cli.main(["session-host-prepare", "example-1"]) == 1
     assert time.monotonic() - started < 8
     assert "Runtime driver for 'example-1' is unavailable" in capsys.readouterr().err
+
+
+def test_named_exec_target_inspects_only_its_member_on_a_slow_fleet(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _write_config(tmp_path, monkeypatch, size=3)
+    fleet.reconcile_up(config, "example")
+    members = fake.state()["members"]
+    assert isinstance(members, dict) and len(members) == 3
+    # Listing (and describing) every sibling is slower than the lookup budget.
+    (fake.drivers / "example-driver.json").write_text(json.dumps({
+        "schema_version": 1, "name": "example-driver",
+        "command": [sys.executable, str(FAKE), "--delay", "list", "60"],
+    }))
+    defaults = runtime_drivers.scoped_member.__kwdefaults__
+    assert defaults is not None
+    monkeypatch.setitem(defaults, "timeout", 5.0)
+    monkeypatch.setattr(lifecycle, "list_containers", lambda *a, **k: pytest.fail("full inventory"))
+    before = len(fake.state()["calls"])
+    runtime_drivers.clear_bindings()  # a fresh `exec --stdio` process
+
+    target = resolver.resolve_live_exec_target("example-2", config=load_config(strict=True))
+
+    member_id = members["example-2"]["id"]
+    assert target.container_id == f"example-2.{member_id}"
+    assert asyncio.run(resolver.ContainerResolver().target_repo("example-2")) == "example-repo"
+    calls = fake.state()["calls"][before:]
+    assert calls and all(call["verb"] == "inspect" for call in calls)
+    assert {call["request"]["name"] for call in calls} == {"example-2"}
+    assert runtime_drivers.owner_of("example-1") is None
+
+    with pytest.raises(RuntimeError, match="not a discovered fleet member"):
+        resolver.resolve_live_exec_target("example-9", config=load_config(strict=True))
+    monkeypatch.setenv("FAKE_DRIVER_FAIL", "inspect:unavailable")
+    runtime_drivers.clear_bindings()
+    with pytest.raises(RuntimeError, match="Runtime driver for 'example-2' is unavailable"):
+        resolver.resolve_live_exec_target("example-2", config=load_config(strict=True))
 
 
 # -- plugin-shipped fleet fragments ------------------------------------------

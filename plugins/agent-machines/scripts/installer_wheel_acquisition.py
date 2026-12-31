@@ -7,12 +7,15 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -32,8 +35,42 @@ import installer_feed_policy as _feed_policy
 
 
 DELIVERY_POLICY = "configured-feed-delegation-v1"
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_MAX_HTTP_RETRIES = 2
+_MAX_RETRY_WAIT_S = 5.0
+_PER_ADDRESS_CONNECT_TIMEOUT_S = 5.0
 _Record = dict[str, Any]
 retain_wheel_inputs = cast(Callable[..., Any], _retain_wheel_inputs)
+
+
+def _http_error_message(status: object) -> str:
+    if type(status) is int and 100 <= status <= 599:
+        return f"wheel feed request failed (HTTP {status})"
+    return "wheel feed request failed"
+
+
+def _retry_wait_seconds(retry_after: str | None, attempt: int, deadline: float) -> float | None:
+    """Return bounded retry delay in seconds, or ``None`` if retrying would violate bounds."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    if retry_after is not None:
+        raw = retry_after.strip()
+        if raw.isascii() and raw.isdecimal():
+            delay = float(raw)
+        else:
+            try:
+                target = parsedate_to_datetime(raw)
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=timezone.utc)
+                delay = (target - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                delay = 0.25 * (2 ** attempt)
+        if delay > _MAX_RETRY_WAIT_S or delay >= remaining:
+            return None
+        return max(0.0, delay)
+    delay = min(0.25 * (2 ** attempt), _MAX_RETRY_WAIT_S)
+    return delay if delay < remaining else None
 
 
 class AcquisitionUnavailable(WheelError):
@@ -299,6 +336,68 @@ class _Budget:
             self.failed.set()
 
 
+def _interleave_addrinfo(entries: Sequence[Any]) -> list[Any]:
+    groups: dict[int, list[Any]] = {}
+    for entry in entries:
+        groups.setdefault(int(entry[0]), []).append(entry)
+    buckets = list(groups.values())
+    result: list[Any] = []
+    while any(buckets):
+        result.extend(bucket.pop(0) for bucket in buckets if bucket)
+    return result
+
+
+class _BoundedConnectHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        total = float(self.timeout) if isinstance(self.timeout, (int, float)) else None
+        deadline = time.monotonic() + total if total is not None else None
+        addrs = _interleave_addrinfo(socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM))
+        if not addrs:
+            raise OSError("getaddrinfo returns an empty list")
+        last_error: OSError | None = None
+        sock: socket.socket | None = None
+        for af, socktype, proto, _canon, sa in addrs:
+            remaining = (deadline - time.monotonic()) if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                last_error = TimeoutError("timed out")
+                break
+            per_addr = min(_PER_ADDRESS_CONNECT_TIMEOUT_S, remaining) if (len(addrs) > 1 and remaining is not None) else (_PER_ADDRESS_CONNECT_TIMEOUT_S if len(addrs) > 1 else remaining)
+            candidate: socket.socket | None = None
+            try:
+                candidate = socket.socket(af, socktype, proto)
+                if per_addr is not None:
+                    candidate.settimeout(per_addr)
+                if (src_addr := getattr(self, "source_address", None)):
+                    candidate.bind(src_addr)
+                candidate.connect(sa)
+                sock = candidate
+                break
+            except OSError as error:
+                last_error = error
+                if candidate is not None:
+                    candidate.close()
+        if sock is None:
+            raise last_error or OSError("connection failed")
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                sock.close()
+                raise TimeoutError("timed out")
+            sock.settimeout(remaining)
+        self.sock = sock
+        tunnel_host = cast(str | None, getattr(self, "_tunnel_host", None))
+        if tunnel_host:
+            cast(Callable[[], None], getattr(self, "_tunnel"))()
+        self.sock = cast(ssl.SSLContext, getattr(self, "_context")).wrap_socket(
+            self.sock, server_hostname=tunnel_host or self.host,
+        )
+
+
+class _BoundedConnectHTTPSHandler(HTTPSHandler):
+    def https_open(self, req: Request) -> Any:
+        return self.do_open(_BoundedConnectHTTPSConnection, req, context=getattr(self, "_context"))
+
+
 class _Client:
     def __init__(
         self, limits: AcquisitionLimits, deadline: float, context: ssl.SSLContext,
@@ -306,7 +405,7 @@ class _Client:
     ) -> None:
         self.limits, self.deadline = limits, deadline
         self.budget = budget or _Budget(limits, deadline)
-        self.opener = build_opener(ProxyHandler(proxies), HTTPSHandler(context=context), _NoRedirect())
+        self.opener = build_opener(ProxyHandler(proxies), _BoundedConnectHTTPSHandler(context=context), _NoRedirect())
 
     @property
     def requests(self) -> int:
@@ -330,6 +429,7 @@ class _Client:
     ) -> tuple[Any, str, list[str]]:
         chain = []
         resets = 0
+        http_retries = 0
         while True:
             self.budget.check()
             location, origin = _url(location)
@@ -355,19 +455,34 @@ class _Client:
                     raise
                 return response, location, chain
             except HTTPError as error:
+                retry_delay: float | None = None
                 try:
-                    if error.code not in (301, 302, 303, 307, 308):
-                        if error.code == 404:
+                    status = error.code
+                    if status not in (301, 302, 303, 307, 308):
+                        if status == 404:
                             raise AcquisitionUnavailable("selected feed input is unavailable") from None
-                        raise WheelError("wheel feed request failed") from None
-                    self.budget.reserve("redirects", 1)
-                    redirect = error.headers.get("Location")
-                    if not redirect:
-                        raise WheelError("wheel feed redirect has no location") from None
-                    location = urljoin(location, redirect)
-                    resets = 0
+                        if status in _TRANSIENT_HTTP_STATUSES and http_retries < _MAX_HTTP_RETRIES:
+                            retry_after = error.headers.get("Retry-After") if error.headers else None
+                            retry_delay = _retry_wait_seconds(retry_after, http_retries, self.deadline)
+                        if retry_delay is None:
+                            raise WheelError(_http_error_message(status)) from None
+                    else:
+                        self.budget.reserve("redirects", 1)
+                        redirect = error.headers.get("Location")
+                        if not redirect:
+                            raise WheelError("wheel feed redirect has no location") from None
+                        location = urljoin(location, redirect)
+                        resets = 0
                 finally:
                     error.close()
+                if retry_delay is not None:
+                    self.budget.check()
+                    if retry_delay > 0:
+                        time.sleep(retry_delay)
+                    self.budget.check()
+                    http_retries += 1
+                    chain.pop()
+                    continue
             except (OSError, URLError, ValueError) as error:
                 reason = error.reason if isinstance(error, URLError) else error
                 if isinstance(reason, ConnectionResetError) and resets == 0:

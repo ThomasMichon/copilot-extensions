@@ -519,7 +519,7 @@ def cmd_check() -> int:
         # find_uv_editable_refs() fails closed on it by returning [] --
         # otherwise it would look identical to a consumer with no
         # uv-editable references at all, silently skipping validation.
-        if not refs and not (consumer_dir / "pyproject.toml").is_symlink():
+        if not refs and not uer._is_link_or_reparse_point(consumer_dir / "pyproject.toml"):
             continue
         uv_editable_found = True
         problems = uer.uv_editable_problems(consumer, consumer_dir)

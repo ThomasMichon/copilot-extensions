@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 import uuid
 
 from .acquisition_custody import decode
@@ -22,8 +23,8 @@ PROVIDER_LAUNCH_COLUMNS = LAUNCH_COLUMNS[:3]
 
 
 def launch_observation(
-    row: sqlite3.Row | dict, handoff_id: str | None = None, *, kind: CreationKind = "workspace",
-) -> dict | None:
+    row: sqlite3.Row | dict[str, Any], handoff_id: str | None = None, *, kind: CreationKind = "workspace",
+) -> dict[str, Any] | None:
     from .creation_custody import creation_table
 
     creation_table(kind)
@@ -112,11 +113,12 @@ def launch_observation(
 
 class _CreationLaunchCustodyMixin:
     db: Database
+    _original: Callable[..., dict[str, Any]]
 
     def _launch_row(
         self, conn: sqlite3.Connection, request: CreationRequest,
         admission: RuntimeAdmission | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         from .creation_custody import creation_table
 
         table = creation_table(request.kind)
@@ -132,7 +134,7 @@ class _CreationLaunchCustodyMixin:
     def prepare_launch(
         self, request: CreationRequest, installation: RuntimeInstallation,
         admission: RuntimeAdmission, *, consumer_incarnation: str,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Retain one prospective native owner before any launch preparation."""
         from .creation_custody import creation_table
 
@@ -146,7 +148,7 @@ class _CreationLaunchCustodyMixin:
             if report is not None:
                 if report["handoff"]["consumer"]["consumer_incarnation"] != consumer_incarnation:
                     raise RuntimeCustodyError("Original creation launch owner cannot be replaced")
-                return report["handoff"]
+                return cast("dict[str, Any]", report["handoff"])
             self.db._runtime_admission(conn, identity, admission, cohort="Creation native launch")
             workspace = request.kind == "workspace"
             allocation_missing = workspace and (
@@ -159,13 +161,13 @@ class _CreationLaunchCustodyMixin:
                 raise RuntimeCustodyError("Creation native launch requires its original prepared placement")
             handoff = {
                 "version": 1, "id": uuid.uuid4().hex, "key_digest": request.key_digest,
-                "facts_digest": request.facts_digest, "admission": admission.document(),
+                "facts_digest": row["facts_digest"], "admission": admission.document(),
                 "consumer": {
                     "session_id": row["session_id"], "native_session_id": None,
                     "consumer_incarnation": consumer_incarnation,
                 },
                 "workspace" if workspace else "provider": (
-                    decode(row["worktree_json"]) if workspace else decode(request.facts_json)["target"]
+                    decode(row["worktree_json"]) if workspace else decode(row["creation_facts_json"])["target"]
                 ),
             }
             conn.execute(
@@ -174,7 +176,7 @@ class _CreationLaunchCustodyMixin:
             )
             return handoff
 
-    def read_launch(self, request: CreationRequest, handoff_id: str | None = None) -> dict:
+    def read_launch(self, request: CreationRequest, handoff_id: str | None = None) -> dict[str, Any]:
         """Recover original observations after closure; do not reacquire effects."""
         with self.db._runtime_transaction(write=False) as conn:
             report = launch_observation(self._launch_row(conn, request), handoff_id, kind=request.kind)
@@ -206,7 +208,7 @@ class _CreationLaunchCustodyMixin:
 
     def report_launch(
         self, request: CreationRequest, handoff_id: str, *, native_session_id: str, now: float,
-    ) -> dict:
+    ) -> dict[str, Any]:
         from .creation_custody import creation_table
 
         nonblank(native_session_id)
@@ -226,7 +228,9 @@ class _CreationLaunchCustodyMixin:
                  native_session_id, encode({"native_session_id": native_session_id, "accepted_at": now}),
                  request.key_digest),
             )
-            return launch_observation(self._launch_row(conn, request), handoff_id, kind=request.kind)
+            return cast("dict[str, Any]", launch_observation(
+                self._launch_row(conn, request), handoff_id, kind=request.kind,
+            ))
 
     def begin_binding(
         self, request: CreationRequest, installation: RuntimeInstallation,
@@ -248,7 +252,7 @@ class _CreationLaunchCustodyMixin:
             )
             return True
 
-    def report_binding(self, request: CreationRequest, handoff_id: str, *, now: float) -> dict:
+    def report_binding(self, request: CreationRequest, handoff_id: str, *, now: float) -> dict[str, Any]:
         self._workspace_only(request)
         observed_time(now)
         with self.db._runtime_transaction(write=True) as conn:
@@ -260,7 +264,7 @@ class _CreationLaunchCustodyMixin:
                     "UPDATE workspace_embodiments SET state='bound',binding_accepted_at=? WHERE key_digest=?",
                     (now, request.key_digest),
                 )
-            return launch_observation(self._launch_row(conn, request), handoff_id)
+            return cast("dict[str, Any]", launch_observation(self._launch_row(conn, request), handoff_id))
 
     def begin_delivery(
         self, request: CreationRequest, installation: RuntimeInstallation,
@@ -292,7 +296,7 @@ class _CreationLaunchCustodyMixin:
             report = launch_observation(row, handoff_id)
             if report is None or report["binding_accepted_at"] is None:
                 raise RuntimeCustodyError("Creation completion has no original accepted binding")
-            prompt = decode(request.facts_json)["prompt"]
+            prompt = decode(row["creation_facts_json"])["prompt"]
             if prompt:
                 turns = conn.execute(
                     "SELECT session_id,turn_index,prompt,runtime_custody_json FROM turns "

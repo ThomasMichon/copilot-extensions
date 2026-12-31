@@ -7,6 +7,8 @@ import importlib.util
 import json
 import math
 import os
+import re
+import shutil
 import stat
 from pathlib import Path
 import subprocess
@@ -63,6 +65,45 @@ def native_construction_options(plugin: Path, inputs: WheelInstallInputs) -> tup
         "local_packages": tuple(selection["local_packages"]),
         "extras": tuple(selection["extras"]),
     }
+
+
+def source_provenance(
+    payload: Path, version: str, source_identity: SourceIdentity | None = None,
+    *, runtime_source: ModuleType, refusal: type[Exception],
+) -> dict[str, str]:
+    def git(*arguments: str) -> str | None:
+        result = subprocess.run(
+            ["git", "-C", str(payload), *arguments],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+        )
+        if result.returncode != 0:
+            if not any(text in result.stderr for text in ("not a git repository", "cannot use bare repository")):
+                raise refusal(f"Source provenance lookup failed: {result.stderr}")
+            return None
+        return result.stdout.strip()
+
+    provenance = {"version": version, "source": payload.as_posix(), "commit": "unknown", "branch": "unknown"}
+    kind = "marketplace" if "/.copilot/installed-plugins/" in payload.as_posix() else "local"
+    dirty = None
+    if source_identity is not None:
+        provenance["commit"] = source_identity.source_commit
+    # A payload staged inside a .git directory or a bare repository has no work
+    # tree of its own; reporting the enclosing repository's HEAD would be wrong.
+    elif shutil.which("git") is not None and git("rev-parse", "--is-inside-work-tree") == "true":
+        provenance["commit"] = git("rev-parse", "HEAD") or "unknown"
+        provenance["branch"] = git("rev-parse", "--abbrev-ref", "HEAD") or "unknown"
+        if kind == "local" and provenance["commit"] != "unknown":
+            status = git("status", "--porcelain", "--", str(payload))
+            dirty = None if status is None else bool(status)
+    provenance["deployment_source"] = json.dumps({
+        "kind": kind, "path": payload.as_posix(), "repo": "copilot-extensions",
+        "plugin": "agent-worktrees", "version": version,
+        "commit": provenance["commit"] if kind == "local" else None,
+        "branch": provenance["branch"] if kind == "local" else None, "dirty": dirty,
+        **runtime_source.manifest_fields(source_identity),
+    })
+    return provenance
 
 
 def selected_version(root: Path, runtime: ModuleType) -> str | None:
@@ -139,7 +180,10 @@ def positive_input_timeout(value: str) -> float:
 def bootstrap(payload: Path, *, stamp: bool = False) -> ModuleType:
     required = {"agent-update-driver", "agent-single-instance-lease", "agent-procutil", "agent-zdd"}
     if stamp:
-        base = payload / "scripts" / "_runtime_admission" / "libs"
+        toolkit = payload / "_runtime_admission"
+        if not toolkit.is_dir():
+            toolkit = payload / "scripts" / "_runtime_admission"
+        base = toolkit / "libs"
         paths = [base / name / "src" for name in (
             "update-driver", "single-instance-lease", "agent-procutil", "zdd",
         )]
@@ -248,6 +292,30 @@ def read_result(path: Path, code: int, argv: list[str]) -> dict[str, Any]:
     if result_exit_code(result) != code:
         raise subprocess.CalledProcessError(code or 1, argv)
     return cast(dict[str, Any], result)
+
+
+def ordinary_install(args: argparse.Namespace, install: Callable[..., dict[str, Any]]) -> dict[str, Any]:
+    from runtime_install_governance import ordinary_profile_route
+
+    options = {
+        "uv": args.uv, "base_python": args.base_python,
+        "wait_timeout": args.wait_timeout, "child_timeout": args.child_timeout,
+        "expected_source_identity": args.expected_source_identity, "frontend": args.frontend,
+        "recover_adopted_manager": args.recover_adopted_manager,
+    }
+    route = ordinary_profile_route(args.root, args.payload)
+    if route is None:
+        return install(args.root, args.plugin, payload=args.payload, **options)
+    from runtime_install_admission import install_ordinary_profile
+    from runtime_install_governance import InstallationRefused
+    import versioned_runtime_source as source
+
+    package_version = source.payload_package_version(args.plugin, "agent-worktrees")
+    frontend_source = source.read_source_identity(args.plugin, package_version, plugin="agent-worktrees")
+    if frontend_source is None or source.manifest_fields(frontend_source) != args.expected_source_identity:
+        raise InstallationRefused("Profile installation requires the exact attributed frontend source")
+    installation, policy = route
+    return install_ordinary_profile(installation=installation, policy=policy, **options)
 
 
 def adopt_broker(root: Path, slot: Path) -> None:
@@ -454,11 +522,20 @@ def _execute(args: argparse.Namespace) -> int:
                 or request.spec.project != str(args.root.resolve())
             ):
                 raise RuntimeError("Native installation changed after driver admission")
+        elif request.spec.backend == "source-recovery":
+            argv = request.spec.argv
+            if (
+                len(argv) != 3 or argv[0] != "install"
+                or not all(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid) for oid in argv[1:])
+                or args.action not in {"install", "update", "repair"}
+                or any(getattr(args, option, False) for option in ("remove_config", "check_removal", "remove_runtime"))
+            ):
+                raise RuntimeError("Execution owner (source-recovery) does not authorize this native Worktrees action")
         elif request.spec.backend not in {
             "manager", "engine", "engine-stage-update", "engine-reconcile-plugins",
             "engine-launch-update",
         }:
-            raise RuntimeError("Execution owner does not authorize native Worktrees installation")
+            raise RuntimeError(f"Execution owner does not authorize native Worktrees installation (backend={request.spec.backend!r})")
         owner.assert_owned()
         if not _selected_snapshot_current(args):
             print("::agent-worktrees-driver-reselect::", file=sys.stderr, flush=True)

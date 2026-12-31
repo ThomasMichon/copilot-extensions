@@ -1,0 +1,7 @@
+---
+description: 'Distinguish missing commands from repository access errors'
+alwaysApply: true
+---
+
+[owner: agent-worktrees] Command not found or "not recognized as an internal or external command"? Check inherited PATH and session launchers before assuming install failure; use `copilot-extensions-setup`, not manual PATH edits.
+Route GitHub CLI reads/writes via `agent-worktrees repos gh <owner/repo> -- ...` (avoid bare `gh` across multi-account hosts) and check `agent-worktrees repos account-for <owner/repo>` before writes; never switch global accounts. Distinguish missing grants from auth and malformed queries; back off on rate limits, retry once within limits.

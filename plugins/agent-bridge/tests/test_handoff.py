@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent_bridge.models import SessionStatus
-from agent_bridge.session_manager import SessionManager
+from agent_bridge.db import Database
+from agent_bridge.events import SseEvent
+from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 
-def _mock_agent_proc():
+def _mock_agent_proc() -> MagicMock:
     proc = MagicMock()
     proc.proc = MagicMock()
     proc.proc.pid = 12345
@@ -24,21 +28,23 @@ def _mock_agent_proc():
 
 
 @pytest.fixture
-def _patch_spawn():
+def _patch_spawn() -> Iterator[MagicMock]:
     with patch("agent_bridge.session_manager.spawn") as mock_spawn:
         mock_spawn.return_value = _mock_agent_proc()
         yield mock_spawn
 
 
 @pytest.fixture
-def _patch_acp(mock_acp_client):
+def _patch_acp(mock_acp_client: MagicMock) -> Iterator[MagicMock]:
     # Session Hosts are always on (dotfiles#1478): a local start now connects via
     # _connect_via_session_host, which can't stand up in a unit test. Stub it to
     # hand back the mock client + a stable acp id so the predecessor's initial
     # start lands IDLE. (The handoff successor uses the classic spawn/AcpClient
     # path, which _patch_spawn + this AcpClient patch still cover -- including the
     # failing-successor test that re-patches AcpClient.)
-    async def _fake_host_connect(self, target, **kwargs):
+    async def _fake_host_connect(
+        self: SessionManager, target: SpawnTarget, **kwargs: Any,
+    ) -> tuple[MagicMock, str]:
         return mock_acp_client, mock_acp_client.acp_session_id
 
     with patch("agent_bridge.session_manager.AcpClient") as mock_cls, \
@@ -49,7 +55,8 @@ def _patch_acp(mock_acp_client):
         yield mock_cls
 
 
-def _events(session, event_type):
+def _events(session: Session, event_type: str) -> list[SseEvent]:
+    assert session.event_log is not None
     return [
         e for e in session.event_log.get_events() if e.event == event_type
     ]
@@ -60,8 +67,9 @@ class TestHandoffPrimitive:
 
     @pytest.mark.asyncio
     async def test_handoff_uses_external_seed_verbatim(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
-        mock_acp_client,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
+        mock_acp_client: MagicMock,
     ) -> None:
         mock_acp_client.send_prompt = AsyncMock(return_value={
             "response_text": "ok",
@@ -93,8 +101,9 @@ class TestHandoffPrimitive:
 
     @pytest.mark.asyncio
     async def test_handoff_spawns_seeded_successor(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
-        mock_acp_client,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
+        mock_acp_client: MagicMock,
     ) -> None:
         mock_acp_client.send_prompt = AsyncMock(return_value={
             "response_text": "## Objective\nShip the thing\n## Next steps\nDo X",
@@ -131,8 +140,9 @@ class TestHandoffPrimitive:
 
     @pytest.mark.asyncio
     async def test_handoff_without_external_seed_still_self_authors_brief(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
-        mock_acp_client,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
+        mock_acp_client: MagicMock,
     ) -> None:
         mock_acp_client.send_prompt = AsyncMock(side_effect=[
             {
@@ -159,20 +169,23 @@ class TestHandoffPrimitive:
 
     @pytest.mark.asyncio
     async def test_handoff_persists_two_way_link(
-        self, session_manager, tmp_db, spawn_target, _patch_spawn, _patch_acp,
+        self, session_manager: SessionManager, tmp_db: Database, spawn_target: SpawnTarget,
+        _patch_spawn: MagicMock, _patch_acp: MagicMock,
     ) -> None:
         pred = await session_manager.start_session(spawn_target, caller_id="wt-2")
         succ = await session_manager.handoff_session(pred.session_id)
 
         pred_row = tmp_db.get_session(pred.session_id)
         succ_row = tmp_db.get_session(succ.session_id)
+        assert pred_row is not None and succ_row is not None
         assert pred_row["successor_id"] == succ.session_id
         assert pred_row["handoff_at"] is not None
         assert succ_row["predecessor_id"] == pred.session_id
 
     @pytest.mark.asyncio
     async def test_predecessor_retired_after_handoff(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         pred = await session_manager.start_session(spawn_target, caller_id="wt-3")
         await session_manager.handoff_session(pred.session_id)
@@ -180,8 +193,9 @@ class TestHandoffPrimitive:
 
     @pytest.mark.asyncio
     async def test_handoff_synthesizes_brief_when_child_silent(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
-        mock_acp_client,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
+        mock_acp_client: MagicMock,
     ) -> None:
         # Child returns an empty reply -> fallback synthesized brief is used.
         mock_acp_client.send_prompt = AsyncMock(return_value={
@@ -197,14 +211,17 @@ class TestHandoffPrimitive:
 
     @pytest.mark.asyncio
     async def test_failed_successor_spawn_retains_predecessor(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         pred = await session_manager.start_session(spawn_target, caller_id="wt-5")
         # Now make the successor's start FAIL. Session Hosts are always on
         # (dotfiles#1478), so a local successor starts via
         # _connect_via_session_host -- override the fixture's succeeding stub with
         # one that raises, so only the successor's start fails.
-        async def _failing_host_connect(self, target, **kwargs):
+        async def _failing_host_connect(
+            self: SessionManager, target: SpawnTarget, **kwargs: Any,
+        ) -> None:
             raise RuntimeError("boom")
 
         with patch.object(
@@ -219,7 +236,7 @@ class TestHandoffPrimitive:
 
     @pytest.mark.asyncio
     async def test_handoff_refused_for_command_agent(
-        self, session_manager, _patch_spawn, _patch_acp,
+        self, session_manager: SessionManager, _patch_spawn: MagicMock, _patch_acp: MagicMock,
     ) -> None:
         target = SpawnTarget(
             type="command",
@@ -234,7 +251,8 @@ class TestHandoffPrimitive:
 
     @pytest.mark.asyncio
     async def test_handoff_refused_mid_turn(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         pred = await session_manager.start_session(spawn_target, caller_id="wt-6")
         pred.status = SessionStatus.RUNNING
@@ -248,15 +266,16 @@ class TestHandoffGroundLayerLineage:
     and seeds the ACP successor with its role + the worktree history digest."""
 
     @staticmethod
-    def _local_wt_target(cwd: str) -> SpawnTarget:
+    def _local_wt_target(cwd: str | None) -> SpawnTarget:
         # A local target carrying a ground-layer worktree id activates the
         # Phase 4 writes (the default fixture has no worktree_id, so it doesn't).
         return SpawnTarget(type="local", cwd=cwd, worktree_id="wt-gl")
 
     @pytest.mark.asyncio
     async def test_handoff_writes_ground_layer_and_seeds_role(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
-        mock_acp_client,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
+        mock_acp_client: MagicMock,
     ) -> None:
         mock_acp_client.send_prompt = AsyncMock(return_value={
             "response_text": "## Objective\nShip it", "stop_reason": "end_turn",
@@ -302,7 +321,8 @@ class TestHandoffGroundLayerLineage:
 
     @pytest.mark.asyncio
     async def test_no_ground_layer_write_without_worktree_id(
-        self, session_manager, spawn_target, _patch_spawn, _patch_acp,
+        self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         # The default fixture target has no worktree_id -> no ground-layer write.
         with patch("agent_bridge.worktree_lineage.link_succession") as m_link, \

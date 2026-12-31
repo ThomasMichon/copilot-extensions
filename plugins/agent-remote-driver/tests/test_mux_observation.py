@@ -417,3 +417,47 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     )
     assert result.returncode == 3, result.stderr
     assert json.loads(result.stdout)["status"] == "unknown"
+
+
+def test_stale_rendezvous_port_reports_absent_when_complete_inventory_excludes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dead PSMux servers leave stale .port/.key/.pid files behind; a refused
+    connection plus complete live-server coverage must report absent, never
+    leave the dead registration looking live or stuck unknown."""
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        dead_port = unused.getsockname()[1]
+    (tmp_path / "wt-dead.port").write_text(str(dead_port), encoding="ascii")
+    (tmp_path / "wt-dead.key").write_text("stalekey1234567890", encoding="ascii")
+    (tmp_path / "wt-dead.pid").write_text("999999:123456789", encoding="ascii")
+
+    # Complete inventory shows only __warm__ alive -> wt-dead is provably absent.
+    monkeypatch.setattr(
+        mux_inventory, "observe_registrations",
+        lambda **kw: {"__warm__": ("__warm__", 0)},
+    )
+    observed = mux.observe_psmux("wt-dead", data_dir=tmp_path)
+    assert observed.status == "absent"
+    # Read-only invariant: stale files are never deleted by observation.
+    assert (tmp_path / "wt-dead.port").exists()
+
+    # Pinned observation never runs a host census; refused port stays unknown.
+    pinned = mux.observe_psmux(
+        "wt-dead", data_dir=tmp_path, namespace="", expected_incarnation="$7:100",
+    )
+    assert (pinned.status, pinned.reason) == ("unknown", "native-query-unavailable")
+
+    # Incomplete coverage fails closed to unknown.
+    def incomplete(**kwargs: object) -> dict[str, tuple[str, int]]:
+        raise ObservationUnavailable("server census unavailable")
+
+    monkeypatch.setattr(mux_inventory, "observe_registrations", incomplete)
+    assert mux.observe_psmux("wt-dead", data_dir=tmp_path).status == "unknown"
+
+    # Inventory still listing wt-dead (e.g. restarted on a new port) stays unknown.
+    monkeypatch.setattr(
+        mux_inventory, "observe_registrations",
+        lambda **kw: {"wt-dead": ("wt-dead", 0)},
+    )
+    assert mux.observe_psmux("wt-dead", data_dir=tmp_path).status == "unknown"

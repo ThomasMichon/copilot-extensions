@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar, cast
 
 from mcp.server.mcpserver import Context
 
 from .client_task_recovery import RecoveryOperation, WakeOutbox, strict_reset_request
 from .coordinator_task_recovery import ReconcileWakeBody, RecoveryBody
 from .events import EventBus
-from .queue import TaskError, TaskQueue
+from .queue import TaskQueue
+from .queue_records import TaskError
+
+_Tool = TypeVar("_Tool", bound=Callable[..., Any])
 
 
 def register_task_recovery_tools(
@@ -19,32 +22,40 @@ def register_task_recovery_tools(
     bus: EventBus,
     *,
     control_error: Callable[[Context], dict[str, object] | None],
-    legacy_reset: Callable[..., dict],
+    legacy_reset: Callable[..., dict[str, Any]],
 ) -> None:
     """Keep control authorization separate from ordinary MCP read authority."""
+
+    def tool(name: str) -> Callable[[_Tool], _Tool]:
+        return cast("Callable[[_Tool], _Tool]", mcp.tool(name=name))
 
     def authorize(ctx: Context) -> dict[str, object] | None:
         error = control_error(ctx)
         if error is None:
             return None
-        unavailable = error["reason"] == "control_authority_not_configured"
+        reason = error["reason"]
+        temporary = reason == "control_authority_temporarily_unavailable"
+        unavailable = temporary or reason == "control_authority_not_configured"
         return {
             "code": "task_recovery_unavailable" if unavailable else "task_recovery_forbidden",
             "operation": "task_recovery",
-            "reason": error["reason"],
-            "message": "task recovery requires configured control authority",
-            "retryable": False,
+            "reason": reason,
+            "message": (
+                "control authority temporarily unavailable; retry task recovery"
+                if temporary else "task recovery requires configured control authority"
+            ),
+            "retryable": temporary,
         }
 
-    @mcp.tool(name="dispatch_task_diagnostics")
-    def task_diagnostics(task_id: str) -> dict:
+    @tool(name="dispatch_task_diagnostics")
+    def task_diagnostics(task_id: str) -> dict[str, Any]:
         """Read redacted task recovery evidence without repair or optional activation."""
         try:
             return queue.task_diagnostics(task_id)
         except TaskError as exc:
             return {"error": str(exc)}
 
-    @mcp.tool(name="dispatch_recover_task")
+    @tool(name="dispatch_recover_task")
     def recover_task(
         ctx: Context,
         task_id: str,
@@ -53,7 +64,7 @@ def register_task_recovery_tools(
         request_id: str,
         actor: str,
         reason: str,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Apply one explicit fenced action with coordinator control authority."""
         error = authorize(ctx)
         if error is not None:
@@ -72,7 +83,7 @@ def register_task_recovery_tools(
             bus.publish({"type": "task.recovered", **result})
         return result
 
-    @mcp.tool(name="dispatch_detach_agent")
+    @tool(name="dispatch_detach_agent")
     def detach_agent(
         ctx: Context,
         task_id: str,
@@ -80,7 +91,7 @@ def register_task_recovery_tools(
         request_id: str,
         actor: str,
         reason: str,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Detach an exact agent assignment safely, without target unpinning or stopping."""
         return recover_task(
             ctx,
@@ -92,7 +103,7 @@ def register_task_recovery_tools(
             reason,
         )
 
-    @mcp.tool(name="dispatch_reset")
+    @tool(name="dispatch_reset")
     def reset(
         ctx: Context,
         task_id: str,
@@ -102,7 +113,7 @@ def register_task_recovery_tools(
         expected_revision: str | None = None,
         request_id: str | None = None,
         actor: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Keep Proposed reset default; Queued and explicit strict resets need all fields."""
         request = strict_reset_request(
             to=to,
@@ -117,7 +128,7 @@ def register_task_recovery_tools(
         operation, fields = request
         return recover_task(ctx, task_id, operation=operation, **fields)
 
-    @mcp.tool(name="dispatch_reconcile_wake")
+    @tool(name="dispatch_reconcile_wake")
     def reconcile_wake(
         ctx: Context,
         task_id: str,
@@ -126,7 +137,7 @@ def register_task_recovery_tools(
         expected_revision: str,
         actor: str,
         reason: str,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Observe original send custody through its owner; never accept caller outcomes."""
         error = authorize(ctx)
         if error is not None:

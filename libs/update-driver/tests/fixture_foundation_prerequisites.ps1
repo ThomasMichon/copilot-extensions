@@ -11,7 +11,7 @@ function Ensure-Uv {
 
 function New-SignedVenv {
     param([string]$VenvDir, [string]$VenvPython, [string]$PythonVersion, [version]$MinimumSignedBaseVersion, [string]$UvCommand, [switch]$WithoutPip)
-    if ($PythonVersion -ne '3.11' -or $MinimumSignedBaseVersion -ne [version]'3.11') {
+    if ($PythonVersion -ne '3.12' -or $MinimumSignedBaseVersion -ne [version]'3.11') {
         throw 'Foundation lost its bootstrap interpreter floor.'
     }
     if (-not $WithoutPip) { throw 'UV-owned foundation must not seed pip.' }

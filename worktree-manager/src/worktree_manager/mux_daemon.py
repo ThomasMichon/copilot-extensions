@@ -22,11 +22,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from agent_procutil import no_window_kwargs
+from agent_remote_driver.worktree_mux_request import KIND as HOST_CREATE_KIND
 from work_coalescing_singleton import CoalescingServer
 from zdd import routing
 from zdd.diagnostics import process_start_time
 
-from . import mux_daemon_cutover, mux_daemon_live, mux_daemon_process, mux_discovery
+from . import mux_daemon_cutover, mux_daemon_live, mux_daemon_process, mux_discovery, mux_footprint_handoff, mux_host_creation
 from .mux_child_process import run as run_mux_child
 from .mux_attached_clients import AttachedClientObserver
 from .mux_mapping_registry import (
@@ -176,8 +177,9 @@ def publish_live_observation(
     ensure_monitor: bool = True,
     request_deadline_s: float = mux_daemon_live.LIVE_REQUEST_DEADLINE_S,
     boot_wait_s: float = mux_daemon_live.LIVE_BOOT_WAIT_S,
+    status_monitor_lock: Callable[[], Path | None] | None = None,
 ) -> dict[str, Any]:
-    lock = _status_monitor_lock_path()
+    lock = (status_monitor_lock or _status_monitor_lock_path)()
     if lock is None:
         return _monitor_unavailable()
     return mux_live_with_boot(
@@ -229,12 +231,15 @@ def remove_managed_mapping(
 
 
 def _republish_live_mappings(
-    registry: MuxMappingRegistry,
-    *,
-    ensure_monitor: bool,
+    registry: MuxMappingRegistry, *, ensure_monitor: bool,
+    status_monitor_lock: Callable[[], Path | None] | None = None,
+    republisher: mux_daemon_live.LiveMappingRepublisher | None = None,
 ) -> bool:
-    return mux_daemon_live.republish_live_mappings(
-        registry, ensure_monitor=ensure_monitor, publish=publish_live_observation,
+    extra: dict[str, Any] = {} if status_monitor_lock is None else {"status_monitor_lock": status_monitor_lock}
+    runner = republisher.republish if republisher is not None else mux_daemon_live.republish_live_mappings
+    return runner(
+        registry, ensure_monitor=ensure_monitor,
+        publish=lambda entry, **kwargs: publish_live_observation(entry, **kwargs, **extra),
     )
 
 
@@ -361,17 +366,10 @@ def build_compute(
     handler_tracker: "_ActiveHandlerTracker | None" = None,
     runtime: "MuxDaemonRuntime | None" = None,
 ) -> Callable[[str, dict[str, Any]], dict[str, Any]]:
-    """Wrap the registry lookup + apply into a ``CoalescingServer``-shaped
-    ``compute(kind, payload)`` callback, rejecting any request whose
-    ``kind`` is not :data:`KIND`.
+    """Dispatch the authenticated mux resident's requests.
 
-    ``handler_tracker``, when given, is entered immediately before
-    ``apply_status_options`` and exited right after -- see
-    :class:`_ActiveHandlerTracker`'s own docstring for why shutdown needs
-    this (Copilot review finding).
-
-    Callers MUST derive their coalescing ``key`` via :func:`status_push_key`
-    -- see that function's own docstring for why (Copilot review finding).
+    Track status application through shutdown. Status callers must derive
+    their coalescing key via :func:`status_push_key`.
 
     Giving distinct renders distinct coalescing keys (per
     :func:`status_push_key`) closes one race but opens another (Copilot
@@ -425,6 +423,10 @@ def build_compute(
             if runtime is None or not runtime.accepting_requests():
                 return {"available": False, "reason": "draining"}
             return runtime.picker_sessions.acquire(payload)
+        if kind == HOST_CREATE_KIND:
+            if runtime is None or runtime.passive or not runtime.accepting_requests():
+                return {"contract": kind, "status": "rejected"}
+            return mux_host_creation.create(payload)
         if kind != KIND:
             if kind == mux_discovery.KIND:
                 from .mux_mapping_recovery import handle_discovery
@@ -568,6 +570,7 @@ class MuxDaemonRuntime:
         listen_port: int | None = None,
     ) -> None:
         self.server: CoalescingServer | None = None
+        self._started_at_wall: float = mux_daemon_cutover.current_process_start_wall()
         self._lifecycle_lock = threading.RLock()
         self._handler_lifetime: MuxHandlerLifetime | None = None
         self.registry = MuxMappingRegistry(registry_path_)
@@ -713,6 +716,7 @@ class MuxDaemonRuntime:
             "pid": os.getpid(),
             "process_start_time": process_start_time(os.getpid()),
             "active": not self.passive and self.accepting_requests(),
+            "windows_worktree_mux_create": HOST_CREATE_KIND if mux_host_creation.supported() else None,
             "attached_clients": attached_clients,
             "busy": active_handlers > 0 or self.picker_sessions.busy,
             "restart_recovery": self.restart_notifications.status,
@@ -758,15 +762,16 @@ class MuxDaemonRuntime:
         self.shutdown_requested = True
         return {"shutdown": True}
 
-    def sync_self_retire(self) -> None:
+    def sync_self_retire(self, *, resident: bool = False) -> None:
+        mux_footprint_handoff.sync(self, resident=resident)  # legacy <-> new footprint (#15681)
         if self._self_retire_generation is None:
             generation = mux_daemon_cutover.active_generation_for_pid(os.getpid(), root=self.root)
             if generation is not None:
                 self._self_retire_generation = generation
-        if self._self_retire_generation is None:
-            return
         superseded = mux_daemon_cutover.is_superseded(
-            self.root, os.getpid(), self._self_retire_generation
+            self.root, os.getpid(), self._self_retire_generation,
+            my_version=route_version(),
+            started_at=getattr(self, "_started_at_wall", None),
         )
         if superseded:
             self._self_retire_confirms += 1
@@ -859,6 +864,9 @@ def run_daemon_foreground(
         iterations = 0
         published_monitor_generation: str | None = None
         last_live_republish_at: float | None = None
+        monitor_lock = mux_daemon_live.StatusMonitorLockCache(_status_monitor_lock_path)
+        republisher = mux_daemon_live.LiveMappingRepublisher(verify_interval_s=backstop_interval_s)
+        lock_refresher = mux_daemon_process.LockRefresher(lock, write_lock_data)
         try:
             while True:
                 if lease is None:
@@ -902,8 +910,8 @@ def run_daemon_foreground(
                                 # Evidence/configuration I/O never holds routing authority.
                                 runtime.activate_restart_recovery()
                 if lease is not None:
-                    write_lock_data(lock, runtime.lock_extra())
-                runtime.sync_self_retire()
+                    lock_refresher.refresh(runtime.lock_extra())
+                runtime.sync_self_retire(resident=lease is not None)
                 if lease is not None:
                     runtime.picker_sessions.pump()
                 if lease is not None and runtime.republish_enabled:
@@ -915,27 +923,25 @@ def run_daemon_foreground(
                                 runtime.recovery_observer.observe(runtime.registry)
                 else:
                     runtime.restart_notifications.pause()
-                status_monitor_lock = _status_monitor_lock_path()
+                status_monitor_lock = monitor_lock()
                 status_monitor_data = (
                     mux_daemon_live.read_lock_data(status_monitor_lock)
-                    if status_monitor_lock is not None
-                    else None
+                    if status_monitor_lock is not None else None
                 )
                 status_monitor_generation = _status_monitor_generation(status_monitor_data)
                 now = time.monotonic()  # immune to clock steps; diffed only against itself
                 if (
                     lease is not None and runtime.republish_enabled
-                    and
-                    live_mapping_republish_due(
+                    and live_mapping_republish_due(
                         status_monitor_generation, published_monitor_generation,
                         last_live_republish_at, now, backstop_interval_s,
                     )
-                    and runtime.registry.has_any_live()
+                    and republisher.has_pending_work(runtime.registry)
                 ):
                     with runtime.loop_mutation():
                         republished = runtime.republish_enabled and _republish_live_mappings(
-                            runtime.registry,
-                            ensure_monitor=False,
+                            runtime.registry, ensure_monitor=False,
+                            status_monitor_lock=monitor_lock, republisher=republisher,
                         )
                     if republished:
                         last_live_republish_at = now
@@ -944,7 +950,7 @@ def run_daemon_foreground(
                     break
                 if lease is None and runtime._self_retire_generation is not None:
                     pass  # Selection, not elapsed idle time, owns this wait.
-                elif runtime.has_active_demand():
+                elif runtime.has_active_demand() or republisher.has_pending_tombstones:
                     idle_since = None
                 elif idle_since is None:
                     idle_since = time.time()

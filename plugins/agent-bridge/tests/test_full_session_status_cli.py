@@ -152,3 +152,45 @@ def test_compact_session_status_cli_stays_unchanged(monkeypatch: Any, capsys: An
     assert json.loads(capsys.readouterr().out) == client.get_session_status.return_value
     client.get_session_status.assert_called_once_with("bridge-a", caller_id="reader")
     client.get_session.assert_not_called()
+
+
+def test_session_status_exposes_client_running_stopping_and_resume_queued() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from agent_bridge.routes.sessions import get_session_status
+
+    session = Session("bridge-a", "example", SpawnTarget(
+        type="local", cwd="/example/worktree", project="example", worktree_id="worktree-a",
+    ))
+    session.status = SessionStatus.IDLE
+    session.event_log = EventLog()
+    session.client = None
+
+    fake_db = Mock(
+        get_max_event_id=Mock(return_value=0),
+        get_cursor=Mock(return_value=0),
+        get_session=Mock(return_value=None),
+        execute_read=Mock(return_value=[]),
+    )
+    fake_mgr = SimpleNamespace(get_session=lambda sid: session if sid == "bridge-a" else None, db=fake_db)
+    from typing import cast
+    fake_req: Any = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_manager=fake_mgr)))
+
+    no_client_status = asyncio.run(get_session_status("bridge-a", cast(Any, fake_req)))
+    assert no_client_status["status"] == "idle"
+    assert no_client_status["liveness"] is None
+    assert no_client_status["client_running"] is False
+    assert no_client_status["stopping"] is False
+    assert no_client_status["resume_queued"] is False
+    assert no_client_status["inspection"]["layers"]["session_host"]["state"] == "unsupported"
+    assert no_client_status["inspection"]["layers"]["copilot_child"]["state"] == "unknown"
+    assert _session_info(session).client_running is False
+
+    session.client = Mock(is_running=True, has_active_background_tasks=False, pid=12345, pending_ask_user=Mock(return_value=[]))
+    setattr(session, "stopping", True)
+    setattr(session, "resume_queued", True)
+    stopping_status = asyncio.run(get_session_status("bridge-a", cast(Any, fake_req)))
+    assert stopping_status["client_running"] is True
+    assert stopping_status["stopping"] is True
+    assert stopping_status["resume_queued"] is True
+    assert _session_info(session).client_running is True

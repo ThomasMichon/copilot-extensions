@@ -13,6 +13,7 @@ from typing import Any, cast
 import httpx
 from .client_cleanup_recovery import CleanupRecoveryClientMixin
 from .client_completion_review import CompletionReviewMixin
+from .client_control import ControlTokenSource, LazyControlTokenMixin
 from .client_categories import CategoryClientMixin
 from .client_errors import DispatchError as DispatchError, DispatchUpgradeRequired as DispatchUpgradeRequired
 from .client_events import EventStreamClientMixin
@@ -21,9 +22,11 @@ from .client_handoff_claim import HandoffClaimClientMixin
 from .client_pool_placement import PoolPlacementClientMixin
 from .client_pool_decline import PoolDeclineClientMixin
 from .client_pool_startup import PoolStartupClientMixin
+from .client_pool_starvation import PoolStarvationClientMixin
 from .client_registrations import RegistrationClientMixin
 from .client_relevance import RelevanceClientMixin
 from .client_relevance_closeout import RelevanceCloseoutClientMixin
+from .client_relevance_finalize_first import RelevanceFinalizeFirstClientMixin
 from .client_schedules import ScheduleClientMixin
 from .client_spawn_reservations import SpawnReservationClientMixin
 from .client_spawn_terminal import SpawnTerminalClientMixin
@@ -36,7 +39,7 @@ from .client_verification import VerificationClientMixin
 from .client_worktree_status import WorktreeStatusClientMixin
 
 
-class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, RelevanceClientMixin, PoolDeclineClientMixin, PoolStartupClientMixin, PoolPlacementClientMixin, TaskRecoveryClientMixin, CleanupRecoveryClientMixin, CategoryClientMixin, ScheduleClientMixin, RegistrationClientMixin, WorktreeStatusClientMixin, CompletionReviewMixin, SuspendClientMixin, VerificationClientMixin, ClearExcludeClientMixin, SpawnTerminalClientMixin, SpawnReservationClientMixin, EventStreamClientMixin, SteeringClientMixin, StandingClientMixin):
+class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, RelevanceFinalizeFirstClientMixin, RelevanceClientMixin, PoolDeclineClientMixin, PoolStartupClientMixin, PoolPlacementClientMixin, PoolStarvationClientMixin, TaskRecoveryClientMixin, CleanupRecoveryClientMixin, CategoryClientMixin, ScheduleClientMixin, RegistrationClientMixin, WorktreeStatusClientMixin, CompletionReviewMixin, SuspendClientMixin, VerificationClientMixin, ClearExcludeClientMixin, SpawnTerminalClientMixin, SpawnReservationClientMixin, EventStreamClientMixin, SteeringClientMixin, StandingClientMixin, LazyControlTokenMixin):  # type: ignore[misc]
     """A synchronous client for one coordinator base URL."""
 
     def __init__(
@@ -44,7 +47,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
         base_url: str,
         *,
         token: str | None = None,
-        control_token: str | None = None,
+        control_token: ControlTokenSource = None,
         task_token: str | None = None,
         timeout: float = 10.0,
         transport: httpx.BaseTransport | None = None,
@@ -54,7 +57,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
             base_url, token=token, control_token=control_token, task_token=task_token,
             timeout=timeout, transport=transport, tunnel=tunnel,
         )
-        self._control_token = control_token
+        self._init_control_token(control_token)  # resolved on first control call
         # An optional owned resource (e.g. an SSH failover port-forward) closed
         # together with the HTTP client, so the transport lives exactly as long
         # as the client that rides it.
@@ -94,12 +97,6 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
                 pass
             raise DispatchError(resp.status_code, detail)
         return resp.json()
-
-    def _control_headers(self) -> dict[str, str]:
-        if not self._control_token:
-            return {}
-        scheme = "Bear" + "er "
-        return {"Authorization": scheme + self._control_token}
 
     # -- reads ---------------------------------------------------------------
 
@@ -423,14 +420,26 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
         reason: str,
         actor: str,
         expected_status: str | None = None,
+        expected_generation: int | None = None,
+        expected_reservation_key: str | None = None,
+        preserve_existing: bool = False,
     ) -> dict[str, Any]:
         """Set the Phase 1 durable, operator-owned hold -- the "Pause" primitive
         (:meth:`agent_dispatch.queue.TaskQueue.set_hold`)."""
+        if expected_generation is not None or expected_reservation_key is not None or preserve_existing:
+            # A legacy coordinator would silently drop the fences and overwrite the hold.
+            if self.health().get("fenced_hold") != 1:
+                raise DispatchUpgradeRequired("coordinator lacks fenced set_hold")
+        payload: dict[str, Any] = {"reason": reason, "actor": actor, "expected_status": expected_status}
+        # Optional fences are sent only when set, so ordinary callers keep the original payload.
+        if expected_generation is not None:
+            payload["expected_generation"] = expected_generation
+        if expected_reservation_key is not None:
+            payload["expected_reservation_key"] = expected_reservation_key
+        if preserve_existing:
+            payload["preserve_existing"] = True
         return cast(dict[str, Any], self._unwrap(
-            self._http.post(
-                f"/tasks/{task_id}/hold",
-                json={"reason": reason, "actor": actor, "expected_status": expected_status},
-            )
+            self._http.post(f"/tasks/{task_id}/hold", json=payload)
         ))
 
     def clear_hold(
@@ -727,80 +736,6 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
             )
         ))
 
-    def record_routing_assignment(self, key: str, assignment: dict[str, Any]) -> dict[str, Any]:
-        """Attach one immutable routing decision to a spawn reservation."""
-        return cast(dict[str, Any], self._unwrap(
-            self._http.post(
-                f"/spawn-reservations/{key}/routing-assignment",
-                json=assignment,
-            )
-        ))
-
-    def transition_routing_assignment(
-        self,
-        assignment_id: str,
-        *,
-        event_type: str,
-        actor_role: str,
-        terminal_disposition: str | None = None,
-        reason_code: str | None = None,
-        worker_session_ref: str | None = None,
-    ) -> dict[str, Any]:
-        return cast(dict[str, Any], self._unwrap(
-            self._http.post(
-                f"/routing-assignments/{assignment_id}/transition",
-                json={
-                    "event_type": event_type,
-                    "actor_role": actor_role,
-                    "terminal_disposition": terminal_disposition,
-                    "reason_code": reason_code,
-                    "worker_session_ref": worker_session_ref,
-                },
-            )
-        ))
-
-    def record_routing_billing_ref(
-        self,
-        assignment_id: str,
-        *,
-        event_id: str,
-        provider: str,
-        provider_billing_event_ref: str,
-        actor_role: str,
-        occurred_at: float | None = None,
-    ) -> dict[str, Any]:
-        return cast(dict[str, Any], self._unwrap(
-            self._http.post(
-                f"/routing-assignments/{assignment_id}/billing-ref",
-                json={
-                    "event_id": event_id,
-                    "provider": provider,
-                    "provider_billing_event_ref": provider_billing_event_ref,
-                    "actor_role": actor_role,
-                    "occurred_at": occurred_at,
-                },
-            )
-        ))
-
-    def routing_assignment(self, assignment_id: str) -> dict[str, Any]:
-        return cast(dict[str, Any], self._unwrap(self._http.get(f"/routing-assignments/{assignment_id}")))
-
-    def routing_assignments(
-        self,
-        *,
-        task_id: str | None = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"limit": limit}
-        if task_id is not None:
-            params["task_id"] = task_id
-        return cast(list[dict[str, Any]], self._unwrap(self._http.get("/routing-assignments", params=params)))
-
-    def routing_assignment_events(self, assignment_id: str) -> list[dict[str, Any]]:
-        return cast(list[dict[str, Any]], self._unwrap(
-            self._http.get(f"/routing-assignments/{assignment_id}/events")
-        ))
-
     def request_spawn_release(
         self, key: str, *, detail: str | None = None,
         disposition: str = "failed", session_handle: str | None = None,
@@ -842,6 +777,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
     def record_cold(
         self, key: str, *, release_exclusive: bool = False,
         startup_revision: int | None = None, cooling_token: str | None = None,
+        require_suspended: bool = False,
     ) -> dict[str, Any]:
         return cast(dict[str, Any], self._unwrap(
             self._http.post(
@@ -850,6 +786,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
                     "release_exclusive": release_exclusive,
                     **({"startup_revision": startup_revision} if startup_revision is not None else {}),
                     **({"cooling_token": cooling_token} if cooling_token is not None else {}),
+                    **({"require_suspended": True} if require_suspended else {}),
                 },
             )
         ))

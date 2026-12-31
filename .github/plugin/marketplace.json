@@ -17,7 +17,7 @@
     },
     {
       "name": "agent-pull-requests",
-      "description": "Cross-repository pull-request CLI for API-driven status/create/merge/wait flows, addressed directly by owner/repo with no local checkout required. Deployed as a self-contained versioned runtime via the shared vendored installer engine, with a real agent-pull-requests binstub; initially mediated through agent-worktrees account resolution.",
+      "description": "Canonical author-side and cross-repository pull-request CLI (`agent-pull-requests <verb>` / `<repo> pull-requests <verb>`) for worktree and checkout-free create/push/update/status/wait/merge flows across GitHub, Gitea, and Azure DevOps.",
       "version": "0.1.0-dev5",
       "source": "plugins/agent-pull-requests",
       "defaultEnabled": false
@@ -67,7 +67,7 @@
     },
     {
       "name": "context-handoff",
-      "description": "Context window monitoring and session handoff - a session-start continuity kernel plus a Copilot CLI extension that tracks token utilization, stores handoffs as worktree-pinned agent-dispatch tasks when available or one-time worktree-state files otherwise, and always makes a manual continuation available; soft/hard usage warnings fire under the default manual-only mode too, but the force tier's automatic trigger and live pending-handoff pickup signaling are opt-in (mode: auto) and never perform process management",
+      "description": "Native-first continuity rules and a Copilot CLI extension for context pressure, handoff storage and manual continuation. Automatic triggering and live pickup signaling require auto mode.",
       "version": "0.1.1-dev48",
       "source": "plugins/context-handoff"
     },
@@ -85,7 +85,7 @@
     },
     {
       "name": "customizing-copilot",
-      "description": "Customize, diagnose, and extend the Copilot CLI - authoring skills, defining sub-agents, registering MCP servers, installing plugins, building an agent control-harness, reviewing customizations, diagnosing startup hangs, hoisting plugin agents around a delegation limitation, componentizing oversized modules, orchestrating multi-file componentization campaigns, authoring <repo>-harness plugins, and setting up an instruction-projection sync worker - with the per-skill folder conventions and Agent Skills best practices; ships twelve focused skills",
+      "description": "Customize, diagnose, and extend the Copilot CLI - authoring skills, defining sub-agents, registering MCP servers, installing plugins, building an agent control-harness, reviewing customizations, diagnosing startup hangs, hoisting plugin agents around a delegation limitation, componentizing oversized modules, orchestrating multi-file componentization campaigns, authoring <repo>-harness plugins, and A/B-evaluating guidance changes - with the per-skill folder conventions and Agent Skills best practices; ships fourteen focused skills",
       "version": "0.1.0-dev97",
       "source": "plugins/customizing-copilot"
     },
@@ -146,13 +146,13 @@
     },
     {
       "name": "budget-guidance",
-      "description": "Provider-neutral current usage-budget posture with strict static readings, deterministic field-level source resolution, sustainable-rate arithmetic, and shared human and machine-readable status.",
+      "description": "Read monthly quota and usage from the requesting Copilot session on demand.",
       "version": "0.1.0-dev16",
       "source": "plugins/budget-guidance"
     },
     {
       "name": "agent-conduct-guidance",
-      "description": "Independent ambient conduct modules and scoped task-time procedures: useful autonomy and operator pre-clearance, decision-scoped operator questions, maintenance standby, consented elevation, multi-agent authority and custody, headless process hygiene, scratch-space hygiene and secret-pattern masking avoidance. Optional assignment prompt/contract authoring and inert model configuration impose no delegation strategy.",
+      "description": "Independent ambient conduct modules and scoped task-time procedures: useful autonomy and operator pre-clearance, decision-scoped operator questions, maintenance standby, consented elevation, multi-agent authority and custody, headless process hygiene, scratch-space hygiene, secret-pattern masking avoidance and skeptical blocker review. Optional assignment prompt/contract authoring imposes no delegation strategy.",
       "version": "0.1.0-dev1",
       "source": "plugins/agent-conduct-guidance"
     },

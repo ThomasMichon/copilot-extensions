@@ -1,9 +1,11 @@
 """Contained Source preparation controls; no backend, environment or application runs."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -13,11 +15,13 @@ import zipfile
 
 from packaging.markers import default_environment
 from packaging.tags import sys_tags
+from packaging.utils import canonicalize_name
 import pytest
 
 import local_install_closed_wheels as closed
 import local_install_profile as profiles
 import local_install_source as source
+from installer_wheel_inputs import inspect_archive
 from wheel_input_fixture import wheel_bytes as _wheel_bytes
 
 wheel_bytes = cast(Callable[..., bytes], _wheel_bytes)
@@ -144,6 +148,472 @@ def test_closed_wheels_preserve_development_source_and_real_application_lock(
         profiles.engine._package_roots(selected.payload)
     with pytest.raises(ValueError, match="already exists"):
         closed.prepare(**application)
+
+
+def test_snapshot_retains_one_inspected_wheel_scope_through_real_lock(
+    application: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_inputs = profiles.source_inputs.project_inputs
+    original_lock = profiles._lock_application
+    entered = 0
+    active = 0
+
+    @contextmanager
+    def project_inputs(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        nonlocal entered, active
+        entered += 1
+        with original_inputs(*args, **kwargs) as selected:
+            active += 1
+            try:
+                yield selected
+            finally:
+                active -= 1
+
+    def lock(*args: Any, **kwargs: Any) -> None:
+        assert active == 1, "application emission must retain its inspected wheel custody"
+        original_lock(*args, **kwargs)
+
+    monkeypatch.setattr(profiles.source_inputs, "project_inputs", project_inputs)
+    monkeypatch.setattr(profiles, "_lock_application", lock)
+    prepared = closed.prepare(**application)
+    assert entered == 1 and active == 0
+    selected = profiles.source_inputs.select_project(prepared, "demo-app")
+    assert (prepared / selected.project["application"] / "uv.lock").is_file()
+
+
+def test_closed_source_reaches_final_snapshot_without_another_copy(
+    application: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = source._source_projects
+    sources: list[tuple[int, int]] = []
+
+    def selected_source(directory: Path, *args: Any, **kwargs: Any) -> Any:
+        result = original(directory, *args, **kwargs)
+        identity = (directory / "app/src/demo_app/__init__.py").stat()
+        sources.append((identity.st_dev, identity.st_ino))
+        return result
+
+    monkeypatch.setattr(source, "_source_projects", selected_source)
+    prepared = closed.prepare(**application)
+    identity = (prepared / "source/app/src/demo_app/__init__.py").stat()
+    assert sources == [(identity.st_dev, identity.st_ino)]
+    selected = profiles.source_inputs.select_project(prepared, "demo-app")
+    assert (prepared / selected.project["application"] / "uv.lock").is_file()
+
+
+@pytest.mark.parametrize("application", ["dist/legacy.whl"], indirect=True)
+@pytest.mark.parametrize("changed", ["content", "file-set"])
+def test_in_place_snapshot_refuses_changed_generated_source_inputs(
+    application: dict[str, Any], monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    original_lock = profiles._lock_application
+
+    def lock(directory: Path, *, uv: str, deadline: float) -> None:
+        original_lock(directory, uv=uv, deadline=deadline)
+        generated = directory.parent.parent / "source/app/dist"
+        if changed == "file-set":
+            (generated / "added.bin").write_bytes(b"added during emission")
+        else:
+            path = generated / "legacy.whl"
+            before = path.stat()
+            content = path.read_bytes()
+            path.write_bytes(bytes((content[0] ^ 1,)) + content[1:])
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    monkeypatch.setattr(profiles, "_lock_application", lock)
+    with pytest.raises((ValueError, RuntimeError), match="changed|differs|identity"):
+        closed.prepare(**application)
+
+
+@pytest.mark.parametrize("changed", ["profile", "wheel", "application-wheel", "source"])
+def test_snapshot_retained_scope_refuses_changes_during_real_lock(
+    application: dict[str, Any], monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    original_lock = profiles._lock_application
+
+    def lock(directory: Path, *, uv: str, deadline: float) -> None:
+        original_lock(directory, uv=uv, deadline=deadline)
+        prepared = directory.parent.parent
+        if changed == "profile":
+            path = prepared / "profiles" / "demo-app.json"
+            record = json.loads(path.read_bytes())
+            record["approval_source"] += "-changed"
+            path.write_text(json.dumps(record))
+        else:
+            path = (
+                prepared / "wheels" / "demo-app" / "helper-1.0.0-py3-none-any.whl"
+                if changed == "wheel"
+                else directory / "wheels" / "helper-1.0.0-py3-none-any.whl"
+                if changed == "application-wheel"
+                else prepared / "source" / "app" / "src" / "demo_app" / "__init__.py"
+            )
+            before = path.stat()
+            content = path.read_bytes()
+            path.write_bytes(bytes((content[0] ^ 1,)) + content[1:])
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    monkeypatch.setattr(profiles, "_lock_application", lock)
+    with pytest.raises((ValueError, RuntimeError), match="changed|differs|identity|digest"):
+        closed.prepare(**application)
+
+
+@pytest.mark.parametrize("invalid_dependency", [False, True])
+def test_application_lookup_hints_do_not_replace_complete_wheel_inspection(
+    application: dict[str, Any], monkeypatch: pytest.MonkeyPatch, invalid_dependency: bool,
+) -> None:
+    original_association = original_profile = inspect_archive
+    associated: list[str] = []
+    inspected: list[str] = []
+
+    def association(*args: Any, **kwargs: Any) -> Any:
+        facts = original_association(*args, **kwargs)
+        associated.append(canonicalize_name(facts.name))
+        return facts
+
+    def profile(*args: Any, **kwargs: Any) -> Any:
+        inspected.append(str(args[0].name))
+        return original_profile(*args, **kwargs)
+
+    monkeypatch.setattr(closed, "inspect_archive", association)
+    monkeypatch.setattr(profiles, "inspect_archive", profile)
+    if invalid_dependency:
+        path = application["archives"]["helper-1.0.0-py3-none-any.whl"]
+        path.write_bytes(b"not a wheel archive")
+        application["digests"][path.name] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        monkeypatch.setattr(
+            profiles, "_lock_application",
+            lambda *_args, **_kwargs: pytest.fail("invalid dependency reached application lock"),
+        )
+        with pytest.raises((ValueError, RuntimeError), match="archive|wheel|ZIP"):
+            closed.prepare(**application)
+    else:
+        closed.prepare(**application)
+    assert associated == ["demo-app"]
+    assert len(inspected) == 2
+
+
+@pytest.mark.parametrize("isolated_preparation", [False, True])
+def test_closed_application_lock_survives_configuration_discovery_changes(
+    application: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    isolated_preparation: bool,
+) -> None:
+    from source_preparation_process import run
+
+    if isolated_preparation:
+        monkeypatch.setenv("UV_NO_CONFIG", "1")
+    else:
+        monkeypatch.delenv("UV_NO_CONFIG", raising=False)
+    prepared = closed.prepare(**application)
+    selected = profiles.source_inputs.select_project(prepared, "demo-app")
+    emitted = prepared / selected.project["application"]
+    lock = (emitted / "uv.lock").read_bytes()
+    monkeypatch.delenv("UV_NO_CONFIG", raising=False)
+    result = run(
+        [application["uv"], "lock", "--check", "--offline", "--python", sys.executable],
+        cwd=emitted, env=dict(os.environ), capture_output=True, text=True,
+        deadline=application["deadline"],
+    )
+    assert result.returncode == 0, result.stderr
+    assert (emitted / "uv.lock").read_bytes() == lock
+    assert not (emitted / ".venv").exists()
+
+
+def test_pack_acquisition_chunks_deduplicates_uses_strictest_cutoff_and_splits_version_conflicts(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    t1 = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc)
+    shared = {"name": "pydantic", "filename": "pydantic-2.10.0-py3-none-any.whl", "sha256": "sha256:" + "a" * 64}
+    foo_v1 = {"name": "foo", "filename": "foo-1.0.0-py3-none-any.whl", "sha256": "sha256:" + "b" * 64}
+    foo_v2 = {"name": "foo", "filename": "foo-2.0.0-py3-none-any.whl", "sha256": "sha256:" + "c" * 64}
+
+    item_a = closed._LockedComponent(
+        1, "app-a", tmp_path / "a", SimpleNamespace(), {},
+        {"files": [shared, foo_v1]}, {},
+        SimpleNamespace(cutoffs={"pydantic": t1, "foo": t1}),
+    )
+    item_b = closed._LockedComponent(
+        2, "app-b", tmp_path / "b", SimpleNamespace(), {},
+        {"files": [shared, foo_v2]}, {},
+        SimpleNamespace(cutoffs={"pydantic": t2, "foo": t2}),
+    )
+    chunks = closed._pack_acquisition_chunks([item_a, item_b])
+    assert len(chunks) == 2
+    all_filenames = sorted(row["filename"] for rows, _cutoffs in chunks for row in rows)
+    assert all_filenames == [
+        "foo-1.0.0-py3-none-any.whl",
+        "foo-2.0.0-py3-none-any.whl",
+        "pydantic-2.10.0-py3-none-any.whl",
+    ]
+    pydantic_chunk = next(cutoffs for rows, cutoffs in chunks if any(r["name"] == "pydantic" for r in rows))
+    assert pydantic_chunk["pydantic"] == t2  # strictest (earliest) cutoff preserved
+
+
+def test_prepare_applications_batch_deduplicates_acquisition_and_runs_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    import ssl
+    import subprocess
+    import threading
+    from types import SimpleNamespace
+    import installer_wheel_acquisition as acquisition_mod
+
+    snapshot = tmp_path / "inputs"
+    output = tmp_path / "profiles"
+    output.mkdir()
+    (snapshot / "source").mkdir(parents=True)
+
+    shared_whl_name = "shared_dep-1.0.0-py3-none-any.whl"
+    shared_whl_bytes = wheel_bytes(
+        name="shared-dep", prefix="shared_dep-1.0.0.dist-info/",
+        metadata=b"Metadata-Version: 2.3\nName: shared-dep\nVersion: 1.0.0\nRequires-Python: >=3.10\n\n",
+    )
+    shared_sha = "sha256:" + hashlib.sha256(shared_whl_bytes).hexdigest()
+    downloaded_dir = tmp_path / "downloaded"
+    downloaded_dir.mkdir()
+    (downloaded_dir / shared_whl_name).write_bytes(shared_whl_bytes)
+
+    first_party_files: dict[str, tuple[str, str]] = {}
+    record: dict[str, Any] = {"schema": "copilot-extensions.install-source", "version": 1, "projects": {}}
+    for comp in ("app-a", "app-b", "app-c"):
+        wdir = snapshot / "wheels" / comp
+        wdir.mkdir(parents=True)
+        fname = f"{comp.replace('-', '_')}-1.0.0-py3-none-any.whl"
+        wbytes = wheel_bytes(
+            name=comp, prefix=f"{comp.replace('-', '_')}-1.0.0.dist-info/",
+            metadata=f"Metadata-Version: 2.3\nName: {comp}\nVersion: 1.0.0\nRequires-Python: >=3.10\nRequires-Dist: shared-dep>=1\n\n".encode(),
+        )
+        (wdir / fname).write_bytes(wbytes)
+        wsha = "sha256:" + hashlib.sha256(wbytes).hexdigest()
+        first_party_files[comp] = (fname, wsha)
+        pdir = snapshot / "source" / comp
+        pdir.mkdir(parents=True)
+        (pdir / "pyproject.toml").write_text(f'[project]\nname="{comp}"\nversion="1.0.0"\n', encoding="utf-8")
+        record["projects"][comp] = {
+            "payload": f"source/{comp}",
+            "wheels": f"wheels/{comp}",
+            "source": {"plugin": comp, "package_version": "1.0.0"},
+        }
+    (snapshot / profiles.source_inputs.MANIFEST).write_text(json.dumps(record), encoding="utf-8")
+
+    assoc_calls: list[str] = []
+    identities: dict[str, Any] = {
+        comp: SimpleNamespace(
+            plugin=comp, package_version="1.0.0", source_commit="a" * 40,
+            assembly_hash="b" * 64, document=(lambda c=comp: {"plugin": c, "package_version": "1.0.0"}),
+        )
+        for comp in ("app-a", "app-b", "app-c")
+    }
+
+    def _fake_associated(_snap: Path, *, deadline: float, component: str) -> tuple[Any, dict[str, dict[str, Any]]]:
+        assoc_calls.append(component)
+        fname, wsha = first_party_files[component]
+        selected = SimpleNamespace(
+            payload=snapshot / "source" / component,
+            identity=identities[component],
+            record=record,
+            project=record["projects"][component],
+            project_key=component,
+        )
+        wheels = {
+            component: {
+                "name": component, "version": "1.0.0", "filename": fname, "sha256": wsha,
+                "wheel_directory": f"wheels/{component}", "requires_python": ">=3.10",
+                "requires_dist": ["shared-dep>=1"], "provides_extras": [],
+            }
+        }
+        return selected, wheels
+
+    compile_barrier = threading.Barrier(3, timeout=5.0)
+    emit_barrier = threading.Barrier(3, timeout=5.0)
+    cutoff = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+    fake_feed_ctx = ssl.create_default_context()
+
+    @contextmanager
+    def _fake_retain_uv_compile(_uv: str, args: list[str], **kw: Any) -> Iterator[Any]:
+        out_idx = args.index("--output-file") + 1
+        out_file = Path(args[out_idx])
+        kw["_projection"].extend(["orig", "proj"])
+        yield SimpleNamespace(argv=["fake-uv", str(out_file)], cwd=kw["cwd"], environment={})
+
+    def _fake_subprocess_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        compile_barrier.wait()
+        Path(argv[1]).write_bytes(b"# fake pylock\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def _fake_profile_feed(selected: Any, *_a: Any, **_kw: Any) -> tuple[dict[str, Any], Any]:
+        comp = selected.identity.plugin
+        policy_id = "sha256:" + hashlib.sha256(comp.encode()).hexdigest()
+        feed = SimpleNamespace(
+            feeds=(acquisition_mod.WheelFeed("sha256:" + "1" * 64, "https://example.invalid/simple"),),
+            download_origins=(),
+            cutoffs={"shared-dep": cutoff},
+            policy_id=policy_id,
+            context=fake_feed_ctx,
+            proxies={},
+        )
+        return {"policyId": policy_id}, feed
+
+    acquire_calls: list[list[str]] = []
+
+    @contextmanager
+    def _fake_acquire(expected: list[dict[str, Any]], **_kw: Any) -> Iterator[Any]:
+        acquire_calls.append([item["filename"] for item in expected])
+        wheel_bytes_total = len(expected) * len(shared_whl_bytes)
+        ev = {
+            "schema": "copilot-extensions.wheel-acquisition",
+            "version": 1,
+            "policy_id": _kw["policy_id"],
+            "metadata_bytes": 512,
+            "wheel_bytes": wheel_bytes_total,
+            "request_count": 2 * len(expected),
+            "redirect_count": 0,
+            "control_bytes": 1024,
+            "temporary_highwater_bytes": max(1024 + wheel_bytes_total, 2 * wheel_bytes_total),
+            "files": [
+                {
+                    "filename": item["filename"],
+                    "sha256": item["sha256"],
+                    "size": len(shared_whl_bytes),
+                    "feed": "sha256:" + "1" * 64,
+                    "uploaded": "2026-12-01T00:00:00+00:00",
+                    "source_origins": ["a" * 64],
+                    "yanked": False,
+                    "withdrawn": False,
+                }
+                for item in expected
+            ],
+        }
+        yield SimpleNamespace(
+            snapshot=SimpleNamespace(paths={item["filename"]: downloaded_dir / item["filename"] for item in expected}),
+            evidence=lambda: ev,
+        )
+
+    def _fake_write_snapshot(selected: Any, out_dir: Path, *_a: Any, **_kw: Any) -> Path:
+        emit_barrier.wait()
+        snap_dir = out_dir / "snapshot"
+        snap_dir.mkdir(parents=True)
+        return snap_dir
+
+    @contextmanager
+    def _fake_project_inputs(_snap: Path, comp: str, **_kw: Any) -> Iterator[tuple[Any, Any]]:
+        yield SimpleNamespace(identity=SimpleNamespace(plugin=comp)), SimpleNamespace(verify=lambda: None)
+
+    import local_install_adopter as adopter_mod
+    import runtime_source_lock as lock_mod
+
+    marker_env = default_environment()
+    monkeypatch.setattr(profiles, "_associated_first_party", _fake_associated)
+    monkeypatch.setattr(profiles.engine, "_selected_extras", lambda _p, e: e)
+    monkeypatch.setattr(profiles.engine, "_package_name", lambda p: p.name)
+    monkeypatch.setattr(profiles.engine, "_package_roots", lambda p: (p,))
+    monkeypatch.setattr(profiles.dependencies, "retain_uv_compile", _fake_retain_uv_compile)
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+    monkeypatch.setattr(lock_mod, "_wheel_pins", lambda *_a, **_kw: [
+        {"name": "shared-dep", "filename": shared_whl_name, "sha256": shared_sha}
+    ])
+    monkeypatch.setattr(profiles, "_profile_feed", _fake_profile_feed)
+    monkeypatch.setattr(adopter_mod, "producer_procutil", lambda _r: SimpleNamespace())
+    monkeypatch.setattr(acquisition_mod, "acquire_wheel_inputs", _fake_acquire)
+    monkeypatch.setattr(profiles, "complete_profile", lambda *_a, **_kw: SimpleNamespace(
+        record=lambda: {"wheels": [{"filename": shared_whl_name}]}
+    ))
+    monkeypatch.setattr(closed, "profile_wheel_inputs", lambda *_a, **_kw: SimpleNamespace(verify=lambda: None))
+    monkeypatch.setattr(profiles, "_write_snapshot", _fake_write_snapshot)
+    monkeypatch.setattr(profiles.source_inputs, "select_project", lambda _s, c: _fake_associated(_s, deadline=0, component=c)[0])
+    monkeypatch.setattr(profiles.source_inputs, "project_inputs", _fake_project_inputs)
+    monkeypatch.setattr(profiles, "_verify_application", lambda *_a, **_kw: None)
+    monkeypatch.setattr(profiles, "_BATCH_MARKER_ENVIRONMENT", marker_env)
+
+    result = profiles.prepare_applications(
+        snapshot,
+        output,
+        ["app-a", "app-b", "app-c"],
+        extras={},
+        uv="uv",
+        deadline=time.monotonic() + 30,
+        source_record_sha256=hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest(),
+    )
+    assert list(result) == ["app-a", "app-b", "app-c"]
+    # Single deduplicated acquisition for all 3 apps sharing shared-dep!
+    assert acquire_calls == [[shared_whl_name]]
+    # Distinct per-component policy_id stamped AND full v1 schema accepted by WheelInstallInputs._acquisition().
+    from installer_wheel_snapshot import WheelInstallInputs, retain_wheel_inputs
+
+    policy_ids: set[str] = set()
+    for comp in ("app-a", "app-b", "app-c"):
+        raw_ev = (output / comp / "acquisition.json").read_text(encoding="ascii")
+        ev_doc = json.loads(raw_ev)
+        policy_ids.add(ev_doc["policy_id"])
+        with retain_wheel_inputs(
+            {shared_whl_name: downloaded_dir / shared_whl_name},
+            {shared_whl_name: shared_sha},
+            max_wheels=8, max_archive_bytes=16 << 20, max_total_bytes=16 << 20,
+            max_snapshot_bytes=32 << 20, deadline=time.monotonic() + 30,
+        ) as retained_snap:
+            validated = WheelInstallInputs(
+                snapshot=retained_snap, binding_json="{}", distributions=(), acquisition_json=raw_ev,
+            )._acquisition()
+            assert validated["policy_id"] == ev_doc["policy_id"]
+            assert validated["wheel_bytes"] == len(shared_whl_bytes)
+        lock_doc = json.loads((output / comp / "registry-lock.json").read_text(encoding="utf-8"))
+        assert lock_doc["phase"] == "profile-prepared"
+        assert lock_doc["install_ready"] is True
+    assert len(policy_ids) == 3
+
+
+def test_acquire_chunk_bounded_splits_over_512mib_union_and_run_pool_preserves_cleanup_error(
+    tmp_path: Path,
+) -> None:
+    from contextlib import ExitStack
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import source_preparation_process as processes
+    from installer_wheel_inputs import WheelError
+
+    # 1. Six 100 MiB wheels from two individually valid 300 MiB apps exceed 512 MiB combined:
+    #    _acquire_chunk_bounded bisects cleanly when byte budget is exceeded.
+    cutoff = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+    files = [
+        {"name": f"pkg-{i}", "filename": f"pkg_{i}-1.0.0-py3-none-any.whl", "sha256": f"sha256:{i:064x}"}
+        for i in range(6)
+    ]
+    cutoffs = {f"pkg-{i}": cutoff for i in range(6)}
+    seen_chunks: list[int] = []
+
+    @contextmanager
+    def _budget_limited_acquire(expected: list[dict[str, Any]], **_kw: Any) -> Iterator[Any]:
+        seen_chunks.append(len(expected))
+        if len(expected) * (100 << 20) > (512 << 20):
+            raise WheelError("wheel acquisition byte budget exceeded")
+        yield SimpleNamespace(names=[r["filename"] for r in expected])
+
+    with ExitStack() as owner:
+        acquired = closed._acquire_chunk_bounded(
+            owner, files, cutoffs, acquire_fn=_budget_limited_acquire, kwargs={},
+        )
+    assert seen_chunks == [6, 3, 3]
+    assert sum(len(sub) for sub, _acq in acquired) == 6
+
+    # 2. _run_pool preserves OwnedCleanupError custody even when an ordinary error occurs first.
+    owned_mod = processes.procutil_module("owned_process")
+    cleanup_err = owned_mod.OwnedCleanupError("unsettled child job", object())
+
+    def _fail_ordinary() -> None:
+        raise RuntimeError("ordinary failure")
+
+    def _fail_cleanup() -> None:
+        raise cleanup_err
+
+    with pytest.raises(closed.BatchPreparationError) as caught:
+        closed._run_pool([_fail_ordinary, _fail_cleanup], max_workers=2)
+    assert processes._cleanup_unconfirmed(caught.value)
+    assert cleanup_err in caught.value.exceptions
+    assert any(isinstance(e, RuntimeError) and str(e) == "ordinary failure" for e in caught.value.exceptions)
 
 
 @pytest.mark.parametrize("fault", [
@@ -427,7 +897,7 @@ def test_original_flat_package_discovery_is_bound_to_the_actual_wheel(
 
 @pytest.mark.parametrize("layout", ["runtime-input-provider", "runtime-source-tools"])
 def test_packaged_provider_completes_preparation_without_checkout_imports(
-    application: dict[str, Any], tmp_path: Path, layout: str,
+    tmp_path: Path, layout: str, request: pytest.FixtureRequest,
 ) -> None:
     import materialize_launch_wrapper_assets as wrappers
 
@@ -440,6 +910,8 @@ def test_packaged_provider_completes_preparation_without_checkout_imports(
     )
     assert report and all(line.startswith("OK") for line in report), report
     tools = destination / "scripts" / layout / "tools"
+    # Packaging is test setup, not part of the preparation invocation's budget.
+    application = cast(dict[str, Any], request.getfixturevalue("application"))
     options = dict(application)
     options["repository"] = str(options["repository"])
     options["output"] = str(options["output"])
@@ -463,4 +935,211 @@ def test_packaged_provider_completes_preparation_without_checkout_imports(
         cwd=tmp_path, capture_output=True, text=True, deadline=application["deadline"],
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert Path(result.stdout.strip()) == application["output"] / "snapshot"
+    assert Path(result.stdout.strip()).samefile(application["output"] / "snapshot")
+
+
+def test_move_payload_reaches_final_snapshot_without_copy_and_preserves_identity(
+    application: dict[str, Any], tmp_path: Path,
+) -> None:
+    """Disjoint closed-wheel payload move skips freeze_inputs copying while verifying integrity."""
+    prepared = closed.prepare(**application)
+    selected = profiles.source_inputs.select_project(prepared, "demo-app")
+    before_stat = (selected.payload / "src/demo_app/__init__.py").stat()
+    out_dir = tmp_path / "moved-out"
+    out_dir.mkdir()
+    with profiles._retain_wheels(
+        dict(application["archives"]), dict(application["digests"]),
+        deadline=application["deadline"], read_only=True,
+    ) as retained:
+        profile = profiles.complete_profile(
+            selected, application["target"], application["roots"], retained,
+            policy_id=application["policy_id"], acquisition_id=application["acquisition_id"],
+            deadline=application["deadline"],
+        )
+        moved = profiles._write_snapshot(
+            selected, out_dir, profile, retained,
+            deadline=application["deadline"], uv=application["uv"],
+            move_payload=True,
+        )
+    after_selected = profiles.source_inputs.select_project(moved, "demo-app")
+    after_stat = (after_selected.payload / "src/demo_app/__init__.py").stat()
+    assert (after_stat.st_dev, after_stat.st_ino) == (before_stat.st_dev, before_stat.st_ino)
+    assert after_selected.identity == selected.identity
+    assert not selected.payload.exists()
+    assert (moved / after_selected.project["application"] / "uv.lock").is_file()
+
+
+def test_prepare_applications_batch_move_closed_source_eligibility_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch move_closed_source moves disjoint closed payloads and falls back to copy otherwise."""
+    from datetime import datetime, timezone
+    import subprocess
+    from types import SimpleNamespace
+    import installer_wheel_acquisition as acquisition_mod
+    import local_install_adopter as adopter_mod
+    import runtime_source_lock as lock_mod
+
+    marker_env = default_environment()
+
+    def _run_case(
+        case_name: str, *, mode: str,
+    ) -> tuple[list[bool], dict[str, Path], dict[str, tuple[int, int]], dict[str, Path]]:
+        case_root = tmp_path / case_name
+        snapshot = case_root / "inputs"
+        output = case_root / "out"
+        output.mkdir(parents=True)
+        src_root = snapshot / "source"
+        if mode == "disjoint":
+            p_a, p_b = src_root / "plugins" / "app-a", src_root / "plugins" / "app-b"
+        elif mode == "equal":
+            p_a, p_b = src_root / "plugins" / "app-a", src_root / "plugins" / "app-b"
+        elif mode == "overlapping":
+            p_a, p_b = src_root / "plugins" / "app-a", src_root / "plugins" / "app-a" / "nested"
+        else:  # non_closed
+            p_a, p_b = src_root / "plugins" / "app-a", src_root / "plugins" / "app-b"
+
+        payload_map = {"app-a": p_a, "app-b": p_b}
+        selected_payload_map = {"app-a": p_a, "app-b": p_a if mode == "equal" else p_b}
+        before_inodes: dict[str, tuple[int, int]] = {}
+        for comp, pdir in payload_map.items():
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "pyproject.toml").write_text(
+                f'[project]\nname = "{comp}"\nversion = "1.0.0"\n', encoding="utf-8",
+            )
+            marker = pdir / "marker.txt"
+            marker.write_text(f"{comp}-body\n", encoding="utf-8")
+            st = marker.stat()
+            before_inodes[comp] = (st.st_dev, st.st_ino)
+
+        whl_dir = snapshot / "wheels"
+        whl_dir.mkdir(parents=True)
+        record: dict[str, Any] = {"projects": {}}
+        first_party_wheels: dict[str, dict[str, Any]] = {}
+        for comp, pdir in payload_map.items():
+            pkg_u = comp.replace("-", "_")
+            wname = f"{pkg_u}-1.0.0-py3-none-any.whl"
+            wbytes = wheel_bytes(
+                name=comp,
+                prefix=f"{pkg_u}-1.0.0.dist-info/",
+                metadata=f"Metadata-Version: 2.3\nName: {comp}\nVersion: 1.0.0\nRequires-Python: >=3.10\n\n".encode(),
+            )
+            (whl_dir / wname).write_bytes(wbytes)
+            wsha = "sha256:" + hashlib.sha256(wbytes).hexdigest()
+            rel_p = pdir.relative_to(snapshot).as_posix()
+            first_party_wheels[comp] = {
+                "name": comp, "version": "1.0.0", "filename": wname,
+                "sha256": wsha, "wheel_directory": "wheels",
+                "requires_dist": [], "provides_extras": [], "requires_python": ">=3.10",
+            }
+            record["projects"][comp] = {
+                "payload": rel_p, "wheels": "wheels",
+                "source": {"plugin": comp, "package_version": "1.0.0"},
+            }
+        (snapshot / profiles.source_inputs.MANIFEST).write_text(json.dumps(record), encoding="utf-8")
+
+        identities = {
+            comp: SimpleNamespace(
+                plugin=comp, assembly_hash="a" * 64,
+                document=lambda c=comp: record["projects"][c]["source"],
+            )
+            for comp in payload_map
+        }
+
+        def _fake_associated(_snap: Path, *, deadline: float, component: str) -> tuple[Any, dict[str, dict[str, Any]]]:
+            is_closed = not (mode == "non_closed" and component == "app-b")
+            sel = SimpleNamespace(
+                payload=selected_payload_map[component],
+                project=record["projects"][component],
+                closed_wheel_source=is_closed,
+                identity=identities[component],
+                record=record,
+            )
+            wheels_for_comp = dict(first_party_wheels) if mode == "equal" else {component: first_party_wheels[component]}
+            return sel, wheels_for_comp
+
+        @contextmanager
+        def _fake_retain_uv_compile(_uv: str, args: list[str], **_kw: Any) -> Iterator[Any]:
+            yield SimpleNamespace(argv=["fake", *args], cwd=case_root, environment={})
+
+        def _fake_subprocess_run(_argv: list[str], **_kw: Any) -> Any:
+            idx = _argv.index("--output-file") + 1
+            Path(_argv[idx]).write_text("version = 1\n", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def _fake_profile_feed(sel: Any, *_a: Any, **_kw: Any) -> tuple[dict[str, Any], Any]:
+            pid = f"policy-{sel.identity.plugin}"
+            feed = SimpleNamespace(
+                policy_id=pid, feeds=(), download_origins=(), proxies={}, context=None,
+                cutoffs={sel.identity.plugin: datetime(2026, 1, 1, tzinfo=timezone.utc)},
+            )
+            return {"policyId": pid}, feed
+
+        observed_moves: list[bool] = []
+        emitted_payloads: dict[str, Path] = {}
+
+        def _fake_write_snapshot(
+            selected: Any, out: Path, _profile: Any, _retained: Any, *,
+            deadline: float, uv: str | None = None,
+            source_in_place: bool = False, move_payload: bool = False,
+        ) -> Path:
+            observed_moves.append(move_payload)
+            snap_dir = out / "snapshot"
+            target = snap_dir / selected.project["payload"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if move_payload:
+                selected.payload.rename(target)
+            else:
+                shutil.copytree(selected.payload, target)
+            emitted_payloads[selected.identity.plugin] = target
+            return snap_dir
+
+        @contextmanager
+        def _fake_project_inputs(_snap: Path, comp: str, **_kw: Any) -> Iterator[tuple[Any, Any]]:
+            yield SimpleNamespace(identity=SimpleNamespace(plugin=comp)), SimpleNamespace(verify=lambda: None)
+
+        monkeypatch.setattr(profiles, "_associated_first_party", _fake_associated)
+        monkeypatch.setattr(profiles.engine, "_selected_extras", lambda _p, e: e)
+        monkeypatch.setattr(profiles.engine, "_package_name", lambda p: "app-b" if p.name == "nested" else (p.name if p.name in payload_map else "app-a"))
+        monkeypatch.setattr(profiles.engine, "_package_roots", lambda p, **_kw: (p,))
+        monkeypatch.setattr(profiles.dependencies, "retain_uv_compile", _fake_retain_uv_compile)
+        monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+        monkeypatch.setattr(lock_mod, "_wheel_pins", lambda *_a, **_kw: [])
+        monkeypatch.setattr(profiles, "_profile_feed", _fake_profile_feed)
+        monkeypatch.setattr(adopter_mod, "producer_procutil", lambda _r: SimpleNamespace())
+        monkeypatch.setattr(acquisition_mod, "acquire_wheel_inputs", lambda *_a, **_kw: None)
+        monkeypatch.setattr(profiles, "complete_profile", lambda sel, *_a, **_kw: SimpleNamespace(
+            record=lambda c=sel.identity.plugin: {"wheels": [{"filename": first_party_wheels[c]["filename"]}]}
+        ))
+        monkeypatch.setattr(closed, "profile_wheel_inputs", lambda *_a, **_kw: SimpleNamespace(verify=lambda: None))
+        monkeypatch.setattr(profiles, "_write_snapshot", _fake_write_snapshot)
+        monkeypatch.setattr(profiles.source_inputs, "select_project", lambda _s, c: _fake_associated(_s, deadline=0, component=c)[0])
+        monkeypatch.setattr(profiles.source_inputs, "project_inputs", _fake_project_inputs)
+        monkeypatch.setattr(profiles, "_verify_application", lambda *_a, **_kw: None)
+        monkeypatch.setattr(profiles, "_BATCH_MARKER_ENVIRONMENT", marker_env)
+
+        closed.prepare_applications_batch(
+            snapshot, output, ["app-a", "app-b"],
+            extras={}, projects={"app-a": "app-a", "app-b": "app-b"},
+            record=record, uv="uv", deadline=time.monotonic() + 30,
+            move_closed_source=True,
+        )
+        return observed_moves, payload_map, before_inodes, emitted_payloads
+
+    # 1. Disjoint closed-wheel payloads move in place preserving (st_dev, st_ino).
+    moves, pmap, inodes, emitted = _run_case("disjoint", mode="disjoint")
+    assert moves == [True, True]
+    for comp in ("app-a", "app-b"):
+        assert not pmap[comp].exists()
+        after = (emitted[comp] / "marker.txt").stat()
+        assert (after.st_dev, after.st_ino) == inodes[comp]
+
+    # 2. Equal, overlapping, and non-closed payloads fall back to copy without consuming sources.
+    for fallback_mode in ("equal", "overlapping", "non_closed"):
+        moves, pmap, _inodes, emitted = _run_case(fallback_mode, mode=fallback_mode)
+        assert moves == [False, False], f"{fallback_mode} must fall back to copy"
+        for comp in ("app-a", "app-b"):
+            assert (pmap[comp] / "marker.txt").is_file(), f"{fallback_mode} consumed {comp} source"
+            assert (emitted[comp] / "marker.txt").is_file()
+
+

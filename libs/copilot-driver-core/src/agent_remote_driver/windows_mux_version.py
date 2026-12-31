@@ -52,9 +52,9 @@ def file_version(path: str) -> tuple[int, int, int, int] | None:
 
 def side_by_side_root() -> str:
     """Return the agent-worktrees-owned root for versioned PSMux copies."""
-    import os
+    from agent_procutil.footprint import peer_state_path
 
-    return os.path.join(os.path.expanduser("~"), ".agent-worktrees", "psmux")
+    return str(peer_state_path("agent-worktrees", "psmux", respect_env=False))
 
 
 def default_search_roots() -> list[str]:
@@ -66,8 +66,16 @@ def default_search_roots() -> list[str]:
     """
     import glob
     import os
+    from pathlib import Path
 
-    roots = [side_by_side_root()]
+    active = side_by_side_root()
+    roots = [active]
+    # Footprint migration leaves existing side-by-side PSMux binaries in the legacy
+    # directory; keep searching it for compatibility while installing new copies
+    # into the active app root.
+    legacy = str(Path.home() / ".agent-worktrees" / "psmux")  # footprint-path: allow retained-legacy-psmux-binaries
+    if os.path.normcase(os.path.abspath(legacy)) != os.path.normcase(os.path.abspath(active)):
+        roots.append(legacy)
     local = os.environ.get("LOCALAPPDATA")
     if local:
         roots.extend(sorted(glob.glob(

@@ -1,24 +1,6 @@
 ---
 name: contributing-to-copilot-extensions
-description: >
-  How to make a change to a copilot-extensions plugin and land it correctly --
-  repo layout, the PR-required worktree flow, required changefiles,
-  the test + install-contract gates, separate rollout authority,
-  and the source-of-truth rules. Also covers the design-guidance layers a
-  change reconciles to: the repo's visions (intent) and architecture patterns
-  (how we build). Use when editing, fixing, or extending any plugin in the
-  copilot-extensions suite (agent-worktrees, agent-bridge, agent-mcp,
-  agent-logger, agent-dispatch, context-handoff, efforts, visions, harness-*).
-  Trigger phrases include:
-  - 'change a copilot-extensions plugin'
-  - 'fix agent-worktrees'
-  - 'edit a plugin'
-  - 'plugin architecture pattern'
-  - 'reconcile to the vision'
-  - 'fix the installer'
-  - 'bump the plugin version'
-  - 'push a plugin update'
-  - 'contribute to copilot-extensions'
+description: 'Author and land changes in ThomasMichon/copilot-extensions: worktree PR flow, changefiles, test/install-contract gates, visions, and rollout boundaries.'
 ---
 
 # Contributing to copilot-extensions
@@ -29,6 +11,12 @@ access and plugin activation do not assign work. An explicit source-change
 request includes normal testing, rebasing and required fork/PR delivery without
 repeated generic approval. An out-of-scope prerequisite still needs separate
 authority. This source procedure is usable without activating this plugin.
+
+For an explicitly adopted infrastructure-maintainer source-repair charter whose
+assigned responsibility is this suite, read
+[the maintainer repair extension](references/infrastructure-repair.md) before
+handling an installation failure. Generic maintenance remains approved-strategy
+repair plus blocker reporting; this extension is not activated by package enablement.
 
 The authoritative, versioned rules live in the repo's own **`CONTRIBUTING.md`**,
 **`docs/pipelines.md`**, **`AGENTS.md`**, **`TESTING.md`**,
@@ -276,8 +264,8 @@ installer. Know which kind you are changing.
    pipeline promotes it to `main` and an authorized local updater installs
    that promoted release. Running the updater immediately after a `dev` merge
    cannot install an unpromoted change. Manual instruction sync is not required
-   after merging or updating; permissionless local rendering delivers guidance
-   from the installed payload.
+   after merging or updating; plugin rules and session guidance load from the
+   installed payload.
    Respect explicit rollout authorization,
    safety/permission gates and each target's required deployment workflow;
    a merge alone never proves that the running system reflects the change.
@@ -289,9 +277,9 @@ installer. Know which kind you are changing.
    named owner. Do not create a parallel scheduler or bypass another
    repository's required workflow to finish this step.
    When rollout is authorized, use the repo's update binstub on each target
-   (over SSH for remotes): **`<repo> update`** (e.g. `agent-worktrees update`, <!-- marketplace-isolation: allow deployment-management -->
-   or
-   any repo binstub such as `dotfiles update`). This single flow does
+   (over SSH for remotes): **`<repo> update`** -- the harness project binstub (e.g. `my-project update`
+   or `dotfiles update`); bare `agent-worktrees update` is only the fallback <!-- marketplace-isolation: allow deployment-management -->
+   when no project binstub exists. This single flow does
    everything: it refreshes the marketplace catalog, updates **every** registered
    plugin's payload — runtime AND payload-only (`efforts`, `visions`,
    `context-handoff`, `customizing-copilot`, `harness-*`) — rebuilds **every**
@@ -331,7 +319,7 @@ Reporting remains separate; see:
   change. Rollout needs separate authority.
 - **Don't hand-run `copilot plugin update` or a per-plugin `scripts/install.*` /
   `scripts/init.*`** — always deploy with the unified **`<repo> update`**
-  (`agent-worktrees update`). <!-- marketplace-isolation: allow deployment-management -->
+  (the harness project binstub, e.g. `my-project update`). <!-- marketplace-isolation: allow deployment-management -->
   One flow updates every plugin's payload AND
   rebuilds every runtime; the per-plugin installers are internals / local-test /
   recovery only. Running them by hand is easy to get wrong (wrong plugin, missed
@@ -369,11 +357,11 @@ the repository's configured account for each command instead of changing the
 machine-global active `gh` account:
 
 ```bash
-<agent-worktrees catalog argv[0]> repos account-for ThomasMichon/copilot-extensions
-<agent-worktrees catalog argv[0]> repos gh ThomasMichon/copilot-extensions -- api user --jq .login
-<agent-worktrees catalog argv[0]> repos gh ThomasMichon/copilot-extensions -- issue list \
+agent-worktrees repos account-for ThomasMichon/copilot-extensions
+agent-worktrees repos gh ThomasMichon/copilot-extensions -- api user --jq .login
+agent-worktrees repos gh ThomasMichon/copilot-extensions -- issue list \
   --repo ThomasMichon/copilot-extensions --state open --search "<generic subject>"
-<agent-worktrees catalog argv[0]> repos gh ThomasMichon/copilot-extensions -- issue create \
+agent-worktrees repos gh ThomasMichon/copilot-extensions -- issue create \
   --repo ThomasMichon/copilot-extensions --title "<generic title>" --body "<public-safe body>"
 ```
 

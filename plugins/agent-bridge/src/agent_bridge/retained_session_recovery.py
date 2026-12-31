@@ -141,7 +141,11 @@ class RetainedRecovery:
         self.host_process = process
 
     def retain_host(self, host: Any) -> None:
-        self.host_record = self.manager._register_host_launch(host, self.session_id)
+        # Recovery clients always resolve permissions manually; a later
+        # callback-free reattach of this launch keeps that posture.
+        self.host_record = self.manager._register_host_launch(
+            host, self.session_id, {"manual_permissions": True},
+        )
 
     def admit_host_child(self, context: str, request: dict[str, Any]) -> None:
         self.require_current(check_task=False)
@@ -163,10 +167,12 @@ class RetainedRecovery:
         self, client: Any, session_id: str, method: Callable[..., Awaitable[Any]],
     ) -> Callable[..., Awaitable[Any]]:
         async def invoke(**kwargs: Any) -> Any:
+            from .subtree_targeting import effective_session_cwd
+
             self.require_native(client, session_id)
             if (
                 self.native_rpc_started or kwargs.get("session_id") != session_id
-                or kwargs.get("cwd") != self.session.target.cwd
+                or kwargs.get("cwd") != effective_session_cwd(self.session.target, self.session.target.cwd)
             ):
                 raise _refuse("Original retained recovery native request changed")
             from .retained_load_acceptance import prepare, record

@@ -2,14 +2,17 @@
 """Modal picker dialogs extracted from ``engine.py``."""
 from __future__ import annotations
 
+from typing import Any, cast
+
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import ModalScreen
-from textual.widgets import OptionList, SelectionList, Static
+from textual.widgets import OptionList, RadioSet, SelectionList, Static
 
 from .engine_focus import FocusGroup, _ScopeSelectionList
+from .model_slot_field import compose_model_selector, read_selected_slot
 from .engine_helpers import (
     ACTION_DESC,
     C_CAUTION,
@@ -115,7 +118,7 @@ class ProfConfirmScreen(ModalScreen[bool]):
         Binding("q", "cancel", show=False),
     ]
 
-    def __init__(self, cf, host_cols) -> None:
+    def __init__(self, cf: Any, host_cols: Any) -> None:
         super().__init__()
         self._cf = cf
         self._host_cols = host_cols
@@ -136,7 +139,7 @@ class ProfConfirmScreen(ModalScreen[bool]):
         n_add = sum(len(cf["diffs"][hi][0]) for hi in changed)
         n_rem = sum(len(cf["diffs"][hi][1]) for hi in changed)
 
-        def _t(s):
+        def _t(s: Any) -> str:
             return f"{s.machine} {s.env} · {s.kind}"
 
         # Cap the visible diff rows so a very large change set never overruns the
@@ -227,7 +230,7 @@ class TaskMenuScreen(ModalScreen[int]):
         Binding("q", "cancel", show=False),
     ]
 
-    def __init__(self, reg, rec, actions) -> None:
+    def __init__(self, reg: Any, rec: Any, actions: Any) -> None:
         super().__init__()
         self._reg = reg
         self._rec = rec
@@ -261,7 +264,7 @@ class TaskMenuScreen(ModalScreen[int]):
         self._set_desc(0)
         ol.focus()
 
-    def _set_desc(self, i) -> None:
+    def _set_desc(self, i: int) -> None:
         if self._actions and 0 <= i < len(self._actions):
             self.query_one("#task-desc", Static).update(
                 self._actions[i].description or "")
@@ -277,7 +280,7 @@ class TaskMenuScreen(ModalScreen[int]):
     def action_cancel(self) -> None:
         self.dismiss(None)
 
-class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
+class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple[Any, ...]]):
     """Native modal per-worktree action menu (#88 F4; native-focus internals NF1).
 
     Renders the focused worktree's header (title + meta) and its available
@@ -330,7 +333,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
     record_is_local = staticmethod(published_locality)
 
     @classmethod
-    def open_for(cls, engine, rec, *, loading=False):
+    def open_for(cls, engine: Any, rec: Any, *, loading: bool = False) -> SubMenuScreen:
         """Own one Actions lifetime and its accepted dispatch maps."""
         acts, ext = engine._wt_submenu_verbs(rec)
         engine._wt_submenu_ext = ext
@@ -342,7 +345,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
         menu._action_extensions = ext
         menu._action_workers = dict(getattr(engine, "_wt_submenu_workers", {}) or {})
 
-        def dismissed(result):
+        def dismissed(result: Any) -> None:
             if (
                 engine._wt_submenu_epoch != epoch
                 or engine.src is not source
@@ -362,7 +365,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
 
     verify_liveness = staticmethod(verify_liveness)
 
-    def __init__(self, rec, actions, *, loading=False, engine=None) -> None:
+    def __init__(self, rec: Any, actions: Any, *, loading: bool = False, engine: Any = None) -> None:
         super().__init__()
         self._rec = rec
         self._actions = actions
@@ -378,7 +381,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
         self._verification_status = ""
         self._engine = engine
         self._foot_frame = 0
-        self._spin_timer = None
+        self._spin_timer: Any = None
         # The No-mux modifier rides the primary launch verb -- Open (live mux /
         # sessionless) OR Resume (stopped session) -- so the toggle row is offered
         # whenever either is available (#4043), at the end of the OptionList.
@@ -386,7 +389,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
         self._nomux_index = len(actions) if self._has_nomux else None
         self._has_ahp = self._has_nomux and self._is_local
         self._ahp_index = len(actions) + 1 if self._has_ahp else None
-        self._init_prompt()
+        cast(Any, self)._init_prompt()
 
     @property
     def no_mux(self) -> bool:
@@ -412,7 +415,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
         t.append("AHP")
         return t
 
-    def _prompts(self):
+    def _prompts(self) -> list[Text]:
         prompts = [Text(a) for a in self._actions]
         if self._has_nomux:
             prompts.append(self._nomux_prompt())
@@ -433,13 +436,15 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
     def _header(self) -> Text:
         rec = self._rec
         meta1 = (f" {rec.get('id4')} · {rec.get('machine')} · {rec.get('env')}"
-                 f" · {rec.get('state')}")
+                 f" · {rec.get('state_display') or rec.get('state')}")
         meta2 = (f" age {rec.get('age')} · sess {rec.get('sess')}"
                  f" · turns {rec.get('turns')} · PR {rec.get('pr')}")
         t = Text()
         t.append(f" {rec.get('title', '')}\n", style="bold")
         t.append(meta1 + "\n", style=C_DIM)
         t.append(meta2, style=C_DIM)
+        from . import hydration_display
+        hydration_display.append_header_lines(t, rec)
         relation = (rec.get("reciprocal_relation") or {}).get("state")
         if relation and relation != "unbound":
             t.append(f"\n relation {relation}", style=C_DIM)
@@ -476,8 +481,8 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
     def on_mount(self) -> None:
         ol = self.query_one("#sub-list", OptionList)
         self.query_one("#sub-frame", Vertical).border_title = "Worktree actions"
-        self.query_one("#sub-prompt").display = self._show_prompt()
-        self._load_prompt_history()
+        self.query_one("#sub-prompt").display = cast(Any, self)._show_prompt()
+        cast(Any, self)._load_prompt_history()
         if self._actions:
             ol.highlighted = 0
         self._set_desc(0)
@@ -496,7 +501,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
         eng = self._engine
         if eng is not None and hasattr(eng, "spin"):
             try:
-                return eng.spin()
+                return str(eng.spin())
             except Exception:
                 pass
         self._foot_frame += 1
@@ -510,7 +515,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
         t.append("refreshing worktree liveness…", style=C_DIM)
         self.query_one("#sub-foot", Static).update(t)
 
-    def refresh_actions(self, new_actions, *, status="") -> None:
+    def refresh_actions(self, new_actions: Any, *, status: str = "") -> None:
         """Refine the verb list IN PLACE after the async liveness verify lands and
         drop the footer spinner (always-async: the menu opened immediately from
         cached state; this corrects the verbs without a re-open). Preserves the
@@ -539,8 +544,8 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
             self._no_mux = False
         self._ahp_index = len(self._actions) + 1 if self._has_ahp else None
         try:
-            self.query_one("#sub-prompt").display = self._show_prompt()
-            self._load_prompt_history()
+            self.query_one("#sub-prompt").display = cast(Any, self)._show_prompt()
+            cast(Any, self)._load_prompt_history()
             ol = self.query_one("#sub-list", OptionList)
         except Exception:
             return
@@ -554,7 +559,7 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
         if self.focused is not self._prompt_rec["primary"]:
             ol.focus()
 
-    def refine(self, rec, *, status=""):
+    def refine(self, rec: Any, *, status: str = "") -> None:
         engine = self._engine
         if engine.app.screen is not self or self._rec is not rec:
             return
@@ -563,22 +568,26 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
         self._action_workers = dict(getattr(engine, "_wt_submenu_workers", {}) or {})
         self.refresh_actions(acts, status=status)
 
-    def _set_desc(self, i) -> None:
+    def _set_desc(self, i: int | None) -> None:
         if i == self._nomux_index:
             self.query_one("#sub-desc", Static).update(self._NOMUX_DESC)
         elif i == self._ahp_index:
             self.query_one("#sub-desc", Static).update(self._AHP_DESC)
-        elif self._actions and 0 <= i < len(self._actions):
+        elif self._actions and i is not None and 0 <= i < len(self._actions):
             self.query_one("#sub-desc", Static).update(
                 ACTION_DESC.get(self._actions[i], ""))
 
     def _toggle_nomux(self) -> None:
+        if self._nomux_index is None:
+            return
         self._no_mux = not self._no_mux
         ol = self.query_one("#sub-list", OptionList)
         ol.replace_option_prompt_at_index(self._nomux_index, self._nomux_prompt())
         self._set_desc(self._nomux_index)
 
     def _toggle_ahp(self) -> None:
+        if self._ahp_index is None:
+            return
         self._ahp = not self._ahp
         ol = self.query_one("#sub-list", OptionList)
         ol.replace_option_prompt_at_index(self._ahp_index, self._ahp_prompt())
@@ -599,20 +608,20 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
             self._toggle_ahp()
             return
         action = self._actions[event.option_index]
-        seed = self._accepted_prompt(action)
+        seed = cast(Any, self)._accepted_prompt(action)
         if seed is None:
             return
         if action == "Resume" and self._can_prompt():
-            if self._confirm_prompt_resume(seed):
+            if cast(Any, self)._confirm_prompt_resume(seed):
                 return
             self.dismiss((action, self._no_mux, self._ahp, seed))
         else:
             self.dismiss((action, self._no_mux, self._ahp))
 
-    def _can_prompt(self):
-        return self._is_local and "Resume" in self._actions
+    def _can_prompt(self) -> bool:
+        return bool(self._is_local and "Resume" in self._actions)
 
-    def _advance_focus(self, widget):
+    def _advance_focus(self, widget: Any) -> None:
         self.query_one("#sub-list", OptionList).focus()
 
     def action_toggle_modifier(self) -> None:
@@ -630,39 +639,19 @@ class SubMenuScreen(ActionsPromptMixin, ModalScreen[tuple]):
             self.dismiss(None)
 
 class ScopeDlgScreen(ModalScreen[bool]):
-    """Native modal scope dialog for Clean/Sync and New-worktree options (#88 F4;
-    native-focus internals #88 NF1).
+    """Native modal scope dialog for Clean/Sync and New-worktree options (#88 F4).
 
-    Shared by ``cleanup`` (Clean/Sync) and ``optmenu`` (New-worktree
-    options): a multi-select list of option toggles, a ``[Confirm]
-    [Cancel]`` row, and -- for Clean/Sync -- a read-only impact list naming
-    exactly which worktrees the current selection will act on. Returns
-    ``dismiss(True)`` on Confirm / ``dismiss(False)`` on Cancel or Esc; the
-    toggles are mirrored back onto the passed ``dlg`` dict
-    (``opts[i]["on"]``) so the caller reads the confirmed selection
-    straight off it, and ``_union()``/``_impact_fn`` stay valid live.
-
-    **Native-focus internals (#88 NF1):** the toggles are a native Textual
-    ``SelectionList`` (one tab-stop; arrow to move, Space to toggle) and
-    the button row is a :class:`FocusGroup` (one tab-stop; ◀▶ to choose,
-    Enter to activate). Tab moves between the two (three, with
-    ``show_prompt`` -- see below). Esc/q cancel via ``BINDINGS``.
-
-    ``show_prompt``: when set, an optional free-text prompt field is composed
-    ABOVE the options list -- the dialog's full content stack is then
-    *header -> prompt -> options -> buttons*, with exactly three focus
-    stops (prompt box, options list, buttons), Tab cycling between them and
-    wrapping. The caller reads the collected text off ``self.seed_prompt``
-    (set the instant Confirm is pressed) after ``push_screen`` dismisses
-    ``True`` -- never meaningful otherwise. The New-worktree dialog
-    (``_open_optmenu``) is this flag's only caller; Clean/Sync never sets
-    it, so its dialog is pixel-for-pixel unchanged.
+    Shared by ``cleanup`` (Clean/Sync) and ``optmenu`` (New-worktree options):
+    optional seed prompt + semantic model selector, option toggles, optional
+    impact list, and ``[Confirm] [Cancel]`` FocusGroup. Returns ``dismiss(True)``
+    on Confirm or ``dismiss(False)`` on Cancel/Esc, mirroring toggle state back
+    onto ``dlg["opts"]``. Clean/Sync omits prompt/model so its UI stays unchanged.
     """
 
     CSS = """
     ScopeDlgScreen { align: center middle; background: $background 55%; }
     ScopeDlgScreen > #scope-frame {
-        width: 68; height: auto; max-height: 90%;
+        width: 68; height: auto; max-height: 90%; overflow-y: auto;
         border: round #ffaf00; background: $surface; padding: 1 2;
     }
     ScopeDlgScreen SelectionList {
@@ -700,6 +689,8 @@ class ScopeDlgScreen(ModalScreen[bool]):
     ScopeDlgScreen #scope-prompt { height: auto; padding: 0 0 1 0; }
     ScopeDlgScreen #scope-seed-hint { color: grey; height: auto; padding: 0 0 1 0; }
     ScopeDlgScreen TextArea { border: round grey; background: $surface; }
+    ScopeDlgScreen #scope-model-label { height: auto; color: grey; padding: 1 0 0 0; }
+    ScopeDlgScreen #scope-model { border: none; background: $surface; height: auto; padding: 0; }
     ScopeDlgScreen #scope-opts-label { height: auto; color: grey; padding: 1 0 0 0; }
     ScopeDlgScreen #scope-impact { height: auto; padding: 1 0 0 0; }
     ScopeDlgScreen #scope-buttons { width: 1fr; height: auto; padding: 1 0 0 0; }
@@ -710,7 +701,7 @@ class ScopeDlgScreen(ModalScreen[bool]):
     ]
 
     def __init__(
-        self, dlg, impact_fn=None, *, show_prompt: bool = False,
+        self, dlg: dict[str, Any], impact_fn: Any = None, *, show_prompt: bool = False,
         launch_local: bool | None = None, journal_enabled: bool = True,
     ) -> None:
         super().__init__()
@@ -720,23 +711,30 @@ class ScopeDlgScreen(ModalScreen[bool]):
         self._launch_local = launch_local
         self._journal_enabled = journal_enabled
         self.attempt_id: str | None = None
-        self.launch_decision: dict | None = None
+        self.launch_decision: dict[str, Any] | None = None
         self.seed_prompt = ""            # set on Confirm when show_prompt is True
+        if "model_slots" in dlg:
+            self._model_slots = tuple(dlg.get("model_slots") or ())
+        elif show_prompt:
+            from ...model_slots import configured_model_slots
+            self._model_slots = configured_model_slots()
+        else:
+            self._model_slots = ()
         if show_prompt:
             from .seed_prompt_field import compose_seed_prompt
 
-            self._prompt_widgets, self._prompt_rec = compose_seed_prompt()
+            self._prompt_widgets, self._prompt_rec = cast(Any, compose_seed_prompt)()
         else:
             self._prompt_widgets, self._prompt_rec = (), None
 
-    def _union(self) -> set:
-        s: set = set()
+    def _union(self) -> set[Any]:
+        s: set[Any] = set()
         for o in self._dlg["opts"]:
             if o["on"]:
                 s |= set(o.get("ids", ()))
         return s
 
-    def _opt_prompt(self, o) -> Text:
+    def _opt_prompt(self, o: dict[str, Any]) -> Text:
         t = Text(f"{o['label']:<14}", style=C_LABEL)
         if o.get("hint"):
             t.append("  " + o["hint"], style=C_META)
@@ -756,6 +754,7 @@ class ScopeDlgScreen(ModalScreen[bool]):
                     id="scope-seed-hint",
                 )
                 yield from self._prompt_widgets
+                yield from compose_model_selector(self._model_slots)
                 yield Static("Additional options:", id="scope-opts-label")
             yield _ScopeSelectionList(
                 *[(self._opt_prompt(o), i, o["on"]) for i, o in enumerate(opts)],
@@ -787,7 +786,10 @@ class ScopeDlgScreen(ModalScreen[bool]):
         for i, o in enumerate(self._dlg["opts"]):
             o["on"] = i in chosen
         if "target" in self._dlg:
-            selected = [o["label"] for o in self._dlg["opts"] if o["on"]]
+            slot = read_selected_slot(self, self._model_slots)
+            selected = ([slot.label] if slot is not None else []) + [
+                o["label"] for o in self._dlg["opts"] if o["on"]
+            ]
             prompt = Text(self._dlg.get("prompt", "Select:"), style=C_HEADER)
             prompt.append(
                 "\nSelected: " + (", ".join(selected) if selected else "none"),
@@ -796,6 +798,9 @@ class ScopeDlgScreen(ModalScreen[bool]):
             self.query_one("#scope-prompt", Static).update(prompt)
         if self._impact_fn is not None:
             self._update_impact()
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        self._sync_from_selection()
 
     def _update_impact(self) -> None:
         verb = self._dlg.get("verb", "Clean up")
@@ -812,10 +817,10 @@ class ScopeDlgScreen(ModalScreen[bool]):
         self.query_one("#scope-impact", Static).update(body)
 
     def on_selection_list_selected_changed(
-            self, event: SelectionList.SelectedChanged) -> None:
+            self, event: SelectionList.SelectedChanged[Any]) -> None:
         self._sync_from_selection()
 
-    def _advance_focus(self, widget) -> None:
+    def _advance_focus(self, widget: Any) -> None:
         """Enter from the (optional) prompt textarea (``_AutoExpandTextArea``'s
         own accept-and-advance mechanic) jumps straight to the button row,
         highlighting Create -- the prompt is almost always left blank or
@@ -842,8 +847,9 @@ class ScopeDlgScreen(ModalScreen[bool]):
             options = [o["label"] for o in self._dlg["opts"] if o["on"]]
             decision = new_decision(
                 self._dlg, self._collect_prompt(), is_local=self._launch_local is not False,
+                model_slot=read_selected_slot(self, self._model_slots),
             )
-            def saved(result):
+            def saved(result: dict[str, Any]) -> None:
                 self.attempt_id = result.get("attempt_id")
                 self.launch_decision = result
                 self.seed_prompt = result["options"]["seed_prompt"]
@@ -900,7 +906,7 @@ class CfgMenuScreen(ModalScreen[int]):
         Binding("q", "cancel", show=False),
     ]
 
-    def __init__(self, items, idx=0) -> None:
+    def __init__(self, items: Any, idx: int = 0) -> None:
         super().__init__()
         self._items = items
         self.idx = idx
@@ -960,7 +966,7 @@ class MaintMenuScreen(ModalScreen[int]):
         Binding("q", "cancel", show=False),
     ]
 
-    def __init__(self, actions, count) -> None:
+    def __init__(self, actions: Any, count: int) -> None:
         super().__init__()
         self._actions = actions
         self._count = count
@@ -977,7 +983,7 @@ class MaintMenuScreen(ModalScreen[int]):
         self._set_desc(0)
         ol.focus()
 
-    def _set_desc(self, i) -> None:
+    def _set_desc(self, i: int) -> None:
         if self._actions and 0 <= i < len(self._actions):
             self.query_one("#maint-desc", Static).update(
                 MAINT_ACTION_DESC.get(self._actions[i], ""))

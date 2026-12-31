@@ -12,11 +12,11 @@ installation, credential acquisition, profile mutation, or remote access on read
 ## Repository mesh
 
 [`src/agent_ssh/mesh.py`](../src/agent_ssh/mesh.py) selects the first existing
-`machines.yaml`, `.agent-worktrees/machines.yaml`, `config/machines.yaml`, or
-`.github/machines.yaml` in the calling Git repository. Without Git it walks
-parents without crossing a `.git` boundary. Explicit CLI `--path` preserves its
-native source selection. Missing optional mesh means no declared machines,
-not permission to borrow another repository's mesh.
+`machines.yaml`, `.agent-worktrees/machines.yaml` or `config/machines.yaml` in
+the calling Git repository. A `.github/machines.yaml` file is not read. Without
+Git it walks parents without crossing a `.git` boundary. Explicit CLI `--path`
+preserves its native source selection. Missing optional mesh means no declared
+machines, not permission to borrow another repository's mesh.
 
 The YAML (JSON fallback when YAML is unavailable) root contains a `machines`
 mapping keyed by logical machine ID. The read-only renderer projects:

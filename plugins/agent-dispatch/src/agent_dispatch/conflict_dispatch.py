@@ -19,7 +19,7 @@ title/goal/done-criteria rendering and shared safety clauses (suspend/resume,
 stagnation, resolution), and layers exactly one thing the recipe does not know
 about: which named sub-agent owns the domain-specific resolution *policy* (e.g.
 device-biased config resolution, or "never force-overwrite a hand-edited
-managed file" for instruction-projection sync) that recipe is deliberately
+managed file" for generated-file sync) that recipe is deliberately
 policy-agnostic about.
 
 Kept dependency-free and side-effect-free (no git, no network, no PR/task

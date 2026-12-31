@@ -122,13 +122,20 @@ class ServingRuntimeCapture:
         if threading.current_thread() is not self._thread or os.getpid() != self._pid:
             raise PrivateIPCError(Refusal.AUTHORITY)
         try:
+            from .db_runtime_binding import verify_database_binding
+            from .session_manager import SessionManager
+
             state = self._app.state
             if not isinstance(state.config, ServiceConfig):
                 raise PrivateIPCError(Refusal.AUTHORITY)
             if not isinstance(state.auth_token, str) or not state.auth_token:
                 raise PrivateIPCError(Refusal.AUTHORITY)
-            if state.session_manager._db is not state.db:
+            if (
+                type(state.session_manager) is not SessionManager
+                or state.session_manager._db is not state.db
+            ):
                 raise PrivateIPCError(Refusal.AUTHORITY)
+            verify_database_binding(state.db)
             if (
                 state.config.remote_acp or state.config.remote_acp_bindings
                 or state.config.remote_acp_auth_sources
@@ -188,8 +195,14 @@ class ServingRuntimeCapture:
                         raise PrivateIPCError(Refusal.AUTHORITY)
                     value["relay"] = None
                 else:
-                    value["relay"] = capture_relay(relay)
-                    for source in value["relay"]["sources"]:
+                    relay_state = capture_relay(relay)
+                    value["relay"] = relay_state
+                    sources = relay_state["sources"]
+                    if not isinstance(sources, list):
+                        raise PrivateIPCError(Refusal.AUTHORITY)
+                    for source in sources:
+                        if not isinstance(source, dict):
+                            raise PrivateIPCError(Refusal.AUTHORITY)
                         if (
                             source["env_var"] is not None
                             and source["env_var"] not in self._origins.required_environment

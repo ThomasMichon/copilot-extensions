@@ -1,20 +1,24 @@
 """In-process byte and provenance tests; no execution or filesystem effects."""
 
+from collections.abc import Callable
 import copy
 import hashlib
 import json
+from typing import Any
 
 import pytest
 
-from promotion_development_map import build_mapping, project_coverage, verify_mapping
+from promotion_development_map import (
+    build_mapping, project_coverage, validate_projection, verify_mapping,
+)
 
 DEV = "a" * 40
 TREE = "b" * 40
 SOURCE = b'__version__ = "1.0.0"\ndef answer():\n    return 42\n'
 
 
-def inputs(**changes):
-    result = {
+def inputs(**changes: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {
         "dev_sha": DEV, "candidate_tree": TREE, "sources": {"src/a.py": SOURCE},
         "candidate_sources": {"src/a.py": SOURCE}, "origins": {},
     }
@@ -22,14 +26,14 @@ def inputs(**changes):
     return result
 
 
-def resign(mapping):
+def resign(mapping: dict[str, Any]) -> None:
     unsigned = {k: v for k, v in mapping.items() if k != "digest"}
     mapping["digest"] = hashlib.sha256(json.dumps(
         unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
     ).encode()).hexdigest()
 
 
-def test_exact_source_is_byte_bound_and_canonical():
+def test_exact_source_is_byte_bound_and_canonical() -> None:
     args = inputs()
     mapping = build_mapping(**args)
     assert mapping["files"]["src/a.py"]["lines"] == {"1": 1, "2": 2, "3": 3}
@@ -39,7 +43,7 @@ def test_exact_source_is_byte_bound_and_canonical():
     assert build_mapping(**args) == mapping
 
 
-def test_vendor_copies_keep_identity_then_union_phase_contexts():
+def test_vendor_copies_keep_identity_then_union_phase_contexts() -> None:
     args = inputs(
         candidate_sources={"vendor/one.py": SOURCE, "vendor/two.py": SOURCE},
         origins={"vendor/one.py": "src/a.py", "vendor/two.py": "src/a.py"},
@@ -61,7 +65,7 @@ def test_vendor_copies_keep_identity_then_union_phase_contexts():
     assert raw == before
 
 
-def test_same_line_version_edit_maps_only_identical_lines():
+def test_same_line_version_edit_maps_only_identical_lines() -> None:
     args = inputs(candidate_sources={"src/a.py": SOURCE.replace(b"1.0.0", b"1.0.1-dev3")})
     mapping = build_mapping(**args)
     record = mapping["files"]["src/a.py"]
@@ -88,7 +92,7 @@ def test_same_line_version_edit_maps_only_identical_lines():
     SOURCE.replace(b"__version__ =", b"__version__  ="),
     SOURCE.replace(b"1.0.0", b"1.0.1").replace(b"__version__ =", b"__version__  ="),
 ])
-def test_unknown_rewrites_and_line_shifts_have_no_attribution(candidate):
+def test_unknown_rewrites_and_line_shifts_have_no_attribution(candidate: bytes) -> None:
     mapping = build_mapping(**inputs(candidate_sources={"src/a.py": candidate}))
     record = mapping["files"]["src/a.py"]
     assert record["transform"]["kind"] == "unmapped"
@@ -97,7 +101,7 @@ def test_unknown_rewrites_and_line_shifts_have_no_attribution(candidate):
     assert project_coverage({"coverage": {"src/a.py": {"1": ["test"]}}}, mapping)["coverage"] == {}
 
 
-def test_vendor_version_edits_are_not_blessed_as_same_path_stamps():
+def test_vendor_version_edits_are_not_blessed_as_same_path_stamps() -> None:
     mapping = build_mapping(**inputs(
         candidate_sources={"vendor/a.py": SOURCE.replace(b"1.0.0", b"1.0.1")},
         origins={"vendor/a.py": "src/a.py"},
@@ -105,7 +109,7 @@ def test_vendor_version_edits_are_not_blessed_as_same_path_stamps():
     assert mapping["files"]["vendor/a.py"]["unmapped_reason"] == "unsupported-transform"
 
 
-def test_generated_file_without_origin_keeps_unmapped_hits():
+def test_generated_file_without_origin_keeps_unmapped_hits() -> None:
     mapping = build_mapping(**inputs(candidate_sources={"generated/a.py": b"pass\n"}))
     result = project_coverage({"coverage": {"generated/a.py": {"1": ["test"]}}}, mapping)
     assert result["coverage"] == {}
@@ -118,12 +122,12 @@ def test_generated_file_without_origin_keeps_unmapped_hits():
     "C:/a.py", ".git/a.py", "a/.GIT/b.py", "a. /b.py", "a\x00.py", "a.pyc", "",
     "CON.py", "a/NUL/x.py", "cafe\u0301.py",
 ])
-def test_noncanonical_paths_are_rejected(path):
+def test_noncanonical_paths_are_rejected(path: str) -> None:
     with pytest.raises(ValueError):
         build_mapping(**inputs(candidate_sources={path: SOURCE}))
 
 
-def test_case_aliases_and_untrusted_origins_are_rejected():
+def test_case_aliases_and_untrusted_origins_are_rejected() -> None:
     for change in (
         {"candidate_sources": {"SRC/a.py": SOURCE}},
         {"origins": {"src/a.py": "missing.py"}},
@@ -139,12 +143,12 @@ def test_case_aliases_and_untrusted_origins_are_rejected():
     {"sources": {"src/a.py": "not bytes"}}, {"origins": []},
     {"candidate_sources": []}, {"sources": {1: SOURCE}},
 ])
-def test_invalid_identity_and_inventory_types_fail(change):
+def test_invalid_identity_and_inventory_types_fail(change: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         build_mapping(**inputs(**change))
 
 
-def test_two_candidates_one_dev_cannot_reuse_mapping():
+def test_two_candidates_one_dev_cannot_reuse_mapping() -> None:
     args = inputs()
     mapping = build_mapping(**args)
     for change in (
@@ -159,7 +163,7 @@ def test_two_candidates_one_dev_cannot_reuse_mapping():
             verify_mapping(mapping, **other)
 
 
-def test_digest_tampering_is_rejected_and_rehash_is_not_provenance():
+def test_digest_tampering_is_rejected_and_rehash_is_not_provenance() -> None:
     args = inputs()
     mapping = build_mapping(**args)
     mapping["files"]["src/a.py"]["lines"]["3"] = 2
@@ -180,7 +184,7 @@ def test_digest_tampering_is_rejected_and_rehash_is_not_provenance():
     lambda m: m["candidate_sources"].update({"src/a.py": "bad-hash"}),
     lambda m: m.update(extra="field"),
 ])
-def test_schema_types_and_rehashed_tampering_fail(mutate):
+def test_schema_types_and_rehashed_tampering_fail(mutate: Callable[[dict[str, Any]], Any]) -> None:
     args = inputs()
     mapping = build_mapping(**args)
     mutate(mapping)
@@ -200,12 +204,12 @@ def test_schema_types_and_rehashed_tampering_fail(mutate):
     {"coverage": {"src/a.py": {"1": [False]}}},
     {"coverage": {1: {}, "src/a.py": {}}},
 ])
-def test_invalid_raw_coverage_fails_closed(raw):
+def test_invalid_raw_coverage_fails_closed(raw: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         project_coverage(raw, build_mapping(**inputs()))
 
 
-def test_promotion_files_shape_preserves_import_context_and_original_record():
+def test_promotion_files_shape_preserves_import_context_and_original_record() -> None:
     raw = {
         "meta": {"branch_coverage": False},
         "files": {"src/a.py": {
@@ -226,7 +230,7 @@ def test_promotion_files_shape_preserves_import_context_and_original_record():
     assert raw == original
 
 
-def test_promotion_unmapped_version_line_keeps_empty_import_context():
+def test_promotion_unmapped_version_line_keeps_empty_import_context() -> None:
     raw = {"meta": {}, "files": {"src/a.py": {
         "executed_lines": [1], "contexts": {"1": [""]},
     }}, "totals": {}}
@@ -239,7 +243,7 @@ def test_promotion_unmapped_version_line_keeps_empty_import_context():
     assert result["raw_candidate"] == raw
 
 
-def test_legacy_empty_import_context_is_preserved():
+def test_legacy_empty_import_context_is_preserved() -> None:
     raw = {"coverage": {"src/a.py": {"1": [""]}}}
     assert project_coverage(raw, build_mapping(**inputs()))["coverage"] == {
         "src/a.py": {"1": [""]},
@@ -259,6 +263,29 @@ def test_legacy_empty_import_context_is_preserved():
     {"files": {"src/a.py": {"executed_lines": [1], "contexts": {1: [""]}}}},
     {"files": {"src/a.py": {"executed_lines": [1], "contexts": {"1": [False]}}}},
 ])
-def test_invalid_or_ambiguous_promotion_shape_is_rejected(raw):
+def test_invalid_or_ambiguous_promotion_shape_is_rejected(raw: dict[str, Any]) -> None:
+    mapping = build_mapping(**inputs())
     with pytest.raises(ValueError):
-        project_coverage(raw, build_mapping(**inputs()))
+        project_coverage(raw, mapping)
+    with pytest.raises(ValueError):
+        validate_projection(raw, mapping)
+
+
+def test_validate_projection_checks_raw_coverage_without_deepcopy(monkeypatch: pytest.MonkeyPatch) -> None:
+    mapping = build_mapping(**inputs())
+    raw = {
+        "meta": {"branch_coverage": False},
+        "files": {"src/a.py": {
+            "executed_lines": [1, 2, 3],
+            "contexts": {"1": [""], "3": ["test|call"]},
+            "missing_lines": [], "summary": {"covered_lines": 3},
+        }},
+        "totals": {"covered_lines": 3},
+    }
+    monkeypatch.setattr(copy, "deepcopy", lambda *_a, **_k: pytest.fail("validate_projection must not deepcopy raw coverage"))
+    validate_projection(raw, mapping)
+    with pytest.raises(ValueError, match="outside candidate contents"):
+        validate_projection({"coverage": {"src/a.py": {"4": ["test"]}}}, mapping)
+    with pytest.raises(ValueError, match="outside admitted candidate"):
+        validate_projection({"coverage": {"missing.py": {"1": ["test"]}}}, mapping)
+

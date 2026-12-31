@@ -6,9 +6,10 @@ import json
 import math
 import os
 import stat
+import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -19,6 +20,9 @@ _SUBSCRIPTIONS_SCHEMA = "agent-pull-requests.watch-subscriptions"
 # An ordered admission epoch of this executing implementation, not a payload
 # stamp or package version. Advance when older executors must not reactivate.
 WATCH_ENGINE_GENERATION = 1
+# Admission epoch persisted when isolated activeStateVersion == 2 map state is
+# enabled so prior v1-only executors cannot stop or reactivate a map owner.
+WATCH_MAP_ENGINE_GENERATION = 2
 TransitionPhase = Literal["absent", "prepared", "sealed-legacy", "import-ready", "active"]
 _TRANSITION_PHASES = {"prepared", "sealed-legacy", "import-ready", "active"}
 _REPARSE_POINT = 0x400
@@ -53,7 +57,22 @@ def watch_state_paths(root: Path | None = None) -> WatchStatePaths:
 
 
 class VersionedSubscriptions(list[dict[str, Any]]):
-    """Selected legacy entries that require complete, strict restoration."""
+    """Selected versioned entries that require complete, strict restoration."""
+
+    def __init__(
+        self,
+        entries: Iterable[dict[str, Any]] = (),
+        *,
+        storage_ids: tuple[str, ...] | None = None,
+        allow_callback_cwd: bool = False,
+        engine_generation: int | None = None,
+    ) -> None:
+        super().__init__(entries)
+        if storage_ids is not None and len(storage_ids) != len(self):
+            raise ValueError("versioned subscription storage identities must match entries")
+        self.storage_ids = storage_ids
+        self.allow_callback_cwd = allow_callback_cwd
+        self.engine_generation = engine_generation
 
 
 class StateWriteRefused(OSError):
@@ -66,7 +85,28 @@ class StateCommitUncertain(OSError):
 
 def state_dir() -> Path:
     override = os.environ.get("AGENT_PULL_REQUESTS_HOME", "").strip()
-    return Path(override) if override else Path.home() / ".agent-pull-requests"
+    if override:
+        return Path(override)
+    from agent_procutil._daemon_instance_identity import runtime_slot_paths
+
+    prefix = Path(sys.prefix).resolve()
+    layout = runtime_slot_paths(prefix)
+    if (
+        prefix.name == ".venv"
+        and layout is not None
+        and Path(__file__).resolve().is_relative_to(prefix)
+    ):
+        root = Path(layout[2])
+        if (
+            root.is_absolute()
+            and root.name == "agent-pull-requests"
+            and root.parent.name == "apps"
+            and root.parent.parent != root.parent
+        ):
+            return root
+    from agent_procutil.footprint import peer_root
+
+    return peer_root("agent-pull-requests", respect_env=False, strict=True)
 
 
 def lock_path() -> Path:
@@ -136,7 +176,7 @@ def read_transition_phase(
                 or type(data.get("version")) is not int or data["version"] not in {1, 2}
                 or not isinstance(data.get("phase"), str)
                 or data["phase"] not in _TRANSITION_PHASES
-                or (data["version"] == 2 and data["phase"] not in {"prepared", "sealed-legacy"})
+                or (data["version"] == 2 and data["phase"] not in {"prepared", "sealed-legacy", "active"})
             ):
                 raise ValueError("unsupported marker")
         except (ValueError, UnicodeError):
@@ -169,7 +209,7 @@ def _require_legacy_state(root: Path | None) -> None:
 
 def _atomic_write_json(
     path: Path, data: object, *, before_replace: Callable[[], None] | None = None,
-    create_parent: bool = True,
+    create_parent: bool = True, no_clobber: bool = False,
 ) -> None:
     if create_parent:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,13 +220,16 @@ def _atomic_write_json(
     tmp = Path(handle.name)
     try:
         with handle:
-            json.dump(data, handle, allow_nan=False)
+            json.dump(data, handle, allow_nan=False, separators=(",", ":"))
             handle.flush()
             os.fsync(handle.fileno())
         with _ATOMIC_REPLACE_LOCK:
             if before_replace is not None:
                 before_replace()
-            tmp.replace(path)
+            if no_clobber:
+                os.link(tmp, path)
+            else:
+                tmp.replace(path)
             if os.name != "nt":
                 try:
                     directory = os.open(path.parent, os.O_RDONLY)

@@ -27,6 +27,53 @@ import installer_engine as engine
 from installer_dependency_config import native_retained_path
 
 
+@pytest.mark.skipif(
+    not os.environ.get("MANAGER_RELEASE_INPUT_SNAPSHOT"),
+    reason="requires independently admitted standalone release and native wheel inputs",
+)
+@pytest.mark.parametrize("complete", [False, True], ids=["missing-dependencies", "relocated"])
+def test_manager_release_inputs_reach_regular_construction(
+    tmp_path: Path, complete: bool,
+) -> None:
+    import runpy
+
+    snapshot = Path(os.environ["MANAGER_RELEASE_INPUT_SNAPSHOT"])
+    selected = source_inputs.select_project(snapshot, "worktree-manager")
+    artifact = selected.project["artifact"]
+    profile = source_inputs._read(source_inputs._member(snapshot, selected.project["profile"]))
+    pool = source_inputs._member(snapshot, selected.project["wheel_inputs"])
+    rows = profile["wheels"] if complete else artifact["wheels"]
+    uv = shutil.which("uv")
+    assert uv is not None
+    deadline = time.monotonic() + 300
+
+    def prepare() -> Path:
+        return footprint.prepare_manager_release(
+            TOOLS.parent, selected.identity.source_commit, tmp_path / "prepared",
+            artifact=artifact, archives={w["filename"]: pool / w["filename"] for w in rows},
+            digests={w["filename"]: w["sha256"] for w in rows}, target=profile["target"],
+            policy_id=profile["approval_source"], acquisition_id=profile["acquisition_policy"],
+            uv=Path(uv), deadline=deadline,
+        )
+
+    if not complete:
+        with pytest.raises(profiles.ProfileError, match="incomplete applicable closure"):
+            prepare()
+        assert not (tmp_path / "prepared" / "footprint").exists()
+        return
+    exported = prepare() / "apps" / "worktree-manager"
+    reader = runpy.run_path(str(exported / "install.py"))
+    declaration = reader["_application"](exported)
+    slot = tmp_path / "versions" / declaration["construction"]["runtime_version"]
+    shutil.copytree(exported, slot)
+    runtime, install_engine = reader["_resources"](slot)
+    association = reader["_construction_inputs"](slot, declaration, runtime, install_engine, deadline)
+    install_engine.verify_application_wheels(association.wheels, slot)
+    assert association.source == selected.identity.document()
+    assert len(association.origins) == len(rows)
+    assert not (slot / ".venv").exists()
+
+
 def _code_snapshot(slot: Path) -> dict[str, tuple[bytes, int]]:
     return {
         path.relative_to(slot).as_posix(): (
@@ -189,10 +236,11 @@ def test_invalid_prepared_application_never_publishes_a_footprint(
 
 @pytest.mark.parametrize("branch", ["dev", "main"])
 @pytest.mark.parametrize("explicit_source", [False, True])
+@pytest.mark.parametrize("published", [False, True])
 def test_cli_delegates_the_exact_source_and_one_budget_to_canonical_preparation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     prepared: tuple[Path, Path, list[str]], capsys: pytest.CaptureFixture[str],
-    branch: str, explicit_source: bool,
+    branch: str, explicit_source: bool, published: bool,
 ) -> None:
     import local_install_source
 
@@ -213,13 +261,171 @@ def test_cli_delegates_the_exact_source_and_one_budget_to_canonical_preparation(
         "--source-checkout", str(tmp_path), "--source-commit", "a" * 40,
         "--main-head", "b" * 40, "--branch", branch, "--output", str(output), "--timeout", "30",
         *(["--source-descriptor", json.dumps(descriptor)] if explicit_source else []),
+        *(["--published-applications"] if published else []),
     ]) == 0
     assert seen[0]["components"] == ("worktree-manager",)
     assert seen[0]["branch"] == branch
+    assert seen[0]["published_applications"] is published
     assert seen[0]["uv"] == shutil.which("uv")
     assert seen[0].get("source_descriptor") == (descriptor if explicit_source else None)
     assert 0 < seen[0]["deadline"] - time.monotonic() <= 30
     assert json.loads(capsys.readouterr().out) == {"footprint": str(output / "footprint")}
+
+
+def test_cli_composes_the_closure_and_publishes_only_the_requested_applications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_install_source
+
+    output = tmp_path / "output"
+    roster: list[tuple[str, ...]] = []
+    def components(
+        repository: Path, commit: str, apps: tuple[str, ...], **_kw: Any,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        assert repository == tmp_path and commit == "a" * 40
+        roster.append(apps)
+        return ("worktree-manager", "dispatch-service", "agent-dispatch"), ("worktree-manager", "dispatch-service")
+    composed: list[tuple[str, ...]] = []
+    def prepare(
+        _repository: Path, _commit: str, _main: str, _destination: Path, **options: Any,
+    ) -> dict[str, str]:
+        composed.append(options["components"])
+        return {name: str(tmp_path / name) for name in options["components"]}
+    exported: list[dict[str, str]] = []
+    def export(snapshots: dict[str, str], destination: Path, **_kw: Any) -> Path:
+        exported.append(snapshots)
+        return destination / "footprint"
+    monkeypatch.setattr(footprint, "application_components", components)
+    monkeypatch.setattr(local_install_source, "prepare_applications", prepare)
+    monkeypatch.setattr(footprint, "export_prepared", export)
+    assert footprint.main([
+        "--source-checkout", str(tmp_path), "--source-commit", "a" * 40, "--main-head", "b" * 40,
+        "--branch", "dev", "--output", str(output), "--timeout", "30",
+        "--application", "worktree-manager", "--application", "agent-dispatch-service",
+    ]) == 0
+    assert roster == [("worktree-manager", "agent-dispatch-service")]
+    assert composed == [("worktree-manager", "dispatch-service", "agent-dispatch")]
+    assert exported == [{name: str(tmp_path / name) for name in ("worktree-manager", "dispatch-service")}]
+
+
+def test_export_only_cli_keeps_order_and_edges_without_preparing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import local_install_source
+
+    def refuse(*_args: Any, **_kw: Any) -> None:
+        raise AssertionError("export-only mode must not prepare")
+    calls: list[tuple[list[str], dict[str, tuple[str, ...]], dict[str, str] | None]] = []
+    def export(snapshots: dict[str, Path], destination: Path, **options: Any) -> Path:
+        calls.append((list(snapshots), options["dependencies"], options.get("projects")))
+        assert snapshots["beta"] == tmp_path / "b"
+        return destination
+    monkeypatch.setattr(local_install_source, "prepare_applications", refuse)
+    monkeypatch.setattr(footprint, "export", export)
+    output = tmp_path / "out"
+    assert footprint.main([
+        "--export-snapshots", json.dumps({"beta": str(tmp_path / "b"), "alpha": str(tmp_path / "a")}),
+        "--dependencies", json.dumps({"alpha": ["beta"]}), "--projects", json.dumps({"beta": "app"}),
+        "--output", str(output), "--timeout", "30",
+    ]) == 0
+    assert calls == [(["beta", "alpha"], {"alpha": ("beta",)}, {"beta": "app"})]
+    assert json.loads(capsys.readouterr().out) == {"footprint": str(output)}
+    with pytest.raises(SystemExit) as refused:
+        footprint.main(["--export-snapshots", json.dumps({"a": "relative"}), "--output", str(output)])
+    assert refused.value.code == 2
+    with pytest.raises(SystemExit) as refused:
+        footprint.main([
+            "--export-snapshots", json.dumps({"a": str(tmp_path / "a")}), "--projects", json.dumps({"a": 1}),
+            "--output", str(output),
+        ])
+    assert refused.value.code == 2
+
+
+def test_application_components_read_the_roster_from_the_commit(tmp_path: Path) -> None:
+    import prepare_runtime_source as source
+
+    deadline = time.monotonic() + 60
+    def git(*args: str) -> str:
+        return source._git(tmp_path, "-c", "user.name=Fixture", "-c",
+                           "user.email=fixture@example.invalid", *args, deadline=deadline)
+    def declare(directory: str, app: str, project: str, dependencies: list[str]) -> None:
+        (tmp_path / directory).mkdir(parents=True)
+        (tmp_path / directory / "application-source.json").write_text(json.dumps({
+            "schema": "copilot-extensions.application-source", "version": 1, "name": app,
+        }), encoding="utf-8")
+        (tmp_path / directory / "pyproject.toml").write_text(
+            f'[project]\nname = "{project}"\ndependencies = {json.dumps(dependencies)}\n', encoding="utf-8",
+        )
+
+    git("init", "--quiet")
+    declare("plugins/host", "host", "host", [])
+    declare("services/relay", "relay-app", "relay-app", ["host>=1"])
+    git("add", "-A")
+    git("commit", "--quiet", "-m", "roster")
+    commit = git("rev-parse", "HEAD")
+    shutil.rmtree(tmp_path / "services")
+    assert footprint.application_components(tmp_path, commit, ("relay-app",), deadline=deadline) == (
+        ("relay-service", "host"), ("relay-service",),
+    )
+    with pytest.raises(ValueError, match="declares no application"):
+        footprint.application_components(tmp_path, commit, ("absent",), deadline=deadline)
+
+
+def test_cli_forwards_and_validates_application_extras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_install_source
+
+    output = tmp_path / "output"
+    seen_dev: list[Any] = []
+    seen_wip: list[Any] = []
+
+    def components(
+        _repo: Path, _commit: str, apps: tuple[str, ...], **_kw: Any,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return apps, apps
+
+    def prepare(
+        _repo: Path, _commit: str, _main: str, _dest: Path, **options: Any,
+    ) -> dict[str, str]:
+        seen_dev.append(options.get("extras"))
+        return {name: str(tmp_path / name) for name in options["components"]}
+
+    def prepare_wip(
+        _repo: Path, _commit: str, _main: str, _dev: str, _dest: Path, **options: Any,
+    ) -> dict[str, str]:
+        seen_wip.append(options.get("extras"))
+        return {name: str(tmp_path / name) for name in options["components"]}
+
+    monkeypatch.setattr(footprint, "application_components", components)
+    monkeypatch.setattr(local_install_source, "prepare_applications", prepare)
+    monkeypatch.setattr(footprint, "prepare_frozen", prepare_wip)
+    monkeypatch.setattr(footprint, "export_prepared", lambda _s, dest, **_kw: dest / "footprint")
+
+    extras_json = json.dumps({"agent-index": ["server", "store"]})
+    assert footprint.main([
+        "--source-checkout", str(tmp_path), "--source-commit", "a" * 40, "--main-head", "b" * 40,
+        "--branch", "dev", "--output", str(output), "--timeout", "30",
+        "--application", "worktree-manager", "--application", "agent-index",
+        "--application-extras", extras_json,
+    ]) == 0
+    assert seen_dev == [{"agent-index": ("server", "store")}]
+
+    assert footprint.main([
+        "--source-checkout", str(tmp_path), "--source-commit", "a" * 40, "--main-head", "b" * 40,
+        "--branch", "wip", "--dev-head", "c" * 40, "--output", str(output), "--timeout", "30",
+        "--application", "worktree-manager", "--application", "agent-index",
+        "--application-extras", extras_json,
+    ]) == 0
+    assert seen_wip == [{"agent-index": ("server", "store")}]
+
+    with pytest.raises(ValueError, match="Invalid --application-extras"):
+        footprint._parse_application_extras(extras_json, ("worktree-manager",))
+    with pytest.raises(ValueError, match="Invalid --application-extras"):
+        footprint._parse_application_extras('{"agent-index": ["server", "server"]}', ("agent-index",))
+    with pytest.raises(ValueError, match="Invalid --application-extras"):
+        footprint._parse_application_extras("not-json", ("agent-index",))
+
 
 
 @pytest.mark.parametrize("options", [("--branch", "wip"), ("--branch", "dev", "--dev-head", "c" * 40)])
@@ -316,10 +522,12 @@ def frozen_repo(tmp_path: Path) -> tuple[Path, str, str]:
     return repository, dev, commit
 
 
-@pytest.mark.parametrize("parent_components", [False, True])
+@pytest.mark.parametrize(("parent_components", "policy"), [
+    (False, "governed"), (True, "seasoned-public"),
+])
 def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen_repo: tuple[Path, str, str],
-    parent_components: bool,
+    parent_components: bool, policy: str,
 ) -> None:
     import local_install_source as preparation
     import prepare_runtime_source as source
@@ -342,7 +550,7 @@ def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
         assert built == output / "inputs" and record["source_commit"] == commit
         assert options == {
             "projects": ("standalone:worktree-manager",), "uv": "fixture-uv",
-            "deadline": deadline, "retain_toolchain": True,
+            "deadline": deadline, "retain_toolchain": True, "source_policy": policy,
         }
         seen.append("build")
         yield record, "toolchain"
@@ -363,13 +571,152 @@ def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
     if parent_components:
         (tmp_path / "intermediate").mkdir()
         selected_output = tmp_path / "intermediate" / ".." / output.name
+    policy_option: dict[str, Any] = {} if policy == "governed" else {"source_policy": policy}
     result = footprint.prepare_frozen(
         repository, commit, dev, dev, selected_output, uv="fixture-uv", deadline=deadline,
+        **policy_option,
     )
     assert result == {"worktree-manager": str(output / "snapshot")}
     assert seen == ["compose", "build", "profile", "settled"]
     assert json.loads((output / "applications.json").read_text()) == {"fixture": True}
     assert (repository / "input.txt").read_text() == "unselected dirty bytes\n"
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_frozen_preparation_discards_its_output_only_when_published_applications_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen_repo: tuple[Path, str, str],
+    published: bool,
+) -> None:
+    import local_install_source as preparation
+
+    repository, dev, commit = frozen_repo
+    output = tmp_path / "prepared"
+
+    def compose(repo: Path, selected: str, main: str, built: Path, **options: Any) -> dict[str, Any]:
+        assert options.get("published_applications", False) is published
+        built.mkdir(parents=True)
+        (built / "partial.txt").write_text("partial")
+        raise ValueError("application 'worktree-manager' is not published in the promoted tree")
+
+    monkeypatch.setattr(preparation, "compose", compose)
+    with pytest.raises(ValueError, match="is not published"):
+        footprint.prepare_frozen(
+            repository, commit, dev, dev, output, uv="fixture-uv",
+            deadline=time.monotonic() + 60, published_applications=published,
+        )
+    assert output.exists() is not published
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_frozen_roster_refusal_discards_the_created_output_for_published_applications(
+    tmp_path: Path, frozen_repo: tuple[Path, str, str], published: bool,
+) -> None:
+    repository, dev, commit = frozen_repo
+    output = tmp_path / "prepared"
+    with pytest.raises(ValueError, match="Invalid frozen application roster"):
+        footprint.prepare_frozen(
+            repository, commit, dev, dev, output, uv="fixture-uv", deadline=time.monotonic() + 60,
+            components=("worktree-manager", "worktree-manager"), published_applications=published,
+        )
+    assert output.exists() is not published
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_unconfirmed_native_cleanup_keeps_the_failed_output_and_its_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chained: bool,
+) -> None:
+    import source_preparation_process as processes
+
+    class Unsettled(Exception):
+        pass
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("an unsettled preparation output must not be removed")
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+    (output / "worker-output.txt").write_text("may still be written")
+    monkeypatch.setattr(
+        processes, "procutil_module",
+        lambda _name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=forbidden),
+    )
+    cleanup = Unsettled("cleanup unconfirmed")
+    with pytest.raises(Exception) as caught:
+        with processes.discard_on_failure(output, enabled=True):
+            if chained:
+                raise ValueError("preparation failed") from cleanup
+            raise cleanup
+    assert caught.value is cleanup or caught.value.__cause__ is cleanup
+    assert (output / "worker-output.txt").exists()
+
+
+def test_unconfirmed_cleanup_held_as_the_context_is_not_hidden_by_an_unrelated_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import source_preparation_process as processes
+
+    class Unsettled(Exception):
+        pass
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("an unsettled preparation output must not be removed")
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+    monkeypatch.setattr(
+        processes, "procutil_module",
+        lambda _name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=forbidden),
+    )
+    with pytest.raises(RuntimeError):
+        with processes.discard_on_failure(output, enabled=True):
+            try:
+                raise Unsettled("cleanup unconfirmed")
+            except Unsettled:
+                raise RuntimeError("preparation failed") from ValueError("unrelated cause")
+    assert output.exists()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_export_failure_discards_the_prepared_output_only_for_published_applications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    output = tmp_path / "prepared"
+    output.mkdir()
+
+    def export(snapshots: dict[str, Path], destination: Path, **options: Any) -> Path:
+        assert destination == output / "footprint"
+        destination.mkdir()
+        (destination / "partial.txt").write_text("partial")
+        raise ValueError("export validation failed")
+
+    monkeypatch.setattr(footprint, "export", export)
+    with pytest.raises(ValueError, match="export validation failed"):
+        footprint.export_prepared(
+            {"worktree-manager": str(tmp_path)}, output, published_applications=published, deadline=time.monotonic() + 30,
+        )
+    assert output.exists() is not published
+
+
+def test_incomplete_discard_of_a_failed_output_is_reported_with_its_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import source_preparation_process as processes
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+
+    class Unsettled(Exception):
+        pass
+
+    monkeypatch.setattr(
+        processes, "procutil_module",
+        lambda name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=lambda *a, **k: False),
+    )
+    with pytest.raises(OSError, match="remains at") as error:
+        with processes.discard_on_failure(output, enabled=True):
+            raise ValueError("preparation failed")
+    assert str(output) in str(error.value)
+    assert isinstance(error.value.__cause__, ValueError)
 
 
 def test_export_returns_normalized_directly_consumable_path(
@@ -741,35 +1088,40 @@ def test_actual_prepared_manager_full_setup_and_source_unavailable_repeat(
             assert not updated.slot.exists()
             assert (application.root / "current-version").read_text().strip() == application.version
             manifest.write_bytes(original_manifest)
-            staged = invoke(secondary, [*arguments, "--stage"])
-            assert staged.returncode == 0, (staged.stdout, staged.stderr)
-            assert updated.slot.is_dir()
-            assert (application.root / "current-version").read_text().strip() == application.version
-            assert mux_daemon_cutover._health_check(
-                repeated_endpoint.client_host, repeated_endpoint.port, root=application.root,
-                generation=application.version,
-            )
+            # Cold staging can outlast the idle linger; hold real consumer demand on A.
+            with _manager_subscriber(repeated_endpoint, application.root):
+                staged = invoke(secondary, [*arguments, "--stage"])
+                assert staged.returncode == 0, (staged.stdout, staged.stderr)
+                assert updated.slot.is_dir()
+                assert (application.root / "current-version").read_text().strip() == application.version
+                assert mux_daemon_cutover._health_check(
+                    repeated_endpoint.client_host, repeated_endpoint.port, root=application.root,
+                    generation=application.version,
+                )
             incoming_pid: int | None = None
             incoming_code: dict[str, tuple[bytes, int]] | None = None
-            for attempt in range(2):
-                advanced = invoke(secondary, arguments)
-                assert advanced.returncode == 0, (advanced.stdout, advanced.stderr)
-                selected = mux_daemon_cutover.routed_endpoint(application.root)
-                assert selected is not None and selected.version == updated.version
-                assert selected.pid is not None
-                if attempt:
-                    assert selected.pid == incoming_pid
-                    assert incoming_code is not None
-                    _assert_code_unchanged(updated.slot, incoming_code)
-                else:
-                    incoming_code = _code_snapshot(updated.slot)
-                incoming_pid = selected.pid
-                assert mux_daemon_cutover._health_check(
-                    selected.client_host, selected.port, root=application.root,
-                    generation=updated.version,
-                )
-                assert (application.root / "current-version").read_text().strip() == updated.version
-                assert state.read_bytes() == b'{"preserve":true}\n'
+            with ExitStack() as incoming_demand:
+                for attempt in range(2):
+                    advanced = invoke(secondary, arguments)
+                    assert advanced.returncode == 0, (advanced.stdout, advanced.stderr)
+                    selected = mux_daemon_cutover.routed_endpoint(application.root)
+                    assert selected is not None and selected.version == updated.version
+                    assert selected.pid is not None
+                    if attempt:
+                        assert selected.pid == incoming_pid
+                        assert incoming_code is not None
+                        _assert_code_unchanged(updated.slot, incoming_code)
+                    else:
+                        incoming_code = _code_snapshot(updated.slot)
+                    incoming_pid = selected.pid
+                    assert mux_daemon_cutover._health_check(
+                        selected.client_host, selected.port, root=application.root,
+                        generation=updated.version,
+                    )
+                    if not attempt:
+                        incoming_demand.enter_context(_manager_subscriber(selected, application.root))
+                    assert (application.root / "current-version").read_text().strip() == updated.version
+                    assert state.read_bytes() == b'{"preserve":true}\n'
             reverse = invoke(secondary, [
                 str(tmp_path / "concealed-incoming"), "--apps-root", str(application.root.parent),
                 "--apply", "--timeout", str(max(1, deadline - time.monotonic())),

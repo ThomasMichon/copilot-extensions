@@ -61,7 +61,7 @@ stateDiagram-v2
 | `proposed` | `queued` on approval; `abandoned` on permitted retirement. |
 | `queued` | `claimed` by an eligible worker or the pool allocator. With no available slot, the task can stay queued; this is not a failed launch. A guarded reset can return it to `proposed`. |
 | `claimed` | `started` only on affirmative worker acceptance. A permitted request for input can move it to `suspended`. Yield or exhausted startup can return it to `queued`; the latter retains old resource obligations and applies a cooldown. |
-| `started` | `submitted` with a result; `suspended` to wait; `queued` on guarded yield/recovery. |
+| `started` | `submitted` with a result; `suspended` to wait (auto-suspend on `idle_turn` requires Bridge `quiescent=True` and non-forced conditional parking `if_quiescent=true`, restoring `started` on HTTP 409 busy so active turns, startup reattach, background tasks/shells, schedules, or status subscriptions are never killed); `queued` on guarded yield/recovery. |
 | `suspended` | `started` on accepted resume; `submitted` on completion; `queued` on explicit release or qualified recovery. Requesting a wake can leave it **suspended** until its worker actually resumes. |
 | `submitted` | `completed` on confirmation; `started` if the original worker must revise the result; `queued` if reopened for reassignment. A task configured without required verification can submit and confirm in one transaction. |
 | `completed`, `abandoned` | Terminal. `dead_letter` is a historical task value, not another current state. |

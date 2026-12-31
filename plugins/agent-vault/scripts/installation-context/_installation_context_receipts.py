@@ -549,9 +549,11 @@ def stamp_context(
         environment=resolution_environment,
     )
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     marketplace_id = _string_property(resolved, "marketplaceId")
     resolved_plugin_id = _string_property(resolved, "pluginId")

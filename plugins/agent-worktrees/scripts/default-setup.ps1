@@ -67,6 +67,7 @@ param(
     [string]$LaunchSeedNativeRoot,
     [string]$LaunchSeedPreserveId,
     [string]$LaunchNativeResumeSession,
+    [switch]$LaunchAutomaticRestore,
     [string]$LaunchAttemptId,
     [string]$LaunchResolutionId,
     [string]$LaunchParentId,
@@ -113,17 +114,127 @@ if ($ExecutionDirectory) {
     $CopilotArgs = @('-C', $ExecutionDirectory) + $CopilotArgs
 }
 
+function Resolve-SetupInstallRoot {
+    $seedRoot = Get-Variable -Name LaunchSeedNativeRoot -ValueOnly -ErrorAction SilentlyContinue
+    if ($seedRoot -and [IO.Path]::IsPathRooted($seedRoot)) {
+        return $seedRoot
+    }
+    if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
+        return $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
+    }
+    if ($env:AGENT_RT_ROOT) {
+        return $env:AGENT_RT_ROOT
+    }
+    $_fpH = @(
+        (Join-Path $PSScriptRoot 'footprint-paths.ps1'),
+        (Join-Path $PSScriptRoot '..\bin\footprint-paths.ps1')
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($_fpH) {
+        . $_fpH
+        return Resolve-CopilotExtensionRoot -Name 'agent-worktrees'
+    }
+    $_fpSel = Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'install-footprint'
+    $_fpNew = $false
+    if (Test-Path -LiteralPath $_fpSel -PathType Leaf) {
+        try {
+            $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
+            if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
+                $_fs = [IO.File]::Open($_fpSel, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                try {
+                    $_buf = New-Object byte[] 65; $_read = 0
+                    while ($_read -lt $_buf.Length) {
+                        $_n = $_fs.Read($_buf, $_read, $_buf.Length - $_read); if ($_n -eq 0) { break }; $_read += $_n
+                    }
+                } finally { $_fs.Dispose() }
+                if ($_read -le 64) {
+                    $_fpNew = ((New-Object Text.UTF8Encoding($false, $true)).GetString($_buf, 0, $_read) -cmatch '^new(?:\r?\n)?\z')
+                }
+            }
+        } catch { }
+    }
+    if ($_fpNew) {
+        return Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
+    }
+    return Join-Path $env:USERPROFILE '.agent-worktrees' # footprint-path: allow standalone-fallback
+}
+
+function Write-AwSetupFailureTelemetry {
+    param([string]$Reason = 'setup_script_failed', [string]$Stage = 'worktree_init')
+    try {
+        $resolvedRoot = if ($env:AGENT_WORKTREES_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:AGENT_WORKTREES_CONFIG_DIR)) {
+            $env:AGENT_WORKTREES_CONFIG_DIR
+        } else {
+            Resolve-SetupInstallRoot
+        }
+        if (Get-Command Write-AwFailureTelemetry -ErrorAction SilentlyContinue) {
+            Write-AwFailureTelemetry -Stage $Stage -Reason $Reason -Outcome 'failure' -ConfigRoot $resolvedRoot
+            return
+        }
+        if (-not $resolvedRoot -or -not [IO.Path]::IsPathRooted($resolvedRoot) -or $resolvedRoot.StartsWith('\\') -or $resolvedRoot.StartsWith('//')) { return }
+        if ($null -ne $script:AwSetupTelemetryInFlight) {
+            if ($script:AwSetupTelemetryInFlight.Async.IsCompleted) {
+                try { $null = $script:AwSetupTelemetryInFlight.Ps.EndInvoke($script:AwSetupTelemetryInFlight.Async) } catch {}
+                try { $script:AwSetupTelemetryInFlight.Ps.Dispose() } catch {}
+                $script:AwSetupTelemetryInFlight = $null
+            } else {
+                return
+            }
+        }
+        $ps = [powershell]::Create()
+        $null = $ps.AddScript({
+            param($BaseDir, $StageName, $ReasonName)
+            try {
+                try {
+                    $bRoot = [IO.Path]::GetPathRoot($BaseDir)
+                    if ($IsWindows -and $bRoot -and [IO.DriveInfo]::new($bRoot).DriveType -eq [IO.DriveType]::Network) { return }
+                } catch {}
+                $configPath = Join-Path $BaseDir 'telemetry.json'
+                if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
+                $cfgItem = Get-Item -LiteralPath $configPath -Force -ErrorAction Stop
+                if (($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cfgItem.Length -gt 65536) { return }
+                $parsed = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false))) -ErrorAction Stop
+                if ($null -eq $parsed -or $null -eq $parsed.retained_spool) { return }
+                $bucketDir = [string]$parsed.retained_spool.directory
+                if (-not $bucketDir -or -not [IO.Path]::IsPathRooted($bucketDir) -or $bucketDir.StartsWith('\\') -or $bucketDir.StartsWith('//')) { return }
+                try {
+                    $dRoot = [IO.Path]::GetPathRoot($bucketDir)
+                    if ($IsWindows -and $dRoot -and [IO.DriveInfo]::new($dRoot).DriveType -eq [IO.DriveType]::Network) { return }
+                } catch {}
+                $retainedDir = Join-Path $bucketDir 'retained'
+                if (-not (Test-Path -LiteralPath $retainedDir -PathType Container)) { return }
+                $retItem = Get-Item -LiteralPath $retainedDir -Force -ErrorAction Stop
+                if ($retItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+                $target = Join-Path $retainedDir 'agent-worktrees-shell-telemetry.jsonl'
+                if (Test-Path -LiteralPath $target) {
+                    $tItem = Get-Item -LiteralPath $target -Force -ErrorAction Stop
+                    if (($tItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $tItem.PSIsContainer -or $tItem.Length -ge 4194304) { return }
+                }
+                $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                $line = ('{"attempt":1,"kind":"stage","outcome":"failure","reason":"' + $ReasonName +
+                    '","source":"agent-worktrees","source_schema":"worktrees.lifecycle.v2","stage":"' + $StageName +
+                    '","ts":' + $ts + '}' + "`n")
+                [IO.File]::AppendAllText($target, $line, [Text.UTF8Encoding]::new($false))
+            } catch {}
+        }).AddArgument($resolvedRoot).AddArgument($Stage).AddArgument($Reason)
+        $async = $ps.BeginInvoke()
+        if ($async.AsyncWaitHandle.WaitOne(500)) {
+            try { $null = $ps.EndInvoke($async) } finally { $ps.Dispose() }
+        } else {
+            $script:AwSetupTelemetryInFlight = @{ Ps = $ps; Async = $async }
+            try { $null = $ps.BeginStop($null, $null) } catch {}
+        }
+    } catch {}
+}
+
 function Get-SetupRuntimePython {
     if ($RuntimePython) { return $RuntimePython }
-    $runtimeRoot = if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
-        $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
-    } else { Join-Path $env:USERPROFILE '.agent-worktrees' }
+    $runtimeRoot = Resolve-SetupInstallRoot
     $resolver = Join-Path $runtimeRoot 'bin\resolve-runtime.ps1'
     if (-not (Test-Path -LiteralPath $resolver)) { return $null }
     $previousRoot = $env:AGENT_RT_ROOT
     $AwPy = $null
     try {
-        if ($env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) { $env:AGENT_RT_ROOT = $runtimeRoot }
+        $env:AGENT_RT_ROOT = $runtimeRoot
         . $resolver
         return $AwPy
     } finally {
@@ -151,6 +262,7 @@ if ($LaunchSeedPreparation) {
         )
     )
     if ($LaunchSeedPreparation -eq 'admission') { $setupArguments += '--admission-only' }
+    if ($LaunchAutomaticRestore) { $setupArguments += '--automatic-restore' }
     foreach ($pair in @(
         @('--seed-id', $LaunchSeedId), @('--preserve-seed-id', $LaunchSeedPreserveId),
         @('--native-resume-session', $LaunchNativeResumeSession),
@@ -180,6 +292,9 @@ if ($LaunchSeedPreparation) {
     $LaunchParentId = [string]$nativeSetup.operation_id
     Remove-Item Env:AGENT_WORKTREES_LAUNCH_EXECUTION -ErrorAction SilentlyContinue
 }
+
+Get-ChildItem Env:AGENT_WORKTREES_IDENTITY_VAULT_* -ErrorAction SilentlyContinue |
+    Remove-Item -ErrorAction SilentlyContinue
 
 try {
 # ── --stdio (ACP) mode: keep human output off the JSON-RPC channel ────────
@@ -225,6 +340,7 @@ if ($SetupHook -and -not $Recovery) {
         }
     }
     if (-not $guardPythonExecutable) {
+        Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
         [Console]::Error.WriteLine(
             'ERROR: agent-worktrees runtime is unavailable; cannot validate the setup config root.'
         )
@@ -237,9 +353,11 @@ if ($SetupHook -and -not $Recovery) {
     $guardedConfigRoot = (& $guardPythonExecutable @configRootArgs | Out-String).Trim()
     $configRootExit = $LASTEXITCODE
     if ($configRootExit -ne 0) {
+        Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
         exit $configRootExit
     }
     if (-not $guardedConfigRoot) {
+        Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
         [Console]::Error.WriteLine('ERROR: agent-worktrees returned an empty setup config root.')
         exit 3
     }
@@ -264,12 +382,34 @@ if ($EnvScript) {
     if (Test-Path -LiteralPath $EnvScript) {
         Write-Host "  Env:      $EnvScript" -ForegroundColor DarkGray
         $captured = & cmd.exe /c "call `"$EnvScript`" >nul 2>&1 && set" 2>$null
+        # A parent that upper-cased the block (e.g. Python's os.environ) makes
+        # `set` echo SYSTEMROOT; restore the standard spelling. Win32 keeps an
+        # existing name's casing on update, so a re-cased name is removed first.
+        $canonical = @{}
+        foreach ($known in 'SystemRoot', 'SystemDrive', 'ComSpec', 'Path', 'windir', 'ProgramFiles',
+            'ProgramFiles(x86)', 'ProgramW6432', 'ProgramData', 'CommonProgramFiles',
+            'CommonProgramFiles(x86)', 'CommonProgramW6432', 'DriverData', 'PSModulePath') {
+            $canonical[$known] = $known
+        }
+        $existingKeys = @{}
+        foreach ($key in [Environment]::GetEnvironmentVariables('Process').Keys) { $existingKeys[$key] = $key }
         foreach ($line in $captured) {
             $eq = $line.IndexOf('=')
             if ($eq -gt 0) {
                 $name = $line.Substring(0, $eq)
                 $value = $line.Substring($eq + 1)
+                if ($name -ceq $name.ToUpperInvariant() -and $canonical.ContainsKey($name)) {
+                    $name = $canonical[$name]
+                }
+                $existingKey = $existingKeys[$name]
+                if ($existingKey -and $existingKey -cne $name) {
+                    [Environment]::SetEnvironmentVariable($existingKey, $null, 'Process')
+                }
+                if ($name.ToUpperInvariant().StartsWith('AGENT_WORKTREES_IDENTITY_VAULT_')) {
+                    continue
+                }
                 [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+                $existingKeys[$name] = $name
             }
         }
     } else {
@@ -277,16 +417,12 @@ if ($EnvScript) {
     }
 }
 
+Get-ChildItem Env:AGENT_WORKTREES_IDENTITY_VAULT_* -ErrorAction SilentlyContinue |
+    Remove-Item -ErrorAction SilentlyContinue
+
 # ── Environment ──────────────────────────────────────────────────────────
-# Resolve the project from CWD (git-like); fall back to the directory name if
-# the CLI is unavailable (e.g. recovery mode).
-$project = $null
-$agentWorktreesCmd = Get-Command agent-worktrees -ErrorAction SilentlyContinue
-if ($agentWorktreesCmd) {
-    $project = (& $agentWorktreesCmd.Source get project 2>$null |
-        Select-Object -First 1)
-}
-if (-not $project) { $project = Split-Path -Leaf $PWD }
+# Fast local project label without spawning a blocking CLI subprocess before Copilot.
+$project = Split-Path -Leaf $PWD
 $env:WORKTREE_MACHINE = $Machine
 
 # ── Repo setup hook (vault / MCP; repo-specific) ─────────────────────────
@@ -305,40 +441,57 @@ if ($SetupHook -and -not $Recovery) {
             & pwsh.exe -NoProfile -NoLogo -File $SetupHook -Machine $Machine
         }
         if ($LASTEXITCODE -ne 0) {
+            Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
             Write-Warning "Setup hook exited with code $LASTEXITCODE; continuing to launch."
         }
     } else {
+        Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
         Write-Warning "Setup hook not found: $SetupHook"
     }
 }
 
 # ── Welcome banner ───────────────────────────────────────────────────────
+# Read HEAD directly (<1 ms) instead of spawning git branch / git status across large repos.
 $branch = '(detached)'
-$dirty = $null
-$gitCmd = Get-Command git -ErrorAction SilentlyContinue
-if ($gitCmd) {
-    $resolvedBranch = & $gitCmd.Source branch --show-current 2>$null
-    if ($resolvedBranch) { $branch = $resolvedBranch }
-    $dirty = & $gitCmd.Source status --porcelain 2>$null
-}
-$status = if ($dirty) { 'dirty' } else { 'clean' }
+$gitCmd = $null
+try {
+    $dotGit = Join-Path $PWD.ProviderPath '.git'
+    $gitDir = $null
+    if (Test-Path -LiteralPath $dotGit -PathType Container) {
+        $gitDir = $dotGit
+    } elseif (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+        $gitPtr = [IO.File]::ReadAllText($dotGit).Trim()
+        if ($gitPtr -match '^gitdir:\s*(.+)$') {
+            $rawDir = $Matches[1].Trim()
+            $gitDir = if ([IO.Path]::IsPathRooted($rawDir)) { $rawDir } else { Join-Path $PWD.ProviderPath $rawDir }
+        }
+    }
+    if ($gitDir) {
+        $headFile = Join-Path $gitDir 'HEAD'
+        if (Test-Path -LiteralPath $headFile -PathType Leaf) {
+            $headText = [IO.File]::ReadAllText($headFile).Trim()
+            if ($headText -match '^ref:\s*refs/heads/(.+)$') { $branch = $Matches[1] }
+        }
+    }
+} catch {}
 
 Write-Host ''
 Write-Host "  Project:  $project" -ForegroundColor Cyan
-Write-Host "  Branch:   $branch ($status)"
+Write-Host "  Branch:   $branch"
 Write-Host "  Machine:  $Machine"
 Write-Host "  Path:     $PWD"
 Write-Host ''
 
 # ── Launch Copilot ───────────────────────────────────────────────────────
-# Stage 3 (copilot_invoked): fired right before Copilot actually starts, so a
-# setup failure earlier never falsely reports invocation. Best-effort and
-# detached, mirroring launch-session.ps1's Write-ActivityLog.
+# Stage 3 (copilot_invoked): fired right before Copilot actually starts, off the
+# critical path (no synchronous get worktree-id subprocess before Copilot).
 function Invoke-CopilotInvokedLog {
     $awPy = Get-SetupRuntimePython
     if (-not ($awPy -and (Test-Path -LiteralPath $awPy))) { return }
     try {
-        $wtId = & $awPy -I -m agent_worktrees get worktree-id 2>$null
+        $wtId = if ($LaunchSeedRecord) { [IO.Path]::GetFileNameWithoutExtension($LaunchSeedRecord) }
+                elseif ($nativeSetupRecord) { [IO.Path]::GetFileNameWithoutExtension($nativeSetupRecord) }
+                else { $null }
         if (-not $wtId) { return }
         Start-Process -FilePath 'conhost.exe' -ArgumentList (@('--headless', "`"$awPy`"",
             '-I', '-m', 'agent_worktrees', 'activity-log', 'copilot_invoked',
@@ -349,19 +502,32 @@ function Invoke-CopilotInvokedLog {
 
 function Resolve-CopilotApplication {
     <# Forwarders may route literal multiline prompts through cmd.exe. Prefer
-       a concrete CLI, retaining the original fallback when none is available. #>
+       a concrete CLI, retaining the original fallback when none is available.
+       On Windows, reject non-executable shims (such as extensionless npm POSIX
+       shell scripts) before recording fallbacks or returning a candidate. #>
+    $isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
     $commands = @(Get-Command copilot -CommandType Application -All `
         -ErrorAction SilentlyContinue)
+    if ($isWindowsHost) {
+        $commands += @(Get-Command copilot -CommandType ExternalScript -All `
+            -ErrorAction SilentlyContinue)
+    }
+    $windowsNative = @('.exe', '.com')
+    $windowsWrappers = @('.cmd', '.bat', '.ps1')
+    $windowsAllowed = $windowsNative + $windowsWrappers
     $fallback = $null
+    $windowsAppsFallback = $null
     foreach ($command in $commands) {
         $source = [string]$command.Source
+        if (-not $source) { continue }
+        $ext = [IO.Path]::GetExtension($source)
+        if ($isWindowsHost -and ($ext -notin $windowsAllowed)) { continue }
         if (
-            $source -and
             $source -notmatch '\\WindowsApps\\' -and
             (Test-Path -LiteralPath $source -PathType Leaf)
         ) {
             if (-not $fallback) { $fallback = $command }
-            if ([IO.Path]::GetExtension($source) -in @('.cmd', '.bat')) { continue }
+            if ($ext -in $windowsWrappers) { continue }
             $companion = Join-Path (Split-Path -Parent $source) 'copilot'
             if (Test-Path -LiteralPath $companion -PathType Leaf) {
                 $stream = $null
@@ -382,9 +548,18 @@ function Resolve-CopilotApplication {
             }
             return $command
         }
+        if (
+            $source -match '\\WindowsApps\\' -and
+            -not $windowsAppsFallback -and
+            (Test-Path -LiteralPath $source) -and
+            -not (Test-Path -LiteralPath $source -PathType Container)
+        ) {
+            $windowsAppsFallback = $command
+        }
     }
     if ($fallback) { return $fallback }
-    return $commands | Select-Object -First 1
+    if ($windowsAppsFallback) { return $windowsAppsFallback }
+    return $null
 }
 
 function Invoke-CopilotBackend {
@@ -392,9 +567,19 @@ function Invoke-CopilotBackend {
     $backendRecord = $LaunchSeedRecord
     if (
         -not $backendRecord -and $nativeSetup -and
-        [IO.Path]::GetFileName($Executable) -in @('copilot', 'copilot.exe') -and
-        (Test-AwHeadedPreparation $LaunchSeedNativeRoot (Get-AwNativeSeedRuntime $LaunchSeedNativeRoot))
-    ) { $backendRecord = $nativeSetupRecord }
+        [IO.Path]::GetFileName($Executable) -in @('copilot', 'copilot.exe')
+    ) {
+        $contractDiagnostics = @{}
+        $headedSupported = Test-AwHeadedPreparation $LaunchSeedNativeRoot (
+            Get-AwNativeSeedRuntime $LaunchSeedNativeRoot
+        ) -Diagnostics $contractDiagnostics
+        if ($contractDiagnostics['timed_out'] -eq $true) {
+            Write-AwNativeSeedContractProbeTimeout -Diagnostics $contractDiagnostics
+            $global:LASTEXITCODE = 3
+            return
+        }
+        if ($headedSupported) { $backendRecord = $nativeSetupRecord }
+    }
     if (-not $backendRecord) {
         if (
             -not $nativeSetup -and $LeadingArgs.Count -eq 0 -and
@@ -402,10 +587,12 @@ function Invoke-CopilotBackend {
         ) {
             $backendPython = Get-SetupRuntimePython
             if (-not $backendPython -and $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT) {
+                Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
                 throw 'Normalized Copilot runtime is unavailable; no backend started.'
             }
             if ($backendPython) {
                 if (-not (Test-Path -LiteralPath $backendPython -PathType Leaf)) {
+                    Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
                     throw 'Normalized Copilot runtime is unavailable; no backend started.'
                 }
                 & $backendPython -I -m agent_worktrees.normalized_backend -- $Executable @CopilotArgs
@@ -433,7 +620,8 @@ function Invoke-CopilotBackend {
             -SeedId $LaunchSeedId -Command (@($Executable) + $LeadingArgs + $CopilotArgs) `
             -LaunchAttemptId $LaunchAttemptId -LaunchResolutionId $LaunchResolutionId -LaunchParentId $LaunchParentId `
             -AdmissionOnly:($LaunchSeedPreparation -eq 'admission') `
-            -PreserveSeedId $LaunchSeedPreserveId -NativeResumeSession $LaunchNativeResumeSession
+            -PreserveSeedId $LaunchSeedPreserveId -NativeResumeSession $LaunchNativeResumeSession `
+            -AutomaticRestore:$LaunchAutomaticRestore
         $global:LASTEXITCODE = $code
         return
     }
@@ -470,6 +658,7 @@ try {
     if ($CopilotPath) {
         $overrideCmd = Get-Command $CopilotPath -ErrorAction SilentlyContinue
         if (-not $overrideCmd) {
+            Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
             Write-Error "Configured Copilot executable not found: $CopilotPath"
             exit 1
         }
@@ -481,6 +670,7 @@ try {
             Invoke-CopilotInvokedLog
             Invoke-CopilotBackend $ghCmd.Source @('copilot')
         } else {
+            Write-AwSetupFailureTelemetry -Reason 'setup_script_failed'
             Write-Error 'Neither copilot nor gh found on PATH.'
             exit 1
         }

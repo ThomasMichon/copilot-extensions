@@ -1,0 +1,52 @@
+{
+  "schema": "copilot-extensions.service-contract/v1",
+  "service_id": "agent-pull-requests-service",
+  "domain": "pull-requests",
+  "template_id": "pull-requests.service",
+  "service_ref": "services/pr",
+  "image_name": "ghcr.io/copilot-extensions/agent-pull-requests-service",
+  "containerfile": "services/pr/Containerfile",
+  "context_dir": ".",
+  "default_port": 8789,
+  "health_path": "/readyz",
+  "readiness_probe": {
+    "type": "exec",
+    "command": [
+      "python",
+      "-I",
+      "-m",
+      "agent_pull_requests_service",
+      "ready",
+      "--status",
+      "/state/pr-watch/service-status.json"
+    ],
+    "auth_required": false,
+    "interval_seconds": 10,
+    "timeout_seconds": 3,
+    "start_period_seconds": 10,
+    "retries": 3
+  },
+  "config_mount": {
+    "path": "/config",
+    "read_only": true
+  },
+  "state_mount": {
+    "path": "/state",
+    "read_only": false
+  },
+  "requires_gateway_conduit": true,
+  "requires_vault_client": true,
+  "non_root_uid": 65532,
+  "protocol_versions": {
+    "api": {
+      "min": 1,
+      "max": 1
+    },
+    "gateway_conduit": 2
+  },
+  "state_compatibility": {
+    "schema_version": 1,
+    "compatible_from": 1,
+    "retention_policy": "preserve-on-delete"
+  }
+}

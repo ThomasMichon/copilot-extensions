@@ -124,49 +124,17 @@ def _safe_file(path: Path, root: Path) -> tuple[str, Path | None]:
 
 
 def _strip_comment(raw: str) -> str:
-    quote = ""
-    escaped = False
-    for index, character in enumerate(raw):
-        if escaped:
-            escaped = False
-            continue
-        if quote == '"' and character == "\\":
-            escaped = True
-            continue
-        if character in {"'", '"'}:
-            if not quote:
-                quote = character
-            elif quote == character:
-                quote = ""
-            continue
-        if character == "#" and not quote and (
+    for index, character in _yaml_tokenizer().unquoted(raw, ConfigError):
+        if character == "#" and (
             index == 0 or raw[index - 1].isspace()
         ):
             return raw[:index]
-    if quote:
-        raise ConfigError("unterminated quoted scalar")
     return raw
 
 
 def _split_mapping(text: str) -> tuple[str, str]:
-    quote = ""
     depth = 0
-    escaped = False
-    for index, character in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-        if quote == '"' and character == "\\":
-            escaped = True
-            continue
-        if character in {"'", '"'}:
-            if not quote:
-                quote = character
-            elif quote == character:
-                quote = ""
-            continue
-        if quote:
-            continue
+    for index, character in _yaml_tokenizer().unquoted(text, ConfigError):
         if character == "{":
             depth += 1
         elif character == "}":
@@ -174,13 +142,7 @@ def _split_mapping(text: str) -> tuple[str, str]:
             if depth < 0:
                 raise ConfigError("unbalanced flow mapping")
         elif character == ":" and depth == 0:
-            key = text[:index].strip()
-            if (
-                not key
-                or not (key[0].isalpha() or key[0] == "_")
-                or not all(char.isalnum() or char in "_-" for char in key)
-            ):
-                raise ConfigError("unsupported mapping key")
+            key = cast(str, _yaml_tokenizer().mapping_key(text[:index], _parse_scalar, ConfigError))
             return key, text[index + 1 :].strip()
     raise ConfigError("expected a mapping entry")
 
@@ -193,7 +155,7 @@ def _parse_scalar(text: str) -> Any:
             raise ConfigError("unterminated quoted scalar")
         if text[0] == '"':
             try:
-                return json.loads(text)
+                return _yaml_tokenizer().double_quoted(text)
             except ValueError as exc:
                 raise ConfigError("invalid quoted scalar") from exc
         return text[1:-1].replace("''", "'")
@@ -211,22 +173,7 @@ def _parse_scalar(text: str) -> Any:
         if not inner:
             return {}
         result: dict[str, Any] = {}
-        quote = ""
-        start = 0
-        parts: list[str] = []
-        for index, character in enumerate(inner):
-            if character in {"'", '"'}:
-                if not quote:
-                    quote = character
-                elif quote == character:
-                    quote = ""
-            elif character == "," and not quote:
-                parts.append(inner[start:index])
-                start = index + 1
-        if quote:
-            raise ConfigError("unterminated flow mapping quote")
-        parts.append(inner[start:])
-        for part in parts:
+        for part in _yaml_tokenizer().split_flow(inner, ConfigError):
             key, value = _split_mapping(part.strip())
             if key in result:
                 raise ConfigError(f"duplicate key: {key}")
@@ -238,7 +185,7 @@ def _parse_scalar(text: str) -> Any:
         inner = text[1:-1].strip()
         if not inner:
             return []
-        return [_parse_scalar(item.strip()) for item in inner.split(",")]
+        return [_parse_scalar(item.strip()) for item in _yaml_tokenizer().split_flow(inner, ConfigError)]
     if any(character in text for character in "[]{}") or text in {"|", ">"}:
         raise ConfigError("unsupported YAML scalar")
     try:
@@ -251,18 +198,17 @@ def _parse_scalar(text: str) -> Any:
         return text
 
 
+@cache
+def _yaml_tokenizer() -> ModuleType:
+    path = Path(__file__).with_name("config_yaml.py")
+    module = ModuleType(__name__ + "_yaml")
+    module.__file__ = str(path)
+    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
+    return module
+
+
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
-    tokens: list[tuple[int, str]] = []
-    for raw in text.splitlines():
-        if "\t" in raw:
-            raise ConfigError("tabs are not supported in YAML indentation")
-        content = _strip_comment(raw).rstrip()
-        if not content.strip():
-            continue
-        stripped = content.lstrip(" ")
-        if stripped.startswith(("%", "---", "...")):
-            raise ConfigError("YAML directives and document markers are unsupported")
-        tokens.append((len(content) - len(stripped), stripped))
+    tokens = cast(list[tuple[int, str]], _yaml_tokenizer().tokenize(text, _strip_comment, ConfigError))
     if not tokens:
         return {}
 
@@ -310,7 +256,7 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
                 nested_item, index = parse_block(index, tokens[index][0])
                 result.append(nested_item)
                 continue
-            if ":" not in remainder:
+            if remainder.startswith(("'", '"')) or ":" not in remainder:
                 result.append(_parse_scalar(remainder))
                 if index < len(tokens) and tokens[index][0] > indent:
                     raise ConfigError("scalar list item has nested content")

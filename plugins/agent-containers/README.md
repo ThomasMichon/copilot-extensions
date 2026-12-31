@@ -21,12 +21,30 @@ this plugin and work standalone; without agent-bridge only bridge addressing
 
 ## Application-project qualification
 
-The internal `__source-setup` and `__source-start` callbacks validate
-configuration strictly and repeatably without
-starting Docker, fleet members, relays or Session Hosts. Containers has no
-installation-owned resident. Configuration admission is not serving readiness:
-the existing `installer-readiness` command separately reports configured and
-provisioned fleet state.
+READY-command entry admits the selected application interpreter through the
+shared prepared-only UV resolver before module execution. Missing UV or admission
+support fails with explicit setup guidance, without acquiring prerequisites or
+entering first-use provisioning. The independently declared evaluator, selected
+installation context/generation, runtime and state roots, argument/stdio/exit
+forwarding and readiness isolation remain unchanged. The existing publication
+policy still governs genuinely absent-runtime first use. These checks do not
+establish fleet readiness or migrate every child producer; see the
+[isolated command controls](tests/README.md).
+
+The required-context gate records native entry refusals through the packaged
+fixed-cause evidence owner. Ordinary module dispatch optionally uses the
+payload-local command-evidence archive on the same admitted interpreter;
+unavailable evidence assets preserve original forwarding. Readiness retains its
+isolated probe. Windows automatic application-entry traces and error reports use
+the existing writer; POSIX automatic reporting remains disabled. These local
+diagnostic records establish neither container readiness nor backend acceptance.
+
+The installed application declares only the `__source-setup` callback. It
+validates configuration without starting Docker, fleet members, relays or
+Session Hosts. The application has no host service of its own. Older Managers
+can still call `__source-start`, which validates configuration but does not
+start anything. Use `installer-readiness` to check configured and provisioned
+fleet state.
 
 After strict configuration admission, setup publishes the explicit plain
 `providers.d/agent-containers.standalone.json` contribution through the shared
@@ -83,6 +101,31 @@ origin as a separate bounded item, sharing only its fixture-owned installed
 slot and restoring every moved resource. This preserves every refusal control
 without accumulating nine child probes in one item deadline.
 
+## Standalone installer Python
+
+Explicit `scripts/init.sh` install/init/provision and the matching PowerShell
+actions establish UV 0.8.0+ and the canonical exact installer helper before
+reading source identity. Missing UV uses Astral's user-local prerequisite setup
+and durable command exposure; it does not require Manager, winget, ambient
+Python or pip, or a private runtime-local UV download. Source checkouts reference
+the canonical providers; released payloads carry their own materialized closure.
+Source stamping only inspects prepared prerequisites and never acquires them.
+Ordinary non-Source stamping retains its existing native path.
+
+The helper request is independent of the application's Python 3.11 request.
+The existing profile constructor builds through managed UV on POSIX and the
+canonical managed signed-venv helper on Windows. It never falls back to ambient
+Python/`py` or an unrestricted stdlib venv. Closed-wheel installation retains
+its admitted Python/UV inputs. Profile intent, source target, immutable-slot
+reuse, construction/retention leases, health and activation remain unchanged.
+The POSIX governed-feed bridge reads pip configuration through its canonical
+helper without executing an ambient pip command.
+
+The isolated [installer controls](tests/test_installer_bootstrap.py) exercise
+raw and materialized prepared-only refusal, inert cold prerequisite acquisition,
+source-reader ordering and real managed application construction. They do not
+perform a production installation or qualify host fleet readiness.
+
 ## Legacy runtime removal
 
 Use `scripts/init.ps1 -Action uninstall -InstallDir <root>` or
@@ -95,6 +138,19 @@ owned deploy manifest last. It never purges the root, coordination leases,
 ancestors, unproven runtime ownership and live processes refuse explicitly.
 An older installer-engine without the finite entry-name API refuses; there is
 no purge fallback.
+
+Uninstall requires UV 0.8.0 or newer and the already-prepared exact managed
+installer request (currently CPython 3.11.18). It does not enumerate PATH
+Python or launchers, acquire an interpreter, or borrow the runtime being
+removed. Both shells retain the full outside-root executable/prefix check;
+the POSIX no-flock path receives that same admitted interpreter explicitly.
+Windows selection and its original-prefix probe share a thirty-second deadline
+through the existing native Job capture, with cleanup reserved inside it.
+The helper refuses a reader without that callback contract rather than
+downgrading to unbounded capture.
+Missing prerequisites refuse before finite helper entry. Prepare prerequisites
+through explicit installation management. These removal controls do not
+establish installed-host or native-stamp acceptance.
 
 The adapter passes its trusted `scripts/uninstall-profile.json` to canonical
 `installer_engine_uninstall.py`; it does not own a second custody or cleanup
@@ -514,14 +570,20 @@ unchanged.
   logs but does not block cross-effort dispatch. Restricted destructive
   lifecycle adds a separate provider-owned hold: while a member is being checked
   for recreate/remove, new borrows and provider launches are refused.
+- **Stage input for a headless task** — When a task needs a file on a borrowed, trusted driver-backed member, run `agent-containers stage-ref <name> --effort <lease-holder> --expected-instance <container-id> --expected-runtime <runtime-id> --file <host-path> --json`. Get `lease`, `container_id` and `runtime_identity` from the member's `agent-containers fleet --json` row. Pass the returned `path` to the worker and remove the staged file before releasing the member.
 - **`container:` resolver** — `agent-bridge send container:<name> "..."`
   is served through agent-bridge's declarative provider registry. The
   `agent-containers` binstub implements `namespace-list`,
   `namespace-resolve`, `namespace-ensure-ready`, `namespace-recreate`, and
   `relay-profile`; bridge shells out to those commands rather than requiring
   this package in the bridge venv. Inventory uses one `docker ps` query without
-  a separate version preflight; missing CLI, daemon and query failures remain
-  errors, not successful empty inventories. `namespace-recreate` is the destructive,
+  a separate version preflight; missing CLI, permission/query failures, remote
+  endpoint errors, and daemon failures for explicit Docker fleets remain errors,
+  not successful empty inventories. When only external-driver fleets are
+  configured, or when a local Docker pipe/socket is absent and no explicit
+  Docker fleet is configured, Docker contributes an empty inventory so
+  external-driver hosts do not trip the `container:` namespace circuit breaker.
+  `namespace-recreate` is the destructive,
   target-scoped parity seam: it removes only the identity-checked Docker
   instance of one trusted configured member, recreates the same deterministic
   name, and reports the new instance identity without exposing launch data.
@@ -689,8 +751,11 @@ the worker (seed for a new session, a message on rejoin).
 canonical in-repo location, matching every other plugin's own
 `.copilot-extensions/<plugin-id>/...` convention, see
 [`docs/configuration.md`](../../docs/configuration.md) -- then the legacy
-bare `./containers.yaml`, which remains readable, then
-`~/.agent-containers/containers.yaml`, then an optional agent-worktrees
+bare `./containers.yaml`, which remains readable, then the footprint-selected
+machine-local root (`$AGENT_CONTAINERS_HOME/containers.yaml`, or
+`~/.copilot-extensions/apps/agent-containers/containers.yaml` under the `new`
+install footprint and `~/.agent-containers/containers.yaml` under `legacy`),
+then an optional agent-worktrees
 knowledge-overlay fallback when that binstub exists and the current harness is
 bound to external state). Built-in defaults target a generic VS Code dev
 container (`exec_user: vscode`, `workspace_folder: /workspace`,
@@ -803,15 +868,17 @@ fleets:
 ```
 
 This reads the configured account's **live** Copilot CLI login from this
-host's own `~/.copilot/config.json` (`authTokens`/`loggedInUsers` --
-completely separate storage from `gh`'s own OAuth store, so `gh auth
-status` is unaffected) at every launch -- never the vault, never minted or
-refreshed by agent-containers itself. The operator keeps it current simply
-by running `copilot login` as that account on this host; agent-containers
-only ever reads whatever is currently there, and fails closed (refuses to
-launch, naming the exact fallback command below) if that account has no
-live login yet. An unset `copilot_cli_account` is an admission failure in the
-default host-Copilot mode, not a request to use repository credentials.
+host's own `~/.copilot/config.json` (`authTokens`, with Windows Credential
+Manager fallback when the config path is not overridden) at every launch.
+This is separate from `gh`'s OAuth store, so `gh auth status` is unaffected.
+If no token is available, the launch is refused. Run `copilot login` on the
+host if the account is absent. If the config lists the account as signed in
+under `loggedInUsers` but no token is available, check the host credential
+store (re-running `copilot login` on Windows can refresh a missing Credential
+Manager entry, while repeating `copilot login` will not fix an unsupported or
+disabled OS credential store fallback) or use the manual fallback below. An unset `copilot_cli_account` is an
+admission failure in the default host-Copilot mode, not a request to use
+repository credentials.
 Restricted fleets never receive this (or any) host credential,
 same hard boundary as `forward_gh_token`.
 
@@ -903,11 +970,10 @@ per-launch source rereads, child argv/environment isolation and fail-closed
 behavior, not live OAuth or inference success. Restricted native-proxy
 launches remain separate and never receive a host inference token.
 
-**Worst case: no live login exists anywhere for the configured account yet.**
-Run the device-code flow INSIDE a running container of the target fleet
-instead of on the bare host (useful when the host itself can't run an
-interactive OAuth flow, or you'd rather not touch the host's own default
-login):
+**Manual fallback: the host cannot provide a token for the configured account.**
+From an interactive terminal, run the device-code flow in a running trusted
+container whose runtime supports an interactive TTY. A runtime that only
+streams stdin and stdout cannot run this command:
 
 ```bash
 agent-containers copilot-login myrepo-1 --account inference-user
@@ -1443,3 +1509,13 @@ CLI exposes:
   absolute binstub.
 - `agent-containers config-migrate` — stamps/migrates only the machine-local
   `~/.agent-containers/containers.yaml`; repo/cwd configs are read-only.
+
+## CLI Convergence (`agent-cli-core`)
+
+`agent-containers` supports `[DATA]` `--format {table,json,jsonl}` on query verbs
+(`fleet`, `leases`, `drivers`), `[PROC]` `--dry-run` plans on lifecycle/lease
+mutations (`up`, `down`, `start`, `rm`, `stop`, `remove`, `borrow`, `release`),
+`container`/`fleet`/`lease` noun-verb routing, `MIGRATION_MAP` `[CLI-RELEARN]`
+forwarding, and `$CE_JOB_ID` emergent lease artifact recording, gated behind
+KillSwitch GUID `2e8b5c41-6d19-4a73-9b04-8f3c1e7a5d29`.
+

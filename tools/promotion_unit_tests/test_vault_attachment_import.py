@@ -20,6 +20,24 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "plugins/agent-vault/src/agent_vault"
 
 
+def health_builder(namespace: dict[str, Any]) -> None:
+    """Compose the actual pure health owner without importing the service actor."""
+    contract: dict[str, Any] = {}
+    exec(compile(
+        (SOURCE / "cache_observation_contract.py").read_bytes(),
+        str(SOURCE / "cache_observation_contract.py"), "exec",
+    ), contract)
+    namespace["describe"] = contract["describe"]
+    tree = ast.parse((SOURCE / "service_health.py").read_bytes())
+    node = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "generation_health"
+    )
+    exec(compile(
+        ast.Module(body=[node], type_ignores=[]), str(SOURCE / "service_health.py"), "exec",
+    ), namespace)
+
+
 class MissingPath:
     suffix = ""
 
@@ -74,7 +92,7 @@ class Backend:
 def owner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     name = "promotion_vault_attachment"
     package = ModuleType(name)
-    package.__dict__["__path__"] = []
+    package.__dict__["__path__"] = [str(SOURCE)]
     monkeypatch.setitem(sys.modules, name, package)
     config = ModuleType(name + ".config")
     config_tree = ast.parse((SOURCE / "config.py").read_bytes())
@@ -437,7 +455,10 @@ def test_create_only_cli_uses_additive_action_and_truthful_custody(
 def test_import_cli_preserves_ordinary_dispatch_and_requires_explicit_mode(
     owner: SimpleNamespace,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    legacy = importlib.import_module(owner.package + ".legacy_attachment_cli")
+    monkeypatch.setattr(legacy, "Path", MissingPath)
     tree = ast.parse((SOURCE / "cli.py").read_bytes())
     node = next(
         node
@@ -449,7 +470,6 @@ def test_import_cli_preserves_ordinary_dispatch_and_requires_explicit_mode(
         "__package__": owner.package,
         "Any": Any,
         "sys": sys,
-        "Path": MissingPath,
     }
     exec(
         compile(
@@ -575,6 +595,7 @@ def test_capability_tracks_supported_cli_input_custody(
     )
     namespace: dict[str, Any] = {
         "os": SimpleNamespace(name=platform),
+        "sys": SimpleNamespace(platform="linux" if platform == "posix" else "win32"),
         "Any": Any,
         "CACHE_TARGET_CAPABILITY": "synthetic-existing-capability",
     }
@@ -604,8 +625,10 @@ def test_capability_tracks_supported_cli_input_custody(
         _PROCESS_VERSION="synthetic",
         PROCESS_GENERATION="synthetic-generation",
         PROTOCOL=1,
+        cache_warm_selection=SimpleNamespace(capabilities=lambda: {}),
         supported_versions=lambda: [],
     )
+    health_builder(namespace)
     exec(
         compile(
             ast.Module(body=[health], type_ignores=[]),
@@ -626,6 +649,7 @@ def test_capability_tracks_supported_cli_input_custody(
                 _generation=None,
                 _runtime_can_work=True,
                 _attachment_import_owner="synthetic-owner",
+                _cache_observation_receiver="a" * 32,
             )
         )
         assert result["key_attachment_import_versions"] == ([1] if capable else [])
@@ -750,7 +774,7 @@ def test_preferred_mutation_never_falls_through_after_acceptance(
         }
 
     route.registry.register_transport(
-        preferred, before_builtin=True, single_attempt=True, priority=1,
+        preferred, before_builtin=True, single_attempt=True, priority=1, bind=lambda _ctx: preferred,
     )
     route.registry.register_transport(other, before_builtin=True, priority=2)
     route.registry.register_transport(other)
@@ -826,7 +850,7 @@ def test_selected_connector_and_context_survive_rebinding_and_loss(
     )
     if native_route == "extension":
         route.registry.register_transport(
-            selected, before_builtin=True, single_attempt=True,
+            selected, before_builtin=True, single_attempt=True, bind=lambda _ctx: selected,
         )
     health = route.owner.cli.send_command(
         {"action": "ping", "health_only": True},
@@ -878,7 +902,7 @@ def test_import_command_refuses_cross_boundary_or_changed_context_before_private
         )
     if selection == "windows-extension":
         route.registry.register_transport(
-            selected, before_builtin=True, single_attempt=True,
+            selected, before_builtin=True, single_attempt=True, bind=lambda _ctx: selected,
         )
     assert route.owner.client.command(SimpleNamespace(
         require_running=True, entry="new-key", key_file="/synthetic/example.key",

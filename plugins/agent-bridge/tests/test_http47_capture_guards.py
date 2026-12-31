@@ -29,6 +29,14 @@ ROOT = Path(__file__).resolve().parents[3]
 SEED_STATES = pytest.mark.parametrize(
     "repository", ["initial", "registered-refresh"], indirect=True
 )
+RETAINED_INPUT_BLOBS = {
+    evidence.CURRENT + "worktree-render-worktree_entry-generation-36.json":
+        "851a79d528f24a0910b4a88dc82fcd80ef243f81",
+    "plugins/agent-bridge/docs/delegation-contract.md":
+        "01c333a5e9c2bc255808b6d1afdb63f7bd77c033",
+    "plugins/agent-bridge/tests/test_session_host.py":
+        "2d080256bfefd5fa548e36eb1bf3bb7cf2548316",
+}
 
 
 def test_http47_capture_source_lookup_scans_the_proof_only_at_admission() -> None:
@@ -106,19 +114,64 @@ def fixture_git(root: Path, *args: str) -> str:
     return evidence.git(root, *options, *args).decode("utf-8").strip()
 
 
-def copy_fixture_source(destination: Path, path: str, registry: dict[str, Any]) -> None:
+def retained_fixture_bytes(path: str, expected: str, blobs: Iterator[str]) -> bytes:
+    for blob in dict.fromkeys(blobs):
+        assert re.fullmatch(r"[0-9a-f]{40}", blob)
+        try:
+            data = evidence.git(ROOT, "--no-replace-objects", "cat-file", "blob", blob)
+        except ValueError:
+            continue
+        if git_evidence.sha256_bytes(data) == expected:
+            return data
+    raise ValueError(f"no retained fixture blob matches the registered digest: {path}")
+
+
+def copy_fixture_source(
+    destination: Path, path: str, registry: dict[str, Any], *, retain_cohort: bool = False,
+) -> None:
+    foreign = {
+        row["path"]: (row["sha256"], contract["provenance"])
+        for contract in registry["contracts"] if contract["id"] != "agent-bridge.http-wire"
+        for row in contract["source_paths"]
+    } if retain_cohort else {}
+    if retain_cohort and path in RETAINED_INPUT_BLOBS:
+        expected = {
+            row["path"]: row["sha256"] for contract in registry["contracts"] for row in contract["fixtures"]
+        } | {
+            row["reference_path"]: row["reference_sha256"]
+            for row in registry["deferred_contracts"] if "reference_path" in row
+        } | {name: identity[0] for name, identity in foreign.items()}
+        # Reconstruct the registered inputs in the disposable cohort only.
+        destination.write_bytes(retained_fixture_bytes(
+            path, expected[path], iter((RETAINED_INPUT_BLOBS[path],)),
+        ))
+        return
     source = ROOT / path
-    if not source.exists():
-        sources = {
-            row["path"]: row for contract in registry["contracts"]
-            for row in contract["source_paths"]
-        }
-        row = sources[path]
-        canonical = sources[row["current_path"]]
-        assert "current_path" not in canonical and row["sha256"] == canonical["sha256"]
-        source = ROOT / canonical["path"]
-        assert git_evidence.sha256_bytes(source.read_bytes()) == row["sha256"]
-    shutil.copyfile(source, destination)
+    if source.exists():
+        if path in foreign:
+            expected, provenance = foreign[path]
+            if git_evidence.sha256_bytes(source.read_bytes()) != expected:
+                destination.write_bytes(retained_fixture_bytes(path, expected, (
+                    item["source_git_blob"] for item in provenance if item["source_path"] == path
+                )))
+                return
+        shutil.copyfile(source, destination)
+        return
+    sources = {
+        row["path"]: row for contract in registry["contracts"]
+        for row in contract["source_paths"]
+    }
+    row = sources[path]
+    canonical_path = row["current_path"]
+    canonical = sources[canonical_path]
+    assert "current_path" not in canonical and row["sha256"] == canonical["sha256"]
+    data = (ROOT / canonical_path).read_bytes()
+    if git_evidence.sha256_bytes(data) != row["sha256"]:
+        data = retained_fixture_bytes(path, row["sha256"], (
+            item["source_git_blob"] for contract in registry["contracts"]
+            for item in contract["provenance"] if item["source_path"] == canonical_path
+        ))
+    destination.write_bytes(data)
 
 
 def test_http47_registry_encoding_is_lossless_and_bounded() -> None:
@@ -149,7 +202,7 @@ def source_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     for path in paths:
         destination = seed / path
         destination.parent.mkdir(parents=True, exist_ok=True)
-        copy_fixture_source(destination, path, registry)
+        copy_fixture_source(destination, path, registry, retain_cohort=True)
     # Reconstruct a removed duplicate only inside this composed historical cohort.
     for contract in registry["contracts"]:
         for row in contract["source_paths"]:
@@ -185,9 +238,9 @@ def source_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
         for row in http["source_paths"]:
             if row["path"] == evidence.PREFIX + "protocol.py":
                 row["sha256"] = evidence.digest(protocol.read_bytes())
-            elif row["path"] not in evidence.AFFECTED and row["semantic"]:
-                covered = (row["path"], row["sha256"]) in captured_sources
-                if not covered:
+            elif row["path"] not in evidence.AFFECTED:
+                row["sha256"] = git_evidence.sha256_bytes((seed / row["path"]).read_bytes())
+                if row["semantic"] and (row["path"], row["sha256"]) not in captured_sources:
                     row.update(semantic=False, non_semantic_reason=(
                         "Disposable HTTP-47 test cohort excludes the later adapter's semantics."
                     ))
@@ -234,7 +287,7 @@ def commit_fixture(root: Path, message: str) -> str:
 @pytest.fixture
 def repository(
     request: pytest.FixtureRequest, tmp_path: Path, source_seed: Path
-) -> tuple[Path, str]:
+) -> Iterator[tuple[Path, str]]:
     root = tmp_path / "repository"
     state = getattr(request, "param", "registered-refresh")
     assert state in {"initial", "registered-refresh"}
@@ -261,7 +314,10 @@ def repository(
     evidence.check_history(root, registry)
     fixture_git(root, "init", "-q")
     commit = commit_fixture(root, "Synthetic capture source")
-    return root, commit
+    try:
+        yield root, commit
+    finally:
+        remove_fixture(root)
 
 
 def output_bytes(root: Path, paths: set[str] | None = None) -> dict[str, bytes | None]:
@@ -891,6 +947,10 @@ def test_http47_capture_loaded_production_bytes_are_not_an_import_label(
         for path in evidence.proof_paths(ROOT, registry)
     }
     probes.loaded_source_proof(proof)
+    canonical_path = "libs/copilot-driver-core/src/agent_remote_driver/session_host/protocol.py"
+    without_canonical = {path: pin for path, pin in proof.items() if path != canonical_path}
+    with pytest.raises(ValueError, match=r"unproven production bytes: agent_bridge\.session_host\.protocol"):
+        probes.loaded_source_proof(without_canonical)
     wrong = tmp_path / "unproven-protocol.py"
     wrong.write_text("HTTP_PROTOCOL_VERSION = 45\n")
     monkeypatch.setattr(protocol, "__file__", str(wrong))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg, git_ops, tracking
 from . import control_plane_providers as providers
@@ -47,7 +48,7 @@ def _invocation(cwd: Path, project: str, anchor: Path) -> tuple[bool, str | None
     return True, None
 
 
-def build(payload: dict) -> dict:
+def build(payload: dict[str, Any]) -> dict[str, Any]:
     if (
         not isinstance(payload, dict) or set(payload) - _FIELDS
         or type(payload.get("contract_version")) is not int
@@ -90,13 +91,24 @@ def build(payload: dict) -> dict:
     manifests = providers._discover_control_plane_provider_manifests(
         **({"directory": Path(directory)} if directory is not None else {}),
     )
-    manifest = manifests.get(selected) if selected else (
-        next(iter(manifests.values())) if len(manifests) == 1 else None
-    )
+    if not selected and len(manifests) == 1:
+        selected = next(iter(manifests))
+    manifest = manifests.get(selected)
     if manifest is None or not manifest.resident_picker_command:
         raise ValueError("selected provider does not advertise resident Picker bootstrap")
-    result = {"bootstrap": bootstrap, "manager_command": list(manifest.resident_picker_command)}
+    result = {
+        "bootstrap": bootstrap, "manager_command": list(manifest.resident_picker_command),
+        "versionless_manager_binding": True, "provider": selected,
+    }
+    if getattr(manifest, "application_bound", False):
+        result["manager_application_root"] = manifest.provider_root
     session_root = getattr(manifest, "resident_picker_session_root", "")
     if session_root:
-        result["manager_session"] = {"version": 1, "root": session_root}
+        if selected == "worktree-manager":
+            if manifest.layout_bound:
+                session_root = manifest.provider_root
+            elif Path(session_root) != providers._registered_manager_root().absolute():
+                session_root = ""
+        if session_root:
+            result["manager_session"] = {"version": 1, "root": session_root}
     return result

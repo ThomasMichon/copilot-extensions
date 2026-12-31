@@ -5,12 +5,14 @@ surfaced on the worktree list's always-on second (detail) row."""
 
 from __future__ import annotations
 
+from typing import Any
+
 from worktree_manager.production_picker.picker_tui import derive
 from worktree_manager.production_picker import prune
 
 
-def _raw(**values):
-    row = {
+def _raw(**values: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
         "id": "child",
         "repo": "example",
         "status": "active",
@@ -20,8 +22,8 @@ def _raw(**values):
     return row
 
 
-def _closure(**overrides):
-    payload = {
+def _closure(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "version": prune.DESCRIPTOR_VERSION,
         "label": "FINAL",
         "style": "final",
@@ -80,12 +82,12 @@ def test_state_style_absent_for_unsupported_descriptor() -> None:
 
 
 def test_state_style_never_describes_a_live_active_row_as_completed() -> None:
-    # Regression: a live mux session takes ACTIVE precedence over a stale
+    # Regression: a live session lock takes ACTIVE precedence over a stale
     # tracking `state=completed` -- state_style must not still surface a
     # completed-descriptor style for that same row.
     row = derive.norm(_raw(
         state="completed",
-        mux_session=True,
+        session_lock_live=True,
         closure=_closure(),
     ), "host", "windows")
     assert row["state"] == "ACTIVE"

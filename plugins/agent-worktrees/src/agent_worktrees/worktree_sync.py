@@ -1,11 +1,17 @@
 """Explicit paired repository sync, followed by worktree-local preparation."""
 
 from __future__ import annotations
+from typing import cast, Protocol
+from contextlib import AbstractContextManager
+from .config_cache import ConfigCacheSession
 
+from typing import Any
+from collections.abc import Callable
 import argparse
+
+
 import io
 import sys
-from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -15,8 +21,8 @@ from . import worktree_identity
 
 def sync_pair(
     record: tracking.WorktreeRecord, *, on_progress: Callable[[str], None] | None = None,
-) -> dict:
-    results: list[dict] = []
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
     admission = ExitStack()
     plugin_state = "skipped"
 
@@ -24,7 +30,7 @@ def sync_pair(
         if on_progress is not None:
             on_progress(message)
 
-    def failed(reason: str, detail: str = "") -> dict:
+    def failed(reason: str, detail: str = "") -> dict[str, Any]:
         return {
             "worktree_id": record.worktree_id, "updated": False, "ok": False,
             "reason": reason, "behind": 0, "detail": detail,
@@ -52,7 +58,8 @@ def sync_pair(
             for entry in entries
         ]
         from .execution_spaces import require_record_mutation
-        from .worktree_ops_cli import _apply_tracking_override, _build_active_paths
+        from .worktree_ops_cli import _build_active_paths
+        from . import worktree_git_facts
 
         report("Checking paired mutation authority")
         for member in sorted(records, key=lambda member: str(member.yaml_path)):
@@ -60,7 +67,10 @@ def sync_pair(
         for member, owner in zip(records, configs, strict=True):
             require_record_mutation(member, owner)
         report("Observing paired worktree sessions")
-        active = _build_active_paths(records, sessions.scan_sessions_fast(records))
+        session_ctx = sessions.scan_sessions_fast(records)
+        if getattr(session_ctx, "unavailable_paths", set()):
+            return failed("session-observation-unavailable", "registered Copilot ownership could not be verified")
+        active = _build_active_paths(records, session_ctx, copilot_only=False)
         # Fetch and inspect both members before advancing either branch.
         for member, owner in zip(records, configs, strict=True):
             repo = owner.default_repo
@@ -71,22 +81,22 @@ def sync_pair(
                 git_ops.fetch(repo.remote, cwd=repo.anchor, branch=repo.default_branch)
             except (OSError, RuntimeError, git_ops.GitError) as exc:
                 return failed("fetch-failed", str(exc))
-            tracking.record_repo_fetch_confirmed(member.repo)
+            cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))(member.repo)
             report(f"Inspecting {member.pair_role} worktree")
             raw = git_ops.classify_worktree(
                 member.worktree_path, member.branch, fetch=False,
                 remote=repo.remote, default_branch=repo.default_branch, active_paths=active,
             )
             if raw.state in {
-                git_ops.WorktreeState.ACTIVE, git_ops.WorktreeState.GONE,
+                git_ops.WorktreeState.ACTIVE, git_ops.WorktreeState.GONE, git_ops.WorktreeState.DEHYDRATED,
                 git_ops.WorktreeState.UNKNOWN, git_ops.WorktreeState.ORPHAN,
                 git_ops.WorktreeState.DIRTY,
             }:
                 return failed("pair-sync-blocked", f"{member.repo}: {raw.state.value}")
-            info = _apply_tracking_override(member, raw)
+            info = worktree_git_facts.apply_tracking_override(member, raw)
             reason = ""
             if info.state in {
-                git_ops.WorktreeState.ACTIVE, git_ops.WorktreeState.GONE,
+                git_ops.WorktreeState.ACTIVE, git_ops.WorktreeState.GONE, git_ops.WorktreeState.DEHYDRATED,
                 git_ops.WorktreeState.UNKNOWN, git_ops.WorktreeState.ORPHAN,
             }:
                 reason = info.state.value
@@ -122,7 +132,7 @@ def sync_pair(
         prior_project = cfg.active_project()
         try:
             cfg.set_active_project(harness.repo)
-            with cfg.cached_load_config_scope() as cache:
+            with cast(Callable[[], AbstractContextManager[ConfigCacheSession]], getattr(cfg, "cached_load_config_scope"))() as cache:
                 report("Reloading paired synchronization policy")
                 cache.invalidate()
                 refreshed = [cfg.load_project_config(member.repo) for member in records]
@@ -158,6 +168,11 @@ def sync_pair(
         admission.close()
 
 
+class _SyncProgress(Protocol):
+    def stage(self, message: str) -> None: ...
+    def finish(self, result: dict[str, Any]) -> int: ...
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     if not getattr(args, "stream", False):
         return _cmd_sync(args)
@@ -166,14 +181,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
         return 2
     from .sync_progress import SyncProgress
 
-    with SyncProgress() as progress:
+    with cast(AbstractContextManager[_SyncProgress], cast(Callable[[], object], SyncProgress)()) as progress:
         try:
             return _cmd_sync(args, progress=progress)
         except Exception as error:
             return progress.finish({"ok": False, "reason": "sync-failed", "detail": str(error)})
 
 
-def _cmd_sync(args: argparse.Namespace, *, progress=None) -> int:
+def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) -> int:
     from . import worktree_ops_cli as operations
 
     config = cfg.load_config()
@@ -211,7 +226,7 @@ def _cmd_sync(args: argparse.Namespace, *, progress=None) -> int:
         records = tracking.list_records(
             tracking_path,
             status_filter="active",
-            platform_filter=cfg.detect_platform(),
+            platform_filter=cast(Callable[[], str], getattr(cfg, "detect_platform"))(),
         )
         records = [
             r
@@ -223,33 +238,158 @@ def _cmd_sync(args: argparse.Namespace, *, progress=None) -> int:
 
     if progress is not None:
         progress.stage("Fetching repository")
+    fetch_verified = False
+    fetch_error: str | None = None
     if git_ops.has_remote(repo.remote, cwd=repo.anchor):
         try:
-            git_ops.fetch(repo.remote, cwd=repo.anchor)
-        except Exception:
-            pass
+            git_ops.fetch(repo.remote, cwd=repo.anchor, branch=repo.default_branch or None)
+        except Exception as exc:
+            fetch_error = str(exc) or type(exc).__name__
         else:
+            fetch_verified = True
             for synced_repo in {r.repo for r in records if r.repo}:
-                tracking.record_repo_fetch_confirmed(synced_repo)
+                cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))(synced_repo)
 
     if progress is not None:
         progress.stage("Observing worktree sessions")
     session_ctx = sessions.scan_sessions_fast(records)
-    active_paths = operations._build_active_paths(records, session_ctx)
+    active_paths = operations._build_active_paths(records, session_ctx, copilot_only=False)
 
     results = []
     for rec in records:
         try:
-            if getattr(args, "paired", False) and (rec.pair_id or rec.pair_ref):
+            if sessions._normalize_path(rec.worktree_path) in getattr(session_ctx, "unavailable_paths", set()):
+                result = {
+                    "worktree_id": rec.worktree_id, "ok": False, "updated": False,
+                    "reason": "session-observation-unavailable",
+                }
+            elif getattr(args, "paired", False) and (rec.pair_id or rec.pair_ref):
                 result = sync_pair(
                     rec, **({"on_progress": progress.stage} if progress is not None else {}),
                 )
+            elif fetch_error is not None:
+                result = {
+                    "worktree_id": rec.worktree_id, "ok": False, "updated": False,
+                    "reason": "fetch-failed", "fetch_error": fetch_error,
+                    "detail": fetch_error, "behind": 0,
+                }
+            elif getattr(args, "require_verified_sync", False) and not fetch_verified:
+                result = {
+                    "worktree_id": rec.worktree_id, "ok": False, "updated": False,
+                    "reason": "remote-unavailable",
+                    "detail": f"{rec.repo}: configured remote is unavailable",
+                    "behind": 0,
+                }
             else:
                 if progress is not None:
                     progress.stage("Inspecting and synchronizing worktree")
-                result = operations._core_helper("_sync_one_record", operations._sync_one_record)(
-                    rec, repo, active_paths,
+                verified_unpaired = bool(
+                    getattr(args, "paired", False) or getattr(args, "require_verified_sync", False)
                 )
+                with ExitStack() as admission:
+                    rec_active = active_paths
+                    if verified_unpaired:
+                        guard_yaml = rec.yaml_path or (tracking_path / f"{rec.worktree_id}.yaml")
+                        try:
+                            admission.enter_context(launch_admission.guard(guard_yaml))
+                        except launch_admission.LaunchAdmissionBusy as busy_exc:
+                            result = {
+                                "worktree_id": rec.worktree_id,
+                                "ok": False,
+                                "updated": False,
+                                "reason": "launch-admission-busy",
+                                "detail": str(busy_exc),
+                                "behind": 0,
+                            }
+                            results.append(result)
+                            continue
+                        from .execution_spaces import ExecutionSpaceError, require_record_mutation
+
+                        try:
+                            require_record_mutation(rec, config)
+                        except (ExecutionSpaceError, OSError, RuntimeError, ValueError) as auth_exc:
+                            result = {
+                                "worktree_id": rec.worktree_id,
+                                "ok": False,
+                                "updated": False,
+                                "reason": "record-mutation-refused",
+                                "detail": str(auth_exc),
+                                "behind": 0,
+                            }
+                            results.append(result)
+                            continue
+                        rec_ctx = sessions.scan_sessions_fast([rec])
+                        if sessions._normalize_path(rec.worktree_path) in getattr(rec_ctx, "unavailable_paths", set()):
+                            result = {
+                                "worktree_id": rec.worktree_id, "ok": False, "updated": False,
+                                "reason": "session-observation-unavailable",
+                            }
+                            results.append(result)
+                            continue
+                        rec_active = operations._build_active_paths([rec], rec_ctx, copilot_only=False)
+                    drift_blocked = False
+                    if verified_unpaired:
+                        from . import worktree_git_facts
+
+                        raw_info = git_ops.classify_worktree(
+                            rec.worktree_path,
+                            rec.branch,
+                            fetch=False,
+                            remote=repo.remote,
+                            default_branch=repo.default_branch,
+                            active_paths=rec_active,
+                        )
+                        checked = worktree_git_facts.apply_tracking_override(rec, raw_info)
+                        if checked.current_branch is None or checked.branch_drift:
+                            result = {
+                                "worktree_id": rec.worktree_id,
+                                "ok": False,
+                                "updated": False,
+                                "reason": "branch-drift",
+                                "detail": f"{rec.repo}: branch-drift",
+                                "behind": checked.behind,
+                            }
+                            drift_blocked = True
+                    if not drift_blocked:
+                        result = operations._core_helper("_sync_one_record", operations._sync_one_record)(
+                            rec, repo, rec_active,
+                        )
+                        if fetch_verified and not result.get("fetch_error"):
+                            result["fetch_verified"] = True
+                            if verified_unpaired and result.get("reason") in {"updated", "up-to-date"}:
+                                from . import local_cache_refresh
+
+                                with cast(
+                                    Callable[[], AbstractContextManager[ConfigCacheSession]],
+                                    getattr(cfg, "cached_load_config_scope"),
+                                )() as cache:
+                                    cache.invalidate()
+                                    reloaded_cfg = cfg.load_config()
+                                    new_target = reloaded_cfg.default_repo
+                                    if (repo.anchor, repo.remote, repo.default_branch) != (
+                                        new_target.anchor, new_target.remote, new_target.default_branch,
+                                    ):
+                                        result.update(
+                                            ok=False,
+                                            reason="sync-policy-changed",
+                                            detail=f"{rec.repo}: synchronization target changed; retry Sync",
+                                            plugins="failed",
+                                        )
+                                    else:
+                                        if progress is not None:
+                                            progress.stage("Preparing worktree instructions")
+                                        prepared = local_cache_refresh.prepare_for_launch(
+                                            Path(rec.worktree_path), config=reloaded_cfg,
+                                        )
+                                        if prepared.status in {"ready", "skipped"}:
+                                            result["plugins"] = "ready"
+                                        else:
+                                            result.update(
+                                                ok=False,
+                                                reason="plugin-preparation-failed",
+                                                detail=prepared.detail,
+                                                plugins="failed",
+                                            )
         except Exception as error:
             if progress is None:
                 raise

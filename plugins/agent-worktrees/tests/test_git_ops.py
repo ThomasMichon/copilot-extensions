@@ -44,6 +44,7 @@ class _GitCall(typing.TypedDict, total=False):
     isolated_repository: bool
     auth_acquisition: bool
     timeout: float | None
+    soft_timeout: float | None
 
 
 class _ObservedTimeout(subprocess.TimeoutExpired):
@@ -55,6 +56,28 @@ class _ObservedTimeout(subprocess.TimeoutExpired):
 # ---------------------------------------------------------------------------
 
 class TestGitWrapper:
+    def test_soft_timeout_uses_the_owned_runner_and_retains_a_shorter_outer_budget(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import time
+        from agent_procutil import owned_process
+        from agent_worktrees import git_acquisition_budget, git_ops as go
+
+        calls: list[dict[str, typing.Any]] = []
+
+        def bounded(cmd: list[str], **kwargs: typing.Any) -> subprocess.CompletedProcess[str]:
+            calls.append(kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(go, "resolve_git", lambda **kwargs: str(Path("git.exe").absolute()))
+        monkeypatch.setattr(owned_process, "run_owned", bounded)
+        with git_acquisition_budget.acquisition_budget(time.monotonic() + 2):
+            go.git("fetch", "origin", timeout=300, soft_timeout=30)
+        assert len(calls) == 1
+        assert 0 < calls[0]["timeout"] <= 2
+        assert calls[0]["soft_timeout"] == 30
+        assert calls[0]["errors"] == "replace"
+
     @pytest.mark.parametrize("selection", [
         "bin", "explicit",
         pytest.param("", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX empty PATH entry")),
@@ -504,6 +527,152 @@ class TestPushTimeout:
         result = go.push("origin", "main", cwd=".")
         assert bool(result) is False
         assert "timed out after 180s" in result.stderr
+
+
+@pytest.mark.parametrize("cherry_behavior,upstream_matches,expected_state", [
+    ("landed", False, WorktreeState.COMPLETED),
+    ("timeout", True, WorktreeState.COMPLETED),
+    ("timeout", False, WorktreeState.WIP),
+])
+def test_classify_bounds_git_cherry_when_far_behind_and_preserves_landed_or_tree_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    cherry_behavior: str, upstream_matches: bool, expected_state: WorktreeState,
+) -> None:
+    from agent_worktrees import git_ops as go
+
+    (tmp_path / ".git").mkdir()
+    calls: list[tuple[str, float | None]] = []
+    base = "1" * 40
+    blob = "2" * 40
+    other = "3" * 40
+
+    def fake_git(*args: str, **kwargs: typing.Any) -> _GitResult:
+        cmd = args[1] if args and args[0] == "--no-pager" else (args[0] if args else "")
+        calls.append((cmd, kwargs.get("timeout")))
+        if cmd == "rev-parse":
+            return _GitResult(0, "worktree/stale\n", "")
+        if cmd == "status":
+            return _GitResult(0, "", "")
+        if cmd == "rev-list":
+            return _GitResult(0, f"2\t{go._CHERRY_MAX_BEHIND + 50}\n", "")
+        if cmd == "merge-base":
+            return _GitResult(0, f"{base}\n", "")
+        if cmd == "log":
+            return _GitResult(0, "Old feature\n", "")
+        if cmd == "cherry":
+            if cherry_behavior == "timeout":
+                raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=go._FAR_BEHIND_CHERRY_TIMEOUT)
+            return _GitResult(0, f"- {blob}\n", "")
+        if cmd == "diff":
+            return _GitResult(0, f":100644 100644 {base} {blob} M\0a.txt\0", "")
+        if cmd == "ls-tree":
+            target = blob if upstream_matches else other
+            return _GitResult(0, f"100644 blob {target}\ta.txt\0", "")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(go, "git", fake_git)
+    monkeypatch.setattr(go, "_windows_observation", lambda: False)
+    info = go.classify_worktree(
+        str(tmp_path), "worktree/stale", fetch=False, remote="origin", default_branch="dev",
+    )
+    assert info.state == expected_state
+    cherry_calls = [timeout for cmd, timeout in calls if cmd == "cherry"]
+    assert cherry_calls == [go._FAR_BEHIND_CHERRY_TIMEOUT]
+    if cherry_behavior == "timeout":
+        assert any(cmd == "diff" for cmd, _ in calls) and any(cmd == "ls-tree" for cmd, _ in calls)
+
+
+def test_windows_far_behind_cherry_keeps_cleanup_deadline_and_caps_command_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+    from agent_worktrees import git_ops as go
+
+    (tmp_path / ".git").mkdir()
+    observed_cherry: list[tuple[float | None, float | None]] = []
+    base = "1" * 40
+    blob = "2" * 40
+    deadline = _time.monotonic() + 12.0
+
+    def fake_git(*args: str, **kwargs: typing.Any) -> _GitResult:
+        cmd = args[1] if args and args[0] == "--no-pager" else (args[0] if args else "")
+        if cmd == "rev-parse":
+            return _GitResult(0, "worktree/stale\n", "")
+        if cmd == "status":
+            return _GitResult(0, "", "")
+        if cmd == "rev-list":
+            return _GitResult(0, f"1\t{go._CHERRY_MAX_BEHIND + 100}\n", "")
+        if cmd == "merge-base":
+            return _GitResult(0, f"{base}\n", "")
+        if cmd == "log":
+            return _GitResult(0, "Landed patch\n", "")
+        if cmd == "cherry":
+            observed_cherry.append((kwargs.get("timeout"), kwargs.get("observation_deadline")))
+            return _GitResult(0, f"- {blob}\n", "")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(go, "git", fake_git)
+    monkeypatch.setattr(go, "_windows_observation", lambda: True)
+    info = go.classify_worktree(
+        str(tmp_path), "worktree/stale", fetch=False, remote="origin",
+        default_branch="dev", observation_deadline=deadline,
+    )
+    assert info.state == WorktreeState.COMPLETED
+    assert len(observed_cherry) == 1
+    assert observed_cherry[0][0] == go._FAR_BEHIND_CHERRY_TIMEOUT
+    assert observed_cherry[0][1] == deadline
+
+
+def test_timed_out_far_behind_cherry_is_not_memoized_so_next_call_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import git_classification_memo, git_ops as go
+
+    (tmp_path / ".git").mkdir()
+    base, blob, other = "1" * 40, "2" * 40, "3" * 40
+    cherry_attempts = 0
+    memo_key = ("fixture-key", str(tmp_path))
+
+    def fake_git(*args: str, **kwargs: typing.Any) -> _GitResult:
+        nonlocal cherry_attempts
+        cmd = args[1] if args and args[0] == "--no-pager" else (args[0] if args else "")
+        if cmd == "rev-parse":
+            return _GitResult(0, "worktree/stale\n", "")
+        if cmd == "status":
+            return _GitResult(0, "", "")
+        if cmd == "rev-list":
+            return _GitResult(0, f"1\t{go._CHERRY_MAX_BEHIND + 50}\n", "")
+        if cmd == "merge-base":
+            return _GitResult(0, f"{base}\n", "")
+        if cmd == "log":
+            return _GitResult(0, "Landed patch\n", "")
+        if cmd == "cherry":
+            cherry_attempts += 1
+            if cherry_attempts == 1:
+                raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=go._FAR_BEHIND_CHERRY_TIMEOUT)
+            return _GitResult(0, f"- {blob}\n", "")
+        if cmd == "diff":
+            return _GitResult(0, f":100644 100644 {base} {blob} M\0a.txt\0", "")
+        if cmd == "ls-tree":
+            return _GitResult(0, f"100644 blob {other}\ta.txt\0", "")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    git_classification_memo.clear()
+    monkeypatch.setattr(git_classification_memo, "key", lambda *a, **k: memo_key)
+    monkeypatch.setattr(go, "git", fake_git)
+    monkeypatch.setattr(go, "_windows_observation", lambda: False)
+    try:
+        first = go.classify_worktree(
+            str(tmp_path), "worktree/stale", fetch=False, remote="origin", default_branch="dev",
+        )
+        second = go.classify_worktree(
+            str(tmp_path), "worktree/stale", fetch=False, remote="origin", default_branch="dev",
+        )
+        assert first.state == WorktreeState.WIP
+        assert second.state == WorktreeState.COMPLETED
+        assert cherry_attempts == 2
+    finally:
+        git_classification_memo.clear()
 
 
 class TestPushTimeoutTreeKill:
@@ -1105,6 +1274,28 @@ class TestCrossAccountAuth:
         assert seen == {"expect": "deadbeef", "ref": "worktree/x"}
         assert any("--force-with-lease=refs/heads/pr/head:deadbeef" in a for a in git_calls[0])
 
+    @pytest.mark.parametrize(("refspec", "options"), [
+        ("HEAD:refs/heads/pr/head", {}),
+        ("HEAD:refs/heads/pr/head", {"allow_history_rewrite": True, "force_with_lease": True}),
+        ("HEAD:refs/heads/pr/head", {"allow_history_rewrite": True, "force_with_lease_expect": "deadbeef"}),
+        *[(refspec, {"allow_history_rewrite": True}) for refspec in (
+            "main", "pr/x", "HEAD:pr/x", ":refs/heads/pr/x", "+HEAD:refs/heads/pr/x",
+            "HEAD:refs/tags/pr/x",
+            "HEAD:refs/heads/main", "HEAD:refs/heads/master", "HEAD:refs/heads/dev",
+            "HEAD:refs/heads/worktree/foo", "HEAD:refs/heads/release/1.0",
+        )],
+    ])
+    def test_force_push_requires_private_explicitly_authorized_refspec(
+        self, refspec: str, options: dict[str, typing.Any], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def unexpected_git(*args: typing.Any, **kwargs: typing.Any) -> typing.NoReturn:
+            pytest.fail("Invalid force request must not reach Git.")
+
+        monkeypatch.setattr(go, "git", unexpected_git)
+        result = go.push("origin", refspec, cwd=".", force=True, **options)
+        assert not result
+        assert "explicit rewrite authorization" in result.stderr
+
     def test_push_success_returns_truthy_no_stderr(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(go, "_auth_config_args", lambda remote, *, cwd: [])
         monkeypatch.setattr(go, "git", lambda *a, **k: _GitResult(
@@ -1497,8 +1688,10 @@ class TestFetchTimeout:
             *args: str, cwd: str | Path | None = None, check: bool = True, capture: bool = True,
             timeout: float | None = None, no_hooks: bool = False,
             isolated_repository: bool = False, auth_acquisition: bool = False,
+            soft_timeout: float | None = None,
         ) -> _GitResult:
             captured["timeout"] = timeout
+            captured["soft_timeout"] = soft_timeout
             captured["args"] = args
             captured["isolated_repository"] = isolated_repository
             captured["auth_acquisition"] = auth_acquisition
@@ -1508,7 +1701,8 @@ class TestFetchTimeout:
         monkeypatch.setattr(go, "git", fake_git)
         go.fetch("origin", cwd=".")
         assert captured["timeout"] == go.DEFAULT_FETCH_TIMEOUT
-        assert captured["args"] == ("fetch", "origin", "--quiet")
+        assert captured["args"] == ("fetch", "origin", "--progress")
+        assert captured["soft_timeout"] == 30
         assert captured["isolated_repository"] is False
         assert captured["auth_acquisition"] is True
         assert captured["no_hooks"] is False
@@ -1537,6 +1731,7 @@ class TestFetchTimeout:
             *args: str, cwd: str | Path | None = None, check: bool = True, capture: bool = True,
             timeout: float | None = None, isolated_repository: bool = False,
             auth_acquisition: bool = False,
+            soft_timeout: float | None = None,
         ) -> typing.NoReturn:
             assert timeout is not None
             raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=timeout)
@@ -1545,9 +1740,12 @@ class TestFetchTimeout:
         with pytest.raises(GitError) as exc:
             go.fetch("origin", cwd=".")
         assert exc.value.returncode == 124
-        assert "timed out" in str(exc.value)
+        assert "hard timeout" in str(exc.value)
 
-    def test_fetch_none_timeout_preserves_unbounded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("requested", [None, 900])
+    def test_fetch_never_exceeds_its_hard_cap(
+        self, monkeypatch: pytest.MonkeyPatch, requested: float | None,
+    ) -> None:
         monkeypatch.setattr(go, "_auth_config_args", lambda remote, *, cwd: [])
         captured = {}
         def fake_git(
@@ -1557,8 +1755,8 @@ class TestFetchTimeout:
             return _GitResult(returncode=0, stdout="", stderr="")
 
         monkeypatch.setattr(go, "git", fake_git)
-        go.fetch("origin", cwd=".", timeout=None)
-        assert captured["timeout"] is None
+        go.fetch("origin", cwd=".", timeout=requested)
+        assert captured["timeout"] == 300
 
 
 # ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+from typing import Any
 
 import pytest
 
@@ -12,7 +13,7 @@ from agent_bridge.runtime_custody import RuntimeCustodyError
 from test_inbox_custody import begin, close, enqueue, inbox as inbox, outcome, poll
 
 
-def test_recovery_retains_original_observations_after_reload_closure_and_reopen(inbox):
+def test_recovery_retains_original_observations_after_reload_closure_and_reopen(inbox: Any) -> None:
     db, owner, _, admission, consumer = inbox
     mid = enqueue(inbox)
     original, = poll(inbox)
@@ -29,7 +30,8 @@ def test_recovery_retains_original_observations_after_reload_closure_and_reopen(
         expected = {
             "session_id": consumer.session_id, "message_id": mid,
             "handoff_id": original["handoff"]["id"], "consumer": consumer.document(),
-            "stage": "sending", "admitted_at": 10.0, "handoff_started_at": 12.0,
+            "stage": "sending", "delivery": "queue",
+            "admitted_at": 10.0, "handoff_started_at": 12.0,
             "sdk_accepted_at": None, "consumed_at": None,
         }
         assert passive.live_message_handoff_receipt(consumer.session_id, mid) == expected
@@ -38,12 +40,14 @@ def test_recovery_retains_original_observations_after_reload_closure_and_reopen(
         }
         assert db.runtime_epoch(owner) == before
         assert outcome(inbox, original, "sdk_accepted") == "sdk_accepted"
-        assert passive.live_message_handoff_receipt(consumer.session_id, mid)["stage"] == "sdk_accepted"
+        accepted = passive.live_message_handoff_receipt(consumer.session_id, mid)
+        assert accepted is not None and accepted["stage"] == "sdk_accepted"
         assert outcome(inbox, original, "consumed", now=14.0) == "consumed"
         assert passive.inspect_live_handoff_recovery(consumer.session_id, limit=1) == {
             "messages": [], "next_after": None,
         }
-        assert passive.live_message_handoff_receipt(consumer.session_id, mid)["stage"] == "consumed"
+        consumed = passive.live_message_handoff_receipt(consumer.session_id, mid)
+        assert consumed is not None and consumed["stage"] == "consumed"
         # Reading history never makes the successor the owner of an old send.
         with pytest.raises(RuntimeCustodyError):
             db.record_live_message_handoff(
@@ -53,7 +57,7 @@ def test_recovery_retains_original_observations_after_reload_closure_and_reopen(
         passive.close()
 
 
-def test_recovery_is_exact_native_scoped_and_does_not_expose_legacy_or_unoffered(inbox):
+def test_recovery_is_exact_native_scoped_and_does_not_expose_legacy_or_unoffered(inbox: Any) -> None:
     db, _, _, _, consumer = inbox
     mid = enqueue(inbox)
     assert db.live_message_handoff_receipt(consumer.session_id, mid) is None
@@ -69,7 +73,7 @@ def test_recovery_is_exact_native_scoped_and_does_not_expose_legacy_or_unoffered
     assert "original body" not in json.dumps(found)
 
 
-def test_pending_recovery_keyset_pages_skip_consumed_history_without_mutation(inbox):
+def test_pending_recovery_keyset_pages_skip_consumed_history_without_mutation(inbox: Any) -> None:
     db, owner, _, _, consumer = inbox
     for _ in range(7):
         enqueue(inbox)
@@ -89,7 +93,7 @@ def test_pending_recovery_keyset_pages_skip_consumed_history_without_mutation(in
     assert [item["message_id"] for item in last["messages"]] == [originals[6]["id"]]
     assert last["next_after"] is None
     assert db.runtime_epoch(owner) == before
-    statements = []
+    statements: list[str] = []
     conn = db._get_conn()
     conn.set_trace_callback(statements.append)
     try:
@@ -106,7 +110,7 @@ def test_pending_recovery_keyset_pages_skip_consumed_history_without_mutation(in
 @pytest.mark.parametrize("limit,after", [
     (0, 0), (101, 0), (True, 0), (1, -1), (1, True), (1, 1 << 63),
 ])
-def test_recovery_refuses_unbounded_or_invalid_page_arguments(inbox, limit, after):
+def test_recovery_refuses_unbounded_or_invalid_page_arguments(inbox: Any, limit: Any, after: Any) -> None:
     db, _, _, _, consumer = inbox
     with pytest.raises(RuntimeCustodyError):
         db.inspect_live_handoff_recovery(consumer.session_id, limit=limit, after=after)
@@ -118,7 +122,7 @@ def test_recovery_refuses_unbounded_or_invalid_page_arguments(inbox, limit, afte
         "process_started_at": 1.0,
     }),
 ])
-def test_recovery_refuses_corrupt_original_association_without_repair(inbox, field, value):
+def test_recovery_refuses_corrupt_original_association_without_repair(inbox: Any, field: str, value: Any) -> None:
     db, owner, _, _, consumer = inbox
     mid = enqueue(inbox)
     original, = poll(inbox)
@@ -133,7 +137,7 @@ def test_recovery_refuses_corrupt_original_association_without_repair(inbox, fie
     assert db.runtime_epoch(owner) == before
 
 
-def test_empty_recovery_does_not_initialize_runtime_or_consumer(tmp_db):
+def test_empty_recovery_does_not_initialize_runtime_or_consumer(tmp_db: Database) -> None:
     assert tmp_db.inspect_live_handoff_recovery("native-a", limit=1) == {
         "messages": [], "next_after": None,
     }
@@ -142,7 +146,7 @@ def test_empty_recovery_does_not_initialize_runtime_or_consumer(tmp_db):
     assert tmp_db.execute_read("SELECT * FROM bridge_inbox_consumers") == []
 
 
-def test_v32_preparation_adds_only_recovery_index_and_preserves_all_rows(inbox):
+def test_v32_preparation_adds_only_recovery_index_and_preserves_all_rows(inbox: Any) -> None:
     db, _, _, _, consumer = inbox
     enqueue(inbox)
     original, = poll(inbox)
@@ -171,7 +175,7 @@ def test_v32_preparation_adds_only_recovery_index_and_preserves_all_rows(inbox):
 
 @pytest.mark.parametrize("read_only", [False, True])
 @pytest.mark.parametrize("damaged", ["missing", "wrong-definition"])
-def test_prepared_recovery_index_damage_is_not_silently_repaired(tmp_db, read_only, damaged):
+def test_prepared_recovery_index_damage_is_not_silently_repaired(tmp_db: Database, read_only: bool, damaged: str) -> None:
     tmp_db.execute_write("DROP INDEX IF EXISTS live_messages_handoff_pending")
     if damaged == "wrong-definition":
         tmp_db.execute_write(

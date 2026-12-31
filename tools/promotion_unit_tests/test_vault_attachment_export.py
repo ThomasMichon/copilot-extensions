@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from .test_vault_attachment_import import owner as import_owner  # noqa: F401
+from .test_vault_attachment_import import health_builder
 
 SOURCE = Path(__file__).resolve().parents[2] / "plugins/agent-vault/src/agent_vault"
 
@@ -53,6 +54,8 @@ def owner(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Si
 
 
 def methods(filename: str, names: set[str], namespace: dict[str, Any]) -> dict[str, Any]:
+    if filename == "service.py" and "_generation_health" in names:
+        health_builder(namespace)
     tree = ast.parse((SOURCE / filename).read_bytes())
     nodes: list[ast.stmt] = [
         node for parent in tree.body if isinstance(parent, ast.ClassDef)
@@ -177,10 +180,12 @@ def test_actual_health_advertises_only_supported_provider(supported: bool) -> No
     namespace = methods("service.py", {"_generation_health"}, {
         "Any": Any, "os": SimpleNamespace(getpid=lambda: 1), "_PROCESS_VERSION": "inert",
         "PROCESS_GENERATION": "inert", "PROTOCOL": 1, "supported_versions": lambda: [],
+        "cache_warm_selection": SimpleNamespace(capabilities=lambda: {}),
     })
     instance = SimpleNamespace(
         cli=Backend() if supported else SimpleNamespace(),
         _runtime_can_work=True, _attachment_import_owner="synthetic-owner",
+        _cache_observation_receiver="a" * 32,
     )
     result = namespace["_generation_health"](instance)
     assert result["key_attachment_export_versions"] == ([1] if supported else [])

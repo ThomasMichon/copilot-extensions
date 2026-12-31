@@ -8,32 +8,34 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg
-from . import update_cli, update_driver_cli, update_stage
+from . import update_cli, update_driver_cli, update_stage, worktree_identity
 
 _PROTOCOL_LIMIT = 1024 * 1024
 
 
 class _ProtocolBuffer(io.StringIO):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.size = 0
 
-    def write(self, value):
+    def write(self, value: str) -> int:
         self.size += len(value.encode("utf-8"))
         if self.size > _PROTOCOL_LIMIT:
             raise ValueError("update executor JSON exceeded its output limit")
         return super().write(value)
 
 
-def _result_path(request) -> Path:
-    return request.log_path.with_suffix(".result.json")
+def _result_path(request: Any) -> Path:
+    return Path(request.log_path).with_suffix(".result.json")
 
 
-def _publish_result(request, text: str) -> None:
+def _publish_result(request: Any, text: str) -> None:
     value = json.loads(text)
     if not isinstance(value, dict):
         raise ValueError("update executor did not return one JSON object")
@@ -53,8 +55,8 @@ def _publish_result(request, text: str) -> None:
 
 
 def _run_request(
-    verb: str, flags: list[str], args: argparse.Namespace, execute, *, emit_json: bool = True,
-    retained_dev: bool = False,
+    verb: str, flags: list[str], args: argparse.Namespace, execute: Callable[[argparse.Namespace], int],
+    *, emit_json: bool = True, retained_dev: bool = False,
 ) -> int:
     import update_driver as driver
 
@@ -80,6 +82,18 @@ def _run_request(
                         raise driver.StateError("engine installation changed after submission")
                     custody.assert_owned()
                     with custody.execution_scope():
+                        if verb == "launch-update" and "--auto" in flags:
+                            from update_driver.core import automatic_update_refusal
+
+                            refusal = automatic_update_refusal(request.spec)
+                            if refusal is not None:
+                                text = json.dumps({
+                                    "ok": False,
+                                    "reason": "automatic-update-refused",
+                                    "message": refusal,
+                                })
+                                _publish_result(request, text)
+                                return 3
                         buffer = _ProtocolBuffer()
                         with redirect_stdout(buffer):
                             code = execute(args)
@@ -90,6 +104,8 @@ def _run_request(
                         return code
         project, cwd = cfg.active_project(), update_driver_cli._invocation_cwd()
         context = update_driver_cli._request_context()
+        if verb == "launch-update" and flags[:1] == ["automatic"] and "--no-update" not in flags and "--auto" not in flags:
+            context = update_driver_cli._with_inferred_manager_root(context)
         selected = update_driver_cli._current_authority(
             driver,
             context=dict(context).get("COPILOT_EXTENSIONS_CONTEXT", ""), cwd=str(cwd),
@@ -162,7 +178,7 @@ def _run_request(
         # Stage's lease has unwound here; never publish an unleased stage record.
         try:
             if verb == "reconcile-plugins":
-                repo = getattr(args, "repo", None) or update_cli.worktree_identity._find_repo_dir()
+                repo = getattr(args, "repo", None) or worktree_identity._find_repo_dir()
                 update_cli.write_reconcile_status(
                     getattr(args, "status", None),
                     {**failure, "repo": str(Path(repo).resolve()) if repo else None, "failed": []},

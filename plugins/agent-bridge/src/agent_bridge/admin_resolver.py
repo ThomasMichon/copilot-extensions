@@ -35,6 +35,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .agent_registry import AgentResolver, NamespaceAgentInfo
     from .transport import PluginRef, SpawnTarget
 
@@ -57,8 +59,12 @@ def _detect_platform() -> str:
 def _wrap_elevated_posix(spawn_command: list[str]) -> list[str]:
     """Wrap a command for elevated execution on Linux/WSL.
 
-    Requires SUDO_ASKPASS to be set for non-interactive elevation.
+    Requires SUDO_ASKPASS to be set for non-interactive elevation. An SSH or
+    CodeSpace client is never elevated locally (see :mod:`.ssh_command_guard`).
     """
+    from .ssh_command_guard import refuse_remote_client_command
+
+    refuse_remote_client_command(spawn_command, what="The elevated command")
     return ["sudo", "-A"] + spawn_command
 
 
@@ -118,7 +124,9 @@ class AdminResolver:
             elevated=True,
         )
 
-    async def resolve(self, name: str, *, extra_plugins: "list[PluginRef]" = ()) -> "SpawnTarget":
+    async def resolve(
+        self, name: str, *, extra_plugins: "Sequence[PluginRef]" = (),
+    ) -> "SpawnTarget":
         """Resolve an agent name and route it for elevated execution.
 
         The inner name is resolved via the parent resolver (static path only
@@ -127,8 +135,9 @@ class AdminResolver:
         prefix is just the cue to elevate); on Linux/WSL it is ``sudo``-wrapped.
 
         ``extra_plugins`` is accepted for interface conformance but not applied:
-        ``admin:`` elevates **static** agents, which are not a related-repo
-        dispatch target, so related-repo plugin injection does not apply here.
+        both elevated routes prepare the project's related-repo plugins at
+        launch (the relay via the sub-daemon's bare resolution, the local
+        route via ``local_plugin_preparation``).
         """
         from . import elevated
         from .transport import SpawnTarget as ST
@@ -146,6 +155,19 @@ class AdminResolver:
                 "Cannot elevate SSH agents -- elevation must be "
                 "configured on the remote side (e.g., via sudoers)"
             )
+        from .session_host.codespace_transport import parse_codespace_target
+        from .ssh_command_guard import refuse_remote_client_command
+
+        if target.codespace or parse_codespace_target(list(target.spawn_command or [])):
+            # A sudo wrap would also hide it from CodeSpace detection, sending
+            # the bare command to its far-side Host without elevation.
+            raise ValueError(
+                "Cannot elevate CodeSpace agents -- a CodeSpace agent runs under "
+                "its Session Host inside the CodeSpace"
+            )
+        # Before every elevation route (relay, already elevated, sudo wrap):
+        # an SSH or CodeSpace client never runs as a local elevated command.
+        refuse_remote_client_command(target.spawn_command, what=f"Admin agent {name!r}")
 
         from .hosting_policy import require_target_hosting
 
@@ -156,8 +178,8 @@ class AdminResolver:
         # runs the elevated agent-worktrees / copilot flow in the target repo.
         if elevated.relay_applicable(True):
             loop = asyncio.get_running_loop()
-            token = await loop.run_in_executor(None, elevated.ensure_running)
-            cmd = elevated.relay_spawn_command(name, token=token)
+            await loop.run_in_executor(None, elevated.ensure_running)
+            cmd = elevated.relay_spawn_command(name)
             log.info(
                 "Routing admin:%s via elevated sub-daemon relay (port %d)",
                 name, elevated.discovered_port(),
@@ -178,7 +200,14 @@ class AdminResolver:
             log.info(
                 "admin:%s -- daemon already elevated, spawning locally", name,
             )
-            return replace(target, elevated=True)
+            # Only a registered project has authoritative related plugins to prepare.
+            return replace(
+                target, elevated=True,
+                local_plugin_preparation=(
+                    target.type == "local" and target.static_plugin_args is not None
+                    and bool(target.project)
+                ),
+            )
 
         # Linux/WSL: no sub-daemon; elevate with sudo -A.
         log.info(

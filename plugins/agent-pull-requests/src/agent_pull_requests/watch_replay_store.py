@@ -3,27 +3,32 @@
 from __future__ import annotations
 
 import copy
-import json
 import stat
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar, cast, overload
+from typing import Literal, Protocol, TypeVar, cast, overload
 
 from single_instance_lease import OperationLock, OperationLockedError
 
 from .watch_contract import PRSnapshot
 from .watch_admission import ReplayAdmission
 from .watch_replay import ConsumerScope, ObservationTarget, WatchReplay
+from .watch_replay_types import (
+    Document as Document,
+    ReplayCallerExpired as ReplayCallerExpired,
+    ReplayServiceIdentity as ReplayServiceIdentity,
+    ReplayStoreInvalid as ReplayStoreInvalid,
+    json_object as json_object,
+)
 from .watch_storage import _atomic_write_json as _atomic_write_json
 from . import review_intent as _review_intent
 from .review_workspace import _digest, _scope
 
 _T = TypeVar("_T")
-Document = dict[str, Any]
 Checkpoint = Callable[[], None]
 Commit = Callable[[], None]
 
@@ -40,60 +45,16 @@ class _ReviewIntentAPI(Protocol):
     def validate_operations(
         self, operations: object, *, receipt_bytes: int, review_bytes: int,
         versions: tuple[int, ...] = (1,), selections: bool = False, mappings: bool = False,
-        retained_active: bool = False,
+        retained_active: bool = False, expanded_verdicts: bool = False,
     ) -> None: ...
+    def validate_expanded_verdict_extension(self, document: Document) -> tuple[str, ...]: ...
+    def require_verdict_adoption(self, document: Document, selected: Document) -> None: ...
 
 
 review_intent = cast(_ReviewIntentAPI, _review_intent)
 SERVICE_SCHEMA = "agent-pull-requests.watch-service-store/v1"
 OWNER_SCHEMA = "agent-pull-requests.owner-store"
 MAX_OWNER_BYTES = 256 * 1024 * 1024
-
-
-@dataclass(frozen=True)
-class ReplayServiceIdentity:
-    """Trusted storage binding, not authentication or placement authority."""
-
-    fleet: str
-    gateway: str
-    slot: str
-
-    def __post_init__(self) -> None:
-        for value in (self.fleet, self.gateway, self.slot):
-            if (
-                not isinstance(value, str) or not value or len(value) > 256
-                or any(ord(char) < 32 for char in value)
-            ):
-                raise ValueError("invalid replay service identity")
-
-    def document(self) -> dict[str, str]:
-        return {"fleet": self.fleet, "gateway": self.gateway, "slot": self.slot}
-
-
-class ReplayStoreInvalid(ValueError):
-    """Previously provisioned replay state cannot be restored."""
-
-
-class ReplayCallerExpired(PermissionError):
-    """Caller authority expired before a transaction could commit."""
-
-
-def json_object(raw: bytes) -> Document:
-    def pairs(items: list[tuple[str, object]]) -> Document:
-        result: Document = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON member")
-            result[key] = value
-        return result
-
-    def invalid_constant(_value: str) -> None:
-        raise ValueError("non-finite JSON number")
-
-    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
-    if not isinstance(value, dict):
-        raise ValueError("expected JSON object")
-    return value
 
 
 class ReplayStore:
@@ -117,7 +78,11 @@ class ReplayStore:
         repository_cache: bool = False,
         repository_continuing: bool = False,
         repository_filtered: bool = False,
+        repository_filtered_groups: bool = False,
         repository_activity: bool = False,
+        repository_stale_reminders: bool = False,
+        github_snapshot_batches: bool = False,
+        stale_pending_cooldown_seconds: int | None = None,
         workspace_generation_associations: bool = False,
         recorded_terminal_cache: bool = False,
         native_generation_associations: bool = False,
@@ -145,7 +110,7 @@ class ReplayStore:
             terminal_recovery and not recorded_terminal_cache,
             terminal_cache_retirement and not recorded_terminal_cache,
             terminal_comment_mapping, repository_cache, repository_continuing,
-            repository_filtered, repository_activity,
+            repository_filtered, repository_filtered_groups, repository_activity, repository_stale_reminders,
         )):
             raise ValueError("generation associations require an unextended baseline owner")
         self.workspace_generation_associations = workspace_generation_associations
@@ -158,11 +123,30 @@ class ReplayStore:
         if type(repository_filtered) is not bool or repository_filtered and not repository_continuing:
             raise ValueError("filtered repository selection requires its continuing owner")
         self.repository_filtered = repository_filtered
+        if type(repository_filtered_groups) is not bool or repository_filtered_groups and not repository_filtered:
+            raise ValueError("filtered native groups selection requires its filtered owner")
+        self.repository_filtered_groups = repository_filtered_groups
         if type(repository_activity) is not bool or repository_activity and (
             not repository_continuing or repository_filtered
         ):
             raise ValueError("repository activity requires its unfiltered continuing cache owner")
         self.repository_activity = repository_activity
+        if type(repository_stale_reminders) is not bool or repository_stale_reminders and (
+            not repository_activity or repository_filtered
+        ):
+            raise ValueError("repository stale reminders require unfiltered activity cache owner")
+        self.repository_stale_reminders = repository_stale_reminders
+        if type(github_snapshot_batches) is not bool or github_snapshot_batches and (
+            not repository_continuing or repository_filtered
+        ):
+            raise ValueError("snapshot batches require the continuing unfiltered repository owner")
+        self.github_snapshot_batches = github_snapshot_batches
+        if stale_pending_cooldown_seconds is not None:
+            from .snapshot_batch_recovery import validate_stale_pending_cooldown
+            if not github_snapshot_batches:
+                raise ValueError("stale pending recovery requires selected snapshot batch persistence")
+            validate_stale_pending_cooldown(stale_pending_cooldown_seconds)
+        self.stale_pending_cooldown_seconds = stale_pending_cooldown_seconds
         if type(terminal_retention) is not bool:
             raise ValueError("explicit terminal reader selection required")
         self.terminal_retention = terminal_retention
@@ -267,12 +251,18 @@ class ReplayStore:
     def _validate_owner(self, document: Document) -> None:
         version = document.get("version")
         names = {"schema", "version", "namespace", "service", "replay", "reviews", "capacities"}
+        from .snapshot_batch_state import validate_extension
+        names.update(validate_extension(document, selected=self.github_snapshot_batches))
         cache = "repository_cache_version" in document
         if cache:
+            expected_cache_version = (
+                4 if self.repository_filtered_groups
+                else 3 if self.repository_filtered
+                else 2 if self.repository_continuing
+                else 1
+            )
             if not self.repository_cache or type(document["repository_cache_version"]) is not int or (
-                document["repository_cache_version"] != (
-                    3 if self.repository_filtered else 2 if self.repository_continuing else 1
-                )
+                document["repository_cache_version"] != expected_cache_version
             ):
                 raise ReplayStoreInvalid("repository cache reader unavailable for adopted owner")
             names.update(("repository_cache_version", "repository_cache"))
@@ -284,6 +274,9 @@ class ReplayStore:
                 raise ReplayStoreInvalid("repository activity reader unavailable for adopted owner")
             if activity:
                 names.add("repository_activity_version")
+            from .repository_stale_reminders import validate_extension as validate_stale_extension
+            stale_fields = validate_stale_extension(document, selected=self.repository_stale_reminders, activity=activity)
+            names.update(stale_fields)
             if self.repository_filtered:
                 from .filtered_state import validate as validate_filtered
                 validate_filtered(
@@ -294,7 +287,7 @@ class ReplayStore:
                 from .repository_state import validate as validate_cache
                 validate_cache(
                     document.get("repository_cache"), self.namespace,
-                    version=document["repository_cache_version"], activity=activity,
+                    version=document["repository_cache_version"], activity=activity, stale_reminders=bool(stale_fields),
                 )
         elif self.repository_cache:
             raise ReplayStoreInvalid("repository cache requires explicit fresh provisioning")
@@ -375,6 +368,7 @@ class ReplayStore:
             names.add("review_intent_version")
             if type(document["review_intent_version"]) is not int or document["review_intent_version"] != 2:
                 raise ReplayStoreInvalid("unsupported prepared review storage contract")
+        names.update(review_intent.validate_expanded_verdict_extension(document))
         if version in (3, 4, 5, 6):
             names.add("conversations")
         if version in (4, 5, 6):
@@ -442,10 +436,8 @@ class ReplayStore:
         review_intent.validate_operations(
             document["reviews"], receipt_bytes=capacities["receipt_bytes"],
             review_bytes=capacities["review_bytes"] - recovery_bytes,
-            versions=(1, 2) if prepared else (1,),
-            selections=selections,
-            mappings=mappings,
-            retained_active=retained_reviews,
+            versions=(1, 2) if prepared else (1,), selections=selections, mappings=mappings,
+            retained_active=retained_reviews, expanded_verdicts="review_verdict_version" in document,
         )
         if version in (3, 4, 5, 6):
             from .conversation_journal import ConversationJournal
@@ -526,47 +518,26 @@ class ReplayStore:
     def _review_transaction(
         self, operation: Callable[[Document], _T], *, expires_at: int,
         checkpoint: Checkpoint | None = None, persist: bool = True, staged: Literal[False] = False,
+        before_replace: Checkpoint | None = None,
     ) -> _T: ...
 
     @overload
     def _review_transaction(
         self, operation: Callable[[Document, Commit], _T], *, expires_at: int,
         checkpoint: Checkpoint | None = None, persist: bool = True, staged: Literal[True],
+        before_replace: Checkpoint | None = None,
     ) -> _T: ...
 
     def _review_transaction(
         self, operation: Callable[[Document], _T] | Callable[[Document, Commit], _T], *,
         expires_at: int, checkpoint: Checkpoint | None = None, persist: bool = True, staged: bool = False,
+        before_replace: Checkpoint | None = None,
     ) -> _T:
-        if checkpoint is not None and not callable(checkpoint):
-            raise ValueError("invalid request checkpoint")
-        self.check_current(expires_at, checkpoint)
-        with self._review_lock(expires_at, checkpoint) as lock:
-            self.check_current(expires_at, checkpoint)
-            document = self._read_document()
-            if document.get("schema") != OWNER_SCHEMA:
-                raise ReplayStoreInvalid("review operations require explicit owner adoption")
-            self._validate_owner(document)
-
-            def commit() -> None:
-                self._validate_owner(document)
-                lock.assert_owned()
-                self.check_current(expires_at, checkpoint)
-                _atomic_write_json(self.path, document)
-                self.check_current(expires_at, checkpoint)
-
-            # A bounded cache mutation may require a durable owner reservation
-            # before its separate pointer write, without releasing replay custody.
-            result = (
-                cast(Callable[[Document, Commit], _T], operation)(document, commit) if staged
-                else cast(Callable[[Document], _T], operation)(document)
-            )
-            self._validate_owner(document)
-            self.check_current(expires_at, checkpoint)
-            if persist:
-                commit()
-            self.check_current(expires_at, checkpoint)
-            return copy.deepcopy(result)
+        from .watch_owner_transaction import review_transaction
+        return review_transaction(
+            self, operation, expires_at=expires_at, checkpoint=checkpoint,
+            persist=persist, staged=staged, before_replace=before_replace,
+        )
 
     def adopt_prepared_reviews(
         self, *, lifecycle_checkpoint: Callable[[], None], expires_at: int,
@@ -614,6 +585,7 @@ class ReplayStore:
             )
             if selected["version"] == 2 and document.get("review_intent_version") != 2:
                 raise ReplayStoreInvalid("prepared review requires explicit storage adoption")
+            review_intent.require_verdict_adoption(document, selected)
             previous = next((row for row in document["reviews"]
                              if row["intent"]["operation_id"] == selected["operation_id"]), None)
             if previous is not None:
@@ -812,12 +784,20 @@ class ReplayStore:
                     from .repository_state import empty
                     document.update(
                         repository_cache_version=(
-                            3 if self.repository_filtered else 2 if self.repository_continuing else 1
+                            4 if self.repository_filtered_groups
+                            else 3 if self.repository_filtered
+                            else 2 if self.repository_continuing
+                            else 1
                         ),
                         repository_cache=empty(),
                     )
                     if self.repository_activity:
                         document["repository_activity_version"] = 1
+                    if self.repository_stale_reminders:
+                        document["repository_stale_reminders_version"] = 1
+                    if self.github_snapshot_batches:
+                        from .snapshot_batch_state import VERSION_FIELD, STATE_FIELD
+                        document.update({VERSION_FIELD: 1, STATE_FIELD: {"scopes": []}})
                 self._validate_owner(document)
             _atomic_write_json(self.path, document)
 

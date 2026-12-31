@@ -4,8 +4,9 @@
   their role, source, installation, session, and worktree through a stateful
   local register and an inspectable snapshot journal.
 - **Scope:** leaf (cross-cutting operational capability)
-- **Status:** Draft
-- **Last revised:** 2026-10-07
+- **Status:** Superseded
+- **Last revised:** 2026-12-12
+- **Supersedes / superseded by:** Superseded by [`visions/telemetry/README.md`](../telemetry/README.md) and [`visions/plugin-services/README.md`](../plugin-services/README.md) (process attribution rides the unified layered telemetry stack and daemon instance leases rather than a separate local process-registry broker; see [`docs/COMPATIBILITY.md`](../../docs/COMPATIBILITY.md)).
 
 ## Purpose & Intent
 
@@ -131,7 +132,7 @@ replace them.
 - Design conventions: [process-slot ownership](../../docs/patterns/process-slot-ownership.md)
   and [service transport](../../docs/patterns/service-transport.md).
 - Implementation campaign and proposed architecture:
-  [Agent-Process Self-Report Registry](../../efforts/active/agent-process-self-report-registry/README.md).
+  [Agent-Process Self-Report Registry](../../efforts/2026/12/12%20agent-process-self-report-registry/README.md).
 
 ## Provenance
 

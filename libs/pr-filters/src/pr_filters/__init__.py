@@ -190,10 +190,16 @@ class Expression:
     def evaluate(
         self, facts: Mapping[str, Any], *, now: float,
         groups: Mapping[str, Mapping[str, Any]] | None = None,
+        native_assigned_groups: bool = False,
     ) -> str:
         if not _finite_number(now):
             raise FilterError("invalid evaluation instant")
-        return _evaluate(self.document()["where"], facts, now, groups or {})
+        if type(native_assigned_groups) is not bool:
+            raise FilterError("native_assigned_groups must be a boolean")
+        return _evaluate(
+            self.document()["where"], facts, now, groups or {},
+            native_assigned_groups=native_assigned_groups,
+        )
 
 
 def _finite_number(value: object) -> TypeGuard[int | float]:
@@ -230,17 +236,43 @@ def _identity(
     return MATCH if users.intersection(actual) else UNKNOWN if incomplete else NONMATCH
 
 
+def _valid_string_list(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _native_assigned(selected: Mapping[str, Any], facts: Mapping[str, Any]) -> str:
+    results: list[str] = []
+    if "users" in selected:
+        actual_users = facts.get("assigned")
+        if not _valid_string_list(actual_users):
+            results.append(UNKNOWN)
+        else:
+            results.append(MATCH if set(selected["users"]).intersection(actual_users) else NONMATCH)
+    if "groups" in selected:
+        actual_groups = facts.get("assigned_groups")
+        if not _valid_string_list(actual_groups):
+            results.append(UNKNOWN)
+        else:
+            results.append(MATCH if set(selected["groups"]).intersection(actual_groups) else NONMATCH)
+    return _combine(results, "any")
+
+
 def _evaluate(
     node: Mapping[str, Any], facts: Mapping[str, Any], now: float,
-    groups: Mapping[str, Mapping[str, Any]],
+    groups: Mapping[str, Mapping[str, Any]], *, native_assigned_groups: bool = False,
 ) -> str:
     for operator in ("all", "any"):
         if operator in node:
-            return _combine([_evaluate(child, facts, now, groups) for child in node[operator]], operator)
+            return _combine([
+                _evaluate(child, facts, now, groups, native_assigned_groups=native_assigned_groups)
+                for child in node[operator]
+            ], operator)
     results = []
     for name, selected in node.items():
         value = facts.get(name)
-        if name in {"from", "assigned"}:
+        if name == "assigned" and native_assigned_groups:
+            results.append(_native_assigned(selected, facts))
+        elif name in {"from", "assigned"}:
             results.append(_identity(selected, value, groups))
         elif name == "age":
             instant = facts.get("created_at" if selected["field"] == "created" else "activity_at")

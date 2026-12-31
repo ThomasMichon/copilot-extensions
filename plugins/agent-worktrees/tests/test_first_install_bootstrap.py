@@ -164,14 +164,16 @@ def test_session_start_prefers_payload_lifecycle_client_with_installed_fallback(
     assert 'r="$PWD"' in lifecycle["bash"]
     assert '[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]' in lifecycle["bash"]
     assert 's="$r/scripts/hook_client.py"' in lifecycle["bash"]
-    assert '$HOME/.agent-worktrees/bin/hook_client.py' in lifecycle["bash"]
+    assert 'aw_root="$HOME/.agent-worktrees"' in lifecycle["bash"]
+    assert 'aw_root="$HOME/.copilot-extensions/apps/agent-worktrees"' in lifecycle["bash"]
+    assert 's="$aw_root/bin/hook_client.py"' in lifecycle["bash"]
     assert "$env:COPILOT_PLUGIN_ROOT" in lifecycle["powershell"]
     assert "scripts\\hook_client.py" in lifecycle["powershell"]
-    assert ".agent-worktrees\\bin\\hook_client.py" in lifecycle["powershell"]
-    assert "scripts\\bootstrap-check.ps1" in lifecycle["powershell"]
-    assert ".agent-worktrees\\bin\\bootstrap-check.ps1" in lifecycle["powershell"]
-    assert "scripts/bootstrap-check.sh" in lifecycle["bash"]
-    assert ".agent-worktrees/bin/bootstrap-check.sh" in lifecycle["bash"]
+    assert "[IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees')" in lifecycle["powershell"]
+    assert "[IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions', 'apps', 'agent-worktrees')" in lifecycle["powershell"]
+    assert "[IO.Path]::Combine($awRoot, 'bin', 'hook_client.py')" in lifecycle["powershell"]
+    assert "bootstrap-check" not in lifecycle["powershell"]
+    assert "bootstrap-check" not in lifecycle["bash"]
 
     client = (PLUGIN / "scripts" / "hook_client.py").read_text(encoding="utf-8")
     assert '"bootstrap-check.ps1"' not in client
@@ -200,12 +202,13 @@ def test_register_nudge_stands_down_before_legacy_registry_reads() -> None:
     sh = (PLUGIN / "scripts" / "register-nudge.sh").read_text(encoding="utf-8")
     ps1 = (PLUGIN / "scripts" / "register-nudge.ps1").read_text(encoding="utf-8")
 
-    assert sh.index("COPILOT_EXTENSIONS_CONTEXT") < sh.index(
-        '$HOME/.agent-worktrees/projects.yaml'
-    )
-    assert ps1.index("COPILOT_EXTENSIONS_CONTEXT") < ps1.index(
-        ".agent-worktrees\\projects.yaml"
-    )
+    sh_exit = sh.index("if [[ -n \"${COPILOT_EXTENSIONS_CONTEXT:-}\" ]]; then\n    printf '{}'\n    exit 0\nfi")
+    sh_registry = sh.index('_aw_registry="${AGENT_WORKTREES_HOME:-}"')
+    assert sh_exit < sh_registry < sh.index('projects="$_aw_registry/projects.yaml"')
+
+    ps1_exit = ps1.index("if ($env:COPILOT_EXTENSIONS_CONTEXT) {\n    [Console]::Out.Write('{}')\n    exit 0\n}")
+    ps1_registry = ps1.index("$_awRegistry = Resolve-CopilotExtensionsRegistry")
+    assert ps1_exit < ps1_registry < ps1.index("$projects = Join-Path $_awRegistry 'projects.yaml'")
 
 
 def test_windows_binstub_resolves_complete_slots_and_serializes_provision() -> None:
@@ -470,7 +473,9 @@ def test_windows_binstub_self_provisions_from_a_direct_install_layout(tmp_path: 
 
 
 @pytest.mark.skipif(os.name != "nt" or _PWSH is None, reason="Windows PowerShell entry")
-@pytest.mark.parametrize("selection", ["manifest", "legacy-pointer", "missing"])
+@pytest.mark.parametrize(
+    "selection", ["manifest", "legacy-pointer", "runtime-bin", "runtime-bin-incomplete", "missing"],
+)
 def test_published_windows_binstub_finds_the_selected_terminal_host(
     tmp_path: Path, selection: str,
 ) -> None:
@@ -519,6 +524,33 @@ def test_published_windows_binstub_finds_the_selected_terminal_host(
         (runtime / "payload-dir").write_text(str(payload("stale snapshot")), encoding="utf-8")
     elif selection == "legacy-pointer":
         (runtime / "payload-dir").write_text(str(payload("stale snapshot")), encoding="utf-8")
+    elif selection == "runtime-bin":
+        absent = tmp_path / "removed-external-payload"
+        (runtime / "deploy-manifest.json").write_text(json.dumps({
+            "schema_version": 3,
+            "source": {"path": absent.as_posix()},
+            "commandBinding": {"payloadRoot": str(absent)},
+        }), encoding="utf-8")
+        (runtime / "scripts").mkdir(parents=True)
+        (runtime / "scripts" / "daemon_instances.ps1").write_text("# stub\n", encoding="utf-8")
+        (runtime / "scripts" / "daemon_instance_runtime.pyz").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        (runtime / "bin" / "terminal-launch.ps1").write_text(
+            "function Invoke-WorktreeTerminalLaunch {\n"
+            "    param([string]$Executable, [string[]]$Arguments,\n"
+            "          [string[]]$QueryArguments, [string]$Package)\n"
+            "    [Console]::Out.WriteLine('host=runtime bin package=' + $Package)\n"
+            "    & $Executable @Arguments\n"
+            "}\n",
+            encoding="utf-8",
+        )
+    elif selection == "runtime-bin-incomplete":
+        # Without daemon_instances.ps1 + daemon_instance_runtime.pyz, runtime-bin must not be selected.
+        (runtime / "bin" / "terminal-launch.ps1").write_text(
+            "function Invoke-WorktreeTerminalLaunch {\n"
+            "    throw 'must not select incomplete runtime-bin host'\n"
+            "}\n",
+            encoding="utf-8",
+        )
     module = tmp_path / "agent_worktrees"
     module.mkdir()
     (module / "__init__.py").write_text("", encoding="utf-8")
@@ -544,10 +576,42 @@ def test_published_windows_binstub_finds_the_selected_terminal_host(
     expected = {
         "manifest": ["host=selected payload package=agent_worktrees"],
         "legacy-pointer": ["host=stale snapshot package=agent_worktrees"],
+        "runtime-bin": ["host=runtime bin package=agent_worktrees"],
+        "runtime-bin-incomplete": [],
         "missing": [],
     }[selection]
     assert lines[:-1] == expected
-    assert ("terminal launch host not found" in result.stderr) == (selection == "missing")
+    assert ("terminal launch host not found" in result.stderr) == (
+        selection in {"missing", "runtime-bin-incomplete"}
+    )
+
+
+def test_runtime_install_publication_declares_terminal_launch_host_when_present(tmp_path: Path) -> None:
+    scripts_dir = PLUGIN / "scripts"
+    sys.path.insert(0, str(scripts_dir))
+    try:
+        import runtime_install_publication as pub
+    finally:
+        sys.path.pop(0)
+
+    content = tmp_path / "payload"
+    (content / "scripts").mkdir(parents=True)
+    (content / "bin").mkdir(parents=True)
+    for name in ("resolve-runtime.ps1", "resolve-runtime.sh", "daemon_instances.ps1"):
+        (content / "scripts" / name).write_text("# stub\n", encoding="utf-8")
+    (content / "scripts" / "daemon_instance_runtime.pyz").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    (content / "bin" / "terminal-launch.ps1").write_text("# host\n", encoding="utf-8")
+    root = tmp_path / "runtime"
+    copies = pub.declared_copies(content, root, "resolvers", "ps1", True)
+    targets = {Path(item["target"]).resolve() for item in copies}
+    assert (root / "bin" / "terminal-launch.ps1").resolve() in targets
+    assert (root / "scripts" / "daemon_instances.ps1").resolve() in targets
+    assert (root / "scripts" / "daemon_instance_runtime.pyz").resolve() in targets
+
+    profile = json.loads((scripts_dir / "uninstall-profile.json").read_text(encoding="utf-8"))
+    assert "terminal-launch.ps1" in profile["bin_entries"]
+    assert "daemon_instances.ps1" in profile["script_entries"]
+    assert "daemon_instance_runtime.pyz" in profile["script_entries"]
 
 
 def test_direct_posix_payload_entrypoints_are_tracked_executable() -> None:
@@ -722,7 +786,7 @@ def test_posix_context_stage_reaps_child_group_before_exit() -> None:
     assert 'kill -- -"$__aw_child"' in context
     assert 'wait "$__aw_child"' in context
     assert "trap '__aw_stop_context_child 143' TERM" in context
-    assert 'exec bash -c "$__aw_watchdog"' in context
+    assert 'exec "$BASH" -c "$__aw_watchdog"' in context
     assert 'cd "$__aw_staged_payload"' not in context
     assert '${COPILOT_PLUGIN_INSTALL_STAGED:-}" != context-install' in context
 

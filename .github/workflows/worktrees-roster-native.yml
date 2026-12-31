@@ -20,6 +20,10 @@ on:
       - worktree-manager/tests/production_picker/test_current_worktrees_feed.py
       - worktree-manager/tests/production_picker/test_resident_transport.py
 
+concurrency:
+  group: worktrees-roster-native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -29,7 +33,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      UV_PYTHON: "3.12"
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
@@ -38,8 +41,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
+          enable-cache: true
       - name: Current roster, cold bootstrap and native API/CLI recovery
         run: >-
           python tools/run-plugin-tests.py agent-worktrees
@@ -57,7 +65,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     env:
-      UV_PYTHON: "3.12"
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
@@ -66,8 +73,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
+          enable-cache: true
       - name: Current roster, cold bootstrap and native API/CLI recovery
         run: >-
           python tools/run-plugin-tests.py agent-worktrees

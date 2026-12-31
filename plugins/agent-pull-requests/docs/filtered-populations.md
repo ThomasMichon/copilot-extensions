@@ -39,9 +39,22 @@ repository's next query branch unchanged.
 
 The initial native population driver is Azure DevOps. Its user IDs are native
 canonical lowercase IdentityRef UUIDs; assignment means reviewer users, not
-work-item ownership. Groups and activity age are explicitly unsupported in this
-driver. GitHub/Gitea population acquisition is also explicitly unsupported;
-their existing unfiltered repository profiles remain available unchanged.
+work-item ownership. In generation-three (`repository-filtered/v1`,
+`repository_cache_version:3`), groups and activity age are explicitly
+unsupported and scans are capped at 4 pages.
+
+An explicit generation-four opt-in profile (`version: 4`,
+`profile: repository-filtered/v2`, `repository_cache_version:4`) enables native
+Azure DevOps container-group assignment (`assigned.groups`,
+`assigned_groups_semantics: native-container-ids/v1`) and a 20-page scan budget
+via negotiated wire `result_version: 3` (`providers_v3` +
+`agent-pull-requests.filter-acquisition/v2`). Generation-four requires a fresh
+private state root, refuses rolled-back providers lacking `providers_v3` without
+downgrading, and requires clients to opt in explicitly (`--storage-version 4` /
+`PopulationClient(storage_version=4)`) with `"storage": "repository_cache_version:4"`
+on every POST envelope. `from.groups`, activity age, and GitHub/Gitea population
+acquisition remain explicitly unsupported; generation-three roots and clients
+are unchanged.
 Do not substitute email suffixes, a local team name, review actionability,
 self-review exclusions, a recency window or draft exclusions.
 

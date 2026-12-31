@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .queue import TaskError
+from .queue_records import TaskError
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 
 def ensure(conn: Any) -> None:
@@ -216,11 +219,11 @@ def validate_start(
         raise TaskError("start owner_session_id does not match the acquired native conversation")
 
 
-def register_routes(app: Any, queue: Any) -> None:
+def register_routes(app: FastAPI, queue: Any) -> None:
     from fastapi import HTTPException
 
     @app.post("/acquisition-markers")
-    def mark(request: dict[str, Any]) -> dict:
+    def mark(request: dict[str, Any]) -> dict[str, Any]:
         with queue._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             ensure(conn)

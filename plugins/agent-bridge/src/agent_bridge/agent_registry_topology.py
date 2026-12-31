@@ -8,17 +8,28 @@ import os
 import subprocess
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 
 from .agent_registry_common import (
     AgentConfig,
     AgentRegistryLoadError,
-    _PROJECTS_YAML_DEFAULT,
     parse_worktree_capability,
 )
+from .install_paths import worktrees_registry_dir
 from .topology import MachineConfig, SshEnvironment
+
+
+def _projects_yaml_path() -> Path:
+    override = os.environ.get("AGENT_WORKTREES_PROJECTS_YAML")
+    if override:
+        return Path(override).expanduser()
+    return worktrees_registry_dir() / "projects.yaml"
+
+
+if TYPE_CHECKING:
+    from .agent_registry_resolver import AgentResolver
 
 log = logging.getLogger("agent-bridge")
 
@@ -107,9 +118,7 @@ def discover_local_agents() -> dict[str, AgentConfig]:
         log.debug("pyyaml not available -- skipping local agent discovery")
         return {}
 
-    projects_path = Path(
-        os.environ.get("AGENT_WORKTREES_PROJECTS_YAML", _PROJECTS_YAML_DEFAULT)
-    ).expanduser()
+    projects_path = _projects_yaml_path()
     if not projects_path.exists():
         log.debug("projects.yaml not found at %s -- no local agents", projects_path)
         return {}
@@ -125,6 +134,10 @@ def discover_local_agents() -> dict[str, AgentConfig]:
         log.warning("projects.yaml 'projects' key is not a dict -- skipping")
         return {}
 
+    from .agent_registry_common import _normalize_repo_basename
+    from .placement_admission import load_repo_worktree_capabilities
+
+    repo_caps = load_repo_worktree_capabilities()
     discovered: dict[str, AgentConfig] = {}
     skipped: list[str] = []
     for project_name, project_data in projects.items():
@@ -145,6 +158,17 @@ def discover_local_agents() -> dict[str, AgentConfig]:
                 log.warning("Repository agent %s is unavailable: %s", project_name, exc)
                 skipped.append(project_name)
                 continue
+        explicit_wt_cap = (
+            parse_worktree_capability(project_data.get("supports_worktrees"))
+            if "supports_worktrees" in project_data
+            else None
+        )
+        if explicit_wt_cap is not None:
+            wt_cap: bool | None = explicit_wt_cap
+        elif project_data.get("base_repo"):
+            wt_cap = False
+        else:
+            wt_cap = repo_caps.get(_normalize_repo_basename(project_name), True)
         discovered[project_name] = AgentConfig(
             name=project_name,
             project=project_name,
@@ -155,6 +179,7 @@ def discover_local_agents() -> dict[str, AgentConfig]:
                 "(auto-discovered from projects.yaml)"
             ),
             auto_discovered=True,
+            supports_worktrees=wt_cap,
             requires_admin=bool(
                 project_data.get("requires_admin") or project_data.get("elevated")
             ),
@@ -182,9 +207,7 @@ def load_elevated_projects() -> set[str]:
     except ImportError:
         return set()
 
-    projects_path = Path(
-        os.environ.get("AGENT_WORKTREES_PROJECTS_YAML", _PROJECTS_YAML_DEFAULT)
-    ).expanduser()
+    projects_path = _projects_yaml_path()
     if not projects_path.exists():
         return set()
     try:
@@ -398,6 +421,44 @@ def load_local_repos() -> list[dict[str, Any]]:
         log.debug("agent-worktrees repos list emitted non-JSON")
         return []
     return list(doc.get("repos", [])) if isinstance(doc, dict) else []
+
+def local_inventory_sources(
+    repos: list[dict[str, Any]], platform: str, agents: dict[str, AgentConfig],
+    *, resolver: AgentResolver | None = None,
+) -> dict[str, AgentConfig]:
+    """Expose registered local worktree inventories without exposing agents."""
+    covered = {
+        config.project for config in agents.values()
+        if config.worktree_discovery and (
+            not config.host or (resolver is not None and resolver._is_local_loopback_agent(config))
+        )
+    }
+    agent_names = {
+        alias.casefold()
+        for name, config in agents.items() for alias in (name, *config.aliases)
+    }
+    sources: dict[str, AgentConfig] = {}
+    for entry in repos:
+        project = entry.get("name")
+        if not isinstance(project, str) or not project or project in covered:
+            continue
+        if entry.get("class") not in {"worktree", "knowledge"}:
+            continue
+        paths = entry.get("paths")
+        path = paths.get(platform) if isinstance(paths, dict) else entry.get("path")
+        if not isinstance(path, str) or not path:
+            continue
+        checkout = Path(os.path.expandvars(path)).expanduser()
+        if not checkout.is_dir():
+            continue
+        name = "inventory:" + project
+        while name.casefold() in agent_names or name in sources:
+            name += ":inventory"
+        sources[name] = AgentConfig(
+            name=name, project=project, cwd=str(checkout), worktree_discovery=True,
+            supports_worktrees=True,
+        )
+    return sources
 
 
 def infer_control_plane_project(

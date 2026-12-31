@@ -201,7 +201,7 @@ def write_private(
     temporary = Path(name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 _windows_private(temporary, protect=True)
             require_private(temporary)
             json.dump(document, handle, allow_nan=False)
@@ -210,16 +210,33 @@ def write_private(
         if before_publish is not None:
             before_publish()
         if replace:
-            if os.name == "nt":
-                windows_replace(temporary, path)
+            if sys.platform == "win32":
+                import zdd.routing_persistence as _routing_persistence
+
+                uncertain_type = getattr(
+                    _routing_persistence, "PublicationCommitUncertain", None,
+                )
+                try:
+                    windows_replace(temporary, path)
+                except OSError as error:
+                    if isinstance(uncertain_type, type) and isinstance(error, uncertain_type):
+                        raise StateCommitUncertain(
+                            "watch capability publication durability is uncertain",
+                        ) from error
+                    raise
             else:
                 os.replace(temporary, path)
         else:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 windows_move_no_replace(temporary, path)
             else:
                 os.link(temporary, path)
         _sync_directory(path.parent)
-        require_private(path)
+        try:
+            require_private(path)
+        except OSError as error:
+            raise StateCommitUncertain(
+                "watch capability post-publication verification is uncertain",
+            ) from error
     finally:
         temporary.unlink(missing_ok=True)

@@ -12,14 +12,18 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
-from agent_procutil.daemon_instances import admit_daemon_instance
+from agent_procutil.daemon_instances import admit_daemon_instance, prune_finished_instances
 if TYPE_CHECKING:
+    from pathlib import Path
     from fastapi import FastAPI
     from .db import Database
 
 log = logging.getLogger(__name__)
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
+_HYGIENE_STARTUP_DELAY_SECONDS = 5.0
+_HYGIENE_INTERVAL_SECONDS = 600.0
+_HYGIENE_BACKLOG_INTERVAL_SECONDS = 30.0
 
 
 async def settled_thread_call(
@@ -120,8 +124,11 @@ def writer_running(db: Database) -> bool:
 
 
 def _close_database(db: Database, completed: threading.Event) -> None:
+    from .provider_refresh_diagnostics import shutdown_refresh_diagnostics
+
     pause = threading.Event()
     try:
+        shutdown_refresh_diagnostics(db)
         while True:
             try:
                 db.close()
@@ -163,16 +170,125 @@ async def close_database(db: Database) -> None:
         raise cancellation
 
 
+def _run_daemon_hygiene_once(registry_root: Path) -> bool:
+    """Run one bounded prune pass for finished daemon instance records."""
+    try:
+        result = prune_finished_instances(registry_root=registry_root)
+        if result.settled or result.locks_removed:
+            log.info(
+                "Pruned daemon instances: settled=%d locks_removed=%d corrupt_skipped=%d hit_limit=%s",
+                result.settled, result.locks_removed, result.corrupt_skipped, result.hit_limit,
+            )
+        return bool(result.hit_limit)
+    except Exception:
+        log.warning("Daemon instance auto-prune pass failed", exc_info=True)
+        return False
+
+
+async def _daemon_hygiene_loop(registry_root: Path) -> None:
+    """Periodically auto-prune finished daemon instance records and orphan locks."""
+    delay = _HYGIENE_STARTUP_DELAY_SECONDS
+    while True:
+        await asyncio.sleep(delay)
+        hit_limit = await settled_thread_call(_run_daemon_hygiene_once, registry_root)
+        delay = (
+            _HYGIENE_BACKLOG_INTERVAL_SECONDS
+            if hit_limit
+            else _HYGIENE_INTERVAL_SECONDS
+        )
+
+
+async def _watch_passive_federation_promotion(app: FastAPI) -> None:
+    """Start spoke federation once a ``--passive`` daemon is promoted to active."""
+    import os as _os
+
+    from zdd import routing
+    from zdd.routing import Endpoint
+
+    from .config import config_dir
+    from .federation_spoke_runtime import start_spoke_federation
+
+    my_pid = _os.getpid()
+    while not getattr(app.state, "shutting_down", False):
+        if getattr(app.state, "federation_spoke", None) is not None:
+            return
+        try:
+            data = await asyncio.to_thread(routing.read_table, config_dir())
+            raw = data.get("active") if isinstance(data, dict) else None
+            ep = Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+            if ep is not None and ep.pid == my_pid:
+                start_spoke_federation(app, allow_promoted=True)
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Retain admission through application startup, service and shutdown."""
-    with admit_daemon_instance("agent-bridge", source=__file__, purpose="production"):
+    with admit_daemon_instance("agent-bridge", source=__file__, purpose="production") as guard:
         from .app import _lifespan
 
         try:
             async with _lifespan(app):
-                yield
+                from .auto_adopt import arm_auto_adopt
+
+                auto_adopt_task = arm_auto_adopt(app, getattr(app.state, "loop_governance", None))
+                hygiene_task = asyncio.create_task(
+                    _daemon_hygiene_loop(guard.receipt.registry_root),
+                    name="bridge-daemon-hygiene",
+                )
+                fed_promote_task: asyncio.Task[None] | None = None
+                cfg = getattr(app.state, "config", None)
+                fed_cfg = getattr(cfg, "federation", None)
+                if fed_cfg is not None and fed_cfg.is_active:
+                    from .elevated import is_subdaemon
+                    from .federation_spoke_runtime import start_spoke_federation
+
+                    started = start_spoke_federation(app)
+                    if (
+                        started is None
+                        and getattr(app.state, "passive", False)
+                        and not is_subdaemon()
+                    ):
+                        fed_promote_task = asyncio.create_task(
+                            _watch_passive_federation_promotion(app),
+                            name="bridge-federation-promotion-watch",
+                        )
+                try:
+                    yield
+                finally:
+                    if auto_adopt_task is not None:
+                        auto_adopt_task.cancel()
+                        try:
+                            await auto_adopt_task
+                        except asyncio.CancelledError:
+                            pass
+                    if fed_promote_task is not None:
+                        fed_promote_task.cancel()
+                        try:
+                            await fed_promote_task
+                        except asyncio.CancelledError:
+                            pass
+                    if getattr(app.state, "federation_spoke", None) is not None:
+                        from .federation_spoke_runtime import stop_spoke_federation
+
+                        await stop_spoke_federation(app)
+                    hygiene_task.cancel()
+                    try:
+                        await hygiene_task
+                    except asyncio.CancelledError:
+                        pass
+                    from .routes.transcript_cache import close_coalescer_for_app
+
+                    await close_coalescer_for_app(app)
         finally:
+            from .routes.decisions import close_decision_runtime
+
+            await close_decision_runtime(app)
             try:
                 from .app_agent_roster import stop_agent_roster_cache
 
@@ -185,6 +301,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     if manager is not None:
                         await settled_thread_call(close_consumer_telemetry, manager)
                 finally:
-                    db = getattr(app.state, "db", None)
-                    if db is not None:
-                        await close_database(db)
+                    try:
+                        manager = getattr(app.state, "session_manager", None)
+                        if manager is not None:
+                            from .queued_resume import cancel_all_queued_resumes
+
+                            await cancel_all_queued_resumes(manager)
+                        shutdown_v2 = getattr(manager, "shutdown_core_v2", None)
+                        if callable(shutdown_v2):
+                            try:
+                                await shutdown_v2()
+                            except Exception:
+                                log.warning("core_v2 shutdown failed", exc_info=True)
+                        from .session_host.index_writer import shutdown_index_writer
+
+                        # Index and ledger jobs still queued after the drain
+                        # are refused; the one running commits first.
+                        await settled_thread_call(
+                            shutdown_index_writer, asyncio.get_running_loop(),
+                        )
+                    finally:
+                        db = getattr(app.state, "db", None)
+                        if db is not None:
+                            await close_database(db)

@@ -22,7 +22,11 @@ exit at six transition boundaries and cold recovery without import or effects.
 The selected historical source-closure packet below qualifies three legacy-home
 families on Windows. Released installations, governed entry and complete
 supported-window qualification remain open.
-Native Linux exchange/interruption qualification remains open.
+Contained native Linux exchange/interruption and six-snapshot historical-source
+qualification pass under `test_watch_sealing.py` and
+`test_watch_historical_linux_sealing.py`; actual POSIX kernel-boot crossing,
+a Linux execution-domain provider, governed entry and complete historical-window
+qualification remain open.
 
 **Scope:** Historical-root admission, one recoverable state authority and
 P/V/G5947-3/4 prerequisites. No service stop, installation, reboot, rollout,
@@ -639,6 +643,64 @@ The actual-domain/boot, complete released-history, governed-entry and final
 authority-selection gates remain open. No installation, migration, service
 change or rollout is implied.
 
+### Guarded final-source import and `active` commit
+
+The internal `WatchWriter.import_sealed_state_transition()` source API imports
+the final validated legacy snapshot into isolated per-version storage
+(`watch-state/subscriptions.json`, schema `agent-pull-requests.watch-subscriptions`
+version 2, `activeStateVersion: 1`, `stateByVersion["1"]`) under the existing
+inner `writer.lock` lease and commits `phase: "active"` to the version-2 journal
+with immutable `origin`, `binding`, `lease`, `seal`, `controller` and `import`
+provenance (`sourceDigest`, `sourceBytes`, `candidateDigest`, `engineGeneration`).
+`qualify_boot_crossing()` validates same-domain, changed-boot evidence through
+`update_driver.boot.parse_execution_domain_boot_evidence`, refusing missing,
+malformed, same-boot, cross-platform or copied-domain evidence. POSIX roots
+refuse before barrier acquisition or `watch-state/` creation because no
+qualified POSIX execution-domain provider exists yet.
+
+Candidate publication precedes the atomic `active` journal commit; an
+interrupted import with a staged candidate re-reads the final legacy source on
+retry rather than treating staged bytes as authority. Re-entering an already
+committed `active` journal confirms durability without re-importing legacy
+state. Corrupt, missing, tampered, symlinked or higher-`engineGeneration`
+isolated state refuses without falling back to `watch-subscriptions.json` or
+removing the barrier. Ordinary CLI/startup entry, authority selection, read
+readiness, callback effects and map/cwd writes remain unchanged and fenced.
+Actor-free and native-POSIX controls pass in `test_watch_transition_import.py`
+(35 cases); native Windows import execution, actual kernel-boot crossing,
+ordinary authority selection and governed entry remain open gates.
+
+### Active isolated-authority reader/writer adoption
+
+The internal `WatchWriter.adopt_active_state_transition()` source API (implemented
+in `watch_transition_active.py` with explicit storage hooks on `WatchDaemon`)
+adopts a validated `phase: "active"` transition root under the existing inner
+`writer.lock` lease without touching `watch-subscriptions.json`. It validates
+the immutable v2 journal origin/scope, physical barrier topology, pin, and
+owner-private `watch-state/subscriptions.json` v2 envelope before and after
+acquiring `writer.lock`, keeping effects disabled until separate `activate()`.
+Live mutations replace only the admitted `stateByVersion["1"]` partition via
+owner-private atomic `write_private` using adopted topology identities with
+explicit invalidation (zero per-write directory scans), preserving unknown
+top-level keys, unselected `stateByVersion` partitions, partition extensions,
+and `engineGeneration` even when every subscription is removed. Abandoned
+`.subscriptions.json.*.tmp` write-staging files left by an interrupted writer
+are allowed during preflight and reconciled under `writer.lock` without using
+their bytes as authority. Post-publication verification failures in
+`write_private()` classify as `StateCommitUncertain` so registration and
+cancellation report ambiguous outcomes without rolling back committed disk
+state. Higher or lowered
+`engineGeneration`, corrupt/missing/stray/world-readable isolated files,
+concurrent partition edits, lost `writer.lock` custody, or post-adoption journal
+tampering refuse without falling back to `watch-subscriptions.json`, rolling
+back unpersisted mutations and fencing guarded work. Ordinary
+`read_subscriptions_state`, `write_subscriptions_state`, `WatchWriter.adopt`,
+CLI entry, and map/cwd writes remain unchanged and fenced. Actor-free and
+native-POSIX refusal controls pass in `test_watch_transition_active.py` (25
+cases); native Windows execution, POSIX
+execution-domain boot crossing, ordinary startup selection, and
+`subscriber_cwd/v1` writes remain open gates.
+
 The contained Windows historical-source packet merged in #13681 exercises both
 journal versions against all six pinned historical closures, including three released-source
 snapshots with their own vendored lease/startup dependencies. A delayed native
@@ -694,6 +756,19 @@ its mutation/readiness fence after both success and uncertain failure.
 Ordinary adoption, callbacks and persistence cannot bypass it. Legacy
 subscription bytes remain the sole authority, and neither isolated state nor
 callback effects are produced by sealing.
+
+Contained native Linux controls in `test_watch_sealing.py` and
+`test_watch_historical_linux_sealing.py` exercise real `renameat2(RENAME_EXCHANGE)`,
+abrupt controller `os._exit` at `prepared`, `staged`, `exchanged` and `sealed`
+boundaries, unsupported-exchange errnos (`EINVAL`, `ENOSYS`, `EOPNOTSUPP`) leaving
+the original lock untouched, and all six pinned historical source closures
+(including the three promoted payload bundles) with pre-opened delayed callers and
+cold callers on both sides of the atomic exchange. They prove no missing
+historical pathname, at most one successful historical writer, preserved delayed
+legacy writes, cold `serve`/`restart` refusal at the installed directory barrier
+and zero fetch/notify/isolated-state effects. Actual kernel-boot crossing, a Linux
+execution-domain provider, governed entry and complete released-install
+qualification remain separate open gates.
 
 ### Internal Windows sealing and recovery
 

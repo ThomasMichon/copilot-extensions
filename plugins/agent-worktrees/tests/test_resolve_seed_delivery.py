@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,7 +106,7 @@ def _args(**overrides: Any) -> argparse.Namespace:
     return argparse.Namespace(**base)
 
 
-def _resume_plan(config: cfg.Config, record: tracking.WorktreeRecord, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], *, surface: str, command: list[str] | None=None, selection_calls: list[dict[str, Any]] | None=None, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+def _resume_plan(config: cfg.Config, record: tracking.WorktreeRecord, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], *, surface: str, command: list[str] | None=None, build_command: Callable[..., list[str]] | None=None, selection_calls: list[dict[str, Any]] | None=None, **kwargs: Any) -> tuple[int, dict[str, Any]]:
     from agent_worktrees import resolve_launch_cli as rlc
 
     args = _args(
@@ -117,7 +118,8 @@ def _resume_plan(config: cfg.Config, record: tracking.WorktreeRecord, monkeypatc
         if selection_calls is not None:
             selection_calls.append(kwargs)
         return SimpleNamespace(profile=None, assignment=None)
-    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: command)
+    builder = build_command or (lambda *a, **kw: command)
+    monkeypatch.setattr(m, "_build_launch_cmd", builder)
     if surface == "json":
         if selection_calls is not None:
             monkeypatch.setattr(m, "_launch_profile_selection", selection)
@@ -134,7 +136,7 @@ def _resume_plan(config: cfg.Config, record: tracking.WorktreeRecord, monkeypatc
     )
     monkeypatch.setattr(rlc, "_dispatch_reflect_assignment", lambda *a: None)
     monkeypatch.setattr(rlc, "_dispatch_apply_assignment_env", lambda env, selection: env)
-    monkeypatch.setattr(rlc, "_build_launch_cmd", lambda *a, **kw: command)
+    monkeypatch.setattr(rlc, "_build_launch_cmd", builder)
     monkeypatch.setattr(rlc, "_build_env", lambda *a, **kw: {})
     monkeypatch.setattr(rlc, "_repo_session_env", lambda *a: {})
     monkeypatch.setattr(rlc, "_preflight_launch", lambda *a: SimpleNamespace(error=None))
@@ -158,6 +160,81 @@ def _tool_preparation_result(monkeypatch: pytest.MonkeyPatch, *, blocked: bool) 
                         local_cache_refresh.RefreshResult(
                             "failed", blocking=1, detail="selected tool roster conflict" if blocked else "optional copy failure",
                             tool_roster_blocked=blocked))
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("no_resume", [False, True])
+def test_json_resume_selects_model_policy_before_building_the_native_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], recovery: bool, no_resume: bool,
+) -> None:
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path)
+    create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory,
+    )
+    builder = m._build_launch_cmd
+    _stub_launch_plumbing(monkeypatch, config)
+    monkeypatch.setattr(m, "_build_launch_cmd", builder)
+    monkeypatch.setattr(sessions, "find_latest_session_id_fast", lambda *a: "history-s1")
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "model": "gpt-6.1-sol", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context",
+    }), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert resolve_cli.cmd_resolve(_args(
+        no_mux=True, recovery=recovery, no_resume=no_resume,
+    )) == 0
+    command = json.loads(capfd.readouterr().out)["launch"]["cmd"]
+    native = json.loads(command[command.index("-NativeArgumentsJson") + 1])["args"] \
+        if "-NativeArgumentsJson" in command else command
+    assert ("--model" in native) is no_resume
+    assert ("--reasoning-effort" in native) is no_resume
+    assert "--fusion-tier" not in native
+    assert ("--resume=history-s1" in native) is not no_resume
+    assert native[native.index("--context") + 1] == "long_context"
+
+
+@pytest.mark.parametrize("surface", ["json", "interactive"])
+@pytest.mark.parametrize("recovery", [False, True])
+def test_native_resume_preserves_saved_preferences_in_the_generated_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], surface: str, recovery: bool,
+) -> None:
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    builder = m._build_launch_cmd
+    _stub_launch_plumbing(monkeypatch, config)
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "model": "auto", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context",
+    }), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    code, plan = _resume_plan(
+        config, record, monkeypatch, capfd, surface=surface, build_command=builder,
+        no_resume=True, native_resume_session="native-original", no_mux=True,
+        recovery=recovery,
+    )
+
+    assert code == 0
+    command = plan["cmd"]
+    assert command[command.index("--native-resume-session") + 1] == "native-original"
+    native = json.loads(command[command.index("-NativeArgumentsJson") + 1])["args"] \
+        if "-NativeArgumentsJson" in command else command
+    assert "--model" not in native
+    assert "--reasoning-effort" not in native
+    assert "--fusion-tier" not in native
+    assert native[native.index("--context") + 1] == "long_context"
 
 
 @pytest.mark.parametrize("surface", ["json", "interactive"])
@@ -191,6 +268,43 @@ def test_base_resolvers_block_tool_roster_but_not_optional_copy_failure(
         assert "cmd" not in plan
     else:
         assert plan["action"] == "exec"
+
+
+@pytest.mark.parametrize("tty", [True, False])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_interactive_base_resolve_emits_anchor_plan_not_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tty: bool, dry_run: bool,
+) -> None:
+    """launch-session.sh's anchor leg calls ``resolve --base`` without --json
+    while capturing stdout; it must get the anchor plan, never the Picker."""
+    from agent_worktrees import resolve_launch_cli as rlc
+
+    config = _create_config(tmp_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    _tool_preparation_result(monkeypatch, blocked=False)
+    monkeypatch.setattr(git_ops, "get_dirty_files", lambda *a: [])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty, raising=False)
+    plans: list[dict[str, Any]] = []
+    monkeypatch.setattr(m, "_emit_plan", plans.append)
+    monkeypatch.setattr(rlc, "_emit_plan", plans.append)
+
+    def picker(*_a: Any, **_k: Any) -> int:
+        raise AssertionError("interactive --base must not open the Picker")
+
+    monkeypatch.setattr(m, "_run_new_picker", picker)
+    monkeypatch.setattr(m, "run_legacy_picker", picker, raising=False)
+    monkeypatch.setattr(resolve_cli, "run_legacy_picker", picker)
+    args = _args(json=False, base=True, worktree_id=None, dry_run=dry_run,
+                 profile=None, defer_projections=False)
+
+    assert resolve_cli.cmd_resolve(args) == 0
+    if dry_run:
+        assert plans[-1] == {"action": "none", "exit_code": 0}
+    else:
+        assert plans[-1]["action"] == "exec"
+        assert plans[-1]["work_dir"] == config.default_repo.anchor
+        assert plans[-1]["worktree_id"] is None
+        assert plans[-1]["no_mux"] is True
 
 
 @pytest.mark.parametrize("surface", ["json", "interactive"])
@@ -747,6 +861,7 @@ def test_bare_resume_leaves_a_persisted_pending_seed_queued_in_json_mode(
 
 @pytest.mark.parametrize("verdict", [
     LiveVerdict(active=True, mux_live=True, live_session_ids=["s1"]),
+    LiveVerdict(active=False, mux_live=True),
     LiveVerdict(active=True, live_session_ids=["bare-s1"], bare=True),
     LiveVerdict(probes_ok=False, mux_probe_ok=False),
     LiveVerdict(probes_ok=False, mux_probe_ok=True),
@@ -919,6 +1034,7 @@ def test_planning_never_claims_staged_seed_or_guesses_configured_argv(
 @pytest.mark.parametrize("verdict", [
     LiveVerdict(),
     LiveVerdict(active=True, mux_live=True, live_session_ids=["s1"]),
+    LiveVerdict(active=False, mux_live=True),
     LiveVerdict(active=True, live_session_ids=["bare-s1"], bare=True),
     LiveVerdict(probes_ok=False),
     None,
@@ -970,7 +1086,7 @@ def test_non_json_resume_seed_is_cold_start_only(
 
     rc = rlc._resolve_resume_context(context)
 
-    cold = verdict is not None and verdict.probes_ok and not verdict.active
+    cold = verdict is not None and verdict.probes_ok and not verdict.active and not verdict.mux_live
     assert rc == (0 if cold else 3)
     if cold:
         assert "--resume=history-s1" in plans[-1]["cmd"]
@@ -989,6 +1105,8 @@ def test_non_json_resume_seed_is_cold_start_only(
 @pytest.mark.parametrize("verdict", [
     LiveVerdict(active=True, mux_live=True, probes_ok=False),
     LiveVerdict(active=True, bare=True, live_session_ids=["live"], mux_probe_ok=False, probes_ok=False),
+    LiveVerdict(active=False, mux_live=True),
+    LiveVerdict(active=False, mux_live=True, probes_ok=False),
 ])
 def test_positive_live_open_keeps_staged_prompt_despite_secondary_probe_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], verdict: LiveVerdict,
@@ -1109,6 +1227,48 @@ def test_plain_open_retained_handoff_still_revalidates_seed_identity(
         admission_only=True, preserve_seed_id=seed.seed_id,
     ) == 3
     assert launch_seed_state.peek(record.yaml_path) == newer
+
+
+def test_json_resume_defers_retained_warning_only_when_requested_and_traces_trust_and_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AGENT_WORKTREES_RETAINED_SEED_PLANS", "1")
+    monkeypatch.setenv("AGENT_WORKTREES_DEFER_RETAINED_WARNING", "1")
+    monkeypatch.delenv("WORKTREE_VERBOSE", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_LAUNCH_PROGRESS", raising=False)
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory,
+    )
+    _stub_launch_plumbing(monkeypatch, config)
+    recorded_phases: list[str] = []
+    monkeypatch.setattr(
+        activity, "log_event",
+        lambda kind, **fields: recorded_phases.append(str(fields.get("phase")))
+        if kind == "launch_preparation" and fields.get("state") == "finished" else None,
+    )
+    seed = launch_seed_state.stage(record.yaml_path, kind="new", text="must not replay")
+    assert seed is not None
+    launch_seed_state.take(record.yaml_path, seed_id=seed.seed_id)
+
+    assert resolve_cli.cmd_resolve(_args()) == 0
+    captured = capfd.readouterr()
+    assert "opening without submitting it again" not in captured.err
+    assert "launch/" not in captured.err
+    assert "Preparing launch trust and overlays" in recorded_phases
+    assert "Preparing native launch wrapper" in recorded_phases
+
+    # Interactive resolver prints the notice cleanly indented once.
+    code, _plan = _resume_plan(
+        config, record, monkeypatch, capfd, surface="interactive", preserve_seed_id=seed.seed_id,
+    )
+    assert code == 0
+    interactive_err = capfd.readouterr().err
+    assert interactive_err.count("opening without submitting it again") == 1
+    assert "   Launch prompt retained; opening without submitting it again." in interactive_err
 
 
 def test_unqualified_caller_cannot_drop_retained_identity_during_delegation(
@@ -1239,6 +1399,8 @@ def test_preservation_selector_rejects_restore_before_process_recovery(
 @pytest.mark.parametrize("verdict", [
     LiveVerdict(active=True, mux_live=True),
     LiveVerdict(active=True, bare=True, live_session_ids=["live"], mux_probe_ok=False, probes_ok=False),
+    pytest.param(LiveVerdict(active=False, mux_live=True), id="mux_only"),
+    pytest.param(LiveVerdict(active=False, mux_live=True, probes_ok=False), id="mux_only_partial"),
 ])
 def test_preserved_open_reattaches_when_target_becomes_live_between_resolves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], surface: str, verdict: LiveVerdict,
@@ -1269,3 +1431,283 @@ def test_preserved_open_reattaches_when_target_becomes_live_between_resolves(
     assert code == 0 and not plan["seed_pending"] and "--admission-only" in plan["cmd"]
     assert plan["seed_preserved_id"] == seed.seed_id and "--interactive" not in plan["cmd"]
     assert launch_seed_state.peek(record.yaml_path) == retained
+
+
+@pytest.mark.parametrize("surface", ["json", "interactive"])
+@pytest.mark.parametrize("seed_state", ["staged", "unconfirmed_handoff", "legacy_pending"])
+def test_native_resume_preserves_existing_staged_seeds_without_consuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    surface: str, seed_state: str,
+) -> None:
+    from agent_worktrees import launch_seed_exec, session_liveness
+
+    monkeypatch.delenv("AGENT_WORKTREES_RETAINED_SEED_PLANS", raising=False)
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+        pending_seed="queued at creation" if seed_state == "legacy_pending" else None,
+    )
+    record.head_session = "native-original"
+    record.sessions = [tracking.SessionEntry("native-original", record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    expected_handoff_id = None
+    if seed_state != "legacy_pending":
+        staged = launch_seed_state.stage(record.yaml_path, kind="new", text="retained creation seed")
+        assert staged is not None
+        if seed_state == "unconfirmed_handoff":
+            receipt = launch_seed_state.take(record.yaml_path, seed_id=staged.seed_id)
+            expected_handoff_id = receipt["seed"]["handoff_id"]
+    if surface == "json":
+        monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: ["copilot", "--acp", "--stdio"])
+        code = resolve_cli.cmd_resolve(_args(
+            json=True, dry_run=False, no_fast_forward=True, profile=None,
+            no_resume=True, native_resume_session="native-original", no_mux=True,
+        ))
+        captured = capfd.readouterr()
+        payload = json.loads(captured.out)
+        plan, stderr = payload.get("launch", payload), captured.err
+    else:
+        code, plan = _resume_plan(
+            config, record, monkeypatch, capfd, surface=surface,
+            command=["copilot", "--acp", "--stdio"],
+            no_resume=True, native_resume_session="native-original", no_mux=True,
+        )
+        stderr = capfd.readouterr().err
+    saved = launch_seed_state.peek(record.yaml_path)
+    assert code == 0 and saved is not None
+    assert plan["seed_pending"] is False
+    assert plan["seed_preserved_id"] == saved.seed_id
+    assert plan["seed_preservation_version"] == 1
+    cmd = plan["cmd"]
+    assert "--admission-only" in cmd
+    assert cmd[cmd.index("--preserve-seed-id") + 1] == saved.seed_id
+    assert cmd[cmd.index("--native-resume-session") + 1] == "native-original"
+    assert "--interactive" not in cmd
+    assert saved.handoff_id == expected_handoff_id
+    if seed_state == "unconfirmed_handoff":
+        assert "opening without submitting it again" in stderr
+    monkeypatch.setattr(sessions, "has_mux_session", lambda *_: False)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
+    for name in ("take", "finish", "restore"):
+        monkeypatch.setattr(
+            launch_seed_state, name,
+            lambda *a, **k: pytest.fail("native resume must not consume or settle a retained seed"),
+        )
+    prepared = launch_seed_exec._prepare(
+        record.yaml_path, ["copilot", "--acp", "--stdio"],
+        invoke=False, seed_id=None, admission_only=True,
+        preserve_seed_id=saved.seed_id, native_resume_session="native-original",
+    )
+    assert isinstance(prepared, launch_seed_exec.PreparedLaunch)
+    assert prepared.argv == ["copilot", "--acp", "--stdio"] and prepared.receipt is None
+    assert launch_seed_state.peek(record.yaml_path) == saved
+
+
+@pytest.mark.parametrize("status", ["complete", "completed", "finalized"])
+def test_native_resume_fallback_command_executes_for_retained_completed_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    status: tracking.WorktreeStatus,
+) -> None:
+    native_id = "11111111-1111-4111-8111-111111111111"
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    record.status = status
+    record.head_session = native_id
+    record.sessions = [tracking.SessionEntry(native_id, record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    saved = launch_seed_state.stage(record.yaml_path, kind="new", text="retained creation seed")
+    assert saved is not None
+    before_bytes = launch_seed_state.state_path(record.yaml_path).read_bytes()
+    consumer = [sys.executable, "-c", "print('acp-backend-started')"]
+    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: consumer)
+    assert resolve_cli.cmd_resolve(_args(
+        no_resume=True, native_resume_session=native_id, no_mux=True,
+    )) == 0
+    plan = json.loads(capfd.readouterr().out)["launch"]
+    assert "--launch-attempt-id" in plan["cmd"] and "--launch-resolution-id" in plan["cmd"]
+    copilot_home = tmp_path / "copilot-home"
+    (copilot_home / "session-state" / native_id).mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "COPILOT_HOME": str(copilot_home),
+        "PYTHONPATH": str(Path(resolve_cli.__file__).resolve().parents[1]),
+    }
+    admitted = push_timeout.run_bounded(plan["cmd"], cwd=None, timeout=15, env=environment)
+    assert admitted.returncode == 0, admitted.stderr
+    assert admitted.stdout.strip() == "acp-backend-started"
+    assert launch_seed_state.state_path(record.yaml_path).read_bytes() == before_bytes
+    assert launch_seed_state.peek(record.yaml_path) == saved
+
+
+def test_native_resume_fallback_command_refuses_post_resolve_terminal_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    native_id = "11111111-1111-4111-8111-111111111111"
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    record.head_session = native_id
+    record.sessions = [tracking.SessionEntry(native_id, record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    consumer = [sys.executable, "-c", "print('acp-backend-started')"]
+    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: consumer)
+    assert resolve_cli.cmd_resolve(_args(
+        no_resume=True, native_resume_session=native_id, no_mux=True,
+    )) == 0
+    plan = json.loads(capfd.readouterr().out)["launch"]
+    updated = tracking.load_record(record.yaml_path)
+    updated.status = "finalized"
+    tracking.save_record(updated, record.yaml_path)
+    copilot_home = tmp_path / "copilot-home"
+    (copilot_home / "session-state" / native_id).mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "COPILOT_HOME": str(copilot_home),
+        "PYTHONPATH": str(Path(resolve_cli.__file__).resolve().parents[1]),
+    }
+    refused = push_timeout.run_bounded(plan["cmd"], cwd=None, timeout=15, env=environment)
+    assert refused.returncode == 3
+    assert "acp-backend-started" not in refused.stdout
+
+
+@pytest.mark.parametrize("corruption", ["missing", "invalid_json", "wrong_schema"])
+def test_native_resume_fallback_command_refuses_missing_or_malformed_resolution_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    corruption: str,
+) -> None:
+    native_id = "11111111-1111-4111-8111-111111111111"
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    record.status = "finalized"
+    record.head_session = native_id
+    record.sessions = [tracking.SessionEntry(native_id, record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    consumer = [sys.executable, "-c", "print('acp-backend-started')"]
+    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: consumer)
+    assert resolve_cli.cmd_resolve(_args(
+        no_resume=True, native_resume_session=native_id, no_mux=True,
+    )) == 0
+    plan = json.loads(capfd.readouterr().out)["launch"]
+    cmd = plan["cmd"]
+    attempt_id = cmd[cmd.index("--launch-attempt-id") + 1]
+    resolution_id = cmd[cmd.index("--launch-resolution-id") + 1]
+    snapshot = directory / "launch-attempts" / attempt_id / f"{resolution_id}.planned-status.json"
+    assert snapshot.is_file()
+    if corruption == "missing":
+        snapshot.unlink()
+    elif corruption == "invalid_json":
+        snapshot.write_text("{not-json", encoding="utf-8")
+    else:
+        snapshot.write_text('{"version": 2, "status": "finalized"}\n', encoding="utf-8")
+    copilot_home = tmp_path / "copilot-home"
+    (copilot_home / "session-state" / native_id).mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "COPILOT_HOME": str(copilot_home),
+        "PYTHONPATH": str(Path(resolve_cli.__file__).resolve().parents[1]),
+    }
+    refused = push_timeout.run_bounded(cmd, cwd=None, timeout=15, env=environment)
+    assert refused.returncode == 3
+    assert "acp-backend-started" not in refused.stdout
+
+
+@pytest.mark.parametrize("transition", [False, True])
+def test_non_json_require_launch_attempt_native_resume_preserves_status_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    transition: bool,
+) -> None:
+    from uuid import uuid4
+    from agent_worktrees import output
+
+    native_id = "11111111-1111-4111-8111-111111111111"
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    record.status = "active" if transition else "finalized"
+    record.head_session = native_id
+    record.sessions = [tracking.SessionEntry(native_id, record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(tracking, "stamp_mux_live", lambda *a, **kw: None)
+    monkeypatch.setattr(tracking, "stamp_bound_live", lambda *a, **kw: None)
+    consumer = [sys.executable, "-c", "print('acp-backend-started')"]
+    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: consumer)
+    monkeypatch.setattr(m, "_emit_plan", output._json_output)
+    attempt_id = uuid4().hex
+    assert resolve_cli.cmd_resolve(_args(
+        json=False, dry_run=False, no_fast_forward=True, profile=None,
+        no_resume=True, native_resume_session=native_id, no_mux=True,
+        require_launch_attempt=True, launch_attempt_id=attempt_id,
+    )) == 0
+    plan = json.loads(capfd.readouterr().out)
+    assert plan["launch_attempt_id"] == attempt_id
+    cmd = plan["cmd"]
+    assert cmd.count("--launch-attempt-id") == 1 and cmd.count("--launch-resolution-id") == 1
+    if transition:
+        updated = tracking.load_record(record.yaml_path)
+        updated.status = "finalized"
+        tracking.save_record(updated, record.yaml_path)
+    copilot_home = tmp_path / "copilot-home"
+    (copilot_home / "session-state" / native_id).mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "COPILOT_HOME": str(copilot_home),
+        "PYTHONPATH": str(Path(resolve_cli.__file__).resolve().parents[1]),
+    }
+    outcome = push_timeout.run_bounded(cmd, cwd=None, timeout=15, env=environment)
+    if transition:
+        assert outcome.returncode == 3
+        assert "acp-backend-started" not in outcome.stdout
+    else:
+        assert outcome.returncode == 0, outcome.stderr
+        assert outcome.stdout.strip() == "acp-backend-started"
+
+
+@pytest.mark.parametrize("surface", ["json", "interactive"])
+def test_native_resume_with_staged_seed_still_refuses_live_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    surface: str,
+) -> None:
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    _stub_launch_plumbing(monkeypatch, config)
+    saved = launch_seed_state.stage(record.yaml_path, kind="new", text="retained creation seed")
+    assert saved is not None
+    monkeypatch.setattr(m.sessions, "verify_worktree_active", lambda *a: LiveVerdict(active=True))
+    code, plan = _resume_plan(
+        config, record, monkeypatch, capfd, surface=surface,
+        no_resume=True, native_resume_session="native-original", no_mux=True,
+    )
+    assert code == 3 and "cold-start-only" in plan["error"]
+    assert launch_seed_state.peek(record.yaml_path) == saved

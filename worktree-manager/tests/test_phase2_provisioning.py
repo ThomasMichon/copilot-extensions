@@ -642,7 +642,7 @@ def test_core_status_uses_canonical_context_selection(monkeypatch: pytest.Monkey
     st = core_install.core_status()
     assert st.installed
     assert st.runtime_dir == str(selected)
-    assert calls == [("agent-worktrees", {})]
+    assert calls == [("agent-worktrees", {"allow_shared_application": True})]
 
 
 def test_install_command_from_checkout() -> None:

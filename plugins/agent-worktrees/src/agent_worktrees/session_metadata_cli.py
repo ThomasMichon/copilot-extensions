@@ -687,6 +687,7 @@ def cmd_codename_lookup(args: argparse.Namespace) -> int:
                 "codename": args.codename,
                 "found": worktree_id is not None,
                 "worktree_id": worktree_id,
+                "compound_handles": True,
             }
         )
         return 0

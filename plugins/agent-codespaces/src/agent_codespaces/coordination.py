@@ -26,15 +26,20 @@ bypass a required binding.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import logging
 import shutil
 import subprocess
 from dataclasses import dataclass
+from typing import Any
 
 from agent_procutil import no_window_flags
 
 log = logging.getLogger("agent-codespaces")
+_RUN_CWD: ContextVar[str | None] = ContextVar("agent_codespaces_coordination_cwd", default=None)
 
 #: Exit codes from ``agent-worktrees lease`` (see lease_cli.run_lease).
 _EXIT_OK = 0
@@ -88,6 +93,8 @@ class L2Result:
     token: str = ""
     holder: str = ""
     detail: str = ""
+    state: str = ""
+    live: bool | None = None
 
     @property
     def ok(self) -> bool:
@@ -155,12 +162,39 @@ def _creationflags() -> int:
     return no_window_flags()
 
 
-def _run(args: list[str], *, timeout: float = 45.0) -> subprocess.CompletedProcess[str] | None:
+@contextmanager
+def working_directory(cwd: str | None) -> Iterator[None]:
+    """Scope ``agent-worktrees`` lease/claim probes to an explicit owner checkout."""
+    token = _RUN_CWD.set(cwd)
+    try:
+        yield
+    finally:
+        _RUN_CWD.reset(token)
+
+
+class LeaseTimeoutError(RuntimeError):
+    """Raised when a strict lease operation exceeds its subprocess timeout."""
+
+
+def _run(
+    args: list[str], *, timeout: float = 45.0, cwd: str | None = None,
+    raise_on_timeout: bool = False,
+) -> subprocess.CompletedProcess[str] | None:
     """Run ``agent-worktrees <args>``; return the process, or None if unrunnable."""
+    from ._peer_launch import ContextRefused
     from . import worktrees
 
+    effective_cwd = cwd if cwd is not None else _RUN_CWD.get()
     if worktrees.explicit_context():
-        return worktrees.run(*args, timeout=timeout)
+        try:
+            return worktrees.run(*args, timeout=timeout, cwd=effective_cwd)
+        except ContextRefused as exc:
+            if raise_on_timeout and isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                cmd = " ".join(args[:2])
+                raise LeaseTimeoutError(
+                    f"agent-worktrees {cmd} timed out after {timeout:g}s"
+                ) from exc.__cause__
+            raise
     aw = _aw()
     if not aw:
         return None
@@ -168,8 +202,17 @@ def _run(args: list[str], *, timeout: float = 45.0) -> subprocess.CompletedProce
         return subprocess.run(
             [aw, *args],
             capture_output=True, text=True, timeout=timeout,
+            cwd=effective_cwd,
             creationflags=_creationflags(),
         )
+    except subprocess.TimeoutExpired as exc:
+        log.debug("agent-worktrees %s timed out after %gs", args[:2], timeout)
+        if raise_on_timeout:
+            cmd = " ".join(args[:2])
+            raise LeaseTimeoutError(
+                f"agent-worktrees {cmd} timed out after {timeout:g}s"
+            ) from exc
+        return None
     except Exception as exc:  # binstub vanished / exec error -> unavailable
         log.debug("agent-worktrees %s failed to run: %s", args[:2], exc)
         return None
@@ -208,7 +251,8 @@ def _owner_project(holder_ref: str) -> str | None:
 
 def preflight(holder_ref: str) -> PreflightResult:
     """Query optional agent-worktrees readiness for the owning project."""
-    from .worktrees import ContextRefused, explicit_context, validate_context
+    from ._peer_launch import ContextRefused
+    from .worktrees import explicit_context, validate_context
 
     try:
         validate_context()
@@ -257,7 +301,7 @@ def preflight(holder_ref: str) -> PreflightResult:
         )
     ready = payload.get("ready")
     code = payload.get("code")
-    error = payload.get("error")
+    payload_error = payload.get("error")
     if ready is True and code == "ready" and proc.returncode == _EXIT_OK:
         capabilities = payload.get("capabilities")
         supported = (
@@ -271,10 +315,10 @@ def preflight(holder_ref: str) -> PreflightResult:
         ready is False
         and code in _PREFLIGHT_REJECTION_CODES
         and proc.returncode == _EXIT_CONFLICT
-        and isinstance(error, str)
-        and error
+        and isinstance(payload_error, str)
+        and payload_error
     ):
-        return PreflightResult("rejected", code=code, detail=error)
+        return PreflightResult("rejected", code=code, detail=payload_error)
     if explicit_context() and proc.returncode != _EXIT_OK:
         return PreflightResult(
             "rejected", code="context-refused", detail="Same-cell readiness probe failed",
@@ -283,7 +327,7 @@ def preflight(holder_ref: str) -> PreflightResult:
 
 
 def _bookkeeping_run(args: list[str]) -> subprocess.CompletedProcess[str] | None:
-    from .worktrees import ContextRefused
+    from ._peer_launch import ContextRefused
 
     try:
         return _run(args)
@@ -292,7 +336,12 @@ def _bookkeeping_run(args: list[str]) -> subprocess.CompletedProcess[str] | None
         return None
 
 
-def _confirmed_bookkeeping(proc, holder_ref: str, ref: str, **expected) -> bool:
+def _confirmed_bookkeeping(
+    proc: subprocess.CompletedProcess[str],
+    holder_ref: str,
+    ref: str,
+    **expected: Any,
+) -> bool:
     try:
         payload = json.loads(proc.stdout)
     except (TypeError, ValueError):
@@ -456,7 +505,7 @@ def _parse_token(proc: subprocess.CompletedProcess[str]) -> str:
     return token if isinstance(token, str) else ""
 
 
-def inspect(key: str, *, origin: str | None = None) -> dict | None:
+def inspect(key: str, *, origin: str | None = None) -> dict[str, Any] | None:
     """Return the current lease record for a CodeSpace, or None (absent/unavailable)."""
     args = ["lease", "inspect", KIND, key]
     if origin:
@@ -475,18 +524,21 @@ def inspect(key: str, *, origin: str | None = None) -> dict | None:
 
 def list_leases(
     *, kind: str = KIND, origin: str | None = None, strict: bool = False,
+    raise_on_timeout: bool = False,
 ) -> dict[str, L2Lease] | None:
     """Read every cross-machine L2 lease of a kind, keyed by resource key.
 
     Shells ``agent-worktrees lease list --kind <kind>`` and projects each record
     onto an :class:`L2Lease`. Returns a ``{key: L2Lease}`` map (possibly empty
     when no leases exist), or **None** when L2 is unavailable / unreadable -- the
-    degrade-safe signal a caller uses to simply omit the overlay. Never raises.
+    degrade-safe signal a caller uses to simply omit the overlay. When
+    ``raise_on_timeout`` is True, a subprocess timeout raises
+    :class:`LeaseTimeoutError` instead of collapsing into ``None``.
     """
     args = ["lease", "list", "--kind", kind]
     if origin:
         args += ["--origin", origin]
-    proc = _run(args)
+    proc = _run(args, raise_on_timeout=raise_on_timeout)
     if proc is None or proc.returncode != _EXIT_OK:
         return None
     try:
@@ -528,15 +580,28 @@ def list_leases(
     return result
 
 
-def _lease_conflict(key: str, proc, origin: str | None) -> L2Result:
+def _lease_conflict(
+    key: str, proc: subprocess.CompletedProcess[str], origin: str | None,
+) -> L2Result:
     record = inspect(key, origin=origin)
-    held = record if record and record.get("state") == "leased" and record.get("live") is not False else {}
-    token = held.get("token", "")
-    if not isinstance(token, str) or len(token) not in (40, 64) or any(c not in "0123456789abcdef" for c in token):
+    state = str(record.get("state", "")) if record else ""
+    raw_live = record.get("live") if record else None
+    live = raw_live if isinstance(raw_live, bool) else None
+    leased = record if record and state == "leased" else {}
+    token = leased.get("token", "")
+    if (
+        not isinstance(token, str)
+        or len(token) not in (40, 64)
+        or any(c not in "0123456789abcdef" for c in token)
+    ):
         token = ""
     return L2Result(
-        "conflict", holder=str(held.get("holder", "")), token=token,
+        "conflict",
+        holder=str(leased.get("holder", "")),
+        token=token,
         detail=(proc.stderr or "").strip(),
+        state=state,
+        live=live,
     )
 
 
@@ -554,6 +619,13 @@ def acquire(
     Returns ``ok``, ``conflict``, ``rejected`` (binding unavailable), or
     ``unavailable`` (optional peer not wired/reachable).
     """
+    if preflight_result is not None and preflight_result.rejected:
+        detail = (
+            f"{preflight_result.code}: {preflight_result.detail}"
+            if preflight_result.code and preflight_result.detail
+            else preflight_result.detail or preflight_result.code
+        )
+        return L2Result("rejected", detail=detail)
     if released_only:
         readiness = preflight_result or preflight(holder)
         if not readiness.ready or RELEASED_ONLY_CAPABILITY not in readiness.capabilities:
@@ -599,22 +671,37 @@ def acquire(
 
 
 def renew(
-    key: str, token: str, *, ttl: int | None = DEFAULT_L2_TTL, origin: str | None = None
+    key: str,
+    token: str,
+    *,
+    ttl: int | None = DEFAULT_L2_TTL,
+    disposition: str | None = None,
+    origin: str | None = None,
+    bookkeeping: bool = False,
 ) -> L2Result:
-    """Renew the L2 lease with its current fencing token; best-effort."""
+    """Renew the L2 lease with its current fencing token; best-effort.
+
+    ``bookkeeping`` degrades a context refusal to ``unavailable`` instead of
+    raising and skips the conflict-holder lookup, for callers riding on a
+    disconnect or release.
+    """
     if not token:
         return L2Result("unavailable", detail="no L2 token")
     args = ["lease", "renew", KIND, key, "--token", token]
     if ttl is not None:
         args += ["--ttl", str(ttl)]
+    if disposition:
+        args += ["--disposition", disposition]
     if origin:
         args += ["--origin", origin]
-    proc = _run(args)
+    proc = _bookkeeping_run(args) if bookkeeping else _run(args)
     if proc is None:
         return L2Result("unavailable")
     if proc.returncode == _EXIT_OK:
         return L2Result("ok", token=_parse_token(proc))
     if proc.returncode == _EXIT_CONFLICT:
+        if bookkeeping:
+            return L2Result("conflict", detail=(proc.stderr or "").strip())
         return _lease_conflict(key, proc, origin)
     return L2Result("unavailable", detail=(proc.stderr or "").strip())
 
@@ -799,7 +886,8 @@ def list_cleanliness(*, origin: str | None = None) -> dict[str, CleanRecord] | N
         key = str(res.get("key", "")) if isinstance(res, dict) else ""
         if not key:
             continue
-        ctx = rec.get("context") if isinstance(rec.get("context"), dict) else {}
+        raw_ctx = rec.get("context")
+        ctx: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
         result[key] = CleanRecord(
             key=key,
             known=_clean_bool(ctx.get("known")),

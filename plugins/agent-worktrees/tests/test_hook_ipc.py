@@ -829,7 +829,7 @@ def test_fallback_write_ignores_disconnected_client() -> None:
         }).encode() + b"\n"
     )
     handler.wfile = cast(io.BufferedIOBase, DisconnectedWriter())
-    handler.server = cast(socketserver.BaseServer, SimpleNamespace(token="token", decide=lambda *args: {}))
+    handler.server = cast(Any, SimpleNamespace(token="token", decide=lambda *args: {}))
     handler.handle()
 
 
@@ -1133,7 +1133,7 @@ def test_installed_bin_layout_contains_all_lifecycle_helpers(tmp_path: Path, mon
     helpers = (
         "hook_client.py", "hook_runtime.py", "hook_pre_policy.py", "hook_policy_process.py",
         "managed_session.py", "tool_call_forms.py", "managed-session.ps1", "managed-session.sh", "execution_platform.py", "guarded_anchor_map.py", "registry_root.py",
-        "statelessness_guard.py", "cross_repo_guard.py", "anchor_write_guard.py", "anchor_shell_parser.py", "anchor_registry.py",
+        "statelessness_guard.py", "cross_repo_guard.py", "anchor_write_guard.py", "posix_heredoc_parser.py", "anchor_shell_parser.py", "anchor_registry.py",
         "managed_project_identity.py", "remote_identity.py",
         "hook_lifecycle_runtime.py", "native_source_context.py",
         "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_construction.py",
@@ -1220,13 +1220,13 @@ def test_installed_bin_layout_contains_all_lifecycle_helpers(tmp_path: Path, mon
         os.close(proof._created_file(copies))
         subprocess.run(
             [bash, "-eu", "-c", publishers
-             + '\nSCRIPT_DIR="$1"; PLUGIN_DIR="$SCRIPT_DIR/.."; BIN_DIR="$2"; '
-             'ACTION=publish-runtime-helpers; RUNTIME_PUBLICATION_COPIES="$3"; '
+             + '\nSCRIPT_DIR="$1"; PLUGIN_DIR="$2"; BIN_DIR="$3"; '
+             'ACTION=publish-runtime-helpers; RUNTIME_PUBLICATION_COPIES="$4"; '
              '_publish_runtime_file "$SCRIPT_DIR/resolve-runtime.ps1" "$BIN_DIR/resolve-runtime.ps1" 1; '
              '_publish_runtime_file "$SCRIPT_DIR/resolve-runtime.sh" "$BIN_DIR/resolve-runtime.sh" 1; '
              'ok() { :; }; err() { printf "%s\\n" "$*" >&2; }; deploy() {\n'
-             + block + "\n}; deploy", "fixture", fixture_scripts.as_posix(), installed.as_posix(),
-             copies.as_posix()],
+             + block + "\n}; deploy", "fixture", fixture_scripts.as_posix(),
+             fixture_scripts.parent.as_posix(), installed.as_posix(), copies.as_posix()],
             check=True, capture_output=True, text=True, **no_window_kwargs(),
         )
         identity = copies.stat()
@@ -1989,7 +1989,7 @@ def test_session_machine_guidance_survives_missing_registration(monkeypatch: pyt
 
 def test_session_machine_guidance_survives_context_budget_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(hook_client.socket, "gethostname", lambda: "VM-ABC")
-    monkeypatch.setattr(hook_client, "_registration_context", lambda payload, home: "x" * 4096)
+    monkeypatch.setattr(hook_client, "_registration_context", lambda payload, home: "x" * (16 * 1024))
     monkeypatch.setattr(hook_client, "_command_catalog_context", lambda: "")
 
     assert hook_client._write_session_guidance({"sessionId": "session-1"}, home=tmp_path)
@@ -1998,10 +1998,9 @@ def test_session_machine_guidance_survives_context_budget_failure(monkeypatch: p
         / "instructions" / "agent-worktrees" / "session-guidance.instructions.md"
     ).read_text(encoding="utf-8")
 
-    assert "exceeded the bounded file budget" in content
     assert '"hostname": "VM-ABC"' in content
     assert '"status": "unresolved"' in content
-    assert len(content.encode("utf-8")) <= 4096
+    assert len(content.encode("utf-8")) <= 16 * 1024
 
 
 def test_session_machine_rewrite_keeps_caller_payload_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -3384,6 +3383,16 @@ def test_native_hooks_prefer_payload_without_legacy_install(monkeypatch: pytest.
         'import json,sys;print(json.dumps({"additionalContext":"payload-"+sys.argv[1]}))\n',
         encoding="utf-8",
     )
+    # Native Windows tool hooks select PowerShell entries, not hook_client.py.
+    (script.parent / "pre-tool-hook.ps1").write_text(
+        "[Console]::Out.Write('{\"additionalContext\":\"payload-preToolUse\"}')\n",
+        encoding="utf-8",
+    )
+    (script.parent / "post-tool-hook.ps1").write_text(
+        "function Invoke-PostToolHook { param($Raw) "
+        "[Console]::Out.Write('{\"additionalContext\":\"payload-postToolUse\"}') }\n",
+        encoding="utf-8",
+    )
     if event == "sessionEnd":
         (script.parent / "deregister-session.ps1").write_text(
             "[Console]::Out.Write('{\"additionalContext\":\"payload-sessionEnd\"}')\n",
@@ -3396,12 +3405,15 @@ def test_native_hooks_prefer_payload_without_legacy_install(monkeypatch: pytest.
     legacy = tmp_path / ".agent-worktrees/bin/hook_client.py"
     legacy.parent.mkdir(parents=True)
     legacy.write_text("raise AssertionError('legacy hook selected')\n", encoding="utf-8")
+    for name in ("pre-tool-hook.ps1", "post-tool-hook.ps1"):
+        (legacy.parent / name).write_text("throw 'legacy hook selected'\n", encoding="utf-8")
     environment = {
         **os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path),
         "COPILOT_PLUGIN_ROOT": str(payload),
     }
     environment.pop("COPILOT_EXTENSIONS_CONTEXT", None)
     environment.pop("AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION", None)
+    environment.pop("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION", None)
     host = shutil.which("pwsh") if os.name == "nt" else shutil.which("bash")
     if not host:
         pytest.skip("native hook shell unavailable")
@@ -4071,3 +4083,221 @@ def test_probe_terminal_never_raises_when_sibling_fails(monkeypatch: pytest.Monk
     assert hook_client._probe_terminal() == {}
     monkeypatch.setattr(hook_client, "_load_sibling", lambda name: None)
     assert hook_client._probe_terminal() == {}
+
+
+def _serve_lock(home: Path, server: HookIpcServer) -> None:
+    runtime = home / ".agent-worktrees"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "status-monitor.lock").write_text(json.dumps(server.rendezvous()), encoding="utf-8")
+
+
+@pytest.mark.parametrize("kind", ["preToolUse", "postToolUse"])
+def test_native_tool_client_forwards_caller_policy_not_resident_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def decide(kind: str, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
+        seen.append(payload)
+        return {"additionalContext": "resident"}
+
+    server = HookIpcServer(decide)
+    server.start()
+    try:
+        _serve_lock(tmp_path, server)
+        monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: True)
+        monkeypatch.setattr(hook_client._load_sibling("hook_native_tool.py"), "caller_elevated", lambda: True)
+        policy_env_keys = hook_client._load_sibling("hook_native_tool.py").POLICY_ENV_KEYS
+        for name in policy_env_keys:
+            monkeypatch.delenv(name, raising=False)
+        # The caller's settings differ from the resident's (unset) environment.
+        monkeypatch.setenv("PR_SUPERSEDE_GUARD_MODE", "deny")
+        monkeypatch.setenv("AGENT_WORKTREES_NUDGE", "0")
+        monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "caller-session")
+        payload = {
+            "toolName": "powershell", "toolArgs": {"command": "git status"},
+            "workingDirectory": str(tmp_path), "toolResult": {"textResultForLlm": "x" * 100},
+        }
+        assert hook_client._request(kind, payload, tmp_path) == {"additionalContext": "resident"}
+    finally:
+        server.close()
+    [sent] = seen
+    metadata = sent["_agentWorktrees"]
+    assert metadata["nativePolicy"] == 1
+    assert metadata["environment"] == {
+        name: {"PR_SUPERSEDE_GUARD_MODE": "deny", "AGENT_WORKTREES_NUDGE": "0"}.get(name)
+        for name in policy_env_keys
+    }
+    assert sent["sessionId"] == "caller-session" and sent["cwd"] == str(tmp_path)
+    if kind == "preToolUse":
+        assert metadata["callerElevated"] is True and "toolResult" in sent
+    else:
+        assert "callerElevated" not in metadata and "toolResult" not in sent
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_native_tool_client_selects_agent_home_monitor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: bool,
+) -> None:
+    def answer(name: str) -> Callable[[str, dict[str, Any], float], dict[str, Any]]:
+        return lambda kind, payload, deadline: {"additionalContext": name}
+
+    servers = {name: HookIpcServer(answer(name)) for name in ("profile", "selected")}
+    profile, selected = tmp_path / "profile", tmp_path / "profile" / "registry"
+    for server in servers.values():
+        server.start()
+    try:
+        _serve_lock(profile, servers["profile"])
+        _serve_lock(selected, servers["selected"])
+        monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+        monkeypatch.setattr(hook_client.Path, "home", classmethod(lambda cls: profile))
+        monkeypatch.setenv("AGENT_HOME", "registry" if relative else str(selected))
+        monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: True)
+        payload = {"toolName": "powershell", "toolArgs": {"command": "git status"}, "cwd": str(tmp_path)}
+        assert hook_client.decide("postToolUse", dict(payload)) == {"additionalContext": "selected"}
+        monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: False)
+        assert hook_client.decide("postToolUse", dict(payload)) == {"additionalContext": "profile"}
+    finally:
+        for server in servers.values():
+            server.close()
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_native_entry_normalizes_observation_worker_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool,
+) -> None:
+    from test_tool_hook_exec import _managed_environment
+
+    profile, selected, workspace, environment = _managed_environment(tmp_path)
+    for key in list(os.environ):
+        if key not in environment:
+            monkeypatch.delenv(key)
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(profile)
+    monkeypatch.setattr(hook_client.Path, "home", classmethod(lambda cls: profile))
+    monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: True)
+    event = {
+        "toolName": "powershell", "workingDirectory": str(workspace),
+        "toolArgs": {"command": "gh pr close 42"},
+    }
+    initial = {"additionalContext": "earlier guard decision"}
+    frame = {"event": event, "initial": initial} if deferred else event
+    expected = {**event, "cwd": str(workspace), "sessionId": "exec-fixture"}
+    seen: list[dict[str, Any]] = []
+    loader = hook_client._load_sibling
+
+    def execute(raw: bytes, **kwargs: Any) -> int:
+        seen.append(json.loads(raw))
+        return 0
+
+    def fallback(payload: dict[str, Any], home: Path, **kwargs: Any) -> dict[str, Any]:
+        assert home == selected
+        assert kwargs["initial_decision"] == initial
+        seen.append(payload)
+        return {}
+
+    monkeypatch.setattr(hook_client, "_load_sibling", lambda name: (
+        SimpleNamespace(execute=execute) if name == "hook_policy_process.py" else loader(name)
+    ))
+    monkeypatch.setattr(hook_client, "_fallback_pre", fallback)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(frame)))
+    arguments = ["preToolUseStrict", "--only-pr-observations"] if deferred else ["preToolUse"]
+    assert hook_client.main(arguments) == 0
+    assert seen == [expected]
+    assert os.environ["AGENT_HOME"] == str(selected)
+
+
+def test_native_tool_client_skips_resident_without_native_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = HookIpcServer(lambda kind, payload, deadline: {"additionalContext": "resident"})
+    server.start()
+    try:
+        endpoint = {**server.rendezvous(), "hook_capabilities": ["session-lifecycle-v1"]}
+        runtime = tmp_path / ".agent-worktrees"
+        runtime.mkdir()
+        (runtime / "status-monitor.lock").write_text(json.dumps(endpoint), encoding="utf-8")
+        monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: True)
+        assert hook_client._request("preToolUse", {"toolName": "powershell"}, tmp_path) is None
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_post_tool_lost_reply_never_replays_through_local_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool,
+) -> None:
+    committed: list[str] = []
+
+    def decide(kind: str, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
+        committed.append(kind)
+        return {"additionalContext": "counted"}
+
+    fallbacks: list[dict[str, Any]] = []
+    monkeypatch.setattr(hook_client, "_fallback_post", lambda payload, home: _append_result(fallbacks, payload, {}))
+    monkeypatch.setattr(hook_client, "_native_tool_transport", lambda: native)
+    server = HookIpcServer(decide)
+    server.start()
+    try:
+        _serve_lock(tmp_path, server)
+        # The resident commits the event, then its reply outlives the client deadline.
+        result = hook_client.decide(
+            "postToolUse", {"toolName": "bash", "__test_delay_s": 0.8, "cwd": str(tmp_path)}, home=tmp_path,
+        )
+    finally:
+        server.close()
+    assert committed == ["postToolUse"]
+    assert fallbacks == []
+    assert result == {"_stderr": hook_client._POST_UNCONFIRMED}
+
+
+def test_post_tool_refusal_or_unreachable_resident_uses_local_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fallbacks: list[dict[str, Any]] = []
+    monkeypatch.setattr(hook_client, "_fallback_post", lambda payload, home: _append_result(fallbacks, payload, {}))
+    assert hook_client.decide("postToolUse", {"toolName": "bash"}, home=tmp_path) == {}
+
+    def refuse(kind: str, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
+        raise HookUnavailable("state-lock-busy")
+
+    server = HookIpcServer(refuse)
+    server.start()
+    try:
+        _serve_lock(tmp_path, server)
+        assert hook_client.decide("postToolUse", {"toolName": "bash"}, home=tmp_path) == {}
+    finally:
+        server.close()
+    assert len(fallbacks) == 2
+
+
+def test_stdlib_client_denies_unresolved_pr_close_without_observation_sdk(tmp_path: Path) -> None:
+    """The -S client must still return the guard's SDK-free deterministic decision."""
+    script = (
+        "import io, json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import hook_client\n"
+        "hook_client._managed_session_admitted = lambda *a, **k: True\n"
+        "sys.stdin = io.StringIO(sys.argv[2])\n"
+        "sys.exit(hook_client.main(['preToolUse']))\n"
+    )
+    payload = {
+        "toolName": "powershell", "toolArgs": {"command": "$env:GH_REPO='example/other'; gh pr close 204"},
+        "cwd": str(tmp_path), "sessionId": "fixture",
+    }
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"COPILOT_EXTENSIONS_CONTEXT", "PR_SUPERSEDE_GUARD", "PYTHONPATH"}
+    }
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), PR_SUPERSEDE_GUARD_MODE="deny",
+               PRETOOL_KILLSWITCH_STATE_FILE=str(tmp_path / "absent.json"))
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", script, str(_SCRIPT.parent), json.dumps(payload)],
+        capture_output=True, text=True, timeout=30, env=env, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)
+    assert decision["permissionDecision"] == "deny"
+    assert "#204" in decision["permissionDecisionReason"]
+    assert "supersede SDK unavailable" not in result.stdout

@@ -1,5 +1,8 @@
 # Native event entry; uncertain input is evaluated only by the selected resident.
-if ($env:AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION -ceq 'resident') { exit 0 }
+# The hooks.json entry leaves stdin to this script so it detaches before
+# reading the event or checking handover. Older wrappers may still pass -Raw.
+param([string]$Raw)
+$script:rawBound = $PSBoundParameters.ContainsKey('Raw')
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 [Console]::OutputEncoding = $utf8
@@ -7,6 +10,9 @@ $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $script:preToolBoundary = 'entry'
 
 function Write-PreToolUnavailable([string]$Boundary) {
+    if ($script:nativePolicyRefusalReason) {
+        $Boundary += ' (' + $script:nativePolicyRefusalReason + ')'
+    }
     [Console]::Out.Write((@{ additionalContext = (
         '[agent-worktrees pre-tool] Boundary: ' + $Boundary + '. Effect: this component could not evaluate policy; missing evidence is not authorization. This hook did not execute the tool; independent policy decisions remain in force. Next: inspect the selected installation pre-tool files and existing repairing-worktrees guidance; use its catalog command read-only doctor only if available. Retry: do not repeat the tool solely for this warning; inspect its result first, and retry evaluation only after this boundary changes.'
     ) } | ConvertTo-Json -Compress))
@@ -24,13 +30,36 @@ function ConvertFrom-PreToolJson([string]$Text) {
     return $script:preToolJson.DeserializeObject($Text)
 }
 
+function Read-PreToolText([string]$Path, [int]$Limit, [bool]$DetectBom = $false) {
+    $stream = [IO.FileStream]::new(
+        $Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+        [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    try {
+        $openedLength = $stream.Length
+        if ($openedLength -gt $Limit) { throw 'Oversized native pre-tool facts' }
+        # One spare byte detects growth after open without allocating the full bound.
+        $bytes = [byte[]]::new([int]$openedLength + 1)
+        $count = 0
+        while ($count -lt $bytes.Length) {
+            $read = $stream.Read($bytes, $count, $bytes.Length - $count)
+            if (-not $read) { break }
+            $count += $read
+        }
+        if ($count -eq $bytes.Length) { throw 'Changed native pre-tool facts' }
+        if (-not $DetectBom) { return $utf8.GetString($bytes, 0, $count) }
+        $memory = [IO.MemoryStream]::new($bytes, 0, $count, $false)
+        $reader = [IO.StreamReader]::new($memory, $utf8, $true)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Read-PreToolJson([string]$Path, [int]$Limit) {
     $info = [IO.FileInfo]::new($Path)
     if (-not $info.Exists) { throw 'JSON file is unavailable' }
     if (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $info.Length -gt $Limit) {
         throw 'JSON file is linked or exceeds its bound'
     }
-    return ConvertFrom-PreToolJson ([IO.File]::ReadAllText($Path, $utf8))
+    return ConvertFrom-PreToolJson (Read-PreToolText $Path $Limit $true)
 }
 
 function Get-NativePreToolStop {
@@ -38,7 +67,13 @@ function Get-NativePreToolStop {
     $path = $env:PRETOOL_KILLSWITCH_STATE_FILE
     if ($path -and $path -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { return $null }
     if (-not $path) {
-        $path = [IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions\killSwitches\pretool-killswitch.json')
+        $durable = if ($env:COPILOT_EXTENSIONS_DURABLE_HOME) { $env:COPILOT_EXTENSIONS_DURABLE_HOME.Trim() } else { '' }
+        if ($durable) {
+            if ($durable -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { return $null }
+            $path = [IO.Path]::Combine($durable, 'killSwitches\pretool-killswitch.json')
+        } else {
+            $path = [IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions\killSwitches\pretool-killswitch.json')
+        }
     }
     if (-not [IO.File]::Exists($path)) { return $false }
     try {
@@ -169,7 +204,7 @@ function Test-NativePreToolSources([bool]$WriteProof = $false, [string]$ShellCom
             if (-not $info.Exists -or $info.Length -gt 131072 -or
                 ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
             # Exact normalized source binds the exemption across partial helper upgrades.
-            $text = [IO.File]::ReadAllText($path, $utf8).Replace("`r`n", "`n")
+            $text = (Read-PreToolText $path 131072 $true).Replace("`r`n", "`n")
             $hasher = [Security.Cryptography.SHA256]::Create()
             try {
                 $actual = ([BitConverter]::ToString($hasher.ComputeHash($utf8.GetBytes($text)))).Replace('-', '').ToLowerInvariant()
@@ -231,21 +266,7 @@ function Test-NativePreToolRead([object]$Payload, [bool]$PreparedMembership = $f
 
 function Read-NativePreToolText([string]$Path, [int]$Limit) {
     $null = Get-PreparedWorktreesPath $Path
-    $stream = [IO.FileStream]::new(
-        $Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
-        [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-    try {
-        if ($stream.Length -gt $Limit) { throw 'Oversized native pre-tool facts' }
-        $bytes = [byte[]]::new($Limit + 1)
-        $count = 0
-        while ($count -lt $bytes.Length) {
-            $read = $stream.Read($bytes, $count, $bytes.Length - $count)
-            if (-not $read) { break }
-            $count += $read
-        }
-        if ($count -eq $bytes.Length) { throw 'Oversized native pre-tool facts' }
-        return $utf8.GetString($bytes, 0, $count)
-    } finally { $stream.Dispose() }
+    return Read-PreToolText $Path $Limit
 }
 
 function Test-NativePreToolWrite([object]$Payload, [object]$Facts) {
@@ -463,24 +484,58 @@ function Test-NativePreToolWrite([object]$Payload, [object]$Facts) {
 }
 
 try {
-    $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8, $false)
-    try { $raw = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    if (-not [IO.Directory]::Exists($env:USERPROFILE)) { throw 'User profile directory is unavailable' }
+    $null = $ExecutionContext.SessionState.Path.SetLocation(
+        [System.Management.Automation.WildcardPattern]::Escape($env:USERPROFILE))
+} catch {
+    try {
+        $root = [IO.Path]::GetPathRoot($ExecutionContext.SessionState.Path.CurrentLocation.Path)
+        $null = $ExecutionContext.SessionState.Path.SetLocation(
+            [System.Management.Automation.WildcardPattern]::Escape($root))
+    } catch {}
+}
+try { [IO.Directory]::SetCurrentDirectory($ExecutionContext.SessionState.Path.CurrentLocation.Path) } catch {}
+
+try {
+    if (-not $script:rawBound) {
+        $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8, $false)
+        try { $raw = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        # The resident hook answers only while it proves it is serving this session.
+        $handover = [IO.Path]::Combine($PSScriptRoot, 'resident-handover.ps1')
+        if ($env:AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION -ceq 'resident' -and [IO.File]::Exists($handover)) {
+            try {
+                . $handover
+                if (Test-ResidentHandover -Kind pre -Raw $raw) { exit 0 }
+            } catch {}
+        }
+    }
     $admission = [IO.Path]::Combine($PSScriptRoot, 'managed-session.ps1')
     if (-not [IO.File]::Exists($admission)) { throw 'Native admission reader is unavailable' }
     . $admission
     $preparedMembership = $false
     $membershipFacts = $null
-    $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts)
     $stop = Get-NativePreToolStop
     if ($stop -eq $true) { exit 0 }
     $script:preToolBoundary = 'event JSON'
     $payload = ConvertFrom-PreToolJson $raw
     if ($payload -isnot [Collections.IDictionary]) { throw 'Expected an event object' }
-    if ($stop -eq $false -and $preparedMembership -and (Test-NativePreToolRead $payload $preparedMembership)) { exit 0 }
+    $name = $payload.toolName
+    if (-not $name) { $name = $payload.tool_name }
+    $singleShell = -not $env:COPILOT_EXTENSIONS_CONTEXT -and
+        -not $payload.ContainsKey('toolCalls') -and $name -is [string] -and
+        $name -cin @('bash', 'powershell', 'pwsh')
+    # This is only a candidate proof: an exemption still requires current membership.
+    $nativeRead = $singleShell -and $stop -eq $false -and
+        (Test-NativePreToolRead $payload $true)
+    if (-not $singleShell -or $nativeRead) {
+        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts) -DecodedEvent $payload
+    }
+    if ($stop -eq $false -and $preparedMembership -and
+        ($nativeRead -or (Test-NativePreToolRead $payload $preparedMembership))) { exit 0 }
     if ($stop -eq $false -and $preparedMembership -and (Test-NativePreToolWrite $payload $membershipFacts)) { exit 0 }
     $script:preToolBoundary = 'selected native policy resident'
     . ([IO.Path]::Combine($PSScriptRoot, 'post-tool-hook.ps1'))
-    $result = Invoke-SelectedResidentToolHook -Kind preToolUse -Raw $raw -PreparedMembership $preparedMembership
+    $result = Invoke-SelectedResidentToolHook -Kind preToolUse -Raw $raw -PreparedMembership $preparedMembership -DecodedPayload $payload
     $script:preToolBoundary = 'resident policy response'
     if (-not $result -or -not $result.Trim() -or $utf8.GetByteCount($result) -gt 65536) {
         throw 'Strict pre-tool policy returned no bounded response'

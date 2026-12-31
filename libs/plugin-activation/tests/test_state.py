@@ -45,6 +45,38 @@ def test_atomic_state_replace_preserves_an_open_reader_snapshot(tmp_path: Path, 
     assert read_json_object(path) == ("", {"generation": "new"})
 
 
+def test_bounded_settings_read_rejects_pipe_substituted_at_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("POSIX named pipes")
+    path = tmp_path / "settings.json"
+    path.write_text("{}", encoding="utf-8")
+    fifo = tmp_path / "replacement"
+    os.mkfifo(fifo)
+    original_open = os.open
+    nonblocking = os.O_NONBLOCK
+
+    def replace_before_open(name: str, flags: int) -> int:
+        assert flags & nonblocking, "bounded read must not block opening a substituted pipe"
+        os.replace(fifo, path)
+        return original_open(name, flags)
+
+    monkeypatch.setattr(os, "open", replace_before_open)
+    with pytest.raises(PluginStateError, match="requires a regular file"):
+        read_json_object(path, max_bytes=1024)
+
+
+def test_bom_opt_in_does_not_change_byte_budget_or_strict_default(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text("{}", encoding="utf-8-sig")
+    assert read_json_object(path, max_bytes=5, allow_utf8_bom=True) == ("", {})
+    with pytest.raises(PluginStateError, match="exceed the byte limit"):
+        read_json_object(path, max_bytes=4, allow_utf8_bom=True)
+    with pytest.raises(PluginStateError, match="Unexpected UTF-8 BOM"):
+        read_json_object(path)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="native Windows partial replacement errors")
 @pytest.mark.parametrize("code", [1175, 1176, 1177])
 def test_native_partial_replacement_error_retains_staged_state(
@@ -204,7 +236,8 @@ def test_snapshot_restore_preserves_user_activation_tristate(
     assert state["userActivation"] == expected
 
 
-def test_restore_skips_rewrite_when_nothing_changed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_restore_skips_rewrite_when_nothing_changed(tmp_path: Path, encoding: str) -> None:
     # restore() previously rewrote the shared, user-global settings.json/
     # config.json on every call regardless of whether anything actually
     # changed, generating a distinct file-change event per plugin per update
@@ -213,6 +246,8 @@ def test_restore_skips_rewrite_when_nothing_changed(tmp_path: Path) -> None:
     home = _write_state(tmp_path, True, inventory_enabled=True)
     settings_path = home / "settings.json"
     config_path = home / "config.json"
+    settings_path.write_text(settings_path.read_text(encoding="utf-8"), encoding=encoding)
+    content_before = settings_path.read_bytes()
     settings_before = settings_path.stat().st_mtime_ns
     config_before = config_path.stat().st_mtime_ns
 
@@ -220,6 +255,7 @@ def test_restore_skips_rewrite_when_nothing_changed(tmp_path: Path) -> None:
     restore(snapshot, home)
 
     assert settings_path.stat().st_mtime_ns == settings_before
+    assert settings_path.read_bytes() == content_before
     assert config_path.stat().st_mtime_ns == config_before
 
 
@@ -396,7 +432,7 @@ def test_restoration_retries_wrapped_read_contention(
     monkeypatch.setattr(state, "sleep", lambda seconds: None)
 
     def locked_once(
-        path: Path, *, jsonc_header: bool = False,
+        path: Path, *, jsonc_header: bool = False, allow_utf8_bom: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         if path == settings:
             attempts.append(path)
@@ -404,7 +440,7 @@ def test_restoration_retries_wrapped_read_contention(
                 error = OSError("localized lock violation")
                 setattr(error, "winerror", 33)
                 raise PluginStateError(f"cannot read {path}") from error
-        return read(path, jsonc_header=jsonc_header)
+        return read(path, jsonc_header=jsonc_header, allow_utf8_bom=allow_utf8_bom)
 
     monkeypatch.setattr(state, "read_json_object", locked_once)
     restore(snapshot, home)

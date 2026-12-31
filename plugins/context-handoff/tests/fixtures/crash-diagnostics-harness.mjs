@@ -14,6 +14,9 @@ const diagnostics = installEmergencyDiagnostics(emergencyLog);
 process.stdout.write("READY\n");
 
 switch (scenario) {
+  case "write-rotation-entry":
+    process.exit(emergencyLog("signal", "SIGTERM ready=true") ? 0 : 1);
+    break;
   case "clean-exit":
     process.exit(0);
     break;

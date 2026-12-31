@@ -25,8 +25,11 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil import no_window_kwargs as no_window_kwargs
+from agent_procutil.owned_process import OwnedCleanupError
 
-from agent_index.store.content_fts_worker import _ContentFtsWorkerMixin, fts_retryable
+from agent_index.store.content_fts_worker import (
+    FtsRuntimeAdmissionError, _ContentFtsWorkerMixin, fts_retryable,
+)
 from agent_index.store.content_item_reads import _ContentItemReadsMixin
 from agent_index.store.content_snapshot import _ContentSnapshotMixin
 from agent_index.store.lance_connection import connect_content_store
@@ -134,6 +137,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         self._fts_available = False
         self._fts_dirty = False
         self._fts_lock = threading.Lock()
+        self._fts_admission_lock = threading.RLock()
         # Persistent-failure backoff state (#1818). Guarded by ``_fts_lock``.
         self._fts_consecutive_failures = 0
         self._fts_next_retry_at = 0.0  # time.monotonic() gate; 0 = due now
@@ -483,7 +487,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
 
     @source_read
     def get_by_ids(
-        self, chunk_ids: list[str], *, bounded: bool = False,
+        self, chunk_ids: list[str], *, bounded: bool = False, strict: bool = False,
     ) -> dict[str, ChunkRecord]:
         """Hydrate IDs; bounded mode requires a prepared participating source store."""
         if not chunk_ids:
@@ -503,7 +507,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                     .to_list()
                 )
             except Exception:
-                if self._source_domain is not None:
+                if strict or self._source_domain is not None:
                     raise
                 return {}
 
@@ -582,9 +586,20 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
             metadata=_decode_metadata(first.get("metadata")),
         )
 
-    @source_write
     def ensure_fts_index(self, *, max_retries: int = 5) -> bool:
         """Create or rebuild the BM25 full-text index on content.
+
+        Admit the runtime before dirtying a source receipt. Existing source
+        exclusion keeps the coverage decision current through the writer.
+        """
+        domain = self._source_domain
+        operation = domain.operation(self.db) if domain is not None else contextlib.nullcontext()
+        with operation, self._prepared_fts_runtime():
+            return self._ensure_fts_index(max_retries=max_retries)
+
+    @source_write
+    def _ensure_fts_index(self, *, max_retries: int) -> bool:
+        """Run an admitted rebuild under the existing source and FTS locks.
 
         Serialized via a threading lock to prevent concurrent
         ``CreateIndex`` commit conflicts.  On failure, the previous
@@ -634,17 +649,21 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
             raw = getattr(index, "index_type", None) or getattr(index, "type", None)
         return str(raw or "").upper()
 
-    def _durable_fts_index_exists(self, table: Any) -> bool:
-        """Best-effort check of LanceDB metadata for an existing content FTS index."""
+    def _durable_fts_index_exists(self, table: Any, *, strict: bool = False) -> bool:
+        """Check LanceDB metadata for an existing content FTS index."""
         try:
             list_indices = table.list_indices
         except AttributeError:
+            if strict:
+                raise
             logger.debug("LanceDB table does not expose list_indices()")
             return False
 
         try:
             indices = list_indices()
         except Exception:
+            if strict:
+                raise
             logger.debug("Failed to check for a durable FTS index", exc_info=True)
             return False
 
@@ -751,6 +770,8 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                     _mark_rebuilt(via_full=full, reason=full_reason)
                     return FtsBuildOutcome.SUCCESS
                 except Exception as e:
+                    if isinstance(e, (OwnedCleanupError, FtsRuntimeAdmissionError)):
+                        raise
                     if self._source_domain is not None and isinstance(e, OSError):
                         raise
                     last_err = e
@@ -781,6 +802,8 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                     _mark_rebuilt(via_full=True, reason=reason)
                     return FtsBuildOutcome.SUCCESS
                 except Exception as full_err:
+                    if isinstance(full_err, (OwnedCleanupError, FtsRuntimeAdmissionError)):
+                        raise
                     if self._source_domain is not None and isinstance(full_err, OSError):
                         raise
                     last_err = full_err
@@ -848,6 +871,12 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
     def fts_available(self) -> bool:
         return self._fts_available
 
+    def probe_existing_fts(self) -> bool:
+        """Check legacy durable metadata without creating or rebuilding an index."""
+        if self._table_name not in self._db.list_tables().tables:
+            return False
+        return self._durable_fts_index_exists(self._db.open_table(self._table_name), strict=True)
+
     @source_fts_read
     def fts_search(
         self,
@@ -858,9 +887,10 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         language: str | None = None,
         file_path_glob: str | None = None,
         repo: str | None = None,
+        strict: bool = False,
     ) -> list[tuple[str, float]]:
         """BM25 full-text search. Returns (chunk_id, bm25_score) pairs."""
-        if not self.fts_available:
+        if not self.fts_available and not (strict and self.probe_existing_fts()):
             return []
 
         sanitized = sanitize_fts_query(query)
@@ -889,6 +919,8 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
 
             results = fts_query.to_list()
         except Exception:
+            if strict:
+                raise
             logger.debug("FTS search failed", exc_info=True)
             return []
 

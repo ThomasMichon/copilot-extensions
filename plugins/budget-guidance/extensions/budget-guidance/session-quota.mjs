@@ -1,4 +1,4 @@
-import { boundedJson, CaptureError, identifier, projectQuota } from "./quota-projection.mjs";
+import { boundedJson, CaptureError, identifier, monthlyQuota, projectQuota } from "./quota-projection.mjs";
 
 function origin(value) {
     if (typeof value !== "string" || value.length > 300 || /[\x00-\x20\x7f]/u.test(value)) {
@@ -62,8 +62,8 @@ export function createQuotaTool(getSession) {
     let pending = false;
     return {
         name: "budget_guidance_session_quota",
-        description: "Read only this foreground session's public quota projection. Returns a filtered "
-            + "offline capture, not live budget arithmetic. No refresh or account fallback.",
+        description: "Read this session's monthly quota, usage, unit and reset when available. "
+            + "Returns filtered evidence without refreshing or switching accounts.",
         parameters: {
             type: "object", additionalProperties: false,
             properties: {
@@ -138,15 +138,17 @@ export function createQuotaTool(getSession) {
                     check();
                     const projection = projectQuota(raw, config);
                     check();
+                    const acquired = Date.now();
                     const result = {
                         status: "captured", attribution: "foreground-session-capture",
+                        monthly: monthlyQuota(raw, projection, config, acquired),
                         freshness: "unknown", raw_reset: "unsupported",
                         diagnostics: ["capture-remains-caller-declared",
                             "raw-legacy-reset-unsupported", "provider-freshness-not-inferred"],
                         capture: {
                             schema: "copilot-extensions.copilot-quota-capture", version: 1,
                             session_id: sessionId, runtime_version: "unknown",
-                            acquired_at: new Date().toISOString(), projection,
+                            acquired_at: new Date(acquired).toISOString(), projection,
                         },
                     };
                     if (config.account) {

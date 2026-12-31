@@ -1,28 +1,6 @@
 ---
 name: context-handoff
-description: >
-  Context handoff — generate continuation prompts for seamless session
-  transitions, store them safely, and resume from handoffs left by prior
-  sessions. Use this skill when preparing to hand off work to a new session or
-  when resuming from a prior session's handoff. Trigger phrases include:
-  - 'handoff'
-  - '/handoff'
-  - '/handoff-continue'
-  - '/consume-handoff'
-  - '/resume-handoff'
-  - 'resume handoff'
-  - 'resume from handoff'
-  - 'resume from a handoff'
-  - 'consume handoff'
-  - 'continuation prompt'
-  - 'hand off and continue'
-  - 'next session'
-  - 'context is getting large'
-  - 'pick up where we left off'
-  - 'pick up from last session'
-  - 'resume from last session'
-  - 'generate a handoff'
-  - 'session transition'
+description: 'Roll over context (native session_artifacts + new_context) or hand off work across sessions (quiesce, sync, save/trigger/consume handoff baton).'
 ---
 
 # Context Handoff
@@ -56,7 +34,12 @@ failure, never invent a tool. The extension reports its selection and, by
 default (`native_pressure: defer`), sends no automatic pressure prompts: the
 host's own checkpoint cadence governs, and the extension's usage estimate is
 not authoritative for host-managed windows. With `native_pressure: nudge` it
-substitutes native checkpoint pressure prompts instead. Config edits reload
+substitutes native checkpoint pressure prompts instead. In either mode, a
+multi-model phase whose own prompt window (root `assistant.usage`
+`inputTokens`/`maxPromptTokens`) reaches the hard tier triggers one immediate
+prompt per window: checkpoint, then call `new_context` at the next safe tool
+boundary, because the host may defer compaction and rollover during the phase.
+Config edits reload
 mid-session; the operator's `/handoff-pressure` command pauses or retunes
 pressure for one session. Call the `handoff_pressure` tool only when the
 operator asks you to quiet nudges (it can pause or raise thresholds, never
@@ -64,6 +47,16 @@ lower them), never to postpone a needed handoff. Explicit new-owner/process hand
 available in every mode. The remaining custom quiesce/sync/save/trigger flow is
 for actual responsibility transfer or diagnosed unsupported-native recovery,
 not a mandatory response to native token pressure.
+
+**Event-log size is diagnostic, not a rollover gate.** Explicit pressure status
+reports this session's `events.jsonl` size without automatic nudges or handoff
+instructions. Do not stop work, force a handoff or start a new session solely
+because the log is large. Token/context-pressure continuity remains separate.
+Never delete, truncate or edit `events.jsonl` yourself. For an inactive
+oversized session (`>= 100 MiB`) causing slow startup or resume, use
+`agent-logger`'s offline `session-sync chunk-events` (with default verified
+pre-chunk ZIP backups; see `agent-logger:session-sync-setup`), which improves
+startup/resume latency and memory without reducing total disk usage today.
 
 ### Native checkpoint flow
 
@@ -128,16 +121,11 @@ control plane's current sweep target, use the dedicated
 
 ## Every session knows this exists
 
-This is not a mechanism a session opts into only once it feels context
-pressure or the user says a trigger phrase. Every session receives the
-static, hookless session-start guidance
-(`instructions/context-handoff/session-guidance.instructions.md`, written by
-this plugin's `sessionStart` hook -- see `scripts/emit-guidance.*`), which
-states plainly -- whether or not it began
-from a handoff -- that the mechanism exists and that context pressure is
-never a reason to rush, truncate diligence, or leave work unfinished. Treat
-that awareness as standing permission to work as thoroughly as a task
-deserves: you can always hand off instead of cutting corners.
+The plugin's always-applied rules advertise continuity from turn one,
+whether or not it began from a handoff. No generated instruction file
+is required. Context pressure never justifies narrowing the objective,
+skipping validation or dropping obligations. Use native rollover or a
+real transfer as appropriate; neither grants new authority.
 
 ## Continuity contract
 
@@ -782,7 +770,7 @@ Compose the appropriate shape and pass it to `save_handoff_prompt` as
   scoping an item out as "not this handoff's," verify with the tool, not
   memory (exact `argv[0]` per the `agent-worktrees:tracing-claimant-graphs`
   skill's convention):
-  1. `<agent-worktrees catalog argv[0]> claims show --json` lists this
+  1. `agent-worktrees claims show --json` lists this
      worktree's own outbound claims (child worktrees, sessions, PRs).
   2. **Recurse explicitly**: for every outbound `worktree` claim, run
      `claims show --json` again from *that* child project/worktree, repeating
@@ -798,3 +786,7 @@ Compose the appropriate shape and pass it to `save_handoff_prompt` as
      that has no owner at all (e.g. an anchor-repo session with no worktree
      to hold it), is this worktree's own unresolved obligation -- name it
      explicitly, never drop it as "someone else's."
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`context-handoff-setup`](../../runbooks/context-handoff-setup/RUNBOOK.md), [`diagnosing-handoff-cutover`](../../runbooks/diagnosing-handoff-cutover/RUNBOOK.md).

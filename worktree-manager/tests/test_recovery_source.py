@@ -1,6 +1,7 @@
 """Fresh toolkit selection and native handoff, with no installed dispatch."""
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -39,9 +40,12 @@ def _record_result(events: list[Any], event: Any, result: Result) -> Result:
 
 @pytest.fixture(autouse=True)
 def isolated_manager_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from worktree_manager import application_footprints
+
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "default-manager"))
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(recovery, "footprint_preview", lambda project: {"status": "unit-fixture"})
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: "legacy")
 
 
 def request(**changes: Any) -> dict[str, Any]:
@@ -163,6 +167,10 @@ def test_real_selection_preview_never_calls_installed_dispatch(tmp_path: Path, m
     )
     report: dict[str, Any] = {}
     assert recovery.recover(value, tmp_path / "work", report) == 0
+    if os.name == "nt":
+        checkouts = list((tmp_path / "work" / "acquisition" / "s").glob("*/.git"))
+        assert len(checkouts) == 1
+        assert len(checkouts[0].parent.name) == 8
     assert report["selection"]["source_commit"] == (current if mode == "main" else older)
     assert report["selection"]["source_tree"] == git(
         root, "rev-parse", (current if mode == "main" else older) + "^{tree}",
@@ -862,7 +870,7 @@ def test_recovery_requires_prepared_prerequisites_before_toolkit_acquisition(
     else:
         assert trace.read_text(encoding="utf-8-sig").splitlines() == [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads 3.11",
+            "python find --no-project --system --managed-python --no-python-downloads 3.12",
         ]
 
 
@@ -957,6 +965,105 @@ def test_native_stages_preserve_exits_and_never_report_manager_as_suite(
          "engine": "engine-repair", "suite": "suite-execution"}[stage]
         for stage in calls
     ]
+
+
+@pytest.mark.parametrize("fail_at", ["", "prepare", "manager", "footprint", "suite"])
+def test_new_footprint_recovers_from_pinned_applications_not_the_legacy_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_at: str,
+) -> None:
+    from worktree_manager import application_footprints, runtime_source_prepare, runtime_source_repair
+    from worktree_manager import update_bootstrap
+    from worktree_manager.runtime_source import ResolvedSource
+    from worktree_manager.runtime_source_config import RuntimeSource
+
+    calls: list[str] = []
+    footprint = "new"
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: footprint)
+    receipt = tmp_path / "deploy-manifest.json"
+    receipt.write_text(json.dumps({
+        "schema_version": 3, "service": "agent-worktrees",
+        "commandBinding": {"source": {"kind": "directory"}, "sourceFingerprint": "unregistered"},
+    }), encoding="utf-8")
+    incumbent = receipt.read_bytes()
+    tool_dependencies = tmp_path / "tool-dependencies"
+
+    def legacy_repair(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("application recovery must not use the captured legacy origin")
+
+    monkeypatch.setattr(runtime_source_repair, "fresh_engine_plan", legacy_repair)
+    monkeypatch.setattr(update_bootstrap, "_repair_installation", legacy_repair)
+    monkeypatch.setattr(recovery, "native_engine", legacy_repair)
+    monkeypatch.setattr(recovery, "entry", lambda *args: None)
+    monkeypatch.setattr(recovery.shutil, "which", lambda *args: "uv")
+    resolved = ResolvedSource(
+        RuntimeSource("exact", repo=str(tmp_path / "object-donor"), ref="a" * 40), tmp_path,
+        "a" * 40, "b" * 40, "c" * 40, "c" * 40,
+    )
+    names = ("agent-bridge", "agent-worktrees")
+    inventory: dict[str, Any] = {
+        "contract": 1, "runtime_sources": {
+            "schema": "copilot-extensions.prepared-runtime-sources", "version": 2,
+            "application_footprint_targeting": 1, "application_profiles": {},
+        },
+        "entries": [
+            dict.fromkeys(("title", "enabled", "payload", "selected", "running", "source", "limitation"), "")
+            | {"id": name, "kind": "universal", "installed": True, "updatable": True}
+            for name in names
+        ],
+    }
+    monkeypatch.setattr(recovery, "native_inventory", lambda project: inventory)
+
+    def applications(tool: Path, source: ResolvedSource, selected: tuple[str, ...],
+                     output: Path, **kwargs: Any) -> dict[str, Path]:
+        calls.append("prepare")
+        assert source is resolved and selected == names
+        assert output == tmp_path / "applications"
+        assert kwargs["source_descriptor"] == {"source": "github", "url": recovery.UPSTREAM}
+        assert kwargs["tool_dependencies"] == tool_dependencies
+        if fail_at == "prepare":
+            raise ValueError("source preparation refused")
+        return {name: output / name for name in selected}
+
+    def manager(record: dict[str, Any], root: Path) -> int:
+        nonlocal footprint
+        calls.append("manager")
+        if fail_at == "footprint":
+            footprint = "legacy"
+        return 19 if fail_at == "manager" else 0
+
+    def execute(project: str | None, packet: dict[str, Any]) -> int:
+        calls.append("suite")
+        assert packet == {
+            "schema": "copilot-extensions.prepared-runtime-sources", "version": 2,
+            "source": {"commit": "a" * 40, "tree": "b" * 40, "main_seed": "c" * 40},
+            "sources": {name: {"snapshot": str(tmp_path / "applications" / name), "profile": None}
+                        for name in names},
+        }
+        return 37 if fail_at == "suite" else 0
+
+    monkeypatch.setattr(runtime_source_prepare, "prepare_applications", applications)
+    monkeypatch.setattr(recovery, "prepare_legacy", lambda source, workspace, name: {"payload": name})
+    monkeypatch.setattr(recovery, "install_manager", manager)
+    monkeypatch.setattr(recovery, "native_suite", execute)
+    report: dict[str, Any] = {"manager_root": str(tmp_path / "manager"), "effects": [],
+                              "repository": recovery.UPSTREAM}
+    def run_recovery() -> int:
+        return cast(int, recovery.apply(
+            request(operation="install"), resolved, tmp_path, tmp_path, {}, report,
+            tool_dependencies=tool_dependencies,
+        ))
+
+    if fail_at in {"prepare", "footprint"}:
+        with pytest.raises(ValueError, match="source preparation refused|footprint changed"):
+            run_recovery()
+    else:
+        assert run_recovery() == {
+            "manager": 19, "suite": 37, "": 0,
+        }[fail_at]
+    assert calls == (["prepare"] if fail_at == "prepare" else
+                     ["prepare", "manager"] if fail_at in {"manager", "footprint"} else
+                     ["prepare", "manager", "suite"])
+    assert receipt.read_bytes() == incumbent
 
 
 @pytest.mark.parametrize("native_source", [{"source_install": True}], indirect=True)
@@ -1086,6 +1193,181 @@ def test_native_admission_binds_one_selection_without_peer_queue_work(tmp_path: 
     assert report["driver_request"] == result.id
 
 
+@pytest.mark.parametrize("admitted", [False, True])
+def test_admitted_apply_reports_queue_recovery_when_outcome_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: bool,
+) -> None:
+    from update_driver import core
+
+    runtime_install = importlib.import_module("runtime_install")
+    root = tmp_path / "queue"
+    monkeypatch.setattr(core, "default_root", lambda: root)
+    monkeypatch.setattr(runtime_install, "_execution_driver", lambda *args: core)
+    monkeypatch.setattr(recovery, "prepare_tool_dependencies", lambda *_args: tmp_path / "tools")
+    resolved = SimpleNamespace(commit="a" * 40, tree="b" * 40, document=lambda: {})
+    report = {"selection": {}, "manager_root": str(tmp_path / "manager")}
+    run_explicit = core.run_explicit
+
+    def interrupt(_transaction: core.Transaction) -> int:
+        raise core.InterruptedError("fixture lost execution custody")
+
+    if not admitted:
+        core.enqueue(
+            core.RequestSpec("synthetic"),
+            runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(tmp_path)), root=root,
+        )
+        with pytest.raises(core.InterruptedError):
+            core.drain(root=root, executor=interrupt)
+
+    def run(spec: core.RequestSpec, *, runner: core.TrustedRunner) -> core.Request:
+        return run_explicit(spec, runner=runner, root=root, executor=interrupt)
+
+    def observe_outcome(*args: Any, **kwargs: Any) -> None:
+        assert "recovery_hint" in report
+        raise FileNotFoundError("fixture has no child outcome")
+
+    monkeypatch.setattr(core, "run_explicit", run)
+    monkeypatch.setattr(recovery, "child_outcome", observe_outcome)
+    with pytest.raises(core.InterruptedError):
+        recovery.admitted_apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report)
+    for route in ("--recovery-status --json", "--recover-after-restart", "--recover-for-repair"):
+        assert route in str(report["recovery_hint"])
+    assert len(core.status(root=root)) == 1
+    if admitted:
+        assert report["native_state"] == "interrupted"
+        assert report["child_observation_error"] == "FileNotFoundError"
+    else:
+        assert "driver_request" not in report and "child_observation_error" not in report
+
+
+def test_unsettled_recovery_retains_child_failure_without_cleanup_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from update_driver import core
+    from update_driver.participant import ENVIRONMENT_KEY, participant
+
+    runtime_install = importlib.import_module("runtime_install")
+    root = tmp_path / "queue"
+    monkeypatch.setattr(core, "default_root", lambda: root)
+    monkeypatch.setattr(runtime_install, "_execution_driver", lambda *args: core)
+    monkeypatch.setattr(recovery, "prepare_tool_dependencies", lambda *_args: tmp_path / "tools")
+    selection = {"source_commit": "a" * 40}
+    report: dict[str, Any] = {
+        "selection": selection, "manager_root": str(tmp_path / "manager"), "cleanup_authorized": False,
+    }
+    resolved = SimpleNamespace(commit="a" * 40, tree="b" * 40, document=lambda: {})
+    failure = {"stage": "suite-preparation", "exit_code": 1, "effects": [],
+               "error": "fixture provider lost execution custody"}
+    run_explicit = core.run_explicit
+
+    def execute(transaction: core.Transaction) -> int:
+        witness = transaction.participant_env()[ENVIRONMENT_KEY]
+        with pytest.raises(RuntimeError, match="fixture provider"):
+            with participant(root=root, witness=witness) as custody, custody.execution_scope():
+                raise RuntimeError(failure["error"])
+        transaction.log_path.write_text(json.dumps({
+            **failure, "schema": recovery.RESULT_SCHEMA, "selection": selection,
+            "driver_request": transaction.request.id,
+        }) + "\n", encoding="utf-8")
+        return 1
+
+    def run(spec: core.RequestSpec, *, runner: core.TrustedRunner) -> core.Request:
+        return run_explicit(spec, runner=runner, root=root, executor=execute)
+
+    monkeypatch.setattr(core, "run_explicit", run)
+    with pytest.raises(RuntimeError, match="unclosed participants"):
+        recovery.admitted_apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report)
+    (result,) = core.status(root=root)
+    assert result.state == "interrupted" and result.exit_code is None
+    assert report["native_exit_code"] is None and report["cleanup_authorized"] is False
+    assert report["child_outcome"] == failure
+    assert "recovery_hint" in report
+
+
+def test_admitted_apply_distinguishes_foundation_fence_from_queue_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from update_driver import core, foundation_state
+
+    runtime_install = importlib.import_module("runtime_install")
+    root = tmp_path / "queue"
+    monkeypatch.setattr(core, "default_root", lambda: root)
+    monkeypatch.setattr(runtime_install, "_execution_driver", lambda *args: core)
+    monkeypatch.setattr(recovery, "prepare_tool_dependencies", lambda *_args: tmp_path / "tools")
+    root.mkdir(parents=True)
+    (root / foundation_state.FILENAME).write_text(
+        json.dumps({
+            "schema": 1, "operation_id": "op-1", "state": "interrupted",
+            "phase": "prepare", "started_at": 1.0, "updated_at": 1.0,
+            "boot_id": "win:fixture", "error": "interrupted foundation",
+        }),
+        encoding="utf-8",
+    )
+    resolved = SimpleNamespace(commit="a" * 40, tree="b" * 40, document=lambda: {})
+    report: dict[str, Any] = {"selection": {}, "manager_root": str(tmp_path / "manager")}
+    with pytest.raises(core.InterruptedError, match="foundation"):
+        recovery.admitted_apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report)
+    assert report["recovery_hint"] == recovery.FOUNDATION_RECOVERY_HINT
+    assert "native foundation recovery" in report["recovery_hint"]
+    assert "driver_request" not in report
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native installation participants")
+def test_source_recovery_runs_both_windows_native_installers_in_one_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from update_driver import core
+
+    shell = shutil.which("powershell.exe")
+    assert shell is not None
+    queue = tmp_path / "queue"
+    monkeypatch.setattr(core, "default_root", lambda: queue)
+    installers = []
+    for name, entry, options in (
+        ("worktrees", REPOSITORY / "plugins/agent-worktrees/scripts/runtime_install_driver.py", {}),
+        ("plugin", REPOSITORY / "libs/installer-engine/installer_driver.py",
+         {"plugin": "agent-vault", "options": [], "remove_broker": False}),
+    ):
+        loader = importlib.util.spec_from_file_location(f"_recovery_native_{name}", entry)
+        assert loader is not None and loader.loader is not None
+        driver = importlib.util.module_from_spec(loader)
+        monkeypatch.syspath_prepend(str(entry.parent))
+        loader.loader.exec_module(driver)
+        payload = tmp_path / name
+        scripts = payload / "scripts"
+        scripts.mkdir(parents=True)
+        marker = tmp_path / f"{name}.txt"
+        (scripts / "install.ps1").write_text(
+            "param([string]$Action, [string]$InstallDir)\n"
+            "if (-not $env:UPDATE_DRIVER_WITNESS) { exit 1 }\n"
+            "[IO.File]::WriteAllText($InstallDir, $Action)\n",
+            encoding="utf-8",
+        )
+        args = argparse.Namespace(
+            payload=payload, root=marker, shell=Path(shell), action="install",
+            check_native=False, **options,
+        )
+        installers.append((driver._execute if name == "worktrees" else driver.execute, args, marker))
+
+    def execute(transaction: core.Transaction) -> int:
+        for installer, args, marker in installers:
+            for key, value in transaction.participant_env().items():
+                monkeypatch.setenv(key, value)
+            assert installer(args) == 0
+            assert marker.read_text(encoding="utf-8") == "install"
+        return 0
+
+    result = core.run_explicit(
+        core.RequestSpec("source-recovery", ("install", "a" * 40, "b" * 40)),
+        runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(tmp_path)),
+        root=queue, executor=execute,
+    )
+    assert result.state == "completed" and result.exit_code == 0
+    assert core.status(root=queue) == (result,)
+    with core._database(queue) as db:
+        assert not core._has_fence(db, queue)
+
+
 def test_internal_execution_plan_cannot_grant_itself_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runtime_install = importlib.import_module("runtime_install")
 
@@ -1165,7 +1447,7 @@ def test_unattributable_engine_uses_native_fresh_installation(
             "posix": {"script": "scripts/construct.sh", "argument": "--from-bundle"},
         }), encoding="utf-8")
     prepared = SimpleNamespace(
-        payload=artifact, install_source=tmp_path / "inputs" if declared else None,
+        payload=artifact, application=None, install_source=tmp_path / "inputs" if declared else None,
     )
     primitive = SimpleNamespace(_current_environment=lambda **kw: ({}, str(tmp_path)))
     monkeypatch.setattr(update_bootstrap, "_policy_sdk", lambda *args: (

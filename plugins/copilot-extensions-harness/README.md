@@ -7,8 +7,8 @@ It identifies their owners and distinguishes authorized installer-equivalent
 repair from prohibited edits to installed package logic. During another
 product's task, treat this suite's source as frozen.
 
-Existing workspaces must explicitly retire previously projected maintenance
-guidance; updating this payload alone does not remove it. Follow the
+Existing workspaces must explicitly retire guidance that the former static
+projection committed; updating this payload alone does not remove it. Follow the
 [consumer migration guide](references/consumer-migration.md) with workspace
 configuration authority. No migration or rollout runs automatically.
 
@@ -18,7 +18,7 @@ configuration authority. No migration or rollout runs automatically.
 |---|---|
 | `diagnosing-copilot-extensions` | Diagnose a missing command, failed update, damaged generated binding or unhealthy service. |
 | `checking-copilot-extensions-release` | Check whether a source change has reached a release; this does not install it. |
-| `consumer-boundary` instruction | Keep diagnosis, local repair and source publication as separate authorities. |
+| `consumer-boundary` rule | Keep diagnosis, local repair and source publication as separate authorities. |
 
 For example, ask to diagnose a missing command. Use the supported repair owner
 within existing approval, then verify the original operation. If safe recovery
@@ -51,8 +51,8 @@ Read `docs/installation-footprint.md` for the canonical repair boundary.
 
 ## What's in this plugin
 
-`skills/` contains diagnosis and release checks. `instructions/` and
-`instruction-projections.json` declare the static consumer boundary.
+`skills/` contains diagnosis and release checks. `rules/consumer-boundary.mdc`
+is the always-applied consumer-boundary plugin rule, loaded with the plugin.
 `references/external-service-outages.md` covers evidence for outage claims.
 `.agent-worktrees/related.yaml` supplies lowest-precedence source provenance.
 Skill files are the authoritative procedures.

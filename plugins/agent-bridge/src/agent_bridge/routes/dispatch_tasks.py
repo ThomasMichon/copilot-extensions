@@ -81,7 +81,11 @@ async def get_dispatch_task_session(task_id: str, request: Request) -> SessionIn
         raise HTTPException(
             status_code=503, detail="agent-bridge agent registry is not available",
         )
-    resolver.refresh_provider_resolvers()
+    refresh_async = getattr(resolver, "refresh_provider_resolvers_async", None)
+    if callable(refresh_async):
+        await refresh_async()
+    else:
+        resolver.refresh_provider_resolvers()
     if _NAMESPACE not in resolver.namespace_resolvers:
         raise HTTPException(
             status_code=503,

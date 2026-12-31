@@ -8,7 +8,12 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Protocol, cast
+
+import pytest
 
 from agent_worktrees import config, git_ops, hook_ipc, mux_link, reclaim, reclaim_cli
 from agent_worktrees import resident_push, sessions, tracking, worktrees_client, worktrees_producer
@@ -23,7 +28,17 @@ from worktree_manager.production_picker.picker_tui.engine import PickerApp, Pick
 from worktree_manager.worktree_feed_contract import CurrentFeed
 
 
-def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_reconnect(tmp_path, monkeypatch):
+class _FixtureLoader(Protocol):
+    def records(self) -> list[dict[str, Any]]: ...
+    def _feed_commit(
+        self, source: data_ssh.Source, revision: int, rows: list[dict[str, Any]], *, availability: object,
+    ) -> None: ...
+    def cancel(self) -> None: ...
+
+
+def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root, project, checkout = (tmp_path / name for name in ("runtime", "project", "checkout"))
     records, session_root = project / "worktrees", tmp_path / "sessions"
     for path in (root, records, checkout / ".git", session_root / "fixture-session"):
@@ -52,12 +67,14 @@ def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_re
     record = tracking.WorktreeRecord(
         worktree_id="fixture-one", branch="worktree/fixture-one", worktree_path=str(checkout),
         repo="project", machine="fixture-host", platform="windows", title="Fixture",
-        started_at="2026-01-01T00:00:00", last_resumed_at=None, resume_count=0,
+        started_at="2026-01-01T00:00:00", last_resumed_at="", resume_count=0,
         status="active", completed_at=None, creation_nonce="fixture-incarnation",
         codename="fixture-torch", sessions=[tracking.SessionEntry("fixture-session", "2026-01-01")],
         head_session="fixture-session",
     )
     tracking.save_record(record)
+    workspace = session_root / "fixture-session" / "workspace.yaml"
+    workspace.write_text(json.dumps({"cwd": str(checkout)}), encoding="utf-8")
     events = session_root / "fixture-session" / "events.jsonl"
     events.write_text(json.dumps({
         "type": "user.message", "timestamp": "2026-01-01T00:00:00Z",
@@ -77,9 +94,11 @@ def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_re
         stream_handle=lambda action, body, disconnected: owner.feed.stream(body, disconnected),
     )
     control.start()
-    errors, receiver_threads, loaders = [], [], []
+    errors: list[Exception] = []
+    receiver_threads: list[threading.Thread] = []
+    loaders: list[_FixtureLoader] = []
 
-    def produce():
+    def produce() -> None:
         try:
             while not stop.is_set():
                 if not wake.wait(1):
@@ -95,7 +114,7 @@ def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_re
     producer = threading.Thread(target=produce)
     producer.start()
 
-    def receive(loader, source):
+    def receive(loader: _FixtureLoader, source: data_ssh.Source) -> None:
         stream = transport(
             ControlClient(f"http://127.0.0.1:{control.port}", token="fixture"),
             {"contract_version": 1, "project": "project"},
@@ -114,11 +133,13 @@ def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_re
         finally:
             stream.close()
 
+    build_source = cast(Callable[..., data_ssh.Source], data_ssh.Source)
+    build_loader = cast(Callable[[list[data_ssh.Source]], _FixtureLoader], data_ssh.LiveLoader)
     for _ in range(2):
-        source = data_ssh.Source("fixture-host", "Win", None, local=True)
-        loader = data_ssh.LiveLoader([source])
+        remote_source = build_source("fixture-host", "Win", None, local=True)
+        loader = build_loader([remote_source])
         loaders.append(loader)
-        worker = threading.Thread(target=receive, args=(loader, source))
+        worker = threading.Thread(target=receive, args=(loader, remote_source))
         receiver_threads.append(worker)
         worker.start()
     local = ("fixture-host", "Win")
@@ -127,7 +148,8 @@ def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_re
         is_local=lambda m, e: (m, e) == local,
         machines=lambda: [("Fixture", *local, True)], load=lambda: loaders[0].records(),
     )
-    reaped, result = [], []
+    reaped: list[dict[str, Any]] = []
+    result: list[dict[str, Any]] = []
     target = {"pid": 77777, "start_time": "fixture-birth", "session_id": "fixture-session",
               "worktree_id": record.worktree_id, "homing": "bare"}
     monkeypatch.setattr(reclaim, "build_process_table", lambda: {
@@ -138,24 +160,24 @@ def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_re
     monkeypatch.setattr(reclaim, "teardown_detached_mux", lambda *args, **kwargs: [])
     monkeypatch.setattr(worktrees_client, "read_current", lambda request, **kwargs: owner.handle(request))
 
-    def retire(targets, **kwargs):
+    def retire(targets: list[dict[str, Any]], **kwargs: object) -> list[dict[str, Any]]:
         reaped.extend(targets)
         live[0] = False
         return [{**target, "killed": True}]
 
     monkeypatch.setattr(reclaim, "reap_bound_copilots", retire)
 
-    def execute(project_name, argv, **kwargs):
+    def execute(project_name: str, argv: list[str], **kwargs: object) -> object:
         assert project_name == "project"
         assert argv == ["reclaim", "--worktree-id", record.worktree_id, "--bare-only", "--yes", "--json"]
         return reclaim_cli.reclaim_one(record.worktree_id)
 
     monkeypatch.setattr(engine_client, "run_json", execute)
-    reclaim_worker = None
+    reclaim_worker: threading.Thread | None = None
 
-    async def run():
+    async def run() -> None:
         nonlocal reclaim_worker
-        async def until(predicate):
+        async def until(predicate: Callable[[], bool]) -> None:
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 assert not errors, errors
@@ -167,7 +189,7 @@ def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_re
         await until(lambda: all(loader.records() for loader in loaders))
         app = PickerApp(source, live=False)
         async with app.run_test(size=(118, 32)) as pilot:
-            scr = app.query_one(PickerScreen)
+            scr: Any = app.query_one(PickerScreen)
             await pilot.pause()
             scr.machine_idx = scr.local_index()
             scr.live, scr.loader = True, loaders[0]
@@ -176,7 +198,7 @@ def test_resume_mux_message_and_one_reclaim_reach_open_picker_without_poll_or_re
             scr._sync_focus_to_sel()
             stable = scr._selected_record()["selection_id"]
 
-            def rows_are(predicate):
+            def rows_are(predicate: Callable[[dict[str, Any]], bool]) -> bool:
                 return all(predicate(loader.records()[0]) for loader in loaders) and predicate(
                     scr._wt_visible_records()[0],
                 )

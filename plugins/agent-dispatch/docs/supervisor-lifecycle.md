@@ -15,6 +15,17 @@ does not authorize termination. The shared native retirement helper pins the
 observed process birth to its open kernel handle before termination.
 Windows Python daemon producers emit that existing marker before SDK executable
 normalization; POSIX and non-Python command arguments remain unchanged.
+The existing retirement command also recognizes an older unmarked base-Python
+supervisor when the shared native instance inventory binds its exact live birth
+and installation-directory identity to an unprotected resident production
+Dispatch receipt. The actual command must still be a supervisor, not a
+coordinator or client. Missing, foreign, protected or reused custody supplies
+no additional retirement target. This recovery path does not claim that the old
+master supports the incoming completed-cycle readiness contract.
+Addressed DOS short paths expand through the receipt owner's canonical helper.
+Registry and directory-identity failures, including a returned unknown process
+identity, remain custody failures; they do not authorize the installer's
+process-census fallback or report successful retirement.
 The native scheduled-task/logon coordinator launcher uses the same SDK's
 physical-interpreter resolution and venv environment for both its logged and
 logging-fallback branches, with the installation marker first in the arguments.
@@ -405,6 +416,17 @@ handoff. The native ownership gate is Linux-only and requires exact main-PID
 and cgroup identity. Valid native-unit metadata with an unreadable or mismatched
 main PID/cgroup defers before mutation instead of selecting detached spawn;
 only a genuinely non-native launch uses the retained spawn path.
+
+A freshly started primary Linux unit running the selected Source application
+can attest its own readiness. It must match the declared primary profile and
+effective launch settings, be systemd's current `MainPID` in that unit's
+cgroup, and complete a reconcile cycle under its existing singleton lease.
+Source startup verifies the live PID and birth, profile, settings, and the
+daemon registry's ownership of the preparation record against the completed
+cycle. A coordinator response or a passive candidate does not prove this
+native owner's readiness. If the native lease still belongs to an older
+generation, Source startup reports that its service owner must perform the
+cutover; it does not restart or replace the owner.
 
 This closes the diagnosability portion of the
 [plugin-services vision](../../../visions/plugin-services/README.md) under the

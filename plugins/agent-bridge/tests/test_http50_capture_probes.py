@@ -4,30 +4,35 @@ from dataclasses import replace
 import asyncio
 import json
 from pathlib import Path
+from typing import Any, cast
+
+import pytest
 
 import bridge_http50_evidence as evidence
 from bridge_http_retained_probes import capture_request, record_observations
-from agent_bridge.db import Database
+from agent_bridge.db import SCHEMA_VERSION, Database
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
-from agent_bridge.models import SessionStatus
-from agent_bridge.runtime_custody import RuntimeCustodyError
+from agent_bridge.runtime_custody import RuntimeAdmission, RuntimeCustodyError
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 from test_live_inbox_runtime import (
-    PREFIX, attempt, current, enroll, report,
+    PREFIX, Serving, attempt, current, enroll, report,
     installation as installation, serving as serving,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
-async def idle_custody(db, admission, directory, requests) -> dict:
+async def idle_custody(
+    db: Database, admission: RuntimeAdmission, directory: Path, requests: dict[str, Any],
+) -> dict[str, int | bool]:
     manager = SessionManager(
         db, session_host_state_dir=str(directory / "hosts"),
         idle_reap_ttl_seconds=requests["idle_reap_ttl"],
     )
 
-    def session(sid, association=None):
+    def session(sid: str, association: RuntimeAdmission | None = None) -> Session:
         target = SpawnTarget(type="local", cwd=str(directory))
         retained = Session(sid, sid, target)
         retained.status, retained.turn_count, retained.updated_at = SessionStatus.IDLE, 1, 0
@@ -57,7 +62,9 @@ async def idle_custody(db, admission, directory, requests) -> dict:
     return observed
 
 
-def test_http50_capture_actual_observations(serving, request, tmp_path) -> None:
+def test_http50_capture_actual_observations(
+    serving: Serving, request: pytest.FixtureRequest, tmp_path: Path,
+) -> None:
     bound = capture_request(evidence, ROOT)
     if bound is not None:
         assert HTTP_PROTOCOL_VERSION == evidence.GENERATION
@@ -65,7 +72,7 @@ def test_http50_capture_actual_observations(serving, request, tmp_path) -> None:
         assert HTTP_PROTOCOL_VERSION >= evidence.GENERATION
     vector = json.loads(evidence.safe(ROOT, evidence.INPUT).read_bytes())
     app, client, db, consumer = serving
-    observed = {
+    observed: dict[str, Any] = {
         "advertised": {key: client.get("/health").json()[key] for key in (
             "protocol_version", "min_protocol_version",
         )},
@@ -167,6 +174,10 @@ def test_http50_capture_actual_observations(serving, request, tmp_path) -> None:
     expected = json.loads(json.dumps(vector["expected"]))
     if bound is None:
         expected["advertised"]["protocol_version"] = HTTP_PROTOCOL_VERSION
+        expected["schema"]["version"] = SCHEMA_VERSION
     assert observed == expected
     if bound is not None:
-        record_observations(evidence, bound, request.node.callspec.params["installation"], observed)
+        node = cast(pytest.Function, request.node)
+        installation_mode = node.callspec.params["installation"]
+        assert isinstance(installation_mode, str)
+        record_observations(evidence, bound, installation_mode, observed)

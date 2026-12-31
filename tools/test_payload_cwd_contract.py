@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
+import sys
 import time
 
 import pytest
@@ -17,6 +17,15 @@ ROOT = Path(__file__).resolve().parents[1]
 PWSH = shutil.which("pwsh")
 GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
 BASH = str(GIT_BASH) if os.name == "nt" and GIT_BASH.is_file() else shutil.which("bash")
+CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+RECONCILE_NOHUP = re.compile(r"^[ \t]*(?:\(.*)?nohup bash ", re.MULTILINE)
+# Only the standalone admission call and blank lines may follow the checked
+# relocation. An earlier HOME cd is not enough if another command can undo it.
+RECONCILE_HOME = re.compile(
+    r'^[ \t]*cd "\$HOME" \|\| \{ echo "[^"$`\n]*" >&2; exit 1; \}[ \t]*\n'
+    r'(?:[ \t]*(?:assert_bootstrap_publication)?[ \t]*\n)*',
+    re.MULTILINE,
+)
 
 
 def _block(path: Path, name: str) -> str:
@@ -72,7 +81,7 @@ def test_native_stage_copy_retains_provider_tree(
         result = subprocess.run(
             [powershell, "-NoProfile", "-File", str(script), str(source), str(expected), str(actual)],
             capture_output=True, text=True, timeout=15,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=CREATE_NO_WINDOW,
         )
         assert result.returncode == 0, result.stderr
         baseline = expected / source.name
@@ -81,7 +90,7 @@ def test_native_stage_copy_retains_provider_tree(
         for relative in paths:
             before, after = baseline / relative, actual / relative
             assert after.is_symlink() == before.is_symlink(), relative
-            assert after.stat().st_file_attributes == before.stat().st_file_attributes, relative
+            assert getattr(after.stat(), "st_file_attributes") == getattr(before.stat(), "st_file_attributes"), relative
             if before.is_file():
                 assert after.read_bytes() == before.read_bytes(), relative
                 assert after.stat().st_mtime_ns == before.stat().st_mtime_ns, relative
@@ -115,7 +124,7 @@ def test_native_stage_copy_reports_io_failure(
     result = subprocess.run(
         [powershell, "-NoProfile", "-File", str(script), str(source), str(destination)],
         capture_output=True, text=True, timeout=15,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=CREATE_NO_WINDOW,
     )
     assert result.returncode != 0
     assert result.stderr
@@ -160,6 +169,12 @@ def _entry(tmp_path: Path, extension: str, contextual: bool = False) -> tuple[Pa
         )
         staging = text[text.index(marker):text.index("# === install-contract:v4 self-stage")]
         if extension == "ps1":
+            # Use the installer's fallback for bounded child waits without
+            # initializing the full diagnostic transcript in this smoke fixture.
+            fallback_start = text.index("$script:InstallerDiagnosticFallbackOutputs = @()")
+            fallback_end = text.index("$script:InstallerDiagnosticPipeReady = $false\n", fallback_start)
+            header += text[fallback_start:fallback_end] + "$script:InstallerDiagnosticPipeReady = $false\n"
+            shutil.copyfile(canonical.with_name("installer-diagnostics-native.cs"), scripts / "installer-diagnostics-native.cs")
             header += (
                 "$ErrorActionPreference = 'Stop'\n"
                 "$contextPayload = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path\n"
@@ -201,7 +216,7 @@ def _reported_path(value: str) -> Path:
         result = subprocess.run(
             [BASH, "-c", 'cygpath -w "$1"', "bash", value],
             capture_output=True, text=True, check=True, timeout=10,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=CREATE_NO_WINDOW,
         )
         value = result.stdout.strip()
     return Path(value).resolve()
@@ -308,7 +323,6 @@ def test_inherited_stage_flag_cannot_pin_payload(
     home = tmp_path / "home"
     home.mkdir()
     payload, entry = _entry(tmp_path, extension, contextual)
-    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     # MSYS retains its launch CWD in an emulated-exec supervisor. Windows
     # launchers must supply HOME up front; native POSIX exercises relocation.
     launch_cwd = home if os.name == "nt" and extension == "sh" else payload
@@ -317,7 +331,7 @@ def test_inherited_stage_flag_cannot_pin_payload(
     env["COPILOT_PLUGIN_INSTALL_STAGED"] = stage_flag
     proc = subprocess.Popen(
         _command(entry, extension), cwd=launch_cwd, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=CREATE_NO_WINDOW,
     )
     try:
         receipt = home / ".agent-example" / "smoke.json"
@@ -356,10 +370,9 @@ def test_self_stage_watchdog_still_times_out(tmp_path: Path, extension: str) -> 
     _, entry = _entry(tmp_path, extension)
     env = _env(home)
     env["COPILOT_PLUGIN_INSTALL_DEADLINE_SEC"] = "1"
-    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     result = subprocess.run(
         _command(entry, extension), cwd=home, env=env,
-        capture_output=True, text=True, timeout=15, **kwargs,
+        capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW,
     )
     assert result.returncode == 124, (result.stdout, result.stderr)
     assert "WATCHDOG-KILL" in (home / ".agent-example" / "reconcile.err.log").read_text()
@@ -372,7 +385,6 @@ def test_unavailable_home_refuses_in_place_install(tmp_path: Path, extension: st
     payload, entry = _entry(tmp_path, extension)
     home = tmp_path / "not-a-directory"
     home.write_text("file", encoding="utf-8")
-    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     environment = _env(home)
     if extension == "ps1":
         # PowerShell on POSIX needs a real HOME just to initialize. Its installer
@@ -380,7 +392,7 @@ def test_unavailable_home_refuses_in_place_install(tmp_path: Path, extension: st
         environment["HOME"] = str(tmp_path)
     proc = subprocess.run(
         _command(entry, extension), cwd=payload, env=environment,
-        capture_output=True, text=True, timeout=20, **kwargs,
+        capture_output=True, text=True, timeout=20, creationflags=CREATE_NO_WINDOW,
     )
     assert proc.returncode != 0
     assert "self-stage failed" in proc.stderr
@@ -395,60 +407,93 @@ def test_all_reconcile_launchers_choose_home() -> None:
                 assert "-WorkingDirectory $env:USERPROFILE" in line, script
     for script in (ROOT / "plugins").glob("*/scripts/bootstrap-check.sh"):
         text = script.read_text(encoding="utf-8")
-        for line in text.splitlines():
-            if re.search(r"^\s*(?:\(.*)?nohup bash ", line):
-                assert line.lstrip().startswith("nohup bash "), script
-                before = text[:text.index(line)].rstrip().splitlines()[-1]
-                assert before.lstrip().startswith('cd "$HOME" || '), script
+        home_relocations = {match.end() for match in RECONCILE_HOME.finditer(text)}
+        for launch in RECONCILE_NOHUP.finditer(text):
+            assert launch[0].lstrip().startswith("nohup bash "), script
+            assert launch.start() in home_relocations, script
 
 
-@pytest.mark.skipif(os.name == "nt" or not BASH, reason="native POSIX signal contract")
+@pytest.mark.skipif(not BASH or (os.name == "nt" and not GIT_BASH.is_file()),
+                    reason="native Bash or Git Bash required for process-group HUP")
 def test_reconcile_launch_survives_hup_with_home_cwd(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     payload = tmp_path / "payload"
-    payload.mkdir()
-    receipt = home / "ready"
-    completed = home / "completed"
+    scripts = payload / "scripts"
+    scripts.mkdir(parents=True)
+    (home / "runtime").mkdir()
+    # Admit only the expected action, without operating on a real runtime.
+    (scripts / "action_controls.py").write_text(
+        'from pathlib import Path\n'
+        'import sys\n'
+        'assert sys.argv[1] == "--root"\n'
+        'assert sys.argv[3:] == ["--action", "automatic-runtime-reconcile", "--automatic"]\n'
+        'Path(sys.argv[2], "admitted").write_text("ok", encoding="utf-8")\n',
+        encoding="utf-8",
+    )
     worker = home / "worker.sh"
     worker.write_text(
-        'printf "%s\\n%s\\n" "$BASHPID" "$PWD" >"$HOME/ready"\n'
-        'sleep 1\nprintf "done" >"$HOME/completed"\n', encoding="utf-8",
+        'printf "%s\\n" "$PWD" >"$HOME/ready"\n'
+        'for ((i = 0; i < 200; i++)); do\n'
+        '    if [[ -f "$HOME/hup-delivered" ]]; then printf done >"$HOME/completed"; exit; fi\n'
+        '    sleep 0.05\n'
+        'done\n'
+        'exit 1\n',
+        encoding="utf-8", newline="\n",
     )
-    text = (ROOT / "plugins" / "agent-logger" / "scripts" / "bootstrap-check.sh").read_text()
-    launch_start = text.index('cd "$HOME" || { echo "reconcile launch failed:')
-    launch_end = text.index("\n", text.index("nohup bash ", launch_start))
-    launch = text[launch_start:launch_end]
-    parent = subprocess.Popen(
-        [BASH, "-c", 'target=("$1")\n' + launch + "\nwait", "bash", str(worker)],
-        cwd=payload, env={**os.environ, "HOME": str(home)},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    text = (ROOT / "plugins" / "agent-dispatch" / "scripts" / "bootstrap-check.sh").read_text(encoding="utf-8")
+    admission_start = text.index("assert_bootstrap_publication() {")
+    admission_end = text.index("\n}\n", admission_start) + len("\n}\n")
+    launch = RECONCILE_HOME.search(text)
+    assert launch is not None and text.startswith("nohup bash ", launch.end())
+    launch_end = text.index("\necho $! ", launch.end())
+    caller = home / "caller.sh"
+    caller.write_text(
+        'set -e\n'
+        'target=("$1"); py="$2"; PluginDir="$3"; ScriptDir="$3/scripts"\n'
+        'InstallDir="$HOME/runtime"; name=agent-dispatch\n'
+        'cd "$PluginDir"\n'
+        + text[admission_start:admission_end] + text[launch.start():launch_end] + "\nwait\n",
+        encoding="utf-8", newline="\n",
     )
-    try:
-        deadline = time.monotonic() + 10
-        while not receipt.exists() and parent.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert receipt.exists()
-        worker_pid, cwd = receipt.read_text().splitlines()
-        assert Path(cwd).resolve() == home.resolve()
-        assert int(worker_pid) != parent.pid
-        payload.rename(tmp_path / "replaced-payload")
-        payload.mkdir()
-        os.killpg(parent.pid, signal.SIGHUP)
-        parent.wait(timeout=5)
-        deadline = time.monotonic() + 5
-        while not completed.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert completed.read_text() == "done"
-    finally:
-        if parent.poll() is None:
-            parent.kill()
-            parent.wait(timeout=5)
-        if not completed.exists():
-            try:
-                os.killpg(parent.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    # Job control isolates the caller and its worker from the test process.
+    # Release the worker only after wait confirms the caller died from HUP.
+    supervisor = """
+set -em
+bash "$@" &
+caller=$!
+trap 'kill -KILL -- "-$caller" 2>/dev/null || true' EXIT
+for ((i = 0; i < 200; i++)); do
+    [[ -f "$HOME/ready" ]] && break
+    kill -0 "$caller"
+    sleep 0.05
+done
+test -f "$HOME/ready"
+mv "$4" "$4-replaced"
+mkdir "$4"
+kill -HUP -- "-$caller"
+status=0
+wait "$caller" || status=$?
+test "$status" -eq 129
+touch "$HOME/hup-delivered"
+for ((i = 0; i < 200; i++)); do
+    if [[ -s "$HOME/completed" ]]; then trap - EXIT; exit 0; fi
+    sleep 0.05
+done
+exit 1
+"""
+    assert BASH
+    result = subprocess.run(
+        [BASH, "-c", supervisor, "bash", caller.as_posix(), worker.as_posix(),
+         Path(sys.executable).as_posix(), payload.as_posix()],
+        cwd=home, env=_env(home), capture_output=True, text=True, timeout=40,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    log = home / "runtime" / "reconcile.log"
+    assert result.returncode == 0, (result.stderr, log.read_text() if log.exists() else "")
+    assert (home / "runtime" / "admitted").read_text(encoding="utf-8") == "ok"
+    assert _reported_path((home / "ready").read_text().strip()) == home.resolve()
+    assert (home / "completed").read_text() == "done"
 
 
 @pytest.mark.skipif(os.name != "nt" or not BASH, reason="MSYS Windows launch contract")
@@ -459,7 +504,7 @@ def test_windows_bash_refuses_payload_launch_cwd(tmp_path: Path) -> None:
     proc = subprocess.run(
         _command(entry, "sh"), cwd=payload, env=_env(home),
         capture_output=True, text=True, timeout=10,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=CREATE_NO_WINDOW,
     )
     assert proc.returncode != 0
     assert "launch from HOME or use install.ps1" in proc.stderr

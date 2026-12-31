@@ -14,7 +14,7 @@ name: Stale branch sweep
 on:
   schedule:
     - cron: "30 9 * * 1" # weekly branch sweep; keep its job selector in sync
-    - cron: "17 * * * *" # label-only backstop for suppressed or missed events
+    - cron: "17 */6 * * *" # label-only backstop for suppressed or missed events
   label:
     types: [created, edited]
   workflow_dispatch:
@@ -54,7 +54,7 @@ jobs:
           fetch-depth: 1
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - name: Sweep stale branches
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -79,7 +79,7 @@ jobs:
           fetch-depth: 1
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - name: Reconcile exact label names from private policy
         env:
           GH_TOKEN: ${{ github.token }}

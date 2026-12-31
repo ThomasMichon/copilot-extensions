@@ -49,11 +49,13 @@ def _run(
             [host, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(entry)],
             capture_output=True, text=True, timeout=30,
             env=environment,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
 
-def test_default_host_uses_builtin_powershell_when_pwsh_is_unavailable(monkeypatch):
+def test_default_host_uses_builtin_powershell_when_pwsh_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     which = shutil.which
     if which("powershell") is None:
         pytest.skip("Windows PowerShell unavailable")
@@ -72,7 +74,9 @@ def test_default_host_uses_builtin_powershell_when_pwsh_is_unavailable(monkeypat
         "existing", "installed", "failed", "unqualified", "nonterminal", "no-winget",
     )] + [("powershell", "installed")],
 )
-def test_system_python_uses_qualified_owner_outcome(tmp_path, host_name, outcome):
+def test_system_python_uses_qualified_owner_outcome(
+    tmp_path: Path, host_name: str, outcome: str,
+) -> None:
     trace = tmp_path / "winget-args.txt"
     winget = tmp_path / "winget.ps1"
     winget.write_text(
@@ -129,13 +133,13 @@ def test_system_python_uses_qualified_owner_outcome(tmp_path, host_name, outcome
         assert not trace.exists()
     else:
         assert trace.read_text(encoding="utf-8") == (
-            "install|--id|Python.Python.3.11|--exact|--source|winget|--scope|user|"
+            "install|--id|Python.Python.3.12|--exact|--source|winget|--scope|user|"
             "--accept-source-agreements|--accept-package-agreements"
         )
 
 
 @pytest.mark.parametrize("host_name", ["pwsh", "powershell"])
-def test_system_python_refuses_unsigned_candidate(tmp_path, host_name):
+def test_system_python_refuses_unsigned_candidate(tmp_path: Path, host_name: str) -> None:
     unsigned = tmp_path / "unsigned-python.exe"
     executable = bytearray(Path(getattr(sys, "_base_executable", sys.executable)).read_bytes())
     pe = struct.unpack_from("<I", executable, 0x3C)[0]
@@ -174,7 +178,9 @@ def test_system_python_refuses_unsigned_candidate(tmp_path, host_name):
 
 
 @pytest.mark.parametrize("host_name", ["pwsh", "powershell"])
-def test_signature_capability_uses_own_host_with_empty_inherited_module_path(tmp_path, host_name):
+def test_signature_capability_uses_own_host_with_empty_inherited_module_path(
+    tmp_path: Path, host_name: str,
+) -> None:
     script = (
         "$ErrorActionPreference = 'Stop'\n" + _functions() + "\n"
         "Initialize-BootstrapSignatureVerification\n"
@@ -189,7 +195,7 @@ def test_signature_capability_uses_own_host_with_empty_inherited_module_path(tmp
     assert json.loads(result.stdout) == {"name": "Get-AuthenticodeSignature", "kind": "Cmdlet"}
 
 
-def test_missing_registered_candidate_is_absence_not_verifier_failure(tmp_path):
+def test_missing_registered_candidate_is_absence_not_verifier_failure(tmp_path: Path) -> None:
     missing = tmp_path / "missing-python.exe"
     script = (
         "$ErrorActionPreference = 'Stop'\n" + _functions() + "\n"
@@ -206,7 +212,7 @@ def test_missing_registered_candidate_is_absence_not_verifier_failure(tmp_path):
     assert json.loads(result.stdout)["selected"] is None
 
 
-def test_system_python_can_qualify_registered_interpreter_outside_path():
+def test_system_python_can_qualify_registered_interpreter_outside_path() -> None:
     python = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
     script = (
         "$ErrorActionPreference = 'Stop'\n" + _functions() + "\n"
@@ -226,7 +232,7 @@ def test_system_python_can_qualify_registered_interpreter_outside_path():
 @pytest.mark.parametrize(
     "exception", ["InvalidOperationException", "OperationCanceledException", "UnknownError"],
 )
-def test_signature_probe_error_never_becomes_package_acquisition(exception):
+def test_signature_probe_error_never_becomes_package_acquisition(exception: str) -> None:
     python = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
     verification = (
         "[PSCustomObject]@{Status='UnknownError'}"
@@ -262,7 +268,7 @@ def test_signature_probe_error_never_becomes_package_acquisition(exception):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_system_python_option_preserves_forwarded_setup_argv(enabled):
+def test_system_python_option_preserves_forwarded_setup_argv(enabled: bool) -> None:
     source = BOOTSTRAP.read_text(encoding="utf-8")
     parsing = source.split("$installerArgs = @()", 1)[1].split("$RecoveryStaging = $null", 1)[0]
     arguments = ["setup", "--apply", "--repository", "https://github.com/example/sample.git"]
@@ -280,7 +286,9 @@ def test_system_python_option_preserves_forwarded_setup_argv(enabled):
 
 
 @pytest.mark.parametrize("extra", ["--system-python", "--recover-for-repair", "--repair-update"])
-def test_system_python_rejects_repair_or_duplicate_before_acquisition(tmp_path, extra):
+def test_system_python_rejects_repair_or_duplicate_before_acquisition(
+    tmp_path: Path, extra: str,
+) -> None:
     root = tmp_path / "manager-root"
     result = _run(
         "$ErrorActionPreference='Stop'\n"

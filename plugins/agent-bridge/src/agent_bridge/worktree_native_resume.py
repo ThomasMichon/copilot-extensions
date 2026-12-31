@@ -49,17 +49,107 @@ async def list_targets(request: Request, refresh: bool = False) -> dict[str, Any
     return await inventory(request, refresh=refresh)
 
 
+@router.get("/api/v1/bridges")
+async def list_bridges(
+    request: Request, project: str | None = None, machine: str | None = None,
+    namespace: str | None = None, status: str | None = None, live: bool = False,
+    hosts: str | None = None, local_only: bool = False, include_retained_managed: bool = False,
+    active: bool = False,
+    fleet: bool = False, excluded_hosts: str | None = None, archived: bool = False,
+    coverage: bool = False, activity_focus: str | None = None,
+) -> dict[str, Any]:
+    from .bridge_inventory import inventory
+    from .bridge_fleet_inventory import declared_fleet_inventory, fleet_inventory
+    from .remote_errors import RemoteBridgeError
+
+    scope: dict[str, Any] = dict(
+        project=project, machine=machine, namespace=namespace, status=status, live=live,
+    )
+    if activity_focus is not None:
+        if not activity_focus.strip() or len(activity_focus) > 256:
+            raise HTTPException(400, detail="invalid_bridge_selector")
+        scope["activity_focus"] = activity_focus
+    if active:
+        scope["active"] = True
+    if fleet and (hosts is not None or local_only) or excluded_hosts is not None and not fleet:
+        raise HTTPException(400, detail="fleet conflicts with explicit hosts/local_only; exclusions require fleet")
+    if include_retained_managed or archived:
+        if hosts is not None or fleet:
+            raise HTTPException(400, detail="retained managed expansion is a local coordinator lookup")
+        scope["include_retained_managed"] = True
+    if archived:
+        scope["include_archived"] = True
+    if fleet:
+        try:
+            return await declared_fleet_inventory(
+                request, excluded_hosts.split(",") if excluded_hosts is not None else [],
+                coverage=coverage, **scope,
+            )
+        except (ValueError, RemoteBridgeError) as error:
+            raise HTTPException(400, detail=str(error)) from error
+    if hosts is not None:
+        if local_only:
+            raise HTTPException(400, detail="local_only cannot select remote hosts")
+        try:
+            return await fleet_inventory(request, hosts.split(","), coverage=coverage, **scope)
+        except (ValueError, RemoteBridgeError) as error:
+            raise HTTPException(400, detail=str(error)) from error
+    return await inventory(request, local_only=local_only, **scope)
+
+
+@router.get("/api/v1/bridges/resolve-uuid/{session_uuid}")
+async def resolve_uuid_bridge(
+    session_uuid: str,
+    request: Request,
+    project: str | None = None,
+    machine: str | None = None,
+    namespace: str | None = None,
+    host: str | None = None,
+) -> dict[str, Any]:
+    from .bridge_inventory import BridgeSelectionError
+    from .bridge_uuid_resolution import resolve_uuid_inventory
+    from .remote_errors import RemoteBridgeError
+
+    try:
+        return await resolve_uuid_inventory(
+            request,
+            session_uuid,
+            project=project,
+            machine=machine,
+            namespace=namespace,
+            host=host,
+        )
+    except BridgeSelectionError as error:
+        raise HTTPException(
+            error.status,
+            detail={"reason": error.reason, "selector": session_uuid},
+        ) from error
+    except (ValueError, RemoteBridgeError) as error:
+        raise HTTPException(400, detail=str(error)) from error
+
+
 @router.post("/api/v1/worktrees/{worktree_id}/metadata", response_model=SessionInfo)
-async def hydrate_worktree(worktree_id: str, request: Request) -> JSONResponse:
+async def hydrate_worktree(
+    worktree_id: str, request: Request, project: str | None = None,
+) -> JSONResponse:
     """Resolve and hydrate the authoritative head without resuming it."""
     from .worktree_metadata import hydrate
 
-    return await hydrate(worktree_id, request)
+    return await hydrate(worktree_id, request, project=project)
 
 
 @router.post("/api/v1/worktrees/{worktree_id}/resume/{mode}", response_model=SessionInfo)
 async def resume_native_worktree(
     worktree_id: str, request: Request, mode: Mode, reclaim: bool = False, strict: bool = False,
+) -> SessionInfo | JSONResponse:
+    return await _resume_native_worktree(
+        worktree_id, request, mode, reclaim=reclaim, strict=strict,
+    )
+
+
+async def _resume_native_worktree(
+    worktree_id: str, request: Request, mode: Mode, *,
+    reclaim: bool = False, strict: bool = False, expected_native: str | None = None,
 ) -> SessionInfo | JSONResponse:
     from .routes import worktrees as wt
 
@@ -82,15 +172,22 @@ async def resume_native_worktree(
                 if not singleton:
                     from .retained_worktree_resume import resume
 
-                    recovered = await resume(request, worktree_id, mode)
+                    recovered = await resume(
+                        request, worktree_id, mode, expected_native=expected_native,
+                    )
                     if recovered is not None:
                         return recovered
                 with executor(db, worktree_id):
                     if singleton:
                         from .singleton_resume import resume_singleton_anchor
 
-                        return await resume_singleton_anchor(worktree_id, request, mode, strict=strict)
-                    return await _resume(worktree_id, request, mode, manager, db, resolver)
+                        return await resume_singleton_anchor(
+                            worktree_id, request, mode, strict=strict, expected_native=expected_native,
+                        )
+                    return await _resume(
+                        worktree_id, request, mode, manager, db, resolver,
+                        expected_native=expected_native,
+                    )
             finally:
                 manager._active_acquisitions -= 1
         except AcquisitionRefused as exc:
@@ -107,13 +204,24 @@ async def resume_native_worktree(
             raise _refuse("launch_gate_held", str(exc)) from exc
         except (KeyError, ValueError) as exc:
             raise _refuse("native_resume_refused", str(exc)) from exc
-        except RuntimeError as exc:
+        except (ConnectionError, TimeoutError, asyncio.TimeoutError, RuntimeError) as exc:
+            from .acp_diagnostics import connection_error_detail, unwrap_resume_error
+
+            unwrapped = unwrap_resume_error(exc)
+            if isinstance(unwrapped, ConnectionError):
+                detail = connection_error_detail(unwrapped)
+                log.warning("Native worktree resume connection closed: %s", detail["detail"])
+                raise HTTPException(502, detail=detail) from exc
+            if isinstance(unwrapped, (TimeoutError, asyncio.TimeoutError)):
+                raise _refuse(
+                    "acp_resume_timeout", str(exc) or "ACP resume timed out", status=504,
+                ) from exc
             raise _refuse("native_resume_failed", str(exc), status=502) from exc
 
 
 async def _resume(
     worktree_id: str, request: Request, mode: Mode,
-    manager: Any, db: Any, resolver: Any,
+    manager: Any, db: Any, resolver: Any, *, expected_native: str | None = None,
 ) -> SessionInfo:
     from .routes import worktrees as wt
     from .routes.sessions import _session_info
@@ -159,6 +267,8 @@ async def _resume(
             raise _refuse("head_unavailable", "No active native head, or a handoff is pending")
         if not isinstance(value.get("head_session"), str) or not value["head_session"]:
             raise _refuse("head_unavailable", "The owner has no native conversation to resume")
+        if expected_native is not None and value["head_session"] != expected_native:
+            raise _refuse("native_identity_changed", "The owner no longer asserts the selected conversation")
         return value
 
     initial = await head()
@@ -203,6 +313,15 @@ async def _resume(
                 and session.client is not None and session.client.is_running
                 and already_live
             ):
+                from .managed_stop_state import prompt_fenced
+
+                if prompt_fenced(manager, session.session_id):
+                    return await _load_acp(
+                        manager, db, store, session, worktree_id, native, delivery, head,
+                        attached=True,
+                    )
+                if expected_native is not None:
+                    await head()
                 store.release_workspace_gate(worktree_id, delivery)
                 return _session_info(session, manager)
             if session.status != SessionStatus.STOPPED:
@@ -217,6 +336,8 @@ async def _resume(
             if any(row["session_id"] != native for row in represented):
                 raise _refuse("live_holder", "A conflicting represented execution holds this workspace")
             registration = next((row for row in represented if row["session_id"] == native), None)
+            if expected_native is not None:
+                await head()
             store.release_workspace_gate(worktree_id, delivery)
             _release_cli_reservation(db, worktree_id, native)
             return _cli_info(native, owner, entry, config, registration)
@@ -234,6 +355,8 @@ async def _resume(
     live = db.list_fresh_live_sessions(worktree_id, now=time.time())
     if live:
         if mode == "cli" and len(live) == 1 and live[0]["session_id"] == native:
+            if expected_native is not None:
+                await head()
             store.release_workspace_gate(worktree_id, delivery)
             _release_cli_reservation(db, worktree_id, native)
             return _cli_info(native, owner, entry, config, live[0])
@@ -258,17 +381,17 @@ async def _resume(
         or preflight.get("resume_session") != native
     ):
         raise _refuse("native_resume_unproven", "Owner did not prove the exact dormant native head")
-    current = await head()
-    if (
-        current["head_session"] != native
-        or current.get("head_revision") != initial.get("head_revision")
-    ):
-        raise _refuse("head_changed", "The authoritative native head changed during preparation")
-    if manager.is_draining:
-        raise _refuse("draining", "Bridge drained during preparation", status=503)
+    async def require_prepared_head() -> None:
+        current = await head()
+        if (
+            current["head_session"] != native
+            or current.get("head_revision") != initial.get("head_revision")
+        ):
+            raise _refuse("head_changed", "The authoritative native head changed during preparation")
+        if manager.is_draining:
+            raise _refuse("draining", "Bridge drained during preparation", status=503)
 
-    await require_owner_hosting(owner, resolver, entry.path, operation="native resume")
-    session = None
+    await require_prepared_head()
     if db.execute_read(
         "SELECT 1 FROM workspace_embodiments WHERE creation_writer_json IS NOT NULL "
         "AND (native_session_id=? OR json_extract(worktree_json,'$.id')=?) LIMIT 1",
@@ -284,13 +407,19 @@ async def _resume(
             explicit_cwd=True,
         )
         target = _apply_bound_charter(target, resolver, entry, worktree_id)
+        if target.type != "ssh":
+            await require_owner_hosting(owner, resolver, entry.path, operation="native resume")
         try:
-            session = manager.import_native_session(target, native, agent_name=owner)
+            session = (
+                await manager.import_ssh_native_session(
+                    target, native, agent_name=owner, require_current=require_prepared_head,
+                )
+                if target.type == "ssh" else manager.import_native_session(target, native, agent_name=owner)
+            )
         except ValueError as exc:
             raise _refuse("native_import_refused", str(exc)) from exc
-    if mode == "acp":
-        assert session is not None
         return await _load_acp(manager, db, store, session, worktree_id, native, delivery, head)
+    await require_owner_hosting(owner, resolver, entry.path, operation="native resume")
     _claim_gate(db, store, worktree_id, delivery, mode, None, native)
     reservation = db.get_cli_mode_reservation(worktree_id)
     if reservation and reservation["expires_at"] > time.time():
@@ -379,25 +508,72 @@ def _claim_gate(
 async def _load_acp(
     manager: Any, db: Any, store: AcquisitionStore, session: Any,
     worktree_id: str, native: str, delivery: str,
-    head: Callable[[], Awaitable[dict[str, Any]]],
+    head: Callable[[], Awaitable[dict[str, Any]]], *, attached: bool = False,
 ) -> SessionInfo:
     from .routes.sessions import _session_info
     from .hosting_policy import require_session_hosting
+    from .cold_outages import recovery_admission
 
-    await require_session_hosting(manager, session, operation="native resume")
-    _claim_gate(db, store, worktree_id, delivery, "acp", session.session_id, native)
-    if not db.reserve_worktree_ownership(worktree_id, session.session_id, now=time.time()):
-        raise _refuse("live_holder", "Could not acquire native workspace ownership")
-    session = await manager.resume_session(
-        session.session_id, drain=False, allow_recreate=False, owner_native_resume=True,
-    )
-    if session.acp_session_id != native or session.status not in {SessionStatus.IDLE, SessionStatus.RUNNING}:
-        raise _refuse("native_identity_changed", "ACP resume did not preserve the exact native head")
-    actual = await head()
-    if actual["head_session"] != native:
-        raise _refuse("head_changed", "Owner no longer asserts the resumed native conversation")
+    with recovery_admission(manager, session.session_id):
+        await require_session_hosting(manager, session, operation="native resume")
+        _claim_gate(db, store, worktree_id, delivery, "acp", session.session_id, native)
+        if not db.reserve_worktree_ownership(worktree_id, session.session_id, now=time.time()):
+            raise _refuse("live_holder", "Could not acquire native workspace ownership")
+        if attached:
+            await _complete_attached_acp(manager, db, session, worktree_id, native, head)
+        else:
+            try:
+                session = await manager.resume_session(
+                    session.session_id, drain=False, allow_recreate=False, owner_native_resume=True,
+                )
+            except Exception as exc:
+                from .acp_diagnostics import unwrap_resume_error
+
+                if (
+                    unwrap_resume_error(exc) is not None
+                    and session.status == SessionStatus.STOPPED
+                    and session.client is None
+                ):
+                    db.release_worktree_ownership(session_id=session.session_id)
+                    store.release_workspace_gate(worktree_id, delivery)
+                raise
+            if session.acp_session_id != native or session.status not in {SessionStatus.IDLE, SessionStatus.RUNNING}:
+                raise _refuse("native_identity_changed", "ACP resume did not preserve the exact native head")
+            actual = await head()
+            if actual["head_session"] != native:
+                raise _refuse("head_changed", "Owner no longer asserts the resumed native conversation")
     store.release_workspace_gate(worktree_id, delivery)
     return _session_info(session, manager)
+
+
+async def _complete_attached_acp(
+    manager: Any, db: Any, session: Any, worktree_id: str, native: str,
+    head: Callable[[], Awaitable[dict[str, Any]]],
+) -> None:
+    from .cold_outages import complete_attached_recovery
+
+    async with session._lifecycle_lock:
+        client = session.client
+        target = session.target.to_json()
+
+        def require_same_attachment() -> None:
+            row = db.get_session(session.session_id)
+            if (
+                manager.get_session(session.session_id) is not session
+                or session.client is not client or client is None or not client.is_running
+                or client.acp_session_id != native or session.acp_session_id != native
+                or session.target.worktree_id != worktree_id or session.target.to_json() != target
+                or session.status not in {SessionStatus.IDLE, SessionStatus.RUNNING}
+                or row is None or row["acp_session_id"] != native or row["target_json"] != target
+            ):
+                raise _refuse("native_identity_changed", "The attached native conversation changed during retry")
+
+        require_same_attachment()
+        actual = await head()
+        require_same_attachment()
+        if actual["head_session"] != native:
+            raise _refuse("head_changed", "Owner no longer asserts the attached native conversation")
+        complete_attached_recovery(manager, session)
 
 
 def _cli_info(

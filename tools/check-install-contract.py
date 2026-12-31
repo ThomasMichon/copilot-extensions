@@ -56,6 +56,9 @@ from update_machine_gate_contract import (
 )
 
 from install_contract_guard import (
+    _incomplete_dependency_policy_calls,
+    _non_comment_lines,
+    _uses_dependency_policy_install,
     PERSISTENT_ENV_END,
     PERSISTENT_ENV_START,
     check_runtime_retention as _check_runtime_retention,
@@ -103,17 +106,11 @@ FORBIDDEN_TRAMPOLINE = re.compile(
     re.IGNORECASE,
 )
 
-# Session-start runtime-reconcile invariant: every Python runtime plugin (it
-# installs a ~/.local/bin binstub) MUST wire a sessionStart hook that reconciles
-# that runtime at launch, so a `copilot plugin update` redeploys the binstub
-# without a manual reinstall. Detected structurally: plugin.json "hooks" -> a
-# hooks file with a non-empty hooks.sessionStart whose command runs a
-# `bootstrap-check`. See docs/install-contract.md § "Runtime self-reconcile".
-#
-# The baseline is now EMPTY -- every runtime plugin complies (dotfiles#779 burned
-# it down). Do NOT add plugins here to silence the check: wire the hook instead.
-# This set exists only as the explicit, greppable seam for a deliberate,
-# time-boxed exemption should one ever be genuinely needed.
+# Session-start bootstrap-check sunset invariant: explicit setup/update and
+# Worktree Manager own runtime installation and updates. Runtime plugins MUST
+# NOT wire `bootstrap-check` (or `bootstrap-check.admission`) in `hooks.json`
+# `sessionStart`; cold-starting per-plugin installers/version-checks on session
+# launch creates a multi-process startup storm.
 EXEMPT_SESSION_HOOK: frozenset[str] = frozenset()
 
 # Thread-A self-provision invariant (dotfiles#1393): every Python runtime plugin's
@@ -134,51 +131,43 @@ EXEMPT_SESSION_HOOK: frozenset[str] = frozenset()
 BASELINE_NO_STAMP_PS1: frozenset[str] = frozenset()
 
 
+_RETIRED_REGISTER_HOOKS = (
+    "register-bridge-provider",
+    "register-cold-store-provider",
+    "register-dispatch-companion",
+)
+
+
 def _session_hook_problem(plugin: Path) -> str | None:
-    """Return a violation string if a runtime plugin lacks the sessionStart
-    reconcile hook, else None."""
+    """Return a violation string if a runtime plugin wires a legacy
+    ``bootstrap-check`` or retired ``register-*`` hook in ``sessionStart`` or
+    declares an unreadable hooks file, else None."""
     try:
         data = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))
     except Exception:
-        return "plugin.json unreadable (cannot verify sessionStart reconcile hook)"
-    try:
-        invocation = json.loads(
-            (plugin / "payload-invocation.json").read_text(encoding="utf-8")
-        )
-    except Exception:
-        invocation = {}
-    if invocation.get("sessionStartBootstrap") is False:
-        dispatcher = invocation.get("payloadDispatcher")
-        if not isinstance(invocation.get("catalogGate"), str) or not invocation[
-            "catalogGate"
-        ]:
-            return (
-                "sessionStartBootstrap false requires a fail-closed catalogGate"
-            )
-        if not isinstance(dispatcher, dict) or not all(
-            isinstance(dispatcher.get(platform), str)
-            and dispatcher[platform]
-            for platform in ("posix", "windows")
-        ):
-            return (
-                "sessionStartBootstrap false requires gated payload dispatchers "
-                "for both platforms"
-            )
-        return None
+        return "plugin.json unreadable (cannot verify sessionStart hooks)"
     hooks_ref = data.get("hooks")
     if not hooks_ref:
-        return ('no sessionStart runtime-reconcile hook -- set plugin.json "hooks" to a '
-                "hooks file with a sessionStart bootstrap-check (docs/install-contract.md "
-                "\u00a7 'Runtime self-reconcile')")
+        return None
     try:
         hooks_doc = json.loads((plugin / hooks_ref).read_text(encoding="utf-8"))
     except Exception:
         return f"hooks file '{hooks_ref}' is missing or unreadable"
     session = (hooks_doc.get("hooks") or {}).get("sessionStart")
     if not session:
-        return f"hooks file '{hooks_ref}' has no sessionStart entry"
-    if "bootstrap-check" not in json.dumps(session):
-        return "sessionStart hook does not run a bootstrap-check runtime reconcile"
+        return None
+    serialized = json.dumps(session)
+    if "bootstrap-check" in serialized:
+        return (
+            "sessionStart hook must not run bootstrap-check; explicit "
+            "setup/update and Manager own runtime installation"
+        )
+    for retired in _RETIRED_REGISTER_HOOKS:
+        if retired in serialized:
+            return (
+                f"sessionStart hook must not run {retired}; services discover "
+                "active plugin manifests on demand with TTL/mtime caching"
+            )
     return None
 
 
@@ -600,16 +589,6 @@ def _strip_quoted_strings(line: str) -> str:
     return line
 
 
-def _non_comment_lines(text: str) -> list[str]:
-    lines: list[str] = []
-    for line in text.splitlines():
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        lines.append(line)
-    return lines
-
-
 def _uses_installer_engine(text: str, ext: str) -> bool:
     return any(
         ier.source_match_count_text(line, ext) > 0 for line in _non_comment_lines(text)
@@ -650,35 +629,6 @@ def _uses_engine_uv_install(text: str, ext: str) -> bool:
         for line in _non_comment_lines(text)
     )
     return _uses_installer_engine(text, ext) and (ordinary_call or captured_call)
-
-
-def _uses_dependency_policy_install(text: str, ext: str) -> bool:
-    if ext != "sh":
-        return False
-    code = "\n".join(_non_comment_lines(text))
-    return bool(re.search(
-        r'(?m)^\s*"\$VENV_PYTHON"\s+-I\s+'
-        r'"\$SCRIPT_DIR/installer_dependency_policy\.py"\s+\\?\s*--uv\s+',
-        code,
-    ))
-
-
-def _incomplete_dependency_policy_calls(text: str) -> int:
-    code = "\n".join(_non_comment_lines(text))
-    code = re.sub(r"(?:\\|`)[ \t]*\n[ \t]*", " ", code)
-    incomplete = 0
-    for line in code.splitlines():
-        calls = list(re.finditer(r"installer_dependency_policy\.py", line))
-        for index, call in enumerate(calls):
-            if "-I" not in line[:call.start()]:
-                continue
-            end = calls[index + 1].start() if index + 1 < len(calls) else len(line)
-            arguments = line[call.end():end]
-            provider = re.search(r"(?:\s--uv(?:\s|=)|['\"]--uv['\"]\s*,)", arguments)
-            separator = re.search(r"(?:\s--(?:\s|$)|['\"]--['\"]\s*,)", arguments)
-            if not provider or not separator:
-                incomplete += 1
-    return incomplete
 
 
 def _uses_engine_manifest_writer(text: str, ext: str) -> bool:
@@ -974,6 +924,10 @@ def check() -> int:
             "promotion, not contributor copy synchronization, materializes packaged bytes"
         )
         violations.extend(f"installer-engine: {problem}" for problem in installer_engine_drift)
+
+    import check_installer_bloat
+
+    violations.extend(check_installer_bloat.check_repo(REPO))
 
     if violations:
         print("Install-contract violations:", file=sys.stderr)

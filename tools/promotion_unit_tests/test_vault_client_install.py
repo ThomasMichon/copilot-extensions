@@ -52,12 +52,14 @@ def test_default_start_still_ensures_the_selected_service(
     monkeypatch.setitem(sys.modules, name, package)
     monkeypatch.setitem(sys.modules, name + ".config", ModuleType(name + ".config"))
     configuration = ModuleType(name + ".configuration")
-    configuration.__dict__["runtime_enabled"] = lambda: True
+    configuration.__dict__["runtime_activation"] = lambda: True
+    configuration.__dict__["ActivationUnresolved"] = type("ActivationUnresolved", (ValueError,), {})
     monkeypatch.setitem(sys.modules, name + ".configuration", configuration)
     service = ModuleType(name + ".service_generation")
     calls: list[str] = []
 
-    def ensure() -> bool:
+    def ensure(*, timeout: float) -> bool:
+        assert timeout == 300.0
         calls.append("ensure")
         return ready
 

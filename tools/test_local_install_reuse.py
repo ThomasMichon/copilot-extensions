@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from collections.abc import Iterator
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -46,10 +46,58 @@ def test_profile_worker_starts_in_preparer_runtime_not_build_only_environment(
     monkeypatch.setattr(preparation_process, "run", start_worker)
     assert local._prepare_profiles(
         tmp_path, {}, output, ("demo",), {},
-        SimpleNamespace(venv_python=tmp_path / "build-only-python", record={}),
+        cast(Any, SimpleNamespace(venv_python=tmp_path / "build-only-python", record={})),
         uv="unused", deadline=deadline,
     ) == expected
     assert len(calls) == 1 and calls[0][0] == sys.executable
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_recovery_profile_worker_uses_admitted_tools_without_site_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reuse: bool,
+) -> None:
+    import build_toolchain_lock as locks
+    import packaging
+    from packaging.markers import default_environment
+
+    tools = tmp_path / "tool-dependencies"
+    tools.mkdir()
+    assert packaging.__file__ is not None
+    shutil.copytree(Path(packaging.__file__).parent, tools / "packaging")
+    marker = tmp_path / "site-hook-ran"
+    (tools / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8",
+    )
+    output = tmp_path / "prepared"
+    reuse_source = tmp_path / "reused" if reuse else None
+    expected = {"demo": str((reuse_source or output) / "profiles/demo/snapshot")}
+    monkeypatch.setattr(local, "_PROFILE_PYTHON", [
+        sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c",
+        "import runpy,sys;sys.path.append(sys.argv[1]);"
+        "sys.argv=sys.argv[2:];runpy.run_path(sys.argv[0],run_name='__main__')",
+        str(tools),
+    ])
+
+    def start_worker(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        assert argv[1:4] == ["-I", "-S", "-B"]
+        assert str(tools) in argv
+        started = subprocess.run(
+            [*argv[:argv.index("--install-source")], "--help"], env=options["env"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        assert started.returncode == 0, started.stderr
+        assert "--application-components" in started.stdout
+        assert ("--reuse-applications" in argv) == reuse
+        return subprocess.CompletedProcess(argv, 0, json.dumps(expected), "")
+
+    monkeypatch.setattr(locks, "_query_marker_environment", lambda *a, **k: default_environment())
+    monkeypatch.setattr(preparation_process, "run", start_worker)
+    assert local._prepare_profiles(
+        tmp_path, {}, output, ("demo",), {}, cast(Any, SimpleNamespace(record={})),
+        uv="unused", deadline=time.monotonic() + 30,
+        reuse_source=reuse_source,
+    ) == expected
+    assert not marker.exists()
 
 
 @pytest.fixture
@@ -138,34 +186,24 @@ def test_fresh_application_accepts_trusted_sticky_parent_without_reusing_sibling
     assert state.builds == 2
 
 
-@pytest.mark.parametrize("where", ["parent", "ancestor", "foreign-parent"])
-@pytest.mark.skipif(os.name == "nt", reason="POSIX access bits and ownership")
-def test_fresh_application_refuses_replaceable_parent_chain(application_portfolio: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, where: str) -> None:
+@pytest.mark.parametrize("mode", [0o775, 0o777])
+@pytest.mark.parametrize("where", ["parent", "ancestor"])
+@pytest.mark.skipif(os.name == "nt", reason="POSIX access bits")
+def test_fresh_application_allows_owner_configured_parent_modes_without_lockdown(
+    application_portfolio: SimpleNamespace, where: str, mode: int,
+) -> None:
     state = application_portfolio
     target = state.parent.parent if where == "ancestor" else state.parent
     original = target.stat().st_mode
-    if where == "foreign-parent":
-        lstat = Path.lstat
-
-        def foreign(path: Path, *args: Any, **options: Any) -> Any:
-            info = lstat(path, *args, **options)
-            if path == target:
-                values = list(info)
-                values[4] = vars(os)["getuid"]() + 1
-                return os.stat_result(values)
-            return info
-
-        monkeypatch.setattr(Path, "lstat", foreign)
-    else:
-        target.chmod(0o777)
+    target.chmod(mode)
+    old_umask = os.umask(0o002)
     try:
-        with pytest.raises(PermissionError):
-            state.prepare(state.parent / "refused")
-        assert state.compositions == 0
-        assert not (state.parent / "refused").exists()
+        out = state.parent / f"allowed-{where}-{mode:o}"
+        assert state.prepare(out)
+        assert (out / "applications.json").is_file()
     finally:
-        if where != "foreign-parent":
-            target.chmod(original)
+        os.umask(old_umask)
+        target.chmod(original)
 
 
 @pytest.mark.parametrize("where", ["leaf", "parent", "ancestor"])
@@ -323,7 +361,7 @@ def reusable_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     wheel = previous / "wheels/demo/demo-1.0.0-py3-none-any.whl"
     wheel.parent.mkdir(parents=True)
     wheel.write_bytes(_wheel_bytes("demo", "1.0.0", payload=body))
-    trusted = local._load_module(Path(builder.__file__), "_local_reuse_fixture_builder")
+    trusted: Any = local._load_module(Path(builder.__file__), "_local_reuse_fixture_builder")
     trusted.REPO, trusted.PLUGINS_DIR, trusted.LIBS_DIR = source, source / "plugins", source / "libs"
     manifest = _complete_manifest({
         "schema": "copilot-extensions.python-artifact-manifest", "schema_version": 3,

@@ -701,6 +701,16 @@ verified answer against its actual repository or machine configuration:
       Keep existing lifecycle-SDK packaging and mixed-version callers working.
       Record measured cold/warm time, network and physical storage before
       selecting default budgets or claiming a faster normal installation.
+      A December 27 Linux x86-64 control exercised independent Bridge and
+      MCP installer entrypoint sections and disposable removal with native
+      CPython 3.12.16 and UV offline. MCP fresh construction took 1.19-1.21 s
+      and reuse 1.14-1.17 s. Bridge first construction across install/update
+      took 1.22-1.26 s, then 1.14-1.16 s for a second fresh target with warm
+      tooling. Each fresh candidate venv held 64 KiB of allocated regular-file
+      data, counted once per inode; MCP reuse created no candidate files.
+      These are component timings, not whole-install savings or measured
+      network transfer. Native Windows/Darwin and the full two-marketplace
+      lifecycle and concurrency matrix remain open.
 - [x] Qualify the explicit registered-marketplace source provider. #9005's final
       head passes required CI, all 22 selected Linux/Windows native jobs and
       Copilot approval, with both review threads resolved. Actual Git/ledger/
@@ -781,6 +791,17 @@ verified answer against its actual repository or machine configuration:
       publishes real artifact sets for the exact merged candidate. Record
       native signer identity, bundle/manifest digest agreement and immutable
       retry evidence; local mocks do not complete this release-lane gate.
+      [Run 52052465449, attempt 1](https://github.com/ThomasMichon/copilot-extensions/actions/runs/52052465449/attempts/1)
+      signed the set for Dev `897243987bed2`, then completed client readback
+      at 04:12:21 UTC before opening the [exact candidate PR #17457](https://github.com/ThomasMichon/copilot-extensions/pull/17457)
+      at 04:12:25 and merging candidate `6a56d2e0018f` at 04:18:55 on
+      December 27. Independent verification pinned the GitHub-hosted
+      `validate-and-promote.yml` workflow and `main` source at `495d1a236b9e`
+      and matched all 22 public bundle hashes to the signed index. The
+      [failed attempt 52054968973/1](https://github.com/ThomasMichon/copilot-extensions/actions/runs/52054968973/attempts/1)
+      skipped signing, publication and merge; it failed before publication.
+      Partial-upload and replay behavior passed in fixtures, but a retained
+      same-candidate hosted publication failure and retry remains unverified.
 - [ ] A clean-cache test proves third-party resolution uses only the
       governed feed; verify the effective `uv`/`pip` configuration
       independently and never log credentials.
@@ -869,24 +890,21 @@ materialized `libs/<lib>` path dependencies (`ssh-manager`,
 `plugin-resolve`, `agent-procutil`, `dropin-registry`,
 `plugin-activation`) via `uv build --wheel` from this `dev`-branch
 checkout. Installed the `agent-bridge` wheel with `uv pip install
---find-links <local dist dir> <wheel>` into fresh venvs on a machine
-already configured per the managed-machine governed-feed rules
-(`uv.toml` default index = `https://packagefeedproxy.microsoft.io/pypi/simple/`).
-Compared against installing the same plugin directly from its project
-directory (today's real from-source path). All timings are single runs on
-one Windows machine (augloop1) - directional, not statistically rigorous.
+--find-links <local dist dir> <wheel>` into fresh venvs using an explicitly
+configured package index. Compared against installing the same plugin
+directly from its project directory (today's real from-source path). All
+timings are single runs on one Windows host - directional, not statistically
+rigorous.
 
-**1. Governed-feed-only resolution - proven.** The full verbose (`-v`)
-install log was searched for every contacted host. Zero matches for
-`pypi.org` or `files.pythonhosted.org`. Every third-party dependency
+**1. Configured-index-only resolution - proven.** The full verbose (`-v`)
+install log was searched for every contacted host. No request reached an
+unconfigured public index. Every third-party dependency
 (`fastapi`, `uvicorn`, `starlette`, `h11`, `wsproto`, `pyyaml`, `pydantic`,
 `pydantic-core`, `annotated-types`, `anyio`, `click`, `idna`,
 `typing-extensions`, `typing-inspection`, `agent-client-protocol`) resolved
-through `packagefeedproxy.microsoft.io` → its backing
-`*.pkgs.visualstudio.com` Azure Artifacts feed → `*.vsblob.vsassets.io`
-blob storage - the full governed chain, never a public index. The 9
-first-party vendored-lib names (`agent-ssh-manager`, etc., which do not
-exist on any public index) were also checked against the governed feed
+through the configured package index. The 9 first-party vendored-lib names
+(`agent-ssh-manager`, etc., which do not
+exist on any public index) were also checked against the configured index
 first and fell back to the local `--find-links` wheels only once the feed
 had no matching name - confirming the governed feed is consulted
 uniformly for every name, with no special-cased bypass.
@@ -4619,14 +4637,12 @@ entry and persisted admission/reuse, not another standalone preparation owner.
 ### 2026-10-02 - Phase 1 spike run: governed-feed resolution proven, lag measured, timing/storage baselined
 
 - Built real wheels for `agent-bridge` + its 9 materialized vendored libs
-  via `uv build --wheel`, then installed into fresh venvs on a
-  governed-feed-configured machine (augloop1), comparing the wheel-based
-  path against today's from-source install.
-- Proved governed-feed-only resolution: searched the full verbose install
-  log for every contacted host -- zero `pypi.org`/`files.pythonhosted.org`
-  matches; every third-party dependency resolved through
-  `packagefeedproxy.microsoft.io` and its backing Azure Artifacts/blob
-  storage chain.
+  via `uv build --wheel`, then installed into fresh venvs using a configured
+  package index, comparing the wheel-based path against today's from-source
+  install.
+- Proved configured-index-only resolution: searched the full verbose install
+  log for every contacted host and confirmed that third-party dependencies
+  used the selected index without accessing an unconfigured registry.
 - Measured feed propagation lag against PyPI's real release history for 3
   dependencies: fastapi ~65 days behind (2 minor versions), pydantic and
   uvicorn ~0 days (feed had PyPI's actual latest). **This corrects the

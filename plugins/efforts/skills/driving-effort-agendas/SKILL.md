@@ -1,24 +1,6 @@
 ---
 name: driving-effort-agendas
-description: >
-  Follow an explicitly adopted effort agenda: identify the next action, check
-  exit criteria, append accepted work to a tail queue, and preserve scoped
-  subqueues and saved continuations through planning and prerequisite work.
-  Qualify revisits by relevant new context and a viable changed approach,
-  not a raw visit count. Use when an operator or effort
-  opts into an agenda companion, asks "what do I do next?", or needs to resume
-  an agenda cursor or return from a child effort. Supports explicitly parked
-  blocked branches and timed/response rechecks, not approval. Does not enable itself for
-  ordinary efforts or replace planning-efforts, review, claims, or safety gates.
-  Trigger phrases include:
-  - 'drive an effort agenda'
-  - 'resume the agenda cursor'
-  - 'return from a child effort'
-  - 'park a blocked agenda branch'
-  - 'revisit a deferred agenda node'
-  - 'backfill an agenda for this session'
-  - 'derive an agenda from the rest of the effort'
-  - 'preview an agenda outline'
+description: 'Follow an explicitly opted-in effort agenda companion: pick next action, maintain tail/subqueues, and park blocked branches. Not for ordinary efforts.'
 ---
 
 # Driving Effort Agendas

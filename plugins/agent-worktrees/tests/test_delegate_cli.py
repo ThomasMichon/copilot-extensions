@@ -1,20 +1,29 @@
 from __future__ import annotations
 
+import argparse
 import io
 import json
+import subprocess
 import sys
 import time
 from contextlib import redirect_stdout
 from types import SimpleNamespace
+from typing import Any, Literal, cast
 
 import pytest
+from agent_procutil import no_window_kwargs
 
+from agent_worktrees import config as cfg
 from agent_worktrees import delegate_cli
 from agent_worktrees import list_cli
 from agent_worktrees import list_views_cli
 from agent_worktrees import sessions, tracking
 
 _FRESH = {"refreshed_age_s": 1.0, "bound_s": 90.0}
+_Status = Literal[
+    "active", "complete", "completed", "pushed",
+    "finalizing", "finalized", "orphaned", "archived",
+]
 
 
 def _row(
@@ -25,8 +34,8 @@ def _row(
     status: str,
     caller_worktree: str | None = None,
     repo: str = "example",
-) -> dict:
-    row = {
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
         "id": worktree_id,
         "machine": machine,
         "platform": platform,
@@ -44,7 +53,7 @@ def _record(
     *,
     machine: str,
     platform: str,
-    status: str,
+    status: _Status,
     caller_worktree: str | None = None,
 ) -> tracking.WorktreeRecord:
     return tracking.WorktreeRecord(
@@ -65,7 +74,7 @@ def _record(
     )
 
 
-def test_annotate_delegate_graph_marks_host_finalized_delegate_finalizable():
+def test_annotate_delegate_graph_marks_host_finalized_delegate_finalizable() -> None:
     host = _row(
         "atlas-core-wsl-20260101-host",
         machine="atlas-core",
@@ -103,7 +112,7 @@ def test_annotate_delegate_graph_marks_host_finalized_delegate_finalizable():
     }]
 
 
-def test_annotate_delegate_graph_keeps_active_host_blocking():
+def test_annotate_delegate_graph_keeps_active_host_blocking() -> None:
     host = _row(
         "atlas-core-wsl-20260101-host",
         machine="atlas-core",
@@ -125,7 +134,7 @@ def test_annotate_delegate_graph_keeps_active_host_blocking():
     assert delegate["delegate_finalizable_reason"] == "host-active"
 
 
-def test_annotate_delegate_graph_marks_missing_qualified_reachable_caller_gone():
+def test_annotate_delegate_graph_marks_missing_qualified_reachable_caller_gone() -> None:
     delegate = _row(
         "ember-linux-20260101-delegate",
         machine="ember",
@@ -155,7 +164,7 @@ def test_annotate_delegate_graph_marks_missing_qualified_reachable_caller_gone()
     assert delegate["delegate_finalizable_reason"] == "host-gone"
 
 
-def test_annotate_delegate_graph_uses_qualified_source_platform_not_id_token():
+def test_annotate_delegate_graph_uses_qualified_source_platform_not_id_token() -> None:
     delegate = _row(
         "ember-linux-20260101-delegate",
         machine="ember",
@@ -282,8 +291,10 @@ def test_qualified_missing_caller_uses_the_explicit_selector_not_allocation_synt
     assert delegate["delegate_finalizable"] is True
 
 
-def test_build_list_json_payload_adds_delegate_annotations(monkeypatch):
-    args = SimpleNamespace(
+def test_build_list_json_payload_adds_delegate_annotations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = argparse.Namespace(
         mux_details=False,
         classify=False,
         tracking_status="all",
@@ -305,7 +316,7 @@ def test_build_list_json_payload_adds_delegate_annotations(monkeypatch):
         caller_worktree="atlas-core-wsl-20260101-host",
     )
     monkeypatch.setattr(
-        list_cli.sessions,
+        sessions,
         "scan_sessions_fast",
         lambda records: sessions.SessionContext(),
     )
@@ -320,7 +331,7 @@ def test_build_list_json_payload_adds_delegate_annotations(monkeypatch):
     )
 
 
-def test_run_fleet_json_annotates_delegate_graph(monkeypatch):
+def test_run_fleet_json_annotates_delegate_graph(monkeypatch: pytest.MonkeyPatch) -> None:
     current = {
         "quality": "current", "observed_at": 1.0, "freshness": _FRESH,
         "roster_count": 1, "selected_count": 1,
@@ -363,17 +374,18 @@ def test_run_fleet_json_annotates_delegate_graph(monkeypatch):
             ("ember", "linux", "ember", "bash", False),
         ],
     )
+    by_machine = {host["machine"]: host for host in hosts}
     monkeypatch.setattr(
         list_views_cli,
         "_probe_host",
-        lambda *args, **kwargs: hosts.pop(0),
+        lambda machine_key, *args, **kwargs: by_machine[machine_key],
     )
     monkeypatch.setattr(
-        list_views_cli.cfg,
+        cfg,
         "load_config",
         lambda: SimpleNamespace(machine="atlas-core", platform="wsl", default_repo=SimpleNamespace(anchor=".")),
     )
-    monkeypatch.setattr(list_views_cli.cfg, "project_name", lambda: "agent-worktrees")
+    monkeypatch.setattr(cfg, "project_name", lambda: "agent-worktrees")
 
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -386,8 +398,8 @@ def test_run_fleet_json_annotates_delegate_graph(monkeypatch):
     assert delegate["delegate_finalizable"] is True
 
 
-_CURRENT = {"quality": "current", "observed_at": 1.0, "freshness": _FRESH}
-_SAVED = {
+_CURRENT: dict[str, Any] = {"quality": "current", "observed_at": 1.0, "freshness": _FRESH}
+_SAVED: dict[str, Any] = {
     "projection": {"quality": "advisory", "observed_at": 1.0},
     "availability": {"status": "advisory", "reason": "resident not running"},
 }
@@ -398,7 +410,9 @@ _FLEET_CONFIG = SimpleNamespace(
 )
 
 
-def _fleet_hosts(caller_host: dict, caller_rows: list[dict], *, probed: float | None = None) -> list[dict]:
+def _fleet_hosts(
+    caller_host: dict[str, Any], caller_rows: list[dict[str, Any]], *, probed: float | None = None,
+) -> list[dict[str, Any]]:
     stamp = {list_views_cli.PROBE_STARTED_KEY: time.monotonic() if probed is None else probed}
     hosts = [
         {"machine": "atlas-core", "env": "wsl", "reachable": True,
@@ -447,8 +461,12 @@ def _fleet_hosts(caller_host: dict, caller_rows: list[dict], *, probed: float | 
     "never-refreshed", "bool-age", "nan-age", "negative-age", "no-probe-clock",
 ])
 def test_run_fleet_infers_gone_caller_only_from_current_roster(
-    monkeypatch, caller_host, state, finalizable, reason,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    caller_host: dict[str, Any],
+    state: str,
+    finalizable: bool,
+    reason: str,
+) -> None:
     hosts = _fleet_hosts(caller_host, [])
     monkeypatch.setattr(
         list_views_cli, "_fleet_targets",
@@ -457,9 +475,13 @@ def test_run_fleet_infers_gone_caller_only_from_current_roster(
             ("ember", "linux", "ember", "bash", False),
         ],
     )
-    monkeypatch.setattr(list_views_cli, "_probe_host", lambda *args, **kwargs: hosts.pop(0))
-    monkeypatch.setattr(list_views_cli.cfg, "load_config", lambda: _FLEET_CONFIG)
-    monkeypatch.setattr(list_views_cli.cfg, "project_name", lambda: "agent-worktrees")
+    by_machine = {host["machine"]: host for host in hosts}
+    monkeypatch.setattr(
+        list_views_cli, "_probe_host",
+        lambda machine_key, *args, **kwargs: by_machine[machine_key],
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda: _FLEET_CONFIG)
+    monkeypatch.setattr(cfg, "project_name", lambda: "agent-worktrees")
 
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -472,7 +494,7 @@ def test_run_fleet_infers_gone_caller_only_from_current_roster(
     assert delegate["delegate_finalizable_reason"] == reason
 
 
-def test_saved_terminal_caller_never_authorizes_finalization():
+def test_saved_terminal_caller_never_authorizes_finalization() -> None:
     caller = _row(_CALLER_ID, machine="atlas-core", platform="wsl", status="finalized")
     hosts = delegate_cli.annotate_fleet_hosts(_fleet_hosts(_SAVED, [caller]))
     host_row = hosts[0]["worktrees"][0]
@@ -484,19 +506,21 @@ def test_saved_terminal_caller_never_authorizes_finalization():
     assert host_row["delegates"][0]["finalizable"] is False
 
 
-def test_run_delegates_execute_skips_delegate_of_saved_caller_roster(monkeypatch):
+def test_run_delegates_execute_skips_delegate_of_saved_caller_roster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     hosts = _fleet_hosts(_SAVED, [])
-    monkeypatch.setattr(delegate_cli.cfg, "project_name", lambda: "agent-worktrees")
-    monkeypatch.setattr(delegate_cli.cfg, "load_config", lambda: _FLEET_CONFIG)
+    monkeypatch.setattr(cfg, "project_name", lambda: "agent-worktrees")
+    monkeypatch.setattr(cfg, "load_config", lambda: _FLEET_CONFIG)
     monkeypatch.setattr(
-        delegate_cli.list_views_cli, "_fleet_targets",
+        list_views_cli, "_fleet_targets",
         lambda config: [
             ("atlas-core", "wsl", "atlas-core-wsl", "bash", True),
             ("ember", "linux", "ember", "bash", False),
         ],
     )
     monkeypatch.setattr(
-        delegate_cli.list_views_cli, "_probe_host", lambda *args, **kwargs: hosts.pop(0),
+        list_views_cli, "_probe_host", lambda *args, **kwargs: hosts.pop(0),
     )
     monkeypatch.setattr(
         delegate_cli, "_finalize_target",
@@ -515,27 +539,29 @@ def test_run_delegates_execute_skips_delegate_of_saved_caller_roster(monkeypatch
     assert payload["executed"] == []
 
 
-def test_run_delegates_probes_passively_so_a_proven_current_roster_authorizes(monkeypatch):
+def test_run_delegates_probes_passively_so_a_proven_current_roster_authorizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The delegates snapshot reads rosters passively like `fleet`: only a
     passive reply carries the freshness proof, so a demand read would leave
     every caller `unknown` and nothing eligible."""
     hosts = _fleet_hosts({"projection": _CURRENT}, [])
     probes: list[list[str]] = []
 
-    def _probe(*args, **kwargs):
+    def _probe(*args: Any, **kwargs: Any) -> dict[str, Any]:
         probes.append(list(kwargs["extra_args"]))
         return hosts.pop(0)
 
-    monkeypatch.setattr(delegate_cli.cfg, "project_name", lambda: "agent-worktrees")
-    monkeypatch.setattr(delegate_cli.cfg, "load_config", lambda: _FLEET_CONFIG)
+    monkeypatch.setattr(cfg, "project_name", lambda: "agent-worktrees")
+    monkeypatch.setattr(cfg, "load_config", lambda: _FLEET_CONFIG)
     monkeypatch.setattr(
-        delegate_cli.list_views_cli, "_fleet_targets",
+        list_views_cli, "_fleet_targets",
         lambda config: [
             ("atlas-core", "wsl", "atlas-core-wsl", "bash", True),
             ("ember", "linux", "ember", "bash", False),
         ],
     )
-    monkeypatch.setattr(delegate_cli.list_views_cli, "_probe_host", _probe)
+    monkeypatch.setattr(list_views_cli, "_probe_host", _probe)
 
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -547,11 +573,11 @@ def test_run_delegates_probes_passively_so_a_proven_current_roster_authorizes(mo
     assert payload["eligible"][0]["delegate_finalizable_reason"] == "host-gone"
 
 
-def _stub_fleet(monkeypatch) -> None:
-    monkeypatch.setattr(delegate_cli.cfg, "project_name", lambda: "agent-worktrees")
-    monkeypatch.setattr(delegate_cli.cfg, "load_config", lambda: _FLEET_CONFIG)
+def _stub_fleet(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cfg, "project_name", lambda: "agent-worktrees")
+    monkeypatch.setattr(cfg, "load_config", lambda: _FLEET_CONFIG)
     monkeypatch.setattr(
-        delegate_cli.list_views_cli, "_fleet_targets",
+        list_views_cli, "_fleet_targets",
         lambda config: [
             ("atlas-core", "wsl", "atlas-core-wsl", "bash", True),
             ("ember", "linux", "ember", "bash", False),
@@ -559,11 +585,11 @@ def _stub_fleet(monkeypatch) -> None:
     )
 
 
-def _run_delegates_json(argv: list[str]) -> dict:
+def _run_delegates_json(argv: list[str]) -> dict[str, Any]:
     buf = io.StringIO()
     with redirect_stdout(buf):
         assert delegate_cli.run_delegates(argv) == 0
-    return json.loads(buf.getvalue())
+    return cast(dict[str, Any], json.loads(buf.getvalue()))
 
 
 @pytest.mark.parametrize("later_probe_s,state,finalizable", [
@@ -571,21 +597,21 @@ def _run_delegates_json(argv: list[str]) -> dict:
     (120.0, "unknown", False),
 ], ids=["prompt", "slow-later-host"])
 def test_slow_later_probe_expires_an_earlier_fresh_caller_roster(
-    monkeypatch, later_probe_s, state, finalizable,
-):
+    monkeypatch: pytest.MonkeyPatch, later_probe_s: float, state: str, finalizable: bool,
+) -> None:
     """A resident's ``refreshed_age_s`` is frozen when it answers; local time
     spent probing later hosts still counts against the caller roster's bound."""
     clock = [1000.0]
     timer = SimpleNamespace(monotonic=lambda: clock[0])
     monkeypatch.setattr(list_views_cli, "time", timer)
     monkeypatch.setattr(delegate_cli, "time", timer)
-    delegate_host = {"projection": _CURRENT, "worktrees": [_row(
+    delegate_host: dict[str, Any] = {"projection": _CURRENT, "worktrees": [_row(
         _DELEGATE_ID, machine="ember", platform="linux", status="active",
         caller_worktree=tracking.format_claim_ref("atlas-core", "example", _CALLER_ID),
     )]}
 
-    def _run(cmd, **_kwargs):
-        reply = {"worktrees": [], "projection": _CURRENT}
+    def _run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        reply: dict[str, Any] = {"worktrees": [], "projection": _CURRENT}
         if cmd[0] == "ssh":
             clock[0] += later_probe_s
             reply = delegate_host
@@ -601,7 +627,7 @@ def test_slow_later_probe_expires_an_earlier_fresh_caller_roster(
         }
         return SimpleNamespace(returncode=0, stdout=json.dumps(reply), stderr="")
 
-    monkeypatch.setattr(list_views_cli.subprocess, "run", _run)
+    monkeypatch.setattr(subprocess, "run", _run)
     _stub_fleet(monkeypatch)
     payload = _run_delegates_json(["--json"])
     (row,) = payload["eligible"] + payload["blocked"]
@@ -617,7 +643,9 @@ def test_slow_later_probe_expires_an_earlier_fresh_caller_roster(
         assert caller_host["availability"]["status"] == "stale"
 
 
-def test_execute_rechecks_caller_roster_freshness_before_each_finalize(monkeypatch):
+def test_execute_rechecks_caller_roster_freshness_before_each_finalize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A caller roster that authorized two delegates can outlive its bound
     while the first is finalized; the second is then left alone."""
     clock = [1000.0]
@@ -630,10 +658,10 @@ def test_execute_rechecks_caller_roster_freshness_before_each_finalize(monkeypat
     ))
     hosts[1]["projection"].update(roster_count=2, selected_count=2)
     _stub_fleet(monkeypatch)
-    monkeypatch.setattr(delegate_cli.list_views_cli, "_probe_host", lambda *a, **k: hosts.pop(0))
+    monkeypatch.setattr(list_views_cli, "_probe_host", lambda *a, **k: hosts.pop(0))
     finalized: list[str] = []
 
-    def _finalize(target, **_kwargs):
+    def _finalize(target: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         finalized.append(target["id"])
         clock[0] += 120.0
         return {"worktree_id": target["id"], "ok": True}
@@ -647,8 +675,10 @@ def test_execute_rechecks_caller_roster_freshness_before_each_finalize(monkeypat
     assert payload["errors"][0]["reason"] == "host-roster-advisory"
 
 
-def test_cmd_list_stream_emits_classified_rows_progressively(monkeypatch):
-    args = SimpleNamespace(
+def test_cmd_list_stream_emits_classified_rows_progressively(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = argparse.Namespace(
         mux_details=False,
         classify=True,
         profile_assignment_history=False,
@@ -658,11 +688,11 @@ def test_cmd_list_stream_emits_classified_rows_progressively(monkeypatch):
         _record("wt-b", machine="m1", platform="wsl", status="active"),
     ]
     monkeypatch.setattr(
-        list_cli.sessions,
+        sessions,
         "scan_sessions_fast",
         lambda records: sessions.SessionContext(),
     )
-    monkeypatch.setattr(list_cli.cfg, "load_config", lambda: SimpleNamespace(default_repo=SimpleNamespace()))
+    monkeypatch.setattr(cfg, "load_config", lambda: SimpleNamespace(default_repo=SimpleNamespace()))
     monkeypatch.setattr(list_cli, "_build_active_paths", lambda records, session_ctx: {})
     monkeypatch.setattr(list_cli, "_worktree_to_dict", lambda rec, **kwargs: {"id": rec.worktree_id})
     monkeypatch.setattr(
@@ -684,7 +714,7 @@ def test_cmd_list_stream_emits_classified_rows_progressively(monkeypatch):
     assert lines[3]["wt"]["id"] == "wt-a"
 
 
-def test_run_delegates_execute_finalizes_only_eligible(monkeypatch):
+def test_run_delegates_execute_finalizes_only_eligible(monkeypatch: pytest.MonkeyPatch) -> None:
     eligible = _row(
         "ember-linux-20260101-delegate",
         machine="ember",
@@ -722,16 +752,16 @@ def test_run_delegates_execute_finalizes_only_eligible(monkeypatch):
              list_views_cli.PROBE_STARTED_KEY: time.monotonic(), "worktrees": [eligible, blocked]},
         ],
     )
-    monkeypatch.setattr(delegate_cli.cfg, "project_name", lambda: "agent-worktrees")
-    monkeypatch.setattr(delegate_cli.cfg, "load_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(cfg, "project_name", lambda: "agent-worktrees")
+    monkeypatch.setattr(cfg, "load_config", lambda: SimpleNamespace())
     monkeypatch.setattr(
-        delegate_cli.list_views_cli,
+        list_views_cli,
         "_fleet_targets",
         lambda config: [("ember", "linux", "ember", "bash", False)],
     )
-    seen = []
+    seen: list[str] = []
 
-    def _fake_finalize(target, **kwargs):
+    def _fake_finalize(target: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         seen.append(target["id"])
         return {"worktree_id": target["id"], "ok": True, "success": True}
 
@@ -749,14 +779,14 @@ def test_run_delegates_execute_finalizes_only_eligible(monkeypatch):
     assert payload["changed"] == [{"worktree_id": "ember-linux-20260101-delegate", "ok": True, "success": True}]
 
 
-def test_finalize_target_parses_banner_noise(monkeypatch):
+def test_finalize_target_parses_banner_noise(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        delegate_cli.list_views_cli,
+        list_views_cli,
         "_local_project_argv",
         lambda project: [project],
     )
     monkeypatch.setattr(
-        delegate_cli.subprocess,
+        subprocess,
         "run",
         lambda *args, **kwargs: SimpleNamespace(
             returncode=0,
@@ -778,15 +808,17 @@ def test_finalize_target_parses_banner_noise(monkeypatch):
 
 
 @pytest.mark.parametrize("local", [True, False])
-def test_finalize_target_uses_shared_headless_flags_for_local_and_ssh(monkeypatch, local):
-    calls = []
-    monkeypatch.setattr(delegate_cli.list_views_cli, "_local_project_argv", lambda _: ["fixture"])
-    monkeypatch.setattr(
-        delegate_cli.subprocess, "run",
-        lambda argv, **kwargs: calls.append((argv, kwargs)) or SimpleNamespace(
-            returncode=0, stdout='{"success":true}', stderr="",
-        ),
-    )
+def test_finalize_target_uses_shared_headless_flags_for_local_and_ssh(
+    monkeypatch: pytest.MonkeyPatch, local: bool,
+) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(list_views_cli, "_local_project_argv", lambda _: ["fixture"])
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout='{"success":true}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
     result = delegate_cli._finalize_target(
         _row("wt", machine="host", platform="windows", status="active"),
         project="project", timeout=1,
@@ -794,5 +826,5 @@ def test_finalize_target_uses_shared_headless_flags_for_local_and_ssh(monkeypatc
         source_key=("host", "windows"),
     )
     assert result["ok"] is True
-    for name, value in delegate_cli.no_window_kwargs().items():
+    for name, value in no_window_kwargs().items():
         assert calls[0][1][name] == value

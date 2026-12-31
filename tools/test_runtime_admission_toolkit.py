@@ -42,7 +42,7 @@ from test_runtime_feed_configuration import environment
 from test_runtime_source_lock import plan
 from test_installer_wheel_acquisition import CERTIFICATE
 from test_installer_packaging_seed import engine as engine  # noqa: F401
-from test_installer_packaging_seed import selected_seed
+from test_installer_packaging_seed import TOOLING_FIXTURE_BYTES, selected_seed
 import installer_packaging_seed as seed
 from test_runtime_profile_bundle import inputs as inputs  # noqa: F401
 from test_runtime_profile_bundle import build as build_profile_bundle
@@ -71,6 +71,98 @@ def _toolkit(tmp_path: Path) -> Path:
         if path.suffix == ".sh":
             path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return toolkit
+
+
+@pytest.mark.parametrize("materialized", [False, True], ids=["packaged", "materialized"])
+def test_admission_imports_and_uses_retained_process_owner_in_each_toolkit(
+    tmp_path: Path, materialized: bool,
+) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    plugins = repo / "plugins"
+    declared = {
+        manifest.parent / "_runtime_admission"
+        for manifest in plugins.glob("*/payload-invocation.json")
+        if json.loads(manifest.read_text(encoding="utf-8")).get("runtimeAdmissionToolkit") is True
+    }
+    packaged = {manifest.parent for manifest in plugins.glob("*/_runtime_admission/toolkit.json")}
+    assert declared and declared == packaged
+
+    payload = tmp_path / "retained-source"
+    source = payload / "libs/agent-procutil"
+    package = source / "src/agent_procutil"
+    package.mkdir(parents=True)
+    (payload / "pyproject.toml").write_text(
+        '[project]\nname = "fixture"\n[tool.uv.sources]\n'
+        'agent-procutil = {path = "libs/agent-procutil"}\n',
+        encoding="utf-8",
+    )
+    (source / "pyproject.toml").write_text('[project]\nname = "agent-procutil"\n', encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    script = """
+import sys
+import time
+from pathlib import Path
+
+scripts, toolkit, payload = (Path(value).resolve() for value in sys.argv[1:])
+sys.path.insert(0, str(scripts))
+import runtime_install_admission as admission
+sys.path.insert(0, str(toolkit.parent))
+admission._activate()
+import installer_engine
+import runtime_source_authentication
+
+assert Path(installer_engine.__file__).is_relative_to(toolkit)
+assert Path(runtime_source_authentication.__file__).is_relative_to(toolkit)
+
+class StopBeforeAcquisition(Exception):
+    pass
+
+def refuse_acquisition(**kwargs):
+    raise StopBeforeAcquisition
+
+runtime_source_authentication.retain_installation_origin = refuse_acquisition
+try:
+    admission.run(
+        installation={}, uv=payload / "uv", base_python=Path(sys.executable),
+        deadline=time.monotonic() + 10,
+        seed_limits=None, acquisition_limits=None, wheel_limits=None,
+        max_subject_bytes=1024, max_lock_bytes=1024, max_snapshot_bytes=1024,
+        wait_timeout=10, child_timeout=10,
+    )
+except StopBeforeAcquisition:
+    pass
+else:
+    raise AssertionError("Admission must reach the invocation's acquisition owner")
+
+prior_owner = sys.modules.get("agent_procutil")
+owner = admission._frozen_process_owner(installer_engine, payload)
+assert Path(owner.__file__).resolve() == payload / "libs/agent-procutil/src/agent_procutil/__init__.py"
+assert owner is not prior_owner and sys.modules.get("agent_procutil") is prior_owner
+"""
+    scripts = plugins / "agent-worktrees/scripts"
+    for toolkit in sorted(packaged):
+        if materialized:
+            toolkit = _toolkit(tmp_path / toolkit.parent.parent.name)
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", script, str(scripts), str(toolkit), str(payload)],
+            cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+        )
+        assert result.returncode == 0, f"{toolkit}: {result.stdout}{result.stderr}"
+
+
+def _origin_fixture_environment(profile: Path, manager: Path, tmp_path: Path) -> dict[str, str]:
+    scratch = tmp_path / "process-tmp"
+    scratch.mkdir()
+    return {
+        **{
+            key: value for key, value in os.environ.items()
+            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC"}
+        },
+        "HOME": str(profile), "USERPROFILE": str(profile),
+        "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
+        "WORKTREE_MANAGER_ROOT": str(manager),
+    }
 
 
 def test_copied_toolkit_validates_actual_bundle_and_sources_without_publishers(tmp_path: Path) -> None:
@@ -441,6 +533,9 @@ root = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root.parent))
 import _runtime_admission
 _runtime_admission.activate()
+import installation_context
+# Match the parent adopter's synthetic platform observation in this interpreter.
+installation_context._is_wsl_guest = lambda: False
 class RejectSemanticTooling(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] in {
@@ -470,7 +565,8 @@ print("copied-stdlib-origin-acquisition-ok")
     result = subprocess.run(
         [sys.executable, "-I", "-S", "-B", "-c", script, str(toolkit),
          json.dumps(adopter[1], default=str), configured_source[2]],
-        cwd=tmp_path, capture_output=True, text=True, timeout=90,
+        cwd=tmp_path, env=_origin_fixture_environment(adopter[1]["os_profile"], configured_source[0], tmp_path),
+        capture_output=True, text=True, timeout=90,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -490,6 +586,8 @@ root = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root.parent))
 import _runtime_admission
 _runtime_admission.activate()
+import installation_context
+installation_context._is_wsl_guest = lambda: False
 class RejectAmbientSemantics(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] in {
@@ -522,7 +620,7 @@ with retain_installation_origin(installation=installation, deadline=deadline) as
         with bootstrap.retain_origin_tooling(
             origin, installation=installation, uv=pathlib.Path(shutil.which("uv")),
             python=pathlib.Path(sys.executable), env=environment, deadline=deadline,
-            limits=SeedLimits(16_384, 32 << 20, 1 << 20),
+            limits=SeedLimits(16_384, 32 << 20, int(sys.argv[5])),
             acquisition_limits=AcquisitionLimits(
                 max_packages=1, max_requests=10, max_redirects=3, max_candidates_per_project=10,
                 max_index_bytes=16_384, max_total_metadata_bytes=32_768,
@@ -541,6 +639,8 @@ import importlib.metadata, json, pathlib, sys
 sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
 import _runtime_admission
 _runtime_admission.activate()
+import installation_context
+installation_context._is_wsl_guest = lambda: False
 assert {d.metadata["Name"] for d in importlib.metadata.distributions()} == {"packaging"}
 from runtime_profile import ProfileError, validate_profile
 from runtime_source_authentication import borrow_installation_origin, runtime_source
@@ -619,8 +719,10 @@ print("copied-stdlib-origin-tooling-ok")
     result = subprocess.run(
         [sys.executable, "-I", "-S", "-B", "-c", script, str(toolkit),
          json.dumps(adopter[1], default=str), json.dumps(env),
-         str(Path(__file__).resolve().parents[1] / "plugins" / "agent-worktrees" / "scripts")],
-        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+         str(Path(__file__).resolve().parents[1] / "plugins" / "agent-worktrees" / "scripts"),
+         str(TOOLING_FIXTURE_BYTES)],
+        cwd=tmp_path, env=_origin_fixture_environment(adopter[1]["os_profile"], configured_source[0], tmp_path),
+        capture_output=True, text=True, timeout=120,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stdout + result.stderr

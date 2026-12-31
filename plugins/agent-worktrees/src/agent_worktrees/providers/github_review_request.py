@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from typing import Any
 
 from ..pr_contract import ReviewNudgeResult
 from ..pr_reviewer_request import outcome
@@ -10,7 +11,7 @@ from .base import ProviderError
 from .pr_source import pull_payload
 
 
-def _response(text: str) -> tuple[int, dict]:
+def _response(text: str) -> tuple[int, dict[str, Any]]:
     headers, separator, body = text.replace("\r\n", "\n").partition("\n\n")
     lines = headers.splitlines()
     match = re.fullmatch(r"HTTP/\S+ ([1-5][0-9]{2})(?: .*)?", lines[0]) if lines else None
@@ -21,7 +22,7 @@ def _response(text: str) -> tuple[int, dict]:
     return status, pull_payload(body) if 200 <= status < 300 else {}
 
 
-def _identity(data: dict, repo: str, number: int) -> bool:
+def _identity(data: dict[str, Any], repo: str, number: int) -> bool:
     base = data.get("base")
     repository = base.get("repo") if isinstance(base, dict) else None
     name = repository.get("full_name") if isinstance(repository, dict) else None
@@ -31,9 +32,15 @@ def _identity(data: dict, repo: str, number: int) -> bool:
     )
 
 
-def request(provider, repo, number, bot_login, *, api_base="", token=None, run,
-            explicit: bool = False) -> tuple[ReviewNudgeResult, str]:
+def request(
+    provider: Any, repo: str, number: int, bot_login: str, *,
+    api_base: str = "", token: str | None = None, run: Any,
+    explicit: bool = False,
+) -> tuple[ReviewNudgeResult, str]:
     """Retain the tracked transport contract; explicit callers inspect HTTP evidence."""
+    from .shadow_only import enforce_mutation_allowed
+
+    enforce_mutation_allowed("request_review", provider=provider.name)
     host = provider.authority_endpoint(api_base)
     argv = [
         "gh", "api", "--hostname", host, "-X", "POST",
@@ -71,8 +78,17 @@ def request(provider, repo, number, bot_login, *, api_base="", token=None, run,
     ), "accepted"
 
 
-def target(provider, repo, number, *, reviewer="", api_base="", token=None, run):
+def target(
+    provider: Any, repo: str, number: int, *,
+    reviewer: str = "", api_base: str = "", token: str | None = None, run: Any,
+) -> dict[str, Any]:
     """Preflight one explicit active non-draft target, then make one request."""
+    from .shadow_only import ShadowOnlyMutationBlockedError, enforce_mutation_allowed
+
+    try:
+        enforce_mutation_allowed("request_review", provider=provider.name)
+    except ShadowOnlyMutationBlockedError as exc:
+        return outcome(repo, number, provider=provider.name, error=str(exc))
     bot = provider.reviewer_login(reviewer)
     if not bot:
         return outcome(repo, number, provider=provider.name, status="no-op",

@@ -11,9 +11,10 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
 
@@ -25,17 +26,30 @@ from .config import (
     has_live_local_coordinator,
     load_config,
     requires_token_bind,
-    resolve_control_token,
     routing_dir,
     run_dir,
 )
+from .control_authority import ControlAuthority, as_control_authority
 from .coordinator import create_app
+from .coordinator_writer_stores import require_ordinary_side_stores
+from .epoch_task_queue import EpochTaskQueue
 from .queue import TaskQueue
+from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, require_unenrolled_queue
 from .registrar_discovery import RegistrarSources
 from .rendezvous import clear_endpoint, write_endpoint
 from .single_instance import SingleInstance
 
+if TYPE_CHECKING:
+    from .native_coordinator_start import ActivatedCoordinatorSocket, NativeCoordinatorStart
+
 log = logging.getLogger("agent-dispatch.server")
+
+def _uvicorn_access_log_enabled() -> bool:
+    """Keep uvicorn per-request access logs opt-in so loopback polls don't bloat logs."""
+    return os.environ.get("AGENT_DISPATCH_ACCESS_LOG", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
 
 # Set once this coordinator process has logged a START lifecycle record, so the
 # shutdown path emits a matching STOP even after a cutover demotes us. One
@@ -46,6 +60,7 @@ _lifecycle_started = False
 # make a passive/demoted process seize them.
 _wake_route_owned = False
 _pending_discovery: Config | None = None
+_local_control_server: Any | None = None
 # Throttle for the missing-active self-heal probe below: this check runs on
 # every wake-drain poll (as often as every 0.25s while idle), but the probe it
 # triggers does a real socket connect, so it is rate-limited independently of
@@ -90,11 +105,34 @@ def check_bind_safety(cfg: Config) -> None:
         )
 
 
+def _default_config() -> Config:
+    """Environment config whose control authority resolves on demand.
+
+    Never fetches the control token at startup: a credential store that is
+    briefly unavailable must not crash or degrade the coordinator.
+    """
+    return replace(load_config(), control_token=ControlAuthority.from_env())
+
+
 def build_app(
-    cfg: Config | None = None, *, replay_consumer_factory: Callable[..., Any] | None = None,
+    cfg: Config | None = None,
+    *,
+    replay_consumer_factory: Callable[..., Any] | None = None,
+    local_control_ipc: bool = False,
+    writer_epoch: QueueWriterEpoch | None = None,
+    native: ActivatedCoordinatorSocket | None = None,
 ) -> FastAPI:
-    """Construct the coordinator; only a trusted embedding selects replay."""
-    cfg = cfg or replace(load_config(), control_token=resolve_control_token())
+    """Construct the coordinator; only a trusted embedding selects replay or an epoch."""
+    cfg = cfg or _default_config()
+    database = Path(cfg.db_path).expanduser()
+    if native is not None and writer_epoch is not native.writer_epoch:
+        raise WriterEpochRefused("native coordinator requires its admitted writer epoch")
+    if native is None:
+        require_ordinary_side_stores(database)
+    if writer_epoch is None:
+        require_unenrolled_queue(database)
+    elif writer_epoch.database != database.absolute():
+        raise WriterEpochRefused("coordinator database does not match the selected writer epoch")
     from .assignment_admission import configured_writer
 
     ordinary_local = cfg.relationship_admission == "local-ordinary"
@@ -116,11 +154,15 @@ def build_app(
     if telemetry_policy is LEGACY:
         if not telemetry.load_sink_from_config():
             telemetry.load_sink_from_env()
-    Path(cfg.db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-    queue = TaskQueue(
-        Path(cfg.db_path).expanduser(), worker_admission=require_worker_admission,
-        relationship_writer=relationship_writer,
-        relationship_authority=cfg.relationship_authority,
+    queue_factory: Callable[..., TaskQueue]
+    if writer_epoch is None:
+        database.parent.mkdir(parents=True, exist_ok=True)
+        queue_factory = partial(TaskQueue, database)
+    else:
+        queue_factory = partial(EpochTaskQueue, writer_epoch)
+    queue = queue_factory(
+        worker_admission=require_worker_admission, relationship_writer=relationship_writer,
+        relationship_authority=cfg.relationship_authority, reuse_connections=True,
     )
     if ordinary_local:
         from .assignment_local_ordinary import LocalOrdinaryRelationshipWriter
@@ -138,12 +180,18 @@ def build_app(
         orphan_grace=cfg.orphan_grace, wake_interval=0.25,
         handoff_fallback_enabled=cfg.handoff_fallback_enabled,
         handoff_fallback_grace=cfg.handoff_fallback_grace,
-        wake_is_active=_owns_active_route,
+        wake_is_active=_owns_active_route if native is None else native.owns_route,
         replay_consumer_factory=replay_consumer_factory,
         cohort_sources=RegistrarSources(),
         pool_publication_enabled=cfg.pool_publication_enabled,
-        periodic_relevance_interval=60.0 if cfg.control_token else 0.0,
+        periodic_relevance_interval=(
+            60.0
+            if (as_control_authority(cfg.control_token).configured or local_control_ipc)
+            else 0.0
+        ),
         consumer_telemetry=telemetry_policy,
+        local_control_ipc=local_control_ipc,
+        native_writers=None if native is None else native.writer_stores,
     )
     from .source_start import behavior_identity, config_identity
 
@@ -238,6 +286,11 @@ def advertise_endpoint(cfg: Config) -> Path | None:
     Best-effort -- a write failure only degrades discovery, never the server.
     Returns the file path or ``None``.
     """
+    if _local_control_server is not None:
+        try:
+            _local_control_server.advertise()
+        except Exception as exc:
+            log.warning("could not advertise local control endpoint (%s)", exc)
     try:
         return write_endpoint(run_dir(), "tcp", f"{cfg.host}:{cfg.port}")
     except OSError as exc:
@@ -245,7 +298,17 @@ def advertise_endpoint(cfg: Config) -> Path | None:
         return None
 
 
-def _publish_routing(cfg: Config, bound_port: int, *, passive: bool = False) -> None:
+class CoordinatorDeselectedError(RuntimeError):
+    """Raised when current-version no longer selects this coordinator generation."""
+
+
+def _publish_routing(
+    cfg: Config,
+    bound_port: int,
+    *,
+    passive: bool = False,
+    advertise_fn: Callable[[], Any] | None = None,
+) -> None:
     """Publish this coordinator into the shared zdd routing table (best-effort).
 
     A passive cutover instance must NOT seize the active route until the
@@ -253,33 +316,68 @@ def _publish_routing(cfg: Config, bound_port: int, *, passive: bool = False) -> 
     """
     if passive:
         return
+    from .install_paths import install_dir
+    from .publication_lease import ordinary_selection_matches, publication_lease_for
+
+    install_root = install_dir()
     try:
-        from zdd import routing
-
+        lease_ctx = publication_lease_for(install_root)
+        lease_ctx.__enter__()
+    except CoordinatorDeselectedError:
+        raise
+    except Exception as exc:
+        raise CoordinatorDeselectedError(
+            f"coordinator publication lease unavailable ({type(exc).__name__}): {exc}"
+        ) from exc
+    published = False
+    try:
         try:
-            # Dead-port watchdog: retire any advertised-but-dead endpoint a prior
-            # crashed coordinator/cutover left before we announce ourselves.
-            svc = "agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
-            routing.reap_stale_active(routing_dir(), service=svc)
-        except Exception:
-            log.debug("startup dead-port sweep skipped", exc_info=True)
+            matched, effective = ordinary_selection_matches(install_root, __version__)
+        except CoordinatorDeselectedError:
+            raise
+        except Exception as exc:
+            raise CoordinatorDeselectedError(
+                f"coordinator selection check failed ({type(exc).__name__}): {exc}"
+            ) from exc
+        if not matched:
+            raise CoordinatorDeselectedError(
+                f"coordinator version {__version__!r} is no longer selected "
+                f"(selected={effective!r}); aborting startup"
+            )
+        if advertise_fn is not None:
+            advertise_fn()
+        try:
+            from zdd import routing
 
-        routing.publish_active(
-            routing_dir(),
-            # Normalize a bracketed IPv6 wildcard ("[::]") to zdd routing's
-            # own canonical form ("::") before publishing: zdd.routing
-            # .Endpoint.client_host only special-cases the unbracketed form,
-            # so a bracketed bind would otherwise round-trip through the
-            # routing table unnormalized and produce an unroutable
-            # "http://[::]:<port>" client URL, misclassifying a healthy
-            # wildcard-bound coordinator as dead (review follow-up on
-            # ThomasMichon/copilot-extensions#3066).
-            bind="::" if cfg.host == "[::]" else cfg.host,
-            port=bound_port,
-            pid=os.getpid(),
-            version=__version__,
-            demote_existing=True,
-        )
+            try:
+                # Dead-port watchdog: retire any advertised-but-dead endpoint a prior
+                # crashed coordinator/cutover left before we announce ourselves.
+                svc = "agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
+                routing.reap_stale_active(routing_dir(), service=svc)
+            except Exception:
+                log.debug("startup dead-port sweep skipped", exc_info=True)
+            routing.publish_active(
+                routing_dir(),
+                # Normalize a bracketed IPv6 wildcard ("[::]") to zdd routing's
+                # own canonical form ("::") before publishing: zdd.routing
+                # .Endpoint.client_host only special-cases the unbracketed form,
+                # so a bracketed bind would otherwise round-trip through the
+                # routing table unnormalized and produce an unroutable
+                # "http://[::]:<port>" client URL, misclassifying a healthy
+                # wildcard-bound coordinator as dead (review follow-up on
+                # ThomasMichon/copilot-extensions#3066).
+                bind="::" if cfg.host == "[::]" else cfg.host,
+                port=bound_port,
+                pid=os.getpid(),
+                version=__version__,
+                demote_existing=True,
+            )
+            published = True
+        except Exception as exc:
+            log.warning("could not publish zdd routing table (%s); discovery degraded", exc)
+    finally:
+        lease_ctx.__exit__(None, None, None)
+    if published:
         try:
             from zdd import lifecycle
 
@@ -297,8 +395,6 @@ def _publish_routing(cfg: Config, bound_port: int, *, passive: bool = False) -> 
                 _lifecycle_started = True
         except Exception:
             log.debug("start lifecycle record skipped", exc_info=True)
-    except Exception as exc:
-        log.warning("could not publish zdd routing table (%s); discovery degraded", exc)
 
 
 def _clear_routing() -> None:
@@ -332,18 +428,30 @@ def _clear_routing() -> None:
         log.debug("zdd routing clear-on-shutdown skipped", exc_info=True)
 
 
-class _Serve(Protocol):
-    def __call__(
-        self, cfg: Config | None = None, *, passive: bool = False, force: bool = False,
-    ) -> None: ...
-
-
-if TYPE_CHECKING:
-    daemon_entrypoint = cast(Callable[..., Callable[[_Serve], _Serve]], daemon_entrypoint)
-
-
 @daemon_entrypoint("agent-dispatch-coordinator", source=__file__, purpose="production")
-def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = False) -> None:
+def serve(
+    cfg: Config | None = None, *, passive: bool = False, force: bool = False,
+    native_start: NativeCoordinatorStart | None = None,
+) -> None:
+    """Run ordinary startup, or an explicitly admitted native invocation."""
+    if native_start is None:
+        _serve(cfg, passive=passive, force=force)
+        return
+    from zdd.native_passive_unit import NativePreparationError
+
+    from .config import federation_enabled
+    from .native_coordinator_start import NativeCoordinatorStart
+
+    if type(native_start) is not NativeCoordinatorStart or cfg is None or passive or force or federation_enabled():
+        raise NativePreparationError("native coordinator cannot use ordinary startup or unmanaged federation")
+    with native_start.socket_after_activation(cfg) as native:
+        _serve(cfg, native=native)
+
+
+def _serve(
+    cfg: Config | None, *, passive: bool = False, force: bool = False,
+    native: ActivatedCoordinatorSocket | None = None,
+) -> None:
     """Bind and serve the coordinator (blocking).
 
     Stage C: the coordinator binds an **OS-assigned** ephemeral port
@@ -369,6 +477,10 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
     """
     import uvicorn
 
+    from .logging_setup import configure_coordinator_logging
+
+    configure_coordinator_logging()
+
     # A long-lived daemon must never hold the Copilot plugin payload dir as its
     # CWD (on Windows that locks it against `copilot plugin update`, os error 32).
     # It is lazy-started from a session-start hook and inherits that session's CWD,
@@ -376,9 +488,9 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
     from . import procutil
     procutil.relocate_off_payload()
 
-    cfg = cfg or replace(load_config(), control_token=resolve_control_token())
+    cfg = cfg or _default_config()
     start_lock: SingleInstance | None = None
-    if not passive:
+    if not passive and native is None:
         # Keyed by routing_dir() -- the directory the actual raced-over
         # resource (the zdd routing table) lives in -- not run_dir(), which
         # has an independent AGENT_DISPATCH_* override and so would not
@@ -425,8 +537,10 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                     "refusing to seize its active route non-passively"
                 )
     try:
-        sock = None
+        app = None
+        sock = None if native is None else native.socket
         fed_runner = None
+        route_published = False
         try:
             check_bind_safety(cfg)
         except UnsafeBindError as exc:
@@ -439,33 +553,69 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                 "Docker bridge subnets only)",
                 cfg.host,
             )
-        app = build_app(cfg)
+        from .local_control_ipc import LocalControlServer, local_control_ipc_supported
+
+        global _local_control_server
+        _local_control_server = None
+        if local_control_ipc_supported():
+            try:
+                _local_control_server = LocalControlServer(
+                    None, run_directory=run_dir(), version=__version__,
+                )
+            except Exception as exc:
+                log.warning("could not start OS-authenticated local control IPC (%s)", exc)
+                _local_control_server = None
+        if native is None:
+            app = build_app(cfg, local_control_ipc=_local_control_server is not None)
+        else:
+            with native.writer_stores.checkout(native.database_identities):
+                if not native.owns_route():
+                    raise WriterEpochRefused("native coordinator route changed before application startup")
+                app = build_app(
+                    cfg, local_control_ipc=_local_control_server is not None,
+                    writer_epoch=native.writer_epoch, native=native,
+                )
+        if _local_control_server is not None:
+            _local_control_server.set_app(app)
         # Stage C: pre-bind the listening socket ourselves so we can capture the
         # OS-assigned port and advertise the *actual* endpoint before serving. Passing
         # the already-bound socket to uvicorn avoids a fixed-port reservation entirely.
-        sock = _bind_listen_socket(cfg.host, _server_bind_port())
+        if sock is None:
+            sock = _bind_listen_socket(cfg.host, _server_bind_port())
         bound_port = sock.getsockname()[1]
         global _wake_route_owned, _pending_discovery
-        _wake_route_owned = not passive
+        _wake_route_owned = False
         _pending_discovery = replace(cfg, port=bound_port) if passive else None
-        # Advertise the bound endpoint for discovery (see the endpoint-rendezvous lib
-        # and docs/patterns/local-endpoint-discovery.md). Additive: discovery-capable
-        # clients resolve this dynamic port from the rendezvous file.
-        if not passive:
-            advertise_endpoint(replace(cfg, port=bound_port))
-        # Publish the zdd routing table (skipped while passive) so clients follow this
-        # generation across a graceful cutover (docs/patterns/graceful-daemon-cutover.md).
-        _publish_routing(cfg, bound_port, passive=passive)
+        # Publish the zdd routing table and discovery endpoint inside the
+        # selection-checked publication lease (skipped while passive) so a
+        # deselected generation aborts before advertising or serving.
+        if native is None:
+            _publish_routing(
+                cfg,
+                bound_port,
+                passive=passive,
+                advertise_fn=None if passive else lambda: advertise_endpoint(replace(cfg, port=bound_port)),
+            )
+            route_published = not passive
+            _wake_route_owned = not passive
         # Record the *actually-running* version so the launch-path reconciler can tell
         # a lagging live coordinator from an up-to-date on-disk manifest (dotfiles
         # #533). Best-effort; a dead-pid/missing file is treated as absent by readers.
         from .runtime_version import write_running_version
 
-        if not passive:
+        if not passive and native is None:
             write_running_version()
-        fed_runner = _maybe_start_federation(drain_gate=app.state.drain_gate)
+        if native is None:
+            fed_runner = _maybe_start_federation(drain_gate=app.state.drain_gate)
         app.state.federation_runner = fed_runner
-        server = uvicorn.Server(uvicorn.Config(app, log_level="info"))
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                log_level="info",
+                log_config=None,
+                access_log=_uvicorn_access_log_enabled(),
+            )
+        )
         # /shutdown requests clean exit through the live server.
         app.state.uvicorn_server = server
         if start_lock is not None:
@@ -548,8 +698,16 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                     _settle_federation(fed_runner, interrupted=sys.exc_info()[1])
             finally:
                 _pending_discovery = None
-                _clear_routing()
-                clear_endpoint(run_dir(), owner_pid=os.getpid())
+                if _local_control_server is not None:
+                    try:
+                        _local_control_server.close()
+                    finally:
+                        _local_control_server = None
+                if native is None and (route_published or _wake_route_owned or passive):
+                    _clear_routing()
+                    clear_endpoint(run_dir(), owner_pid=os.getpid())
+                if app is not None and hasattr(app.state, "queue"):
+                    app.state.queue.close()
                 if sock is not None:
                     sock.close()
 

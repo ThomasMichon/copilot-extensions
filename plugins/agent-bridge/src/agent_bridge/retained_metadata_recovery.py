@@ -79,8 +79,12 @@ def _inputs(row: dict[str, Any]) -> tuple[SpawnTarget, str | None, dict[str, Any
                        for key, value in request_env.items())
             ):
                 raise ValueError("incomplete provider override provenance")
+            from . import __version__ as _bridge_version
+            from .provider_refresh_diagnostics import BRIDGE_VERSION_KEY
+
             previous.update(
                 env=dict(request_env), copilot_args=list(request_args),
+                **({BRIDGE_VERSION_KEY: _bridge_version} if BRIDGE_VERSION_KEY not in previous else {}),
                 **({"mcp_servers": options.get("mcp_servers")} if privileged else {}),
             )
         target = replace(

@@ -75,6 +75,7 @@ def all_reviews(
             "GET",
             owner._api(api_base, f"/repos/{repo}/pulls/{number}/reviews?limit={page_size}&page={page}"),
             token,
+            raise_on_transport_error=True,
         )
         status, body = response
         if status != 200:
@@ -82,6 +83,7 @@ def all_reviews(
             raise ProviderError(
                 f"Gitea reviews lookup failed (HTTP {status}) on page {page} for {repo}#{number}",
                 transient=_is_transient(status),
+                error_kind="transport_failure" if status == 0 else "",
             )
         count = response.total_count if isinstance(response, CountedResponse) else None
         if page == 1:
@@ -98,8 +100,10 @@ def all_reviews(
                     raise ValueError("overlapping review pages")
                 seen.add(review.id)
                 reviews.append(review)
-        except (ValueError, TypeError):
-            raise ProviderError(f"Gitea returned malformed reviews on page {page}") from None
+        except (ValueError, TypeError, RecursionError):
+            raise ProviderError(
+                f"Gitea returned malformed reviews on page {page}", error_kind="response_parse_failure",
+            ) from None
         if total is not None:
             if len(seen) > total:
                 raise ProviderError("Gitea review count contradicts acquired rows", transient=True)

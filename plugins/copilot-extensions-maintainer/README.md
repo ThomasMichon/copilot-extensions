@@ -57,11 +57,12 @@ behavior. It never publishes the proposed command.
 ## What's in this plugin
 
 `skills/` contains the canonical source-work procedures. `agents/` contains the
-bounded reviewer and clean-room judge. `instructions/` and
-`instruction-projections.json` declare maintenance guidance.
+bounded reviewer and clean-room judge. `rules/`
+contains the always-applied maintenance guidance rules, loaded with the plugin.
 `references/` contains contribution, review and sanitization detail.
-`scripts/`, `hooks.json` and `tests/` own the scoped publication guard and its
-transport contracts. Skill files are the authoritative procedures.
+`extensions/` owns the in-process `preToolUse` publication guard (`extension.mjs`
+and `mention-guard.mjs`), while `scripts/` and `tests/` retain the reference
+implementation and parity tests. Skill files are the authoritative procedures.
 
 ## Troubleshooting, contributing & issues
 

@@ -9,7 +9,7 @@
 - **Branch(es):** reviewed proposal, then separate implementation against `dev`
 - **Created:** 2026-11-18
 - **Status:** Draft
-- **Vision:** [fresh default upstream installation](../../../visions/installer/README.md#fresh-default-upstream-installation)
+- **Vision:** [fresh default upstream installation](../../../visions/installer/README.md#repository-selected-suite-source)
 - **Umbrella issue:** #10377, bounded controller source-selection slice only
 
 ## Guiding Intent

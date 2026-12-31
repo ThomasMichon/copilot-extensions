@@ -10,6 +10,33 @@ Do not maintain a second independently evolving registrar schema.
 
 ## Coordinator environment (not portable authority)
 
+On Windows, `print-endpoint` and unqualified clients of a standalone application
+use its selected generation's `active.json`. The process birth and the Windows
+TCP listener owner must agree. An unanswered ownership question is not a reason
+to try port 9847, adopt the legacy queue, or start a second coordinator.
+If discovery reports a stale or conflicting owner after reboot, check the
+footprint selector and the root named by the Windows startup registration.
+Use `--url` only for an independently verified, explicitly chosen endpoint.
+Discovery does not change receipts, registrations, or the running coordinator.
+
+When `AGENT_DISPATCH_HOST` is unset, Windows startup and deployment bind to
+loopback for mirrored WSL networking, or the specific WSL adapter address for
+NAT. An explicit host still takes precedence. Source installation can replace
+a coordinator left on loopback by an earlier release if its process and other
+configuration match; it verifies the new coordinator at the resolved address.
+Adapter discovery uses Windows IP Helper, not a PowerShell command. If the
+lookup fails or times out, startup reports that failure rather than selecting
+an unrelated interface.
+Automatic detection verifies that the adapter's interface GUID belongs to
+one of [WSL's default NAT switches](https://github.com/microsoft/WSL/blob/0629695b0169b6148a5c7213688db8305aadbc83/src/windows/common/WslCoreNetworkingSupport.h#L159-L160).
+The check uses the read-only Hyper-V switch and port registry without elevation.
+A matching adapter name and Hyper-V description alone are not sufficient.
+A handoff measures the adapter table's age from the IP Helper read, not from
+the end of switch verification.
+For a custom alias, a non-default WSL NAT switch, or unavailable switch
+metadata, verify the adapter's IPv4 address independently and set
+`AGENT_DISPATCH_HOST` explicitly.
+
 Optional command telemetry uses the exact local `consumer-telemetry.json`
 [admission policy](consumer-telemetry-command.md), not a new environment command
 override. Each approved root supplies the shared `.agent-telemetry` declaration.
@@ -17,10 +44,11 @@ Its absence preserves the existing `telemetry.json` factory/spool configuration.
 
 | Variables (`AGENT_DISPATCH_` prefix) | Type / default |
 |---|---|
-| `HOST`, `PORT` | String/integer; `127.0.0.1` / 9847 |
+| `HOST`, `PORT` | String/integer; Windows bind as described above, otherwise `127.0.0.1` / 9847 |
 | `DB` | Path; installation-owned `tasks.db` |
-| `TOKEN`, `CONTROL_TOKEN` | Secret string; absent; never source portable YAML |
-| `CONTROL_TOKEN_COMMAND`, `SHARED_TOKEN_COMMAND`, `SHARED_CONTROL_TOKEN_COMMAND` | On-demand credential command; never fetched by unrelated configuration reads |
+| `TOKEN`, `CONTROL_TOKEN` | Secret string; absent; debug/test-hook override only (never propagated across processes or sourced from portable YAML). Local same-user control authenticates automatically over OS-authenticated local IPC (Linux `AF_UNIX` + `SO_PEERCRED`; Windows owner-DACL Named Pipe + SID check). Remote/TCP boundaries use `--control-token-file`, `--control-token-stdin`, or `--control-token-vault-ref` |
+| `CONTROL_TOKEN_COMMAND`, `SHARED_TOKEN_COMMAND`, `SHARED_CONTROL_TOKEN_COMMAND` | Legacy debug/test-hook credential command override only (never propagated from supervisor to emitters or child processes; prefer OS-authenticated local IPC for local control and `--control-token-file` / `--control-token-stdin` / `--control-token-vault-ref` for remote/TCP boundaries). When explicitly configured on a coordinator, resolves on first use in a background fetch with bounded backoff and retryable `503` while unavailable |
+| `TOKEN_CACHE_TTL` | Number; 300 seconds; `0` re-runs the command on every use. Client-side reuse of a successful `*_TOKEN_COMMAND` / `PRODUCER_CAPABILITY_COMMAND` result, in process memory only; failures are never cached, and a coordinator `401`/`403` evicts the credentials the rejected request carried |
 | `GC_INTERVAL` | Number; 60 seconds; 0 disables; canonical name |
 | `SWEEP_INTERVAL` | Deprecated alias; used only when `GC_INTERVAL` absent/empty |
 | `ORPHAN_GRACE` | Number; 86400 seconds |
@@ -39,6 +67,56 @@ Its absence preserves the existing `telemetry.json` factory/spool configuration.
 Explicit CLI/environment selection remains outside composition. No config read
 starts the coordinator, fetches a token, activates producer scope or grants
 network bind permission. Wildcard bind still requires token admission.
+
+### Windows coordinator control credential from Vault
+
+Use the [Windows Vault command example](examples/windows-vault-control.env.example)
+in the selected coordinator installation's `service.env`. It invokes the
+installer-owned, per-user `agent-vault.ps1` launcher through an absolute
+Windows PowerShell executable. This keeps the command independent of the
+coordinator's `PATH` and lets Vault select its installed runtime on each
+invocation. Do not copy a resolved `versions/<slot>/.../python.exe` path into
+service configuration: a later Vault update can retire that slot while
+ordinary Dispatch reads continue to succeed.
+
+`-ExecutionPolicy RemoteSigned` is scoped to the helper's PowerShell process
+and lets it load the locally generated launcher without changing machine or
+user settings. It does not override Group Policy; stop if the selected
+service user's effective policy refuses the launcher.
+
+1. As the native coordinator's service user, verify that the two executable
+   paths in the example resolve to the intended Windows PowerShell executable
+   and installed Vault launcher. Run the same launcher prefix with
+   `invocation-contract --json` in place of `get ...` and require
+   `credential-read-require-running-v1`. This checks the selected CLI, not a
+   credential or the service's running configuration.
+2. In an approved configuration change, replace the one control-command
+   assignment with the example, substituting the existing approved full Vault
+   entry path. Keep the quotes around each path or operand, not around the
+   whole command. The command is split into arguments, not evaluated as a
+   shell expression; use the forward slashes shown to preserve Windows paths
+   through that parser. Keep `--require-running` and omit `--prompt` so the
+   read does not start a Vault service or ask to unlock it. Do not print the
+   output of `get`, persist its value in `service.env`, or substitute a worker
+   or data bearer for control authority. A direct `CONTROL_TOKEN` still takes
+   precedence if explicitly configured.
+3. A running coordinator captures the command at process initialization. Its
+   backoff can recover a temporary failure of that **same** command, but
+   editing `service.env` does not reload the command into the incumbent.
+   There is no supported same-process adoption for changing it. Stage the
+   edit and activate it only with the installation owner's approved
+   coordinator lifecycle operation. A guarded generation replacement is a
+   cutover, not a no-restart reload. A reconciliation that reports `reused`
+   leaves the incumbent's command in place. Keep the prior configuration
+   under the same access controls and confirm that the intended generation is
+   serving before treating the edit as applied.
+4. From an independently authorized control client for that same coordinator,
+   run `agent-dispatch control-readiness`. Require `ready: true` and
+   `authorized: true` before retrying any protected operation. A cold helper
+   fetch can briefly return a retryable `server_control_unavailable`; use
+   readiness and the owner diagnostics, not the protected operation itself,
+   to check recovery. General `/health` is not proof of control authority.
+   If readiness remains unavailable, keep the protected state in place.
 
 ### Native local standing admission
 
@@ -207,7 +285,7 @@ and [worker configuration reference](worker-instances.md), not generic coercion.
 | `body.no_pair` | Boolean false; rejected with fleet |
 | `fleet.pool`, `.origin`, `.headless` | String list empty / string-null / boolean false |
 | `fleet.placement_provider` | Mapping `{name, hosts}` / null; `hosts` must be a non-empty, duplicate-free subset of `fleet.pool`; the provider argv and timeout come only from the supervisor host's trusted config (see [placement ordering](spawn-supervisor.md#optional-placement-ordering-fleetplacement_provider)) |
-| `filters.permit`, `.reject` | Dimension→string-list mappings; dimensions `repo`, `machine`, `env`, `role`, `worktree`, `task-type`, `capabilities` |
+| `filters.permit`, `.reject` | Dimension→string-list mappings; dimensions `repo`, `machine`, `env`, `role`, `worktree`, `task-type`, `capabilities`. A supervised lane excludes tasks carrying any label in `filters.reject.task-type` (passed to `supervise` as `--reject-label`) from fresh claims, while still recovering, reconciling, resuming retained active attachments, and draining cleanups for work that the same supervisor already owned before a restart added the reject label |
 | `evaluator` | String/null; null; native evaluator reference and kind-owned schema |
 | `runtime_generation`, `transition_group` | String/null; only attributed plugin-companion declarations may set these |
 | `kind`, `spec` | Native kind (`supervised-lane` default) and mapping (empty); kind-specific schema and authority checks |

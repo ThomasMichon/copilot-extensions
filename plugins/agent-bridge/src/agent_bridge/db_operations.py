@@ -6,11 +6,13 @@ from contextlib import AbstractContextManager
 import sqlite3
 from typing import Any, Protocol
 
+from .live_inbox_wakeup import LiveInboxWakeup
 from .runtime_custody import RuntimeAdmission, RuntimeInstallation
 
 
 class DatabaseOperations(Protocol):
     _write_lock: AbstractContextManager[bool]
+    live_inbox_wakeup: LiveInboxWakeup
 
     def _get_conn(self) -> sqlite3.Connection: ...
 

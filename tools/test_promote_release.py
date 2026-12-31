@@ -13,13 +13,14 @@ from typing import Any
 
 import pytest
 
-_CREATION_FLAGS = 0
-if sys.platform == "win32":
-    _CREATION_FLAGS = subprocess.CREATE_NO_WINDOW
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import promote_release as pr
 from promotion_candidate import format_promotion_message
+from test_materialize_main import _copy_invocation_source_inputs
+
+_CREATION_FLAGS = 0
+if sys.platform == "win32":
+    _CREATION_FLAGS = subprocess.CREATE_NO_WINDOW
 
 _TOOLS = Path(__file__).resolve().parent
 _REQUIRED_TOOLS = (
@@ -27,6 +28,7 @@ _REQUIRED_TOOLS = (
     "nested_uv_editable_ref.py",
     "standalone_consumers.py",
     "promotion_source_archive.py", "promotion_complete_source.py", "promotion_unit_contract.py",
+    "promotion_versions.py",
     "installer_engine_ref.py",
     "launch_wrapper_assets_ref.py",
     "materialize_installer_engine.py",
@@ -273,10 +275,7 @@ def test_promotion_freezes_both_copy_owners_and_imports_exact_candidate(repo: Pa
     _promotion_installer_source(repo, stale=True, consumer_names={"agent-vault"})
     _write_plugin(repo, "agent-vault", "0.1.0-dev1")
     _write_marketplace(repo, {"demo-plugin": "0.1.0-dev1", "agent-vault": "0.1.0-dev1"})
-    templates = repo / "libs/payload-invocation/templates"
-    templates.mkdir(parents=True)
-    for template in (_TOOLS.parent / "libs/payload-invocation/templates").glob("*.tmpl"):
-        shutil.copyfile(template, templates / template.name)
+    _copy_invocation_source_inputs(_TOOLS.parent, repo)
     payload = repo / "plugins/agent-vault"
     manifest = payload / "payload-invocation.json"
     manifest.write_text(json.dumps({
@@ -570,6 +569,89 @@ def test_promote_with_candidate_branch_never_touches_main_directly(tmp_path: Pat
     state = json.loads(_git(["show", f"{report['commit']}:{pr.PIPELINE_STATE_PATH}"], repo))
     assert state["last_promotion"]["tag"] == report["source_tag"]
     assert report["source_tag"] == f"promote-dev-{report['dev_head']}"
+
+    # The promoted-footprint validator must admit genuine candidate promotion snapshots
+    # produced by promote_release, reject unpromoted child edits and candidate amendments,
+    # and continue admitting the unchanged candidate SHA after a normal squash landing on main.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worktree-manager" / "src"))
+    from worktree_manager import promoted_footprint as pf
+
+    admitted = pf.validate_promoted_commit(repo, report["commit"])
+    assert admitted["kind"] == "promoted-commit"
+    assert admitted["commit"] == report["commit"]
+
+    # Unpromoted child commit on top of the candidate snapshot must fail closed.
+    _git(["checkout", "-q", "-b", "unpromoted-child", report["commit"]], repo)
+    (repo / "README.md").write_text("unpromoted child edit\n", encoding="utf-8")
+    child = _commit(repo, "unpromoted child on candidate snapshot")
+    with pytest.raises(pf.PromotedFootprintError):
+        pf.validate_promoted_commit(repo, child)
+
+    # Source-editing amendment of the unlanded candidate preserves parent/dev_head/state
+    # but changes content_tree and must fail closed.
+    _git(["checkout", "-q", "-b", "amended-candidate", report["commit"]], repo)
+    (repo / "README.md").write_text("amended candidate source edit\n", encoding="utf-8")
+    _git(["add", "-A"], repo)
+    _git(["commit", "-q", "--amend", "--no-edit"], repo)
+    amended_candidate = _git(["rev-parse", "HEAD"], repo)
+    with pytest.raises(pf.PromotedFootprintError, match="content_tree"):
+        pf.validate_promoted_commit(repo, amended_candidate)
+
+    # After a normal squash landing onto main (new commit SHA with the same tree),
+    # the original unchanged candidate SHA remains admitted while the amended candidate stays refused.
+    _git(["checkout", "-q", "main"], repo)
+    landed_tree = _git(["rev-parse", f"{report['commit']}^{{tree}}"], repo)
+    squash_landed = _git(
+        ["commit-tree", landed_tree, "-p", main_before, "-m", "squash-land promotion"],
+        repo,
+    )
+    _git(["update-ref", "refs/heads/main", squash_landed], repo)
+    _git(["update-ref", "refs/remotes/origin/main", squash_landed], repo)
+    after_landing = pf.validate_promoted_commit(repo, report["commit"])
+    assert after_landing["commit"] == report["commit"]
+    with pytest.raises(pf.PromotedFootprintError):
+        pf.validate_promoted_commit(repo, amended_candidate)
+
+    # An official rollback produced by rollback_release.revert restores pre-promotion
+    # content while retaining last_promotion + adding last_rollback; it must be admitted,
+    # whereas an unpromoted edit on top of the rollback must fail closed.
+    import rollback_release as rr
+
+    _git(["tag", "-a", report["source_tag"], "-m", "promote", squash_landed], repo)
+    rb = rr.revert(repo=repo, main_ref="main", reason="regression test", push=False)
+    _git(["update-ref", "refs/heads/main", rb["revert_commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", rb["revert_commit"]], repo)
+    admitted_rb = pf.validate_promoted_commit(repo, rb["revert_commit"])
+    assert admitted_rb["kind"] == "promoted-commit"
+    assert admitted_rb["commit"] == rb["revert_commit"]
+
+    # Force re-promoting the same dev_head after a rollback retains historical last_rollback
+    # while advancing main_before past the reverted promotion; admission must succeed both
+    # as an unlanded candidate and after landing on main.
+    repromoted = pr.promote(
+        repo=repo, dev_ref="origin/dev", main_ref="main", push=False, force=True,
+    )
+    assert repromoted["promoted"] is True
+    assert repromoted["dev_head"] == report["dev_head"]
+    admitted_unlanded = pf.validate_promoted_commit(repo, repromoted["commit"])
+    assert admitted_unlanded["kind"] == "promoted-commit"
+    assert admitted_unlanded["commit"] == repromoted["commit"]
+    _git(["update-ref", "refs/heads/main", repromoted["commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", repromoted["commit"]], repo)
+    admitted_repromoted = pf.validate_promoted_commit(repo, repromoted["commit"])
+    assert admitted_repromoted["kind"] == "promoted-commit"
+    assert admitted_repromoted["commit"] == repromoted["commit"]
+
+    # Restore main to the rollback commit and verify an unpromoted edit after rollback fails closed.
+    _git(["update-ref", "refs/heads/main", rb["revert_commit"]], repo)
+    _git(["update-ref", "refs/remotes/origin/main", rb["revert_commit"]], repo)
+    _git(["checkout", "-q", "main"], repo)
+    _git(["reset", "--hard", "-q", rb["revert_commit"]], repo)
+    (repo / "README.md").write_text("unpromoted edit after rollback\n", encoding="utf-8")
+    tampered_after_rb = _commit(repo, "unpromoted edit after rollback")
+    _git(["update-ref", "refs/remotes/origin/main", tampered_after_rb], repo)
+    with pytest.raises(pf.PromotedFootprintError, match="unpromoted changes after rollback"):
+        pf.validate_promoted_commit(repo, tampered_after_rb)
     assert report["commit"][:8] not in report["tag_stem"]
 
 
@@ -1285,130 +1367,6 @@ def test_promote_no_changefiles_reports_none() -> None:
     assert "Changefiles consumed: none" in message
 
 
-def _copy_customizing_copilot_scripts(repo: Path) -> None:
-    src = (
-        _TOOLS.parent / "plugins" / "customizing-copilot" / "skills"
-        / "reviewing-customizations" / "scripts"
-    )
-    dest = (
-        repo / "plugins" / "customizing-copilot" / "skills"
-        / "reviewing-customizations" / "scripts"
-    )
-    dest.mkdir(parents=True, exist_ok=True)
-    for item in src.iterdir():
-        if item.is_file():
-            shutil.copy(item, dest / item.name)
-
-
-def _write_projection_plugin(repo: Path, plugin: str, version: str, tagged_version: str) -> None:
-    """A minimal plugin that ships a real instruction-projections.json
-    declaration + template, mirroring plugins/efforts's real shape -- its
-    template embeds ``[owner: <plugin>@<tagged_version>]``, independently of
-    ``version`` (the live plugin.json version), so a test can create a
-    real, pre-existing drift between the two the way a real un-synced
-    version bump does."""
-    _write_plugin(repo, plugin, version)
-    plugin_dir = repo / "plugins" / plugin
-    (plugin_dir / "instructions").mkdir(parents=True, exist_ok=True)
-    (plugin_dir / "instruction-projections.json").write_text(
-        json.dumps({
-            "schema": "copilot-extensions.instruction-projections",
-            "version": 1,
-            "projections": [{
-                "id": "demo-note",
-                "template": "instructions/demo-note.instructions.md",
-                "destination": f".github/instructions/{plugin}/demo-note.instructions.md",
-                "customizationKind": "instructions",
-                "applyTo": "**",
-                "legacyMarkers": [],
-            }],
-        }, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (plugin_dir / "instructions" / "demo-note.instructions.md").write_text(
-        '---\napplyTo: "**"\n---\n\n'
-        f"# Demo note\n\nFallback policy `[owner: {plugin}@{tagged_version}]`: static content.\n",
-        encoding="utf-8",
-    )
-
-
-def _write_enabled_settings(repo: Path, plugin: str) -> None:
-    settings_dir = repo / ".github" / "copilot"
-    settings_dir.mkdir(parents=True, exist_ok=True)
-    (settings_dir / "settings.json").write_text(
-        json.dumps({"enabledPlugins": {f"{plugin}@copilot-extensions": True}}) + "\n",
-        encoding="utf-8",
-    )
-
-
-def test_promote_syncs_instruction_projections_after_a_version_bump(tmp_path: Path) -> None:
-    """Regression for the #3378-recurrence found live on `main` 2026-09-25:
-    a plugin's version bump must also re-render any instruction-projection
-    file it owns (its rendered content embeds the plugin's version
-    verbatim), or the projected file silently drifts from the version the
-    very next promotion actually ships -- exactly what happened for real
-    (plugins/efforts bumped to 0.1.1-dev1 while its checked-in
-    .github/instructions/efforts/completion-gate.instructions.md still
-    read 0.1.0-dev22)."""
-    root = tmp_path / "repo"
-    root.mkdir()
-    _git(["init", "-q", "-b", "main"], root)
-    _git(["config", "user.name", "Test"], root)
-    _git(["config", "user.email", "test@example.com"], root)
-    if os.name == "nt":
-        _git(["config", "core.longpaths", "true"], root)
-    (root / "tools").mkdir()
-    for name in _REQUIRED_TOOLS:
-        shutil.copy(_TOOLS / name, root / "tools" / name)
-
-    plugin = "demo-plugin-proj"
-    _write_projection_plugin(root, plugin, "0.1.0-dev1", "0.1.0-dev1")
-    _write_marketplace(root, {plugin: "0.1.0-dev1"})
-    _write_enabled_settings(root, plugin)
-    _copy_customizing_copilot_scripts(root)
-    (root / "README.md").write_text("hello\n", encoding="utf-8")
-    _commit(root, "initial")
-    _git(["branch", "dev"], root)
-
-    _git(["checkout", "-q", "dev"], root)
-    _write_changefile(root, "20260101-bump-abc123.json", plugin, "patch")
-    _commit(root, "add changefile")
-    _git(["checkout", "-q", "main"], root)
-
-    report = pr.promote(repo=root, dev_ref="dev", main_ref="main", push=False)
-
-    assert report["promoted"] is True
-    assert report["bumps"] == {plugin: ("0.1.0-dev1", "0.1.1-dev1")}
-    destination = f".github/instructions/{plugin}/demo-note.instructions.md"
-    assert destination in report["projections_synced"]
-
-    commit = report["commit"]
-    rendered = _git(["show", f"{commit}:{destination}"], root)
-    marker = rendered.partition("<!-- copilot-extension-instruction-projection ")[2].partition(" -->")[0]
-    assert json.loads(marker)["pluginVersion"] == "0.1.1-dev1"
-    assert f"[owner: {plugin}@0.1.0-dev1]" not in rendered
-    fallback = _git([
-        "show", f"{commit}:.github/copilot/context-fallbacks/{plugin}/demo-note.md",
-    ], root)
-    assert f"[owner: {plugin}@0.1.1-dev1]" in fallback
-    assert f"[owner: {plugin}@0.1.0-dev1]" not in fallback
-
-
-def test_promote_projection_sync_is_a_noop_without_customizing_copilot(repo: Path) -> None:
-    """The sweep is best-effort, never a hard dependency: a tree with no
-    plugins/customizing-copilot present at all (this shared fixture, and
-    every other test in this file) must promote exactly as before."""
-    _git(["checkout", "-q", "dev"], repo)
-    _write_changefile(repo, "20260101-test-abc123.json", "demo-plugin", "patch")
-    _commit(repo, "add changefile")
-    _git(["checkout", "-q", "main"], repo)
-
-    report = pr.promote(repo=repo, dev_ref="dev", main_ref="main", push=False)
-
-    assert report["promoted"] is True
-    assert report["projections_synced"] == []
-
-
 def test_required_tools_bundle_is_self_contained(tmp_path: Path) -> None:
     """Review finding (PR #4372): a scratch worktree's copied
     ``tools/materialize_main.py`` must import successfully using ONLY the
@@ -1424,11 +1382,14 @@ def test_required_tools_bundle_is_self_contained(tmp_path: Path) -> None:
         shutil.copy(_TOOLS / name, isolated / name)
 
     proc = subprocess.run(
-        [sys.executable, "-c", "import materialize_main"],
+        [sys.executable, "-c",
+         "import materialize_main,promotion_versions; from pathlib import Path; "
+         "assert Path(promotion_versions.__file__).resolve().parent == Path.cwd()"],
         cwd=isolated,
         env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(isolated)},
         capture_output=True,
         text=True,
         timeout=30,
+        creationflags=_CREATION_FLAGS,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -17,7 +17,8 @@ from typing import Any
 
 PROTOCOL = "agent-pull-requests.repository-cache/v1"
 MAX_BYTES = 1_048_576
-COMMANDS = ("list", "query", "next-actions", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
+COMMANDS = ("list", "query", "display-query", "next-actions", "audit", "worklists", "stale-reminders", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
+DISPLAY_PROTOCOL = "agent-pull-requests.display-query/v1"
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -39,6 +40,14 @@ class LocalClientError(ValueError):
 
 class LocalDeadlineExpired(LocalClientError):
     """The original finite polling window ended without advancing delivery."""
+
+
+class LocalWebhookUnsupported(LocalClientError):
+    """The selected local service does not advertise webhook-ping wake support."""
+
+
+class LocalRefreshHintUnsupported(LocalClientError):
+    """The selected local service does not advertise refresh-hint support."""
 
 
 class _DeadlineSocket(socket.socket):
@@ -99,9 +108,18 @@ class LocalClient:
         self.binding: dict[str, Any] | None = None
         self.deadline: float | None = None
         self.reviewer_actions = False
+        self.audit = False
+        self.worklists = False
+        self.stale_reminders = False
         self.streaming = False
+        self.webhook_ping_supported = False
+        self.refresh_hint_supported = False
+        self.author_exclusions = False
 
-    def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _http(
+        self, method: str, operation: str, value: dict[str, Any] | None = None, *,
+        protocol: str | None = None,
+    ) -> dict[str, Any]:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise LocalDeadlineExpired("finite polling window elapsed; original IDs retained")
         connection = _Connection(self.path, deadline=self.deadline)
@@ -119,9 +137,9 @@ class LocalClient:
             value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid_constant)
             if not isinstance(value, dict):
                 raise LocalClientError("invalid local response")
-            if response.status != 200:
+            if response.status not in (200, 202):
                 raise LocalClientError(str(value.get("error", "local request unavailable")))
-            if value.get("protocol") != self.protocol or value.get("namespace") != self.namespace:
+            if value.get("protocol") != (protocol or self.protocol) or value.get("namespace") != self.namespace:
                 raise LocalClientError("local namespace/contract differs")
             return value
         except (OSError, http.client.HTTPException, UnicodeError, json.JSONDecodeError):
@@ -135,6 +153,64 @@ class LocalClient:
         if self.binding is None:
             self._accept_selection(self._http("GET", "capabilities"))
 
+    def list_repositories(self) -> dict[str, Any]:
+        """Read the authoritative repository listing and member counts from the local service."""
+        return self._http("GET", "list")
+
+    def capabilities(self) -> dict[str, Any]:
+        """Fetch and bind the target's capabilities from the local service."""
+        selected = self._http("GET", "capabilities")
+        self._accept_selection(selected)
+        return selected
+
+    def display_query(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.capabilities().get("display_query") != DISPLAY_PROTOCOL:
+            raise LocalClientError("selected local service does not advertise display-query/v1")
+        assert self.binding is not None
+        reply = self._http("POST", "display-query", {
+            **self.binding, "protocol": DISPLAY_PROTOCOL, "request": payload,
+        }, protocol=DISPLAY_PROTOCOL)
+        result = reply.get("result")
+        if reply.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):
+            raise LocalClientError("local display binding/result differs")
+        return dict(result)
+
+    def webhook_ping(
+        self, *, event: str | None = None, delivery_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an authenticated refresh ping for this target over the local Unix socket."""
+        self._select()
+        if not self.webhook_ping_supported:
+            raise LocalWebhookUnsupported(
+                "selected local service does not advertise webhook-ping support"
+            )
+        assert self.binding is not None
+        req: dict[str, Any] = {}
+        if event is not None:
+            req["event"] = event
+        if delivery_id is not None:
+            req["delivery_id"] = delivery_id
+        reply = self._http("POST", "webhook-ping", {**self.binding, "request": req})
+        if not isinstance(reply.get("result"), dict):
+            raise LocalClientError("invalid local webhook-ping response")
+        return dict(reply["result"])
+
+    def refresh_hint(self, *, number: int) -> dict[str, Any]:
+        """Send a prioritized single-PR refresh hint over the local Unix socket."""
+        if type(number) is not int or not 1 <= number <= 2_147_483_647:
+            raise LocalClientError("invalid_repository_request")
+        self._select()
+        if not self.refresh_hint_supported:
+            raise LocalRefreshHintUnsupported(
+                "selected local service does not advertise refresh-hint support"
+            )
+        assert self.binding is not None
+        reply = self._http("POST", "refresh-hint", {**self.binding, "request": {"number": number}})
+        result = reply.get("result")
+        if reply.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):
+            raise LocalClientError("local binding/result differs")
+        return dict(result)
+
     def _accept_selection(self, selected: dict[str, Any]) -> None:
         if selected.get("continuing") is not True or selected.get("storage") != self.storage or (
             selected.get("forge_writes") is not False or selected.get("task_emissions") is not False
@@ -143,6 +219,18 @@ class LocalClient:
         self.binding = {
             name: selected[name] for name in ("protocol", "namespace", "repository_key")
         }
+        wh = selected.get("webhook_ping")
+        self.webhook_ping_supported = (
+            isinstance(wh, dict)
+            and wh.get("protocol") == "agent-pull-requests.webhook-ping/v1"
+            and wh.get("supported") is True
+        )
+        rh = selected.get("refresh_hint")
+        self.refresh_hint_supported = (
+            isinstance(rh, dict)
+            and rh.get("protocol") == "agent-pull-requests.refresh-hint/v1"
+            and rh.get("supported") is True
+        )
         feature = selected.get("reviewer_actions")
         self.reviewer_actions = isinstance(feature, dict) and (
             feature.get("protocol") == "agent-pull-requests.reviewer-actions/v1"
@@ -150,12 +238,37 @@ class LocalClient:
             and feature.get("effects") == "none"
             and feature.get("page_cursor") == "projection-sha256"
         )
+        feature = selected.get("audit")
+        self.audit = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.repository-audit/v1"
+            and feature.get("effects") == "none" and feature.get("forge_reads") is False
+        )
+        feature = selected.get("worklists")
+        self.worklists = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.repository-worklists/v1"
+            and feature.get("effects") == "none" and feature.get("forge_reads") is False
+            and feature.get("storage") == "repository_activity_version:1"
+            and feature.get("page_cursor") == "projection-sha256"
+            and feature.get("roles") == ["author", "reviewer"]
+        )
+        feature = selected.get("stale_reminders")
+        self.stale_reminders = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.stale-reminders/v1"
+            and feature.get("effects") == "none" and feature.get("forge_reads") is False
+            and feature.get("storage") == "repository_activity_version:1"
+        )
         feature = selected.get("stream")
         self.streaming = isinstance(feature, dict) and (
             feature.get("protocol") == "agent-pull-requests.repository-stream/v1"
             and feature.get("transport") == "local-sse"
             and feature.get("ack_on_write") is False
             and feature.get("resume") == "registration-scoped-current-views"
+        )
+        feature = selected.get("author_exclusions")
+        self.author_exclusions = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.author-exclusions/v1"
+            and type(feature.get("max_authors")) is int
+            and feature["max_authors"] >= 1
         )
 
     def _envelope(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -168,6 +281,14 @@ class LocalClient:
         assert self.binding is not None
         if operation == "next-actions" and not self.reviewer_actions:
             raise LocalClientError("selected local reviewer-action profile unsupported")
+        if operation == "audit" and not self.audit:
+            raise LocalClientError("selected local audit profile unsupported")
+        if operation == "worklists" and not self.worklists:
+            raise LocalClientError("selected local worklists profile unsupported")
+        if operation == "stale-reminders" and not self.stale_reminders:
+            raise LocalClientError("selected local stale-reminders profile unsupported")
+        if "exclude_authors" in payload and not self.author_exclusions:
+            raise LocalClientError("selected local author-exclusions profile unsupported")
         value = self._http("POST", operation, self._envelope(payload))
         result = value.get("result")
         if value.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):
@@ -270,19 +391,34 @@ def add_commands(commands: Any) -> None:
         parser.add_argument("--target", required=name != "list", default="listing")
         if name == "list":
             continue
-        if name in ("query", "next-actions"):
-            if name == "next-actions":
-                parser.add_argument("--reviewer", required=True)
+        if name == "audit":
+            parser.add_argument("--number", type=int)
+            parser.add_argument("--reviewer")
+            parser.add_argument("--max-age-seconds", type=int, default=1800)
+        elif name == "stale-reminders":
+            parser.add_argument("--threshold", action="append", default=None)
+            parser.add_argument("--action", action="append", default=None)
+            parser.add_argument("--not-before", type=int, default=None)
+            parser.add_argument("--max-age-seconds", type=int, default=1800)
+            parser.add_argument("--exclude-author", action="append", default=None)
+        elif name in ("query", "display-query", "next-actions", "worklists"):
+            if name in ("next-actions", "worklists"):
+                parser.add_argument("--reviewer", required=name == "next-actions")
+                if name == "worklists":
+                    parser.add_argument("--role", choices=("author", "reviewer"), required=True)
                 parser.add_argument("--max-age-seconds", type=int, default=1800)
                 parser.add_argument("--cursor")
             else:
                 parser.add_argument("--number", type=int)
             parser.add_argument("--after", type=int, default=0)
             parser.add_argument("--limit", type=int, default=16)
+            if name != "display-query":
+                parser.add_argument("--exclude-author", action="append", default=None)
         elif name == "subscribe":
             parser.add_argument("--request-id", required=True)
             parser.add_argument("--ttl", type=int, default=3600)
             parser.add_argument("--after", type=int)
+            parser.add_argument("--exclude-author", action="append", default=None)
         else:
             parser.add_argument("--registration-id", required=True)
             if name in ("events", "follow", "stream"):
@@ -311,6 +447,12 @@ def run(args: argparse.Namespace) -> int:
         if args.command == "list":
             print(json.dumps(client._http("GET", "list"), allow_nan=False))
             return 0
+        if args.command == "display-query":
+            payload = {"after": args.after, "limit": args.limit}
+            if args.number is not None:
+                payload["number"] = args.number
+            print(json.dumps(client.display_query(payload), allow_nan=False))
+            return 0
         if args.command == "stream":
             for frame in client.stream({
                 "registration_id": args.registration_id, "reviewer": args.reviewer,
@@ -319,16 +461,40 @@ def run(args: argparse.Namespace) -> int:
             }, last_event_id=args.last_event_id):
                 print(json.dumps(frame, allow_nan=False), flush=True)
             return 0
-        if args.command in ("query", "next-actions"):
+        if args.command == "audit":
+            payload = {"max_age_seconds": args.max_age_seconds}
+            if args.number is not None:
+                payload["number"] = args.number
+            if args.reviewer is not None:
+                payload["reviewer"] = args.reviewer
+        elif args.command == "stale-reminders":
+            payload = {"max_age_seconds": args.max_age_seconds}
+            if args.threshold:
+                payload["thresholds"] = list(args.threshold)
+            if args.action:
+                payload["actions"] = list(args.action)
+            if args.not_before is not None:
+                payload["not_before"] = args.not_before
+            if args.exclude_author:
+                payload["exclude_authors"] = list(args.exclude_author)
+        elif args.command in ("query", "next-actions", "worklists"):
             payload = {"after": args.after, "limit": args.limit}
-            if args.command == "next-actions":
-                payload.update(reviewer=args.reviewer, max_age_seconds=args.max_age_seconds)
+            if args.command in ("next-actions", "worklists"):
+                payload["max_age_seconds"] = args.max_age_seconds
+                if args.reviewer is not None:
+                    payload["reviewer"] = args.reviewer
+                if args.command == "worklists":
+                    payload["role"] = args.role
                 if args.cursor is not None:
                     payload["cursor"] = args.cursor
             elif args.number is not None:
                 payload["number"] = args.number
+            if args.exclude_author:
+                payload["exclude_authors"] = list(args.exclude_author)
         elif args.command == "subscribe":
             payload = {"request_id": args.request_id, "ttl": args.ttl, "after": args.after}
+            if args.exclude_author:
+                payload["exclude_authors"] = list(args.exclude_author)
         else:
             payload = {"registration_id": args.registration_id}
             if args.command in ("events", "follow"):

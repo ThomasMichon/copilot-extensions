@@ -102,6 +102,8 @@ context redacted; no private transcript is published or linked:
 
 ### Phase 1 - Review the source and authority contract
 - [x] Obtain operator review, then satisfy the normal plan PR review/merge gate (#7217).
+- [x] Land the bounded existing-location discovery and invalid-input slice (#7222);
+  the broader source/client contract and state-root composition remain below.
 - [ ] Confirm supported topology fields, conventional locations, package discovery,
   source-machine key-path references, provider selection and explicit override
   priority against the peer-owned configuration contract before coding. Reuse
@@ -240,6 +242,8 @@ execution structure for the requested outcome, not authorization to implement.
   state-root composition, Bridge cold-start discovery and rollout gates remain
   open. No schema, provider inventory or configuration authority is introduced
   by this slice.
+
+- [2026-10-18 - Conventional source slice merged](journal/2026/10.18-source-discovery.md).
 
 ### 2026-10-21 - Proposed exact-session snapshot slice
 

@@ -36,10 +36,11 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from . import tracking_save_capture as save_capture
 from . import tracking_save_notifications as notifications
@@ -52,7 +53,7 @@ _cache: dict[str, tuple[int, int, WorktreeRecord]] = {}
 logger = logging.getLogger(__name__)
 
 
-def observe_writes(callback: Callable) -> Callable:
+def observe_writes(callback: Callable[..., Any]) -> Callable[[], None]:
     """Observe detached committed snapshots after all record/pair holds release."""
     return notifications.observe_writes(callback)
 
@@ -64,11 +65,49 @@ _TRANSIENT_PROJECTION_ATTRS = (
 )
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def list_yaml_entries(tracking_path: Path) -> list[tuple[Path, os.stat_result | None]]:
+    """Return sorted ``(path, stat_or_none)`` pairs for ``*.yaml`` files via ``os.scandir``.
+
+    On POSIX, ``DirEntry.stat(follow_symlinks=True)`` avoids a second ``stat`` inside
+    :func:`cached_load` and bypasses ``pathlib.Path.glob``'s matching overhead. On Windows
+    NTFS, ``DirEntry.stat(follow_symlinks=False)`` reads ``(st_mtime_ns, st_size)`` directly
+    from the ``WIN32_FIND_DATA`` populated by ``FindNextFileW`` with zero extra syscalls
+    for regular files (leaving symlinks ``None`` so :func:`cached_load` follows the target).
+    """
+    entries: list[tuple[str, Path, os.stat_result | None]] = []
+    windows = _is_windows()
+    try:
+        with os.scandir(tracking_path) as it:
+            for item in it:
+                name = item.name
+                if not (name.lower().endswith(".yaml") if windows else name.endswith(".yaml")):
+                    continue
+                st: os.stat_result | None = None
+                try:
+                    if windows:
+                        if not item.is_symlink():
+                            st = item.stat(follow_symlinks=False)
+                    else:
+                        st = item.stat(follow_symlinks=True)
+                except OSError:
+                    st = None
+                entries.append((name, Path(item.path), st))
+    except OSError:
+        return []
+    entries.sort(key=lambda row: row[0])
+    return [(path, st) for _name, path, st in entries]
+
+
 def cached_load(
     path: Path,
     loader: Callable[[Path], WorktreeRecord],
     *,
     copy_result: bool = True,
+    stat_result: os.stat_result | None = None,
 ) -> WorktreeRecord:
     """``loader(path)``, memoized on the file's own ``(mtime_ns, size)``.
 
@@ -97,12 +136,15 @@ def cached_load(
     ``worktree_id`` and never assigns to the record it receives.
     """
     key = str(path)
-    try:
-        st = path.stat()
-    except OSError:
-        with _cache_lock:
-            _cache.pop(key, None)
-        raise
+    if stat_result is not None:
+        st = stat_result
+    else:
+        try:
+            st = path.stat()
+        except OSError:
+            with _cache_lock:
+                _cache.pop(key, None)
+            raise
     stamp = (st.st_mtime_ns, st.st_size)
     with _cache_lock:
         cached = _cache.get(key)
@@ -134,7 +176,7 @@ def _saved_content(path: Path, content: str | None) -> str | None:
 
 def _warm(path: Path, snapshot: save_capture.FrozenValue) -> None:
     stamp = path.stat()
-    cached_record = save_capture.thaw_legacy(snapshot)
+    cached_record = cast("WorktreeRecord", save_capture.thaw_legacy(snapshot))
     cached_record._loaded_from = path
     for attr in _TRANSIENT_PROJECTION_ATTRS:
         if hasattr(cached_record, attr):
@@ -161,19 +203,29 @@ def store(
     saved = _saved_content(path, content)
     snapshot = None
     size = 0
+    omitted_reason: str | None = None
     try:
         snapshot, size = save_capture.freeze_legacy(record, path=path)
+    except save_capture.CaptureOmitted as exc:
+        omitted_reason = str(exc)
+        logger.warning("Bounded committed record snapshot omitted for %s: %s", path.name, exc)
     except Exception:
         logger.exception("Bounded committed record snapshot unavailable")
-    try:
-        if snapshot is None:
-            raise save_capture.CaptureOmitted("bounded-cache-snapshot-unavailable")
-        _warm(path, snapshot)
-    except Exception:
-        # Only the optional accelerator is quarantined, never a canonical write.
-        logger.exception("Record cache warming failed after canonical persistence")
+    if snapshot is not None:
+        try:
+            _warm(path, snapshot)
+        except Exception:
+            # Only the optional accelerator is quarantined, never a canonical write.
+            logger.exception("Record cache warming failed after canonical persistence")
+            with _cache_lock:
+                _cache.pop(str(path), None)
+    else:
         with _cache_lock:
             _cache.pop(str(path), None)
+        if omitted_reason is None:
+            logger.warning(
+                "Record cache warming skipped after canonical persistence: bounded snapshot unavailable",
+            )
     notifications.committed(
         path,
         saved,

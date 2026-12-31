@@ -15,25 +15,38 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from typing import TypedDict
 
 from . import config as cfg, output, tracking
 from .claims_rank import claim_url
 
 
+class _Obligation(TypedDict):
+    path: tuple[str, ...]
+    kind: str
+    ref: str
+    state: str
+    note: str
+
+
+class _Unresolved(TypedDict):
+    path: tuple[str, ...]
+    ref: str
+    reason: str
+
+
 def _is_safe_path_component(value: str) -> bool:
     """True when ``value`` is safe to join as a single filesystem path
-    segment -- no path separators, no ``..``/``.`` traversal components, no
-    NUL. A parsed :class:`~agent_worktrees.tracking_claims.ClaimRef`'s
+    segment, including under Windows path normalization. A parsed
+    :class:`~agent_worktrees.tracking_claims.ClaimRef`'s
     ``project``/``worktree_id`` fields are **not** validated by
     ``parse_claim_ref`` itself (a three-or-more-component ref is simply
     accepted as qualified), so a corrupted or malicious claim ref must be
     rejected here before it is ever joined into a real path.
     """
-    if not value or "\x00" in value:
+    if not value or value != value.rstrip(" .") or "\x00" in value:
         return False
-    if "/" in value or "\\" in value:
-        return False
-    return value not in (".", "..")
+    return not any(char in value for char in "/\\:")
 
 
 def transitive_obligations(
@@ -49,7 +62,7 @@ def transitive_obligations(
     _platform: str | None = None,
     _snapshot_only: bool = False,
     _record_resolver: Callable[[str, str, str], tracking.WorktreeRecord | None] | None = None,
-) -> tuple[list[dict], list[dict]]:
+) -> tuple[list[_Obligation], list[_Unresolved]]:
     """Recursively collect every unsettled, non-``session``-kind resource
     claim anywhere in ``worktree_id``'s subtree (itself + every worktree it
     created, transitively via its ``worktree``-kind claims).
@@ -115,8 +128,8 @@ def transitive_obligations(
     if _platform is not None and rec.platform != _platform:
         return [], [{"path": here, "ref": "", "reason": "record belongs to another environment"}]
 
-    found: list[dict] = []
-    unresolved: list[dict] = []
+    found: list[_Obligation] = []
+    unresolved: list[_Unresolved] = []
     for c in rec.resources:
         # A `session` claim is advisory-only -- `finalize`'s own obligation
         # gate explicitly never counts it as unsettled
@@ -148,7 +161,7 @@ def transitive_obligations(
             # nothing further down that branch for THIS query to surface.
             continue
         parsed = tracking.parse_claim_ref(c.ref)
-        if parsed is None or not parsed.is_qualified:
+        if parsed is None or not parsed.machine or not parsed.project:
             unresolved.append({
                 "path": here, "ref": c.ref, "reason": "unqualified child ref",
             })
@@ -197,9 +210,9 @@ def cmd_claims_transitive(
     args: argparse.Namespace,
     worktree_id: str | None,
     *,
-    infer_worktree_id,
-    json_error,
-    json_output,
+    infer_worktree_id: Callable[[str | None, cfg.Config], str | None],
+    json_error: Callable[[str], int],
+    json_output: Callable[[dict[str, object]], None],
 ) -> int:
     """``claims transitive [worktree_id]``: everything a worktree's whole
     subtree still owes, in one read. Never mutates, and never itself a

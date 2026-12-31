@@ -10,9 +10,6 @@ Dispatch, CodeSpaces, Containers, and Logger peer launchers consume the Python p
 inside their wheels. They must bootstrap validation from their own installed bytes,
 not import a validator from an as-yet-unvalidated receipt's payload pointer.
 
-Conduct vendors only the Python primitive for read-only configuration-owner
-qualification; it has no runtime or lifecycle assets.
-
 Worktree Manager -- a standalone, non-plugin payload outside ``plugins/`` --
 vendors the same primitive for its own read-only ``agent_plugin_runtime.py``
 resolver (worktree-manager-control-plane effort): it never provisions or
@@ -36,6 +33,7 @@ REPO = Path(__file__).resolve().parent.parent
 CANONICAL_DIR = REPO / "libs" / "installation-context"
 FILES = (
     "_installation_context_base.py",
+    "_installation_slot_binding.py",
     "_installation_context_files.py",
     "_installation_context_source.py",
     "_installation_context_lock_recovery.py",
@@ -70,6 +68,8 @@ LEGACY_ENTRYPOINT_FILES = (
     "legacy-entrypoint-probe.sh",
     "legacy-entrypoint-probe.ps1",
 )
+NATIVE_FIRST_USE_FILES = ("cold-first-use.ps1",)
+NATIVE_FIRST_USE_ADOPTERS = ("agent-dispatch",)
 ADOPTERS = (
     "agent-bridge",
     "agent-codespaces",
@@ -83,10 +83,9 @@ ADOPTERS = (
     "agent-ssh",
     "agent-vault",
     "agent-worktrees",
-    "budget-guidance",
 )
 LEGACY_ENTRYPOINT_ADOPTERS = ("agent-machines", "agent-index")
-PAYLOAD_PYTHON_ADOPTERS = ("agent-conduct-guidance",)
+PAYLOAD_PYTHON_ADOPTERS: tuple[str, ...] = ()
 
 #: Standalone, non-plugin payloads (outside ``plugins/``) that vendor the
 #: Python primitive the same way agent-dispatch/codespaces/containers do:
@@ -106,6 +105,11 @@ STANDALONE_ASSETS: tuple[tuple[str, str], ...] = (
 
 def vendor_pairs() -> list[tuple[Path, Path]]:
     return [
+        (
+            REPO / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py",
+            CANONICAL_DIR / "_installation_slot_binding.py",
+        ),
+    ] + [
         (
             CANONICAL_DIR / name,
             REPO / "plugins" / plugin / "scripts" / "installation-context" / name,
@@ -134,6 +138,13 @@ def vendor_pairs() -> list[tuple[Path, Path]]:
         )
         for plugin in LEGACY_ENTRYPOINT_ADOPTERS
         for name in LEGACY_ENTRYPOINT_FILES
+    ] + [
+        (
+            CANONICAL_DIR / name,
+            REPO / "plugins" / plugin / "scripts" / "installation-context" / name,
+        )
+        for plugin in NATIVE_FIRST_USE_ADOPTERS
+        for name in NATIVE_FIRST_USE_FILES
     ] + [
         (
             CANONICAL_DIR / name,
@@ -175,8 +186,16 @@ def unregistered_adopters() -> list[str]:
     )
 
 
+def native_first_use_adoption_errors() -> list[str]:
+    """Reject optional cold entries without the ordinary SDK foundation."""
+    return [
+        f"native first-use adopter {plugin} is not registered for the full SDK"
+        for plugin in NATIVE_FIRST_USE_ADOPTERS if plugin not in ADOPTERS
+    ]
+
+
 def verify() -> list[str]:
-    problems: list[str] = []
+    problems = native_first_use_adoption_errors()
     archive = CANONICAL_DIR / ARCHIVE_NAME
     if ADOPTERS and (
         not archive.is_file() or archive.read_bytes() != lifecycle_archive(REPO)
@@ -203,6 +222,9 @@ def verify() -> list[str]:
 
 
 def sync() -> list[str]:
+    problems = native_first_use_adoption_errors()
+    if problems:
+        raise ValueError("; ".join(problems))
     written: list[str] = []
     if ADOPTERS:
         archive = CANONICAL_DIR / ARCHIVE_NAME

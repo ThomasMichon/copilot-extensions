@@ -1,0 +1,6 @@
+---
+description: 'Discover Session Host support'
+alwaysApply: true
+---
+
+Prefer the connector for live session events and authorized steering. Check Session Host support on PATH: `agent-remote-driver --support-json`. The extension alone does not install the CLI.

@@ -1,4 +1,26 @@
 $ErrorActionPreference = 'Stop'
+function Write-IndexEntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    try {
+        . (Join-Path $PSScriptRoot 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-index -Source agent-index-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (Index entry); inspect command-error discovery') }
+        catch {}
+    }
+}
+
+function Exit-IndexEntry {
+    param([int]$Code, [string]$Cause = 'runtime-selection-failed')
+    if ($Code -ne 0) { Write-IndexEntryError $Code $Cause }
+    exit $Code
+}
+
+trap {
+    Write-IndexEntryError $null explicit-error
+    break
+}
+
 $env:PYTHONUTF8 = '1'
 Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
@@ -49,8 +71,12 @@ $Command = if ($InvocationArgs.Count -gt 0) { [string]$InvocationArgs[0] } else 
 if ($Command -in @('__cell-bootstrap', '__cell-service-ensure')) { exit 0 }
 $VersionLine = Select-String -LiteralPath (Join-Path $PluginDir 'pyproject.toml') -Pattern '^\s*version\s*=' | Select-Object -First 1
 $PackageVersion = if ($VersionLine) { $VersionLine.Line -replace '.*=\s*"([^"]+)".*', '$1' } else { '' }
-$GatePython = Get-Command python -ErrorAction SilentlyContinue
-if (-not $GatePython) { $GatePython = Get-Command py -ErrorAction SilentlyContinue }
+$bootstrapSelector = Join-Path $PSScriptRoot '_bootstrap_python\select.ps1'
+if (-not (Test-Path -LiteralPath $bootstrapSelector -PathType Leaf)) {
+    [Console]::Error.WriteLine('[agent-index] prepared bootstrap selector is unavailable; use explicit setup. No installation was attempted.')
+    Exit-IndexEntry 1 entrypoint-unavailable
+}
+$GatePython = & $bootstrapSelector
 $EffectiveResolver = Join-Path $PSScriptRoot 'resolve_effective_config.py'
 $ProbeBootstrap = Join-Path $PSScriptRoot 'versioned_runtime_probe.py'
 if ($Command -eq 'installer-readiness') {
@@ -60,7 +86,7 @@ if ($Command -eq 'installer-readiness') {
 function Stop-ProbeRefusal([int]$Code, [string]$Output) {
     if ($Command -eq 'installer-readiness' -and $Code -eq 126) {
         if ($Output) { [Console]::Out.WriteLine($Output.Trim()) }
-        exit 126
+        Exit-IndexEntry 126
     }
 }
 
@@ -68,7 +94,7 @@ function Get-PayloadReaderArguments([string]$Script) {
     if ($Command -eq 'installer-readiness') {
         if (-not (Test-Path -LiteralPath $ProbeBootstrap -PathType Leaf)) {
             [Console]::Out.WriteLine('{"schema":"copilot-extensions.probe-compatibility","version":1,"status":"unknown","requirement":"isolated-imports-v1","recovery":"update-owning-installation"}')
-            exit 126
+            Exit-IndexEntry 126 entrypoint-unavailable
         }
         return @('-I', '-B', '-X', 'utf8', $ProbeBootstrap,
             '--plugin', 'agent-index', '--module', 'agent_index',
@@ -92,7 +118,7 @@ function Stop-ConfigurationFailure {
         Write-Readiness 'failed' 'Effective repository configuration could not be read.'
     }
     [Console]::Error.WriteLine('[agent-index] effective repository configuration could not be read.')
-    exit 1
+    Exit-IndexEntry 1
 }
 
 function Write-Inactive {
@@ -120,7 +146,7 @@ try {
     $readerPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $effectiveJson = (& $GatePython.Source @readerArgs `
+        $effectiveJson = (& $GatePython @readerArgs `
             --cwd $effectiveCwd 2>$null | Out-String)
         $effectiveExit = $LASTEXITCODE
     } finally { $ErrorActionPreference = $readerPreference }
@@ -149,15 +175,22 @@ if (-not $Effective.opted_in) {
         } | ConvertTo-Json -Compress
         exit 0
     }
-    Write-Inactive
-    exit $(if ($Command -in @('status', '__session-stamp')) { 0 } else { 2 })
+    if ($Command -in @('stop', 'restart') -and $env:COPILOT_EXTENSIONS_MAINTENANCE_TOKEN) {
+        # Defer the inactive refusal until installation-context verifies active maintenance admission.
+        Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+    } else {
+        Write-Inactive
+        Exit-IndexEntry $(if ($Command -in @('status', '__session-stamp')) { 0 } else { 2 })
+    }
 }
 # A reported base path is provenance, not an explicit merged-config override.
-if ($Effective.repo_root) {
-    $env:AGENT_INDEX_REPO = [string]$Effective.repo_root
-} elseif ($Effective.source -ceq 'forwarded') {
-    $env:AGENT_INDEX_FORWARDED = '1'
-    Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+if ($Effective.opted_in) {
+    if ($Effective.repo_root) {
+        $env:AGENT_INDEX_REPO = [string]$Effective.repo_root
+    } elseif ($Effective.source -ceq 'forwarded') {
+        $env:AGENT_INDEX_FORWARDED = '1'
+        Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+    }
 }
 
 try {
@@ -165,13 +198,13 @@ try {
     $PluginDir = (Resolve-Path -LiteralPath $PluginDir).Path
 } catch {
     [Console]::Error.WriteLine('[agent-index] owning payload root is unavailable.')
-    exit 126
+    Exit-IndexEntry 126 entrypoint-unavailable
 }
 if (-not [StringComparer]::OrdinalIgnoreCase.Equals($PayloadRoot, $PluginDir)) {
     [Console]::Error.WriteLine(
         '[agent-index] owning payload root does not match the dispatcher.'
     )
-    exit 126
+    Exit-IndexEntry 126
 }
 if (
     -not (Test-Path -LiteralPath $ModeRunner -PathType Leaf) -or
@@ -180,7 +213,7 @@ if (
     [Console]::Error.WriteLine(
         '[agent-index] installation-context runtime resolver is unavailable.'
     )
-    exit 126
+    Exit-IndexEntry 126 entrypoint-unavailable
 }
 
 $Context = ''
@@ -217,7 +250,7 @@ if (-not $ProvenanceBoundary) {
 $hostExe = (Get-Process -Id $PID).Path
 if (-not $hostExe) {
     [Console]::Error.WriteLine('[agent-index] PowerShell host executable is unavailable.')
-    exit 126
+    Exit-IndexEntry 126 entrypoint-unavailable
 }
 $statusArgs = @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ModeRunner,
@@ -239,7 +272,7 @@ if ($LASTEXITCODE -ne 0) {
     [Console]::Error.WriteLine(
         '[agent-index] installation context could not be resolved.'
     )
-    exit 126
+    Exit-IndexEntry 126
 }
 try {
     $resolution = ($resolutionJson -join "`n") | ConvertFrom-Json
@@ -247,7 +280,7 @@ try {
     [Console]::Error.WriteLine(
         '[agent-index] installation context returned malformed status.'
     )
-    exit 126
+    Exit-IndexEntry 126
 }
 $ResolutionStatus = [string]$resolution.status
 $ResolutionReason = [string]$resolution.reason
@@ -308,7 +341,7 @@ if (
         [Console]::Error.WriteLine(
             '[agent-index] requested installation context is not active.'
         )
-        exit 126
+        Exit-IndexEntry 126
     }
 }
 elseif (
@@ -323,7 +356,7 @@ elseif (
             "[agent-index] installation context blocks invocation: " +
             "status=$ResolutionStatus reason=$ResolutionReason."
         )
-        exit 126
+        Exit-IndexEntry 126
     }
     $Context = [string]$resolution.context
     $MarketplaceId = [string]$resolution.marketplaceId
@@ -331,7 +364,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-index] active installation context is incomplete.'
         )
-        exit 126
+        Exit-IndexEntry 126
     }
     $contextDurableHome = $Context
     1..5 | ForEach-Object {
@@ -350,7 +383,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-index] active installation context validation failed.'
         )
-        exit 126
+        Exit-IndexEntry 126
     }
     try {
         $validated = ($validatedJson -join "`n") | ConvertFrom-Json
@@ -358,7 +391,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-index] active installation context validation was malformed.'
         )
-        exit 126
+        Exit-IndexEntry 126
     }
     $Root = [string]$validated.pluginRoot
     $stateRoot = [string]$validated.stateRoot
@@ -370,7 +403,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-index] active installation context roots are incomplete.'
         )
-        exit 126
+        Exit-IndexEntry 126
     }
     $env:COPILOT_EXTENSIONS_CONTEXT = $Context
     $env:AGENT_INDEX_HOME = $Root
@@ -427,23 +460,25 @@ else {
         "[agent-index] installation context blocks invocation: " +
         "status=$ResolutionStatus reason=$ResolutionReason."
     )
-    exit 126
+    Exit-IndexEntry 126
 }
 
-function Get-ManagementPython {
-    foreach ($candidate in @('python', 'python3', 'py')) {
-        $found = Get-Command $candidate -ErrorAction SilentlyContinue
-        if (-not $found) { continue }
-        if ($candidate -eq 'py') {
-            $resolved = @(& $found.Source -3 -c 'import sys; print(sys.executable)' 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $resolved.Count -gt 0) {
-                return ("$($resolved[-1])").Trim()
-            }
-        } else {
-            return $found.Source
-        }
-    }
-    return $null
+# maintenance lifecycle admission: index-v1
+$MaintenanceState = if (
+    $null -ne $resolution.PSObject.Properties['maintenance'] -and
+    $null -ne $resolution.maintenance -and
+    $null -ne $resolution.maintenance.PSObject.Properties['state']
+) {
+    [string]$resolution.maintenance.state
+} else { '' }
+$MaintenanceLifecycleAdmitted = (
+    $Command -in @('stop', 'restart') -and
+    [bool]$env:COPILOT_EXTENSIONS_MAINTENANCE_TOKEN -and
+    $MaintenanceState -ceq 'active'
+)
+if (-not $Effective.opted_in -and -not $MaintenanceLifecycleAdmitted) {
+    Write-Inactive
+    Exit-IndexEntry 2
 }
 
 if ($Command -ceq '__session-stamp') {
@@ -451,7 +486,7 @@ if ($Command -ceq '__session-stamp') {
     if ($ActualMode -ceq 'namespaced' -and
         ($ResolutionStatus -cne 'ready' -or $ResolutionReason -cne 'namespaced-active')) {
         [Console]::Error.WriteLine('[agent-index] pending installation cannot stamp session metadata.')
-        exit 126
+        Exit-IndexEntry 126
     }
     # Share the installer's publication mutex without waiting through deployment.
     $identity = [IO.Path]::GetFullPath($Root).TrimEnd('/\')
@@ -476,8 +511,8 @@ if ($Command -ceq '__session-stamp') {
         try { $held = $mutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { exit 0 }
-        & $GatePython.Source -I -B -X utf8 (Join-Path $PSScriptRoot 'session-stamp.py') $Root $PayloadRoot $ActualMode
-        exit $LASTEXITCODE
+        & $GatePython -I -B -X utf8 (Join-Path $PSScriptRoot 'session-stamp.py') $Root $PayloadRoot $ActualMode
+        Exit-IndexEntry $LASTEXITCODE native-command-failed
     } finally {
         if ($held) { [void]$mutex.ReleaseMutex() }
         $mutex.Dispose()
@@ -494,7 +529,7 @@ if (
         '[agent-index] the installation-cell exemplar does not provision or ' +
         'start the heavy embedding engine.'
     )
-    exit 2
+    Exit-IndexEntry 2 invalid-arguments
 }
 
 function Get-ConfiguredRole {
@@ -521,7 +556,7 @@ function Get-ConfiguredRole {
         $readerPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            $resolved = (& $GatePython.Source @resolverArgs 2>$null | Out-String)
+            $resolved = (& $GatePython @resolverArgs 2>$null | Out-String)
             $roleExit = $LASTEXITCODE
         } finally { $ErrorActionPreference = $readerPreference }
         Stop-ProbeRefusal $roleExit $resolved
@@ -542,6 +577,44 @@ function Get-ConfiguredRole {
     if ($role -in @('host', 'engine', 'server', 'indexer')) { return 'host' }
     if ($role -in @('client', 'none', 'consumer')) { return 'client' }
     return $null
+}
+
+function Get-AdmittedRuntimePython([string]$Interpreter) {
+    try {
+        $supportRoot = Join-Path $PSScriptRoot '_bootstrap_python'
+        . (Join-Path $supportRoot 'bootstrap-uv.ps1')
+        $windowsCapture = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+        if ($windowsCapture) {
+            . (Join-Path $supportRoot 'bootstrap-capture.ps1')
+        } else {
+            . (Join-Path $supportRoot 'versioned_runtime_native.ps1')
+        }
+        $admissionBudget = Get-UvRuntimeAdmissionBudget
+        $capture = {
+            param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+            if ($windowsCapture) {
+                return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
+                    -Environment $Environment -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                    -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            }
+            $diagnostic = ''
+            $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+                -InputText '' -ErrorOutput ([ref]$diagnostic) `
+                -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            [pscustomobject]@{
+                ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic
+            }
+        }
+        $selected = Resolve-UvRuntimePython -ExpectedPython $Interpreter -InvokeCaptured $capture
+        if ($selected.Status -cne 'selected') {
+            throw 'Prepared UV prerequisites are unavailable; use explicit installation management.'
+        }
+        return $selected.Python
+    } catch {
+        [Console]::Error.WriteLine("[agent-index] application runtime admission failed: $($_.Exception.Message)")
+        Exit-IndexEntry 126 python-unavailable
+    }
 }
 
 function Test-RuntimeOrigin(
@@ -621,15 +694,9 @@ function Resolve-ReadyRuntime {
             [Console]::Error.WriteLine(
                 '[agent-index] installation-cell runtime validator is unavailable.'
             )
-            exit 126
+            Exit-IndexEntry 126 entrypoint-unavailable
         }
-        $cellPython = Get-ManagementPython
-        if (-not $cellPython) {
-            [Console]::Error.WriteLine(
-                '[agent-index] Python is unavailable for installation-cell validation.'
-            )
-            exit 126
-        }
+        $cellPython = $GatePython
         $validationArgs = @('-I', '-X', 'utf8', $cellRuntime)
         if ($Command -eq 'installer-readiness') {
             $validationArgs = @(Get-PayloadReaderArguments $cellRuntime)
@@ -646,7 +713,7 @@ function Resolve-ReadyRuntime {
             [Console]::Error.WriteLine(
                 '[agent-index] selected installation runtime failed operative validation.'
             )
-            exit 126
+            Exit-IndexEntry 126
         }
         try {
             $validation = ($validationJson -join "`n") | ConvertFrom-Json
@@ -654,7 +721,7 @@ function Resolve-ReadyRuntime {
             [Console]::Error.WriteLine(
                 '[agent-index] selected installation runtime validation was malformed.'
             )
-            exit 126
+            Exit-IndexEntry 126
         }
         $lockReentry = [string]$validation.lockReentry
         if ($lockReentry -notin @('start', 'transaction')) {
@@ -662,6 +729,7 @@ function Resolve-ReadyRuntime {
             Remove-Item Env:AGENT_INDEX_CELL_LOCK_ROOT -ErrorAction SilentlyContinue
         }
         $selected = [string]$validation.interpreter
+        if ($selected) { $selected = Get-AdmittedRuntimePython $selected }
         if (Test-RuntimeOrigin `
             -Interpreter $selected `
             -ExpectedVersionsRoot (Join-Path $Root 'versions')) {
@@ -678,8 +746,13 @@ function Resolve-ReadyRuntime {
     if (Test-Path -LiteralPath $Resolver -PathType Leaf) {
         $env:AGENT_RT_ROOT = $Root
         . $Resolver
+        if ($env:AGENT_RT_ROOT) {
+            $script:Root = $env:AGENT_RT_ROOT
+            $env:AGENT_INDEX_HOME = $env:AGENT_RT_ROOT
+        }
     }
     if ($AgentRtPy) {
+        $AgentRtPy = Get-AdmittedRuntimePython $AgentRtPy
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         $ready = Test-RuntimeOrigin $AgentRtPy
@@ -937,8 +1010,25 @@ function Invoke-AgentIndexRuntime {
             $pythonOptions += '-B'
             $entry = @($ProbeBootstrap, '--plugin', 'agent-index',
                 '--module', 'agent_index', '--')
+        } else {
+            $entryArchive = Join-Path $PSScriptRoot 'command-errors.pyz'
+            if (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
+                $entry = @(
+                    $entryArchive, 'run', 'agent-index', 'agent-index-runtime', 'agent_index', '--'
+                )
+            } else {
+                [Console]::Error.WriteLine('[agent-index] command evidence support unavailable; original command continues.')
+            }
         }
-        & $Python @pythonOptions @entry @InvocationArgs
+        $nativeArgs = @($pythonOptions) + $entry + $InvocationArgs
+        $argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
+        if ($PSVersionTable.PSVersion -lt [version]'7.3' -or
+            -not $argumentMode -or $argumentMode -eq 'Legacy') {
+            $nativeArgs = @($nativeArgs | ForEach-Object {
+                '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
+            })
+        }
+        & $Python @nativeArgs
     } finally {
         $ErrorActionPreference = $previousPreference
     }
@@ -976,7 +1066,7 @@ switch ($Command) {
             exit 0
         }
         Write-Readiness 'failed' 'The configured agent-index runtime is unavailable; no service was started.'
-        exit 1
+        Exit-IndexEntry 1
     }
     'role' {
         if (-not $Role) {
@@ -998,40 +1088,60 @@ switch ($Command) {
     'setup' {
         if (-not (Test-SetupChoice) -and -not (Test-InteractiveSetup)) {
             Write-SetupRequired $RuntimeState 'Non-interactive setup requires an explicit role choice: pass --single or --indexer <machine>.'
-            exit 2
+            Exit-IndexEntry 2 invalid-arguments
         }
     }
     default {
-        if (-not $Role) {
+        if (-not $Role -and -not $MaintenanceLifecycleAdmitted) {
             Write-SetupRequired $RuntimeState
-            exit 2
+            Exit-IndexEntry 2
         }
+    }
+}
+
+if ($MaintenanceLifecycleAdmitted) {
+    if ($Command -ceq 'stop') {
+        # Normalize every maintenance-admitted stop to local host routing and
+        # the installation directory so both current and older runtimes drain
+        # only this installation's local daemon (never a remote client endpoint,
+        # and unaffected by an unrelated git repository in cwd).
+        Remove-Item Env:AGENT_INDEX_REPO -ErrorAction SilentlyContinue
+        Remove-Item Env:AGENT_INDEX_CONFIG_DATA_B64 -ErrorAction SilentlyContinue
+        Remove-Item Env:AGENT_INDEX_EFFECTIVE_CONFIG -ErrorAction SilentlyContinue
+        Remove-Item Env:AGENT_INDEX_ENDPOINT -ErrorAction SilentlyContinue
+        $env:AGENT_INDEX_ROLE = 'host'
+        if (Test-Path -LiteralPath $Root -PathType Container) {
+            Set-Location -LiteralPath $Root
+            [IO.Directory]::SetCurrentDirectory($Root)
+        }
+    } elseif ($Command -ceq 'restart' -and $ActualMode -cne 'namespaced') {
+        Remove-Item Env:COPILOT_EXTENSIONS_MAINTENANCE_TOKEN -ErrorAction SilentlyContinue
     }
 }
 
 if (-not $Python) {
     if (Test-Path Env:AGENT_INDEX_FORWARDED) {
         Write-RuntimeUnavailable $RuntimeState $Role
-        exit 1
+        Exit-IndexEntry 1
     }
     if (Test-Path Env:AGENT_INDEX_NO_SELFPROVISION) {
         [Console]::Error.WriteLine('[agent-index] runtime is not ready and self-provisioning is disabled.')
-        exit 1
+        Exit-IndexEntry 1
     }
     if ($Command -notin @('setup', 'search', 'similar', 'clusters', 'index', 'capability', 'engine')) {
         [Console]::Error.WriteLine('[agent-index] this command cannot provision a runtime.')
-        exit 2
+        Exit-IndexEntry 2
     }
     $rc = Invoke-RuntimeProvision $PlannedSetupRole
     if ($rc -ne 0) {
         Restore-PlannedSetupRole
-        exit $rc
+        Exit-IndexEntry $rc bootstrap-failed
     }
     $Python = Resolve-ReadyRuntime
     if (-not $Python) {
         Restore-PlannedSetupRole
         [Console]::Error.WriteLine('[agent-index] provisioning completed without an importable runtime.')
-        exit 1
+        Exit-IndexEntry 1 bootstrap-failed
     }
 }
 
@@ -1039,7 +1149,7 @@ if ($Command -eq 'setup') {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $setupOutput = & $Python -I -X utf8 -m agent_index @InvocationArgs | Out-String
+        $setupOutput = Invoke-AgentIndexRuntime | Out-String
     } finally {
         $ErrorActionPreference = $previousPreference
     }

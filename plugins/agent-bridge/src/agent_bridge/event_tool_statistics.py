@@ -48,6 +48,28 @@ class ToolStartCounter:
         self.observed_records += 1
         self.start_occurrences += kind == "tool_call_start"
 
+    def evict(self, event_id: int, kind: str, *, next_floor: int) -> None:
+        """Drop the oldest admitted record when a bounded EventLog trims its head."""
+        if (
+            self.observed_records <= 0
+            or event_id != self.floor
+            or type(kind) is not str
+            or not kind
+            or (self.observed_records > 1 and not event_id < next_floor <= self.head)
+        ):
+            raise ValueError("evicted record does not match retained counter floor")
+        self.observed_records -= 1
+        if kind == "tool_call_start":
+            if self.start_occurrences <= 0:
+                raise ValueError("tool start count underflow on eviction")
+            self.start_occurrences -= 1
+        if self.observed_records == 0:
+            self.floor = 0
+            self.head = 0
+            self.contiguous = True
+        else:
+            self.floor = next_floor
+
     def snapshot(
         self, *, continuity: str | None, floor: int, head: int, records: int,
     ) -> ToolStartStatistics:

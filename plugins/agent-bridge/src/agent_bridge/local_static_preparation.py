@@ -1,4 +1,9 @@
-"""Use the optional static-publication owner before local Copilot discovery."""
+"""Prepare a local launch through the optional agent-worktrees owner.
+
+The owner's ``compose-plugins --prepare-projections`` compatibility flag now
+only removes retired instruction copies from the checkout. Without the owner
+there is nothing to remove, so the launch continues unchanged.
+"""
 
 from __future__ import annotations
 
@@ -19,9 +24,7 @@ async def prepare_for_launch(repo_root: str | Path) -> RefreshResult:
     except _peer_launch.ContextRefused as exc:
         return _report(RefreshResult("unavailable", detail=f"static preparation owner refused: {exc}"))
     if not prefix:
-        from .local_cache_refresh import refresh_local_cache
-
-        return await refresh_local_cache(repo_root)
+        return RefreshResult("skipped", detail="agent-worktrees unavailable; no retired instruction copies to remove")
     root = _checkout_root(repo_root).resolve()
     environment = _agent_worktrees_environment()
     if sys.platform == "darwin":

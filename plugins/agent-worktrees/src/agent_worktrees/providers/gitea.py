@@ -15,6 +15,7 @@ from typing import Any, TypedDict
 from urllib.parse import quote
 
 from ..pr_bar import Snapshot as BarSnapshot
+from ..pr_checks import ChecksReport
 from ..pr_contract import (
     Comment, CommentThread, PRDiff, PRSnapshot, RepoPolicy, Review,
     ReviewNudgeResult, ThreadsResult,
@@ -24,7 +25,9 @@ from .pr_source import gitea_source, pull_payload, source_object, source_text
 from .observation_credentials import (
     CredentialSource, ObservationCredentialError, ObservationCredentials,
 )
-from .gitea_pagination import COUNT_WRITE_OUT, counted_response, review_page
+from .gitea_curl import parse_dated_response, parse_response, transport_failure
+from .gitea_pagination import COUNT_WRITE_OUT, counted_page
+from .shadow_only import enforce_mutation_allowed
 
 # HTTP statuses (plus the synthetic 0 = curl-level failure) worth retrying when
 # resolving/attaching labels.  A label apply is a small, idempotent call against
@@ -119,7 +122,7 @@ class GiteaProvider:
             return read(method, url, token, invoke=run_cli, payload=payload, deadline=read_deadline)
         scheme = "to" + "ken "
         authorization = scheme + token
-        counted = review_page(method, url)
+        counted = counted_page(method, url)
         args = [
             "curl", "-sS", "-X", method, url,
             "-H", "Authorization: " + authorization,
@@ -139,25 +142,16 @@ class GiteaProvider:
         if counted:
             options["max_stdout_bytes"] = 1_048_584
         proc = run_cli(args, **options)
-        if proc.returncode != 0:
-            raise ProviderError(
-                f"curl failed talking to Gitea ({url}): "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
-            )
-        out = proc.stdout
-        nl = out.rfind("\n")
-        body, status_str = (out[:nl], out[nl + 1:]) if nl >= 0 else ("", out)
-        try:
-            status = int(status_str.strip())
-        except ValueError:
-            status = 0
-        return counted_response(status, body) if counted else (status, body)
+        if (response := parse_response(proc, counted=counted)) is None:
+            raise transport_failure(proc, token)
+        return response
 
     def create_pull(self, scope: PRScope, *, token: str | None = None) -> PullResult:
+        enforce_mutation_allowed("create_pull", provider=self.name)
         if not token:
             raise ProviderError(
                 "Gitea provider needs a token. Set 'pr.token_command' (e.g. a "
-                "vault fetch) or 'pr.token_env' in the repo config."
+                "vault fetch) or 'pr.token_env' in the repo config.", error_kind="no_token_configured",
             )
         url = self._api(scope.api_base, f"/repos/{scope.repo}/pulls")
         # Gitea (<= 1.26) has no native draft flag: a WIP title prefix IS its
@@ -182,10 +176,7 @@ class GiteaProvider:
                 f"Gitea PR creation failed (HTTP {status}) for "
                 f"{scope.repo} {scope.head}->{scope.base}: {body.strip()[:300]}"
             )
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError as e:
-            raise ProviderError(f"Gitea returned non-JSON PR response: {e}") from e
+        data = pull_payload(body)
         result = PullResult(
             url=str(data.get("html_url", "")),
             number=int(data["number"]) if data.get("number") is not None else None,
@@ -202,30 +193,32 @@ class GiteaProvider:
         token: str | ObservationCredentials,
         *,
         payload: dict[str, Any] | None = None,
+        raise_on_transport_error: bool = False,
     ) -> tuple[int, str]:
-        """``_curl`` with bounded retry on transient failures.
-        Returns ``(status, body)``; ``status == 0`` means a curl-level failure
-        persisted across all attempts.  A *transient* status (5xx / 408 / 429 /
-        curl error) is retried with exponential backoff; a permanent status
-        (2xx success or a 4xx) returns immediately.  This is the linchpin of the
-        label-apply reliability fix: the required ``source:<machine>`` labels
-        live on label-list **page 2**, so any single un-retried blip on that
-        page used to silently drop them (see ``_all_labels``).
+        """Retry transient responses with bounded exponential backoff.
+
+        A final curl error returns ``(0, "")`` unless the caller opts in to
+        raising it with its original diagnostics.
         """
         delay = _LABEL_BACKOFF
         response: tuple[int, str] = (0, "")
+        last_error: ProviderError | None = None
         for attempt in range(1, _LABEL_RETRIES + 1):
             try:
                 response = self._curl(method, url, token, payload=payload)
+                last_error = None
             except ObservationCredentialError:
                 raise
-            except ProviderError:
+            except ProviderError as error:
                 response = (0, "")
+                last_error = error
             status, _body = response
             if status not in _TRANSIENT_LABEL_HTTP or attempt == _LABEL_RETRIES:
-                return response
+                break
             time.sleep(delay)
             delay *= 2
+        if raise_on_transport_error and last_error is not None:
+            raise last_error
         return response
 
     def _all_labels(self, scope: PRScope, token: str) -> dict[str, int]:
@@ -312,6 +305,7 @@ class GiteaProvider:
         token: str | None = None,
     ) -> str:
         """Remove ``label`` from PR/issue ``number``; return an error string."""
+        enforce_mutation_allowed("remove_label", provider=self.name)
         if not token:
             return "Gitea provider needs a token to remove a label."
         scope = PRScope(repo=repo, head="", base="", title="", api_base=api_base)
@@ -352,6 +346,7 @@ class GiteaProvider:
         """
         from ..pr_contract import strip_wip_title
 
+        enforce_mutation_allowed("mark_ready", provider=self.name)
         if not token:
             return "Gitea provider needs a token to mark a PR ready."
         cur = title
@@ -455,7 +450,7 @@ class GiteaProvider:
         self, repo: str, number: int, *, api_base: str = "", token: str | None = None
     ) -> PullResult:
         if not token:
-            raise ProviderError("Gitea provider needs a token to query a PR.")
+            raise ProviderError("Gitea provider needs a token to query a PR.", error_kind="no_token_configured")
         status, body = self._curl(
             "GET", self._api(api_base, f"/repos/{repo}/pulls/{number}"), token,
         )
@@ -479,12 +474,20 @@ class GiteaProvider:
             head_url=source["head_url"],
         )
 
+    def observe_branch(
+        self, repo: str, branch: str, *, api_base: str = "", token: str | None = None
+    ) -> dict[str, str]:
+        """Read an exact authoritative remote branch tip via Gitea's branches API."""
+        from .gitea_observation import observe_branch
+
+        return observe_branch(self, repo, branch, api_base=api_base, token=token)
+
     def observe_head(
         self, repo: str, number: int, *, api_base: str = "", token: str | None = None
     ) -> PullResult:
         """Read the exact head and the Gitea server's HTTP ``Date`` together."""
         if not token:
-            raise ProviderError("Gitea provider needs a token to observe a PR head.")
+            raise ProviderError("Gitea provider needs a token to observe a PR head.", error_kind="no_token_configured")
         url = self._api(api_base, f"/repos/{repo}/pulls/{number}")
         proc = run_cli([
             "curl", "-sS", "-X", "GET", url,
@@ -493,24 +496,27 @@ class GiteaProvider:
             "-w", "\n%header{date}\n%{http_code}",
         ])
         if proc.returncode != 0:
-            raise ProviderError(
-                f"curl failed observing Gitea PR #{number}: "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
-            )
-        parts = proc.stdout.rsplit("\n", 2)
-        if len(parts) != 3:
-            raise ProviderError(f"Gitea PR #{number} observation was malformed.")
-        body, date_header, status_text = parts
+            recovered = parse_dated_response(proc)
+            if recovered is None:
+                raise transport_failure(proc, token)
+            status, date_header, body = recovered
+        else:
+            parts = proc.stdout.rsplit("\n", 2)
+            if len(parts) != 3:
+                raise ProviderError(f"Gitea PR #{number} observation was malformed.")
+            body, date_header, status_text = parts
+            try:
+                status = int(status_text.strip())
+            except ValueError as exc:
+                raise ProviderError(
+                    f"Gitea PR #{number} observation had no HTTP status."
+                ) from exc
+            if status == 0:
+                raise transport_failure(proc, token)
+            if status != 200:
+                raise ProviderError(f"Gitea PR #{number} lookup failed (HTTP {status}).")
         try:
-            status = int(status_text.strip())
-        except ValueError as exc:
-            raise ProviderError(
-                f"Gitea PR #{number} observation had no HTTP status."
-            ) from exc
-        if status != 200:
-            raise ProviderError(f"Gitea PR #{number} lookup failed (HTTP {status}).")
-        try:
-            data = json.loads(body)
+            data = pull_payload(body)
             observed_at = parsedate_to_datetime(date_header.strip()).isoformat()
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             raise ProviderError(
@@ -531,6 +537,7 @@ class GiteaProvider:
         api_base: str = "",
         token: str | None = None,
     ) -> str:
+        enforce_mutation_allowed("publish_source_marker", provider=self.name)
         if not token:
             return "Gitea provider needs a token to publish source attribution."
         status, response = self._curl(
@@ -610,39 +617,16 @@ class GiteaProvider:
         )
 
     def _combined_status_state(
-        self, repo: str, sha: str, api_base: str, token: str
+        self, repo: str, sha: str, api_base: str, token: str | ObservationCredentials
     ) -> str:
-        """CI rollup: success/failure/pending/none; unreadable status stays ""."""
-        if not sha:
-            return ""
-        try:
-            status, body = self._curl(
-                "GET",
-                self._api(api_base, f"/repos/{repo}/commits/{sha}/status"),
-                token,
-            )
-            if status != 200:
-                return ""
-            data = json.loads(body)
-        except (json.JSONDecodeError, OSError):
-            return ""
-        if not isinstance(data, dict):
-            return ""
-        # Some versions report "pending" even with no statuses attached.
-        statuses = data.get("statuses")
-        if not isinstance(statuses, list):
-            return ""
-        if isinstance(statuses, list) and not statuses:
-            return "none"
-        raw = str(data.get("state", "")).strip().lower()
-        # Gitea states: success | pending | failure | error | warning.
-        if raw in ("failure", "error"):
-            return "failure"
-        if raw == "success":
-            return "success"
-        if raw in ("pending", "warning"):
-            return "pending"
-        return ""
+        from .gitea_checks import read_combined_status_state
+        return read_combined_status_state(self, repo, sha, api_base, token)
+
+    def _combined_status_report(
+        self, repo: str, sha: str, api_base: str, token: str | ObservationCredentials,
+    ) -> ChecksReport:
+        from .gitea_checks import read_combined_status
+        return read_combined_status(self, repo, sha, api_base, token)
 
     def _all_review_objs(
         self, repo: str, number: int, api_base: str, token: str | ObservationCredentials
@@ -662,6 +646,7 @@ class GiteaProvider:
         actually present (the same "applied == verified present" guarantee the
         create path uses).  Returns "" on success, or a human-readable error.
         """
+        enforce_mutation_allowed("add_label", provider=self.name)
         if not token:
             return "Gitea provider needs a token to add a label."
         scope = PRScope(repo=repo, head="", base="", title="", api_base=api_base)
@@ -683,7 +668,7 @@ class GiteaProvider:
         + classified individually, so this returns just the identifiers.
         """
         if not token:
-            raise ProviderError("Gitea provider needs a token to list PRs.")
+            raise ProviderError("Gitea provider needs a token to list PRs.", error_kind="no_token_configured")
         scope = PRScope(repo=repo, head="", base="", title="", api_base=api_base)
         numbers: list[int] = []
         page = 1
@@ -704,7 +689,7 @@ class GiteaProvider:
             try:
                 batch = json.loads(body)
             except json.JSONDecodeError as exc:
-                raise ProviderError(f"Gitea returned non-JSON PR list: {exc}") from exc
+                raise ProviderError("Gitea returned non-JSON PR list.", error_kind="response_parse_failure") from exc
             if not isinstance(batch, list) or not batch:
                 break
             for p in batch:
@@ -714,6 +699,12 @@ class GiteaProvider:
                 break
             page += 1
         return tuple(numbers)
+
+    def list_open_pull_records(
+        self, repo: str, *, api_base: str = "", token: str | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        from .repository_inventory import gitea_open_pulls
+        return gitea_open_pulls(self, repo, api_base=api_base, token=token)
 
     def find_pull_by_head(
         self, repo: str, head: str, *, api_base: str = "", token: str | None = None
@@ -728,7 +719,8 @@ class GiteaProvider:
         default), or ``None`` when nothing matches.
         """
         if not token:
-            raise ProviderError("Gitea provider needs a token to find a PR by head.")
+            raise ProviderError("Gitea provider needs a token to find a PR by head.",
+                                error_kind="no_token_configured")
         page_size = 50
         for page in range(1, self._HEAD_SEARCH_MAX_PAGES + 1):
             status, body = self._curl_with_retry(
@@ -746,7 +738,7 @@ class GiteaProvider:
             try:
                 batch = json.loads(body)
             except json.JSONDecodeError as exc:
-                raise ProviderError(f"Gitea returned non-JSON PR list: {exc}") from exc
+                raise ProviderError("Gitea returned non-JSON PR list.", error_kind="response_parse_failure") from exc
             if not isinstance(batch, list) or not batch:
                 break
             for p in batch:
@@ -791,6 +783,7 @@ class GiteaProvider:
         bypass options do not apply here.
         """
         _ = (squash, delete_source_branch, bypass_policy, bypass_reason)
+        enforce_mutation_allowed("request_auto_complete", provider=self.name)
         if not automerge_label:
             return "gitea: no automerge_label bound to signal merge consent."
         return self.add_label(repo, number, automerge_label, api_base=api_base, token=token)
@@ -801,6 +794,7 @@ class GiteaProvider:
         delete_source_branch: bool = True, expected_head_sha: str = "",
     ) -> str:
         """Not implemented: direct merge (pr-merge --now) is GitHub-only today."""
+        enforce_mutation_allowed("merge_pull", provider=self.name)
         from .base import _unsupported_merge
         _ = (repo, number, squash, admin, api_base, token, delete_source_branch,
              expected_head_sha)
@@ -812,6 +806,7 @@ class GiteaProvider:
     ) -> str:
         """Not implemented: pr-abandon is GitHub-only today (Gitea's PR PATCH
         endpoint supports ``state: closed``, a straightforward future add)."""
+        enforce_mutation_allowed("close_pull", provider=self.name)
         from .base import _unsupported_close
         _ = (repo, number, api_base, token, comment)
         return _unsupported_close(self.name)
@@ -1021,6 +1016,7 @@ class GiteaProvider:
         token: str | None = None,
     ) -> str:
         """Post a general PR comment via Gitea's issue-comments endpoint."""
+        enforce_mutation_allowed("post_comment", provider=self.name)
         if not token:
             return "Gitea provider needs a token to post a comment."
         status, response = self._curl(
@@ -1047,6 +1043,7 @@ class GiteaProvider:
         api_base: str = "", token: str | None = None,
     ) -> str:
         """Publish a review verdict via Gitea's pulls-reviews endpoint."""
+        enforce_mutation_allowed("submit_review", provider=self.name)
         if not token:
             return "Gitea provider needs a token to submit a review."
         gitea_event = self._REVIEW_EVENT_MAP.get(event.upper())

@@ -57,9 +57,16 @@ controls live in `tools/test_typecheck_programs.py`.
 
 Bridge remains pending as a project. Its whole-file changed-code checks use
 a hash-locked extension of the service-index checker environment, adding
-Cryptography for its HTTPS certificate fixtures alongside Pydantic's typed
-models. This supplies validation dependencies without claiming
-that the complete Bridge source or test tree is strict.
+Cryptography for its HTTPS certificate fixtures and the declared ACP client
+for native consumer fixtures alongside Pydantic's typed models. This supplies
+validation dependencies without claiming that the complete Bridge source or
+test tree is strict.
+
+Core and Driver also remain pending. Their changed-file checks use the
+hash-locked Driver profile for the declared WebSocket and asynchronous fixture
+dependencies. Driver's native application fixtures additionally resolve the
+repository's actual `tools` imports through their declared import root. These
+checker inputs do not add runtime dependencies or qualify project admission.
 
 Materialized library copies under the strict services' `libs/` directories are
 inventoried separately as pending consumers. They do not inherit service
@@ -76,10 +83,12 @@ declared roots; these imports do not merge the two sets of analysis targets.
 An `--all` probe reports absent pending scopes without trying to check them;
 explicit scope checks and admitted empty scopes still refuse qualification.
 
-The promotion-produced `apps/worktree-manager` source tree has its own pending
-consumer owner, separate from the canonical Manager source and embedded
-libraries. Its build helper, package code and runtime resources remain in the
-physical inventory; other undeclared application trees still refuse. This is
+The promotion-produced `apps/<name>` source trees, beginning with
+`apps/worktree-manager`, have their own pending consumer owner, separate from
+the canonical sources and embedded libraries. Each declared application needs
+its own pending entry. Its build helper, package code and runtime resources
+remain in the physical inventory; other undeclared application trees still
+refuse. This is
 ownership accounting, not strict admission or an exclusion from `--new-code`:
 changed physical application files retain the whole-file strict ratchet.
 
@@ -88,43 +97,43 @@ changed physical application files retain the whole-file strict ratchet.
 From the source repository root, with Python and UV available:
 
 ```text
-python tools/typecheck.py --prepare
-python tools/typecheck.py --enforced
-python tools/typecheck.py --changed --base origin/dev
-python tools/typecheck.py --new-code --base origin/dev --prepare
-python tools/typecheck.py --new-code --base origin/dev
-python tools/typecheck.py lib-worktree-identity
-python tools/typecheck.py lib-bootstrap-killswitch
-python tools/typecheck.py lib-config-migrate --prepare
-python tools/typecheck.py lib-config-migrate
-python tools/typecheck.py lib-configuration-layers
-python tools/typecheck.py lib-core-delegation
-python tools/typecheck.py lib-docker-resource-producer
-python tools/typecheck.py lib-dropin-registry
-python tools/typecheck.py lib-endpoint-rendezvous
-python tools/typecheck.py lib-fleet-contracts
-python tools/typecheck.py lib-fleet-index-adapter lib-fleet-vault-adapter
-python tools/typecheck.py lib-installation-context
-python tools/typecheck.py lib-installer-readiness
-python tools/typecheck.py lib-lazy-cli-dispatch
-python tools/typecheck.py lib-machine-transport --prepare
-python tools/typecheck.py lib-machine-transport
-python tools/typecheck.py lib-peer-launch
-python tools/typecheck.py lib-plugin-activation --prepare
-python tools/typecheck.py lib-plugin-activation
-python tools/typecheck.py lib-plugin-resolve
-python tools/typecheck.py lib-process-telemetry --prepare
-python tools/typecheck.py lib-process-telemetry
-python tools/typecheck.py lib-repository-policy
-python tools/typecheck.py lib-remote-login-shell-remaining
-python tools/typecheck.py lib-session-liveness-probe-remaining
-python tools/typecheck.py lib-single-instance-lease
-python tools/typecheck.py lib-update-telemetry
-python tools/typecheck.py lib-work-coalescing-singleton
-python tools/typecheck.py lib-worktree-identity-remaining
-python tools/typecheck.py agent-roles
-python tools/typecheck.py --inventory
-python tools/typecheck.py --inventory --json
+tools/run-python tools/typecheck.py --prepare
+tools/run-python tools/typecheck.py --enforced
+tools/run-python tools/typecheck.py --changed --base origin/dev
+tools/run-python tools/typecheck.py --new-code --base origin/dev --prepare
+tools/run-python tools/typecheck.py --new-code --base origin/dev
+tools/run-python tools/typecheck.py lib-worktree-identity
+tools/run-python tools/typecheck.py lib-bootstrap-killswitch
+tools/run-python tools/typecheck.py lib-config-migrate --prepare
+tools/run-python tools/typecheck.py lib-config-migrate
+tools/run-python tools/typecheck.py lib-configuration-layers
+tools/run-python tools/typecheck.py lib-core-delegation
+tools/run-python tools/typecheck.py lib-docker-resource-producer
+tools/run-python tools/typecheck.py lib-dropin-registry
+tools/run-python tools/typecheck.py lib-endpoint-rendezvous
+tools/run-python tools/typecheck.py lib-fleet-contracts
+tools/run-python tools/typecheck.py lib-fleet-index-adapter lib-fleet-vault-adapter
+tools/run-python tools/typecheck.py lib-installation-context
+tools/run-python tools/typecheck.py lib-installer-readiness
+tools/run-python tools/typecheck.py lib-lazy-cli-dispatch
+tools/run-python tools/typecheck.py lib-machine-transport --prepare
+tools/run-python tools/typecheck.py lib-machine-transport
+tools/run-python tools/typecheck.py lib-peer-launch
+tools/run-python tools/typecheck.py lib-plugin-activation --prepare
+tools/run-python tools/typecheck.py lib-plugin-activation
+tools/run-python tools/typecheck.py lib-plugin-resolve
+tools/run-python tools/typecheck.py lib-process-telemetry --prepare
+tools/run-python tools/typecheck.py lib-process-telemetry
+tools/run-python tools/typecheck.py lib-repository-policy
+tools/run-python tools/typecheck.py lib-remote-login-shell-remaining
+tools/run-python tools/typecheck.py lib-session-liveness-probe-remaining
+tools/run-python tools/typecheck.py lib-single-instance-lease
+tools/run-python tools/typecheck.py lib-update-telemetry
+tools/run-python tools/typecheck.py lib-work-coalescing-singleton
+tools/run-python tools/typecheck.py lib-worktree-identity-remaining
+tools/run-python tools/typecheck.py agent-roles
+tools/run-python tools/typecheck.py --inventory
+tools/run-python tools/typecheck.py --inventory --json
 ```
 
 `--new-code` is a whole-file strict ratchet, including files under pending
@@ -166,10 +175,11 @@ Dispatch's pending project extends the service-index checker profile with the
 real MCP, HTTPX2 and Uvicorn declarations used by its routes, client and tests.
 The separate flat hash lock does not change runtime dependencies or admit the
 remaining project.
-Worktrees' pending project uses the build checker pins plus CommonMark and its
-third-party declarations in `typecheck-worktrees-requirements.txt`, so selected
-metadata/source-attribution files are checked against the real Markdown parser.
-This does not admit the unchanged Worktrees project.
+Worktrees' pending project uses the build checker pins plus Marko's annotated
+CommonMark parser in `typecheck-worktrees-requirements.txt`, so selected
+metadata/source-attribution files are checked against the real Markdown parser
+without a separate stub-package dependency. This does not admit the unchanged
+Worktrees project.
 Worktrees' selected session fixtures resolve their actual `conftest` helpers
 through that plugin's test import root, not an unrelated same-named module.
 Focused artifact-consumer tests also resolve their repository runner helpers
@@ -182,6 +192,13 @@ build-bearing service projects, so standalone build helpers and their shipped
 copies retain checked third-party command-class contracts.
 The existing TOML fallback is installed in checker environments regardless of
 the host Python version, because analysis still targets Python 3.10.
+Machines uses `tools/typecheck-machines-requirements.txt`, a flat extension of
+the YAML checker lock with its seasoned `dbus-fast` dependency. The runtime
+dependency remains Linux-only; this checker profile supplies the actual typed
+library without changing the project's analysis targets or admission level.
+Manager's existing checker profile likewise supplies its already-declared
+typed `dbus-next` dependency for native absence-observer source and fixtures;
+runtime dependency policy, analysis targets and pending admission are unchanged.
 Repository tooling uses a separate flat lock with YAML support and Coverage's
 typed plugin API. Its declared `tools` and Versioned Runtime import roots bind
 the actual first-party source rather than treating local helpers as missing
@@ -451,10 +468,10 @@ qualification remain separate evidence.
 ## Migration diagnostics
 
 ```text
-python tools/typecheck.py <project-name> --prepare
-python tools/typecheck.py <project-name> --strict
-python tools/typecheck.py --all
-python tools/typecheck.py --enforced --require-complete
+tools/run-python tools/typecheck.py <project-name> --prepare
+tools/run-python tools/typecheck.py <project-name> --strict
+tools/run-python tools/typecheck.py --all
+tools/run-python tools/typecheck.py --enforced --require-complete
 ```
 
 - `pending` scopes are diagnostic probes, never passing admissions.
@@ -495,6 +512,11 @@ For example, `["tools", "plugins/agent-worktrees/scripts"]` exposes those ordina
 first-party helper directories after the existing checker import roots. These
 are real source directories, not module aliases, stubs or arbitrary MyPy options.
 Malformed, duplicate, missing, non-directory and redirected roots are refused.
+One narrow exception applies while loading the manifest: a missing declared
+root that the promotion release scope excludes (a Dev-only path omitted from a
+promoted Main tree) is tolerated, so the portfolio still loads there. Such a
+root remains required for checking; a project that is actually checked
+revalidates its roots and refuses the missing one.
 An explicit root's absolute path must not contain the native path-list separator,
 including in a repository ancestor. For explicit-root projects, the checker also
 refuses that separator in any final search component, including inherited source
@@ -584,8 +606,8 @@ checker lease. Views live beside, not inside, the prepared venv because MyPy
 refuses its own environment as an import root.
 
 ```text
-python tools/typecheck.py lib-installation-context
-python tools/typecheck.py lib-installation-context --strict
+tools/run-python tools/typecheck.py lib-installation-context
+tools/run-python tools/typecheck.py lib-installation-context --strict
 ```
 
 The complete canonical project is **strictly admitted** on both declared targets:
@@ -686,7 +708,19 @@ Portable parameter strings are typing witnesses, not captured native paths.
 Diagnostics identify the original expression range rather than inventing a
 column mapping through concatenated strings. Generated-file epochs, nested
 parent constants and the quoted shell body retain separate roles.
-Source, structural, member and executable-asset drift refuses qualification.
+The declaration names each producer's role, origins, transport and call or
+write-site count, and each other file write by its function. It records no
+file digests, expression shapes or line positions, so editing a member needs no
+declaration change (see "No same-PR hash pins" in `CONTRIBUTING.md`). Members
+and executable assets are read from the checkout, and every pass recounts their
+producers: an undeclared, missing or extra producer, call site or file write
+refuses qualification. The recount is static and cannot see every way code can
+start Python, such as an interpreter held in a variable, a computed `.py` file
+name or a shebang. A post-merge change trigger covers what member and asset
+digests used to force into review: each push to `dev` that changes a Harness
+member or executable asset opens, or comments on, one `emitted-inputs-review`
+issue (`.github/workflows/emitted-inputs-review.yml`) asking a maintainer to
+re-review the declaration.
 These checks do not qualify native execution, shell behavior, physical
 relocation, shipped copies or the full composed-consumer/promotion gate.
 
@@ -704,7 +738,7 @@ repository import closure. Their bytes and actor-free decision coverage join
 the existing promotion manifest; the unit runner retains its separate
 qualification-framework role.
 
-`python tools/check-release-controller-compatibility.py --main-ref origin/main`
+`tools/run-python tools/check-release-controller-compatibility.py --main-ref origin/main`
 validates this prepared sequence and reports `candidate_types_prepared`
 separately from `candidate_types_active`. A prepared source proposal does not
 activate Main's independently owned controller. Reviewed Main adoption landed in

@@ -21,34 +21,80 @@ holding a lock/mutex) after the caller has already given up and returned.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+import contextlib
+import contextvars
 import os
 import math
 import platform
 import subprocess
 import threading
 import time
-from typing import Literal, overload
+from typing import IO, Any, Literal, cast, overload
 
 #: 180s covers the documented worst-case provisioning ETA (120s) plus buffer
 #: for a contended provisioning mutex.
 DEFAULT_PUSH_TIMEOUT = 180.0
 OBSERVATION_CLEANUP_SECONDS = 5.0
 
+_PROBE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "git_probe_deadline", default=None,
+)
+
+
+def probe_deadline() -> float | None:
+    """Return the active cooperative monotonic deadline for Git probes, if any."""
+    return _PROBE_DEADLINE.get()
+
+
+@contextlib.contextmanager
+def probe_deadline_scope(deadline_at: float | None) -> Iterator[None]:
+    """Bind a cooperative monotonic deadline inherited across ``copy_context()`` workers."""
+    current = _PROBE_DEADLINE.get()
+    effective = (
+        min(current, deadline_at)
+        if current is not None and deadline_at is not None
+        else (deadline_at if deadline_at is not None else current)
+    )
+    token = _PROBE_DEADLINE.set(effective)
+    try:
+        yield
+    finally:
+        _PROBE_DEADLINE.reset(token)
+
+
+def capped_timeout(base: float, *, cmd: Sequence[str] = ("git",)) -> float:
+    """Return *base* capped by any active ``probe_deadline_scope``; raise on expiry."""
+    limit = _PROBE_DEADLINE.get()
+    if limit is None:
+        return base
+    remaining = limit - time.monotonic()
+    if remaining <= 0.0:
+        raise subprocess.TimeoutExpired(list(cmd), 0.0)
+    return min(base, remaining)
+
 
 class ObservationUnavailable(subprocess.SubprocessError):
     """The observation cannot acquire its own descendant containment."""
 
 
+def _mark_started(error: subprocess.TimeoutExpired, started: bool) -> subprocess.TimeoutExpired:
+    setattr(error, "observation_started", started)
+    return error
+
+
 class _ObservationReader:
-    def __init__(self, stream):
-        self.stream, self.chunks, self.error = stream, [], None
+    def __init__(self, stream: IO[bytes]) -> None:
+        self.stream = stream
+        self.chunks: list[bytes] = []
+        self.error: BaseException | None = None
         self.done = threading.Event()
         self.attempted = False
-        self.launch_failure = None
+        self.launch_failure: RuntimeError | None = None
         self.never_started = False
         self.thread = threading.Thread(target=self._read, name="git-observation-pipe", daemon=True)
 
-    def confirm_never_started(self):
+    def confirm_never_started(self) -> bool:
         if self.never_started:
             return True
         if self.launch_failure is None:
@@ -61,14 +107,14 @@ class _ObservationReader:
         try:
             # Thread.start registers pending creation before the native launch;
             # bootstrap records identity/start before removing that registration.
-            self.never_started = (
+            self.never_started = bool(
                 self.thread not in pending and self.thread.ident is None and not started.is_set()
             )
             return self.never_started
         finally:
             lock.release()
 
-    def _read(self):
+    def _read(self) -> None:
         try:
             while chunk := self.stream.read(65536):
                 self.chunks.append(chunk)
@@ -81,29 +127,36 @@ class _ObservationReader:
 class _ObservationProcess:
     """Local reader/root custody for the private atomic Windows adapter."""
 
-    def __init__(self, args, *, command_deadline, cleanup_deadline):
+    native: Any
+    job: Any
+    stdin: Any
+    stdout: Any
+    stderr: Any
+
+    def __init__(self, args: Any, *, command_deadline: float, cleanup_deadline: float) -> None:
         self.args, self.deadline = args, command_deadline
         self.cleanup_deadline = cleanup_deadline
         self.native = self.job = None
-        self.readers = []
+        self.readers: list[_ObservationReader] = []
         self.cleaning = False
 
-    def attach(self, native, job):
+    def attach(self, native: Any, job: Any) -> None:
         self.native, self.job = native, job
         self.stdin, self.stdout, self.stderr = native.stdin, native.stdout, native.stderr
         for stream in (self.stdout, self.stderr):
             self.readers.append(_ObservationReader(stream))
 
     @property
-    def returncode(self):
-        return self.native.returncode
+    def returncode(self) -> int | None:
+        code: int | None = self.native.returncode
+        return code
 
-    def begin_cleanup(self):
+    def begin_cleanup(self) -> None:
         self.cleaning = True
         self.deadline = self.cleanup_deadline
 
-    def communicate(self, *, timeout):
-        def remaining():
+    def communicate(self, *, timeout: float) -> tuple[str, ...]:
+        def remaining() -> float:
             return 0 if timeout == 0 else min(timeout, max(0, self.deadline - time.monotonic()))
 
         for reader in self.readers:
@@ -131,10 +184,11 @@ class _ObservationProcess:
             .replace("\r\n", "\n").replace("\r", "\n") for reader in self.readers
         )
 
-    def wait(self, *, timeout):
-        return self.native.wait(timeout)
+    def wait(self, *, timeout: float) -> int:
+        code: int = self.native.wait(timeout)
+        return code
 
-    def close(self):
+    def close(self) -> None:
         if not self.cleaning or self.returncode is None or any(
             not reader.done.is_set() or (
                 reader.attempted and not reader.never_started and reader.thread.is_alive()
@@ -148,7 +202,9 @@ class _ObservationProcess:
         self.native.close()
 
 
-def _spawn_observation(cmd, *, cwd, env, deadline, command_deadline):
+def _spawn_observation(
+    cmd: list[str], *, cwd: Any, env: Any, deadline: float, command_deadline: float,
+) -> tuple[_ObservationProcess, Any]:
     from agent_procutil._windows_caller_owned import spawn
     from agent_procutil.owned_process import OwnedCleanupError
 
@@ -159,13 +215,17 @@ def _spawn_observation(cmd, *, cwd, env, deadline, command_deadline):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
     except OwnedCleanupError as error:
-        attachment_error = None
+        attachment_error: BaseException | None = None
         try:
             process.attach(error.process, error.job)
         except BaseException as interrupted_attachment:
             attachment_error = interrupted_attachment
         failure = ObservationCleanupError("atomic creation cleanup was not confirmed")
         failure.process, failure.job = process, error.job
+        # Explicit evidence about the native root procutil returned, kept apart
+        # from the facade so an interrupted attachment cannot hide it.
+        failure.creation_root = error.process
+        failure.creation_refused = error.process is None
         failure.cleanup_resources = error.cleanup_resources
         failure.operation_error = getattr(error, "operation_error", error.__cause__)
         cleanup_error = getattr(error, "cleanup_error", None)
@@ -192,10 +252,42 @@ def _spawn_observation(cmd, *, cwd, env, deadline, command_deadline):
     return process, job
 
 
+_CLEANUP_SETTLE_GUARD = threading.Lock()
+
+
 class ObservationCleanupError(subprocess.SubprocessError):
     """An owned observation did not confirm complete cleanup."""
 
+    process: Any
+    job: Any
+    cleanup_resources: Any
+    operation_error: BaseException | None
+    cleanup_error: BaseException
+    attachment_error: BaseException | None
+    creation_root: Any
+    creation_refused: bool
+    observation_deadline: float
+    observation_path: Any
+    _job_empty_confirmed: bool
+    _settled: bool
+    _settle_lock: threading.Lock
+
     def try_settle(self) -> bool:
+        if getattr(self, "_settled", False):
+            return True
+        with _CLEANUP_SETTLE_GUARD:
+            lock = getattr(self, "_settle_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._settle_lock = lock
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            return self._try_settle_locked()
+        finally:
+            lock.release()
+
+    def _try_settle_locked(self) -> bool:
         if getattr(self, "_settled", False):
             return True
         uncertain_resources = getattr(self, "cleanup_resources", ())
@@ -210,6 +302,21 @@ class ObservationCleanupError(subprocess.SubprocessError):
         if uncertain_resources:
             # An interrupted close may already have released a reusable handle.
             return False
+        if getattr(self.process, "native", True) is None:
+            root = getattr(self, "creation_root", None)
+            if root is not None:
+                # Attachment was interrupted before it stored the returned root;
+                # resume that custody instead of releasing it.
+                self.process.attach(root, self.job)
+            elif getattr(self, "creation_refused", False):
+                # Creation was refused before procutil returned a native root, so
+                # the confirmed-empty owned Job is the only custody to settle.
+                if getattr(self.process, "readers", ()):
+                    return False
+                self._settled = True
+                return True
+            else:
+                return False
         try:
             if hasattr(self.process, "begin_cleanup"):
                 self.process.begin_cleanup()
@@ -230,12 +337,10 @@ class ObservationCleanupPending(subprocess.SubprocessError):
     """The existing observation owner has not released this scope."""
 
 
-def _observation_options(deadline: float, *, cap: float | None = None) -> dict:
+def _observation_options(deadline: float, *, cap: float | None = None) -> dict[str, Any]:
     remaining = deadline - time.monotonic()
     if remaining <= OBSERVATION_CLEANUP_SECONDS:
-        error = subprocess.TimeoutExpired("git observation", max(0, remaining))
-        error.observation_started = False
-        raise error
+        raise _mark_started(subprocess.TimeoutExpired("git observation", max(0, remaining)), False)
     return {
         "timeout": min(remaining, cap) if cap is not None else remaining,
         "kill_tree": True, "observation_deadline": deadline,
@@ -245,13 +350,14 @@ def _observation_options(deadline: float, *, cap: float | None = None) -> dict:
 def _observation_wait(cmd: list[str], deadline: float, reserve: float = 0) -> float:
     remaining = deadline - time.monotonic() - reserve
     if remaining <= 0:
-        error = subprocess.TimeoutExpired(cmd, 0)
-        error.observation_started = False
-        raise error
+        raise _mark_started(subprocess.TimeoutExpired(cmd, 0), False)
     return remaining
 
 
-def _run_observation(cmd: list[str], *, cwd, env: dict, timeout, deadline: float):
+def _run_observation(
+    cmd: list[str], *, cwd: str | os.PathLike[str] | None, env: dict[str, str],
+    timeout: float | None, deadline: float,
+) -> subprocess.CompletedProcess[str]:
     if platform.system() != "Windows":
         raise ObservationUnavailable("bounded observation is Windows-only; POSIX work remains open")
     from agent_procutil.owned_process import require_caller_owned_support
@@ -264,17 +370,15 @@ def _run_observation(cmd: list[str], *, cwd, env: dict, timeout, deadline: float
     if timeout is not None:
         wait = min(wait, timeout)
     if wait <= 0:
-        error = subprocess.TimeoutExpired(cmd, 0)
-        error.observation_started = False
-        raise error
+        raise _mark_started(subprocess.TimeoutExpired(cmd, 0), False)
     command_deadline = min(deadline - OBSERVATION_CLEANUP_SECONDS, time.monotonic() + wait)
     _observation_wait(cmd, command_deadline)
     try:
         proc, job = _spawn_observation(
             cmd, cwd=cwd, env=env, deadline=deadline, command_deadline=command_deadline,
         )
-    except (RuntimeError, OSError) as error:
-        raise ObservationUnavailable(str(error)) from error
+    except (RuntimeError, OSError) as spawn_error:
+        raise ObservationUnavailable(str(spawn_error)) from spawn_error
     if job is None:
         failure = ObservationCleanupError("strict observation Job unavailable after launch")
         failure.process, failure.job = proc, job
@@ -282,7 +386,7 @@ def _run_observation(cmd: list[str], *, cwd, env: dict, timeout, deadline: float
         raise failure
     stdout = stderr = ""
     job_empty_confirmed = False
-    operation_error = None
+    operation_error: BaseException | None = None
     try:
         try:
             stdout, stderr = proc.communicate(
@@ -291,7 +395,7 @@ def _run_observation(cmd: list[str], *, cwd, env: dict, timeout, deadline: float
         except BaseException as error:
             operation_error = error
             if isinstance(error, subprocess.TimeoutExpired):
-                error.observation_started = True
+                _mark_started(error, True)
             raise
     finally:
         try:
@@ -306,22 +410,22 @@ def _run_observation(cmd: list[str], *, cwd, env: dict, timeout, deadline: float
                     stream.close()
             if hasattr(proc, "close"):
                 proc.close()
-        except BaseException as error:
+        except BaseException as cleanup_error:
             failure = ObservationCleanupError("observation cleanup was not confirmed")
             failure.process, failure.job = proc, job
             failure._job_empty_confirmed = job_empty_confirmed
             failure.operation_error = operation_error
-            if isinstance(error, (KeyboardInterrupt, SystemExit)) and not isinstance(
+            if isinstance(cleanup_error, (KeyboardInterrupt, SystemExit)) and not isinstance(
                 operation_error, (KeyboardInterrupt, SystemExit),
             ):
-                failure.operation_error = error
-            failure.cleanup_error = error
+                failure.operation_error = cleanup_error
+            failure.cleanup_error = cleanup_error
             failure.observation_deadline, failure.observation_path = deadline, cwd
-            raise failure from error
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            raise failure from cleanup_error
+    return subprocess.CompletedProcess(cmd, cast(int, proc.returncode), stdout, stderr)
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
+def _kill_tree(proc: subprocess.Popen[Any]) -> None:
     """Terminate *proc* and, best-effort, its descendant tree on a stall.
 
     A PID-based tree sweep (``taskkill /T`` on Windows, ``killpg`` on
@@ -359,9 +463,10 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         else:
             import signal
             try:
-                group = os.getpgid(proc.pid)
-                if group != os.getpgrp():
-                    os.killpg(group, signal.SIGKILL)
+                # POSIX-only APIs; looked up dynamically so the win32 typecheck stays clean.
+                group = getattr(os, "getpgid")(proc.pid)
+                if group != getattr(os, "getpgrp")():
+                    getattr(os, "killpg")(group, getattr(signal, "SIGKILL"))
             except (ProcessLookupError, PermissionError):
                 pass
     try:
@@ -372,7 +477,7 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 @overload
 def run_bounded(
-    cmd: list[str], *, cwd: str | os.PathLike | None, env: dict, timeout: float | None,
+    cmd: list[str], *, cwd: str | os.PathLike[str] | None, env: dict[str, str], timeout: float | None,
     inherit_process_group: bool = False, binary: Literal[False] = False, input: None = None,
     observation_deadline: float | None = None,
 ) -> subprocess.CompletedProcess[str]: ...
@@ -380,14 +485,14 @@ def run_bounded(
 
 @overload
 def run_bounded(
-    cmd: list[str], *, cwd: str | os.PathLike | None, env: dict, timeout: float | None,
+    cmd: list[str], *, cwd: str | os.PathLike[str] | None, env: dict[str, str], timeout: float | None,
     inherit_process_group: bool = False, binary: Literal[True], input: bytes | None = None,
     observation_deadline: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]: ...
 
 
 def run_bounded(
-    cmd: list[str], *, cwd: str | os.PathLike | None, env: dict, timeout: float | None,
+    cmd: list[str], *, cwd: str | os.PathLike[str] | None, env: dict[str, str], timeout: float | None,
     inherit_process_group: bool = False, binary: bool = False, input: bytes | None = None,
     observation_deadline: float | None = None,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
@@ -416,11 +521,13 @@ def run_bounded(
     from agent_procutil import detached_kwargs, no_window_kwargs, spawn_sync_in_kill_on_close_job
 
     windows = platform.system() == "Windows"
+    stdin_options: dict[str, Any] = {"stdin": subprocess.PIPE} if input is not None else {}
+    text_options: dict[str, Any] = {} if binary else {"encoding": "utf-8", "errors": "replace"}
     proc, job = spawn_sync_in_kill_on_close_job(
         cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=not binary, env=env,
-        **({"stdin": subprocess.PIPE} if input is not None else {}),
-        **({} if binary else {"encoding": "utf-8", "errors": "replace"}),
+        **stdin_options,
+        **text_options,
         require_job=windows,
         allow_breakaway=False,
         **(no_window_kwargs() if windows else {} if inherit_process_group else detached_kwargs()),
@@ -459,7 +566,7 @@ def message(exc: subprocess.TimeoutExpired, timeout: float | None) -> str:
     def _text(raw: object) -> str:
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", "replace")
-        return (raw or "").strip()
+        return raw.strip() if isinstance(raw, str) else ""
 
     partial = "\n".join(t for t in (_text(exc.stdout), _text(exc.stderr)) if t)
     lines = [

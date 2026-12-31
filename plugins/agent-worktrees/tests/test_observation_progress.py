@@ -1,5 +1,6 @@
 """Cooperative progress and inventory capture stay inside their owner scope."""
 
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +25,9 @@ def test_roster_progress_reaches_classification_and_serialization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[str] = []
+    progress_tids: list[int] = []
+    caller_tid = threading.get_ident()
+    events_lock = threading.Lock()
     records = [
         UnloadedRecord(
             worktree_id=name, branch="worktree/" + name, worktree_path=str(tmp_path / name),
@@ -51,12 +55,19 @@ def test_roster_progress_reaches_classification_and_serialization(
     monkeypatch.setattr(delegate_cli, "annotate_delegate_graph", lambda *a, **k: None)
 
     def classify(path: str, *args: Any, **options: Any) -> git_ops.WorktreeStateInfo:
-        events.append("classify:" + Path(path).name)
+        with events_lock:
+            events.append("classify:" + Path(path).name)
         return git_ops.WorktreeStateInfo(git_ops.WorktreeState.WIP)
 
     def serialize(record: tracking.WorktreeRecord, **options: Any) -> dict[str, Any]:
-        events.append("serialize:" + record.worktree_id)
+        with events_lock:
+            events.append("serialize:" + record.worktree_id)
         return {"worktree_id": record.worktree_id, "title": record.title}
+
+    def on_progress() -> None:
+        with events_lock:
+            progress_tids.append(threading.get_ident())
+            events.append("progress")
 
     monkeypatch.setattr(git_ops, "classify_worktree", classify)
     monkeypatch.setattr(core, "_worktree_to_dict", serialize)
@@ -70,12 +81,17 @@ def test_roster_progress_reaches_classification_and_serialization(
     monkeypatch.setattr(runtime, "publication_failed", lambda *a: pytest.fail("publication failed"))
     try:
         assert producer.publish_active_project(
-            runtime, on_progress=lambda: events.append("progress"),
+            runtime, on_progress=on_progress,
         ) == 2
-        assert events == [
-            "progress", "classify:one", "progress", "classify:two",
+        classify_phase = events[:4]
+        serialize_phase = events[4:]
+        assert sorted(classify_phase) == [
+            "classify:one", "classify:two", "progress", "progress",
+        ]
+        assert serialize_phase == [
             "progress", "serialize:one", "progress", "serialize:two",
         ]
+        assert progress_tids == [caller_tid] * 4
         assert len(published) == 1
         observation_boundary()
         assert events[-1] == "serialize:two"

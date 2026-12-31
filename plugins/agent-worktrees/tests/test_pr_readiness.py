@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlparse
 import pytest
 
 from agent_worktrees import __main__ as cli
-from agent_worktrees import config as cfg, output, pr_cli, pr_config, pr_readiness
+from agent_worktrees import config as cfg, front_door_cli, output, pr_cli, pr_config, pr_readiness
 from agent_worktrees.providers import azure_devops as azure
 
 REPO = "Source Project/repository"
@@ -97,7 +97,7 @@ def test_ready_mutates_only_native_draft_and_preserves_every_independent_gate(ba
     {"isDraft": None}, {"isDraft": 1}, {"status": None},
     {"status": "completed"}, {"status": "abandoned"},
 ])
-def test_ready_refuses_invalid_or_terminal_evidence_before_write(backend: Backend, damage: dict) -> None:
+def test_ready_refuses_invalid_or_terminal_evidence_before_write(backend: Backend, damage: dict[str, Any]) -> None:
     backend.pull.update(damage)
     result = ready()
     assert not result["ok"] and result["actions"]["draft"]["status"] == "not-attempted"
@@ -128,7 +128,7 @@ def author(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> cfg.Config:
     config = cfg.Config(srcroot=str(tmp_path), machine="test", platform="linux",
                         repo_name="caller", repos={"caller": caller})
     monkeypatch.setattr(cfg, "load_config", lambda *args: config)
-    monkeypatch.setattr(cli.front_door_cli, "resolve_invocation_project", lambda *args: True)
+    monkeypatch.setattr(front_door_cli, "resolve_invocation_project", lambda *args: True)
     monkeypatch.setattr(pr_cli, "require_claimant_worktree", lambda *_: ("claimant", ""))
     monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug",
                         lambda *_: pr_config.ForeignRepoResolution(target, REPO))
@@ -198,7 +198,7 @@ def test_ready_invalid_explicit_policy_never_uses_ambient_target(
     assert not backend.methods
 
 
-@pytest.mark.parametrize("binding", ["unregistered", "disabled", "github"])
+@pytest.mark.parametrize("binding", ["unregistered", "disabled", "gitea"])
 def test_ready_refuses_unqualified_target_without_caller_fallback(
     backend: Backend, author: cfg.Config, monkeypatch: pytest.MonkeyPatch, binding: str,
 ) -> None:
@@ -301,7 +301,7 @@ def test_ready_project_resolution_exception_and_strict_syntax(
     def fail(*args: Any) -> None:
         raise ValueError("project registry unavailable")
 
-    monkeypatch.setattr(cli.front_door_cli, "resolve_invocation_project", fail)
+    monkeypatch.setattr(front_door_cli, "resolve_invocation_project", fail)
     argv = ["pr-author-ready", "--repo", REPO, "--number", "7", "--json"]
     with output.capture_json_output() as capture:
         assert cli.main(argv) == 1

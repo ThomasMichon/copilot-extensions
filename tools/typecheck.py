@@ -37,11 +37,11 @@ from tools.typecheck_bootstrap_views import (  # noqa: E402
     INPUTS as BOOTSTRAP_INPUTS, bootstrap_view, require_bootstrap_version,
     SELECTOR_INPUTS, powershell_selector_view, posix_selector_view,
 )
-from tools.typecheck_new_code import select_new_code  # noqa: E402
+from tools.typecheck_new_code import select_new_code, unchanged_cold_toolkit_moves  # noqa: E402
 from tools.typecheck_programs import (  # noqa: E402
     Program, ProgramError, _import_suffix as _import_suffix, _run as _run,
     InstallerOverlay, check_independent_project, check_ordinary_program,
-    git_environment as git_environment,
+    emit_output, git_environment as git_environment, run_selected_projects,
 )
 from installer_dependency_policy import DependencyPolicyError, run_uv_install  # noqa: E402
 from single_instance_lease import AlreadyRunningError  # noqa: E402
@@ -155,7 +155,7 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
             _relative(path) for path in _strings(row.get("import_roots", []), "import_roots", allow_empty=True)
         )
         for path in import_roots:
-            _import_directory(root, path)
+            _import_directory(root, path, declared=True)
         program_rows = row.get("program_roots", [])
         if not isinstance(program_rows, list):
             raise TypecheckError("program_roots must be a list of independent programs")
@@ -165,11 +165,9 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
             if set(program) != {"root", "import_roots"} or not isinstance(program["root"], str):
                 raise TypecheckError("Invalid independent program fields")
             directory = _relative(program["root"])
-            program_imports = tuple(_relative(path) for path in _strings(
-                program["import_roots"], "program import_roots",
-            ))
+            program_imports = tuple(_relative(path) for path in _strings(program["import_roots"], "program import_roots"))
             for path in (directory, *program_imports):
-                _import_directory(root, path)
+                _import_directory(root, path, declared=True)
             if any(path != directory and not path.startswith(directory + "/") for path in program_imports):
                 raise TypecheckError("Independent program imports must stay within its root")
             program_roots.append(Program(directory, program_imports))
@@ -187,16 +185,18 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
     return tuple(projects)
 
 
-def _import_directory(root: Path, relative: str) -> Path:
+def _import_directory(root: Path, relative: str, *, declared: bool = False) -> Path:
+    if declared and not os.path.lexists(root / relative):
+        from tools.promotion_release_scope import omits  # lazy: copied checker closures may omit it
+        if omits(root, relative):
+            return root / relative  # a promoted tree omits release-excluded Dev-only roots; checked projects revalidate
     _import_identity(root, directory=True)
     directory = root
     for part in _relative(relative).split("/"):
         directory /= part
         _import_identity(directory, directory=True)
     if os.pathsep in str(directory.absolute()):
-        raise TypecheckError(
-            f"Import root contains the native path-list separator: {directory}"
-        )
+        raise TypecheckError(f"Import root contains the native path-list separator: {directory}")
     return directory
 
 
@@ -487,7 +487,7 @@ def new_code_changes(root: Path, base: str, head: str | None = None) -> tuple[st
     if result.returncode:
         raise TypecheckError(result.stderr.strip() or "Git untracked inventory failed")
     changes.update(_relative(path) for path in result.stdout.split("\0") if path)
-    return tuple(sorted(changes))
+    return tuple(sorted(changes - unchanged_cold_toolkit_moves(root, base, head, changes)))
 
 
 def python_paths(root: Path = ROOT) -> tuple[str, ...]:
@@ -841,14 +841,14 @@ def _check_program(
                     finally:
                         if input_verifier is not None:
                             input_verifier()
-            print(f"[{project.level}] {project.name} (Python {version}, {platform}, {physical_count} physical files, {len(files)} targets)")
+            emit_output(f"[{project.level}] {project.name} (Python {version}, {platform}, {physical_count} physical files, {len(files)} targets)")
             if supplemental:
-                print(f"Supplemental portable emitted programs: {supplemental}; no native execution qualification")
+                emit_output(f"Supplemental portable emitted programs: {supplemental}; no native execution qualification")
             if project.name == "lib-payload-invocation" and version == "3.10":
-                print("Bootstrap: Python 3.10 checks its exit guard only; full body requires Python 3.11.")
+                emit_output("Bootstrap: Python 3.10 checks its exit guard only; full body requires Python 3.11.")
             render: Callable[[str], str] = payload.diagnostics if payload else lambda text: text
-            print(views.diagnostics(render(result.stdout)), end="")
-            print(views.diagnostics(render(result.stderr)), end="", file=sys.stderr)
+            emit_output(views.diagnostics(render(result.stdout)), end="")
+            emit_output(views.diagnostics(render(result.stderr)), err=True, end="")
             if result.returncode:
                 if not project.additional_python_versions and not project.program_roots:
                     return result.returncode
@@ -868,6 +868,15 @@ def _check_program(
                     import_inputs.verify(root)
             finally:
                 lease.release()
+
+
+def release_excluded(root: Path, project: Project) -> bool:
+    """Whether Main's release scope omits every include path (Dev still checks them)."""
+    path = root / "tools" / "promotion-release-scope.json"
+    if not path.is_file():
+        return False
+    excluded = _object(_object(json.loads(path.read_text(encoding="utf-8")))["excluded"])
+    return all(any(i == p or i.startswith(p + "/") for p in excluded) for i in project.include)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -951,24 +960,23 @@ def main(argv: list[str] | None = None) -> int:
                 print("No added/modified physical Python or known composed-program inputs.")
                 return 0
             raise TypecheckError("No projects selected")
-        failed = False
-        for project in selected:
-            files = (
-                new_files[project.name] if new_files is not None
-                else tuple(path for path, owner in owners.items() if owner.name == project.name)
-            )
-            if args.all and project.level == "pending" and not files:
-                print(f"{project.name}: pending, no physical Python files in this checkout; not checked.")
-                continue
-            if args.prepare:
-                prepare(ROOT, project)
-                path, _digest = environment_path(ROOT, project)
-                print(f"Prepared {project.name}: {environment_python(path)}")
-            else:
-                failed = check_project(
-                    ROOT, project, files, all_paths=tuple(owners),
-                    strict=args.strict or args.new_code,
-                ) != 0 or failed
+        all_paths = tuple(owners)
+        strict_mode = args.strict or args.new_code
+
+        def prepare_item(project: Project) -> Path:
+            prepare(ROOT, project)
+            return environment_python(environment_path(ROOT, project)[0])
+
+        failed = run_selected_projects(
+            selected, owners, new_files,
+            include_all=args.all, prepare_only=args.prepare,
+            release_excluded=lambda project: release_excluded(ROOT, project),
+            prepare_item=prepare_item,
+            group_key=lambda project: environment_path(ROOT, project)[0],
+            run_item=lambda project, files: check_project(
+                ROOT, project, files, all_paths=all_paths, strict=strict_mode,
+            ),
+        )
         if not args.prepare and new_files is None and any(project.level == "pending" for project in selected):
             print("Pending project probes do not certify admission.", file=sys.stderr)
             failed = True

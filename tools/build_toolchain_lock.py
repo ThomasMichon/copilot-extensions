@@ -81,8 +81,9 @@ else:
     from seasoned_uv import DependencyPolicyError, run_uv_install
 from installer_dependency_policy import retain_uv_install  # noqa: E402
 from build_toolchain_queries import (  # noqa: E402
+    clamp_toolchain_uv_cache as _clamp_toolchain_uv_cache,
     execution_options as _execution_options, query_versions, run_interpreter,
-    remaining_timeout as _remaining_timeout,
+    remaining_timeout as _remaining_timeout, toolchain_venv_command,
 )
 
 #: The exact packages a locked build-toolchain venv pins -- every
@@ -305,9 +306,7 @@ def _hash_fields(*fields: str) -> str:
 
 
 def _venv_python_path(venv_dir: Path) -> Path:
-    """The venv's own interpreter path -- Windows and POSIX venvs place it
-    differently, and this must match whatever `uv venv` actually created so
-    later steps query the right interpreter."""
+    """Return the staged interpreter path for this platform."""
     if sys.platform == "win32":
         return venv_dir / "Scripts" / "python.exe"
     return venv_dir / "bin" / "python"
@@ -390,6 +389,7 @@ class ToolchainLock:
         self.provenance = provenance
         self._marker_environment: dict[str, str] | None = None
         self._deadline = deadline
+        self._verified_build_requires: set[tuple[str, ...]] = set()
 
     @property
     def generator(self) -> str:
@@ -612,19 +612,7 @@ def resolve_toolchain_lock(
         )
     validated_index_url, validated_index_name = validated
     provenance_source = public or validated_index_url
-    # Strip every ambient variable that could supply packages from
-    # somewhere other than the one validated URL below (see
-    # `governed_feed_trust.strip_package_source_env_vars`'s own docstring
-    # for the full per-variable rationale), plus `PYTHONPATH`/
-    # `PYTHONHOME` (same vectors stripped everywhere a specific
-    # interpreter is invoked directly -- see `sanitize_subprocess_env`).
-    # Computed HERE, before interpreter-identity resolution, so
-    # `_resolve_interpreter_identity`'s own `uv python find` probe sees
-    # EXACTLY the same `--no-config` + sanitized config context `uv venv`
-    # itself will use below -- resolving the identity against the
-    # caller's own ambient config (e.g. a project `uv.toml` pinning
-    # `python`) while creating the venv with `--no-config` could let the
-    # two silently disagree about which interpreter is actually in play.
+    # Keep ambient Python and package-source settings out of both resolution and construction.
     sanitized_env = sanitize_subprocess_env(env)
     strip_package_source_env_vars(sanitized_env, strip_credentials=public is not None)
     python_identity = _resolve_interpreter_identity(python, sanitized_env, **execution)
@@ -663,35 +651,17 @@ def resolve_toolchain_lock(
         _restrict_file_to_owner(staging_venv_dir)
         index_config_path: Path | None = None
         try:
-            # Always pass the ALREADY-RESOLVED `python_identity` here,
-            # never the caller's raw `python` selector text (and never
-            # omit it, regardless of whether `python` was given):
-            # `_resolve_interpreter_identity` and this venv creation are
-            # two SEPARATE `uv` invocations, and if PATH is reordered or
-            # a selector symlink is repointed between them, a selector
-            # like `python3` or `3.12` -- or even `uv`'s own unselected
-            # default resolution -- could resolve to a DIFFERENT
-            # interpreter here than the one just probed, silently
-            # creating a venv the recorded `python_identity` marker does
-            # not actually describe and defeating the provenance check
-            # the reuse decision above relies on. The resolved path is
-            # unambiguous: `uv venv --python <absolute path>` uses
-            # exactly that interpreter, with nothing left to re-resolve.
-            venv_cmd = [
-                execution.get("uv", "uv"),
-                "venv",
-                "--no-config",
-                str(staging_venv_dir),
-                "--python",
-                python_identity,
-            ]
+            # Use the resolved path so construction cannot re-resolve a moving selector.
+            venv_cmd = toolchain_venv_command(
+                execution.get("uv", "uv"), staging_venv_dir, python_identity,
+            )
             result = subprocess.run(
                 venv_cmd, capture_output=True, text=True, env=sanitized_env,
                 **_execution_options(deadline),
             )
             if result.returncode != 0:
                 raise ArtifactBuildError(
-                    f"uv venv failed for toolchain venv {target_dir}:\n"
+                    f"venv creation failed for toolchain venv {target_dir}:\n"
                     f"{result.stdout}\n{result.stderr}"
                 )
             staging_venv_python = _venv_python_path(staging_venv_dir)
@@ -735,11 +705,19 @@ def resolve_toolchain_lock(
                 os.write(fd, index_config_text.encode("utf-8"))
             finally:
                 os.close(fd)
-            install_env = dict(sanitized_env)
+            install_env = {
+                key: value for key, value in sanitized_env.items()
+                if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+            }
+            install_env["UV_NO_CACHE"] = "0"
             install_env["UV_CONFIG_FILE"] = str(index_config_path)
+            install_env = _clamp_toolchain_uv_cache(
+                install_env, staging_venv_python, fallback_cache=target_dir.parent / ".uv-cache",
+            )
             install = _seasoned_install(
                 [
                     *(["--only-binary", ":all:"] if public else []),
+                    "--link-mode", "hardlink",
                     "--python", str(staging_venv_python),
                     *(public.install_args(staging_venv_dir) if public else _LOCKED_TOOLCHAIN_PACKAGES),
                 ], install_env, **execution,
@@ -942,16 +920,13 @@ def _assert_toolchain_satisfies_build_requires(
     dependency JSON through an invocation-owned file retained until the child
     settles, avoiding native command-line limits; ordinary callers use stdin."""
     requires = _read_build_system_requires(source_dir)
+    requires_key = tuple(requires)
+    if run is None and requires_key in getattr(toolchain, "_verified_build_requires", ()):
+        return
     if run is None and deadline is not None and toolchain._marker_environment is None:
         toolchain._marker_environment = _query_marker_environment(toolchain.venv_python, deadline=deadline)
     marker_environment = toolchain.marker_environment if run is None else None
-    payload = json.dumps(
-        {
-            "requires": requires,
-            "locked_packages": toolchain.packages,
-            "marker_environment": marker_environment,
-        }
-    )
+    payload = json.dumps({"requires": requires, "locked_packages": toolchain.packages, "marker_environment": marker_environment})
     if run is not None:
         with tempfile.TemporaryDirectory(prefix="build-requires-") as temporary:
             payload_path = Path(temporary) / "requirements.json"
@@ -979,7 +954,6 @@ def _assert_toolchain_satisfies_build_requires(
             f"{toolchain.venv_python} produced non-JSON output: {exc}"
         ) from exc
     if not outcome.get("ok"):
-        raise ArtifactBuildError(
-            f"{source_dir}: "
-            f"{outcome.get('error', 'unknown build-requirement verification failure')}"
-        )
+        raise ArtifactBuildError(f"{source_dir}: {outcome.get('error', 'unknown build-requirement verification failure')}")
+    if run is None and hasattr(toolchain, "_verified_build_requires"):
+        toolchain._verified_build_requires.add(requires_key)

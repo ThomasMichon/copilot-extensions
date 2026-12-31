@@ -131,6 +131,64 @@ def test_native_tls_keeps_deadline_failure_distinct_from_invalid_ca() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
+def test_native_tls_materializes_hashed_platform_directory_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Some Linux interpreters expose platform roots only as an OpenSSL capath,
+    # which loads lazily and would leave the worker's trust record empty.
+    from installer_native_feed import _tls
+
+    directory = tmp_path / "certs"
+    directory.mkdir()
+    shutil.copyfile(CERTIFICATE, directory / "0123abcd.0")
+    (directory / "README").write_text("not a certificate", encoding="utf-8")
+    (directory / "89abcdef.0").write_text("not a certificate", encoding="ascii")
+    paths = ssl.DefaultVerifyPaths(
+        cast(str, None), cast(str, None),
+        "SSL_CERT_FILE", str(tmp_path / "missing.pem"), "SSL_CERT_DIR", str(directory),
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+    context = _tls(
+        {"allow_insecure_host": "[]", "system_certs": "true"}, environment={},
+        deadline=time.monotonic() + 10,
+    )
+    expected = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    expected.load_verify_locations(cafile=str(CERTIFICATE))
+    selected = expected.get_ca_certs(binary_form=True)
+    assert selected
+    assert set(selected) == set(context.get_ca_certs(binary_form=True))
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
+@pytest.mark.parametrize("limit", ["_DIRECTORY_MAX_FILES", "_DIRECTORY_MAX_BYTES"])
+def test_native_tls_refuses_oversized_hashed_platform_directory(
+    limit: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import installer_native_feed
+    from installer_wheel_acquisition import AcquisitionUnavailable
+
+    directory = tmp_path / "certs"
+    directory.mkdir()
+    shutil.copyfile(CERTIFICATE, directory / "0123abcd.0")
+    shutil.copyfile(CERTIFICATE, directory / "0123abcd.1")
+    paths = ssl.DefaultVerifyPaths(
+        cast(str, None), cast(str, None),
+        "SSL_CERT_FILE", str(tmp_path / "missing.pem"), "SSL_CERT_DIR", str(directory),
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+    monkeypatch.setattr(
+        installer_native_feed, limit, 1 if limit == "_DIRECTORY_MAX_FILES" else CERTIFICATE.stat().st_size,
+    )
+    with pytest.raises(AcquisitionUnavailable, match="too large"):
+        installer_native_feed._tls(
+            {"allow_insecure_host": "[]", "system_certs": "true"}, environment={},
+            deadline=time.monotonic() + 10,
+        )
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
 def test_native_tls_refuses_unprojected_certificate_directory(tmp_path: Path) -> None:
     from installer_native_feed import _tls
 
@@ -141,6 +199,53 @@ def test_native_tls_refuses_unprojected_certificate_directory(tmp_path: Path) ->
             {"allow_insecure_host": "[]", "system_certs": "true"},
             environment={"SSL_CERT_DIR": str(directory)}, deadline=time.monotonic() + 10,
         )
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
+def test_native_tls_accepts_uv_0_14_certificate_settings_and_refuses_other_stores() -> None:
+    from installer_native_feed import NativeFeedError, _certificate_settings, _tls
+
+    selected = ssl.create_default_context(cafile=str(CERTIFICATE)).get_ca_certs(binary_form=True)
+    custom_some = "Some(Certificates([" + "".join(
+        "CertificateDer(0x" + value.hex() + ")," for value in selected
+    ) + "]))"
+    assert _certificate_settings({
+        "certificates": "CertificateSettings { custom: None, stores: System }",
+    }) == (True, "None")
+    assert _certificate_settings({
+        "certificates": f"CertificateSettings {{ custom: {custom_some}, stores: System }}",
+    }) == (True, custom_some)
+
+    context = _tls(
+        {
+            "allow_insecure_host": "[]",
+            "certificates": f"CertificateSettings {{ custom: {custom_some}, stores: System }}",
+        },
+        environment={}, deadline=time.monotonic() + 10,
+    )
+    assert set(selected).issubset(context.get_ca_certs(binary_form=True))
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+
+    for store in ("Bundled", "SystemAndBundled"):
+        with pytest.raises(AcquisitionUnavailable, match="certificate provider"):
+            _tls(
+                {
+                    "allow_insecure_host": "[]",
+                    "certificates": f"CertificateSettings {{ custom: None, stores: {store} }}",
+                },
+                environment={}, deadline=time.monotonic() + 10,
+            )
+
+    with pytest.raises(NativeFeedError, match="duplicate"):
+        _certificate_settings({
+            "system_certs": "true",
+            "certificates": "CertificateSettings { custom: None, stores: System }",
+        })
+
+    with pytest.raises(NativeFeedError, match="unsupported"):
+        _certificate_settings({
+            "certificates": "CertificateSettings { custom: None, stores: System, extra: true }",
+        })
 
 
 @pytest.mark.parametrize("wrapper", ["SafeUrl", "DisplaySafeUrl"])
@@ -168,6 +273,16 @@ def test_native_index_url_refuses_unknown_uv_wrapper(wrapper: str) -> None:
 
     with pytest.raises(NativeFeedError, match="unsupported"):
         _index_url("Url(VerbatimUrl { url: " + wrapper + " {}, given: None, })")
+
+
+def test_native_settings_accept_uv_index_options_rename() -> None:
+    from installer_native_feed import NativeFeedError, _fields
+
+    assert _fields("index_options: IndexLocations { indexes: [] }, index_strategy: FirstIndex") == {
+        "index_locations": "IndexLocations { indexes: [] }", "index_strategy": "FirstIndex",
+    }
+    with pytest.raises(NativeFeedError, match="duplicate"):
+        _fields("index_locations: IndexLocations {}, index_options: IndexLocations {}")
 
 
 @pytest.mark.parametrize("quote", ["", "`"])

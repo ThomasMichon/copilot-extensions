@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import Iterator
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -138,6 +140,59 @@ def test_changed_authority_never_terminates_predecessor(
     outcome = retire_predecessor(root, old, new, make_client=client)
     assert outcome["exit_confirmed"] is False
     assert not any(isinstance(c, tuple) and c[0] == "terminate-central" for c in calls)
+    assert outcome["detail"] == {
+        "route": "central retirement ownership changed",
+        "birth": "central retirement ownership changed",
+        "role": "central predecessor identity is unavailable",
+        "unhealthy": "central successor is not ready",
+    }[change]
+
+
+def test_command_identity_tolerates_slow_queries_outside_routing_lock(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import central_retirement, service_process_cli
+
+    root, old, new, client, calls = generations
+    real_lock = routing.routing_lock
+
+    @contextlib.contextmanager
+    def lock(*args: Any, **kwargs: Any) -> Iterator[None]:
+        with real_lock(*args, **kwargs):
+            calls.append("lock")
+            yield
+            calls.append("unlock")
+
+    def identity(pid: int, timeout: float = 15.0) -> bool:
+        assert pid == old.pid
+        calls.append(("command", timeout))
+        return True
+
+    monkeypatch.setattr(routing, "routing_lock", lock)
+    monkeypatch.setattr(service_process_cli, "_pid_is_agent_bridge", identity)
+    outcome = central_retirement.retire_predecessor(root, old, new, make_client=client)
+    assert outcome == {"exit_confirmed": True, "forced": True}
+    commands = [c for c in calls if isinstance(c, tuple) and c[0] == "command"]
+    assert commands and all(c[1] >= 10.0 for c in commands)
+    start = calls.index("lock")
+    locked = calls[start:calls.index("unlock", start)]
+    assert not any(isinstance(c, tuple) and c[0] == "command" for c in locked)
+    assert ("terminate-central", 5.0) in locked
+
+
+def test_unexpected_failure_reason_omits_exception_text(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.central_retirement import retire_predecessor
+
+    root, old, new, client, _calls = generations
+
+    def broken(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise RuntimeError("private detail")
+
+    monkeypatch.setattr(routing, "read_table", broken)
+    outcome = retire_predecessor(root, old, new, make_client=client)
+    assert outcome == {"exit_confirmed": False, "reason": "RuntimeError"}
 
 
 def test_reselection_during_native_exit_observation_preserves_predecessor(
@@ -520,6 +575,45 @@ def test_incoming_readiness_failure_is_not_reported_as_successful_cleanup(
     assert not result.ok and result.committed
     assert result.error and "lost readiness" in result.error
     assert result.predecessor_cleanup == {"exit_confirmed": False}
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_designed_native_retirement_is_not_reported_as_recovery_failure(
+    generations: Generations, confirmed: bool,
+) -> None:
+    from zdd.cutover import CutoverOrchestrator
+
+    root, _, predecessor, _, _ = generations
+
+    class Client:
+        def health(self) -> dict[str, Any]:
+            return {"status": "ok"}
+
+        def drain(self, *, timeout: float, poll: float, force: bool) -> dict[str, Any]:
+            pytest.fail("no drain requested")
+
+        def undrain(self) -> dict[str, Any]:
+            pytest.fail("committed attempt cannot undrain")
+
+        def shutdown(self) -> dict[str, Any]:
+            pytest.fail("no unfenced shutdown")
+
+        def adopt_relay(self) -> dict[str, Any]:
+            return {"adopted": True}
+
+    orchestrator = CutoverOrchestrator(
+        root, bind="127.0.0.1", version="new",
+        spawn_passive=lambda _: SimpleNamespace(pid=303, poll=lambda: None),
+        health_check=lambda *_: True, make_client=lambda _: Client(),
+        pick_free_port=lambda: 41008, expected_old=predecessor, refuse_old=lambda _: None,
+        retire_failed_predecessor=lambda _: {"exit_confirmed": confirmed},
+        drain_predecessor=False, writer_reconciliation=False,
+    )
+    result = orchestrator.run()
+    outcome = "confirmed" if confirmed else "unconfirmed"
+    assert result.committed
+    assert f"predecessor retired by bounded native owner; retirement {outcome}" in result.steps
+    assert not any("recovery failed" in step for step in result.steps)
 
 
 @pytest.mark.asyncio

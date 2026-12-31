@@ -45,6 +45,7 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
         reason: str,
         kind: str = "process",
         delegation: dict[str, Any] | None = None,
+        release_exclusive: bool = False,
         now: float | None = None,
         _feed_admission: FeedWaiterAdmission | None = None,
         _feed_creation_cutoff: int | None = None,
@@ -76,6 +77,7 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
                     if (expected != delegation or existing["command"] != command
                             or existing["owner"] != worker_id or existing["host"] != host
                             or existing["resume_worktree"] != resume_worktree
+                            or bool(existing.get("release_exclusive")) != bool(release_exclusive)
                             or (_feed_admission is not None
                                 and existing["feed_admission"] != _feed_admission.record())):
                         raise TaskError("delegated preparation identity conflict")
@@ -130,8 +132,8 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
                 "INSERT INTO run_waiters ("
                 " task_id, generation, task_generation, owner, owner_session_id,"
                 " pid, host, start_token, resume_worktree,"
-                " command_json, state, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, 0, ?, '', ?, ?, 'preparing', ?, ?)",
+                " command_json, state, created_at, updated_at, release_exclusive"
+                ") VALUES (?, ?, ?, ?, ?, 0, ?, '', ?, ?, 'preparing', ?, ?, ?)",
                 (
                     task_id,
                     generation,
@@ -143,6 +145,7 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
                     json.dumps(command, separators=(",", ":")),
                     ts,
                     ts,
+                    1 if release_exclusive else 0,
                 ),
             )
             self._audit(
@@ -174,6 +177,7 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
             "resume_worktree": resume_worktree,
             "command": list(command),
             "state": "preparing",
+            "release_exclusive": bool(release_exclusive),
             "feed_admission": _feed_admission.record() if _feed_admission is not None else None,
             **({"kind": kind, "delegation": delegation} if kind == "delegated" else {}),
         }
@@ -684,13 +688,18 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
     ) -> int:
         ts = self._now(now)
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                "SELECT * FROM run_waiter_wakes WHERE status = 'delivering'"
+            # Idle polls must not queue behind unrelated task writers. Never
+            # use a preflight row as authority to recover or deliver a wake.
+            expired = (
+                " FROM run_waiter_wakes WHERE status = 'delivering'"
                 " AND COALESCE(execution_send_state, '') NOT IN ('pending', 'unknown')"
-                " AND COALESCE(delivery_expires_at, updated_at + ?) <= ?",
-                (max(0.01, lease_seconds), ts),
-            ).fetchall()
+                " AND COALESCE(delivery_expires_at, updated_at + ?) <= ?"
+            )
+            bounds = (max(0.01, lease_seconds), ts)
+            if conn.execute("SELECT 1" + expired + " LIMIT 1", bounds).fetchone() is None:
+                return 0
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT *" + expired, bounds).fetchall()
             for row in rows:
                 conn.execute(
                     "UPDATE run_waiter_wakes SET status = 'pending', delivery_token = NULL,"
@@ -710,6 +719,11 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
     ) -> RunWaiterWakeOperation | None:
         ts = self._now(now)
         with self._connect() as conn:
+            if conn.execute(
+                "SELECT 1 FROM run_waiter_wakes WHERE status = 'pending' AND not_before <= ? LIMIT 1",
+                (ts,),
+            ).fetchone() is None:
+                return None
             conn.execute("BEGIN IMMEDIATE")
             while True:
                 row = conn.execute(

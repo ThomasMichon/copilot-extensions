@@ -32,16 +32,25 @@ _native_foundation_int64() {
 }
 
 _native_foundation_validate() {
-    local key keys kind value expected hex
+    local key keys kind value expected expected_release hex has_release=0
     expected=$'boot_id\nerror\nexit_code\nfinished_at\noperation_id\nschema\nsettled_at\nsettled_boot_id\nsource_hash\nstarted_at\nstate\nversion'
+    expected_release=$'boot_id\nerror\nexit_code\nfinished_at\noperation_id\nrecovery_authority\nreleased_at\nschema\nsettled_at\nsettled_boot_id\nsource_hash\nstarted_at\nstate\nversion'
     [[ "$(_native_foundation_query type '')" == object ]] || return 1
     keys="$(_native_foundation_query keys '')" || return 1
     keys="$(printf '%s\n' "$keys" | LC_ALL=C sort)" || return 1
-    [[ "$keys" == "$expected" ]] ||
-        { _native_foundation_error 'unsupported operation schema'; return 1; }
+    if [[ "$keys" == "$expected_release" ]]; then has_release=1
+    elif [[ "$keys" != "$expected" ]]; then
+        _native_foundation_error 'unsupported operation schema'; return 1
+    fi
     declare -gA __foundation_value=() __foundation_type=()
-    for key in schema version operation_id source_hash boot_id state started_at \
-        finished_at exit_code error settled_boot_id settled_at; do
+    __foundation_type[recovery_authority]=null
+    __foundation_value[recovery_authority]=''
+    __foundation_type[released_at]=null
+    __foundation_value[released_at]=''
+    local active_keys=(schema version operation_id source_hash boot_id state started_at
+        finished_at exit_code error settled_boot_id settled_at)
+    if [[ "$has_release" == 1 ]]; then active_keys+=(recovery_authority released_at); fi
+    for key in "${active_keys[@]}"; do
         kind="$(_native_foundation_query type "$key")" || return 1
         if [[ "$kind" == string ]]; then
             hex="$(_native_foundation_query hex "$key")" || return 1
@@ -52,14 +61,16 @@ _native_foundation_validate() {
         __foundation_type[$key]="$kind"
         __foundation_value[$key]="$value"
         case "$key" in
-            schema|operation_id|source_hash|boot_id|state)
+            schema|operation_id|source_hash|state)
                 [[ "$kind" == string ]] || return 1 ;;
+            boot_id)
+                [[ "$kind" == string || ( "$has_release" == 1 && "$kind" == null ) ]] || return 1 ;;
             version) [[ "$kind" == number && "$value" == 1 ]] || return 1 ;;
             exit_code)
                 [[ "$kind" == null ]] ||
                     { [[ "$kind" == number ]] && _native_foundation_int64 "$value"; } || return 1 ;;
-            error|settled_boot_id) [[ "$kind" == null || "$kind" == string ]] || return 1 ;;
-            started_at|finished_at|settled_at)
+            error|settled_boot_id|recovery_authority) [[ "$kind" == null || "$kind" == string ]] || return 1 ;;
+            started_at|finished_at|settled_at|released_at)
                 if [[ "$key" != started_at && "$kind" == null ]]; then continue; fi
                 [[ "$kind" == number ]] || return 1
                 LC_ALL=C awk -v value="$value" 'BEGIN {
@@ -71,7 +82,22 @@ _native_foundation_validate() {
     [[ "${__foundation_value[schema]}" == copilot-extensions.installation-foundation-operation &&
         "${__foundation_value[operation_id]}" =~ ^[0-9a-f]{32}$ &&
         "${__foundation_value[source_hash]}" =~ ^[0-9a-f]{64}$ ]] || return 1
-    _native_foundation_boot_valid "${__foundation_value[boot_id]}" || return 1
+    if [[ "${__foundation_type[recovery_authority]}" == null ]]; then
+        [[ "${__foundation_type[released_at]}" == null ]] || return 1
+        [[ "${__foundation_type[boot_id]}" == string ]] || return 1
+        _native_foundation_boot_valid "${__foundation_value[boot_id]}" || return 1
+    else
+        [[ "${__foundation_type[released_at]}" == number &&
+            "${__foundation_value[recovery_authority]}" == operator_repair &&
+            "${__foundation_type[settled_boot_id]}" == null &&
+            "${__foundation_type[settled_at]}" == null &&
+            "${__foundation_value[state]}" == interrupted &&
+            "${__foundation_type[finished_at]}" == number &&
+            "${__foundation_type[error]}" == string ]] || return 1
+        if [[ "${__foundation_type[boot_id]}" == string ]]; then
+            _native_foundation_boot_valid "${__foundation_value[boot_id]}" || return 1
+        fi
+    fi
     [[ "${__foundation_type[error]}" == null ||
         "${__foundation_value[error]}" =~ ^[a-z][a-z0-9_]{0,63}$ ]] || return 1
     case "${__foundation_value[state]}" in
@@ -98,6 +124,7 @@ _native_foundation_validate() {
         value="${__foundation_value[settled_boot_id]}"
         _native_foundation_boot_valid "$value" || return 1
         [[ "${__foundation_value[state]}" == interrupted && "${__foundation_type[settled_at]}" == number &&
+            "${__foundation_type[boot_id]}" == string &&
             "$value" != "${__foundation_value[boot_id]}" &&
             "${value%%:*}" == "${__foundation_value[boot_id]%%:*}" ]] || return 1
     fi
@@ -150,10 +177,13 @@ _read_native_foundation_snapshot() {
 }
 
 _native_foundation_encode() {
-    local key separator=''
+    local key separator='' keys=(schema version operation_id source_hash boot_id state started_at
+        finished_at exit_code error settled_boot_id settled_at)
+    if [[ "${__foundation_type[recovery_authority]:-null}" == string ]]; then
+        keys+=(recovery_authority released_at)
+    fi
     printf '{'
-    for key in schema version operation_id source_hash boot_id state started_at \
-        finished_at exit_code error settled_boot_id settled_at; do
+    for key in "${keys[@]}"; do
         printf '%s"%s":' "$separator" "$key"
         if [[ "${__foundation_type[$key]}" == string ]]; then
             printf '"%s"' "${__foundation_value[$key]}"
@@ -188,6 +218,7 @@ _native_foundation_write() {
 
 _native_foundation_fenced() {
     [[ "$__foundation_present" == 1 && "${__foundation_type[settled_at]}" == null &&
+        "${__foundation_type[released_at]:-null}" == null &&
         ( "${__foundation_value[state]}" == running || "${__foundation_value[state]}" == interrupted ) ]]
 }
 

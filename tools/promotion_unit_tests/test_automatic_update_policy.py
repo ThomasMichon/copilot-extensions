@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass
 import importlib
 from io import StringIO
 import json
+import os
 from pathlib import Path, PureWindowsPath
+import shutil
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any, Literal
 
 import pytest
 
@@ -19,23 +23,38 @@ from worktree_manager import bootstrap_policy, maintenance_policy
 
 @pytest.fixture
 def policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    source = ROOT / "libs/update-driver/src/update_driver/core.py"
-    tree = ast.parse(source.read_bytes(), filename=str(source))
-    selected = [
-        node for node in tree.body
-        if isinstance(node, ast.ImportFrom) and node.module == "__future__"
-        or isinstance(node, ast.FunctionDef) and node.name in {
-            "automatic_update_refusal", "_automatic_update_inhibited",
-        }
-    ]
-    assert len(selected) == 3
-    namespace = {
-        "__name__": "unit_automatic_update_policy", "Path": Path, "json": json,
+    module = ModuleType("unit_automatic_update_policy")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    namespace = module.__dict__
+    namespace.update({
+        "Path": Path, "json": json, "dataclass": dataclass, "Literal": Literal,
         "importlib": importlib, "sys": SimpleNamespace(
             version_info=sys.version_info, stderr=StringIO(),
         ),
+    })
+    sources = {
+        "automatic_updates.py": {
+            "PolicyError", "Policy", "validate", "_unique_object", "read_policy",
+            "engine_refusal", "automatic_update_refusal",
+        },
+        "core.py": {"_automatic_update_inhibited"},
     }
-    exec(compile(ast.Module(body=selected, type_ignores=[]), str(source), "exec"), namespace)
+    for filename, declarations in sources.items():
+        source = ROOT / "libs/update-driver/src/update_driver" / filename
+        tree = ast.parse(source.read_bytes(), filename=str(source))
+        selected: list[ast.stmt] = [
+            node for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+            or isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in declarations
+            or filename == "automatic_updates.py" and isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id in {"SCHEMA", "POLICY_NAME", "Owner"}
+                for target in node.targets
+            )
+        ]
+        assert {
+            node.name for node in selected if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        } == declarations
+        exec(compile(ast.Module(body=selected, type_ignores=[]), str(source), "exec"), namespace)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
@@ -130,6 +149,31 @@ def test_plain_update_never_reads_automation_policy(
     assert policy.owner.automatic_update_refusal(spec("--force")) is None
 
 
+@pytest.mark.parametrize("owner", ["manager", "external", "disabled", "invalid"])
+def test_raw_automatic_engine_honors_shared_ownership_reader(
+    policy: SimpleNamespace, owner: str,
+) -> None:
+    root = policy.home / "manager"
+    root.mkdir()
+    value = policy.owner.Policy(
+        owner="external" if owner == "external" else "manager" if owner == "manager" else "disabled",
+        project="example" if owner == "manager" else None,
+        external_controller="controller" if owner == "external" else None,
+    )
+    (root / "automatic-updates.json").write_text(
+        "{" if owner == "invalid" else json.dumps(vars(value)), encoding="utf-8",
+    )
+    refusal = policy.owner.automatic_update_refusal(spec("--auto", WORKTREE_MANAGER_ROOT=str(root)))
+    expected = {
+        "manager": "automatic suite updates belong to the manager owner",
+        "external": "automatic suite updates belong to the external owner",
+        "disabled": "automatic suite updates are explicitly disabled",
+        "invalid": "automatic-update ownership unavailable",
+    }
+    assert refusal is not None and expected[owner] in refusal
+    assert policy.owner.automatic_update_refusal(spec(WORKTREE_MANAGER_ROOT=str(root))) is None
+
+
 @pytest.mark.parametrize("value", ["false", "'false'", "false\nunknown = true"])
 def test_current_automatic_request_rechecks_strict_manager_policy(
     policy: SimpleNamespace, value: str,
@@ -173,12 +217,17 @@ def test_legacy_parser_dispatch_and_missing_parser_are_explicit(policy: SimpleNa
     root.mkdir()
     (root / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
     request = spec("--auto", WORKTREE_MANAGER_ROOT=str(root))
-    requested = []
+    requested: list[str] = []
     parser = importlib.import_module("tomllib")
+
+    def retained_parser(name: str) -> ModuleType:
+        requested.append(name)
+        return parser
+
     namespace = policy.owner.automatic_update_refusal.__globals__
     namespace["sys"] = SimpleNamespace(version_info=(3, 10), stderr=StringIO())
     namespace["importlib"] = SimpleNamespace(
-        import_module=lambda name: requested.append(name) or parser,
+        import_module=retained_parser,
     )
     assert "maintenance.automatic is false" in policy.owner.automatic_update_refusal(request)
     assert requested == ["tomli"]
@@ -209,7 +258,7 @@ def test_bootstrap_freezes_addressed_root_and_keeps_legacy_reader_veto(
 
     source = ROOT / "worktree-manager/scripts/runtime_install.py"
     tree = ast.parse(source.read_bytes(), filename=str(source))
-    selected = [
+    selected: list[ast.stmt] = [
         node for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "__future__"
         or isinstance(node, ast.FunctionDef) and node.name in {
@@ -230,7 +279,7 @@ def test_bootstrap_freezes_addressed_root_and_keeps_legacy_reader_veto(
     )
     scripts = policy.home / "current-controller" / "scripts"
 
-    def execution_driver(payload):
+    def execution_driver(payload: Path) -> SimpleNamespace:
         assert payload == scripts.parent
         return driver
 
@@ -264,13 +313,13 @@ def test_read_only_controls_preserve_defaults_without_creating_state(
 def test_controller_uses_runtime_resources_without_loading_native_owner(
     policy: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    scripts = policy.home / "resources"
+    scripts = Path(policy.home) / "resources"
     scripts.mkdir()
     for name in ("bootstrap-killswitch-guard.sh", "bootstrap-killswitch-guard.ps1"):
         (scripts / name).write_text("inert unit fixture\n", encoding="utf-8")
     calls = []
 
-    def resources():
+    def resources() -> Path:
         calls.append("runtime resources")
         return scripts
 
@@ -278,7 +327,7 @@ def test_controller_uses_runtime_resources_without_loading_native_owner(
         _runtime_scripts=resources,
         running_payload_dir=lambda: pytest.fail("legacy payload selected"),
     ))
-    monkeypatch.setattr(bootstrap_policy.shutil, "which", lambda name: "inert-shell")
+    monkeypatch.setattr(shutil, "which", lambda name: "inert-shell")
     command = bootstrap_policy._guard_command()
     assert Path(command[-1]).parent == scripts and Path(command[-1]).is_file()
     assert calls == ["runtime resources"]
@@ -295,7 +344,8 @@ def test_direct_manager_recheck_keeps_its_invocation_directory(
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", "manager")
     assert maintenance_policy.update_refusal(["--auto"]) is None
     path.write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
-    assert "maintenance.automatic is false" in maintenance_policy.update_refusal(["--auto"])
+    refusal = maintenance_policy.update_refusal(["--auto"])
+    assert refusal is not None and "maintenance.automatic is false" in refusal
     assert maintenance_policy.update_refusal([]) is None
 
 
@@ -355,7 +405,7 @@ def test_submission_context_freezes_the_same_selected_policy(
     request.argv = ("--auto",)
     assert policy.owner.automatic_update_refusal(request) is None
     assert not list(caller.iterdir())
-    assert update_driver_cli.os.environ["WORKTREE_MANAGER_ROOT"] == roots[root_form]
+    assert os.environ["WORKTREE_MANAGER_ROOT"] == roots[root_form]
 
 
 @pytest.mark.parametrize("root_form", ["absolute", "relative", "home"])
@@ -380,7 +430,7 @@ def test_borrowed_manager_context_freezes_root_and_restores_worker(
         assert maintenance_policy.update_refusal(["--auto"]) is None
         assert maintenance_policy.inspect_policy().path == root / "config.toml"
     assert maintenance_policy.inspect_policy().path == worker / "worker-original/config.toml"
-    assert update_driver_cli.os.environ["WORKTREE_MANAGER_ROOT"] == "worker-original"
+    assert os.environ["WORKTREE_MANAGER_ROOT"] == "worker-original"
 
 
 def test_invalid_local_policy_is_unknown_not_an_enabled_default(policy: SimpleNamespace) -> None:
@@ -404,7 +454,7 @@ def test_cell_control_never_reads_or_edits_global_switch(
 def test_suite_authority_classifies_reconciliation_and_independent_backends() -> None:
     source = ROOT / "libs" / "update-driver" / "src" / "update_driver" / "authority.py"
     tree = ast.parse(source.read_bytes(), filename=str(source))
-    selected = [
+    selected: list[ast.stmt] = [
         node for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "__future__"
         or isinstance(node, ast.Assign) and any(
@@ -414,7 +464,7 @@ def test_suite_authority_classifies_reconciliation_and_independent_backends() ->
         or isinstance(node, ast.FunctionDef) and node.name == "suite_request"
     ]
     assert len(selected) == 4
-    namespace = {}
+    namespace: dict[str, Any] = {}
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(source), "exec"), namespace)
     classify = namespace["suite_request"]
     assert classify(SimpleNamespace(
@@ -436,19 +486,28 @@ def test_suite_authority_classifies_reconciliation_and_independent_backends() ->
 def test_manager_authority_routes_only_to_selected_owner() -> None:
     source = ROOT / "worktree-manager" / "src" / "worktree_manager" / "project_update_controller.py"
     tree = ast.parse(source.read_bytes(), filename=str(source))
-    selected = [
+    selected: list[ast.stmt] = [
         node for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "__future__"
         or isinstance(node, ast.FunctionDef) and node.name == "handoff"
     ]
     assert len(selected) == 2
-    calls = []
+    calls: list[tuple[str | None, str | list[str]]] = []
+
+    def get_value(project: str | None, key: str) -> str:
+        calls.append((project, key))
+        return "tools/update.py"
+
+    def passthrough(project: str | None, args: list[str], **_kwargs: object) -> int:
+        calls.append((project, args))
+        return 7
+
     engine = SimpleNamespace(
         EngineError=RuntimeError,
-        get_value=lambda project, key: calls.append((project, key)) or "tools/update.py",
-        run_engine_passthrough=lambda project, args, **kwargs: calls.append((project, args)) or 7,
+        get_value=get_value,
+        run_engine_passthrough=passthrough,
     )
-    namespace = {
+    namespace: dict[str, Any] = {
         "engine_client": engine,
         "extract_project": lambda _arguments: ("other", ["--force"]),
     }

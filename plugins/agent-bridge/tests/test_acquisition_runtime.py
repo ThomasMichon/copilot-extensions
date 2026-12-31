@@ -52,7 +52,11 @@ def req(**changes: Any) -> AcquisitionRequest:
 
 
 @pytest.fixture
-def rig(tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
+def rig(
+    tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, hosted_acp_open: Any,
+) -> SimpleNamespace:
+    monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
     owner_command = acquisition_authority.worktree_command
     head: dict[str, str | None] = {"id": None}
     calls = []
@@ -130,7 +134,7 @@ def rig(tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: py
     monkeypatch.setattr(acquisition_runtime, "local_pid_alive", lambda _pid: False)
 
     async def host_connect(self: Any, target: Any, **kwargs: Any) -> Any:
-        return mock_acp_client, mock_acp_client.acp_session_id
+        return await hosted_acp_open(mock_acp_client, kwargs)
 
     monkeypatch.setattr(SessionManager, "_connect_via_session_host", host_connect)
     monkeypatch.setattr(core, "AcpClient", lambda **kw: mock_acp_client)
@@ -505,7 +509,7 @@ async def test_required_handoff_retries_registration_on_original_native(
         monkeypatch.setattr(recovered, "start_session", start)
         monkeypatch.setattr(recovered, "submit_prompt", seed)
 
-    async def reattach_host(session: Any) -> Any:
+    async def reattach_host(session: Any, **_kwargs: Any) -> Any:
         session.client = rig.client
         session.status = SessionStatus.IDLE
         return True
@@ -567,7 +571,7 @@ async def test_required_registration_failure_detaches_before_normal_send(
         await rig.manager.stop_session(session.session_id, force=True)
         detach.reset_mock()
 
-        async def reattach_host(holder: Any) -> Any:
+        async def reattach_host(holder: Any, **_kwargs: Any) -> Any:
             holder.client = rig.client
             holder.status = SessionStatus.IDLE
             return True
@@ -720,6 +724,39 @@ async def test_required_handoff_retains_unknown_effect_without_replacement(
             await rig.manager.handoff_session(predecessor.session_id, **options)
     assert start.await_count == 1 and seed.await_count == 1
     assert len(rig.manager.list_sessions()) == 2
+
+
+@pytest.mark.asyncio
+async def test_required_handoff_keeps_an_unconfirmed_predecessor_stop_pending(
+    writer_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import worktree_lineage
+    from agent_bridge.pending_stop import StopUnconfirmedError
+
+    rig, request = writer_rig.rig, writer_rig.request
+    first = await rig.runtime.acquire(request)
+    predecessor = rig.manager.get_session(first.session_id)
+    predecessor.status = SessionStatus.IDLE
+    rig.client.acp_session_id = "native-successor"
+    reachable = [False]
+
+    async def stop(session_id: Any, **_kwargs: Any) -> None:
+        if not reachable[0]:
+            raise StopUnconfirmedError(session_id, "its Session Host did not answer")
+        rig.manager.get_session(session_id).status = SessionStatus.STOPPED
+
+    monkeypatch.setattr(rig.manager, "submit_prompt", AsyncMock(return_value=0))
+    monkeypatch.setattr(rig.manager, "stop_session", AsyncMock(side_effect=stop))
+    for name in ("link_succession", "note_handoff", "session_role", "history_digest"):
+        monkeypatch.setattr(worktree_lineage, name, lambda *a, **k: None)
+    options = {"reason": "fixture", "seed_text": "Original continuation"}
+    with pytest.raises(AcquisitionRefused, match="retirement is unconfirmed") as refused:
+        await rig.manager.handoff_session(predecessor.session_id, **options)
+    assert refused.value.code == "handoff_pending"
+    reachable[0] = True
+    successor = await rig.manager.handoff_session(predecessor.session_id, **options)
+    assert successor.acp_session_id == "native-successor"
+    assert predecessor.status == SessionStatus.STOPPED
 
 
 @pytest.mark.asyncio
@@ -1005,15 +1042,50 @@ async def test_retained_acquisition_and_later_lineage_use_actual_owner_processes
 
 @pytest.mark.asyncio
 async def test_exact_prepared_refusal_reports_not_started_on_replay(rig: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def missing(_request: Any) -> None:
-        raise AcquisitionRefused("worktree_unknown", "owner did not resolve target")
-    monkeypatch.setattr(acquisition_runtime, "verify_worktree", missing)
+    command = acquisition_authority.worktree_command
+
+    async def terminal_record(args: Any, project: Any) -> Any:
+        result = await command(args, project)
+        assert args[0] == "record"
+        result["worktree"]["status"] = "finalized"
+        return result
+
+    monkeypatch.setattr(acquisition_authority, "worktree_command", terminal_record)
     for _ in range(2):
         with pytest.raises(AcquisitionRefused) as failure:
             await rig.runtime.acquire(req())
         assert failure.value.effect == "not_started"
+        assert failure.value.code == "worktree_terminal"
     assert not rig.manager.list_sessions()
     assert not rig.db.execute_read("SELECT * FROM acquisition_bindings")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {"version": 1, "ok": False, "worktree": None,
+     "error": {"code": "record-missing", "message": "record unavailable"}},
+    {"version": 1, "ok": True, "worktree": None},
+    {"worktrees": [{"id": "worktree-a", "status": "finalized"}],
+     "projection": {"quality": "current"}},
+])
+async def test_exact_record_failure_never_proves_absence_of_native_start(
+    rig: Any, monkeypatch: pytest.MonkeyPatch, payload: Any,
+) -> None:
+    command = AsyncMock(return_value=payload)
+    monkeypatch.setattr(acquisition_authority, "worktree_command", command)
+    marker = AsyncMock()
+    monkeypatch.setattr(acquisition_runtime, "mark_dispatch_acquisition", marker)
+    for _ in range(2):
+        with pytest.raises(AcquisitionRefused) as failure:
+            await rig.runtime.acquire(req())
+        assert failure.value.code in {"owner_refused", "owner_response_invalid"}
+        assert failure.value.effect is None
+        assert not rig.runtime.store.journal.refused_before_effect(req())
+    assert [call.args[0][0] for call in command.await_args_list] == ["record", "record"]
+    marker.assert_not_awaited()
+    assert not rig.manager.list_sessions()
+    assert not rig.db.execute_read("SELECT * FROM acquisition_bindings")
+    assert not rig.db.execute_read("SELECT * FROM turns")
 
 
 @pytest.mark.asyncio
@@ -1059,8 +1131,8 @@ async def test_real_dispatch_allocation_qualifies_bridge_acquisition(rig: Any, t
     original_command = acquisition_authority.worktree_command
     async def command(args: Any, project: Any) -> Any:
         result = await original_command(args, project)
-        if args[0] == "list":
-            result["worktrees"][0]["repo"] = "test-project"
+        if args[0] == "record":
+            result["worktree"]["repo"] = "test-project"
         return result
     monkeypatch.setattr(acquisition_authority, "worktree_command", command)
     request = req(
@@ -1247,7 +1319,7 @@ async def test_missing_owner_preflight_precedes_mark_and_preserves_ambiguity(rig
     marker = AsyncMock()
     monkeypatch.setattr(acquisition_runtime, "mark_dispatch_acquisition", marker)
     monkeypatch.setattr(
-        acquisition_runtime, "verify_worktree",
+        acquisition_authority, "worktree_command",
         AsyncMock(side_effect=AcquisitionRefused("worktrees_unavailable", "owner missing")),
     )
     before = rig.db.execute_read("SELECT COUNT(*) AS n FROM acquisition_attempts")[0]["n"]
@@ -1266,7 +1338,7 @@ async def preflight_retry(rig: Any, monkeypatch: pytest.MonkeyPatch, mode: str="
     first = req(mode=mode)
     with monkeypatch.context() as patch:
         patch.setattr(
-            acquisition_runtime, "verify_worktree",
+            acquisition_authority, "worktree_command",
             AsyncMock(side_effect=AcquisitionRefused("worktrees_unavailable", "owner missing")),
         )
         with pytest.raises(AcquisitionRefused, match="owner missing"):
@@ -1305,7 +1377,7 @@ async def test_every_preflight_retry_retains_a_bound_refusal_receipt(rig: Any, m
     second = await preflight_retry(rig, monkeypatch)
     with monkeypatch.context() as patch:
         patch.setattr(
-            acquisition_runtime, "verify_worktree",
+            acquisition_authority, "worktree_command",
             AsyncMock(side_effect=AcquisitionRefused("worktrees_unavailable", "owner missing")),
         )
         with pytest.raises(AcquisitionRefused):

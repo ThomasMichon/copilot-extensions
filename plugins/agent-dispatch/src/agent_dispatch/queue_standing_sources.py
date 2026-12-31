@@ -5,11 +5,16 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import asdict
+from typing import TYPE_CHECKING, Any
 
 from .queue_records import TaskError
 from .queue_standing_charters import StandingCharterDeclaration, _encoded
 from .queue_standing_schema import IDENTITY_FIELDS, STANDING_KIND
+
+if TYPE_CHECKING:
+    from .queue_common import Task
 
 
 def migrate_standing_sources(conn: sqlite3.Connection) -> None:
@@ -17,6 +22,15 @@ def migrate_standing_sources(conn: sqlite3.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS standing_source_observations ("
         " repo TEXT NOT NULL, namespace TEXT NOT NULL, revision TEXT NOT NULL,"
         " observed_at REAL NOT NULL, PRIMARY KEY (repo, namespace))"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_standing_source_obs_namespace "
+        "ON standing_source_observations(namespace, repo)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_standing_namespace_repo "
+        "ON tasks(json_extract(standing_charter, '$.declaration.namespace'), repo) "
+        f"WHERE kind='{STANDING_KIND}'"
     )
 
 
@@ -32,8 +46,10 @@ def _source_text(value: str, name: str) -> None:
         raise TaskError(f"standing source {name} must be bounded nonempty text")
 
 
-def _entries(namespace: str, entries: Iterable[Mapping]) -> dict[tuple[str, ...], tuple[str, dict, bool]]:
-    out: dict[tuple[str, ...], tuple[str, dict, bool]] = {}
+def _entries(
+    namespace: str, entries: Iterable[Mapping[str, Any]],
+) -> dict[tuple[str, ...], tuple[str, dict[str, Any], bool]]:
+    out: dict[tuple[str, ...], tuple[str, dict[str, Any], bool]] = {}
     for entry in entries:
         if not isinstance(entry, Mapping):
             raise TaskError("standing source entry must be a mapping")
@@ -58,16 +74,29 @@ def _entries(namespace: str, entries: Iterable[Mapping]) -> dict[tuple[str, ...]
 
 
 class QueueStandingSourcesMixin:
+    if TYPE_CHECKING:
+        def _connect(self) -> AbstractContextManager[sqlite3.Connection]: ...
+        def _canonical_repo(self, repo: str | None) -> str | None: ...
+        def _now(self, now: float | None) -> float: ...
+        def _require_standing_source(self, conn: sqlite3.Connection, repo: str) -> None: ...
+        def _fetch(self, conn: sqlite3.Connection, task_id: str) -> Task | None: ...
+        def _enroll_standing(
+            self, conn: sqlite3.Connection, title: str, document: dict[str, Any], repo: str, ts: float,
+        ) -> Task: ...
+        def _change_standing(
+            self, conn: sqlite3.Connection, task: Task, updates: dict[str, Any], *, action: str, ts: float,
+        ) -> Task: ...
+
     def standing_source_repositories(self, namespace: str) -> list[str]:
         """Find retained source lanes, including empty fences and unobserved charters."""
         _source_text(namespace, "namespace")
         with self._connect() as conn:
-            return [row["repo"] for row in conn.execute(
+            return [str(row["repo"]) for row in conn.execute(
                 "SELECT repo FROM standing_source_observations WHERE namespace=?"
-                " UNION SELECT repo FROM tasks WHERE kind=?"
+                f" UNION SELECT repo FROM tasks WHERE kind='{STANDING_KIND}'"
                 " AND json_extract(standing_charter, '$.declaration.namespace')=?"
                 " ORDER BY repo",
-                (namespace, STANDING_KIND, namespace),
+                (namespace, namespace),
             ).fetchall()]
 
     def standing_source_observation(self, repo: str, namespace: str) -> str | None:
@@ -81,12 +110,12 @@ class QueueStandingSourcesMixin:
                 "SELECT revision FROM standing_source_observations WHERE repo=? AND namespace=?",
                 (canonical_repo, namespace),
             ).fetchone()
-        return None if row is None else row["revision"]
+        return None if row is None else str(row["revision"])
 
     def reconcile_standing_source_set(
-        self, repo: str, namespace: str, entries: Iterable[Mapping], *,
+        self, repo: str, namespace: str, entries: Iterable[Mapping[str, Any]], *,
         revision: str | None, expected_observation: str | None, now: float | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Apply one complete source read; only a fenced newer read may change or retire.
 
         ``revision`` is the source revision the caller proved descends from
@@ -104,7 +133,7 @@ class QueueStandingSourcesMixin:
         if canonical_repo is None:
             raise TaskError("standing charter requires a repository lane")
         ts = self._now(now)
-        result: dict[str, list] = {
+        result: dict[str, Any] = {
             "enrolled": [], "changed": [], "retired": [], "unchanged": [], "deferred": [],
         }
         with self._connect() as conn:
@@ -118,14 +147,15 @@ class QueueStandingSourcesMixin:
             if observed != expected_observation:
                 raise TaskError("standing source observation changed; refresh before retrying")
             fenced = revision is not None
-            existing = {}
+            existing: dict[tuple[str, ...], Task] = {}
             for found in conn.execute(
-                "SELECT id FROM tasks WHERE repo=? AND kind=?"
+                f"SELECT id FROM tasks WHERE repo=? AND kind='{STANDING_KIND}'"
                 " AND json_extract(standing_charter, '$.declaration.namespace')=?",
-                (canonical_repo, STANDING_KIND, namespace),
+                (canonical_repo, namespace),
             ).fetchall():
                 task = self._fetch(conn, found["id"])
-                existing[_identity(task.standing_charter["declaration"])] = task
+                if task is not None and task.standing_charter is not None:
+                    existing[_identity(task.standing_charter["declaration"])] = task
             for key, (title, document, enabled) in sorted(declared.items()):
                 task = existing.get(key)
                 if task is None:
@@ -135,6 +165,7 @@ class QueueStandingSourcesMixin:
                         )
                     continue
                 standing = task.standing_charter
+                assert standing is not None
                 if standing["lifecycle"] != "active":
                     bucket = "deferred" if enabled else "unchanged"
                     result[bucket].append({"id": task.id, "reason": "reenrollment-required"}
@@ -153,6 +184,7 @@ class QueueStandingSourcesMixin:
                     }, action="reconcile", ts=ts)
                     result["changed"].append(task.id)
             for key, task in sorted(existing.items()):
+                assert task.standing_charter is not None
                 if key in declared or task.standing_charter["lifecycle"] != "active":
                     continue
                 if observed is None:
@@ -170,7 +202,7 @@ class QueueStandingSourcesMixin:
         return result
 
     def _retire_from_source(
-        self, conn: sqlite3.Connection, task, ts: float, fenced: bool, result: dict, reason: str,
+        self, conn: sqlite3.Connection, task: Task, ts: float, fenced: bool, result: dict[str, Any], reason: str,
     ) -> None:
         if not fenced:
             result["deferred"].append({"id": task.id, "reason": f"unordered-source-{reason}"})

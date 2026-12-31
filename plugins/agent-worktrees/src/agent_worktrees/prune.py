@@ -132,6 +132,11 @@ def assess(
         return PruneVerdict(False, "active", "live Copilot session in use",
                             turn_count)
 
+    # A dehydrated checkout is held (branch + agency preserved), never garbage.
+    from .checkout_hydration_catalog import is_dehydrated
+    if state == S.DEHYDRATED or is_dehydrated(rec):
+        return PruneVerdict(False, "dehydrated", "checkout is dehydrated; rehydrate first", turn_count)
+
     # Directory missing -- the caller must verify the branch is merged before
     # deleting; surface it distinctly rather than guessing.
     if state == S.GONE:
@@ -254,7 +259,10 @@ class CleanupDisposition:
 
 
 def _count_cross_machine_worktree_claims(
-    held_claims: list[ResourceClaim], this_machine: str,
+    held_claims: list[ResourceClaim],
+    this_machine: str,
+    *,
+    record: tracking.WorktreeRecord | None = None,
 ) -> int:
     """How many of ``held_claims`` (outbound claims THIS record holds) are
     ``worktree``-kind claims whose qualified ref names a worktree hosted on
@@ -285,6 +293,11 @@ def _count_cross_machine_worktree_claims(
         if parsed is None or not parsed.is_qualified:
             continue
         if parsed.machine != this_machine:
+            if record is not None:
+                from . import closeout_reconcile
+
+                if closeout_reconcile.target_worktree_is_proven_local(parsed, record):
+                    continue
             count += 1
     return count
 
@@ -295,7 +308,10 @@ def cross_machine_claim_count(rec: tracking.WorktreeRecord) -> int:
     :func:`assemble_closure_descriptor` caller shares.
     """
     return _count_cross_machine_worktree_claims(
-        [c for c in rec.resources if c.is_live or c.is_unsettled], rec.execution_machine)
+        [c for c in rec.resources if c.is_live or c.is_unsettled],
+        rec.execution_machine,
+        record=rec,
+    )
 
 
 def cleanup_disposition(
@@ -337,6 +353,8 @@ def cleanup_disposition(
 
     if info.state == S.ACTIVE:
         return CleanupDisposition(False, "active", v.reason)
+    if v.category == "dehydrated":
+        return CleanupDisposition(False, "dehydrated", v.reason)
 
     if v.category == "open-pr":
         return CleanupDisposition(False, v.category, v.reason)
@@ -372,7 +390,8 @@ def cleanup_disposition(
     # ``reopen_finalized_owner``), so it had no effect on this check either
     # -- purely cosmetic, not worth a subprocess spawn on every submitted
     # prompt.
-    held_claims = [c for c in rec.resources if c.is_live or c.is_unsettled]
+    from . import session_lease
+    held_claims = session_lease.effective_held_claims(rec)
     if held_claims and (
         rec.status == "finalized" or info.state == S.COMPLETED
         or v.category in ("merged", "empty", "conversation-only")
@@ -384,7 +403,7 @@ def cleanup_disposition(
         # kind of claim (see _count_cross_machine_worktree_claims's
         # docstring) -- this bucket only names WHERE the target lives, not
         # that it needs no further look.
-        xm = _count_cross_machine_worktree_claims(held_claims, rec.execution_machine)
+        xm = _count_cross_machine_worktree_claims(held_claims, rec.execution_machine, record=rec)
         if xm == len(held_claims):
             return CleanupDisposition(
                 False, "held-claims-cross-machine",
@@ -451,7 +470,7 @@ def cleanup_disposition(
     if v.category == "conversation-only" and not include_conversations:
         return CleanupDisposition(False, "conversation", v.reason)
 
-    # Safety invariant (mirrors _apply_tracking_override in __main__.py): any
+    # Safety invariant (mirrors worktree_git_facts.apply_tracking_override): any
     # uncommitted content must never be treated as cleanable via the raw
     # rec.status == "finalized" shortcut below. A worktree finalized earlier
     # and modified afterward still carries a tracking status of "finalized",

@@ -71,6 +71,11 @@ def _parse_routing(data: dict[str, Any], *, name: str | None,
         ):
             raise ConfigError(f"routing target {key}: tools allow/deny must be string lists")
         cfg = parse_config(_deep_merge(shared, target), name=name, source_path=source_path)
+        if cfg.server.uses_resilient_stdio:
+            raise ConfigError(
+                f"routing target {key}: stdio resilience options are not supported "
+                "on routed targets"
+            )
         if any(d.type != "input_gate" for d in cfg.decorators):
             raise ConfigError(f"routing target {key}: only input_gate decorators are supported")
         parsed[key] = cfg

@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _quote(value):
+def _quote(value: Path | str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
@@ -26,7 +26,9 @@ def _quote(value):
     "resolution",
     ["native", "application-spaces", "missing", "relative", "absent-file", "directory"],
 )
-def test_logon_application_argv_reaches_canonical_provenance(tmp_path, resolution):
+def test_logon_application_argv_reaches_canonical_provenance(
+    tmp_path: Path, resolution: str,
+) -> None:
     shell = shutil.which("powershell.exe")
     assert shell is not None, "native Windows PowerShell is required"
     runtime = tmp_path / "runtime with spaces"
@@ -122,7 +124,7 @@ def test_logon_application_argv_reaches_canonical_provenance(tmp_path, resolutio
         capture_output=True,
         text=True,
         timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if resolution not in ("native", "application-spaces"):
         assert result.returncode != 0, result.stdout + result.stderr
@@ -157,3 +159,60 @@ def test_logon_application_argv_reaches_canonical_provenance(tmp_path, resolutio
         "console_children": True,
         "explicit_instance": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("ensure", "expected_failure", "wrong_failure"),
+    [
+        (True, "Could not confirm supervisor readiness", "Could not launch durable service"),
+        (False, "Could not launch durable service", "Could not confirm supervisor readiness"),
+    ],
+)
+def test_detached_launcher_reports_failure_for_its_mode(
+    tmp_path: Path, ensure: bool, expected_failure: str, wrong_failure: str,
+) -> None:
+    shell = shutil.which("powershell.exe")
+    assert shell is not None, "native Windows PowerShell is required"
+    runtime = tmp_path / "readiness failure"
+    runtime.mkdir()
+    launcher = runtime / "supervise-service.ps1"
+    launcher.write_text("# agent-dispatch-supervisor-launch-v1\n", encoding="utf-8")
+    profile = runtime / "supervisor.env"
+    profile.write_text("AGENT_DISPATCH_SUPERVISE_LABELS=fixture\n", encoding="utf-8")
+    marker = runtime / "child-started"
+    python = runtime / "python.cmd"
+    python.write_text(
+        "@echo off\r\n"
+        "echo started>\"%LAUNCH_MARKER%\"\r\n"
+        "exit /b 17\r\n",
+        encoding="utf-8",
+    )
+    source = INSTALLER.read_text(encoding="utf-8-sig")
+    start = source.index("function Start-DispatchDetachedLogonLauncher {")
+    function = source[start:source.index("\nfunction ", start + 1)]
+    harness = runtime / "readiness.ps1"
+    harness.write_text(
+        "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2.0\n"
+        f"$InstallDir={_quote(runtime)}\n"
+        + function
+        + "\n"
+        + f"Start-DispatchDetachedLogonLauncher -Launcher {_quote(launcher)} "
+        + f"-LauncherArguments @('-EnvFile', {_quote(profile)}) "
+        + ("-Ensure " if ensure else "")
+        + f"-Python {_quote(python)}\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        cwd=runtime,
+        env=dict(os.environ, LAUNCH_MARKER=str(marker)),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    assert result.returncode != 0
+    assert marker.read_text(encoding="utf-8").strip() == "started"
+    assert expected_failure in result.stderr
+    assert wrong_failure not in result.stderr

@@ -85,3 +85,14 @@ def represented_boundary_event(events: list[Any], reason: str | None) -> Any | N
             None,
         )
     return None
+
+
+def represented_usage_model(events: list[Any]) -> str | None:
+    """Return the latest non-empty root model reported by ``usage_update`` in *events*."""
+    for event in reversed(events):
+        if event.event != "usage_update" or is_nested_event_data(event.data):
+            continue
+        model = event.data.get("model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+    return None

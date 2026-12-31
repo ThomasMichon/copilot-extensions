@@ -3,6 +3,10 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/fleet_index_adapter/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -13,7 +17,7 @@ version = "0.1.0-dev1"
 description = "machine-fleet routing-foundation service adapter: maps a validated index.search/health RouteRequest to agent-index's existing HTTP query API"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
@@ -35,6 +39,7 @@ dev = [
     # Test-only: proves the adapter against the real agent-index FastAPI
     # app over a real TCP socket, not merely a stand-in HTTP handler.
     "fastapi>=0.110",
+    "opentelemetry-api>=1.44.0,<1.46.0",
     "uvicorn>=0.52.3",
 ]
 

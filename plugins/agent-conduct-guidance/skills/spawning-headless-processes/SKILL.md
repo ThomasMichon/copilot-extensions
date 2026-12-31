@@ -1,18 +1,6 @@
 ---
 name: spawning-headless-processes
-description: >
-  Selects the correct headless/windowless mechanism before spawning a child
-  process from CMD, PowerShell, Python, Node.js, or another language, so a
-  short-lived helper, background job, or self-authored service never surfaces
-  a visible console window or steals focus. Use when writing or running a
-  script that starts another process (a build, a dev/watch server, a
-  scheduled task, a detached daemon, a probe) especially on Windows, or when
-  diagnosing a process that keeps flashing/stealing focus on spawn. Not for
-  interactive terminals the user explicitly wants to see, and not a
-  replacement for a plugin's own vendored process-spawn library when one is
-  already in scope (e.g. copilot-extensions' `agent-procutil` /
-  `docs/patterns/windows-background-process-launch.md`) -- prefer that when
-  present, and use this skill's routes otherwise.
+description: 'Fallback windowless/headless child-process recipes (CMD, PowerShell, Python, Node) on Windows/WSL when a repo lacks a canonical spawn library. Not for interactive terminals.'
 ---
 
 # Spawning Headless Processes
@@ -118,6 +106,27 @@ admitted test lifecycle exists, keep the test caller-contained or
 container-managed instead of substituting an untracked detached process.
 The language-specific mechanisms below select visibility; they do not replace
 the daemon's launch, admission or cleanup owner.
+
+## Standing requirement: automatic bounded state pruning
+
+Every daemon or process manager that writes per-instance tracking records,
+lock sidecars, or rotated structured diagnostic archives must treat **automatic
+bounded pruning** as a mandatory standing practice, not an optional manual
+maintenance step:
+
+1. **Auto-prune finished instance records and orphan sidecars.** Settle exited
+   child records on completion and run bounded prune passes on daemon startup
+   and on a periodic cadence, enforcing both a retention TTL and a hard
+   max-retained count cap in bounded batches (never blocking the event loop).
+   Strictly preserve live PID records and active locks, and skip
+   unreadable/corrupt individual records rather than aborting the pass.
+2. **Isolate corrupt rotated diagnostic archives.** Quarantine or clean corrupt
+   or NUL-filled rotated structured log archives so one damaged file never
+   latches log pruning into permanent failure.
+
+In `copilot-extensions`, use
+`agent_procutil.daemon_instances.prune_finished_instances` and
+`process_telemetry.diagnostic_logs.DiagnosticLog` rather than ad hoc scripts.
 
 ## Per-language, per-OS routes
 

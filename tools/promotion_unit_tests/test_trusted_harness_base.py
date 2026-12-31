@@ -23,6 +23,7 @@ NATIVE_CASES = {
     "test_actual_directory_fsync",
     "test_actual_job_docker_environment_isolated_at_cli_boundary",
     "test_actual_subprocess_timeout_is_bounded",
+    "test_entrypoint_uses_ordinary_run_without_mount_pin",
     "test_real_cli_describe",
     "test_real_subprocess_preserves_metacharacters",
 }
@@ -38,7 +39,9 @@ CASES = [
     "class_name,method", CASES,
     ids=[f"{class_name}.{method}" for class_name, method in CASES],
 )
-def test_trusted_harness_contract_unit(tmp_path, monkeypatch, class_name, method):
+def test_trusted_harness_contract_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, class_name: str, method: str,
+) -> None:
     case = getattr(original, class_name)(method)
     # Rehome only original setup's scratch directory, not its production-source reads.
     try:

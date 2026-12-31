@@ -7,7 +7,9 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
+
+from troubleshooting_index import plugin_rule_files
 
 AGENT_WORKTREES_REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 COPILOT_EXTENSIONS_SOURCE = "https://github.com/ThomasMichon/copilot-extensions"
@@ -31,17 +33,16 @@ class PluginSource:
     plain installed-plugins payload copy with no local git history, or an
     arbitrary ``directory`` source with no verifiable provenance). It can
     go stale between discovery and use (e.g. across a `refresh` that
-    advances the checkout) -- :func:`resolve_pinned_commits` re-probes
-    fresh rather than trusting this field for exactly that reason.
-    ``is_local_checkout`` marks which sources are even eligible for that
-    re-probe: only ``controlled`` (this reviewing repo's own tree) or a
+    advances the checkout), so treat it as informational only.
+    ``is_local_checkout`` marks which sources are even eligible for a
+    commit probe: only ``controlled`` (this reviewing repo's own tree) or a
     footprint resolved via ``agent-worktrees-repo`` (a registered, named
     repo looked up through the trusted ``agent-worktrees`` CLI) qualify --
     a plain ``directory`` source is an arbitrary local path declared in a
     marketplace manifest with no provenance guarantee at all (it could
     point at a payload copied into a subdirectory of some entirely
     unrelated git repository), and an installed-plugins footprint is
-    always a copied external payload; neither is ever re-probed or pinned.
+    always a copied external payload; neither is ever probed or pinned.
     """
 
     skills_root: Path
@@ -71,7 +72,7 @@ class PluginSource:
 
 def _load_json_optional(
     path: Path, *, read_text: Callable[[Path], str | None] | None = None,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """Load a JSON object, distinguishing an empty object from failure."""
     try:
         text = read_text(path) if read_text is not None else path.read_text(encoding="utf-8", errors="replace")
@@ -83,7 +84,7 @@ def _load_json_optional(
         return None
 
 
-def _load_json(path: Path) -> dict:
+def _load_json(path: Path) -> dict[str, Any]:
     """Best-effort JSON load (settings/manifests); returns {} on any problem."""
     data = _load_json_optional(path)
     if data is None:
@@ -91,7 +92,7 @@ def _load_json(path: Path) -> dict:
     return data
 
 
-def _load_jsonc(path: Path) -> dict:
+def _load_jsonc(path: Path) -> dict[str, Any]:
     """Best-effort load for Copilot's leading-comment config.json."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -123,10 +124,10 @@ def _repo_is_trusted(repo_root: Path, home: Path, *, copilot_home: Path | None =
     return False
 
 
-def strict_json_document(text: str, path: Path, *, allow_line_comments: bool = False):
+def strict_json_document(text: str, path: Path, *, allow_line_comments: bool = False) -> Any:
     """Parse JSON/JSONC with duplicate-key rejection, independently of settings validation."""
-    def unique(pairs):
-        data = {}
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        data: dict[str, Any] = {}
         for key, value in pairs:
             if key in data:
                 raise ValueError(f"duplicate settings key: {path}: {key}")
@@ -149,7 +150,7 @@ def strict_json_document(text: str, path: Path, *, allow_line_comments: bool = F
 def _strict_settings(
     path: Path, *, allow_line_comments: bool = False,
     read_text: Callable[[Path], str | None] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     try:
         if read_text is not None:
             if not path.is_file():
@@ -200,7 +201,7 @@ def _merged_settings(
     copilot_home: Path | None = None,
     settings_line_comments: bool = False,
     read_text: Callable[[Path], str | None] | None = None,
-) -> tuple[dict[str, bool], dict[str, tuple[dict, Path]]]:
+) -> tuple[dict[str, bool], dict[str, tuple[dict[str, Any], Path]]]:
     """Merge the settings that decide a repo's *loaded* plugin set.
 
     Reads the repo's committed ``.github/copilot/settings.json`` (and the
@@ -239,7 +240,7 @@ def _merged_settings(
                 )
             )
     enabled: dict[str, bool] = {}
-    marketplaces: dict[str, tuple[dict, Path]] = {}
+    marketplaces: dict[str, tuple[dict[str, Any], Path]] = {}
     for p, base in layers:
         data = _strict_settings(
             p, allow_line_comments=settings_line_comments, read_text=read_text,
@@ -321,8 +322,8 @@ def _payload_is_clean(git: str, footprint: Path) -> bool:
     current commit -- it says nothing about whether the payload on disk at
     ``footprint`` actually matches that commit. A dirty or untracked file
     within the payload would otherwise still receive a valid-looking pin,
-    letting the bypass path publish content that was never present at the
-    pinned commit. ``git status --porcelain --ignored --untracked-files=all``
+    letting a consumer trust content that was never present at the pinned
+    commit. ``git status --porcelain --ignored --untracked-files=all``
     scoped to ``footprint`` (via ``-C`` + a ``.`` pathspec) reports
     staged/unstaged modifications, untracked files, **and** ignored files --
     plain ``--porcelain`` alone omits ignored entries, and
@@ -330,7 +331,7 @@ def _payload_is_clean(git: str, footprint: Path) -> bool:
     environment's) ``status.showUntrackedFiles=no`` config would otherwise
     silently hide a genuinely new, uncommitted payload file from even the
     default untracked reporting. An ignored-but-still-read file (the
-    projection scanner does not consult ``.gitignore``) is exactly as
+    scanner does not consult ``.gitignore``) is exactly as
     unproven against ``HEAD`` as an untracked one. Any output at all means
     the payload is not a faithful checkout of ``HEAD`` -- this deliberately
     over-rejects (e.g. a stray `__pycache__`/build-cache directory inside
@@ -428,38 +429,6 @@ def _plugin_commit(footprint: Path) -> str:
     return head_after if head_after and head_after == head_before else ""
 
 
-def resolve_pinned_commits(sources: list[PluginSource]) -> dict[str, str]:
-    """Build a ``"<plugin>@<marketplace>" -> commit SHA`` map from ``sources``.
-
-    **Re-probes each eligible source's commit fresh at call time** -- it
-    does NOT trust :attr:`PluginSource.commit` (captured at discovery time,
-    which can precede a `refresh` that advances a directory-marketplace
-    checkout; using the stale field would let a payload that changed during
-    refresh still satisfy the pin conjunct with its old SHA). Only sources
-    with :attr:`PluginSource.is_local_checkout` are even eligible for
-    re-probing -- an installed-plugins payload copy is never re-probed or
-    pinned, no matter what its (informational-only) ``commit`` field says.
-    A source this resolver could not pin (today: any plain
-    installed-plugins payload copy, or a local checkout that is currently
-    dirty) is simply absent from the map, so
-    ``projection_reflect.bypass_decision``'s ``pinned_commits`` conjunct
-    correctly treats it as unpinned (fail-closed, review-only) rather than
-    silently vacuously trusted. This is an honestly **partial** resolver: it
-    closes the immutable-pin gap for self-hosted/directory-marketplace
-    sources today, and does not invent an answer for externally-installed
-    ones (see ``efforts/2026/10/02 ambient-guidance-navigability``'s tracked
-    follow-up, issue #3132, for that remaining half).
-    """
-    pinned: dict[str, str] = {}
-    for source in sources:
-        if not source.is_local_checkout:
-            continue
-        commit = _plugin_commit(source.payload_root)
-        if commit:
-            pinned[f"{source.plugin_name}@{source.marketplace}"] = commit
-    return pinned
-
-
 def _plugin_manifest_path(footprint: Path) -> Path:
     """Return whichever manifest spelling exists, preferring the root one."""
     root_manifest = footprint / "plugin.json"
@@ -487,7 +456,7 @@ def _plugin_declares_agents(footprint: Path) -> bool:
 
 def _plugin_hook_files(footprint: Path) -> set[Path]:
     """Return conventional and manifest-declared hook files for a plugin."""
-    manifest_data: dict = {}
+    manifest_data: dict[str, Any] = {}
     for manifest in (
         footprint / "plugin.json",
         footprint / ".claude-plugin" / "plugin.json",
@@ -513,19 +482,20 @@ def _plugin_hook_files(footprint: Path) -> set[Path]:
 
 
 def _has_reviewable_payload(footprint: Path) -> bool:
-    """Return whether a plugin contains skills, agents, or hook declarations."""
+    """Return whether a plugin contains skills, agents, rules, or hook declarations."""
     skills_root = footprint / "skills"
     agents_root = footprint / "agents"
     return (
         (skills_root.is_dir() and any(skills_root.glob("*/SKILL.md")))
         or (agents_root.is_dir() and any(agents_root.glob("*.agent.md")))
+        or bool(plugin_rule_files(footprint))
         or bool(_plugin_hook_files(footprint))
     )
 
 
 def _marketplace_manifest(
     root: Path, *, read_text: Callable[[Path], str | None] | None = None,
-) -> tuple[dict, Path] | None:
+) -> tuple[dict[str, Any], Path] | None:
     """Load a supported marketplace manifest and its plugin-root base."""
     for relative in (
         Path(".github/plugin/marketplace.json"),
@@ -557,7 +527,7 @@ def _agent_worktrees_repo_root(
         return None
     explicit = agent_worktrees_command is not None
 
-    def _fail(reason: str) -> None:
+    def _fail(reason: str) -> Path | None:
         if explicit:
             raise ValueError(
                 f"explicit agent-worktrees command {agent_worktrees_command!r} "
@@ -565,7 +535,7 @@ def _agent_worktrees_repo_root(
             )
         return None
 
-    if explicit and not agent_worktrees_command.strip():
+    if agent_worktrees_command is not None and not agent_worktrees_command.strip():
         return _fail("the supplied command is blank")
     command = _resolve_agent_worktrees_command(agent_worktrees_command)
     if command is None:
@@ -628,7 +598,7 @@ def _resolve_agent_worktrees_command(preferred: str | None) -> list[str] | None:
 def _directory_marketplace_plugin(
     marketplace: str,
     name: str,
-    declaration: dict,
+    declaration: dict[str, Any],
     base: Path,
     *,
     agent_worktrees_command: str | None = None,

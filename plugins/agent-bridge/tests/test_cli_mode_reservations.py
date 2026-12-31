@@ -11,22 +11,32 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import time
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from agent_bridge import db_live_session_aliases
 from agent_bridge.db import Database
 from agent_bridge.routes import live_sessions
 
 
 @pytest.fixture
-def tmp_db(tmp_path: Path):
+def tmp_db(tmp_path: Path) -> Iterator[Database]:
     db = Database(tmp_path / "test.db")
     yield db
     db.close()
+
+
+def _required_row(row: dict[str, Any] | None) -> dict[str, Any]:
+    assert row is not None
+    return row
 
 
 def _register(
@@ -68,7 +78,7 @@ class TestCreateReservation:
         )
         assert second is None
         # The original reservation is unchanged.
-        assert tmp_db.get_cli_mode_reservation("wt-A")["reservation_id"] == first
+        assert _required_row(tmp_db.get_cli_mode_reservation("wt-A"))["reservation_id"] == first
 
     def test_create_replaces_an_expired_reservation(self, tmp_db: Database) -> None:
         now = time.time()
@@ -79,7 +89,7 @@ class TestCreateReservation:
         )
         assert second is not None
         assert second != first
-        assert tmp_db.get_cli_mode_reservation("wt-A")["reservation_id"] == second
+        assert _required_row(tmp_db.get_cli_mode_reservation("wt-A"))["reservation_id"] == second
 
     def test_create_replaces_an_expired_claimed_reservation(
         self, tmp_db: Database
@@ -89,12 +99,12 @@ class TestCreateReservation:
         now = time.time()
         tmp_db.create_cli_mode_reservation("wt-A", now=now, ttl_seconds=10)
         assert _register(tmp_db, "cli-1", "wt-A", now) == "live"
-        assert tmp_db.get_live_session("cli-1")["cli_mode"] == 1
+        assert _required_row(tmp_db.get_live_session("cli-1"))["cli_mode"] == 1
         second = tmp_db.create_cli_mode_reservation(
             "wt-A", now=now + 11, ttl_seconds=300
         )
         assert second is not None
-        row = tmp_db.get_cli_mode_reservation("wt-A")
+        row = _required_row(tmp_db.get_cli_mode_reservation("wt-A"))
         assert row["claimed_by_session_id"] is None
 
     def test_get_nonexistent_reservation_is_none(self, tmp_db: Database) -> None:
@@ -118,7 +128,7 @@ class TestCreateReservation:
         assert tmp_db.release_cli_mode_reservation(
             "wt-A", reservation_id=first
         ) == 0
-        assert tmp_db.get_cli_mode_reservation("wt-A")["reservation_id"] == second
+        assert _required_row(tmp_db.get_cli_mode_reservation("wt-A"))["reservation_id"] == second
 
     def test_unclaimed_only_release_keeps_claimed_reservation(
         self, tmp_db: Database
@@ -130,7 +140,7 @@ class TestCreateReservation:
         assert tmp_db.release_cli_mode_reservation(
             "wt-A", reservation_id=reservation_id, unclaimed_only=True,
         ) == 0
-        row = tmp_db.get_cli_mode_reservation("wt-A")
+        row = _required_row(tmp_db.get_cli_mode_reservation("wt-A"))
         assert row["reservation_id"] == reservation_id
         assert row["claimed_by_session_id"] == "cli-1"
 
@@ -146,9 +156,9 @@ class TestClaimOnRegistration:
         now = time.time()
         tmp_db.create_cli_mode_reservation("wt-A", now=now)
         assert _register(tmp_db, "cli-1", "wt-A", now + 1) == "live"
-        row = tmp_db.get_live_session("cli-1")
+        row = _required_row(tmp_db.get_live_session("cli-1"))
         assert row["cli_mode"] == 1
-        reservation = tmp_db.get_cli_mode_reservation("wt-A")
+        reservation = _required_row(tmp_db.get_cli_mode_reservation("wt-A"))
         assert reservation["claimed_by_session_id"] == "cli-1"
 
     def test_registration_with_no_reservation_is_ordinary(
@@ -156,7 +166,7 @@ class TestClaimOnRegistration:
     ) -> None:
         now = time.time()
         assert _register(tmp_db, "cli-1", "wt-A", now) == "live"
-        assert tmp_db.get_live_session("cli-1")["cli_mode"] == 0
+        assert _required_row(tmp_db.get_live_session("cli-1"))["cli_mode"] == 0
         assert tmp_db.get_cli_mode_reservation("wt-A") is None
 
     def test_second_registration_does_not_reclaim(self, tmp_db: Database) -> None:
@@ -167,10 +177,10 @@ class TestClaimOnRegistration:
         tmp_db.create_cli_mode_reservation("wt-A", now=now)
         assert _register(tmp_db, "cli-1", "wt-A", now + 1, pid=1) == "live"
         assert _register(tmp_db, "cli-2", "wt-A", now + 2, pid=2) == "live"
-        assert tmp_db.get_live_session("cli-1")["cli_mode"] == 1
-        assert tmp_db.get_live_session("cli-2")["cli_mode"] == 0
+        assert _required_row(tmp_db.get_live_session("cli-1"))["cli_mode"] == 1
+        assert _required_row(tmp_db.get_live_session("cli-2"))["cli_mode"] == 0
         assert (
-            tmp_db.get_cli_mode_reservation("wt-A")["claimed_by_session_id"]
+            _required_row(tmp_db.get_cli_mode_reservation("wt-A"))["claimed_by_session_id"]
             == "cli-1"
         )
 
@@ -180,20 +190,20 @@ class TestClaimOnRegistration:
         assert _register(tmp_db, "cli-1", "wt-A", now + 1) == "live"
         # Heartbeat re-POST -- safe no-op on the already-claimed reservation.
         assert _register(tmp_db, "cli-1", "wt-A", now + 2) == "live"
-        assert tmp_db.get_live_session("cli-1")["cli_mode"] == 1
+        assert _required_row(tmp_db.get_live_session("cli-1"))["cli_mode"] == 1
 
     def test_registration_for_null_worktree_never_claims(
         self, tmp_db: Database
     ) -> None:
         now = time.time()
         assert _register(tmp_db, "cli-1", None, now) == "live"
-        assert tmp_db.get_live_session("cli-1")["cli_mode"] == 0
+        assert _required_row(tmp_db.get_live_session("cli-1"))["cli_mode"] == 0
 
     def test_expired_reservation_is_not_claimable(self, tmp_db: Database) -> None:
         now = time.time()
         tmp_db.create_cli_mode_reservation("wt-A", now=now, ttl_seconds=10)
         assert _register(tmp_db, "cli-1", "wt-A", now + 11) == "live"
-        assert tmp_db.get_live_session("cli-1")["cli_mode"] == 0
+        assert _required_row(tmp_db.get_live_session("cli-1"))["cli_mode"] == 0
 
     def test_same_process_session_id_change_inherits_claim_and_aliases_old_id(
         self, tmp_db: Database
@@ -213,18 +223,18 @@ class TestClaimOnRegistration:
             tmp_db, "resumed", "anchor-example@cs-1", now + 2, pid=4242,
         ) == "live"
 
-        assert tmp_db.get_cli_mode_reservation("anchor-example@cs-1")[
+        assert _required_row(tmp_db.get_cli_mode_reservation("anchor-example@cs-1"))[
             "claimed_by_session_id"
         ] == "resumed"
         assert tmp_db.get_live_session_exact("placeholder") is None
-        row = tmp_db.get_live_session("resumed")
+        row = _required_row(tmp_db.get_live_session("resumed"))
         assert row["cli_mode"] == 1
         assert row["driven_by"] == "orchestrator"
         assert _json.loads(row["venue"]) == venue
-        assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
-        assert tmp_db.resolve_live_session("placeholder", now=now + 3)["session_id"] == "resumed"
+        assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
+        assert _required_row(tmp_db.resolve_live_session("placeholder", now=now + 3))["session_id"] == "resumed"
         tmp_db.deregister_live_session("placeholder")
-        assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+        assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
 
 
     def test_idle_rollover_keeps_the_predecessors_observations(self, tmp_db: Database) -> None:
@@ -239,7 +249,7 @@ class TestClaimOnRegistration:
         # Idle predecessor, no later events: nothing will re-populate the successor.
         _register(tmp_db, "resumed", "anchor-example@cs-1", now + 2, pid=4242)
 
-        row = tmp_db.get_live_session_exact("resumed")
+        row = _required_row(tmp_db.get_live_session_exact("resumed"))
         assert row["turn_state"] == "idle"
         assert row["last_activity_at"] == now + 1.5
         assert row["latest_progress"] == progress
@@ -260,26 +270,28 @@ class TestClaimOnRegistration:
         tmp_db.update_live_progress("resumed", latest_progress=new, now=now + 1.5)
         _register(tmp_db, "resumed", "anchor-example@cs-1", now + 2, pid=4242)  # PID resolved
         assert tmp_db.get_live_session_exact("placeholder") is None
-        row = tmp_db.get_live_session_exact("resumed")
+        row = _required_row(tmp_db.get_live_session_exact("resumed"))
         assert (row["turn_state"], row["last_activity_at"]) == ("running", now + 1.5)
         assert row["latest_progress"] == new
 
 
-    def test_get_live_session_resolves_alias_and_row_in_one_read(self, tmp_db: Database) -> None:
+    def test_get_live_session_resolves_alias_and_row_in_one_read(
+        self, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         now = time.time()
         tmp_db.create_cli_mode_reservation("anchor-example@cs-1", now=now)
         _register(tmp_db, "placeholder", "anchor-example@cs-1", now + 1, pid=4242)
         _register(tmp_db, "resumed", "anchor-example@cs-1", now + 2, pid=4242)
-        reads = []
+        reads: list[str] = []
         real = tmp_db.execute_read
 
-        def counting(sql, params=()):
+        def counting(sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
             reads.append(sql)
             return real(sql, params)
 
-        tmp_db.execute_read = counting
+        monkeypatch.setattr(tmp_db, "execute_read", counting)
         # A rollover can't slip between alias resolution and the row fetch.
-        assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+        assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
         assert len(reads) == 1
 
 
@@ -407,7 +419,7 @@ class TestReservationVenueInheritance:
             "anchor-example@cs-1", now=now, venue=_json.dumps(_VENUE),
         )
         assert _register(tmp_db, "cli-1", "anchor-example@cs-1", now + 1) == "live"
-        row = tmp_db.get_live_session("cli-1")
+        row = _required_row(tmp_db.get_live_session("cli-1"))
         assert row["cli_mode"] == 1
         assert _json.loads(row["venue"]) == _VENUE
 
@@ -421,7 +433,7 @@ class TestReservationVenueInheritance:
         _register(tmp_db, "cli-1", "anchor-example@cs-1", now + 1)
         # The extension's 30s heartbeat re-POST carries no venue.
         assert _register(tmp_db, "cli-1", "anchor-example@cs-1", now + 31) == "live"
-        assert _json.loads(tmp_db.get_live_session("cli-1")["venue"]) == _VENUE
+        assert _json.loads(_required_row(tmp_db.get_live_session("cli-1"))["venue"]) == _VENUE
 
     def test_reservation_without_venue_leaves_session_venue_null(
         self, tmp_db: Database,
@@ -429,7 +441,7 @@ class TestReservationVenueInheritance:
         now = time.time()
         tmp_db.create_cli_mode_reservation("wt-A", now=now)
         _register(tmp_db, "cli-1", "wt-A", now + 1)
-        assert tmp_db.get_live_session("cli-1")["venue"] is None
+        assert _required_row(tmp_db.get_live_session("cli-1"))["venue"] is None
 
     def test_reaper_skips_host_pid_probe_for_venue_sessions(
         self, tmp_db: Database,
@@ -445,17 +457,17 @@ class TestReservationVenueInheritance:
         )
         _register(tmp_db, "remote", "anchor-example@cs-1", now)
         _register(tmp_db, "local", "wt-local", now)
-        probed: list = []
+        probed: list[int] = []
 
-        def _alive(pid):
+        def _alive(pid: int) -> bool:
             probed.append(pid)
             return True
 
         tmp_db.reap_stale_live_sessions(
             now=now + 10_000, stale_seconds=60, purge_seconds=10**9, pid_alive=_alive,
         )
-        assert tmp_db.get_live_session("remote")["status"] == "expired"
-        assert tmp_db.get_live_session("local")["status"] == "wedged"
+        assert _required_row(tmp_db.get_live_session("remote"))["status"] == "expired"
+        assert _required_row(tmp_db.get_live_session("local"))["status"] == "wedged"
         assert len(probed) == 1  # only the local row was probed
 
 
@@ -545,9 +557,32 @@ class TestReservationVenueRoutes:
             json={"sender": "tester", "body": "hello"},
         )
         assert sent.status_code == 200, sent.text
-        assert sent.json()["session_id"] == "resumed"
-        pending = tmp_db.list_pending_live_messages("resumed")
-        assert len(pending) == 1 and pending[0]["body"] == "hello"
+        admitted = sent.json()
+        assert admitted["session_id"] == "resumed"
+        message_id = admitted["message_id"]
+        assert admitted["receipt"]["stage"] == "admitted"
+        assert admitted["receipt"]["queue_reason"] == "awaiting_consumer"
+        inspected = client.get(f"/api/v1/live-sessions/resumed/messages/{message_id}/inspection")
+        assert inspected.status_code == 200, inspected.text
+        assert inspected.json()["receipt"] == admitted["receipt"]
+        assert inspected.json()["body"] == "hello"
+        assert inspected.json()["sender"] == "tester"
+        original = client.get(
+            f"/api/v1/live-sessions/placeholder/messages/{message_id}/inspection",
+        )
+        assert original.status_code == 200, original.text
+        assert original.json()["receipt"] == admitted["receipt"]
+        (stored,) = tmp_db.execute_read(
+            "SELECT session_id, producer_target_json, claimed_at, handoff_json FROM live_messages WHERE id=?",
+            (message_id,),
+        )
+        producer = json.loads(stored["producer_target_json"])
+        assert (stored["session_id"], producer["session_id"], producer["retained_only"]) == (
+            "resumed", "placeholder", True,
+        )
+        assert stored["claimed_at"] is None and stored["handoff_json"] is None
+        assert tmp_db.list_pending_live_messages("resumed") == []
+        assert tmp_db.live_message_receipt("resumed", message_id) == admitted["receipt"]
         got = client.get(
             "/api/v1/live-sessions/cli-mode-reservations/anchor-example@cs-1"
         )
@@ -612,18 +647,21 @@ class TestReservationVenueRoutes:
         assert view["venue"] == {**_VENUE, "supervisor_ref": None}
 
 
-def test_live_sessions_deregister_verb_deletes_the_exact_session(monkeypatch, capsys):
+def test_live_sessions_deregister_verb_deletes_the_exact_session(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     """`live-sessions deregister --session-id` -> DELETE of that exact id (never a handle)."""
     from agent_bridge import __main__ as m
     from agent_bridge.client import BridgeClient
 
     requests: list[tuple[str, str]] = []
     client = BridgeClient.__new__(BridgeClient)
-    monkeypatch.setattr(
-        client, "_request",
-        lambda method, path, *a, **k: requests.append((method, path)) or {"ok": True},
-        raising=False,
-    )
+
+    def request(method: str, path: str, *_args: object, **_kwargs: object) -> dict[str, bool]:
+        requests.append((method, path))
+        return {"ok": True}
+
+    monkeypatch.setattr(client, "_request", request, raising=False)
     monkeypatch.setattr(m, "_get_client", lambda **kw: client)
     args = m.build_parser().parse_args(
         ["--json", "live-sessions", "deregister", "--session-id", "sid-1"]
@@ -636,7 +674,7 @@ def test_live_sessions_deregister_verb_deletes_the_exact_session(monkeypatch, ca
 # -- session-id rollover finds its predecessor without the reservation --------
 
 
-def _claimed_placeholder(db: Database, now: float, *, ttl: float = 300.0, pid=4242) -> None:
+def _claimed_placeholder(db: Database, now: float, *, ttl: float = 300.0, pid: int | None = 4242) -> None:
     db.create_cli_mode_reservation("wt-R", now=now, ttl_seconds=ttl)
     assert _register(db, "placeholder", "wt-R", now + 1, pid=pid) == "live"
 
@@ -646,8 +684,8 @@ def test_rollover_after_the_launcher_released_the_reservation(tmp_db: Database) 
     _claimed_placeholder(tmp_db, now)
     assert tmp_db.release_cli_mode_reservation("wt-R") == 1
     assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242) == "live"
-    assert tmp_db.get_live_session("resumed")["cli_mode"] == 1
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("resumed"))["cli_mode"] == 1
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
     assert tmp_db.get_cli_mode_reservation("wt-R") is None
 
 
@@ -655,17 +693,19 @@ def test_rollover_after_the_reservation_expired(tmp_db: Database) -> None:
     now = time.time()
     _claimed_placeholder(tmp_db, now, ttl=10)
     assert _register(tmp_db, "resumed", "wt-R", now + 60, pid=4242) == "live"
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
 
 
 @pytest.mark.parametrize("pred_pid, succ_pid", [(None, 4242), (4242, None), (4242, 99)])
-def test_rollover_needs_the_same_known_pid(tmp_db: Database, pred_pid, succ_pid) -> None:
+def test_rollover_needs_the_same_known_pid(
+    tmp_db: Database, pred_pid: int | None, succ_pid: int | None,
+) -> None:
     now = time.time()
     _claimed_placeholder(tmp_db, now, pid=pred_pid)
     assert _register(tmp_db, "other", "wt-R", now + 2, pid=succ_pid) == "live"
-    assert tmp_db.get_live_session("other")["cli_mode"] == 0
+    assert _required_row(tmp_db.get_live_session("other"))["cli_mode"] == 0
     assert tmp_db.get_live_session_exact("placeholder") is not None
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "placeholder"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "placeholder"
 
 
 def test_two_unknown_machines_never_inherit(tmp_db: Database) -> None:
@@ -675,8 +715,8 @@ def test_two_unknown_machines_never_inherit(tmp_db: Database) -> None:
     tmp_db.create_cli_mode_reservation("wt-R", now=now, ttl_seconds=300)
     assert _register(tmp_db, "placeholder", "wt-R", now + 1, pid=4242, started=now, machine=None) == "live"
     assert _register(tmp_db, "other-host", "wt-R", now + 2, pid=4242, started=now, machine=None) == "live"
-    assert tmp_db.get_live_session("other-host")["cli_mode"] == 0
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "placeholder"
+    assert _required_row(tmp_db.get_live_session("other-host"))["cli_mode"] == 0
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "placeholder"
 
 
 def test_rollover_matches_the_machine_name_case_insensitively(tmp_db: Database) -> None:
@@ -688,8 +728,8 @@ def test_rollover_matches_the_machine_name_case_insensitively(tmp_db: Database) 
                      machine="HOST-1") == "live"
     assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242, started=now,
                      machine="host-1") == "live"
-    assert tmp_db.get_live_session("resumed")["cli_mode"] == 1
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("resumed"))["cli_mode"] == 1
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
 
 
 def test_an_alias_heartbeat_from_another_incarnation_never_overwrites_the_successor(
@@ -705,12 +745,12 @@ def test_an_alias_heartbeat_from_another_incarnation_never_overwrites_the_succes
                      machine="host-a") == "live"
     assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242, started=now,
                      machine="host-a") == "live"
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
     for kw in ({"pid": 4242, "started": None, "machine": "host-b"},
                {"pid": 777, "started": None, "machine": "host-a"},
                {"pid": 4242, "started": now + 30, "machine": "host-a"}):
         assert _register(tmp_db, "placeholder", "wt-R", now + 3, **kw) == "incarnation_mismatch", kw
-    row = tmp_db.get_live_session("resumed")
+    row = _required_row(tmp_db.get_live_session("resumed"))
     assert (row["machine"], row["pid"], row["cli_mode"]) == ("host-a", 4242, 1)
     # The same incarnation (or an id-only heartbeat) still refreshes it.
     assert _register(tmp_db, "placeholder", "wt-R", now + 4, pid=4242, started=now,
@@ -725,10 +765,10 @@ def test_an_alias_heartbeat_without_a_pid_keeps_the_successors_pid(tmp_db: Datab
     _claimed_placeholder(tmp_db, now)
     assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242) == "live"
     assert _register(tmp_db, "placeholder", "wt-R", now + 3, pid=None) == "live"
-    assert tmp_db.get_live_session("resumed")["pid"] == 4242
+    assert _required_row(tmp_db.get_live_session("resumed"))["pid"] == 4242
     assert _register(tmp_db, "resumed-again", "wt-R", now + 4, pid=4242) == "live"
-    assert tmp_db.get_live_session("resumed-again")["cli_mode"] == 1
-    assert tmp_db.get_live_session("resumed")["session_id"] == "resumed-again"
+    assert _required_row(tmp_db.get_live_session("resumed-again"))["cli_mode"] == 1
+    assert _required_row(tmp_db.get_live_session("resumed"))["session_id"] == "resumed-again"
 
 
 def test_rollover_moves_delivered_messages_so_retries_stay_idempotent(tmp_db: Database) -> None:
@@ -746,7 +786,7 @@ def test_rollover_moves_delivered_messages_so_retries_stay_idempotent(tmp_db: Da
 
 
 def test_an_identical_retry_racing_a_rollover_is_not_an_idempotency_conflict(
-    tmp_db: Database, monkeypatch,
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A retry naming the original ``expected_session_id`` while a rollover
     commits mid-check (between its handle resolutions, or right before the
@@ -765,16 +805,17 @@ def test_an_identical_retry_racing_a_rollover_is_not_an_idempotency_conflict(
             rolled.append(True)
             assert _register(tmp_db, "resumed-2", "wt-R", now + 4, pid=4242) == "live"
 
-    real_resolve, real_read, resolves = tmp_db.resolve_live_session_id, tmp_db.execute_read, []
+    real_resolve, real_read = tmp_db.resolve_live_session_id, tmp_db.execute_read
+    resolves: list[str] = []
 
-    def resolve(sid):  # an older, read-by-read check: roll over between its reads
+    def resolve(sid: str) -> str:  # an older, read-by-read check: roll over between its reads
         out = real_resolve(sid)
         resolves.append(sid)
         if len(resolves) == 2:
             roll_once()
         return out
 
-    def read(sql, params=()):
+    def read(sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         if "idempotency_key = ?" in sql:
             roll_once()  # or right before the check reads anything
         return real_read(sql, params)
@@ -788,7 +829,9 @@ def test_an_identical_retry_racing_a_rollover_is_not_an_idempotency_conflict(
 
 
 
-def test_a_rollover_after_the_purge_snapshot_keeps_its_alias(tmp_db: Database, monkeypatch) -> None:
+def test_a_rollover_after_the_purge_snapshot_keeps_its_alias(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The reaper listed the expired placeholder, then the same process
     re-registered as ``resumed`` before the purge ran: the new alias survives."""
     now = time.time()
@@ -797,8 +840,10 @@ def test_a_rollover_after_the_purge_snapshot_keeps_its_alias(tmp_db: Database, m
     tmp_db.execute_write("UPDATE live_sessions SET status='expired' WHERE session_id='placeholder'")
     real_read = tmp_db.execute_read
 
-    def _rollover_after_snapshot(sql, params=()):
-        rows = real_read(sql, params)
+    def _rollover_after_snapshot(
+        sql: str, params: tuple[Any, ...] = (),
+    ) -> Sequence[sqlite3.Row | Mapping[str, str]]:
+        rows: Sequence[sqlite3.Row | Mapping[str, str]] = real_read(sql, params)
         if "status IN ('expired', 'taken-over')" in sql:
             rows = [{"session_id": "placeholder"}]
             assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242,
@@ -811,10 +856,10 @@ def test_a_rollover_after_the_purge_snapshot_keeps_its_alias(tmp_db: Database, m
     )
     monkeypatch.undo()
     assert tmp_db.resolve_live_session_id("placeholder") == "resumed"
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
 
 def test_a_heartbeat_that_resolved_before_a_rename_never_reverses_it(
-    tmp_db: Database, monkeypatch
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The placeholder's heartbeat looked itself up just before the rollover
     committed; its upsert must still land on the renamed row, not resurrect
@@ -822,7 +867,8 @@ def test_a_heartbeat_that_resolved_before_a_rename_never_reverses_it(
     now = time.time()
     _claimed_placeholder(tmp_db, now)
     assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242) == "live"
-    real, calls = tmp_db.resolve_live_session_id, []
+    real = tmp_db.resolve_live_session_id
+    calls: list[str] = []
 
     def _stale_first(session_id: str) -> str:
         calls.append(session_id)
@@ -832,7 +878,7 @@ def test_a_heartbeat_that_resolved_before_a_rename_never_reverses_it(
     assert _register(tmp_db, "placeholder", "wt-R", now + 3, pid=4242) == "live"
     monkeypatch.undo()
     assert tmp_db.get_live_session_exact("placeholder") is None
-    assert tmp_db.get_live_session_exact("resumed")["updated_at"] == now + 3
+    assert _required_row(tmp_db.get_live_session_exact("resumed"))["updated_at"] == now + 3
     assert tmp_db.resolve_live_session_id("placeholder") == "resumed"
     assert tmp_db.resolve_live_session_id("resumed") == "resumed"
 
@@ -860,7 +906,7 @@ def test_an_older_daemons_delete_of_the_current_id_takes_its_aliases(tmp_db: Dat
 
 
 def test_a_registration_right_after_the_purge_keeps_its_new_alias(
-    tmp_db: Database, monkeypatch,
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The reaper purges an expired ``resumed`` row; before its sweep ends, the
     resumed process registers that id again and folds the live placeholder into
@@ -871,7 +917,9 @@ def test_a_registration_right_after_the_purge_keeps_its_new_alias(
     tmp_db.execute_write("UPDATE live_sessions SET status='expired', updated_at=0 WHERE session_id='resumed'")
     real_write = tmp_db.execute_write
 
-    def _register_after_the_purge(sql, params=(), **kwargs):
+    def _register_after_the_purge(
+        sql: str, params: tuple[Any, ...] = (), **kwargs: Any,
+    ) -> sqlite3.Cursor:
         cur = real_write(sql, params, **kwargs)
         if sql.startswith("DELETE FROM live_sessions WHERE session_id IN"):
             assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242) == "live"
@@ -882,7 +930,7 @@ def test_a_registration_right_after_the_purge_keeps_its_new_alias(
                                     pid_alive=lambda _p: True)
     monkeypatch.undo()
     assert tmp_db.resolve_live_session_id("placeholder") == "resumed"
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
 
 
 def test_a_reused_pid_never_inherits_a_confirmed_dead_registration(tmp_db: Database) -> None:
@@ -891,11 +939,11 @@ def test_a_reused_pid_never_inherits_a_confirmed_dead_registration(tmp_db: Datab
     tmp_db.execute_write("UPDATE live_sessions SET status='expired' WHERE session_id='placeholder'")
     assert _register(tmp_db, "stranger", "wt-R", now + 30, pid=4242) == "live"
     assert tmp_db.get_live_session_exact("placeholder") is not None
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "placeholder"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "placeholder"
 
 
 def test_mixed_version_identity_is_never_folded_and_is_reported(
-    tmp_db: Database, caplog,
+    tmp_db: Database, caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A legacy registration (no start time) and a successor with one: the only
     bridge between them would compare the bridge's clock with the venue's, so
@@ -906,21 +954,21 @@ def test_mixed_version_identity_is_never_folded_and_is_reported(
     tmp_db.create_cli_mode_reservation("wt-R", now=now)
     assert _register(tmp_db, "placeholder", "wt-R", now + 1, pid=4242) == "live"
     assert _register(tmp_db, "stranger", "wt-R", now + 11, pid=4242, started=now + 10) == "live"
-    assert tmp_db.get_live_session("stranger")["cli_mode"] == 0
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "placeholder"
+    assert _required_row(tmp_db.get_live_session("stranger"))["cli_mode"] == 0
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "placeholder"
     with caplog.at_level("WARNING", logger="agent-bridge"):
         # The venue's clock is 120s ahead: its start time reads as after the
         # registration; behind, as before it. Neither decides anything.
         for i, started in enumerate((now + 120, now - 5)):
             assert _register(tmp_db, f"resumed-{i}", "wt-R", now + 12 + i, pid=4242, started=started) == "live"
-            assert tmp_db.get_live_session("placeholder")["session_id"] == "placeholder"
+            assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "placeholder"
     assert "not folding in placeholder" in caplog.text
-    assert tmp_db.get_cli_mode_reservation("wt-R")["claimed_by_session_id"] == "placeholder"
+    assert _required_row(tmp_db.get_cli_mode_reservation("wt-R"))["claimed_by_session_id"] == "placeholder"
     # Only the predecessor reports a start time: identity can't be established.
     tmp_db.create_cli_mode_reservation("wt-S", now=now)
     assert _register(tmp_db, "timed", "wt-S", now + 1, pid=77, started=now - 5) == "live"
     assert _register(tmp_db, "untimed", "wt-S", now + 2, pid=77) == "live"
-    assert tmp_db.get_live_session("timed")["session_id"] == "timed"
+    assert _required_row(tmp_db.get_live_session("timed"))["session_id"] == "timed"
 
 
 def test_a_reused_pid_with_a_later_start_time_is_a_different_process(tmp_db: Database) -> None:
@@ -930,12 +978,12 @@ def test_a_reused_pid_with_a_later_start_time_is_a_different_process(tmp_db: Dat
     assert _register(tmp_db, "stranger", "wt-R", now + 2, pid=4242, started=now + 1.5) == "live"
     # Closely spaced but different starts are different processes too.
     assert _register(tmp_db, "close", "wt-R", now + 2.5, pid=4242, started=now - 599.0) == "live"
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "placeholder"
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "placeholder"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "placeholder"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "placeholder"
     # The same process (same start time) still rolls over, even once its lease lapsed.
     tmp_db.execute_write("UPDATE live_sessions SET status='expired' WHERE session_id='placeholder'")
     assert _register(tmp_db, "resumed", "wt-R", now + 300, pid=4242, started=now - 600) == "live"
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
 
 
 def test_a_pid_reused_within_250ms_is_still_a_different_process(tmp_db: Database) -> None:
@@ -946,8 +994,8 @@ def test_a_pid_reused_within_250ms_is_still_a_different_process(tmp_db: Database
     tmp_db.create_cli_mode_reservation("wt-R", now=now)
     assert _register(tmp_db, "short", "wt-R", now + 0.05, pid=4242, started=now) == "live"
     assert _register(tmp_db, "reuser", "wt-R", now + 0.2, pid=4242, started=now + 0.1) == "live"
-    assert tmp_db.get_live_session("short")["session_id"] == "short"  # nothing folded
-    assert tmp_db.get_live_session("reuser")["cli_mode"] == 0
+    assert cast(dict[str, Any], tmp_db.get_live_session("short"))["session_id"] == "short"  # nothing folded
+    assert cast(dict[str, Any], tmp_db.get_live_session("reuser"))["cli_mode"] == 0
     assert _register(tmp_db, "short", "wt-R", now + 0.3, pid=4242, started=now + 0.1) == (
         "incarnation_mismatch")
 
@@ -958,9 +1006,9 @@ def test_a_rename_after_a_fresh_rejoin_claim_still_rolls_over(tmp_db: Database) 
     assert tmp_db.release_cli_mode_reservation("wt-R") == 1
     tmp_db.create_cli_mode_reservation("wt-R", now=now + 2)  # a rejoin reserves again
     assert _register(tmp_db, "resumed", "wt-R", now + 3, pid=4242) == "live"
-    assert tmp_db.get_cli_mode_reservation("wt-R")["claimed_by_session_id"] == "resumed"
+    assert _required_row(tmp_db.get_cli_mode_reservation("wt-R"))["claimed_by_session_id"] == "resumed"
     assert tmp_db.get_live_session_exact("placeholder") is None
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
 
 
 def test_restart_fenced_on_a_renamed_holder_still_invalidates_it(tmp_db: Database) -> None:
@@ -971,7 +1019,7 @@ def test_restart_fenced_on_a_renamed_holder_still_invalidates_it(tmp_db: Databas
     assert _register(tmp_db, "resumed", "wt-R", now + 3, pid=4242) == "live"  # rollover mid-stop
     assert tmp_db.expire_live_sessions_for_worktree(
         "wt-R", now=now + 4, expected_session_id="placeholder") == 1
-    assert tmp_db.get_live_session_exact("resumed")["status"] == "taken-over"
+    assert _required_row(tmp_db.get_live_session_exact("resumed"))["status"] == "taken-over"
     assert tmp_db.list_pending_live_messages("resumed") == []
 
 
@@ -982,39 +1030,48 @@ def test_restart_fence_still_spares_an_unrelated_process(tmp_db: Database) -> No
     assert _register(tmp_db, "stranger", "wt-R", now + 3, pid=99) == "live"
     assert tmp_db.expire_live_sessions_for_worktree(
         "wt-R", now=now + 4, expected_session_id="placeholder") == 0
-    assert tmp_db.get_live_session_exact("stranger")["status"] == "live"
+    assert _required_row(tmp_db.get_live_session_exact("stranger"))["status"] == "live"
 
 
-def test_a_concurrent_deregister_cannot_split_a_rollover(tmp_db: Database, monkeypatch) -> None:
+def test_a_concurrent_deregister_cannot_split_a_rollover(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Another connection's deregistration attempted between the successor's
     upsert and the predecessor fold-in must wait for the whole rollover: the
     successor keeps the claim and the old handle still resolves."""
-    import sqlite3
-
     now = time.time()
     _claimed_placeholder(tmp_db, now)
     assert tmp_db.release_cli_mode_reservation("wt-R") == 1
-    real, raced = tmp_db.resolve_live_session_id, []
+    fold = db_live_session_aliases._fold_in_predecessor
+    competed: list[str] = []
 
-    def _race(session_id: str) -> str:
-        if session_id == "resumed" and not raced:
-            other = sqlite3.connect(str(tmp_db.db_path), timeout=0)
-            try:
+    def race(
+        conn: sqlite3.Connection, worktree_id: str, session_id: str, *,
+        now: float, existing_conversation: bool = False, withhold_idle: bool = False,
+    ) -> db_live_session_aliases._FoldedPredecessor | None:
+        assert (worktree_id, session_id) == ("wt-R", "resumed")
+        assert conn.in_transaction
+        ids = "SELECT session_id FROM live_sessions ORDER BY session_id"
+        assert [row[0] for row in conn.execute(ids)] == ["placeholder", "resumed"]
+        other = sqlite3.connect(str(tmp_db.db_path), timeout=0)
+        try:
+            assert [row[0] for row in other.execute(ids)] == ["placeholder"]
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
                 other.execute("DELETE FROM live_sessions WHERE session_id='placeholder'")
-                other.commit()
-                raced.append("deleted")
-            except sqlite3.OperationalError:
-                raced.append("blocked")
-            finally:
-                other.close()
-        return real(session_id)
+        finally:
+            other.close()
+        competed.append(session_id)
+        return fold(conn, worktree_id, session_id, now=now, existing_conversation=existing_conversation,
+                    withhold_idle=withhold_idle)
 
-    monkeypatch.setattr(tmp_db, "resolve_live_session_id", _race)
-    assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242) == "live"
-    monkeypatch.undo()
-    assert raced == ["blocked"]
-    assert tmp_db.get_live_session("resumed")["cli_mode"] == 1
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(db_live_session_aliases, "_fold_in_predecessor", race)
+        assert _register(tmp_db, "resumed", "wt-R", now + 2, pid=4242) == "live"
+    assert competed == ["resumed"]
+    successor = tmp_db.get_live_session("resumed")
+    assert successor is not None and successor["cli_mode"] == 1
+    assert tmp_db.get_live_session_exact("placeholder") is None
+    assert tmp_db.get_live_session("placeholder") == successor
 
 
 def test_deregister_reports_whether_it_deleted_the_exact_registration(tmp_db: Database) -> None:
@@ -1024,7 +1081,7 @@ def test_deregister_reports_whether_it_deleted_the_exact_registration(tmp_db: Da
     # The predecessor's late deregister lost the race to the rollover: it
     # deletes nothing, and the alias to the live successor survives.
     assert tmp_db.deregister_live_session("placeholder") is False
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"
     assert tmp_db.deregister_live_session("resumed") is True
     assert tmp_db.get_live_session("placeholder") is None
 
@@ -1038,11 +1095,11 @@ def test_a_metadata_free_alias_heartbeat_keeps_the_successors_targeting(tmp_db: 
     assert tmp_db.register_live_session(
         "placeholder", machine=None, cwd=None, worktree_id=None, repo=None, branch=None,
         pid=None, role=None, now=now + 3) == "live"
-    row = tmp_db.get_live_session("resumed")
+    row = _required_row(tmp_db.get_live_session("resumed"))
     assert (row["machine"], row["worktree_id"], row["cwd"], row["pid"], row["role"]) == (
         "m", "wt-R", "/w", 4242, "picker")
     assert _register(tmp_db, "resumed-again", "wt-R", now + 4, pid=4242) == "live"  # still rolls over
-    assert tmp_db.get_live_session("resumed")["session_id"] == "resumed-again"
+    assert _required_row(tmp_db.get_live_session("resumed"))["session_id"] == "resumed-again"
 
 
 @pytest.mark.parametrize("heartbeat_id", ["resumed", "placeholder"])
@@ -1059,7 +1116,7 @@ def test_an_id_only_heartbeat_never_revives_a_registration_on_an_owned_worktree(
     assert tmp_db.register_live_session(
         heartbeat_id, machine=None, cwd=None, worktree_id=None, repo=None, branch=None,
         pid=None, role=None, now=now + 4) == "reserved"
-    assert tmp_db.get_live_session("resumed")["updated_at"] < now + 4
+    assert _required_row(tmp_db.get_live_session("resumed"))["updated_at"] < now + 4
 
 def test_an_older_daemons_old_id_heartbeat_cannot_recreate_a_rolled_over_predecessor(
     tmp_db: Database,
@@ -1084,4 +1141,4 @@ def test_an_older_daemons_old_id_heartbeat_cannot_recreate_a_rolled_over_predece
     assert cur.rowcount == 0
     rows = conn.execute("SELECT session_id FROM live_sessions WHERE worktree_id='wt-R'").fetchall()
     assert [r["session_id"] for r in rows] == ["resumed"]
-    assert tmp_db.get_live_session("placeholder")["session_id"] == "resumed"
+    assert _required_row(tmp_db.get_live_session("placeholder"))["session_id"] == "resumed"

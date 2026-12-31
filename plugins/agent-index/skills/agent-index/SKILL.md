@@ -1,11 +1,6 @@
 ---
 name: agent-index
-description: >
-  Operate or use the agent-index runtime: semantic + lexical retrieval over a
-  repo/corpus, index health/status, host/client setup, indexing refresh, and its
-  read CLI (search/similar/clusters/status). Trigger phrases include 'agent-index',
-  'semantic search index', 'index service status', 'portable repo search',
-  'agent-index search', 'agent-index status', and 'find similar indexed content'.
+description: 'Operate the agent-index runtime: semantic + lexical repo search, health/status, host/client setup, indexing refresh, and CLI reads (search/similar/clusters).'
 ---
 
 # agent-index
@@ -110,3 +105,7 @@ at `AGENT_INDEX_ENGINE_LOG_LEVEL` (default `warning`; `info` adds every request)
 `deploy --recover`; do not hand-edit markers or manifests to pick a generation.
 
 Architecture details live in `plugins/agent-index/docs/architecture.md`.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`setting-up-agent-index`](../../runbooks/setting-up-agent-index/RUNBOOK.md).

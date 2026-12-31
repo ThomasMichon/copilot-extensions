@@ -105,11 +105,18 @@ synthetic; only the final recorder child and durable write execute for real.
 
 ### `zdd.routing` -- the routing table (no proxy)
 
-A file-based, client-read routing table (`active.json`) that decouples *which
+A file-based, client-read routing table (`active.json`) decouples *which
 port is live* from static config. Short-lived clients re-read it every
 invocation; the daemon publishes its endpoint on startup and flips
 `active`/`previous` atomically on cutover. Readers self-heal: a dead `active`
 falls back to `previous`, then to the caller's static config.
+
+On Windows, routing readers share delete access so a retained reader can finish
+its original snapshot while publication replaces the pathname. Publication
+prefers write-through rename; a sharing conflict can use native file replacement
+followed by an explicit replacement-file flush. A failed post-replacement flush
+remains a typed uncertain commit, never a claim that the old route is unchanged
+or permission to kill a possibly published successor.
 
 Why a table rather than a front proxy: a proxy holding a stable port is itself a
 long-lived process you must update, which re-introduces the very downtime it was
@@ -435,6 +442,30 @@ owner-led recovery without claiming success. Unpaired or asynchronous
 two-phase callbacks refuse. Snapshots omitting both callbacks retain their
 existing readiness and best-effort relay sequence. No application adapter,
 listener, launcher or automatic activation is supplied by this contract.
+
+Selected Linux services can also supply `RuntimeSnapshot.native_activation`.
+`NativeActivation` binds a completed finite `Preparation` for the same
+installation, routing root, unit and generation to a new,
+independently observed invocation at the same loopback address: the preparation
+process must have exited, the retained stage must be absent, and the fresh
+MainPID, birth, cgroup and invocation must match the candidate. The conditional
+entry validates settlement and the exact prepared port before recording a new
+cutover witness. A refused attempt therefore leaves any retained preparation
+recoverable; it does not allocate another port. The owner
+provides a bounded `NativeContinuity` read for the exact endpoint pair and a
+receiver-fenced writer transfer. The sole writer must be the incumbent before
+activation and the exact successor afterwards, before retirement, and at
+completion. Generic native rollback keeps both processes, the current route
+and its recovery record intact. A writer observation is not a guard across a
+later route change, undrain or signal. Restoration and disposal require a
+receiver-owned operation that checks writer custody at the mutation boundary.
+
+The continuity read is not generic health or a boolean returned by the transfer
+itself. The application owner must derive it from its actual writer ownership
+and preserved work: Dispatch reservations and worker sessions, or Bridge
+endpoint re-resolution, transport, relay and protected in-flight callbacks.
+No Bridge or Dispatch production activation caller is selected by this
+adapter; the owner-specific controls and native qualification remain separate.
 
 `routing_lock_timeout` bounds each native `active.lock` acquisition, including
 the process-local lock. It is not a whole-attempt deadline: capture, health,
@@ -769,6 +800,78 @@ strict publication and local-state rechecks, thread ownership and fence scope.
 This component does not enable automatic retirement or complete an application's
 capture/handoff contract.
 
+### `zdd.native_passive` -- selected Linux service preparation
+
+The scoped Bridge and Dispatch startup entrypoints can divert an explicitly
+requested selected-unit invocation into standby preparation before opening an
+application writer. The preparation owner must already hold the same
+installation's cutover lock and supply validated unit-definition and native start
+operations. The definition owner identifies the exact interpreter selected by
+the unit, which must pass a read-only preparation protocol probe before start.
+The loaded `ExecStart` must directly launch the physical runtime or use the
+qualified stable POSIX launcher. A launcher that just follows `current-version`
+is refused before staging; this does not change its ordinary startup. The direct
+entry is a preparation admission case, not a recommendation to permanently pin
+a normal service. The definition and slot owners must preserve the bound entry
+and slot through retained custody. This mechanism neither enrolls units nor
+changes their boot or restart policy.
+The native peer proves its PID, birth, invocation, cgroup and
+reserved loopback listener over the existing authenticated Unix channel. Neither
+the incumbent publication nor the application database is changed.
+
+The finite preparation closes its own listener and ends before producing a
+settled receipt. The request remains until the manager confirms a successful
+exit of that exact process with no queued replacement or restart. The receipt
+is not application readiness, activation authority, or a
+replacement for the cutover orchestrator's publication and rollback. Ordinary
+startup without a request is unchanged. An uncertain start retains the request
+and refuses replay or ordinary startup; a restarted unit cannot consume the
+same request again. Refused startup exits with status 78 under the unit's
+normal restart policy. A positively identified native retry compares the
+retained claim and outcome to its own invocation and the incumbent route, and
+reports what it could prove. Finishing that diagnosis is not a serving-ready
+result. It neither consumes the request again nor opens the application.
+
+The start authority provides the actual scoped admission decision. An explicit
+maintenance inhibition refuses before writing the request or starting the
+unit. The complete request, including the original runtime identity, and
+dispatch record are published together after the last pre-dispatch checks.
+Startup and recovery recheck that witness against the loaded entry and runtime;
+matching exit evidence cannot settle a different slot. Loss during hidden staging does not withhold
+ordinary startup. Ordinary recovery does not require a maintenance exemption or a standing
+restart-prevention policy. With its existing cutover authority, the owner can
+settle a positively released preparation, or a refusal before listening that
+the native retry reconciled, via `reconcile_retained_preparation`. This
+rechecks exact native exit and the incumbent; unknown evidence remains fenced
+for inspection rather than force-cleared.
+After a released standby exits, recovery removes a leftover readback socket
+only when its persisted filesystem identity still matches. Replacement sockets
+and unrelated stage entries remain untouched.
+
+The stable POSIX launcher checks retained evidence before both slot selectors.
+Its `zdd.native-passive-launcher` v1 capability and the selected runtime's
+opt-in `--rolling-contract` response are both needed for a rolling request.
+The verified renderer artifact embeds the launcher emitter from the app's
+frozen ZDD wheel; it does not execute a separate post-install emitter. The original
+`--contract` response stays v1 for older direct preparation callers. A rolling request
+uses v3 to bind the exact launcher and physical runtime; direct entry keeps
+request v2 compatibility. The dedicated retained handler can never fall through
+to ordinary startup, even if the request retires between dispatch and entry.
+Missing or mismatched evidence returns a typed refusal. Unrelated commands
+and native starts without a request continue through ordinary selection.
+
+Arming shares the installer's selector and global artifact publication leases.
+The canonical publisher and startup rollback check the launcher's existing
+owner, even when a different root would rebind the shared global command.
+Launcher replacement waits for exact retirement; a selector change that leaves the launcher
+intact is not a launcher replacement. Provider-first rollout must qualify both
+the retained-aware launcher and its publication/recovery owner before using
+rolling preparation. An older publisher that does not honor this boundary,
+destructive replacement of the bound slot, or a separately changed native unit
+definition is not supported during retained custody. Neither writer-free
+preparation nor launcher protocol support proves application activation,
+endpoint continuity, or permission to retire the incumbent or its durable work.
+
 ### `zdd.diagnostics` -- daemon-health audit + repair
 
 Diagnostic apply validates canonical guards through `CutoverLock.borrow()`
@@ -900,6 +1003,18 @@ reference back into a real local `libs/zdd/` tree for shipped `main` payloads,
 so development stays DRY without weakening the self-contained release payload.
 
 ## Development
+
+`tests/test_routing_native_contention.py` exercises ordinary routing with a
+separate native lock-holder process. While that process holds `active.lock`,
+strict table reads retain the published endpoint, a bounded publication refuses
+without changing the table, and publication succeeds with the next generation
+after release. A separate bad-path control requires an ordinary filesystem error,
+not a contention timeout. Run this packet on native Windows to exercise mandatory
+byte locks; a Linux pass exercises `flock`, not the Windows boundary.
+
+This is library consumer qualification, not evidence of installed consumer
+adoption, daemon retirement, or the cause of an earlier unrecorded permission
+failure. It does not impose former-owner capture on ordinary installation.
 
 ```bash
 uv pip install -e ".[dev]"

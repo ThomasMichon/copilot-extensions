@@ -32,13 +32,17 @@ from __future__ import annotations
 
 import os
 import asyncio
+import subprocess
 import time
+from collections.abc import Callable
 from threading import Event
+from typing import Any, TypedDict, cast
 
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
+from textual.worker import Worker
 from textual.widgets import (
     Button, Collapsible, DataTable, Footer, Header, Select, Static, TabbedContent, TabPane,
 )
@@ -47,6 +51,8 @@ from . import engine_client as ec
 from . import companion_client as cc
 from . import companion_observations as co
 from . import companion_attention as ca
+from .companion_closure import closure_explanation as _closure_explanation
+from .companion_closure import fallback_label as _fallback_label
 from .companion_pr_panel import CompanionPrMixin
 from .companion_head_observation import observation_details, observation_text
 from .companion_recovery import (
@@ -62,37 +68,6 @@ from .companion_agenda_attachment import AgendaTimelineAttachment
 from .companion_bridge_attachment import BridgeTimelineAttachment
 from .companion_timeline_contract import Provider
 from .companion_summary import _claims_view, _fact, _summary_text, bridge_status, render_current_input
-
-#: Blocker code (from the closure descriptor's ``blockers`` list) -> a short,
-#: plain-language reason. Mirrors the vocabulary in
-#: ``plugins/agent-worktrees/src/agent_worktrees/prune.py``'s
-#: ``_BUCKET_TO_BLOCKER`` (kept independent, not imported, per the
-#: process-boundary rule above).
-_BLOCKER_REASONS: dict[str, str] = {
-    "finalizing": "a finalize is currently in progress",
-    "held-claims": "one or more held resource claims",
-    "open-follow-ups": "one or more open follow-ups",
-    "open-pr": "its pull request is still open",
-    "closed-unmerged": "its pull request closed without merging",
-    "unmerged": "commits not yet on the default branch",
-    "dirty": "uncommitted changes",
-    "wip": "commits ahead not yet pushed upstream",
-    "claimed-live": "a live claimant process",
-    "paired-pending": "a paired sibling worktree is not yet settled",
-}
-
-#: Raw ``state`` value (from ``status-segment --json``) -> a plain-language
-#: sentence, for states the closure descriptor does not itself explain
-#: (``completed`` is handled separately via FINAL/MERGED below).
-_STATE_EXPLAINERS: dict[str, str] = {
-    "dirty": "Uncommitted changes are present in the working tree.",
-    "wip": "Clean; ahead with commits not yet on the default branch.",
-    "unused": "Clean; no commits and no conversation since the fork point.",
-    "convo": "Clean; no commits, but the session held conversation turns.",
-    "orphan": "No merge base with the upstream default branch.",
-    "gone": "The worktree directory is missing.",
-    "active": "A live Copilot session currently owns this worktree.",
-}
 
 #: State/closure label -> display color. Mirrors the Picker's own
 #: ``picker_tui.engine.C_STATE`` palette (and the status bar's
@@ -115,69 +90,12 @@ _STATE_COLOR: dict[str, str] = {
 _STATE_COLOR_DEFAULT = "grey35"
 
 
-def _fallback_label(row: dict) -> str:
-    """A best-effort state label when no closure descriptor is available
-    (an older engine, or an untracked/unregistered worktree)."""
-    state = str(row.get("state") or "").lower()
-    status = str(row.get("status") or "").lower()
-    if state == "completed" or status == "finalized":
-        return "MERGED"
-    return (state or status or "unknown").upper()
+class _AttentionRead(TypedDict):
+    attention: dict[str, Any] | None
+    error: str | None
 
 
-def _closure_explanation(row: dict) -> list[str]:
-    """Plain-language lines explaining the worktree's current status."""
-    closure = row.get("closure") or {}
-    state = str(row.get("state") or "").lower()
-    label = closure.get("label") or _fallback_label(row)
-    lines: list[str] = []
-
-    if label == "FINAL":
-        lines.append(
-            "FINAL \u2014 refreshed evidence confirms this worktree is fully "
-            "landed on the default branch, with no held claims or open "
-            "follow-ups. Safe to clean up."
-        )
-    elif label == "MERGED":
-        lines.append(
-            "MERGED \u2014 its content has landed on the default branch, but "
-            "it is not yet proven safe to clean up:"
-        )
-        if closure.get("evidence_mode") == "cached":
-            lines.append(
-                "  \u2022 the evidence is cached/fetch-free (a fresh --fetch "
-                "is required to prove FINAL)"
-            )
-        blockers = closure.get("blockers")
-        if isinstance(blockers, list):
-            for blocker in blockers:
-                if not isinstance(blocker, dict):
-                    continue
-                code = blocker.get("code")
-                count = blocker.get("count")
-                reason = _BLOCKER_REASONS.get(code, str(code or "an unrecognized blocker"))
-                if isinstance(count, int) and count > 1:
-                    lines.append(f"  \u2022 {reason} ({count})")
-                else:
-                    lines.append(f"  \u2022 {reason}")
-    elif state in _STATE_EXPLAINERS:
-        lines.append(_STATE_EXPLAINERS[state])
-    else:
-        lines.append(f"State: {label or state or 'unknown'}")
-
-    ahead = row.get("ahead") or 0
-    behind = row.get("behind") or 0
-    if ahead or behind:
-        tags = []
-        if ahead:
-            tags.append(f"{ahead} ahead")
-        if behind:
-            tags.append(f"{behind} behind")
-        lines.append(f"Sync vs. upstream: {', '.join(tags)}.")
-    return lines
-
-
-class MuxCompanionApp(CompanionPrMixin, App):
+class MuxCompanionApp(CompanionPrMixin, App[None]):
     """Summary, Claims and secondary Recovery for the CURRENT worktree, plus
     explicit, human-gated actions ("Cut over", "Refresh") -- see the module
     docstring for the exact boundary. Styled to match the Worktree Manager's
@@ -319,7 +237,7 @@ class MuxCompanionApp(CompanionPrMixin, App):
         self._agenda_cancel = Event()
         self._agenda_retired = Event()
         self._agenda_retired.set()
-        self._agenda_worker = None
+        self._agenda_worker: Worker[None] | None = None
         self._agenda_generation = 0
         self._agenda_cleanup_failures: list[ec.EngineCleanupError] = []
         self._engine_cleanup_failures: list[ec.EngineCleanupError] = []
@@ -406,10 +324,10 @@ class MuxCompanionApp(CompanionPrMixin, App):
     async def _observe_cli(self) -> None:
         from .companion_lifecycle import cli_alive
 
-        project, worktree_id, incarnation = self._observer_identity
+        project, worktree_id, incarnation = cast(tuple[str, str, str], self._observer_identity)
         try:
             alive = await asyncio.to_thread(
-                cli_alive, project, worktree_id, self._cli_pane,
+                cli_alive, project, worktree_id, cast(str, self._cli_pane),
                 session_incarnation=incarnation,
             )
             if alive is False:
@@ -430,7 +348,8 @@ class MuxCompanionApp(CompanionPrMixin, App):
         if not await asyncio.to_thread(self._agenda_retired.wait, 15):
             raise RuntimeError("Owned Agenda thread retirement remains unconfirmed")
 
-    def action_quit(self) -> None:
+    # Textual accepts sync actions at runtime; button and lifecycle callers also use this directly.
+    def action_quit(self) -> None:  # type: ignore[override]
         self._cancel_owned_reads()
         self.exit()
 
@@ -448,9 +367,14 @@ class MuxCompanionApp(CompanionPrMixin, App):
         self._data.agenda = None
         self._data.agenda_error = "subscription closed"
 
-    def _owned_read_runner(self, cancelled: Event):
-        return cc.cancellable_read_runner(
-            cancelled, cwd=self._cwd or os.getcwd(), cleanup_failures=self._engine_cleanup_failures,
+    def _owned_read_runner(
+        self, cancelled: Event,
+    ) -> Callable[[list[str], int | None], subprocess.CompletedProcess[str]]:
+        return cast(
+            Callable[[list[str], int | None], subprocess.CompletedProcess[str]],
+            cc.cancellable_read_runner(
+                cancelled, cwd=self._cwd or os.getcwd(), cleanup_failures=self._engine_cleanup_failures,
+            ),
         )
 
     @work(exclusive=True)
@@ -565,7 +489,10 @@ class MuxCompanionApp(CompanionPrMixin, App):
         )
         agenda.update(agenda_text(frame, self._data.agenda_error))
 
-    def _receive_agenda(self, data, generation, cancelled, frame, error) -> None:
+    def _receive_agenda(
+        self, data: _CompanionData, generation: int, cancelled: Event,
+        frame: dict[str, Any] | None, error: str | None,
+    ) -> None:
         if (
             cancelled.is_set() or self._data is not data
             or generation != self._agenda_generation
@@ -698,7 +625,7 @@ class MuxCompanionApp(CompanionPrMixin, App):
     async def _load_observations(self) -> None:
         data = self._data
         self._observation_owner = data
-        heads = [row.get("id") for row in data.sessions
+        heads = [row["id"] for row in data.sessions
                  if row.get("is_head") is True and isinstance(row.get("id"), str) and row["id"]]
         if len(heads) != 1:
             data.observation_error = "head-session-unavailable"
@@ -728,7 +655,7 @@ class MuxCompanionApp(CompanionPrMixin, App):
             pr_state=self._pr_topology_state(),
         ))
 
-    def _poll_attention(self, *, force=False) -> None:
+    def _poll_attention(self, *, force: bool = False) -> None:
         if self._engine_cleanup_failures:
             return
         if self._loading or self._attention_busy or (
@@ -740,7 +667,7 @@ class MuxCompanionApp(CompanionPrMixin, App):
         self._load_attention(force=force)
 
     @work(exclusive=True, group="session-attention")
-    async def _load_attention(self, *, force=False) -> None:
+    async def _load_attention(self, *, force: bool = False) -> None:
         data, cancelled = self._data, Event()
         self._attention_cancel = cancelled
         self._attention_busy = True
@@ -748,21 +675,22 @@ class MuxCompanionApp(CompanionPrMixin, App):
             if self._cli_pane and not force:
                 from .companion_lifecycle import observer_visible
 
-                project, worktree_id, incarnation = self._observer_identity
+                project, worktree_id, incarnation = cast(tuple[str, str, str], self._observer_identity)
                 visible = await asyncio.to_thread(
                     observer_visible, project, worktree_id, self._observer_pane, incarnation,
                 )
                 if visible is not True:
                     return
-            heads = [row.get("id") for row in data.sessions
+            heads = [row["id"] for row in data.sessions
                      if row.get("is_head") is True and isinstance(row.get("id"), str) and row["id"]]
+            result: _AttentionRead
             if len(heads) != 1 or not data.worktree.get("id"):
                 result = {"attention": None, "error": "head-session-unavailable"}
             else:
-                result = await asyncio.to_thread(
+                result = cast(_AttentionRead, await asyncio.to_thread(
                     ca.read_session_attention, None, data.worktree["id"], heads[0],
                     runner=self._owned_read_runner(cancelled),
-                )
+                ))
             if not cancelled.is_set() and self._data is data:
                 data.attention, data.attention_error = result["attention"], result["error"]
                 self._attention_next = time.monotonic() + (30 if result["error"] else 5)
@@ -886,8 +814,8 @@ class MuxCompanionApp(CompanionPrMixin, App):
             return text
         row = self._data.worktree
         closure = row.get("closure") or {}
-        label = closure.get("label") or _fallback_label(row)
-        color = _STATE_COLOR.get(label, _STATE_COLOR_DEFAULT)
+        label = co.downstream_label(closure) or closure.get("label") or _fallback_label(row)
+        color = _STATE_COLOR.get(label, _STATE_COLOR.get(label.rstrip("*"), _STATE_COLOR_DEFAULT))
         text.append(f"{label}\n", style=f"bold {color}")
         for line in _closure_explanation(row):
             text.append(line + "\n")

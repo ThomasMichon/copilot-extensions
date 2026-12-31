@@ -13,17 +13,12 @@ surrounding agent, its domain-service ownership, bounded execution contract,
 `## MCP Readiness` section, and anti-self-delegation guard with
 **`customizing-copilot:defining-subagents`**.
 
-Use the exact `argv[0]` from the agent-mcp session command catalog for every
-shell operation below. Replace `<agent-mcp catalog argv[0]>` with that path;
-in PowerShell invoke it as `& "<agent-mcp catalog argv[0]>" <args>`. Never
-search `PATH` for a same-named command. If session-start hooks did not publish
-the catalog, use the compatibility readiness path from the **`agent-mcp`**
-skill before continuing.
+Invoke `agent-mcp` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 ## Bridge and agent-mcp wiring
 
 ```yaml
-# .github/agents/service.mcp.yaml
+# .copilot-extensions/agent-mcp/agents/service.mcp.yaml
 id: service
 server:
   type: stdio
@@ -47,7 +42,7 @@ mcp-servers:
   service-mcp:
     type: stdio
     command: agent-mcp # marketplace-isolation: allow mcp-server-startup
-    args: [bridge, --config, .github/agents/service.mcp.yaml]
+    args: [bridge, --config, .copilot-extensions/agent-mcp/agents/service.mcp.yaml]
     tools: ["*"]
 ```
 
@@ -94,8 +89,8 @@ POSIX:
 
 ```bash
 ROOT="$(git rev-parse --show-toplevel)"
-<agent-mcp catalog argv[0]> materialize \
-  "$ROOT/.github/agents/service.mcp.yaml" \
+agent-mcp materialize \
+  "$ROOT/.copilot-extensions/agent-mcp/agents/service.mcp.yaml" \
   --server-name service
 
 cd "$ROOT"
@@ -107,8 +102,8 @@ PowerShell:
 
 ```powershell
 $root = git rev-parse --show-toplevel
-& "<agent-mcp catalog argv[0]>" materialize `
-  "$root\.github\agents\service.mcp.yaml" `
+agent-mcp materialize `
+  "$root\.copilot-extensions\agent-mcp\agents\service.mcp.yaml" `
   --server-name service `
   --windows
 
@@ -167,7 +162,7 @@ resident daemon keeps one warm session per bridge identity, reducing npm/uvx
 launch and protocol negotiation cost:
 
 ```bash
-<agent-mcp catalog argv[0]> serve
+agent-mcp serve
 ```
 
 Warmth is an optimization, not the default for identity-sensitive fallback.
@@ -201,7 +196,7 @@ deploy step that:
 
 At agent runtime, a fleet is definitely stale when its expected stub is missing
 or `manifest.json.generated_by` differs from
-`<agent-mcp catalog argv[0]> --version`. Detecting bridge
+`agent-mcp --version`. Detecting bridge
 config/schema/overlay drift requires the deploy-owned effective-config digest
 above;
 agent-mcp's base manifest does not currently record one.

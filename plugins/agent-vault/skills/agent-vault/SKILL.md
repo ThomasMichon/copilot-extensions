@@ -1,27 +1,6 @@
 ---
 name: agent-vault
-description: >
-  Store, fetch, and minimally manage secrets from a standalone local
-  KeePassXC-backed vault -- API keys, SSH keys, tokens, account credentials,
-  Git HTTPS credentials, persistent-cache entries, and envelope-KEK sealed
-  values -- without hardcoding them, committing them, or exporting them into
-  the environment. Use this skill for day-to-day `agent-vault` CLI usage
-  (`curl` with URL-bound auth, `get`/`has`/`search`/`list`/`show`/`add`/`set-password`/`set-username`,
-  `import-key`/`export-key`, `git-credential`, `cache-*`, `seal`/`unseal`,
-  `which`, `vault *`, lock/unlock behavior, and SUDO_ASKPASS wiring). For
-  runtime install/update/status/uninstall, use `agent-vault-setup`.
-  Trigger phrases include:
-  - 'agent-vault'
-  - 'get a secret'
-  - 'fetch a credential'
-  - 'store an API key'
-  - 'local vault'
-  - 'keepassxc'
-  - 'vault get'
-  - 'sudo askpass'
-  - 'import an ssh key into the vault'
-  - 'seal a secret with agent-vault'
-  - 'vault persistent cache'
+description: 'Day-to-day agent-vault CLI secret access (URL-bound curl, get/add/set, SSH keys, git-credential, cache, seal/unseal) from local KeePassXC. Not setup.'
 ---
 
 # agent-vault -- Local Secret Store
@@ -34,18 +13,7 @@ registration, a broker, a tunnel, a container, or a remote core.
 
 ## Readiness
 
-Use the exact `argv[0]` from the agent-vault session command catalog for every
-shell operation in this skill. Replace `<agent-vault catalog argv[0]>` with that
-path; in PowerShell invoke it as
-`& "<agent-vault catalog argv[0]>" <args>`. Never search `PATH` for a
-same-named command. The payload shim may self-provision on first use and print
-`::agent-provisioning::` (~30-120s); let that finish.
-
-If session-start hooks did not publish the catalog, enumerate installed
-payloads for this plugin and fail unless exactly one exists. Invoke that
-payload's `bin/agent-vault` on POSIX or `bin\agent-vault.cmd` on Windows
-directly; do not stamp a global wrapper just to recover an in-session command.
-Never choose the first match from multiple marketplaces.
+Invoke `agent-vault` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited). First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::`); let it finish.
 
 For full install/update/status/uninstall, switch to the `agent-vault-setup`
 skill.
@@ -70,10 +38,10 @@ $env:VAULT_GROUP = "Personal"      # optional
 Multiple named vaults:
 
 ```bash
-<agent-vault catalog argv[0]> vault add Personal --kpdb ~/Personal.kdbx --group Personal
-<agent-vault catalog argv[0]> vault add Work --kpdb ~/Work.kdbx --group Work
-<agent-vault catalog argv[0]> vault set-default Personal
-<agent-vault catalog argv[0]> vault list
+agent-vault vault add Personal --kpdb ~/Personal.kdbx --group Personal
+agent-vault vault add Work --kpdb ~/Work.kdbx --group Work
+agent-vault vault set-default Personal
+agent-vault vault list
 ```
 
 Repo-local selector (`.agent-vault.json` at or above the repo root):
@@ -87,8 +55,8 @@ Precedence per call: env vars (`AGENT_VAULT`, `KPDB`, `VAULT_GROUP`,
 defaults. Check the resolved values with:
 
 ```bash
-<agent-vault catalog argv[0]> which
-<agent-vault catalog argv[0]> which --json
+agent-vault which
+agent-vault which --json
 ```
 
 Prerequisite: KeePassXC with `keepassxc-cli` on PATH, or the standard Windows
@@ -101,7 +69,7 @@ owns the operation. For generic HTTP gaps, use the executing runtime's
 `authenticated-curl-v1` capability and an owner-approved URL binding:
 
 ```bash
-<agent-vault catalog argv[0]> curl -- -sS https://api.example.test/v1/items
+agent-vault curl -- -sS https://api.example.test/v1/items
 ```
 
 Never fetch a token yourself to assemble an API header or pass it in argv or the
@@ -116,22 +84,22 @@ redirect/echo refusals, exit codes and version-skew behavior.
 ## Common CLI verbs
 
 ```bash
-<agent-vault catalog argv[0]> ping
-<agent-vault catalog argv[0]> unlock
-<agent-vault catalog argv[0]> unlock --terminal
-<agent-vault catalog argv[0]> get "API/OpenAI"
-<agent-vault catalog argv[0]> get "API/OpenAI" username
-<agent-vault catalog argv[0]> has "API/OpenAI"
-<agent-vault catalog argv[0]> search OpenAI
-<agent-vault catalog argv[0]> list Personal -R -f
-<agent-vault catalog argv[0]> show "API/OpenAI" -s
-<agent-vault catalog argv[0]> add "API/OpenAI" --username alice
-<agent-vault catalog argv[0]> set-password "API/OpenAI"
-<agent-vault catalog argv[0]> set-username "API/OpenAI" alice
-<agent-vault catalog argv[0]> remove "API/OpenAI" -f
-<agent-vault catalog argv[0]> move "API/OpenAI" Archive -f
-<agent-vault catalog argv[0]> copy "API/OpenAI" "Team/Shared/OpenAI"
-<agent-vault catalog argv[0]> lock
+agent-vault ping
+agent-vault unlock
+agent-vault unlock --terminal
+agent-vault get "API/OpenAI"
+agent-vault get "API/OpenAI" username
+agent-vault has "API/OpenAI"
+agent-vault search OpenAI
+agent-vault list Personal -R -f
+agent-vault show "API/OpenAI" -s
+agent-vault add "API/OpenAI" --username alice
+agent-vault set-password "API/OpenAI"
+agent-vault set-username "API/OpenAI" alice
+agent-vault remove "API/OpenAI" -f
+agent-vault move "API/OpenAI" Archive -f
+agent-vault copy "API/OpenAI" "Team/Shared/OpenAI"
+agent-vault lock
 ```
 
 `copy` accepts a destination group (existing, or ending in `/`) or a full entry
@@ -143,8 +111,8 @@ password containing a line break or carriage return.
 ### SSH keys
 
 ```bash
-<agent-vault catalog argv[0]> import-key "SSH/deploy" ~/.ssh/id_ed25519
-<agent-vault catalog argv[0]> export-key "SSH/deploy" ~/.ssh id_ed25519
+agent-vault import-key "SSH/deploy" ~/.ssh/id_ed25519
+agent-vault export-key "SSH/deploy" ~/.ssh id_ed25519
 ```
 
 `import-key` requires the public key beside the private key (`.pub`).
@@ -164,8 +132,7 @@ does not unlock the vault.
 git config --global credential.helper '!agent-vault git-credential' # marketplace-isolation: allow git-credential-management
 ```
 
-This registration is an explicit out-of-session management boundary: Git
-invokes the helper later, when no session command catalog exists.
+Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 ### Persistent cache
 
@@ -174,11 +141,11 @@ unattended job needs previously fetched values while the vault is locked.
 
 ```bash
 export AGENT_VAULT_CACHE=1
-<agent-vault catalog argv[0]> cache-populate --entry API/OpenAI --prompt
-<agent-vault catalog argv[0]> cache-status
-<agent-vault catalog argv[0]> cache-verify --entry API/OpenAI
-<agent-vault catalog argv[0]> get API/OpenAI --cache-only
-<agent-vault catalog argv[0]> cache-clear
+agent-vault cache-populate --entry API/OpenAI --prompt
+agent-vault cache-status
+agent-vault cache-verify --entry API/OpenAI
+agent-vault get API/OpenAI --cache-only
+agent-vault cache-clear
 ```
 
 `cache-verify` exits `2` if any requested entry is missing. Fernet caches require
@@ -189,7 +156,7 @@ cache is preserved, never replaced with an empty store.
 ### Shared owner keys
 
 For configured-vault PR identity setup, run
-`<agent-vault catalog argv[0]> identity-key context --json` to obtain the
+`agent-vault identity-key context --json` to obtain the
 non-secret pinned environment, then explicitly enable its selected protected
 cache and run `identity-key setup --entry Identity/PR-attribution`.
 Retain the exact emitted cache directory: it is scoped to the selected
@@ -200,8 +167,8 @@ never treating a cache miss or read failure as permission to create one.
 When setup is delegated through a contained adapter, pass `--require-running`.
 Provision and explicitly start the selected owning vault outside that adapter
 first; the delegated call must refuse a stopped service, not spawn a resident
-that the adapter's kill-on-close lifetime would retire. Use the catalog's
-owning payload for both independent start and delegated setup.
+that the adapter's kill-on-close lifetime would retire. Use the same installed
+`agent-vault` command for both independent start and delegated setup.
 For a genuinely new owner, obtain separate user confirmation before passing
 both `--initialize-owner --confirm-first-owner`. Initialize once on the
 designated authoritative copy and confirm synchronization before ordinary
@@ -217,14 +184,15 @@ per user on Windows; `0600` file on POSIX) and are independent of the KeePass
 master password, so `seal`/`unseal` work while locked.
 
 ```bash
-printf '%s' "$TOKEN" | <agent-vault catalog argv[0]> seal spark > token.sealed
-<agent-vault catalog argv[0]> unseal spark --in token.sealed
-<agent-vault catalog argv[0]> kek-list
+printf '%s' "$TOKEN" | agent-vault seal spark > token.sealed
+agent-vault unseal spark --in token.sealed
+agent-vault kek-list
 ```
 
-On Windows the catalog names the payload `.cmd` so stdin reaches `seal`.
-Quote ordinary arguments and avoid metacharacter-bearing inline values; use
-files or stdin for structured content.
+On Windows PowerShell, invoke `agent-vault.cmd seal ...` from `PATH` when piping
+stdin, because PowerShell's `.ps1` wrapper does not forward pipeline input to
+Python. Quote ordinary arguments and avoid metacharacter-bearing inline values;
+use files or stdin for structured content.
 
 Requires `pycryptodomex` (the `kek` extra or native `ssh` profile); otherwise the
 command returns a clear error. Existing KEKs and sealed tokens remain compatible.
@@ -240,6 +208,53 @@ command returns a clear error. Existing KEKs and sealed tokens remain compatible
   `unlock --terminal`, or `get --prompt` operation when a prompt is appropriate.
 - Non-interactive SSH sessions fail fast instead of popping a GUI the operator
   cannot see.
+
+## When Vault reports locked (Vault-Engagement Protocol)
+
+The operator receives **no automatic dialog, toast, or mobile notification**
+when `agent-vault` is locked. Never spin or repeatedly report "vault is still
+locked" across turns or scheduled checks. Run this five-step protocol before
+asking for an unlock:
+
+1. **Question why Vault is in the path and inspect context + persistent cache.**
+   Confirm whether the operation actually needs KeePassXC at all (vendor OAuth /
+   `gh`, SSH identity keys, and allowlisted GCM hosts do not). Run
+   `agent-vault which --json`, `agent-vault cache-status --json`, and
+   `agent-vault cache-verify --entry "<path>"`. Never treat `agent-vault ping`'s
+   `status=locked, 0 cached` (in-memory unlocked RAM cache only) as proof that
+   the encrypted persistent cache is empty; a mismatched `.agent-vault.json`
+   ancestor selecting the wrong named vault also masquerades as a locked-vault
+   cache miss.
+2. **Use any already-cached or non-Vault authorized route.**
+   If `cache-verify` shows the entry is readable, match the read route to the
+   cache owner reported by `cache-status --json`: when `owner` is
+   `selected-service`, use the configured service/consumer route (do not pass
+   `--cache-only`, which reads only the caller-local cache and never contacts
+   the service); reserve `--cache-only` for caller-local caches. If
+   `which --json` resolved the wrong vault, fix the repo/caller context instead
+   of asking for an unlock.
+3. **Exhaust unblocked work and architectural/caching decisions first.**
+   Finish all code, tests, docs, and local commits that do not need an unlock.
+   Evaluate whether an architectural fix removes the recurring lock dependency:
+   adding a repo-local `.agent-vault.json`, declaring the entry in
+   `cache_entries` or `cache_manifests` (so future unlock-triggered and
+   no-argument warming keeps it warm) and separately warming it with
+   `cache-populate`, using an approved `agent-vault curl` binding, or moving
+   the consumer to vendor OAuth / GCM / a central relay.
+4. **Prepare ONE consolidated Vault Docket.**
+   Never ask the operator to unlock for one entry only to hit another missing
+   or uncached entry immediately after. Batch every pending Vault need into one
+   concise docket naming, per item: (a) **consumer and purpose** (plus why
+   persistent cache or non-Vault auth cannot serve it), (b) **action class**
+   (`one-time read`, `provision new entry`, `declare in cache_entries /
+   cache_manifests + cache-populate` for future locked runs, or `architectural
+   migration`), and (c) **exact copy-paste operator commands** for a single
+   unlock window.
+5. **Send ONE operator-reachable notification packet, then park or switch work.**
+   Deliver the complete Vault Docket once through a channel the operator will
+   actually see (an active front-door session or configured broker/push
+   notifier, never silent background polling), pause only the genuinely
+   Vault-dependent step, and continue independent work.
 
 ## SUDO_ASKPASS (Linux / WSL)
 
@@ -259,9 +274,9 @@ holds your sudo password.
 There is no `doctor` command today. Use:
 
 ```bash
-<agent-vault catalog argv[0]> which --json
-<agent-vault catalog argv[0]> ping
-<agent-vault catalog argv[0]> cache-status --json
+agent-vault which --json
+agent-vault ping
+agent-vault cache-status --json
 bash plugins/agent-vault/scripts/install.sh status
 ```
 
@@ -270,3 +285,7 @@ pwsh -File plugins\agent-vault\scripts\install.ps1 -Action status
 ```
 
 For architecture details, see `plugins/agent-vault/docs/architecture.md`.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`agent-vault-setup`](../../runbooks/agent-vault-setup/RUNBOOK.md).

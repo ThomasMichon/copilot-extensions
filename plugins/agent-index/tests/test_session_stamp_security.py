@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import errno
 import importlib.util
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -41,14 +42,13 @@ def _hook(tmp_path: Path, shell: str = "bash") -> tuple[list[str], dict[str, str
         environment[f"XDG_{kind}_HOME"] = str(tmp_path / f"shell-{kind.lower()}")
     environment["COPILOT_PLUGIN_ROOT"] = str(scripts.parent)
     environment["AGENT_INDEX_PAYLOAD_ROOT"] = str(scripts.parent)
-    hook = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"][1]
-    executable = _shell_command(shell, scripts / f"bootstrap-check.{suffix}")[0]
-    command = ([executable, "-c", hook["bash"]] if shell == "bash" else
-               [executable, "-NoProfile", "-Command", hook["powershell"]])
+    command = _shell_command(shell, scripts / f"bootstrap-check.{suffix}")
     return command, environment, repo
 
 
-def _run(command: list[str], environment: dict[str, str], repo: Path):
+def _run(
+    command: list[str], environment: dict[str, str], repo: Path,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, cwd=repo, env=environment, capture_output=True,
                           text=True, timeout=20)
 
@@ -115,7 +115,9 @@ def test_publication_rechecks_root_mutation_permissions(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows ownership revalidation")
-def test_publication_rechecks_windows_directory_ownership(tmp_path: Path, monkeypatch) -> None:
+def test_publication_rechecks_windows_directory_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     module = _paths_module()
     root = tmp_path / "root"
     root.mkdir()
@@ -129,7 +131,7 @@ def test_publication_rechecks_windows_directory_ownership(tmp_path: Path, monkey
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory replacement adversaries")
 @pytest.mark.parametrize("when", ["before-acquisition", "during-acquisition"])
 def test_publication_lease_root_replacement_never_writes_external_tree(
-    tmp_path: Path, monkeypatch, when: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str,
 ) -> None:
     module = _paths_module()
     root, external = tmp_path / "root", tmp_path / "external"
@@ -139,16 +141,16 @@ def test_publication_lease_root_replacement_never_writes_external_tree(
     sentinel.write_bytes(b"external sentinel")
     before = sentinel.stat()
 
-    def replace_root():
+    def replace_root() -> None:
         root.rename(tmp_path / "admitted-root")
         root.symlink_to(external, target_is_directory=True)
 
     original = os.mkdir
 
-    def mkdir(path, *args, **kwargs):
-        if Path(path).name == ".publication-leases":
+    def mkdir(path: str | bytes | os.PathLike[Any], *args: Any, **kwargs: Any) -> None:
+        if Path(os.fsdecode(path)).name == ".publication-leases":
             replace_root()
-        return original(path, *args, **kwargs)
+        original(path, *args, **kwargs)
 
     with module.Directory(root) as directory:
         if when == "before-acquisition":
@@ -166,7 +168,9 @@ def test_publication_lease_root_replacement_never_writes_external_tree(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ordinary directory replacement")
-def test_lease_directory_uses_admitted_parent_not_reopened_path(tmp_path: Path, monkeypatch) -> None:
+def test_lease_directory_uses_admitted_parent_not_reopened_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     module = _paths_module()
     root, replacement = tmp_path / "root", tmp_path / "replacement"
     root.mkdir()
@@ -176,7 +180,7 @@ def test_lease_directory_uses_admitted_parent_not_reopened_path(tmp_path: Path, 
     before = sentinel.stat()
     original = module.Directory
 
-    def substitute(path, *args, **kwargs):
+    def substitute(path: Path, *args: Any, **kwargs: Any) -> Any:
         assert path == root / ".publication-leases"
         root.rename(tmp_path / "admitted-root")
         replacement.rename(root)
@@ -237,7 +241,9 @@ def test_publication_refuses_unowned_lease_storage(tmp_path: Path, fault: str) -
     "root-file",
 ])
 @pytest.mark.parametrize("shell", ["bash", "powershell"])
-def test_actual_hook_refuses_links_before_external_mutation(tmp_path, fault, shell):
+def test_actual_hook_refuses_links_before_external_mutation(
+    tmp_path: Path, fault: str, shell: str,
+) -> None:
     command, environment, repo = _hook(tmp_path, shell)
     external = tmp_path / "external"
     external.mkdir()
@@ -287,7 +293,9 @@ def test_actual_hook_refuses_links_before_external_mutation(tmp_path, fault, she
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX flock interoperability")
 @pytest.mark.parametrize("shell", ["bash", "powershell"])
-def test_actual_hook_preserves_lock_inode_bytes_and_contended_noop(tmp_path, shell):
+def test_actual_hook_preserves_lock_inode_bytes_and_contended_noop(
+    tmp_path: Path, shell: str,
+) -> None:
     import fcntl
 
     command, environment, repo = _hook(tmp_path, shell)
@@ -297,7 +305,9 @@ def test_actual_hook_preserves_lock_inode_bytes_and_contended_noop(tmp_path, she
     path.write_bytes(b"installer publication lock sentinel")
     before = path.stat()
     with path.open("rb") as held:
-        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        getattr(fcntl, "flock")(
+            held.fileno(), getattr(fcntl, "LOCK_EX") | getattr(fcntl, "LOCK_NB"),
+        )
         result = _run(command, environment, repo)
         assert result.returncode == 0, result.stderr
         assert set(p.name for p in root.iterdir()) == {".publication.lock"}
@@ -311,7 +321,7 @@ def test_actual_hook_preserves_lock_inode_bytes_and_contended_noop(tmp_path, she
     )
 
 
-def _stamp_module():
+def _stamp_module() -> ModuleType:
     spec = importlib.util.spec_from_file_location("secure_stamp", PLUGIN / "scripts/session-stamp.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -319,7 +329,7 @@ def _stamp_module():
     return module
 
 
-def _paths_module():
+def _paths_module() -> ModuleType:
     sys.path.insert(0, str(PLUGIN / "scripts"))
     spec = importlib.util.spec_from_file_location("stamp_paths_test", PLUGIN / "scripts/stamp_paths.py")
     assert spec and spec.loader
@@ -332,7 +342,9 @@ def _paths_module():
     (0xC, True), (0xF, True), (0x7, False), (0x8, False),
     (0x4, False), (0x1F, False), (0, False),
 ])
-def test_windows_owner_requires_enabled_owner_capable_not_deny_only(attributes, accepted):
+def test_windows_owner_requires_enabled_owner_capable_not_deny_only(
+    attributes: int, accepted: bool,
+) -> None:
     module = _paths_module()
     owners = module._windows_owner_sids("user", [("group", attributes)])
     assert ("group" in owners) is accepted
@@ -362,7 +374,9 @@ def test_windows_owner_requires_enabled_owner_capable_not_deny_only(attributes, 
     (0, 0, 0x2, "ordinary-group", False),
     (9, 0, 0x1F01FF, "user", False),
 ])
-def test_windows_dacl_does_not_admit_shared_mutation(kind, flags, mask, sid, accepted):
+def test_windows_dacl_does_not_admit_shared_mutation(
+    kind: int, flags: int, mask: int, sid: str, accepted: bool,
+) -> None:
     assert _paths_module()._windows_private_dacl(
         [(kind, flags, mask, sid)], {"user", "owner-group"},
     ) is accepted
@@ -381,13 +395,15 @@ def test_windows_dacl_does_not_admit_shared_mutation(kind, flags, mask, sid, acc
     ("user", "(D;;FA;;;WD)(A;;FA;;;WD)", False),
 ])
 def test_native_windows_owner_and_acl_admission_without_acl_mutation(
-    tmp_path, monkeypatch, owner, acl, accepted,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, acl: str, accepted: bool,
+) -> None:
     import ctypes
     from ctypes import wintypes
-    import win32api
-    import win32con
-    import win32security
+    import importlib
+
+    win32api: Any = importlib.import_module("win32api")
+    win32con: Any = importlib.import_module("win32con")
+    win32security: Any = importlib.import_module("win32security")
 
     token = win32security.OpenProcessToken(
         win32api.GetCurrentProcess(), win32con.TOKEN_QUERY,
@@ -411,7 +427,8 @@ def test_native_windows_owner_and_acl_admission_without_acl_mutation(
                          if attributes & 4 and not attributes & 8)
     else:
         owner_sid = user if owner == "user" else owner
-    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    win_dll: Any = getattr(ctypes, "WinDLL")
+    security = win_dll("advapi32", use_last_error=True)
     security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
         wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID),
         wintypes.LPVOID,
@@ -424,7 +441,10 @@ def test_native_windows_owner_and_acl_admission_without_acl_mutation(
         ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL),
     )
 
-    def descriptor_for_test(handle, kind, information, owner_out, group, dacl_out, sacl, out):
+    def descriptor_for_test(
+        handle: Any, kind: Any, information: Any, owner_out: Any,
+        group: Any, dacl_out: Any, sacl: Any, out: Any,
+    ) -> int:
         descriptor = wintypes.LPVOID()
         assert security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             f"O:{owner_sid}D:{acl}", 1, ctypes.byref(descriptor), None,
@@ -440,10 +460,10 @@ def test_native_windows_owner_and_acl_admission_without_acl_mutation(
     class SecurityProxy:
         GetSecurityInfo = staticmethod(descriptor_for_test)
 
-        def __getattr__(self, name):
+        def __getattr__(self, name: str) -> Any:
             return getattr(security, name)
 
-    original = ctypes.WinDLL
+    original = win_dll
     monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kwargs:
                         SecurityProxy() if name == "advapi32" else original(name, **kwargs))
     module = _paths_module()
@@ -455,7 +475,7 @@ def test_native_windows_owner_and_acl_admission_without_acl_mutation(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows pinned ownership and lock APIs")
-def test_native_windows_owned_directory_and_lock_preserve_identity(tmp_path):
+def test_native_windows_owned_directory_and_lock_preserve_identity(tmp_path: Path) -> None:
     module = _paths_module()
     command, environment, repo = _hook(tmp_path, "powershell")
     root = Path(environment["AGENT_INDEX_HOME"])
@@ -480,12 +500,16 @@ def test_native_windows_owned_directory_and_lock_preserve_identity(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX lock failure injection")
-def test_unknown_lock_error_is_not_contention(tmp_path, monkeypatch):
+def test_unknown_lock_error_is_not_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import fcntl
 
     module = _stamp_module()
-    def fail(*args):
+
+    def fail(*args: Any) -> None:
         raise OSError(errno.EIO, "injected lock I/O failure")
+
     monkeypatch.setattr(fcntl, "flock", fail)
     with pytest.raises(OSError, match="injected lock I/O failure"):
         module.stamp(tmp_path / "root", PLUGIN, "legacy")
@@ -493,7 +517,9 @@ def test_unknown_lock_error_is_not_contention(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX lock identity race")
-def test_lock_swapped_after_open_is_refused_without_external_write(tmp_path, monkeypatch):
+def test_lock_swapped_after_open_is_refused_without_external_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     module = _stamp_module()
     root = tmp_path / "root"
     root.mkdir()
@@ -501,12 +527,15 @@ def test_lock_swapped_after_open_is_refused_without_external_write(tmp_path, mon
     sentinel.write_bytes(b"untouched")
     before = sentinel.stat()
     original = os.open
-    def swap(name, flags, *args, **kwargs):
+
+    def swap(name: str | bytes | os.PathLike[Any], flags: int, *args: Any, **kwargs: Any) -> int:
         fd = original(name, flags, *args, **kwargs)
         if name == ".publication.lock":
-            (root / name).unlink()
-            (root / name).symlink_to(sentinel)
+            target = root / os.fsdecode(name)
+            target.unlink()
+            target.symlink_to(sentinel)
         return fd
+
     monkeypatch.setattr(os, "open", swap)
     with pytest.raises(ValueError, match="identity changed|single-link regular"):
         module.stamp(root, PLUGIN, "legacy")
@@ -516,7 +545,7 @@ def test_lock_swapped_after_open_is_refused_without_external_write(tmp_path, mon
 
 
 @pytest.mark.parametrize("shell", ["bash", "powershell"])
-def test_actual_hook_unknown_lock_io_error_exits_nonzero(tmp_path, shell):
+def test_actual_hook_unknown_lock_io_error_exits_nonzero(tmp_path: Path, shell: str) -> None:
     command, environment, repo = _hook(tmp_path, shell)
     helper = Path(environment["AGENT_INDEX_PAYLOAD_ROOT"]) / "scripts/stamp_paths.py"
     with helper.open("a") as stream:
@@ -531,7 +560,9 @@ def test_actual_hook_unknown_lock_io_error_exits_nonzero(tmp_path, shell):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor identity race")
-def test_root_replaced_after_admission_never_writes_external_tree(tmp_path, monkeypatch):
+def test_root_replaced_after_admission_never_writes_external_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     module = _stamp_module()
     root = tmp_path / "root"
     root.mkdir()
@@ -541,11 +572,13 @@ def test_root_replaced_after_admission_never_writes_external_tree(tmp_path, monk
     sentinel.write_bytes(b"untouched")
     before = sentinel.stat()
     original = module.lock
-    def swap(fd):
+
+    def swap(fd: int) -> Any:
         held = original(fd)
         root.rename(tmp_path / "admitted-root")
         root.symlink_to(external, target_is_directory=True)
         return held
+
     monkeypatch.setattr(module, "lock", swap)
     with pytest.raises(ValueError, match="directory identity changed"):
         module.stamp(root, PLUGIN, "legacy")
@@ -555,7 +588,7 @@ def test_root_replaced_after_admission_never_writes_external_tree(tmp_path, monk
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX read-only deployed marker")
-def test_deployed_readonly_marker_remains_untouched(tmp_path):
+def test_deployed_readonly_marker_remains_untouched(tmp_path: Path) -> None:
     module = _stamp_module()
     marker = tmp_path / "current-version"
     marker.write_text("0.0.1\n")
@@ -569,7 +602,7 @@ def test_deployed_readonly_marker_remains_untouched(tmp_path):
     assert set(p.name for p in tmp_path.iterdir()) == {"current-version", ".publication.lock"}
 
 
-def test_parent_traversal_is_refused_before_directory_creation(tmp_path):
+def test_parent_traversal_is_refused_before_directory_creation(tmp_path: Path) -> None:
     module = _stamp_module()
     with pytest.raises(ValueError, match="parent traversal"):
         module.stamp(tmp_path / "not-created/../root", PLUGIN, "legacy")
@@ -578,7 +611,7 @@ def test_parent_traversal_is_refused_before_directory_creation(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows handle/reparse contract")
 @pytest.mark.parametrize("fault", ["root-link", "ancestor-link", "lock-link", "lock-hardlink"])
-def test_native_windows_actual_hook_refuses_unowned_links(tmp_path, fault):
+def test_native_windows_actual_hook_refuses_unowned_links(tmp_path: Path, fault: str) -> None:
     command, environment, repo = _hook(tmp_path, "powershell")
     root = Path(environment["AGENT_INDEX_HOME"])
     external = tmp_path / "external"
@@ -599,7 +632,7 @@ def test_native_windows_actual_hook_refuses_unowned_links(tmp_path, fault):
             else:
                 (root / ".publication.lock").symlink_to(sentinel)
     except OSError as error:
-        if error.winerror == 1314:
+        if getattr(error, "winerror", None) == 1314:
             pytest.skip("fixture symlink creation needs Windows developer mode or privilege")
         raise
     before = sentinel.stat()

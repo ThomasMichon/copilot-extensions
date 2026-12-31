@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_task_views import _event_task_dict
 from .queue import TaskQueue
 from .queue_records import TaskError
@@ -49,8 +49,20 @@ def local_policy() -> Iterator[tuple[str, str, frozenset[str]]]:
         yield machine, env, frozenset(overrides.overridden_off_ids(policy))
 
 
+def publish_task_transition(queue: TaskQueue, bus: Any, outcome: CompletionOutcome) -> None:
+    """Run the normal terminal-transition side effects for one committed outcome."""
+    from . import telemetry
+    from .handoff_claim_release import release_if_handoff
+
+    task = asdict(outcome.task)
+    release_if_handoff(task, cancel_pending=True, queue=queue)
+    event_task = _event_task_dict(task)
+    bus.publish({"type": outcome.event_type, "task": event_task})
+    telemetry.emit_for(bus, telemetry.task_lifecycle_event(cast(str, outcome.event_type), event_task))
+
+
 def register_relevance_routes(
-    app: FastAPI, queue: TaskQueue, *, control_token: str | None,
+    app: FastAPI, queue: TaskQueue, *, control_token: ControlTokenLike,
     sources: RegistrarSources | None = None,
 ) -> None:
     source = RelevanceSource(sources)
@@ -64,18 +76,14 @@ def register_relevance_routes(
         return {"protocol": RELEVANCE_PROTOCOL, "version": 1, "result": result}
 
     def transition(outcome: CompletionOutcome) -> None:
-        from . import telemetry
-        from .handoff_claim_release import release_if_handoff
-
-        task = asdict(outcome.task)
-        release_if_handoff(task, cancel_pending=True, queue=queue)
-        event_task = _event_task_dict(task)
-        app.state.bus.publish({"type": outcome.event_type, "task": event_task})
-        telemetry.emit_for(app.state.bus, telemetry.task_lifecycle_event(cast(str, outcome.event_type), event_task))
+        publish_task_transition(queue, app.state.bus, outcome)
 
     @app.get(f"{RELEVANCE_PATH}/contract", dependencies=dependencies)
-    def contract() -> dict[str, Any]:
-        return relevance_contract(control_token)
+    def contract(request: Request) -> dict[str, Any]:
+        return relevance_contract(
+            control_token,
+            local_os_control=bool(getattr(request.app.state, "local_control_ipc", False)),
+        )
 
     @app.get(f"{RELEVANCE_PATH}/tasks/{{task_id}}", dependencies=dependencies)
     def snapshot(task_id: str, registration_id: str) -> dict[str, Any]:
@@ -143,6 +151,10 @@ def register_relevance_routes(
         app, queue, dependencies=dependencies, source=source, decide=decide,
         envelope=envelope, policy=local_policy,
     )
+
+    from .coordinator_relevance_finalize_first import register_finalize_first_routes
+
+    register_finalize_first_routes(app, queue, dependencies=dependencies, transition=transition)
 
     @app.get(
         f"{RELEVANCE_PATH}/tasks/{{task_id}}/receipts/{{request_id:path}}",

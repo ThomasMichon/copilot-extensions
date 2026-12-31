@@ -1,24 +1,4 @@
-"""``supervise`` CLI command family, extracted from ``__main__.py``.
-
-Registration scoping/status-file helpers plus the ``supervise
-register|status|list|remove|serve|daemon-status|override`` subcommands and
-the transitional bare-``supervise`` foreground loop. Split out to keep
-``__main__.py`` under its module-size ceiling (see
-``tools/check-module-size.py``) rather than growing an already very large
-file further -- this is purely a move, no behavior change.
-
-This module still needs a handful of names that genuinely belong to
-``__main__.py`` (``_client``, ``_emit``, ``_scope_repo``, ``_spawn_route``,
-``_parse_label_max_attempts``, ``_REPO_UNRESOLVED``). ``python -m
-agent_dispatch`` (the marketplace launcher) loads ``__main__.py`` as
-``sys.modules["__main__"]``, never as ``sys.modules["agent_dispatch.__main__"]``
--- a naive ``from .__main__ import X`` would therefore import and execute an
-*independent second copy* of that module rather than the one actually
-running, silently diverging any monkeypatched/mutated state (tests patch the
-live module). ``loop_commands._resolve_cli_module()`` already solves exactly
-this for ``loop_commands.py``; reuse it here via the same ``_proxy()``
-pattern instead of duplicating the resolution logic.
-"""
+"""Dispatch supervision CLI and its registrar/runtime status wiring."""
 
 from __future__ import annotations
 
@@ -27,6 +7,7 @@ from agent_procutil.daemon_instances import daemon_entrypoint
 import argparse
 import contextlib
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -41,7 +22,11 @@ from .client_authority import (
 from .loop_commands import _resolve_cli_module
 from .logging_setup import configure_file_logging
 from .supervisor_registration import registration_scope as _registration_scope
-from .supervisor_status_io import runtime_status_path as _supervisor_runtime_status_path
+from .supervisor_status_io import (
+    runtime_status_path as _supervisor_runtime_status_path,
+    status_process_start_token as _status_process_start_token,
+    write_cycle_start,
+)
 
 if TYPE_CHECKING:
     from .client import DispatchClient
@@ -49,7 +34,7 @@ if TYPE_CHECKING:
 
 
 def _proxy(name: str) -> Callable[..., Any]:
-    """Delegate to ``agent_dispatch.__main__.<name>`` via ``_resolve_cli_module``."""
+    """Use the live CLI module, not a second import of ``agent_dispatch.__main__``."""
 
     def _fn(*args: Any, **kwargs: Any) -> Any:
         return getattr(_resolve_cli_module(required=name), name)(*args, **kwargs)
@@ -63,55 +48,54 @@ _scope_repo = _proxy("_scope_repo")
 _spawn_route = _proxy("_spawn_route")
 _parse_label_max_attempts = _proxy("_parse_label_max_attempts")
 
-def _write_supervisor_runtime_status(scope: str, summary: Any) -> None:
+DEFAULT_DORMANT_GRACE_SECONDS = 300.0
+
+def _dormant_grace_seconds() -> float:
+    """Read the suspended-body grace window; invalid values keep the default."""
+    raw = os.environ.get("AGENT_DISPATCH_DORMANT_GRACE_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_DORMANT_GRACE_SECONDS
+    except ValueError:
+        return DEFAULT_DORMANT_GRACE_SECONDS
+    return value if math.isfinite(value) and value >= 0 else DEFAULT_DORMANT_GRACE_SECONDS
+
+
+def _write_supervisor_runtime_status(
+    scope: str, summary: Any, *, cycle_id: int | None = None,
+    started_at: float | None = None,
+) -> None:
     from .supervisor_status_io import write_runtime_status
 
-    write_runtime_status(scope, summary)
+    write_runtime_status(scope, summary, cycle_id=cycle_id, started_at=started_at)
+
+
+def _write_supervisor_cycle_failure(scope: str, cycle_id: int) -> None:
+    from .supervisor_status_io import write_cycle_failure
+
+    write_cycle_failure(scope, cycle_id, start_token=_status_process_start_token(os.getpid()))
 
 
 def _write_supervisor_cycle_start(
     scope: str, cycle_id: int, started_at: float, *, authority_target: str | None = None,
-    readiness_identity: str | None = None,
+    readiness_identity: str | None = None, first_cycle_failed: bool = False,
+    profile_binding: dict[str, str] | None = None,
 ) -> None:
     """Publish the master's queued cycle-start observation, not recovery authority."""
-    path = _supervisor_runtime_status_path(scope)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    previous, _err = _read_supervisor_runtime_status(scope)
-    payload = dict(previous or {})
-    payload["cycle_started_at"] = started_at
-    payload["cycle_id"] = cycle_id
-    payload["runtime_version"] = __version__
-    from .companion import process_start_token
-
-    payload["generation"] = {
-        "pid": os.getpid(), "start_token": process_start_token(os.getpid()),
-    }
-    payload["progress"] = {"phase": "starting", "observed_at": started_at, "cycle_id": cycle_id}
-    if authority_target is not None:
-        payload["owner"] = {"pid": os.getpid(), "authority_target": authority_target}
-    if readiness_identity is not None:
-        from .supervisor_lane_status import CAPABILITY
-
-        payload["lane_readiness"] = {
-            "capability": CAPABILITY, "settings_identity": readiness_identity,
-        }
-    else:
-        payload.pop("lane_readiness", None)
-    if any((previous or {}).get(key) != payload.get(key) for key in (
-        "generation", "runtime_version", "lane_readiness",
-    )):
-        payload.pop("completed_cycle", None)
-    temporary = path.with_suffix(f".{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(temporary, path)
+    write_cycle_start(
+        _supervisor_runtime_status_path(scope), cycle_id, started_at,
+        runtime_version=__version__, pid=os.getpid(),
+        start_token=_status_process_start_token(os.getpid()),
+        authority_target=authority_target, readiness_identity=readiness_identity,
+        first_cycle_failed=first_cycle_failed,
+        profile_binding=profile_binding,
+    )
 
 def _write_supervisor_progress(scope: str, progress: dict[str, Any]) -> None:
-    from .companion import process_start_token
     from .supervisor_status_io import write_progress
 
     write_progress(
         _supervisor_runtime_status_path(scope), progress,
-        pid=os.getpid(), start_token=process_start_token(os.getpid()),
+        pid=os.getpid(), start_token=_status_process_start_token(os.getpid()),
     )
 
 
@@ -142,16 +126,14 @@ def _validate_spec_charter_mode(spec: dict[str, Any]) -> None:
             raise SystemExit("CI repair bindings require a local headless lane")
         if spec.get("cli_labels") or spec.get("script_labels") or spec.get("labels") != ["ci-repair"]:
             raise SystemExit("CI repair bindings require a dedicated label-gated headless lane")
-    if not spec.get("charter"):
-        return
-    backend = spec.get("embody_backend")
-    if backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
-        raise SystemExit(
-            "supervise register: --spec charter is only supported for a fully "
-            "headless lane today (agent-worktrees embody has no "
-            "charter-binding flag) -- drop embody_backend cli/script and any "
-            "cli_labels/script_labels, or drop charter."
-        )
+    if (spec.get("model") or spec.get("reasoning_effort")) and (
+        spec.get("restricted_worker") is not None or spec.get("ci_repair_bindings") is not None
+    ):
+        raise SystemExit("supervise register: --spec model/reasoning_effort unsupported with restricted_worker/ci_repair_bindings.")
+    if spec.get("charter") or spec.get("model") or spec.get("reasoning_effort"):
+        backend = spec.get("embody_backend")
+        if backend in ("cli", "script") or spec.get("cli_labels") or spec.get("script_labels"):
+            raise SystemExit("supervise register: --spec charter/model/reasoning_effort require a fully headless lane.")
 
 
 def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
@@ -241,11 +223,6 @@ def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
         spec["restricted_worker"] = configuration(args.restricted_worker)
         validate_lane(spec)
     if getattr(args, "charter", None):
-        # Mirrors _cmd_supervise's own runtime guard (and registrar.py's
-        # load_declaration for the YAML-declaration path): agent-worktrees
-        # embody has no charter-binding flag, so reject the combination here
-        # too rather than persisting a registration the daemon can never
-        # actually start.
         if backend in ("cli", "script") or cli or script:
             raise SystemExit(
                 "supervise register: --charter is only supported for a fully "
@@ -254,6 +231,14 @@ def _build_registration_spec(args: argparse.Namespace) -> dict[str, Any]:
                 "any --cli-label/--script-label, or drop --charter."
             )
         spec["charter"] = args.charter
+    from .wake_filter import apply_cli_lane_preferences_to_spec, validate_headless_only_overrides
+    try:
+        validate_headless_only_overrides(
+            args, backend=backend, cli_labels=cli, script_labels=script, context="supervise register",
+        )
+        apply_cli_lane_preferences_to_spec(args, spec)
+    except ValueError as exc:
+        raise SystemExit(f"supervise register: {exc}") from exc
     if getattr(args, "evaluator", None):
         if kind != "evaluator":
             raise SystemExit(
@@ -404,9 +389,10 @@ def _ensure_supervisor_daemon(
     return {"ensured": spawned, "reason": "spawned" if spawned else "spawn failed"}
 
 
-@daemon_entrypoint("agent-dispatch-supervisor", source=__file__, purpose="production")  # type: ignore[misc]
+@daemon_entrypoint("agent-dispatch-supervisor", source=__file__, purpose="production")
 def _cmd_supervise_serve(
     args: argparse.Namespace, *, source_guard: Any = None, source_argv: list[str] | None = None,
+    native_source: tuple[Path, Any, Any] | None = None,
 ) -> int:
     """``supervise serve`` -- run the singleton supervisor daemon (foreground).
 
@@ -417,9 +403,11 @@ def _cmd_supervise_serve(
     if source_guard is None and getattr(args, "source_candidate", None) is not None:
         from .supervisor_source import entry
 
-        return int(entry(args))  # type: ignore[no-untyped-call]
+        return int(entry(args))
     from .supervisor_profile import configure_master_profile, take_master_profile
-    profile_binding = take_master_profile(source_argv)  # type: ignore[no-untyped-call]
+    profile_binding = take_master_profile(source_argv)
+    if native_source is not None:
+        _, profile_binding, _ = native_source
     readiness_identity = profile_binding.identity if profile_binding else None
     # Never hold the Copilot plugin payload dir as CWD (Windows locks it against
     # `copilot plugin update`); this daemon is lazy-started and inherits the
@@ -453,12 +441,15 @@ def _cmd_supervise_serve(
 
     declared_source: Callable[[], Any] | None = None
     if not getattr(args, "no_declared", False):
+        import functools
         from . import registrar_discovery
         from .pool_source_snapshot import read_supervisor_declarations
 
         registrar_sources = registrar_discovery.RegistrarSources()
-        declared_source = lambda: read_supervisor_declarations(
-            registrar_sources, legacy=getattr(args, "legacy_env", False),
+        declared_source = functools.partial(
+            read_supervisor_declarations,
+            registrar_sources,
+            legacy=getattr(args, "legacy_env", False),
         )
     elif getattr(args, "legacy_env", False):
         # --no-declared drops pointer discovery but --legacy-env still bridges the
@@ -473,7 +464,8 @@ def _cmd_supervise_serve(
     _su_enabled, _su_poll, _su_cooldown = _self_update_settings()
 
     with contextlib.ExitStack() as clients:
-        c = None if source_guard is not None else clients.enter_context(_client(args))
+        client_options = {"ensure": False, "allow_ssh_failover": False} if native_source is not None else {}
+        c = None if source_guard is not None else clients.enter_context(_client(args, **client_options))
         daemon = SupervisorDaemon(
             c,
             machine,
@@ -485,7 +477,7 @@ def _cmd_supervise_serve(
             # connection failure -- the coordinator's ephemeral port moves on
             # restart, so a cached one would wedge the daemon (#3825).
             client_factory=lambda: (
-                _client(args, ensure=False) if source_guard is None
+                _client(args, ensure=False) if source_guard is None and native_source is None
                 else _client(args, ensure=False, allow_ssh_failover=False)
             ),
             target_args=tuple(target_cli_args(args)),
@@ -499,26 +491,48 @@ def _cmd_supervise_serve(
             self_update_cooldown=_su_cooldown,
             self_update_argv=source_argv or (list(sys.argv[1:]) if _su_enabled else None),
         )
-        configure_master_profile(daemon, profile_binding)  # type: ignore[no-untyped-call]
+        if native_source is None:
+            configure_master_profile(daemon, profile_binding)
         admission = None
         if source_guard is not None:
             from .supervisor_source import configure_admission
 
-            admission = configure_admission(  # type: ignore[no-untyped-call]
+            admission = configure_admission(
                 daemon, args, source_guard, clients,
             )
+        publish_native = None
+        if native_source is not None:
+            from .supervisor_native_source import primary_publisher
+
+            native_root, native_binding, native_guard = native_source
+            publish_native = primary_publisher(native_root, native_binding, native_guard, args, daemon, clients)
 
         def _on_cycle_start(cycle_id: int, started_at: float) -> None:
-            daemon.queue_cycle_start(cycle_id, started_at, lambda cycle, timestamp: _write_supervisor_cycle_start(
-                supervisor_lease_scope(machine, env), cycle, timestamp,
-                authority_target=_supervisor_authority_target(args),
-                readiness_identity=readiness_identity,
-            ))
+            def publish_start(cycle: int, timestamp: float) -> None:
+                _write_supervisor_cycle_start(
+                    supervisor_lease_scope(machine, env), cycle, timestamp,
+                    authority_target=_supervisor_authority_target(args),
+                    readiness_identity=readiness_identity,
+                    first_cycle_failed=getattr(daemon, "first_cycle_failed", False),
+                    profile_binding=(
+                        profile_binding.preparation() if profile_binding is not None else None
+                    ),
+                )
+
+            daemon.queue_cycle_start(cycle_id, started_at, publish_start)
 
         def _on_cycle(summary: Any) -> None:
-            daemon.queue_final_status(summary, lambda completed: _write_supervisor_runtime_status(
-                supervisor_lease_scope(machine, env), completed,
-            ))
+            def publish_completion(
+                completed: Any, cycle_id: int, started_at: float | None,
+            ) -> None:
+                _write_supervisor_runtime_status(
+                    supervisor_lease_scope(machine, env), completed,
+                    cycle_id=cycle_id, started_at=started_at,
+                )
+                if publish_native is not None:
+                    publish_native()
+
+            daemon.queue_final_runtime_status(summary, publish_completion)
             changed = summary.started or summary.stopped or summary.restarted or summary.revived
             if changed:
                 print(
@@ -529,11 +543,19 @@ def _cmd_supervise_serve(
                     file=sys.stderr,
                 )
 
+        def _on_cycle_failure(cycle_id: int) -> None:
+            scope = supervisor_lease_scope(machine, env)
+            daemon.queue_cycle_failure(
+                cycle_id,
+                lambda event_cycle_id: _write_supervisor_cycle_failure(scope, event_cycle_id),
+            )
+
         return int(daemon.serve(
             once=getattr(args, "once", False),
             single_instance=not getattr(args, "no_single_instance", False),
             on_cycle=_on_cycle,
             on_cycle_start=_on_cycle_start,
+            on_cycle_failure=_on_cycle_failure,
             on_progress=lambda progress: _write_supervisor_progress(
                 supervisor_lease_scope(machine, env), progress,
             ),
@@ -652,11 +674,13 @@ def _cmd_supervise(args: argparse.Namespace) -> int:
     Subcommands manage durable registrations; the bare command runs their lane.
     """
     sub = getattr(args, "supervise_command", None)
-    handlers = {
+    if sub == "serve":
+        from .supervisor_native_source import serve_entry
+        return serve_entry(args)
+    handlers: dict[str, Callable[[argparse.Namespace], Any]] = {
         "register": _cmd_supervise_register, "status": _cmd_supervise_status,
         "list": _cmd_supervise_list, "remove": _cmd_supervise_remove,
-        "serve": _cmd_supervise_serve, "daemon-status": _cmd_supervise_daemon_status,
-        "override": _cmd_supervise_override,
+        "daemon-status": _cmd_supervise_daemon_status, "override": _cmd_supervise_override,
     }
     if handler := handlers.get(str(sub or "")):
         return int(handler(args))
@@ -664,7 +688,7 @@ def _cmd_supervise(args: argparse.Namespace) -> int:
     return int(_run_supervise(args))
 
 
-@daemon_entrypoint("agent-dispatch-lane", source=__file__, purpose="production")  # type: ignore[misc]
+@daemon_entrypoint("agent-dispatch-lane", source=__file__, purpose="production")
 def _run_supervise(args: argparse.Namespace) -> int:
     configure_file_logging("supervisor")
     from .supervisor_pool_allocator import allocation_enabled, launch_scope
@@ -673,6 +697,7 @@ def _run_supervise(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
         return 2
+    from .spawn_factories import make_local_resume
     from .supervisor import (  # type: ignore[attr-defined]
         Supervisor,
         make_embody_spawn,
@@ -725,17 +750,28 @@ def _run_supervise(args: argparse.Namespace) -> int:
         if getattr(args, "pool", None) or backend != "headless" or cli_labels or script_labels or args.label != ["ci-repair"]:
             raise SystemExit("CI repair bindings require a local label-gated headless lane")
     if charter and (backend in ("cli", "script") or cli_labels or script_labels):
-        print(
-            "agent-dispatch supervise: --charter is only supported for a fully "
-            "headless lane today (agent-worktrees embody has no charter-binding "
-            "flag yet) -- drop --embody-backend cli/script and any "
-            "--cli-label/--script-label, or drop --charter.",
-            file=sys.stderr,
-        )
+        print("agent-dispatch supervise: --charter requires a fully headless lane.", file=sys.stderr)
+        return 2
+    from .wake_filter import validate_headless_only_overrides, validate_idle_nudge_interval
+    try:
+        if not pool:
+            validate_headless_only_overrides(
+                args, backend=backend, cli_labels=cli_labels, script_labels=script_labels, context="agent-dispatch supervise",
+            )
+        if getattr(args, "idle_nudge_interval", None) is not None:
+            validate_idle_nudge_interval(args.idle_nudge_interval)
+    except ValueError as exc:
+        print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
         return 2
     if getattr(args, "placement_provider", None) and not pool:
         print("agent-dispatch supervise: --placement-provider requires --pool", file=sys.stderr)
         return 2
+    from .core_v2.lane_runner import can_run_local_headless_lane_v2, run_local_headless_lane_v2
+
+    if can_run_local_headless_lane_v2(args, repo=repo, managed_scope=managed_scope):
+        return run_local_headless_lane_v2(
+            args, repo=repo, emit=_emit, managed_scope=managed_scope
+        )
     capacity_gate = None
     redrive_fn = None
     spawn_fn: SpawnFn
@@ -761,10 +797,9 @@ def _run_supervise(args: argparse.Namespace) -> int:
         redrive_fn = make_redrive_sender(route=route)
         headless_spawn = make_headless_spawn(
             agent=getattr(args, "headless_agent", None) or "task-worker",
-            charter=getattr(args, "charter", None),
-            route=route,
-            all_repos=all_repos,
-            no_pair=bool(getattr(args, "no_pair", False)),
+            charter=getattr(args, "charter", None), model=getattr(args, "model", None),
+            reasoning_effort=getattr(args, "reasoning_effort", None),
+            route=route, all_repos=all_repos, no_pair=bool(getattr(args, "no_pair", False)),
         )
         if getattr(args, "restricted_worker", None):
             from .restricted_spawn import make_spawn
@@ -781,10 +816,8 @@ def _run_supervise(args: argparse.Namespace) -> int:
             all_repos=all_repos,
         )
         embody_spawn = make_embody_spawn(
-            verify_timeout=getattr(args, "verify_timeout", 0) or 0,
-            route=route,
-            all_repos=all_repos,
-            no_pair=bool(getattr(args, "no_pair", False)),
+            verify_timeout=getattr(args, "verify_timeout", 0) or 0, route=route,
+            all_repos=all_repos, no_pair=bool(getattr(args, "no_pair", False)),
             charter=getattr(args, "charter", None),
         )
         watched = set(args.label or [])
@@ -898,54 +931,65 @@ def _run_supervise(args: argparse.Namespace) -> int:
                 "terminal tasks across the loop",
                 file=sys.stderr,
             )
-        sup = Supervisor(
-            c,
-            machine=_registration_scope(args)[0],
-            spawn_fn=spawn_fn,
-            repo=repo,
-            labels=args.label or None,
-            max_concurrent=args.max_concurrent,
-            max_attempts=args.max_attempts,
-            label_max_attempts=_parse_label_max_attempts(
-                getattr(args, "label_max_attempts", None)
-            ),
-            heartbeat=not args.no_heartbeat,
-            publish_activity=True,
-            reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
-            reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
-            supervisor_id=getattr(args, "supervisor_id", None),
-            pool_instance=(args.supervisor_id, *managed_scope) if managed_scope else None,
-            pool_allocation_enabled=allocation_enabled(),
-            disposable_cli_labels=disposable_cli_labels,
-            idle_nudge_exempt_labels=idle_nudge_exempt_labels,
-            capacity_gate=capacity_gate,
-            evaluator=evaluator,
-            redrive_fn=redrive_fn,
-            evaluator_ref=getattr(args, "evaluator_ref", None),
-            reserving_timeout=max(
-                600.0,
-                float(getattr(args, "verify_timeout", 0) or 0) + 120.0,
-            ),
-        )
-        if args.once:
-            return _emit({"spawned": sup.poll_once()})
+        from .core_v2.lane_runner import mixed_v2_reconciler
+        from .loop_governance import LoopGovernance
+        from .wake_filter import wake_filter_from_args
 
-        def _on_cycle(spawned: list[str]) -> None:
-            if spawned:
-                print(
-                    f"agent-dispatch supervise: spawned {len(spawned)} task(s): "
-                    f"{', '.join(spawned)}",
-                    file=sys.stderr,
+        lane_gov = LoopGovernance()
+        try:
+            wake_filter_fn = wake_filter_from_args(args)
+        except ValueError as exc:
+            print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
+            return 2
+        try:
+            mixed_ctx = mixed_v2_reconciler(args, repo=repo, managed_scope=managed_scope, base_capacity_gate=capacity_gate, governance=lane_gov)
+            with mixed_ctx as (v2_reconcile, eff_capacity_gate):
+                sup = Supervisor(
+                    c, machine=_registration_scope(args)[0], spawn_fn=spawn_fn, repo=repo,
+                    labels=args.label or None, reject_labels=getattr(args, "reject_label", None),
+                    max_concurrent=args.max_concurrent, max_attempts=args.max_attempts,
+                    label_max_attempts=_parse_label_max_attempts(getattr(args, "label_max_attempts", None)),
+                    heartbeat=not args.no_heartbeat, publish_activity=True,
+                    reactive=(not bool(getattr(args, "no_reactive", False)) and not bool(args.once)),
+                    reactive_interval=getattr(args, "reactive_interval", 2.0) or 2.0,
+                    supervisor_id=getattr(args, "supervisor_id", None),
+                    pool_instance=(args.supervisor_id, *managed_scope) if managed_scope else None,
+                    pool_allocation_enabled=allocation_enabled(),
+                    disposable_cli_labels=disposable_cli_labels,
+                    idle_nudge_exempt_labels=idle_nudge_exempt_labels,
+                    idle_nudge_interval=getattr(args, "idle_nudge_interval", None),
+                    local_resume_fn=make_local_resume(
+                        model=getattr(args, "model", None),
+                        reasoning_effort=getattr(args, "reasoning_effort", None),
+                    ),
+                    wake_filter_fn=wake_filter_fn, capacity_gate=eff_capacity_gate,
+                    evaluator=evaluator, redrive_fn=redrive_fn,
+                    evaluator_ref=getattr(args, "evaluator_ref", None),
+                    reserving_timeout=max(600.0, float(getattr(args, "verify_timeout", 0) or 0) + 120.0),
+                    dormant_grace_seconds=0.0 if args.once else _dormant_grace_seconds(),
                 )
+                sup._governance = lane_gov
+                if args.once:
+                    spawned = sup.poll_once()
+                    v2_reconcile()
+                    from .supervisor_relevance_finalize_first import drain as drain_finalize_first
 
-        profile = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE", None)
-        profile_generation = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION", None)
-        if profile:
-            from .supervisor_lane_status import serve_classic
+                    return _emit({"spawned": spawned, "finalize_first": drain_finalize_first(sup)})
 
-            serve_classic(  # type: ignore[no-untyped-call]
-                sup, args.interval, Path(profile), profile_generation, _on_cycle,
-            )
-        else:
-            sup.serve(interval=args.interval, on_cycle=_on_cycle)
+                def _on_cycle(spawned: list[str]) -> None:
+                    v2_reconcile()
+                    if spawned:
+                        print(f"agent-dispatch supervise: spawned {len(spawned)} task(s): {', '.join(spawned)}", file=sys.stderr)
+
+                profile = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE", None)
+                profile_generation = os.environ.pop("AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION", None)
+                if profile:
+                    from .supervisor_lane_status import serve_classic
+
+                    serve_classic(sup, args.interval, Path(profile), profile_generation, _on_cycle)
+                else:
+                    sup.serve(interval=args.interval, on_cycle=_on_cycle)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     return 0

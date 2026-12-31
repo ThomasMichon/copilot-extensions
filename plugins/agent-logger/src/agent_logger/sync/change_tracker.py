@@ -29,6 +29,7 @@ workflow.
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -118,32 +119,55 @@ def compute_signature(
     ``session-state/<id>``, see :func:`~agent_logger.sync.targets.base.
     rsync_session_filters`): without it, updating only the sidecar would
     leave the signature unchanged and the update would never be detected.
-    *excluded_roots* (absolute paths, e.g. from
-    :func:`~agent_logger.sync.detritus.discover_session_tree_detritus`)
-    skips generated-artifact subtrees (node_modules, browser profiles,
-    venvs...) the transport never sends -- without this, churn inside an
-    excluded subtree would mark the session "changed" and trigger a
-    wasted push of content that gets filtered right back out.
+    *excluded_roots* (session-relative paths as returned by
+    :func:`~agent_logger.sync.detritus.discover_session_tree_detritus`, or
+    absolute paths under *session_dir*) skips generated-artifact subtrees
+    (node_modules, browser profiles, venvs...) the transport never sends --
+    without this, churn inside an excluded subtree would mark the session
+    "changed" and trigger a wasted push of content that gets filtered right
+    back out, and walking deep detritus trees would waste I/O.
     *member_filter*, when given, keeps only the session-relative POSIX
     paths it accepts -- the same filter the target applies to what it
     publishes (``sync.session_files``), so a file that is never published
     never marks its session changed.
     """
+    normalized_excluded: set[Path] = set()
+    for root in excluded_roots:
+        if root.is_absolute():
+            try:
+                normalized_excluded.add(root.relative_to(session_dir))
+            except ValueError:
+                continue
+        else:
+            normalized_excluded.add(root)
+
     hasher = hashlib.sha256()
     entries: list[tuple[str, int, int]] = []
-    for path in session_dir.rglob("*"):
-        if any(root in path.parents or root == path for root in excluded_roots):
-            continue
-        if not path.is_file():
-            continue
-        rel = path.relative_to(session_dir).as_posix()
-        if member_filter is not None and not member_filter(rel):
-            continue
-        try:
-            stat_result = path.stat()
-        except OSError:
-            continue
-        entries.append((rel, stat_result.st_size, stat_result.st_mtime_ns))
+    if Path(".") not in normalized_excluded:
+        for dirpath, dirnames, filenames in os.walk(session_dir):
+            current = Path(dirpath)
+            rel_dir = current.relative_to(session_dir)
+            if normalized_excluded:
+                dirnames[:] = [
+                    name
+                    for name in dirnames
+                    if (rel_dir / name) not in normalized_excluded
+                ]
+            for name in filenames:
+                rel_path = rel_dir / name
+                if normalized_excluded and rel_path in normalized_excluded:
+                    continue
+                path = current / name
+                if not path.is_file():
+                    continue
+                rel = rel_path.as_posix()
+                if member_filter is not None and not member_filter(rel):
+                    continue
+                try:
+                    stat_result = path.stat()
+                except OSError:
+                    continue
+                entries.append((rel, stat_result.st_size, stat_result.st_mtime_ns))
     if provenance_file is not None:
         try:
             stat_result = provenance_file.stat()

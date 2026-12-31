@@ -1,0 +1,259 @@
+# Per-application conformance of the Manager-owned application footprints:
+# stage -> activate -> health -> idempotent repeat -> commands -> stop ->
+# settled cleanup -> no residuals, with a real-profile isolation guard and
+# pre-existing service survival check. Lanes, isolation design and local
+# usage: tools/footprint_conformance.md.
+#
+# NON-REQUIRED and never a promotion or publication prerequisite: required
+# pull-request and promotion testing stay unit-only (CONTRIBUTING.md "Test
+# Portfolio Discipline"). Automatic pull_request and schedule triggers are
+# disabled pending rearchitecture so this heavy multi-OS workflow does not
+# saturate the shared GitHub-hosted runner pool; run on demand via
+# workflow_dispatch (without `ref` to test Main's promoted apps/ bytes, or
+# with `ref` for a candidate).
+#
+# The producer's build toolchain comes from the governed package feed by
+# default and fails closed without it. GitHub-hosted runners have no such
+# feed, so here (and only here) the harness passes --toolchain-source
+# seasoned-public, the promotion pipeline's sanctioned public-runner policy;
+# both the harness and the producer refuse it anywhere else. Main sources
+# promoted before that option keep the governed policy, and an application
+# that then stops only for the missing feed ends neutral with the notice
+# "incomplete: no governed feed on hosted runner"; any other incomplete or
+# failed verdict stays red. See "Hosted-runner prerequisites" in the doc above.
+name: Footprint conformance
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: >-
+          Candidate branch/ref/SHA to compose and test. Empty tests Main's
+          exact promoted apps/ bytes.
+        required: false
+        type: string
+        default: ""
+      apps:
+        description: Space-separated application names. Empty runs the full roster.
+        required: false
+        type: string
+        default: ""
+      os:
+        description: Runner families to use.
+        required: false
+        type: choice
+        options: [both, windows, linux]
+        default: both
+
+concurrency:
+  group: footprint-conformance-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select applications
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      mode: ${{ steps.source.outputs.mode }}
+      apps_json: ${{ steps.select.outputs.apps_json }}
+      windows: ${{ steps.select.outputs.windows }}
+      linux: ${{ steps.select.outputs.linux }}
+      windows_shards: ${{ steps.select.outputs.windows_shards }}
+      linux_shards: ${{ steps.select.outputs.linux_shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Pin the exact source and composition mode
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_REF" ]; then
+            echo "mode=candidate" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=main" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+          enable-cache: true
+      - name: Install self-test tooling
+        run: python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" packaging pyyaml
+      - name: Harness self-test (guard, selection and verdict logic)
+        env:
+          PYTHONUTF8: "1"
+        run: python -m pytest -q tools/test_footprint_conformance.py tools/test_footprint_transition.py
+      - id: select
+        name: Map changes or inputs to applications
+        env:
+          INPUT_APPS: ${{ inputs.apps }}
+          INPUT_OS: ${{ inputs.os }}
+        run: |
+          set -euf
+          args=()
+          if [ -n "$INPUT_APPS" ]; then
+            for app in $INPUT_APPS; do args+=(--app "$app"); done
+            args+=(--limit 0)
+          else
+            args+=(--all)
+          fi
+          case "${INPUT_OS:-both}" in
+            windows|linux) args+=(--os "$INPUT_OS") ;;
+          esac
+          python tools/footprint_conformance.py select "${args[@]}" --github-output "$GITHUB_OUTPUT" > "$RUNNER_TEMP/selection.json"
+          {
+            echo '### Footprint conformance selection (non-required)'
+            echo '```json'
+            cat "$RUNNER_TEMP/selection.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  conformance-windows:
+    name: Conformance (Windows) - ${{ matrix.shard }}
+    needs: select
+    if: needs.select.outputs.windows == 'true'
+    runs-on: windows-latest
+    # A warm shard runs its applications one after another; each is bounded
+    # by the harness's own per-application --timeout below.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.select.outputs.windows_shards) }}
+    env:
+      PYTHONUTF8: "1"
+    steps: &conformance-steps
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      # Staging downloads the harness interpreter's exact version as a uv-managed
+      # Python; Linux runners carry a recent source-built 3.11 that older uv
+      # releases cannot download, so keep this uv as current as the other
+      # managed-interpreter lanes.
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+          enable-cache: true
+      - name: Install harness tooling
+        run: python tools/seasoned_uv.py --uv uv -- --system packaging pyyaml
+      # A step runs inside a system unit, so a Linux resident starts in its own
+      # `systemd-run --user` scope; the harness binds this disposable runner's
+      # user manager for it (tools/footprint_conformance.md).
+      - name: Prepare the disposable user service manager
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          unit="user@$(id -u).service"
+          if systemctl is-active --quiet "$unit"; then
+            echo 'FC_USER_MANAGER_STARTED=0' >> "$GITHUB_ENV"
+          else
+            sudo systemctl start "$unit"
+            echo 'FC_USER_MANAGER_STARTED=1' >> "$GITHUB_ENV"
+          fi
+          test -S "/run/user/$(id -u)/bus"
+      - name: Run conformance for each application in the shard
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          MODE: ${{ needs.select.outputs.mode }}
+        run: |
+          # Keep going after a failing application; the step exits with the worst verdict.
+          set +e -uf
+          mode=(--commit "$(git rev-parse HEAD)")
+          if [ "$MODE" = main ]; then mode=(--main); fi
+          # A disposable GitHub-hosted runner has no governed feed; it builds with the
+          # seasoned public toolchain instead (refused on any other host).
+          toolchain=()
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then toolchain=(--toolchain-source seasoned-public); fi
+          # The producer requires privately owned work-root ancestors; on Windows
+          # runners that is the runner user's profile, not the shared temp drive.
+          root="$RUNNER_TEMP/fc"
+          if [ "$RUNNER_OS" = Windows ]; then root="$(cygpath -m "$LOCALAPPDATA")/fc"; fi
+          echo "FC_ROOT=$root" >> "$GITHUB_ENV"
+          mkdir -p "$root/receipts" "$root/console"
+          worst=0
+          index=0
+          for app in $SHARD; do
+            index=$((index + 1))
+            # Each application gets its own short work root, process and profile.
+            python tools/footprint_conformance.py run --app "$app" "${mode[@]}" "${toolchain[@]}" \
+              --work-root "$root/$index" --receipt "$root/receipts/$app.json" \
+              --timeout 1800 --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$root/console/$app.log"
+            code=${PIPESTATUS[0]}
+            # A Main source that predates --toolchain-source still needs the governed feed
+            # hosted runners lack by policy: that one gap is neutral, not red.
+            if [ "$code" -eq 2 ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] \
+              && python tools/footprint_conformance.py feed-gap --receipt "$root/receipts/$app.json"; then
+              echo "::notice title=$app::incomplete: no governed feed on hosted runner"
+              echo "- \`$app\`: incomplete: no governed feed on hosted runner (neutral)" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            echo "::notice title=$app::exit $code (0 passed, 1 failed, 2 incomplete)"
+            case "$code" in
+              0) ;;
+              2) if [ "$worst" -eq 0 ]; then worst=2; fi ;;
+              *) worst=1 ;;
+            esac
+          done
+          exit "$worst"
+      - name: Show fixture application logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          # An application's own failure (a daemon that never became healthy, for
+          # example) is only in the logs it wrote inside the disposable fixture.
+          [ -n "${FC_ROOT:-}" ] || exit 0
+          find "$FC_ROOT" -path '*/f/*' -name '*.log' -type f 2>/dev/null | sort | while read -r log; do
+            echo "===== ${log#"$FC_ROOT"/} ($(wc -c < "$log") bytes)"
+            tail -n 200 "$log"
+          done
+      - name: Upload receipts and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: footprint-conformance-${{ runner.os }}-${{ strategy.job-index }}
+          path: |
+            ${{ env.FC_ROOT }}/receipts/
+            ${{ env.FC_ROOT }}/console/
+            ${{ env.FC_ROOT }}/*/logs/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Stop only the user service manager started for this job
+        if: always() && runner.os == 'Linux' && env.FC_USER_MANAGER_STARTED == '1'
+        shell: bash
+        run: sudo systemctl stop "user@$(id -u).service"
+
+  conformance-linux:
+    name: Conformance (Linux) - ${{ matrix.shard }}
+    needs: select
+    if: needs.select.outputs.linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.select.outputs.linux_shards) }}
+    env:
+      PYTHONUTF8: "1"
+    steps: *conformance-steps

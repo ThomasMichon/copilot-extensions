@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+from typing import Any
 from uuid import uuid4
 
 from . import launch_attempt, locks, native_source_context, tracking, tracking_write
@@ -43,7 +45,7 @@ def validate_epoch(value: object) -> None:
         raise ValueError("Invalid launch execution epoch")
 
 
-def _epoch() -> dict | None:
+def _epoch() -> dict[str, Any] | None:
     try:
         value = native_source_context.epoch()
         validate_epoch(value)
@@ -58,7 +60,7 @@ class Correlation:
     resolution_id: str
     parent_id: str | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         launch_attempt.identity(self.attempt_id)
         launch_attempt.identity(self.resolution_id)
         if self.parent_id is not None:
@@ -109,7 +111,7 @@ def _details(phase: str, value: object) -> None:
             raise ValueError("Invalid launch execution outcome")
 
 
-def read(directory: Path, attempt_id: str, operation_id: str) -> dict:
+def read(directory: Path, attempt_id: str, operation_id: str) -> dict[str, Any]:
     """Inspect exactly one execution without creating or repairing state."""
     path = launch_attempt._path(directory, attempt_id, operation_id, execution=True)
     with path.open("rb") as stream:
@@ -118,8 +120,8 @@ def read(directory: Path, attempt_id: str, operation_id: str) -> dict:
         raw = stream.read(16385)
     if len(raw) > 16384:
         raise ValueError("Launch execution exceeds its budget")
-    def unique_object(pairs):
-        value = {}
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value: dict[str, Any] = {}
         for key, item in pairs:
             if key in value:
                 raise ValueError("Duplicate launch execution field")
@@ -128,7 +130,7 @@ def read(directory: Path, attempt_id: str, operation_id: str) -> dict:
     return _validate(json.loads(raw, object_pairs_hook=unique_object), attempt_id, operation_id)
 
 
-def _validate(value: object, attempt_id: str, operation_id: str) -> dict:
+def _validate(value: object, attempt_id: str, operation_id: str) -> dict[str, Any]:
     if (
         not isinstance(value, dict) or type(value.get("version")) is not int
         or value["version"] not in (1, 2)
@@ -166,7 +168,7 @@ def _validate(value: object, attempt_id: str, operation_id: str) -> dict:
     return value
 
 
-def _apply(args: dict) -> dict:
+def _apply(args: dict[str, Any]) -> dict[str, Any]:
     try:
         if (
             not isinstance(args, dict)
@@ -211,11 +213,11 @@ class Execution:
     def __init__(self, record_path: Path, correlation: Correlation):
         record = tracking.load_record(record_path)
         self.directory = record_path.parent
-        self.subject = {
+        self.subject: dict[str, Any] = {
             "schema": _SCHEMA, "version": 2, "attempt_id": correlation.attempt_id,
             "resolution_id": correlation.resolution_id, "operation_id": uuid4().hex,
             "parent_id": correlation.parent_id, "worktree_id": record.worktree_id,
-            "creation_nonce": record.creation_nonce,
+            "creation_nonce": record.creation_nonce or None,
             "native_epoch": _epoch(),
         }
         # In-memory only: the lifecycle status this execution was started
@@ -225,7 +227,7 @@ class Execution:
         self.failed = False
         self.process_exit_code: int | None = None
 
-    def append(self, phase: str, **details) -> None:
+    def append(self, phase: str, **details: Any) -> None:
         from .launch_seed_state import _dispatch
 
         if phase == "execution-returned":
@@ -237,7 +239,7 @@ class Execution:
         if result != {"recorded": True}:
             raise ValueError("Could not retain launch execution receipt")
 
-    def observed(self, phase: str, **details) -> None:
+    def observed(self, phase: str, **details: Any) -> None:
         try:
             self.append(phase, **details)
         except (*_ERRORS, KeyboardInterrupt):
@@ -272,7 +274,7 @@ class Execution:
         )
 
 
-def run(record_path: Path, correlation: Correlation, work) -> int:
+def run(record_path: Path, correlation: Correlation, work: Callable[[Execution], int]) -> int:
     execution = Execution(record_path, correlation)
     try:
         execution.append("execution-requested")

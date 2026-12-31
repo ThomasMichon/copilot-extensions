@@ -15,6 +15,7 @@ from .retained_load_acceptance import host_binding
 from .acquisition_executor import executor
 from .creation_worktree_writer import _binding, _read, retained
 from .models import RetainedRecoveryRequest
+from .session_state import publish
 from .session_status import SessionStatus
 
 
@@ -128,6 +129,7 @@ async def complete(
             observed.get("state") != "responsive" or snapshot.get("host_pid") != host.host_pid
             or snapshot.get("child_pid") != host.child_pid or snapshot.get("child_alive") is not True
             or snapshot.get("turn_in_flight") is not False
+            or snapshot.get("turn_tracking_reliable") is not True
         ):
             raise recovery._refuse("Original Host did not authenticate an idle surviving child")
         return cast(dict[str, Any], snapshot)
@@ -179,7 +181,8 @@ async def complete(
                         require_claim()
                         await asyncio.wait_for(original_client.shutdown(), timeout=manager._timeouts.session_start)
                         require_claim()
-                        session.client = attached = None
+                        attached = None
+                        publish(session, client=None)
                     if not await asyncio.wait_for(manager._reattach_one(
                         owned, session, new_status=SessionStatus.STOPPED, retained_check=require_claim,
                     ), timeout=manager._timeouts.session_start):
@@ -277,7 +280,7 @@ async def complete(
                         conn.execute(
                             "UPDATE sessions SET status='idle',updated_at=? WHERE id=?", (time.time(), session_id),
                         )
-                    session.status = SessionStatus.IDLE
+                    publish(session, status=SessionStatus.IDLE)
                 except BaseException:
                     if attached is not None and attached is not original_client and session.client is attached:
                         await registration_pending(manager, session)

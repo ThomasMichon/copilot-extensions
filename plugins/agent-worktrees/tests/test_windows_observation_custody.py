@@ -745,7 +745,7 @@ def test_actual_monitor_shutdown_retains_custody_and_negative_control(
     from agent_worktrees import (
         status_monitor_cli as monitor, status_monitor_runtime, status_monitor_cutover,
         worktrees_runtime, repository_map, worktree_status_daemon, mux_link,
-        handoff_prompt_receipt_control as receipt_control, resident_push,
+        resident_push,
         registry_paths, loop_governance, session_catalog, pane_reaper, locks, tracking_write,
     )
 
@@ -927,11 +927,6 @@ def test_actual_monitor_shutdown_retains_custody_and_negative_control(
         def close(self) -> None:
             pass
 
-    receipts = SimpleNamespace(
-        close_admission=lambda: None, active_count=lambda: 0, wait_idle=lambda: None,
-        open_admission=lambda: None,
-        health=lambda: {"capabilities": [], "promptReceipt": {}},
-    )
     if recovery_directory is not None:
         monkeypatch.setattr("agent_worktrees.runtime_identity.PROCESS_GENERATION", "fixture-runtime")
         monkeypatch.setattr("agent_worktrees.status_monitor_health.PROCESS_GENERATION", "fixture-runtime")
@@ -951,7 +946,6 @@ def test_actual_monitor_shutdown_retains_custody_and_negative_control(
     ) if cancellation is not None else object())
     monkeypatch.setattr(session_catalog, "ResidentSessionReconciler", lambda **k: object())
     monkeypatch.setattr(pane_reaper, "ResidentPaneReconciler", lambda **k: object())
-    monkeypatch.setattr(receipt_control, "for_runtime", lambda *a, **k: receipts)
     monkeypatch.setattr(worktrees_runtime, "WorktreesRuntime", Runtime)
     monkeypatch.setattr(repository_map, "RepositoryMapRuntime", Runtime)
     monkeypatch.setattr(worktree_status_daemon, "InProcessRuntime", Runtime)

@@ -525,3 +525,66 @@ distinct. The receiving contract and corresponding acceptance change clear
 source review before implementation. This selection does not authorize native
 escape, containment or Job weakening, deployment, or another owner's source or
 resource takeover.
+
+### Finite PR-watch calls and the PR service
+
+See also the subsequent [app-wide sequencing decision](#app-portfolio-and-recovery-order).
+
+> pr-watch doesn't need ZDD cutover: each call routes to the "current install" and runs until done. Since it's a tool-call which exists, we don't need live cutover. Only the `agent-pull-requests` service will need cutover when it comes to the PR toolset.
+
+This supersedes the earlier requirement to hand off a PR-watch writer during
+tool installation. Preserve the service's separate lifecycle and state.
+
+> Right. So long as a tool call only holds CWD on either the local calling worktree, the user ~/ root, or the tool's owned version slot folder, we don't need a live cutover, if that tool callhas a guaranteed "end" time. Only long-running services, which are expected not to terminate, need to have cutover flows.
+
+> Right. The flow of B retiring A only applies to the long-running service daemons, too. It shouldn't apply to most time-bounded calls. For example, `agent-worktrees list` or `agent-worktrees create` always terminate, so they don't need to be killed during an update. `agent-worktrees embody` does a "fire and forget" to create a mux session and terminates itself, so it's safe. `agent-worktrees copilot` should hand over to `[t|ps]mux attach -t ___`, so ideally the root is just a [sh|cmd|ps1] file that doesn't need cutover either.
+
+### App portfolio and recovery order
+
+Footprint selection amendment:
+
+> Note that we should permit a single config file placed into ~/.copilot-extensions/___ which will contain the config resolved by all tools and services, which will inform it which install footprint we are using; if it's not present we assume the old footprint
+>
+> For now, the new bootstrap should check for that file, and abort if the config doesn't permit the new footprint. We'll add a flag to the new bootstrap to force and update to the config file to accept the new footprint.
+
+> For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
+>
+> For tools which simply operate on live state, these will be the easiest to validate, since they don't maintain a cache which requires cutover. For tools which simply call into long-running services, these should also be easy to validate, so long as they know to look in the right place for port-discovery and have support for re-checking if they get a 403/404/50x from their call. Tools we need to watch out for are any which directly read or write "runtime state" to maintain a cache independent of live data.
+>
+> For services, we expect few services to directly read or write live date without having an intermediary cache. This is because we really want to avoid live services agressively polling non-optimized data or upstream services. We prefer local caching with push-notifications and delta-sync APIs. But this means that after an update, the new version needs to either grab an export from the previous version and migrate it, or re-create from scratch. Re-creation from scratch *is* accpetable as a default behavior, provided it's not super slow. Notably, rebuilding the agent-worktrees roster is quite expensive, and so we consider the `.<repo>/worktrees` content to be live state, but the DB created from that is much cheaper and can be re-created.
+>
+> When I say "plugins", I actually mean "everything installable from copilot-extensions". As we are moving away from delivering these via marketplace plugins via this work, let's refer to these as "apps"
+
+> Ideally, we install all apps in parallel
+
+> We will need to modify agent-worktrees and other relevant apps to support the "new footprint" install path, which doesn't care about its source marketplace at all. This is part of the work you'll need to track in the manifest.
+>
+> In the manifest, track for each app:
+> - Does it support a clean copy-to-version-slot deployment?
+> - Does it support clean pre-built wheels?
+> - Does it have binstubs which all use `uv run` (create a row per binstub)
+> - Does it support `--stage`?
+> - Does it boot cleanly without an existing version present or any existing runtime/live data?
+> - Does it support recovery?
+> - Does it support migration from previous versions?
+> - Does it support tracking its outstanding processes and clean shutdown?
+
+> Right. The bootstrap must not set any shims; the apps just need to be updated to support being installed and invoked by the new-footprint bootstrap.
+
+## Committed test strategy
+
+After every roster app was converted and side-by-side publication merged, the
+operator asked for a testing strategy and adopted the proposed tiers as the
+plan forward ([summary](app-footprint-transition.md#committed-test-strategy-operator-adopted)).
+
+> Help come up with a viable testing strategy for the install-footprint conversion
+
+> Great. Get this updated as gthe new plan forward, and resume working toward goal
+
+## Real-machine migration
+
+After T0-T3 merged, the operator directed T4 and a fleet migration
+([plan](app-footprint-transition.md#real-machine-migration-operator-directed)).
+
+> T4: We can do the dogfood on this machine.
+> If we have a way to migrate our fleet to the new footprint first for a bit and use it, that would be great. I'm okay with suspending all operations except SSH for a bit across the fleet to get everything carefully migrated to the new footprint. We can also use the exercise to figure out how to make migration be part of the process.

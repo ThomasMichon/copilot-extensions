@@ -20,9 +20,11 @@ from .db_live_session_aliases import (
 )
 from .db_live_controls import LiveControlsMixin
 from .runtime_custody import RuntimeAdmission, RuntimeCustodyError, admission_document
+from .served_live_sessions import note_served
 
 if TYPE_CHECKING:
     from .db import Database
+    from .live_producer_events import ProducerFold
 
 LIVE_MESSAGE_DELIVERIES = {"queue", "steer", "interrupt"}
 
@@ -55,10 +57,11 @@ class _LiveSessionsMixin(LiveControlsMixin):
         pid: int | None,
         role: str | None,
         now: float,
-        driven_by: str | None = None,
-        venue: str | None = None,
-        process_started_at: float | None = None,
-        clear_targeting_metadata: bool = False,
+        driven_by: str | None = None, venue: str | None = None,
+        process_started_at: float | None = None, clear_targeting_metadata: bool = False,
+        local_machine: str | None = None, expected_head_session_id: str | None = None,
+        head_lookup: Any = None, producer_folds: list[ProducerFold] | None = None,
+        preparing_fold: Callable[[ProducerFold], None] | None = None,
     ) -> str:
         """Insert or refresh a live interactive-session registration (upsert).
 
@@ -95,12 +98,18 @@ class _LiveSessionsMixin(LiveControlsMixin):
         (alias insertion + predecessor deletion) commit in one transaction, so
         a concurrent deregistration can't strand a half-rolled-over successor.
         """
-        return register_live_session_atomic(
+        status = register_live_session_atomic(
             self, session_id, machine=machine, cwd=cwd, worktree_id=worktree_id,
             repo=repo, branch=branch, pid=pid, role=role, now=now, driven_by=driven_by,
             venue=venue, process_started_at=process_started_at,
-            clear_targeting_metadata=clear_targeting_metadata,
+            clear_targeting_metadata=clear_targeting_metadata, local_machine=local_machine,
+            expected_head_session_id=expected_head_session_id, head_lookup=head_lookup,
+            producer_folds=producer_folds, preparing_fold=preparing_fold,
         )
+        if status == "live":
+            row = self.get_live_session(session_id)
+            note_served(self, now, session_id, row["session_id"] if row else "")
+        return status
 
     def create_cli_mode_reservation(
         self, worktree_id: str, *, now: float, ttl_seconds: float = 300.0,
@@ -195,18 +204,77 @@ class _LiveSessionsMixin(LiveControlsMixin):
         *,
         turn_state: str | None,
         last_activity_at: float,
+        last_turn_completed_at: float | None = None,
     ) -> None:
         """Update a live session's derived turn-state + last-activity timestamp.
 
         Called from the represented event-ingest path (Phase 7 Channel A). A
         no-op for a session_id that isn't registered. Also refreshes
-        ``updated_at`` so activity keeps the registration fresh.
+        ``updated_at`` so activity keeps the registration fresh. When
+        ``last_turn_completed_at`` is provided, records turn completion time
+        separately from inbound-message ``last_activity_at``.
         """
+        if last_turn_completed_at is not None:
+            self.execute_write(
+                "UPDATE live_sessions SET turn_state=?, last_activity_at=?, "
+                "last_turn_completed_at=?, updated_at=? "
+                f"WHERE session_id={_CANON} AND status != 'taken-over'",
+                (
+                    turn_state,
+                    last_activity_at,
+                    last_turn_completed_at,
+                    last_activity_at,
+                    session_id,
+                    session_id,
+                ),
+            )
+            return
         self.execute_write(  # alias-aware like ack_live_messages (rollover between them)
             "UPDATE live_sessions SET turn_state=?, last_activity_at=?, "
-            f"updated_at=? WHERE session_id={_CANON}",
+            f"updated_at=? WHERE session_id={_CANON} AND status != 'taken-over'",
             (turn_state, last_activity_at, last_activity_at, session_id, session_id),
         )
+
+    def init_live_turn_state_if_unset(
+        self,
+        session_id: str,
+        *,
+        turn_state: str,
+        last_activity_at: float | None = None,
+        last_turn_completed_at: float | None = None,
+    ) -> int:
+        """Initialize ``turn_state`` (and optional timestamps) from replay only
+        when the session has not yet observed any turn state."""
+        cur = self.execute_write(
+            "UPDATE live_sessions SET turn_state=?, "
+            "last_activity_at=COALESCE(last_activity_at, ?), "
+            "last_turn_completed_at=COALESCE(last_turn_completed_at, ?) "
+            f"WHERE session_id={_CANON} AND turn_state IS NULL",
+            (
+                turn_state,
+                last_activity_at,
+                last_turn_completed_at,
+                session_id,
+                session_id,
+            ),
+        )
+        return cur.rowcount
+
+    def merge_last_turn_completed_at(
+        self,
+        session_id: str,
+        *,
+        last_turn_completed_at: float,
+    ) -> int:
+        """Monotonically advance ``last_turn_completed_at`` from replay without
+        lowering a newer live timestamp or changing ``turn_state``."""
+        cur = self.execute_write(
+            "UPDATE live_sessions SET last_turn_completed_at=? "
+            f"WHERE session_id={_CANON} "
+            "AND (last_turn_completed_at IS NULL OR last_turn_completed_at < ?)",
+            (last_turn_completed_at, session_id, session_id, last_turn_completed_at),
+        )
+        return cur.rowcount
 
     def update_live_progress(
         self, session_id: str, *, latest_progress: str, now: float
@@ -220,7 +288,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
         """
         cur = self.execute_write(
             "UPDATE live_sessions SET latest_progress=?, updated_at=? "
-            f"WHERE session_id={_CANON}",  # alias-aware: a beat to a retired id still lands
+            f"WHERE session_id={_CANON} AND status != 'taken-over'",  # alias-aware: a beat to a retired id still lands
             (latest_progress, now, session_id, session_id),
         )
         return cur.rowcount > 0
@@ -238,19 +306,40 @@ class _LiveSessionsMixin(LiveControlsMixin):
         with self._write_lock:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                match_params = (
+                    session_id, pid, pid, process_started_at, process_started_at,
+                    PROCESS_START_TOLERANCE_SECONDS,
+                )
+                row = conn.execute(
+                    "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, registered_at, updated_at, status "
+                    "FROM live_sessions WHERE session_id=? AND status != 'taken-over' "
+                    "AND (? IS NULL OR pid IS NULL OR pid = ?) "
+                    "AND (? IS NULL OR process_started_at IS NULL "
+                    "     OR ABS(process_started_at - ?) < ?)",
+                    match_params,
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return False
+                from .db_live_session_aliases import preserve_cli_assignment_row_in_tx
+
+                # Normal CLI shutdown deregisters the process without concluding the
+                # Worktrees conversation; retain assignment evidence until conclusion/takeover.
+                preserve_cli_assignment_row_in_tx(conn, row)
                 if conn.execute(
                     "DELETE FROM live_sessions WHERE session_id=? "
                     "AND (? IS NULL OR pid IS NULL OR pid = ?) "
                     "AND (? IS NULL OR process_started_at IS NULL "
                     "     OR ABS(process_started_at - ?) < ?)",
-                    (session_id, pid, pid, process_started_at, process_started_at,
-                     PROCESS_START_TOLERANCE_SECONDS),
+                    match_params,
                 ).rowcount != 1:
                     conn.rollback()
                     return False
                 conn.execute(
                     "DELETE FROM live_messages WHERE session_id=? AND disposition_json IS NULL "
-                    "AND runtime_custody_json IS NULL AND handoff_json IS NULL", (session_id,),
+                    "AND runtime_custody_json IS NULL AND handoff_json IS NULL "
+                    "AND producer_target_json IS NULL "
+                    "AND kind!='control:answer-question'", (session_id,),
                 )
                 conn.execute("DELETE FROM live_session_aliases WHERE alias_session_id=? "
                              "OR target_session_id=?", (session_id, session_id))
@@ -305,11 +394,17 @@ class _LiveSessionsMixin(LiveControlsMixin):
             self.execute_write(
                 "DELETE FROM live_messages WHERE delivered_at IS NULL AND consumed_at IS NULL AND disposition_json IS NULL "
                 "AND runtime_custody_json IS NULL AND handoff_json IS NULL "
+                "AND producer_target_json IS NULL AND kind!='control:answer-question' "
                 "AND session_id IN ("
                 "SELECT session_id FROM live_sessions "
                 "WHERE worktree_id=? AND status='taken-over')",
                 (worktree_id,),
             )
+        from .db_live_session_aliases import clear_cli_placement_assignments_for_worktree
+
+        clear_cli_placement_assignments_for_worktree(
+            self, worktree_id, expected_session_id=expected_session_id,
+        )
         return n
 
     def reap_stale_live_sessions(
@@ -402,6 +497,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
             self.execute_write(
                 f"DELETE FROM live_messages WHERE delivered_at IS NULL AND consumed_at IS NULL AND disposition_json IS NULL "
                 "AND runtime_custody_json IS NULL AND handoff_json IS NULL "
+                "AND producer_target_json IS NULL AND kind!='control:answer-question' "
                 f"AND session_id IN ({_in(expire_from_live)})",
                 tuple(expire_from_live),
             )
@@ -428,6 +524,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
             self.execute_write(
                 f"DELETE FROM live_messages WHERE delivered_at IS NULL AND consumed_at IS NULL AND disposition_json IS NULL "
                 "AND runtime_custody_json IS NULL AND handoff_json IS NULL "
+                "AND producer_target_json IS NULL AND kind!='control:answer-question' "
                 f"AND session_id IN ({_in(expire_from_wedged)})",
                 tuple(expire_from_wedged),
             )
@@ -442,9 +539,13 @@ class _LiveSessionsMixin(LiveControlsMixin):
         )
         if dead:
             dead_ids = [r["session_id"] for r in dead]
+            from .db_live_session_aliases import preserve_expired_cli_assignments_before_purge
+
+            preserve_expired_cli_assignments_before_purge(self, dead_ids)
             self.execute_write(
                 f"DELETE FROM live_messages WHERE session_id IN ({_in(dead_ids)}) AND disposition_json IS NULL "
-                "AND runtime_custody_json IS NULL AND handoff_json IS NULL",
+                "AND runtime_custody_json IS NULL AND handoff_json IS NULL "
+                "AND producer_target_json IS NULL AND kind!='control:answer-question'",
                 tuple(dead_ids),
             )
             self.execute_write(  # its aliases go with it (live_sessions_drop_orphaned_aliases),
@@ -455,6 +556,15 @@ class _LiveSessionsMixin(LiveControlsMixin):
                 membership=True,
             )
         return demoted
+
+    def active_live_session_and_alias_ids(self) -> set[str]:
+        """Return every session ID currently retained in ``live_sessions`` or its alias table."""
+        rows = self.execute_read(
+            "SELECT session_id AS sid FROM live_sessions "
+            "UNION SELECT alias_session_id AS sid FROM live_session_aliases "
+            "UNION SELECT target_session_id AS sid FROM live_session_aliases"
+        )
+        return {str(row["sid"]) for row in rows if row["sid"]}
 
     def reserve_worktree_ownership(
         self,
@@ -532,28 +642,17 @@ class _LiveSessionsMixin(LiveControlsMixin):
         self, *, worktree_id: str | None = None, session_id: str | None = None
     ) -> int:
         """Release an ACP-ownership reservation -- by worktree, by owning
-        session, or both (#2912). Called when an owned session stops/ends so a
-        live CLI can take the freed worktree without waiting on lease staleness.
+        session, or both (#2912). Transfers to an active handoff replacement
+        if one is still starting for ``session_id``.
         Returns how many reservations were removed."""
-        if worktree_id is not None and session_id is not None:
-            cur = self.execute_write(
-                "DELETE FROM worktree_ownership "
-                "WHERE worktree_id=? AND session_id=?",
-                (worktree_id, session_id),
-            )
-        elif worktree_id is not None:
-            cur = self.execute_write(
-                "DELETE FROM worktree_ownership WHERE worktree_id=?",
-                (worktree_id,),
-            )
-        elif session_id is not None:
-            cur = self.execute_write(
-                "DELETE FROM worktree_ownership WHERE session_id=?",
-                (session_id,),
-            )
-        else:
+        if worktree_id is None and session_id is None:
             return 0
-        return cur.rowcount
+        from .placement_resume import release_or_transfer_worktree_ownership_in_tx
+
+        with self._runtime_transaction(write=True) as conn:
+            return release_or_transfer_worktree_ownership_in_tx(
+                conn, worktree_id=worktree_id, session_id=session_id,
+            )
 
     def get_worktree_ownership(self, worktree_id: str) -> dict[str, Any] | None:
         rows = self.execute_read(
@@ -774,6 +873,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
              association, contract),
             runtime_admission,
         )
+        self.live_inbox_wakeup.notify(session_id)
         return int(cur.lastrowid or 0)
 
     def enqueue_live_message_if_fresh(
@@ -798,47 +898,39 @@ class _LiveSessionsMixin(LiveControlsMixin):
         message_version: int | None = None,
         message_requires: tuple[str, ...] = (),
     ) -> tuple[int | None, str | None]:
-        """Atomically lease-check the target registration and enqueue, or reject.
+        """Atomically persist input or return its original keyed receipt.
 
-        The freshness lease + supersession check + insert are a **single
-        ``INSERT ... SELECT ... WHERE EXISTS``** statement, so the guard and the
-        write are atomic at the SQLite level -- no other writer (a reaper, a
-        take-over invalidation, a register, or a session roll), **even in a
-        second process sharing the database**, can commit between the check and
-        the insert. This is the race-free enforcement #2906 asks for (NF's
-        client-side pre-send check can only approximate it).
+        ``enrolled_inbox`` ordinary input requires a known target and matching
+        target assertions, not a current frontend, heartbeat or receiver.
+        Receiver selection and effect admission remain consumer operations.
 
-        The guard admits the message only when ``session_id`` is a *fresh live*
-        registration that is also the **current** incarnation for its worktree
-        (the row with the greatest ``registered_at`` among fresh live rows --
-        immune to heartbeat timing), and any ``expected_session_id`` matches it.
-        Represented machine/project identities scope that incarnation atomically;
-        incomplete legacy registrations retain the unqualified worktree check.
-
-        Returns ``(message_id, None)`` on success, or ``(None, reason)`` when
-        rejected. ``reason`` is one of ``not_found`` (map to 404), ``stale``,
-        ``superseded:<sid>``, or ``expected_mismatch:<sid>`` (map to 409). The
-        reason is derived from a follow-up read purely to shape the caller's
-        error message; the accept/reject decision itself is the atomic insert.
-        An identical idempotent retry returns the original id with ``None``, or
-        with ``"duplicate"`` when ``report_duplicate`` is set.
-
-        ``enrolled_inbox`` selects retained custody from durable enrollment in
-        that same transaction. A frontend refusal blocks retained targets, not
-        unrelated legacy queues or recovery of an already committed keyed send.
+        Controls and unenrolled legacy admission retain the atomic freshness,
+        worktree-supersession and runtime-association checks. An identical
+        keyed retry recovers its original input before those delivery checks;
+        ``report_duplicate`` distinguishes that recovery from a new insert.
         """
         from .live_message_enqueue import LiveMessageEnqueue, enqueue_fresh
 
         delivery = _validate_live_message_delivery(delivery)
         if not enrolled_inbox:
             _live_message_association(kind, runtime_admission)
-        return enqueue_fresh(cast("Database", self), LiveMessageEnqueue(
+        result = enqueue_fresh(cast("Database", self), LiveMessageEnqueue(
             session_id, sender, body, now, reply_to, kind, delivery,
             expected_session_id, idempotency_key, stale_seconds, report_duplicate, require_idle,
             exact_session, message_version, message_requires,
         ), runtime_admission, enrolled_inbox=enrolled_inbox, inbox_refusal=inbox_refusal)
+        if result[0] is not None and result[1] is None:
+            self.live_inbox_wakeup.notify(session_id)
+            if expected_session_id and expected_session_id != session_id:
+                self.live_inbox_wakeup.notify(expected_session_id)
+            row = self.get_live_session(session_id)
+            if row is not None and row["session_id"] != session_id:
+                self.live_inbox_wakeup.notify(row["session_id"])
+        return result
 
-    def list_pending_live_messages(self, session_id: str) -> list[dict[str, Any]]:
+    def list_pending_live_messages(
+        self, session_id: str, *, exact_native: bool = True, plugin_readiness: bool = True,
+    ) -> list[dict[str, Any]]:
         """Unacknowledged, unconsumed messages, oldest-first (delivery order).
 
         Session controls (``kind`` starting with ``control:``, e.g. a mode
@@ -846,18 +938,12 @@ class _LiveSessionsMixin(LiveControlsMixin):
         so an extension that predates controls never delivers one as a prompt.
         Consumption prevents replay even when the separate SDK ACK is lost.
         """
-        rows = self.execute_read(
-            "SELECT * FROM live_messages "
-            f"WHERE session_id={MESSAGE_TARGET_SQL} AND delivered_at IS NULL AND kind NOT LIKE 'control:%' "
-            "AND disposition_json IS NULL "
-            "AND (exact_session=0 OR NOT EXISTS (SELECT 1 FROM live_session_aliases "
-            "WHERE alias_session_id=live_messages.session_id)) "
-            "AND consumed_at IS NULL AND handoff_json IS NULL "
-            "AND disposition_json IS NULL "
-            "AND runtime_custody_json IS NULL ORDER BY id ASC",
-            (session_id, session_id, session_id),
+        from .legacy_inbox import pending
+
+        return pending(
+            cast("Database", self), session_id,
+            exact_native=exact_native, plugin_readiness=plugin_readiness,
         )
-        return [dict(r) for r in rows]
 
     def ack_live_messages(
         self,
@@ -895,11 +981,19 @@ class _LiveSessionsMixin(LiveControlsMixin):
                 (now, outcome or "applied", session_id, session_id, session_id, QUESTION_CONTROL, *ids),
             )
         else:
+            from .durable_inbox import LEGACY_SUPPORTED_SQL
+
             cur = self.execute_write(
-                f"UPDATE live_messages SET delivered_at=? "
+                "UPDATE live_messages SET delivered_at=?, "
+                "claimed_at=CASE WHEN producer_target_json IS NOT NULL "
+                "THEN COALESCE(claimed_at,?) ELSE claimed_at END "
                 f"WHERE session_id={MESSAGE_TARGET_SQL} AND delivered_at IS NULL AND kind NOT LIKE 'control:%' "
                 "AND handoff_json IS NULL AND runtime_custody_json IS NULL "
+                "AND disposition_json IS NULL "
+                "AND (producer_target_json IS NULL OR claimed_at IS NOT NULL OR NOT EXISTS ("
+                "SELECT 1 FROM bridge_inbox_consumers WHERE session_id=live_messages.session_id)) "
+                f"AND {LEGACY_SUPPORTED_SQL} "
                 f"AND id IN ({placeholders})",
-                (now, session_id, session_id, session_id, *ids),
+                (now, now, session_id, session_id, session_id, *ids),
             )
         return cur.rowcount

@@ -1,6 +1,30 @@
 $ErrorActionPreference = 'Stop'
+function Write-WorktreesEntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    try {
+        . (Join-Path $PSScriptRoot 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-worktrees -Source agent-worktrees-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (Worktrees entry); inspect command-error discovery') }
+        catch {}
+    }
+}
+
+function Exit-WorktreesEntry {
+    param([int]$Code, [string]$Cause = 'runtime-selection-failed')
+    if ($Code -ne 0) { Write-WorktreesEntryError $Code $Cause }
+    exit $Code
+}
+
+trap {
+    Write-WorktreesEntryError $null explicit-error
+    break
+}
+
 $env:PYTHONUTF8 = '1'
 $forwardArgs = @($args)
+$hasPipelineInput = $MyInvocation.ExpectingInput -and $MyInvocation.Line
+$pipelineInput = if ($hasPipelineInput) { @(Get-Variable input -ValueOnly) } else { @() }
 
 $payloadRoot = [Environment]::GetEnvironmentVariable(
     'AGENT_WORKTREES_PAYLOAD_ROOT',
@@ -8,13 +32,13 @@ $payloadRoot = [Environment]::GetEnvironmentVariable(
 )
 if (-not $payloadRoot -or -not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {
     [Console]::Error.WriteLine('[agent-worktrees] owning payload root is unavailable.')
-    exit 126
+    Exit-WorktreesEntry 126 entrypoint-unavailable
 }
 $payloadRoot = (Resolve-Path -LiteralPath $payloadRoot).Path
 $_awUpdateCaller = $PSCommandPath
 $_awUpdatePayload = $true
 . (Join-Path $payloadRoot 'bin\agent-worktrees-update-entry.ps1') @args
-if ($_awUpdateHandled) { exit $LASTEXITCODE }
+if ($_awUpdateHandled) { Exit-WorktreesEntry $LASTEXITCODE bootstrap-failed }
 $passiveObservation = $false
 $readinessEntry = $false
 $skipProject = $false
@@ -211,13 +235,13 @@ if (
     [Console]::Error.WriteLine(
         '[agent-worktrees] installation-context runtime support is unavailable.'
     )
-    exit 126
+    Exit-WorktreesEntry 126 entrypoint-unavailable
 }
 
 $hostExe = (Get-Process -Id $PID).Path
 if (-not $hostExe) {
     [Console]::Error.WriteLine('[agent-worktrees] PowerShell host executable is unavailable.')
-    exit 126
+    Exit-WorktreesEntry 126 entrypoint-unavailable
 }
 
 $runtimeRoot = $legacyRoot
@@ -253,7 +277,7 @@ if ($LASTEXITCODE -ne 0) {
     [Console]::Error.WriteLine(
         '[agent-worktrees] installation context could not be resolved.'
     )
-    exit 126
+    Exit-WorktreesEntry 126
 }
 try {
     $resolution = ($resolutionJson -join "`n") | ConvertFrom-Json
@@ -261,7 +285,7 @@ try {
     [Console]::Error.WriteLine(
         '[agent-worktrees] installation context returned malformed status.'
     )
-    exit 126
+    Exit-WorktreesEntry 126
 }
 $resolutionStatus = [string]$resolution.status
 $resolutionReason = [string]$resolution.reason
@@ -323,6 +347,7 @@ elseif (
         $simplePolicyLegacy = $false
     }
 }
+$script:newFootprint = $false
 if (
     (
         $resolutionStatus -ceq 'ready' -and
@@ -335,7 +360,20 @@ if (
         [Console]::Error.WriteLine(
             '[agent-worktrees] requested installation context is not active.'
         )
-        exit 126
+        Exit-WorktreesEntry 126
+    }
+    $_fpSel = Join-Path $env:USERPROFILE '.copilot-extensions\install-footprint'
+    if ($env:AGENT_RT_FOLLOW -ne '0' -and [IO.File]::Exists($_fpSel)) {
+        try {
+            $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
+            if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
+                $_fpRaw = [IO.File]::ReadAllText($_fpSel)
+                if ($_fpRaw -ceq 'new' -or $_fpRaw -ceq "new`n" -or $_fpRaw -ceq "new`r`n") {
+                    $runtimeRoot = Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
+                    $script:newFootprint = $true
+                }
+            }
+        } catch {}
     }
 }
 elseif (
@@ -350,7 +388,7 @@ elseif (
             "[agent-worktrees] installation context blocks invocation: " +
             "status=$resolutionStatus reason=$resolutionReason."
         )
-        exit 126
+        Exit-WorktreesEntry 126
     }
     $runtimeRoot = [string]$resolution.runtimeRoot
     $context = [string]$resolution.context
@@ -358,7 +396,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-worktrees] active installation context is incomplete.'
         )
-        exit 126
+        Exit-WorktreesEntry 126
     }
 }
 else {
@@ -366,7 +404,7 @@ else {
         "[agent-worktrees] installation context blocks invocation: " +
         "status=$resolutionStatus reason=$resolutionReason."
     )
-    exit 126
+    Exit-WorktreesEntry 126
 }
 
 $validatedNamespaceGeneration = ''
@@ -376,14 +414,14 @@ if ($actualMode -ceq 'namespaced') {
         [Console]::Error.WriteLine(
             '[agent-worktrees] installation context validation was malformed.'
         )
-        exit 126
+        Exit-WorktreesEntry 126
     }
     $validatedNamespaceGeneration = [string]$validatedContext.namespaceGeneration
     if ([string]$validatedContext.generation -cne $installGeneration) {
         [Console]::Error.WriteLine(
             '[agent-worktrees] installation context generation does not match governance.'
         )
-        exit 126
+        Exit-WorktreesEntry 126
     }
 }
 
@@ -425,12 +463,55 @@ function Test-InstallationResolutionCurrent {
 
 function Resolve-AgentWorktreesRuntime {
     $AgentRtPy = $null
+    $AwFenced = $null
     if ($env:COPILOT_EXTENSIONS_BOOT_TRACE) {
         $env:COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN = 'agent-worktrees'
     }
     $env:AGENT_RT_ROOT = $runtimeRoot
     . $runtimeResolver -TraceMode ready
+    # A migration copy-window fence outlasted the resolver's wait; a missing
+    # $AgentRtPy is then not a missing install to provision around.
+    if ($AwFenced) { Exit-WorktreesEntry 75 runtime-selection-failed }
+    if ($AgentRtPy) { return Get-AdmittedRuntimePython $AgentRtPy }
     return $AgentRtPy
+}
+
+function Get-AdmittedRuntimePython([string]$Interpreter) {
+    try {
+        $supportRoot = Join-Path $scriptDir '_bootstrap_python'
+        . (Join-Path $supportRoot 'bootstrap-uv.ps1')
+        $windowsCapture = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+        if ($windowsCapture) {
+            . (Join-Path $supportRoot 'bootstrap-capture.ps1')
+        } else {
+            . (Join-Path $supportRoot 'versioned_runtime_native.ps1')
+        }
+        $admissionBudget = Get-UvRuntimeAdmissionBudget
+        $capture = {
+            param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+            if ($windowsCapture) {
+                return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
+                    -Environment $Environment -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                    -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            }
+            $diagnostic = ''
+            $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+                -InputText '' -ErrorOutput ([ref]$diagnostic) `
+                -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            [pscustomobject]@{
+                ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic
+            }
+        }
+        $selected = Resolve-UvRuntimePython -ExpectedPython $Interpreter -InvokeCaptured $capture
+        if ($selected.Status -cne 'selected') {
+            throw 'Prepared UV prerequisites are unavailable; use explicit installation management.'
+        }
+        return $selected.Python
+    } catch {
+        [Console]::Error.WriteLine("[agent-worktrees] application runtime admission failed: $($_.Exception.Message)")
+        Exit-WorktreesEntry 126 python-unavailable
+    }
 }
 
 function Assert-PluginRuntimePublication {
@@ -464,7 +545,19 @@ function Assert-PluginRuntimePublication {
         "[agent-worktrees] Runtime publication refused: $($probe -join ' ') " +
         'Use explicit installation management to install or repair this runtime.'
     )
-    exit 126
+    Exit-WorktreesEntry 126
+}
+
+function ConvertTo-WorktreesNativeArguments {
+    param([AllowEmptyCollection()][AllowEmptyString()][string[]]$Arguments)
+    $argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
+    if ($PSVersionTable.PSVersion -lt [version]'7.3' -or
+        -not $argumentMode -or $argumentMode -eq 'Legacy') {
+        return ,@($Arguments | ForEach-Object {
+            '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
+        })
+    }
+    return ,$Arguments
 }
 
 function Invoke-AgentWorktreesRuntime([string]$Python) {
@@ -488,8 +581,18 @@ function Invoke-AgentWorktreesRuntime([string]$Python) {
     try {
         if ($readinessEntry) {
             $probeEntry = Join-Path $payloadRoot 'scripts\versioned_runtime_probe.py'
-            & $Python -I -B -X utf8 $probeEntry --plugin agent-worktrees --module agent_worktrees -- @forwardArgs
-            exit $LASTEXITCODE
+            $probeArguments = ConvertTo-WorktreesNativeArguments (@(
+                '-I', '-B', '-X', 'utf8', $probeEntry,
+                '--plugin', 'agent-worktrees', '--module', 'agent_worktrees', '--'
+            ) + $forwardArgs)
+            if ($hasPipelineInput) {
+                $OutputEncoding = [Text.UTF8Encoding]::new($false)
+                $PSNativeCommandUseErrorActionPreference = $false
+                $pipelineInput | & $Python @probeArguments
+            } else {
+                & $Python @probeArguments
+            }
+            Exit-WorktreesEntry $LASTEXITCODE native-command-failed
         }
         $cacheArguments = @('-B')
         $cacheSelector = @'
@@ -515,23 +618,46 @@ print(json.dumps(arguments, ensure_ascii=True))
                 }
             }
         } catch {}
-        $terminalHost = Join-Path $payloadRoot 'bin\terminal-launch.ps1'
-        if (Test-Path -LiteralPath $terminalHost -PathType Leaf) {
-            . $terminalHost
-            Invoke-WorktreeTerminalLaunch -Executable $Python -Arguments (
-                $cacheArguments + @('-m', 'agent_worktrees') + $forwardArgs
-            ) -QueryArguments @('-I', '-B', '-m', 'agent_worktrees', '--version') -Package agent_worktrees
+        $nativeArguments = $cacheArguments + @('-m', 'agent_worktrees') + $forwardArgs
+        $entryArchive = Join-Path $scriptDir 'command-errors.pyz'
+        if (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
+            $nativeArguments = $cacheArguments + @(
+                $entryArchive, 'run', 'agent-worktrees', 'agent-worktrees-runtime',
+                'agent_worktrees', '--'
+            ) + $forwardArgs
         } else {
-            & $Python @cacheArguments -m agent_worktrees @forwardArgs
+            [Console]::Error.WriteLine('[agent-worktrees] command evidence support unavailable; original command continues.')
+        }
+        $nativeArguments = ConvertTo-WorktreesNativeArguments $nativeArguments
+        $terminalHost = Join-Path $payloadRoot 'bin\terminal-launch.ps1'
+        $hasTerminalHost = Test-Path -LiteralPath $terminalHost -PathType Leaf
+        if ($hasPipelineInput -and (-not $env:CE_TERMINAL_LAUNCH -or -not $hasTerminalHost)) {
+            $OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $PSNativeCommandUseErrorActionPreference = $false
+            $pipelineInput | & $Python @nativeArguments
+        } elseif ($hasTerminalHost) {
+            . $terminalHost
+            $terminalArgs = @{}
+            if ($hasPipelineInput) {
+                if (-not (Get-Command Invoke-WorktreeTerminalLaunch).Parameters.ContainsKey('HasObjectInput')) {
+                    [Console]::Error.WriteLine('[agent-worktrees] terminal launch host cannot forward PowerShell input.')
+                    Exit-WorktreesEntry 126 entrypoint-unavailable
+                }
+                $terminalArgs = @{ HasObjectInput = $true; ObjectInput = @($pipelineInput) }
+            }
+            Invoke-WorktreeTerminalLaunch -Executable $Python -Arguments $nativeArguments `
+                -QueryArguments @('-I', '-B', '-m', 'agent_worktrees', '--version') -Package agent_worktrees @terminalArgs
+        } else {
+            & $Python @nativeArguments
         }
     } finally {
         $ErrorActionPreference = $previousEap
     }
-    exit $LASTEXITCODE
+    Exit-WorktreesEntry $LASTEXITCODE native-command-failed
 }
 
 $python = Resolve-AgentWorktreesRuntime
-if (-not $python -and -not $env:AGENT_WORKTREES_NO_SELFPROVISION -and -not $passiveObservation -and -not $_awUpdateDiagnostic) {
+if (-not $python -and -not $script:newFootprint -and -not $env:AGENT_WORKTREES_NO_SELFPROVISION -and -not $passiveObservation -and -not $_awUpdateDiagnostic) {
     Assert-PluginRuntimePublication
 }
 # Commit to self-provisioning (and, in doing so, permit the boot-trace
@@ -541,7 +667,7 @@ if (-not $python -and -not $env:AGENT_WORKTREES_NO_SELFPROVISION -and -not $pass
 # strictly before `provision-start`'s own `New-Item`, are captured on a
 # genuine first-ever launch instead of silently dropped (Copilot review
 # follow-up, PR #3310).
-$script:willProvision = (-not $python) -and (-not $env:AGENT_WORKTREES_NO_SELFPROVISION) -and (-not $passiveObservation) -and (-not $_awUpdateDiagnostic)
+$script:willProvision = (-not $python) -and (-not $script:newFootprint) -and (-not $env:AGENT_WORKTREES_NO_SELFPROVISION) -and (-not $passiveObservation) -and (-not $_awUpdateDiagnostic)
 Write-BootTrace 'resolver-loaded'
 # Log the outer dispatcher template's own 'shim-start' phase here, now
 # that $runtimeRoot reflects whichever root (legacy or an active
@@ -559,18 +685,22 @@ if ($python) {
 }
 if ($_awUpdateDiagnostic) {
     [Console]::Error.WriteLine('[agent-worktrees] selected update operation requires a provisioned runtime; use ordinary update to repair it.')
-    exit 127
+    Exit-WorktreesEntry 127
 }
 if ($passiveObservation) {
     [Console]::Error.WriteLine('[agent-worktrees] observation reads require an existing runtime; self-provisioning is disabled.')
-    exit 1
+    Exit-WorktreesEntry 1
 }
 if ($env:AGENT_WORKTREES_NO_SELFPROVISION) {
     [Console]::Error.WriteLine(
         '[agent-worktrees] runtime not provisioned ' +
         '(AGENT_WORKTREES_NO_SELFPROVISION set).'
     )
-    exit 1
+    Exit-WorktreesEntry 1
+}
+if ($script:newFootprint) {
+    [Console]::Error.WriteLine('[agent-worktrees] application-footprint runtime is not provisioned; run worktree-manager update to install or repair it.')
+    Exit-WorktreesEntry 127
 }
 
 [Console]::Error.WriteLine(
@@ -649,7 +779,7 @@ while ($true) {
             [Console]::Error.WriteLine(
                 '[agent-worktrees] installation governance changed while waiting; retry.'
             )
-            exit 126
+            Exit-WorktreesEntry 126
         }
         $python = Resolve-AgentWorktreesRuntime
         if ($python) {
@@ -673,18 +803,18 @@ while ($true) {
                     '[agent-worktrees] deactivation-pending installation cannot ' +
                     'provision a new runtime.'
                 )
-                exit 126
+                Exit-WorktreesEntry 126
             }
             $env:COPILOT_EXTENSIONS_CONTEXT = $context
             $provisionStatus = Invoke-FirstUseInstaller -Path $installer -InstallerArgs @(
                 'install', '-InstallDir', $runtimeRoot
             )
             $retry = $provisionStatus -eq 75 -and $script:worktreesDriverBusy
-            if (-not $retry -and $provisionStatus -ne 0) { exit $provisionStatus }
+            if (-not $retry -and $provisionStatus -ne 0) { Exit-WorktreesEntry $provisionStatus bootstrap-failed }
         } else {
             $stampStatus = Invoke-FirstUseInstaller -Path $installer -InstallerArgs @('stamp')
             $retry = $stampStatus -eq 75 -and $script:worktreesDriverBusy
-            if (-not $retry -and $stampStatus -ne 0) { exit $stampStatus }
+            if (-not $retry -and $stampStatus -ne 0) { Exit-WorktreesEntry $stampStatus bootstrap-failed }
             if (-not $retry) {
                 $snapshot = ''
                 try {
@@ -705,16 +835,16 @@ while ($true) {
                         "[agent-worktrees] stamped snapshot installer not found: " +
                         $snapshotInstaller
                     )
-                    exit 127
+                    Exit-WorktreesEntry 127
                 }
                 $env:AGENT_WORKTREES_FIRST_USE_EXPECTED_SNAPSHOT = $snapshot
                 $provisionStatus = Invoke-FirstUseInstaller -Path $snapshotInstaller -InstallerArgs @('provision')
                 if ($provisionStatus -eq 75 -and $script:worktreesDriverReselect) {
                     [Console]::Error.WriteLine('[agent-worktrees] selected snapshot changed during first use; retry.')
-                    exit 126
+                    Exit-WorktreesEntry 126
                 }
                 $retry = $provisionStatus -eq 75 -and $script:worktreesDriverBusy
-                if (-not $retry -and $provisionStatus -ne 0) { exit $provisionStatus }
+                if (-not $retry -and $provisionStatus -ne 0) { Exit-WorktreesEntry $provisionStatus bootstrap-failed }
             }
         }
         if (-not $retry) {
@@ -724,7 +854,7 @@ while ($true) {
                 [Console]::Error.WriteLine(
                     '[agent-worktrees] installation governance changed during provisioning.'
                 )
-                exit 126
+                Exit-WorktreesEntry 126
             }
             $python = Resolve-AgentWorktreesRuntime
             Write-BootTrace 'resolver-loaded'
@@ -747,11 +877,11 @@ while ($true) {
     }
     if ([DateTime]::UtcNow -ge $retryDeadline) {
         [Console]::Error.WriteLine('[agent-worktrees] update driver remained busy; retry after the active update finishes.')
-        exit 75
+        Exit-WorktreesEntry 75
     }
     Start-Sleep -Milliseconds 200
 }
 [Console]::Error.WriteLine(
     '[agent-worktrees] provisioning completed without a resolvable runtime.'
 )
-exit 1
+Exit-WorktreesEntry 1

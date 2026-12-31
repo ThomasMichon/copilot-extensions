@@ -4,6 +4,11 @@
 agent-worktrees <subcommand> [options]
 ```
 
+If stdout fails, the byte count describes output delivery, not the operation's
+outcome. Retry a read-only command in a fresh terminal. For a command that
+may have changed state, inspect or reconcile its original result or receipt
+before retrying, even if no output bytes arrived.
+
 ## Legacy management launchers
 
 Legacy global management launchers select external Python bytecode through the
@@ -40,11 +45,24 @@ explains missing or last-known facts; it does not confirm liveness or identify a
 specific worktree as the cause of project-wide cleanup. Consumers of older
 responses without this metadata must still require explicit fact confirmation.
 Forced and ordinary work are separated by the resident's coalescing boundary,
-including callers that use the legacy shared request key. Authoritative native
-liveness requires a successful, well-formed mux listing or a confirmed native
-presence/absence probe; failed or malformed evidence cannot confirm inactivity.
-Ordinary display helpers retain
-their existing best-effort fallback.
+including callers that use the legacy shared request key. Worktree ACTIVE means
+a live Copilot PID lock whose recorded session CWD is the checkout or a
+descendant, with platform-appropriate path normalization. macOS identifies
+the locked process through a bounded native per-PID argument query, not Linux
+`/proc` or a child process. Unavailable identity remains unknown. Mux occupancy is a
+separate fact: the selected `psmux` or `tmux` session listing is matched by exact
+session name. An unrelated mux server process does not invalidate that listing.
+Failed or malformed listing evidence remains unknown, not confirmed absence.
+When registered Copilot ownership cannot be observed, rows publish
+`session_lock_live: null` with `session_lock_observation_unavailable: true`,
+not a confirmed negative. Known-positive sessions remain visible. Pickers do
+not revive older activity hints, and Sync refuses unknown ownership before
+advancing a checkout.
+A mux-only worktree is not ACTIVE and may be logically finalized. Physical
+removal still checks mux/process occupancy and retained data independently.
+`finalize --retain-checkout` does not require mux absence; its source and
+obligation checks still apply. Ordinary display helpers retain their existing
+best-effort fallback.
 Overlapping request and background refreshes use per-worktree publication
 generations: an older computation may finish its own response, but cannot
 replace a newer generation's cached or durable facts or renew their age.
@@ -139,16 +157,23 @@ See [one-shot scope, exact command inputs and partial-result semantics](pr-sweep
 ## Fleet worktree inventory
 
 `[--project <project>] fleet [--json] [--timeout N] [--tracking-status S]
-[--all]` reads one project's worktrees on every Copilot-enabled, SSH-ready
-machine × environment in `machines.yaml`. It starts exactly one
-`list --json --passive` per target: the current environment runs this runtime
-locally, and each remote one runs
+[--all] [--refresh|--live]` reads one project's worktrees on every
+Copilot-enabled, SSH-ready machine × environment in `machines.yaml`. Unless
+`--refresh`/`--live` or `--all` is passed, it first checks the local resident
+`status-monitor`'s `FleetMirrorStore` (`fleet-mirror-read`) passively and
+serves remote peers whose `conn_state` is `"live"` directly from the local
+mirror without SSH (including Windows `pwsh` peers keyed as
+`<machine>:<env>`), preserving `conn_state`, `observed_at`, `availability`,
+and `reporting_context` provenance. The local environment and any remaining
+remote targets are probed concurrently with bounded parallelism, running
+exactly one `list --json --passive` per probed target: the current environment
+runs this runtime locally, and each remote one runs
 `agent-worktrees --project <project> list --json --passive` over
 `ssh -o BatchMode=yes`, so a host needs the owner command but no `<project>`
 binstub.
 
 `--json` prints `{"version": 1, "hosts": [{"machine", "env", "reachable",
-"worktrees", "projection"?, "availability"?, "reporting_context"?,
+"worktrees", "projection"?, "availability"?, "mirror"?, "reporting_context"?,
 "reporting_context_error"?, "error"?}]}`.
 Host-level `machine` / `env` identify the configured source route. An optional
 version-1 `reporting_context` supplies the serving host's current descriptive
@@ -164,6 +189,20 @@ hostname for remote rows. Other fields remain the host's `list --json` record:
   liveness signals: they can include idle rows and dead or retained sessions.
 - Keep each row's `live_rest`, `fact_provenance`, and `observed_at` so a busy,
   live-idle, or awaiting-operator worktree stays distinguishable.
+- Turn evidence is separate from Worktrees lifecycle and process presence.
+  When `turn_state_source` is `registry`, JSON rows carry the exact Bridge
+  registration's `turn_state` (`running` or `idle`), `liveness`, and numeric
+  Unix-second `last_activity_at`, `registered_at`, and `updated_at` verbatim.
+  `running` is not translated to `busy`; it is not an independent observation
+  of model activity. Other supported sources (`registration`, `managed`, or
+  `mux`) retain their existing state and ISO 8601 activity formats.
+  `undelivered_inbox_depth` is a nonnegative integer when observed.
+  `null` means unknown; `0` is an observed empty inbox. The fleet makes one
+  bounded, best-effort Bridge read, matches the exact Worktrees head by
+  project, execution machine, worktree, and native session, and does not
+  start Bridge. Unavailable hosts, advisory rosters and ambiguous matches
+  do not acquire a turn state from liveness or from another session. An
+  explicitly unavailable machine identity cannot join via a hostname fallback.
 
 Coverage is explicit, never inferred:
 
@@ -227,6 +266,16 @@ write, through the guarded original-byte backup and replacement owner. Targeted
 legacy record. Legacy repaired mappings may be reformatted while preserving
 alias-referenced values; the exact original bytes remain in the private backup.
 See [scoped repair and byte/data preservation](../skills/repairing-worktrees/SKILL.md).
+
+## Orphaned-owner repair
+
+`doctor --repair-orphaned-owner <exact-id> [--fix] [--json]`, scoped with
+`-p <project>`, proves that a child's local owner worktree is permanently gone:
+no record, lock or checkout remains, no branch or Git registration exists, and
+there is no live session evidence. Report mode changes nothing. `--fix`
+removes only the child's `owner_ref` under its record lock and writes a
+private backup and audit file. Afterwards, plain `finalize` applies. See
+[permanently gone parent](retired-owner-finalization.md#permanently-gone-parent).
 
 ## Disposable producer ownership
 
@@ -366,7 +415,7 @@ launches replace the exact-session snapshot. A HOME-cwd resume that recovers
 its project during registration refreshes the identity from that project's
 registry before final guidance is read. Native context rollover reads
 the same file through the existing session-guidance pointer. No machine
-inventory or machine-specific value is checked into instruction projections.
+inventory or machine-specific value is checked into plugin rules.
 An absent, empty or unrelated-only map does not make local identity unresolved:
 the existing OS/substrate context supplies the physical and execution names.
 Only the effective explicit configuration binding can customize that selection;
@@ -559,6 +608,11 @@ worktrees and never creates or selects a writable pair.
 
 ## Knowledge plugin composition
 
+For an existing harness with a missing knowledge companion or pair link, use
+[`knowledge repair-pair`](worktree-lifecycle.md#recover-an-existing-harnesss-missing-companion).
+It inspects first and requires the inspected creation nonce for application,
+without requiring a retained New prompt.
+
 A stateless harness paired with a private knowledge worktree can compose the
 operator's plugin settings into the harness worktree before Copilot discovery:
 
@@ -578,6 +632,14 @@ declarations and enabled plugins. Committed harness settings remain the generic
 base; already-provided base entries are not duplicated, and unmanaged local
 settings are preserved. Exact managed values are recorded in the local file so
 re-pointing can retire stale entries without deleting operator edits.
+
+When a knowledge marketplace points to the harness checkout's GitHub origin,
+composition can use a committed directory marketplace instead of registering
+the remote. The local catalog must be inside the checkout and uniquely match
+the remote marketplace name, using `manifestName` if set. A remote `ref` or
+`sha` prevents substitution. A remote `path` must match the local directory.
+Composition keeps operator settings and tool ownership in effect and only
+enables plugins that the local catalog lists unambiguously.
 
 The command is also the launcher's idempotent safety preflight. A stale,
 missing, unbound, or binding-mismatched **tracked harness pair** retires only
@@ -620,6 +682,36 @@ This collapses the manual `git worktree add -> edit -> squash -> rebase ->
 push -> remove` ritual into the same lifecycle commands, driven from your
 existing (e.g. `my-control-harness`) session.
 
+## Scripted orchestration (`job` and `space` NDJSON pipelines)
+
+`agent-worktrees job` wraps outer orchestration scripts around the shared
+SQLite-WAL `JobLedger` (`libs/cli-core`), propagating `CE_JOB_ID` and
+`CE_PARENT_CLAIM_REF` so emergent child worktrees, pull requests, and tasks are
+automatically recorded:
+
+```bash
+agent-worktrees job run --name sweep --idempotency-key daily-1 -- python sweep.py
+agent-worktrees job status [JOB_ID] --format jsonl
+agent-worktrees job artifacts [JOB_ID] --kind worktree --format jsonl
+agent-worktrees job collect <JOB_ID> --json
+```
+
+`agent-worktrees space` provides composable `[DATA]` and `[PROC]` NDJSON
+pipelines for fleet/worktree sweeps without per-item subprocess loops or
+interactive TUI launches:
+
+```bash
+agent-worktrees space list --format jsonl \
+  | agent-worktrees space at-rest --stdin --format jsonl \
+  | agent-worktrees space finalize-batch --stdin --dry-run
+agent-worktrees space join-prs --stdin --format jsonl < open_prs.jsonl
+```
+
+Both `job` and `space` are gated by KillSwitch GUID
+`c3a9f418-7d2e-4b65-8e13-6a9c0f5b2d81` (`killswitches.yaml` / `CE_KILLSWITCH`)
+for instant `<1s` runtime revert.
+
+
 > **Choosing between headless, reference-only, or agent-exposed registration:**
 > see [Cross-Repo Setup](cross-repo-project-setup.md) for a decision table
 > keyed on what you're actually trying to do with the adopted repo (inspect
@@ -648,6 +740,64 @@ until it has commits or a live session. The equivalent top-level verbs
 (`create`, `list`, `status`, `push-changes`, `finalize`, `cleanup`)
 continue to work unchanged.
 
+## Claims commands and worktree selectors
+
+The executing runtime's `claims --help` advertises
+`agent-worktrees.claims-cli/v1` and `explicit-worktree-selector-v1` when it
+supports the explicit selector interface:
+
+```text
+claims show --worktree-id <id> --json
+claims transitive --worktree-id <id> --json
+claims retained --worktree-id <id> --json
+claims release <claim-ref> --worktree-id <owner-id> --json
+claims reconcile-at-rest --worktree-id <first-id> --worktree-id <second-id>
+claims cleanup --worktree-id <source-id> --claim-ref <claim-ref>
+```
+
+`claims` and `claims show` without an ID inspect the current worktree. `show`
+is an operation, never an implicit worktree name; inspect a worktree named
+`show` with `--worktree-id show`. Unknown operation tokens produce syntax
+guidance rather than a lookup for a fictitious worktree.
+
+Worktree selectors accept one ID except for `reconcile-at-rest` and `cleanup`,
+where the flag can be repeated. Cleanup's worktree filter matches
+`source_worktree`, while `--claim-ref` matches the resource `ref`; supplying
+both narrows to entries matching both filters. Preview/apply, custody,
+incarnation and cleanup-safety gates are unchanged. A selector an operation
+cannot enforce, or conflicting selector sources, returns exit 2 before effects.
+
+The full ledger's `.outbound` array contains resources owned by the selected
+worktree; `.inbound` contains best-effort Dispatch task metadata. `.owner_ref`
+is its creator relation inside that same ledger, not the complete inventory.
+Preserve the arrays when projecting metadata. `claims owner <kind> <ref>` is
+the separate reverse resource-owner query.
+
+### Provider-first compatibility and rollback
+
+This receiver expansion retains deprecated positional selectors and the old
+`--worktree` owner option for independently deployed callers. New examples and
+callers use `--worktree-id`; legacy calls warn on stderr without contaminating
+JSON stdout. The bare full-ledger compatibility form accepts only an existing
+exact worktree record, so a misspelled operation is not mistaken for a missing
+worktree. An unavailable legacy bare selector returns exit 2 with migration
+guidance; an explicit but missing `--worktree-id` retains the ordinary
+worktree-not-found outcome.
+
+Discover support from the **selected runtime's** help, not a newer installed
+payload or package-version equality. A supported older runtime uses the
+equivalent legacy read (`claims <id>`, or bare `claims` for the current
+worktree); it does not support `claims show` or the new selector flag.
+Do not probe an effectful new invocation and replay an older form after an
+uncertain failure.
+
+Existing independently deployed Picker and Codespaces clients keep their
+legacy baseline during this provider-first window. Positional compatibility
+can be removed only in a separately announced contract revision after those
+consumers migrate to capability-qualified explicit calls and their supported
+provider-rollback window closes. This release neither retires those callers
+nor assumes a simultaneous fleet upgrade.
+
 ## Session Lifecycle
 
 > The end-to-end narrative — states, the two landing paths, held/follow-up and
@@ -658,17 +808,18 @@ continue to work unchanged.
 | Subcommand | Description |
 |------------|-------------|
 | `resolve` | Interactive picker -- select or create a worktree, emit JSON launch plan. `--new` creates + launches a **muxed interactive** session (refused without a TTY). `--codename <name>` selects an existing worktree by its assigned public-safe codename, as an alternative to `--worktree-id` (effort `pr-attribution-codenames`); resolved locally first, then via a cross-machine SSH scan (Phase 3) -- a match on a different machine fails closed (reports the machine, does not attempt a remote launch) |
-| `create` | Create a worktree **programmatically** -- no launch, no mux; prints id + path (add `--json`). The path for agents and daemons. Assigns the new worktree a random, public-safe **codename** (`codename.wordlist_path` configures a repo-declared vocabulary; falls back to a built-in neutral one) -- surfaced in the JSON output and usable later as an alternate lookup key via `list`/`resolve --codename` |
+| `create` | Create a worktree **programmatically** -- no launch, no mux; prints id + path (add `--json`). The path for agents and daemons. Assigns the new worktree a random, public-safe **codename** (`codename.wordlist_path` configures a repo-declared vocabulary; falls back to a built-in neutral one) -- surfaced in the JSON output and usable later as an alternate lookup key via `list`/`resolve --codename`. Supports repeatable `--sparse-path <relpath>` and `--sparse-mode cone\|no-cone` (materializing via `git worktree add --no-checkout` + `git sparse-checkout set`), and automatically inherits sparsity when branching off a sparse anchor |
 | `move` | Pure inactive-checkout inspection by default; `--check-live` explicitly enters bounded live admission and owner locks without copying or journaling, `--apply` transfers and rebinds a qualified checkout, `--abort` cancels before publication. Discover the selected runtime and additive live-admission capability with `get checkout-relocation` first. Live queries can refresh mux activity; apply always rechecks. See [scope, effects and original-operation recovery](checkout-relocation.md); not general inactive-session/WIP migration or finalization. |
 | `push-changes` | Push worktree changes to remote default branch (squash, rebase, push). Aborts if the pre-squash fails (`--allow-unsquashed` to opt into individual commits) |
 | `finalize` | Validate the branch's content is on upstream; for a merged PR with a missing cached head SHA, use a fresh provider-observed head only after the provider confirms the merge, and keep refusing when its boundary remains unverifiable; prune the worktree/branch only when idle (deferred while a session is live). The creating agent owns child cleanup; `--abandon` is refused without an operator-directed `--handoff-to <recipient-or-flow>`, recorded on each re-homed obligation |
 | `mark-complete` | Manual recovery -- set tracking status flag only (hidden from help) |
 | `get finalize-recovery` | Selected executable's additive finalization-recovery contract. Explicit [retired-parent recovery](retired-owner-finalization.md) preserves ordinary mutation refusal and independent finalization/removal gates. |
 | `get finalize-retention` | Selected executable's `agent-worktrees.finalize-retention` version 1 contract. `finalize --retain-checkout` keeps the checkout and branch after all normal completion checks; physical cleanup remains separate. Older runtimes without support must not be retried with removing finalization. |
-| `claims retained [worktree-id]` | Bounded read-only known descendant view, including settled child edges across local projects. Without an ID, CWD must already resolve to a tracked record; an untracked linked checkout is not adopted. `--json` returns `agent-worktrees.retained-worktrees` version 1: nodes, edges, explicit unresolved observations and `removal_authorized: false`. Defaults: `--max-depth 8`, `--max-nodes 256`, at most 4096 claims observed. Limits, cycles, unavailable/remote or other-environment records remain incomplete, not evidence of no retained allocations. No remote provider queries, mutations or arbitrary-directory scans. Each owner's normal cleanup must revalidate a separately authorized target. |
-| `claims` | The worktree's **resource-obligation ledger** (accountability for what it allocated; effort `resource-obligation-settlement`). `claims [id]` shows the ledger; `claims owner <kind> <ref> [--json] [--all-states]` searches every registered project on this machine for the worktree(s) holding that outbound claim (held claims only by default); `claims add <kind> <ref> [--owner-ref <m/p/w>]` journals an outbound claim; `claims annotate <ref> --note <text>` attaches/updates a note on an already-existing claim (e.g. one an underlying tool auto-created) without release + re-add; `claims settle <ref> [--released]` marks it at-rest/released; `claims add derived <path> --creator <tool>` creates a derived output directory with a `.derived-claim.json` marker (worktree id + nonce) and opens a `derived` claim on it, refusing any path that already exists without a matching marker; `claims settle <path> --reclaim [--dry-run]` deletes exactly that one derived directory -- only when its marker/nonce match the ledger, it is inside this worktree's checkout, holds no Git-tracked files, contains no symlink/junction/reparse point and no live process uses it -- and then settles the claim (any failed check refuses and leaves the claim open; finalize and `claims sweep` never delete derived directories); `claims release <ref> [--remove]` retires one (for a derived claim the directory is kept); `claims handoff offer ...` offers exact held claims to another worktree, and `claims handoff accept <bundle-id>` atomically transfers them -- same-machine in-process, cross-machine by SSHing to the source machine's own project binstub for the source-side settle while the accepting machine commits the consumer-side ledger locally, fenced by the shared claim-handoff lease; `claims sweep [--apply]` runs the never-wedge reclaim (flip a provably-gone+safe `active` claim → `abandoned`; dry-run default); `claims reconcile-at-rest [<worktree-id> ...] [--apply]` is the dedicated legacy/GC close-out reconciliation command (`worktree-finality-and-obligations` design.md): releases lingering **at-rest-only** claims on existing records that predate/bypassed finalize's own automatic release-under-freeze, never an `active` one; no selector means every tracked record; dry-run by default; `claims orphans` lists the durable orphanage (obligations re-homed by a `finalize --abandon`); `claims cleanup [<ref-or-source-worktree> ...] [--apply]` is the acting consumer that reclaims matching orphaned resources (delete the CodeSpace, finalize the cross-repo worktree, release a PR only when its reference matches the configured provider and authority and the live provider confirms it merged) and drops settled entries. No selector means the entire orphanage. Same-machine, best-effort, dry-run by default; `claims transitive [worktree_id]` lists every unsettled obligation anywhere in a worktree's whole subtree (itself + every worktree it created, transitively) -- a diagnostic convenience, never a substitute for the per-hop finalize gate; `claims history <ref>` prints the durable, ordered claim/release/settle/reassigned event history recorded for a claimed resource -- **today `pr`-kind only**, fed from the explicit claim-lifecycle write paths, `worktree run`'s own PR-claim persistence (both its live pending-ref settle site and its tested helper), an explicit claim-handoff bundle accept's transfer, plus a context-handoff cutover's implicit agent-bridge-style session reassignment (not yet an agent-dispatch task redrive -- an empty result is NOT proof nothing happened), locally plus, with `--remote`, merged with any mirrored remote events (`refs/agent-worktrees/claim-history/v1`, same shared store as the lease refs) -- an unreadable remote store warns on stderr rather than silently showing local-only history as complete |
+| `claims retained [--worktree-id ID]` | Bounded read-only known descendant view, including settled child edges across local projects. Without an ID, CWD must already resolve to a tracked record; an untracked linked checkout is not adopted. `--json` returns `agent-worktrees.retained-worktrees` version 1: nodes, edges, explicit unresolved observations and `removal_authorized: false`. Defaults: `--max-depth 8`, `--max-nodes 256`, at most 4096 claims observed. Limits, cycles, unavailable/remote or other-environment records remain incomplete, not evidence of no retained allocations. No remote provider queries, mutations or arbitrary-directory scans. Each owner's normal cleanup must revalidate a separately authorized target. |
+| `claims` | The worktree's **resource-obligation ledger** (accountability for what it allocated; effort `resource-obligation-settlement`). `claims show [--worktree-id ID]` shows the full ledger; `claims owner <kind> <ref> [--json] [--all-states]` searches every registered project on this machine for the worktree(s) holding that outbound claim (held claims only by default); `claims add <kind> <ref> [--owner-ref <m/p/w>]` journals an outbound claim; `claims annotate <ref> --note <text>` attaches/updates a note on an already-existing claim (e.g. one an underlying tool auto-created) without release + re-add; `claims settle <ref> [--released]` marks it at-rest/released; `claims add derived <path> --creator <tool>` creates a derived output directory with a `.derived-claim.json` marker (worktree id + nonce) and opens a `derived` claim on it, refusing any path that already exists without a matching marker; `claims settle <path> --reclaim [--dry-run]` deletes exactly that one derived directory -- only when its marker/nonce match the ledger, it is inside this worktree's checkout, holds no Git-tracked files, contains no symlink/junction/reparse point and no live process uses it -- and then settles the claim (any failed check refuses and leaves the claim open; finalize and `claims sweep` never delete derived directories); `claims release <ref> [--remove]` retires one (for a derived claim the directory is kept); `claims handoff offer ...` offers exact held claims to another worktree, and `claims handoff accept <bundle-id>` atomically transfers them -- same-machine in-process, cross-machine by SSHing to the source machine's own project binstub for the source-side settle while the accepting machine commits the consumer-side ledger locally, fenced by the shared claim-handoff lease; `claims recover-custody <child-ref>` [recovers a retained child](#recover-ownership-of-a-retained-child-checkout) from a finalized parent; `claims sweep [--apply]` runs the never-wedge reclaim (flip a provably-gone+safe `active` claim → `abandoned`; dry-run default); `claims reconcile-at-rest [--worktree-id ID ...] [--apply]` is the dedicated legacy/GC close-out reconciliation command (`worktree-finality-and-obligations` design.md): releases lingering **at-rest-only** claims on existing records that predate/bypassed finalize's own automatic release-under-freeze, never an `active` one; no selector means every tracked record; dry-run by default; `claims orphans` lists the durable orphanage (obligations re-homed by a `finalize --abandon`); `claims cleanup [--worktree-id ID ...] [--claim-ref REF ...] [--apply]` is the acting consumer that reclaims matching orphaned resources (delete the CodeSpace, finalize the cross-repo worktree, release a PR only when its reference matches the configured provider and authority and the live provider confirms it merged) and drops settled entries. No selector means the entire orphanage. Same-machine, best-effort, dry-run by default; `claims transitive [--worktree-id ID]` lists every unsettled obligation anywhere in a worktree's whole subtree (itself + every worktree it created, transitively) -- a diagnostic convenience, never a substitute for the per-hop finalize gate; `claims history <ref>` prints the durable, ordered claim/release/settle/reassigned event history recorded for a claimed resource -- **today `pr`-kind only**, fed from the explicit claim-lifecycle write paths, `worktree run`'s own PR-claim persistence (both its live pending-ref settle site and its tested helper), an explicit claim-handoff bundle accept's transfer, plus a context-handoff cutover's implicit agent-bridge-style session reassignment (not yet an agent-dispatch task redrive -- an empty result is NOT proof nothing happened), locally plus, with `--remote`, merged with any mirrored remote events (`refs/agent-worktrees/claim-history/v1`, same shared store as the lease refs) -- an unreadable remote store warns on stderr rather than silently showing local-only history as complete |
 | `follow-ups` | The worktree's **itemized follow-up ledger** (worktree-finality-and-obligations effort; replaces the boolean-only `follow_up` flag). `follow-ups [id]` lists items + the effective open count; `follow-ups add <summary> [--ref <kind>:<value>]...` journals a new open item (`--ref` is repeatable; kinds: `resource-claim`\|`dispatch-task`\|`issue`\|`pull-request`\|`file`\|`effort`\|`other`) and reopens a `finalized` owner; `follow-ups resolve <id> [--result-ref <ref>]` marks one done; `follow-ups dismiss <id> --reason <text>` marks one explicitly not requiring action. The reserved id `legacy` explicitly settles the old boolean flag: resolve requires `--result-ref`; dismiss requires `--reason`. See [legacy settlement](#legacy-follow-up-settlement) below. An open (or `pending-transfer`) item counts as an open obligation the same way `status --follow-up` did, and blocks `cleanup`/`gc` the same way a held claim does. Transfer (`offer`/`accept`/`decline`) is not yet implemented |
-| `cleanup` | List and remove orphaned or finalized worktrees. Open/unconfirmed PRs and held outbound obligations block removal and archival, including `--force` and missing checkouts; see [cleanup safety details](../skills/worktree/references/cleanup-details.md). |
+| `cleanup` | List and remove orphaned or finalized worktrees. Paired checkouts require `--worktree-id <harness-id> --paired`: both finalized members must pass the same lock-held cleanup operation with confirmed execution inactivity; `--force` is refused for this mode. Open/unconfirmed PRs and held outbound obligations block removal and archival, including `--force` and missing checkouts; see [cleanup safety details](../skills/worktree/references/cleanup-details.md). Before invoking unpaired, no-ID `cleanup --json`, probe the selected executable with `cleanup --capabilities` (`agent-worktrees.cleanup-preview-capabilities/v1`, `read_only_json_preview: true`); older runtimes reject `--capabilities` at argument parsing without running `git fetch` or writing sidecars (unlike running `cleanup --json` directly on an older runtime). When supported, unpaired no-ID `cleanup --json` emits a strictly read-only preview report (`agent-worktrees.cleanup-preview/v1`, skipping `git fetch`, sidecar persistence, and optional Git index locks) that separates `eligible` preview candidates, `held_or_unknown` reasons, `preserved` non-eligible content, and `disk_space` (refusing `--clean`, `--reconcile-prs`, and `--force`). |
+| `dehydrate` / `rehydrate` / `hydration` | Reversible checkout storage (manual by default; automatic post-exit dehydration is opt-in). `dehydrate <id> [--plan]` removes a clean managed checkout (no `--force`) after writing `<checkout-parent>/.dehydrated/<id>.json`, keeping branch, record and agency; `rehydrate <id>` recreates it from the unchanged branch tip; `hydration --reconcile <id>` / `--recover [--apply]` / `--release-recovery-hold <id>` settle interrupted operations and lost tracking; `hydration --run-pending` runs one bounded opt-in automatic pass. `--json` and `--capabilities` on each. See [checkout dehydration](checkout-hydration.md) |
 | `gc` | Garbage-collect this project's worktrees on this machine: **claim-history mirror sync** (opt-in, `--mirror-claim-history` -- pushes not-yet-mirrored `claim_history` events to the shared store; runs FIRST, before any step below can delete the tracking records a legacy event's eligibility depends on) + tracked reap (cleanup verdict) + **managed system/bridge leak sweep** (`--no-managed` to skip) + orphan-directory sweep + **orphaned launcher-shell reap** (`--no-reap-shells` to skip) + `git worktree prune` + optional **lease-ref squash** (`--lease-gc`). `--dry-run` lists without removing; `--json` reports the managed + orphan + shell + lease + claim-history-mirror sweeps. Also runs automatically on the no-daemon cadence (picker launch + session end) |
 | `reap-sessions` | Reap leaked `wt-<id>` tmux/psmux sessions whose worktree is finalized/gone/untracked **and** idle past the grace window (spares attached/active/busy) |
 | `reap-shells` | Reap **orphaned launcher shells** -- pwsh/python `-m agent_worktrees` scaffolding stranded by a force-closed terminal (parent exited, nothing running under them). Engineered to fail safe: **positive launcher-signature** matching only (a blank-command-line service can never match), session-0/service/ACP vetoes, a live-descendant spare (Copilot, Node, mux clients, and SSH/WSL transports, including through Manager intermediaries), self-preservation, and an idle gate. A remote session need not have a local Copilot or mux process to protect its transport's launcher ancestry. **Reports candidates by default; `--yes` terminates.** Reclaims the scaffolding only -- Copilot itself is handled by `reclaim`, mux sessions by `reap-sessions` |
@@ -677,7 +828,7 @@ continue to work unchanged.
 | `backfill-sessions` | Explicitly scan legacy session state to populate empty registries and titles, derive legacy controller relations from authoritative creation fields, and inspect a bounded number of exact session projections (`--projection-budget N`). Local missing/stale projections are repaired; restored, foreign, ambiguous, colliding, and newer state remains report-only |
 | `doctor` | Diagnose machine-wide Picker pivot hygiene plus this project's `config.d` and worktree/session **record + session-state** health: corrupt tracking records, empty session registries + missing titles, legacy controller metadata, bounded exact-ID projection drift (`--projection-budget N`), stale `active`+`completed_at` status, orphaned 0-user-message session shells (`--gc-sessions`, destructive), and cwd/path misalignment. `--fix` repairs local authoritative/controller/projection state but keeps restored, foreign, ambiguous, colliding, and newer state report-only. The legacy `--repair-machine-record <exact-id> --from-machine <old-label> [--to-machine <key>]` scope is retired: report and `--fix` return a read-only compatibility notice, never restamp records or inspect historical audits, and refuse combined repair selectors. Runs outside a project for machine-wide pivot diagnostics; project health/config is then explicitly skipped/absent. `--json` emits the exhaustive report |
 | `hygiene` | Detect (and with `--fix`, remove) stale **global-Python editable installs** left by a manual `pip install -e .` against a worktree checkout (a real, empirically-hit hazard: #2726) -- a `.pth` file permanently pinned to one worktree that silently shadows whichever worktree an `import`/console-script invocation actually intends, even after that worktree is deleted. Machine-wide; no project context needed. `--json` emits the report |
-| `status` | Show worktree git status; **write mode** (`--summary "<one-liner>"` / `--title "<headline>"` / `--follow-up` / `--resolved` / `--paused` / `--unpaused`) annotates THIS worktree's Picker disposition -- `--paused`/`--unpaused` is purely informational (never affects `finalize`'s obligation gate or any other gate, unlike `--follow-up`); **history mode** (`--history` `[--limit N]` `[--json]`) prints this worktree's durable disposition trajectory (summary/title over time). A `postToolUse` hook nudges you to refresh it as work drifts (`AGENT_WORKTREES_NUDGE=off` to silence) |
+| `status` | Show worktree git status; **write mode** (`--summary "<one-liner>"` / `--title "<headline>"` / `--follow-up` / `--resolved` / `--paused` / `--unpaused`) annotates THIS worktree's Picker disposition -- `--paused`/`--unpaused` is purely informational (never affects `finalize`'s obligation gate or any other gate, unlike `--follow-up`); **history mode** (`--history` `[--limit N]` `[--json]`) prints this worktree's durable disposition trajectory (summary/title over time). A `postToolUse` hook on write/shell tool calls nudges you to refresh it as work drifts (`AGENT_WORKTREES_NUDGE=off` to silence) |
 | `recent-messages` | Show a worktree's latest session's last N message-bearing turns (`--worktree <id>` `--limit N`, JSON) -- the read-side companion to the disposition summary; includes per-turn `tool_names` plus an ending-state signal that distinguishes a cut-off assistant turn from a clean unanswered offer. Backs the picker's **Messages** viewer |
 | `list-sessions` | List Copilot sessions with interface/origin metadata, append-only activation intervals, resolved head revision, numbered handoffs, and any bound profile-assignment metadata (JSON); `--worktree <id>` scopes to one worktree and `--all-projects` enumerates every adopted project. It scans session history, so an unscoped call can take over a minute on a host with a large history; use `fleet` or `list --json` for worktree inventory |
 | `session-recovery` | Read one exact session's reciprocal projection and emit validated, machine-readable recovery state without changing bindings. Version-aware output includes schema version, history completeness, relation overflow (`omitted_relations` is `null` for v2 overflow), and tombstone-overflow diagnostics. `--stdin` accepts a sessionStart payload; `--emit-context` renders the bounded pointer used when startup cannot establish an authoritative worktree binding |
@@ -698,7 +849,7 @@ continue to work unchanged.
 | `session-tail` | Emit one Copilot session's last N message-bearing turns by session id (`--limit N`, JSON), including per-turn `tool_names` and an ending-state signal (`complete` / `assistant_turn_in_progress` / `assistant_offer_pending`) |
 | `session-observations` | Read metadata-only recorded tool statistics and reported subagent lifecycle for one session (`<session-id> --json`); [versioned contract and coverage](session-observations.md) |
 | `session-attention` | Read one root agent's last-reported busy, idle or awaiting-operator pulse (`<session-id> --json`), with explicitly unknown runtime continuity; [versioned contract and limitations](session-attention.md) |
-| `session-binding` | Report one session's live mux binding (`found`, `worktree_id`, `mux_session`, `pane_id`, `pane_pid`, `copilot_pid`, ...) plus its recorded `terminal` identity (`--session-id <sid> --json`). `found` still means "a live mux binding exists"; `terminal` is present for any session whose start was recorded, muxed or not -- see [Terminal identity](#terminal-identity) |
+| `session-binding` | Report one session's live mux binding (`found`, `worktree_id`, `mux_session`, `pane_id`, `pane_pid`, `copilot_pid`, ...) plus its recorded `terminal` identity (`--session-id <sid> --json`). `found` still means "a live mux binding exists"; `terminal` is present for any session whose start was recorded, muxed or not -- see [Terminal identity](#terminal-identity). For the separate telemetry projection, use `--telemetry-origin`. |
 | `session-lock` | Write/remove a session-state lattice lock beside Copilot's session state (bridge/mux liveness marker) |
 | `execution-leg` | Provider-neutral JSON process boundary for a worktree's externally owned execution identity. `get` reads the generic record (including the legacy `session_backend` compatibility view) and fails closed for opaque schemas. `reserve` atomically fences an `ensure` or `dispose` lifecycle operation as `unknown` under the record/finalize locks and records a bounded owner/token lease plus the prior binding; a live lease rejects competitors, while an expired unchanged lease is reconciled and safely taken over. Token-bound `set` commits it and `release` rolls it back without allowing revisions to move backward; stale tokens fail closed. Unreserved `set`/`clear` retain optimistic `--if-match-revision` fencing. The bare launcher consults `execution-leg get` only to resume an already-established AHP leg; creating a new AHP session now belongs exclusively to Worktree Manager |
 | `reconcile-sessions` | Run one bounded record/session/projection reconciliation pass and emit machine-readable repair and conflict counts; suitable for an optional low-duty scheduled backstop |
@@ -708,6 +859,28 @@ continue to work unchanged.
 | `list` | List worktrees from tracking records. `--codename <name>` restricts to the worktree with that assigned codename, as an alternative to `--worktree-id` |
 | `handoff-cutover` | Internal live-handoff primitive: spawn a seeded successor window, safely refocus an already-live successor with `--retry`, or retire an old pane |
 | `embody` | Agent-facing primitive to create/resume a detached mux+Copilot session in a worktree. `--codename <name>` selects the target by its assigned codename (effort `pr-attribution-codenames`), same local-then-cross-machine resolution as `resolve`; a match on a different machine fails closed (reports the machine, does not attempt a remote launch). Optional `--copilot-process-launcher <absolute-executable>` binds a one-launch native wrapper without putting inference credentials in the manager/mux environment. It supports direct `copilot` templates or normalized setup; incompatible templates, missing executables and configured `copilot_path` overrides refuse. The attended `copilot` counterpart can also write a nonsecret create-or-resume receipt with `--launch-result-file <launcher-directory>/result.json` before attaching. Rejoining a running session does not use a new launcher or refresh its authentication. |
+| `launch-seed-clear` | Explicit operator recovery verb to clear a confirmed-stale unconfirmed `launch-seed.json` state (`handoff_id` set) via the daemon-mediated `launch_seed_clear` verb (locked CAS) while preserving the worktree record. Accepts `--worktree-id <id>`, optional `--handoff-id <id>` CAS check, `--include-unclaimed` to also clear an unclaimed seed, `-n`/`--dry-run` for a read-only preview that creates no lock sidecars, and `--json`. |
+
+### Recover ownership of a retained child checkout
+
+```text
+agent-worktrees claims recover-custody <child-ref> [--worktree-id ID | --owner-ref REF] [--apply] [--json]
+```
+
+Use this command when the original parent is finalized, its record still
+exists, and its only claim on the child is `released`. Give the child as
+`machine/project/worktree_id`. The recipient must be an active local
+worktree in the same execution space. Run from the recipient checkout,
+select its exact ID in the current project with `--worktree-id`, or name
+it with a qualified `--owner-ref` (including across local projects).
+
+The default preview changes nothing. With `--apply`, Worktrees verifies
+the three records again, gives the recipient an active claim on the child,
+and records the recipient as the child's new owner. It leaves the original
+parent and its released claim unchanged. It does not change the child's
+checkout, branch, dirty files or commits, and does not authorize cleanup.
+`--json` reports the original edge, the selected recipient and whether
+recovery was applied.
 
 ### Legacy follow-up settlement
 
@@ -790,6 +963,14 @@ attaches to it without injecting a prompt. Even `--fresh` does not replace an
 already-live mux. Use the existing message/input owner to address a running
 conversation, or an explicitly authorized stop/handoff before cold creation.
 
+`restart <worktree-id>` stops the session and saves its Bridge driver label
+when the mux can report it. If no label is available, the saved label stays
+unchanged. The next cold `embody` or `copilot` launch for that worktree reuses
+the saved label, as does native restart recovery. Pass `--driver <label>` to
+`restart`, `embody`, or `copilot` to set the label, or `--driver ""` to clear
+it. Attaching to an already-live session does not change its label. Ordinary
+Picker launches through `resolve` do not import this saved label.
+
 After startup-text preparation, the launcher revalidates the record, head,
 liveness and mux under admission immediately before process creation. If another
 owner won, it does not spawn or replay text. A prepared native seed is reported
@@ -832,7 +1013,10 @@ readers ignore additional fields. No prior fields or forms are retired.
 | `state` | `live` only with positive native-to-target-mux binding; otherwise `starting` (unregistered or old/incompatible head), `unknown`, `dry-run`, `not-started`, or `launch-failed` |
 | `session_id`, `session_verified`, `session_reason` | Observed registered native head, positive confirmation and reason. Fresh launches do not report an incompatible older head as their new session. `resume_session` separately identifies a selected conversation, not proof it booted |
 | `native_process` | Confirmed binding's mux/pane identity, pane/Copilot PIDs and process birth identities; `null` without confirmation |
-| `session_wait` | `not-requested`, `confirmed`, or `timeout` |
+| `session_wait` | `not-requested`, `confirmed`, `startup-in-progress` (exact cold-launch pane and launched process positively live at deadline), `timeout`, or `exited` for a confirmed launch exit before confirmation |
+| `startup_in_progress`, `pane_observation` | Present when a bounded wait reaches its deadline without confirmation: whether positive exact-pane startup was verified, plus the sampled `(session_name, pane_id, window_pane, pane_pid, pane_start_time, status, launch_active)` evidence |
+| `diagnostic_command`, `inspect_commands` | Present when a bounded wait reaches its deadline without confirmation: exact read-only inspection commands targeting the launched pane (e.g. `psmux capture-pane -p -t wt-<worktree-id>:<window>.<pane> -S -15` and `agent-worktrees head-session --worktree-id <worktree-id> --json`) |
+| `exit_code`, `launch_log_path` | Present on `exited`: the observed native exit code and activity log path |
 
 Default behavior does not sleep: it performs one target-local observation.
 If `--new` allocates a worktree but seed staging fails before mux launch,
@@ -841,23 +1025,48 @@ The receipt reports `launch_action`/`state: "not-started"`, preserves that paylo
 and identifies the allocated target; do not repeat `--new`.
 Only a compatible, positively live native candidate triggers the existing
 process/mux binding probe; neither cached head/PID nor heuristic active pane
-alone proves native liveness. No history scan or additional launch journal is
-created. Anchor receipts remain `unknown` because the ordinary worktree record
-does not establish their native owner.
+alone proves native liveness. Waited worktree launches check a bounded activity
+log tail for an exit correlated by their own launch ID; they do not scan
+historical sessions or write a separate launch journal. Anchor receipts remain
+`unknown` because the ordinary worktree record does not establish their native
+owner.
 
 `--wait-session-timeout <finite-nonnegative-seconds>` opts into repeated
-target-local registration/liveness checks up to an observation deadline.
-Zero retains one observation. Each compatible live candidate is process/mux
-corroborated once, not censused on every poll; unavailable binding remains
-unconfirmed for that candidate in this invocation. The deadline bounds polling,
-not launch/preparation time or the final already-running bounded identity probe.
+target-local registration/liveness checks up to an observation deadline
+(90s is recommended for Windows cold starts with plugin loading; explicit caller
+deadlines are always honored). Periodic single-line progress updates are written
+to stderr during long waits without altering the single JSON receipt on stdout.
+Zero retains one observation. For a compatible live candidate, an incomplete
+process/mux observation is retried at most once per two seconds, not on every
+registration poll. A known head replacement is not accepted. The deadline
+bounds when observations can start or confirm success, not launch/preparation
+time or how long an already-running identity probe takes to return.
 This option cannot be combined with native restart, even when zero.
 `--verify-timeout` remains mux-only.
 
-Requested native confirmation that times out returns exit 3 and `ok: false`
-without killing, relaunching or replaying a seed. It retains target identity,
-legacy launch fields and observed uncertainty. A launch or seed may already have
-occurred: inspect that target and its existing receipts before any retry.
+When a cold worktree launch reaches the observation deadline without native
+confirmation, `embody` checks the exact `(session, new_pane)` pane, its OS
+process liveness, and positive ongoing launch activity (a live Copilot root
+process or a live non-console-helper descendant under the wrapper pane). If that
+exact pane is unambiguously live with ongoing launch activity (and no correlated
+`pane_exited` event — zero or nonzero — exists), `embody` returns exit 0
+with `ok: true`, `state: "starting"`, `session_verified: false`,
+`session_wait: "startup-in-progress"`, `startup_in_progress: true`,
+`pane_observation`, and read-only `diagnostic_command` / `inspect_commands`
+targeting the exact `session:window.pane` without claiming native registration
+or staged prompt delivery. If the wrapper pane is merely idling post-exit
+(`wrapper-idle`), or the pane is absent, dead, exited, ambiguous, unrelated or
+unavailable — or if the state is `unknown` (such as a binding mismatch or dead
+head) — `embody` returns exit 3, `ok: false` and `session_wait: "timeout"` with
+the same read-only diagnostic commands, without killing, relaunching or
+replaying a seed. A correlated zero exit observed at the deadline returns
+`state: "launch-failed"`, `session_wait: "exited"`, `exit_code: 0`, and exit 3. It retains target
+identity, legacy launch fields and observed uncertainty. A launch or seed may
+already have occurred: inspect that target and its existing receipts before any
+retry.
+An exact nonzero exit observed during this wait instead returns `exited` and
+the native code in JSON. The CLI returns that code in the range 1–255, or 4
+if the recorded code is outside the portable process exit range.
 `live` is a sampled native conversation/process observation, **not** input-ready,
 prompt acknowledgement, completed recovery or task completion.
 
@@ -951,7 +1160,7 @@ when links were omitted or a descendant could not be resolved.
 `claims_projection` reports `inherited_pr_count`, `unresolved_count`, and
 `complete`; a remote, missing, unsafe, or cyclic child remains explicitly
 incomplete rather than appearing to have no PR obligations. Use
-`claims transitive <worktree-id> --json` to inspect the paths and unresolved
+`claims transitive --worktree-id <worktree-id> --json` to inspect the paths and unresolved
 edges. Settled child edges and settled PR claims are not followed or inherited.
 The producer reuses child records within one publication and refreshes them on
 the next; resident and advisory reads consume the published row unchanged.
@@ -985,6 +1194,16 @@ The session-start compatibility bootstrap does not stamp or provision a missing
 runtime. Explicit setup or the first tool invocation owns installation instead;
 the Windows first-use dispatcher reports its provisioning progress on stderr and
 respects the selected update authority.
+
+### Direct telemetry origin
+
+`session-binding --session-id <sid> --telemetry-origin` reports `schema: agent-worktrees.telemetry-origin.v1`. A `direct` result includes the canonical `repository_id` and `worktree_id` in `origin`. Worktrees matches the session projection to the worktree's current session record and checks that the repository identity receipt matches the registry. It does not use the caller's directory or the mux pane's directory.
+
+This mode supports cell installations that store worktree records under a verified repository identity. Name-keyed legacy and app-footprint installations cannot prove the original repository identity and return `state: unknown` with `origin: null`. An unavailable, incomplete, invalid, stale, ambiguous, restored, or delegated binding also returns `unknown`. Unmanaged sessions, including sessions run directly in an anchor checkout, do not have this binding.
+
+Use the session ID that the application verified when it accepted the operation. Do not use a session ID from an event or a target label. Read the origin once for the operation, not for each event. This result identifies the local origin; it does not prove that the process is still running, that another operation acts on its behalf, or that a sink can receive its events.
+
+Check the exact schema in the response from the executable you selected. If it does not support the option or returns an unknown result, treat the origin as unavailable. Do not infer it from the ordinary mux report.
 
 ### Terminal identity
 
@@ -1035,9 +1254,19 @@ nothing was recorded):
 
 ## Pull-request workflow
 
+> **Deprecated author surface:** author-side PR commands have moved to
+> `agent-pull-requests <verb>` (and `<repo> pull-requests <verb>` via the
+> front-door router — see [agent-pull-requests CLI reference](../../agent-pull-requests/docs/cli-reference.md)).
+> The `agent-worktrees` author PR verbs below remain supported for backward
+> compatibility and emit a suppressible `stderr` deprecation notice (internal
+> peer calls from `agent-pull-requests` suppress it automatically; internal
+> peer/fleet verbs such as `pr-watch snapshot`/`population`/`inventory`/`checks`
+> and `pr-author-*` remain quiet).
+
 The `pr-*` family drives PR-gated landing (config `pr.enabled` / `pr.required` —
 see [config-reference.md § PR workflow](config-reference.md)). `push-changes`
-then targets the *feature* branch, never the default branch. The verbs are
+then targets the *feature* branch, never the default branch (in PR mode, prefer
+`agent-pull-requests push`). The verbs are
 self-describing: `pr-status` prints the active actor-effective `flow:` profile,
 and `pr-merge` refuses (naming the reason) on a repo where the effective flow
 does not authorize that action. Full narrative in
@@ -1116,10 +1345,15 @@ reset to the retained commit. A backup write failure refuses the rewrite.
 Prefer normal `push-changes` or `git sync` from the source-owning worktree's CWD.
 Do not request operator approval merely because publication acknowledgement or
 the old replay checkpoint is missing: a verified owned fast-forward above is
-ordinary continuation, not history replacement. An intentional rebase or squash
-of an owned private PR whose provider/ref still matches the saved lease uses
-the existing `push-changes --rewrite-pr` ownership checks; the host's explicit
-command confirms that intent without a separate operator recovery ceremony.
+ordinary continuation, not history replacement. After an intentional rebase
+or squash, `push-changes --rewrite-pr` publishes the committed source as-is.
+It force-pushes without a saved-head or remote-head lease only for a verified,
+exclusively owned, worktree-scoped private PR head. The command still checks
+the owning worktree, the exact destination, and that the provider PR is open
+when it is numbered. Unattested legacy records and custom heads without the
+worktree suffix must still meet their existing ownership and exact-lease
+checks. Plain `push-changes` and break-glass recovery do not gain unleased
+rewrite authority.
 When that context or ordinary
 ownership/lineage proof is unavailable, select the
 recovery worktree explicitly with its project configuration and run recovery:
@@ -1161,7 +1395,8 @@ Invalid ref arguments and failed optional Git probes receive the same treatment.
 The imperfect evidence snapshot is preview-bound and preserved unchanged;
 it is neither repaired nor accepted as authority.
 Outside the routine backed reconciliation above, ordinary `push-changes` and
-`--rewrite-pr` retain their saved-lease refusal.
+explicit rewrites that lack verified exclusive ownership of a worktree-scoped
+private head retain their saved-lease refusal.
 Historical
 ownership, suffix and replay bookkeeping may be waived; provider-confirmed
 destination, exact remote lease, serialization, protected refs, clean source,
@@ -1208,17 +1443,18 @@ Repos without `pr.roles` and non-GitHub providers keep their prior behavior.
 
 | Subcommand | Description |
 |------------|-------------|
-| `create-pr` (alias `pr-create`) | Squash the worktree's commits, publish the PR head branch, and open the PR. Flags: `--title`, `--body`/`--body-file`, `--draft` (open not-ready-for-review), `--new` (force a fresh head branch for a parallel PR), `--no-open` (push only; with no PR recorded yet, the result's `pr_open_skipped` and a `no PR opened` reminder say none exists; a re-run against an already-recorded PR still reports that PR), `--hold` (deprecated alias for `--draft`) |
+| `create-pr` (alias `pr-create`) | Squash the worktree's commits, publish the PR head branch, and open the PR. When an open PR already exists and `--no-open` is not set, explicit `--title` or `--body`/`--body-file` updates the existing PR's metadata (`metadata_update`) while preserving or restoring valid source attribution. Flags: `--title`, `--body`/`--body-file`, `--draft` (open not-ready-for-review), `--new` (force a fresh head branch for a parallel PR), `--no-open` (push only; never opens or edits remote PR metadata; with no PR recorded yet, the result's `pr_open_skipped` and a `no PR opened` reminder say none exists; a re-run against an already-recorded PR still reports that PR), `--hold` (deprecated alias for `--draft`) |
 | `pr-ready` | Move a draft PR **out of draft** — request review |
 | `pr-abandon` | Explicitly abandon a genuinely superseded numbered PR after confirmation, or cancel one qualified unpublished local attempt with `--creation <pr-id> --expected-revision <revision> --reason <reason> --confirm`. Local cancellation is not provider closure or merge; see [eligibility and runtime contract](pr-creation-cancellation.md). |
 | `set-pr` | Record PR metadata (`--url`, `--number`) when the PR was opened out of band by a provider sub-agent |
 | `pr-status` | Show tracked PR metadata + live verdict / conflict / merge state and supported native gate evidence. `--repo <slug> --pr <n> --json` reads an explicit target through the same one-shot observation as `pr-watch snapshot`. Tracked mode prints the effective actor `flow:` and flags pull-forward once merged; `--no-live` stays offline. |
+| `pr-research` | Read-only lookup of a repository's live provider settings (`repos/<owner>/<repo>` + default branch protection) to suggest matching `pr:` policy keys; never writes config. On GitHub, `repos/<owner>/<repo>` retries only classified transient read errors within caller/acquisition deadlines and reports redacted single-line classified errors (`[rate_limit]`, `[server_error]`, `[timeout]`, `[network]`, `[authentication]`, `[forbidden]`, `[not_found]`, `[invalid_request]`). Shared watch/merge callers of `get_repo_policy` remain single-shot. |
 | `pr-nudge` | Ask this repo's bound automated reviewer (`pr.reviewer`, e.g. GitHub Copilot) to (re-)review the active PR. Nothing to nudge (unconfigured/unsupported) is reported, not an error; a successful request is async -- poll `pr-status`/`pr-watch` for a fresh verdict |
 | `pr-author-nudge --repo <target> --number <positive-number> --json` | Explicit target-qualified native reviewer request; optional `reviewer-request` author capability, initially enabled GitHub only. Preserves claimant and target policy; distinct from tracked `pr-nudge`. See [native author operations](../../agent-pull-requests/docs/author-operations.md#reviewer-requests-are-not-verdicts) for no-op, acceptance and unknown-result semantics |
-| `pr-thread-resolve --repo <target> --number <positive-number> --thread <native-id> --expected-candidate <fingerprint> --expected-thread <fingerprint> --operation-id <key> --json` | Optional ADO-only selected discussion closure. Preserves claimant/target policy and uses the existing consumed-before-write ledger; never calls legacy bulk resolution. See [selected native resolution](../../agent-pull-requests/docs/author-operations.md#selected-native-thread-resolution) for evidence, permission and unknown-outcome semantics |
-| `pr-thread-reopen --repo <target> --number <positive-number> --thread <native-id> --expected-candidate <fingerprint> --expected-thread <fingerprint> --operation-id <key> --json` | Optional ADO-only resolved-to-active discussion transition through the same admission, permission and consumed-ledger owners. See [selected native reopening](../../agent-pull-requests/docs/author-operations.md#selected-native-thread-reopening) for original-outcome recovery and unchanged legacy behavior |
-| `pr bar` | Check a PR against its merge bar, clause by clause, on one head: `ci_green`, `review_on_head` (the reviewer's latest review is on the head; `--reviewer`, default Copilot's), `review_findings_zero` (that review reports no open or previously missed findings, and agrees with the threads), `threads_unresolved_zero` (outdated threads are closed), `human_reviews_answered` (people only; an app reviewer is not one), `mergeable`, `merge_policy` (the repo's own policy through the shared classifier: no hold label, not a draft or WIP title, no outstanding change request (any reviewer's latest verdict, an app's too, or the provider's own review decision; a provider-required review is pending unless the provider affirms this actor may bypass it), and an approval on the head where the policy requires one -- resolved for the acting identity's role; an actor demoted by live authority needs a person's approval on the head). Every list is read to its last page; an unreadable page or an empty check list is `unknown`, never met, and a head that moves mid-read makes every clause `unknown` (mergeability the provider is still computing is not a change: the latest answer stands). The read is the repo provider's `PRProvider.get_bar_snapshot` (GitHub reads it today; a provider without one reads every clause `unknown`). `pr bar [<owner/name> <n> \| <n> \| <worktree-id>] [--reviewer <login>] [--json]`; exit 0 met (or merged), 10 pending, 11 failed, 12 unknown |
-| `pr rounds` | Is a PR's review/fix loop converging? One round per head the reviewer reviewed (its latest review in effect there), measured by the open plus previously missed findings it reported; a review stating no count is unmeasured, never zero. `done` when the latest round measured zero on the current head (a clean review of an older head is `continue`); `plateau` when none of the last `--plateau-passes` rounds (default 3) improved on the best before them; `round_cap` after `--max-rounds` (default 6); else `continue` ("round N of M"). Reads through the same `PRProvider.get_bar_snapshot` as `pr bar`, and fails closed the same way: no head, a head that moves or a PR that changes mid-read is `unknown`, never a stop or a go. `pr rounds [<owner/name> <n> \| <n> \| <worktree-id>] [--reviewer <login>] [--max-rounds N] [--plateau-passes N] [--json]`; exit 0 continue or done, 20 plateau, 21 round cap, 12 unknown |
+| `pr-thread-resolve --repo <target> --number <positive-number> --thread <native-id> --expected-candidate <fingerprint> --expected-thread <fingerprint> --operation-id <key> --json` | Optional ADO and GitHub selected discussion closure (positive numeric native thread ID on ADO; opaque GraphQL node ID on GitHub, never a numeric display index). Preserves claimant/target policy and uses the existing consumed-before-write ledger; never calls legacy bulk resolution. See [selected native resolution](../../agent-pull-requests/docs/author-operations.md#selected-native-thread-resolution) for evidence, permission and unknown-outcome semantics |
+| `pr-thread-reopen --repo <target> --number <positive-number> --thread <native-id> --expected-candidate <fingerprint> --expected-thread <fingerprint> --operation-id <key> --json` | Optional ADO and GitHub resolved-to-active/outdated discussion transition through the same admission, permission and consumed-ledger owners. See [selected native reopening](../../agent-pull-requests/docs/author-operations.md#selected-native-thread-reopening) for original-outcome recovery and unchanged legacy behavior |
+| `pr bar` | Check a PR against its merge bar, clause by clause, on one head: `ci_green`, `review_on_head` (the reviewer's latest completed review is on the head; `--reviewer`, default Copilot's; rate-limited/unavailable Copilot placeholder reviews are ignored), `review_findings_zero` (that review reports no open or previously missed findings, and agrees with the threads), `threads_unresolved_zero` (outdated threads are closed), `human_reviews_answered` (people only; an app reviewer is not one), `mergeable`, `merge_policy` (the repo's own policy through the shared classifier: no hold label, not a draft or WIP title, no outstanding change request (any reviewer's latest verdict, an app's too, or the provider's own review decision; a provider-required review is pending unless the provider affirms this actor may bypass it), and an approval on the head where the policy requires one -- resolved for the acting identity's role; an actor demoted by live authority needs a person's approval on the head). Every list is read to its last page; an unreadable page or an empty check list is `unknown`, never met, and a head that moves mid-read makes every clause `unknown` (mergeability the provider is still computing is not a change: the latest answer stands). The read is the repo provider's `PRProvider.get_bar_snapshot` (GitHub reads it today; a provider without one reads every clause `unknown`). `pr bar [<owner/name> <n> \| <n> \| <worktree-id>] [--reviewer <login>] [--json]`; exit 0 met (or merged), 10 pending, 11 failed, 12 unknown |
+| `pr rounds` | Track open plus previously missed findings on each reviewed head. Exit **0** for `done` (zero findings on the current head) or `continue`; **20** for `plateau` (no improvement for `--plateau-passes` measured rounds, default 3); **21** for `round_cap` (`--max-rounds` with findings, default 6: split or narrow the PR); **12** for `unknown` (unparseable counts or a failed or mixed read). Clean and CI-only reviews without findings do not use the cap. `pr rounds [<owner/name> <n> \| <n> \| <worktree-id>] [--reviewer <login>] [--max-rounds N] [--plateau-passes N] [--json]` |
 | `pr-watch` | `snapshot/status <repo> <pr> --json` reads configured native gate evidence once; `threads` reads discussion bodies and reply fingerprints on demand; `diff` reads a unified diff without tracked reconciliation or invented completeness/candidate evidence. `wait <repo> <pr> [--until …]` blocks for transitions with an opaque cursor; `cursor <repo> <pr>` captures the baseline. `subscribe/stop/ownerstatus` use the existing shared subscription owner. See [repository-configured observation](pr-observation.md) for native requirements and ownership. |
 | `pr-watch checks` | Built-in `lenses`, `record-self-review`, `verify-self-review` and `scope-report` for an explicit repository/workspace. `export-config` writes read/check policy; optional `--include-author` also preserves author policy without self-merge/bypass grants. Workers use the delivered file through `--config`. Configured checks also gate publication mandatorily. See [publication checks](pr-publication-checks.md). |
 | `pr-watch reply/requeue` | Explicit, bounded ADO discussion replies or recovery of an existing build-policy evaluation; no new pipeline, approval or attestation. See [remediation](pr-remediation.md) for freshness, evidence, deduplication and reconciliation requirements. |
@@ -1229,7 +1465,8 @@ Repos without `pr.roles` and non-GitHub providers keep their prior behavior.
 | `pr-review` | Publish a review verdict on the active tracked PR: `--approve` / `--request-changes` / `--comment`, with an optional `--body` |
 | `attribution-audit` | Config-only check: flags this repo's `pr.head_pattern` for the branch-name leak class (embeds `{machine}` while `pr.source_attribution` isn't `true`; `{worktree_id}` is never flagged -- it isn't part of `pr_head_name`'s rendering contract, so it can't actually leak). Plain mode prints findings and exits 1 if any are found (0 if none); `--json` exits 0 whenever it can report findings (empty or not). A configuration-load failure exits 1 in both modes |
 | `attribution-prepare` | Emit a source marker, or prepare a UTF-8 `--body-file`, for an external PR tool without provider access. Optional `--tag` supplies an adopter-owned label; `--omit-source` honors anonymous publication. Ordinary `--json` retains `version`, `marker`, `body`, `attributed`. Separate `--comment-origin` emits compact origin data; its optional `--capabilities` discovery and exact `--source-root` plus absolute `--config` support independent consumers without borrowing their CWD. Existing calls keep their CWD-based behavior. No comment composition or publication occurs. See [compact comment-origin](../skills/worktree/references/pr-attribution.md#compact-comment-origin-producer) for the actual contracts, privacy and rollback rules. |
-| `identity-vault status/setup/verify` | Local optional shared-key setup for an already configured agent-vault database and independently running service; no project is required. `--vault-argv` supplies exact vault catalog argv as JSON; optional `--vault-context` supplies its owning validated receipt, not worktrees' context. Setup requires a running service and persists non-secret installation-scoped source selection after population and a fresh cache-loader/encryption probe. Status is read-only; verify exercises the persisted normal reader. `--prompt` is explicit; first-owner creation requires both `--initialize-owner --confirm-first-owner`. See [identity-vault](identity-vault.md). |
+| `identity-github status/setup/refresh/rotate/verify/decode` | Optional shared-key carrier backed by a verified **private** GitHub repository (`owner/repo`), storing only an opaque symmetric keyring (no machine/worktree/PR data). Reuses repo-scoped GitHub auth and caches keys locally (`0600` POSIX / DPAPI Windows) so PR publish and lookup make zero network calls. `--initialize --confirm-first-owner` creates an absent keyring create-only; `--require-encrypted` enforces fail-closed encrypted attribution; `rotate` adds a new active key while keeping prior keys for decoding historical PRs; `decode` decrypts an `enc=` token or full source-attribution HTML comment. |
+| `identity-vault status/setup/verify/decode` | Local optional shared-key setup and decoding for an already configured agent-vault database and independently running service; no project is required. Setup auto-discovers the installed `agent-vault` peer from the current installation cell when `--vault-argv` is omitted (or accepts explicit `--vault-argv` JSON + optional `--vault-context` receipt), requires a running service, accepts `--require-encrypted`/`--no-require-encrypted` (persisted fail-closed in `identity-vault-policy.json`), and persists non-secret installation-scoped source selection after population and a fresh cache-loader/encryption probe. Supports both single 32-byte base64 keys and multi-key version-1 JSON keyrings. Status is read-only; verify exercises the persisted normal reader; decode decrypts an `enc=` token or full source-attribution marker locally. `--prompt` is explicit; first-owner creation requires both `--initialize-owner --confirm-first-owner`. See [identity-vault](identity-vault.md). |
 | `pr` | Namespace grouping the `pr-*` verbs |
 
 `get pr-profile` / `get pr-required` / `get pr-provider` are deliberately
@@ -1264,12 +1501,9 @@ The legacy `refs/pre-complete-backup` is left untouched. JSON reports the exact
 
 ### Observed check failure diagnostics
 
-GitHub `pr-watch` results (including timeouts and `checks_failed` events) and
-the `pr-status --json` live block include `check_failures`: the failing check's
-`name`, `state` (provider conclusion), `source` (`check-run` or `commit-status`),
-`url` and available `description`. Human output prints the same names and links.
-The data comes from the existing REST status/check-run reads, so it can include
-an optional automated-review check omitted by `gh pr checks`.
+GitHub and Gitea `pr-watch` results (including timeouts and `checks_failed` events) and the `pr-status --json` live block include `check_failures`: the failing check's `name`, `state` (provider conclusion), `source` (`check-run` or `commit-status`), `url` and available `description`. Human output prints the same names and links. Gitea reports the latest observed commit status per context and resolves safe server-relative links against the Gitea server. GitHub results can include optional checks omitted by `gh pr checks`.
+
+The GitHub REST reader treats a run as superseded only when complete check-run pages prove a newer run with the same name and GitHub App on the observed head. A newer run must have a higher run ID and start after the earlier completed run finishes. Failed attempts proven to be historical appear separately as `superseded_check_failures` and do not keep the current rollup failed; `superseded_check_failures_omitted` counts additional historical failures. Concurrent runs and runs without enough identity evidence still count as current.
 
 `checks_scope: "observed"` is intentional: this rollup includes optional checks,
 not just required CI. A reviewer runner failure does not mean the required CI
@@ -1290,14 +1524,9 @@ retains that exact pin for completion readback; unavailable discovery refuses.
 Completion lookup failures expose the exception type, not raw exception values.
 Merge-attempt receipts retain `merged` and `completion_verified` across providers.
 The latter is null when independent completion verification is unsupported.
-`checks_complete` reports whether both observed sources were readable/complete,
-or is null for providers that do not supply diagnostic coverage. An empty
-failure list from an unsupported provider is not proof that no failure exists.
-Known decoded failures survive missing or malformed later pages and a failed
-paginated command, with `checks_complete: false`; incomplete evidence cannot
-produce a success/none rollup.
+`checks_complete` reports whether the provider's observed check evidence was readable and complete, or is null for providers that do not supply diagnostic coverage. An empty failure list from an unsupported provider is not proof that no failure exists. Known failures survive missing or malformed pages and are reported with `checks_complete: false`; incomplete evidence cannot produce a success or none rollup.
 
-Diagnostics retain at most 64 failures per snapshot and 2,048 characters per
+Diagnostics retain at most 64 current failures and 64 superseded failures per snapshot, and 2,048 characters per
 text field. `check_failures_omitted` reports any additional failures; shortened
 text is marked `[truncated]`. Only HTTP(S) diagnostic links without embedded
 credentials are emitted. Raw annotations and job logs are not fetched on each
@@ -1329,7 +1558,8 @@ followed by a colored state block:
 | `MERGED` | orange | Landed on upstream but **not (yet) proven** safe to clean -- see below |
 | `UNUSED` | grey | Clean; no commits **and no conversation** since the fork point |
 | `CONVO` | teal | Clean; no commits, but the session held conversation turns (annotated with the turn count, e.g. `CONVO 12💬`) |
-| `WIP` | amber | Clean; ahead with content not yet on upstream |
+| `WIP` | amber | Clean; ahead with content not yet on upstream and no open PR |
+| `PR` | blue-violet | This worktree's own published pull request is still open; local edits do not unset it |
 | `ORPHAN` | magenta | No merge base with upstream |
 
 A trailing `↑ahead`/`↓behind` tag mirrors the picker's inline sync status.
@@ -1339,8 +1569,28 @@ follow-ups, plus an independent `U*`/`OC*` suffix (any state, not just
 respectively (worktree-finality-and-obligations Phase 9's per-fact freshness
 markers); see
 [worktree-lifecycle.md § FINAL vs MERGED](worktree-lifecycle.md#final-vs-merged----the-closure-descriptor-split)
-for the full closure-descriptor rules that decide `FINAL` vs `MERGED`. The
-`CONVO` state refines `UNUSED` using session turn-count detection: a worktree
+for the full closure-descriptor rules that decide `FINAL` vs `MERGED`.
+
+The status bar and Picker qualify `MERGED` for downstream source work:
+`DIRTY*` for uncommitted changes, `WIP*` for unfinished source, and `MERGED*`
+when some owned state is unknown. An unsettled outbound or child-worktree PR
+is a claim, not a status qualifier. Inspect those obligations using `claims
+show` or the Picker's claims column and markers.
+`DS?` marks unknown state alongside a known obligation in the compact
+display. The check follows up to 128 unsettled worktree and PR claims, using
+the current list classification when available and otherwise using tracked
+Git and PR state. It does not fetch or change cleanup eligibility.
+In classified list JSON, use `closure.display.label` (or its qualified
+`closure.display.aggregate.label`, when present) for status; `state` remains
+the raw Git/session classification, not the PR lifecycle. Older readers may
+show the underlying Git state for `PR`, and newer readers ignore the retired
+PR qualifier in older aggregate displays.
+`closure.display.aggregate` holds the qualified text, and
+`closure.downstream_obligations` holds the evidence. The status bundle carries
+the same evidence in its optional `facts.downstream_obligations` field,
+separate from the checkout's `facts.git_state`.
+
+The `CONVO` state refines `UNUSED` using session turn-count detection: a worktree
 with no committed work is only truly *unused* when its session also held zero
 turns; once it has held conversation, it renders as `CONVO` with the turn
 count (mirroring the picker's `💬` annotation and `cleanup`'s
@@ -1390,7 +1640,12 @@ writing or stamping liveness.
 Reusing a request ID with different filters also refuses.
 It never falls back to caller-side scans or saved rows and cannot be combined
 with `--follow` or `--passive`. `--fresh` alone is still a publication read,
-not this explicit reconciliation.
+not this explicit reconciliation. For a full project-wide publication barrier,
+`list --json --current --refresh` (without `--worktree-id`, `--codename`,
+`--stream`, `--follow`, `--cache-only`, or `--passive`) requires the resident's
+`worktrees-project-refresh-v1` capability, runs a coalesced full project sweep
+with fresh display observations, and returns a `project_refresh`
+`{request_id, generation, revision}` receipt.
 
 An installed tmux binary with no running server is a healthy empty session
 inventory, not a failed probe. Its recognized no-server responses do not block
@@ -1399,14 +1654,17 @@ Permission errors, timeouts, missing executables and other probe failures remain
 unavailable evidence; they are never treated as proof that sessions are gone.
 
 Responses include complete generation/revision/count provenance. Ordinary
-JSON and one-shot stream listings wait for a usable resident publication.
-An absent resident reaches the existing startup owner; temporary producer
-contention, stale availability and bounded transport timeouts do not emit
-cached success or an intermediate cleanup error. There is no implicit overall
-CLI wait deadline: the invoking caller owns cancellation and any overall
-timeout. Recovery attempts are throttled, and live owners are never restarted
-merely because a read is slow. Authentication, malformed replies, invalid
-requests and unsupported contracts remain explicit failures.
+JSON and one-shot stream listings wait up to 60 seconds (`WAIT_TIMEOUT`) for a
+usable resident publication. An absent resident reaches the existing startup
+owner; temporary producer contention, stale availability and bounded transport
+timeouts do not emit cached success or an intermediate cleanup error. If no
+usable current publication becomes available within 60 seconds, the command
+exits with status 1 and emits a terminal JSON error naming the last observed
+reason instead of polling indefinitely; callers may still apply a shorter
+overall timeout or cancel earlier. Recovery attempts are throttled, and live
+owners are never restarted merely because a read is slow. Authentication,
+malformed replies, invalid requests and unsupported contracts remain explicit
+failures.
 The internal bounded/advisory reader and explicitly selected saved-preview
 bootstrap retain their separate contracts; saved rows are never labeled current.
 `list --json --passive` selects that bounded reader for unattended and
@@ -1424,7 +1682,10 @@ when the read is served, so a stalled sweep loop ages out rather than vouching
 for an old roster, and it counts from when the resident began collecting that
 publication's facts, so a stalled collection cannot publish an old roster at
 age zero; an unpublished-since-election or overdue roster is labeled
-`availability.status: "stale"`. Worktree state-change notifications (every
+`availability.status: "stale"`. The point-read client also honors an explicit
+overdue age and bound if a compatible resident omits the label. Passive reads
+keep those rows as stale evidence; a waiting current read uses its existing
+deadline rather than returning the overdue publication. Worktree state-change notifications (every
 tracking-record save, such as create, resume, status and finalize, and every
 retirement removal) and mux lifecycle changes (a managed-mux session's live or
 attached-client change, or a registered session vanishing from the mux listing)
@@ -1449,6 +1710,13 @@ passive read then also returns the labeled saved roster, never a demand read. It
 cannot be combined with `--follow`, `--glance` or `--refresh`, and the feed
 refuses a passive subscription. Runtimes that
 predate it reject `--passive` as an unrecognized argument (exit 2).
+Ordinary JSON snapshots and `list-sessions` also carry the Bridge turn
+fields described under `fleet` when Bridge supplies matching evidence. Session
+rows match their own native ID, not the workspace's latest transcript. A
+listing with no matching Bridge evidence retains its older shape. Passive,
+cache-only, mux-detail and streaming worktree reads retain their existing
+output and do not query Bridge: these are also used by Bridge to discover
+Worktrees and must not reenter that inventory read.
 `--stream --follow` holds the engine-owned snapshot/update feed. See the
 [engine/Picker contract](engine-picker-contract.md) for barriers, order,
 selection, recovery and cutover rules.
@@ -1703,11 +1971,16 @@ that prompt again. Existing history selection is unchanged.
 The call-scoped `AGENT_WORKTREES_RETAINED_SEED_PLANS=1` hint requests a plan with
 `seed_preserved_id` and `seed_preservation_version: 1`. Manager forwards that identity as
 `resolve --worktree-id <id> --preserve-seed-id <seed-id>` when the local launcher
-resolves again. That selector never requests delivery, even if the original
+resolves again, and sets `AGENT_WORKTREES_DEFER_RETAINED_WARNING=1` on the
+initial pre-resolve so the retained-prompt notice prints once inside the
+interactive resume summary rather than twice. That selector never requests delivery, even if the original
 handoff has since been released. A missing, replaced or conflicting selection
 refuses before staging another intent. Combining preservation with `--restore`
 refuses before any bound-process recovery. The launchers also skip legacy prompt
-delivery for a preserved plan.
+delivery for a preserved plan. Verbose timestamped `launch/<Phase>` progress
+lines are gated behind `WORKTREE_VERBOSE=1` or `AGENT_WORKTREES_LAUNCH_PROGRESS=1`,
+while durable `activity.jsonl` timing and delayed slow-stage wait notices remain
+active by default.
 
 Older Managers do not request these plans and keep the original safe refusal.
 Older Engines may ignore the optional hint, but reject an unsupported explicit
@@ -1833,7 +2106,78 @@ on a cadence at two natural lifecycle boundaries -- **picker launch** and
   only the number collected, not an unbounded list of worktree IDs. Disable entirely with
   `AGENT_WORKTREES_NO_AUTO_CLEAN=1`.
 
+### Expendable Git-ignored content
+
+Everything matched by `.gitignore` (and repository exclude rules) inside a
+managed worktree checkout -- including `.test-venvs`, `.test-runs`, nested
+`tools/.test-runs`, build outputs, and caches -- is treated as **expendable**
+during whole-checkout disposal in `cleanup`, `finalize`, and `dehydrate`.
+Do not rely on `.gitignore`d directories inside a worktree to retain durable
+outputs; store transient staging/raw dumps in machine-local scratch and lasting
+outputs in the knowledge repo, OneDrive, or a designated durable artifact home.
+
+Whole-checkout disposal handles expendable ignored content as follows:
+
+- Immediately before `git worktree remove` (after data, clean-tree, and process
+  gates pass), `predelete_blocker` enumerates untracked Git-ignored roots with
+  `git -c core.fsmonitor=false status --porcelain=v1 -z --ignored=matching`
+  (stopping at ignored directory roots without walking millions of nested files)
+  and verifies with size-batched `git ls-files` calls that no selected path
+  contains a tracked file. The Git probes ignore inherited `GIT_DIR`,
+  `GIT_WORK_TREE`, and `GIT_INDEX_FILE`.
+- Removal clears read-only bits, uses Win32 `\\?\` long paths on Windows, never
+  follows links, and removes each venv's `pyvenv.cfg` last. If Git/filesystem
+  inspection fails (for example on a permission error) or an ignored path
+  cannot be removed (for example a running process holds a handle), disposal
+  defers fail-closed while the checkout's `.git` root remains intact.
+- Explicitly preserved homes (such as `.effort-agenda`, guarded by
+  `checkout_data`) remain protected even when listed in `.gitignore`.
+- Tracked files (including force-added files inside ignored directories),
+  tracked submodules, and non-ignored untracked files keep their normal
+  preservation rules.
+- `gc` orphan handling, retained checkouts, and session end are unchanged.
+
 ### Python bytecode caches (`python-cache prune`)
+
+For qualified Windows whole-prefix relief, first check the executing runtime's
+contract, then supply **one absolute runtime root**:
+
+```powershell
+agent-worktrees python-cache collect --contract
+agent-worktrees python-cache collect --root '<absolute-runtime-root>' --drain --json
+agent-worktrees python-cache collect --root '<absolute-runtime-root>' --drain --apply --json
+agent-worktrees python-cache status --json
+```
+
+`collect` defaults to dry run and includes retired `installed-*` prefixes as
+well as unsealed prefixes. `--apply` obtains fresh process, filesystem and
+runtime-owner proof; a prior eligible count does not authorize or guarantee
+removal. There is no age-only override. Missing capability means the executing
+runtime needs an update; the command never loads a newer installer or source
+checkout as a substitute.
+
+`--drain` permits bounded repeated passes, not an unlimited operation.
+The default aggregate deadline is 1,800 seconds, with a 512-GiB removal cap.
+Without `--drain`, the defaults are 30 seconds and 4 GiB. `--max-seconds`
+(maximum 3,600), `--max-bytes`, `--max-entries` and `--max-namespaces` can reduce
+or tune supported budgets. `--details` includes per-prefix observations.
+Unmeasured prefixes and incomplete process visibility remain explicit holds.
+
+Normal update GC can schedule the same planner as a finite Windows worker.
+`status`, `doctor` and `python-cache status` report cached measurements,
+reasons, observation age and the exact inspection command for the active
+runtime root (`cfg.install_dir()`) without recursively scanning the cache.
+Before the first completed pass, size is **unknown**, not zero. When running
+from a standalone app-footprint installation whose `cfg.install_dir()` differs
+from the legacy runtime root (`~/.agent-worktrees`), the report also includes
+an additive `legacy_root` entry whenever `<legacy-root>/cache/python` is
+detected (`present`, `linked`, or `inaccessible`): it reports only that live
+directory state (not size or eligibility) alongside a dry-run
+`agent-worktrees python-cache collect --root <legacy-root> --drain --json`
+command targeting the legacy root. The [shared contract](../../../libs/agent-procutil/README.md#qualified-whole-prefix-relief)
+describes custody, budget, interruption and process-visibility limits.
+
+The older `prune` command remains a separate compatibility interface:
 
 Current launchers use the [shared platform-cache policy](../../../libs/agent-procutil/README.md#platform-cache-provider-contract):
 completed version slots reuse private OS-user-cache bytecode; unsealed or
@@ -1922,11 +2266,19 @@ with `update_controller: {windows: tools/update.py, linux: tools/update.py}` in
 its repo configuration. The path is relative to that project's anchor. Worktrees
 runs it inside the existing update-driver request and forwards update options;
 an absent or failing configured script fails the request rather than running a
-different updater. Targeted and phase-specific requests keep their existing
-behavior. `--no-project-controller` explicitly selects the standalone suite
-updater instead. The controller owns source selection and must honor configured
-runtime-source policy and any explicit prepared-source input; selection happens
-before Manager acquisition, without changing that policy.
+different updater. If the controller cannot be resolved from the local anchor,
+the error names that anchor. For a stale, materialized checkout, run
+`agent-worktrees repos sync <repo-name>` with the affected repository name;
+omitting the name syncs every registered repository. For a missing, bare, or
+unmaterialized anchor, restore a checkout containing the configured script or
+correct the anchor.
+`--no-project-controller` explicitly selects the standalone suite updater only
+when the selected update authority permits standalone updates. Explicit project
+authority rejects that option, so repair the checkout or anchor instead. No
+alternate updater is selected silently. Targeted and phase-specific requests
+keep their existing behavior. The controller owns source selection and must
+honor configured runtime-source policy and any explicit prepared-source input;
+selection happens before Manager acquisition, without changing that policy.
 
 When a full project-owned request delegates its `integration` phase, the
 selected engine can advertise `project_integration` in its versioned
@@ -1951,6 +2303,14 @@ The public command submits a durable request before Manager or standalone
 execution. `--wait` observes it by default; `--detach --json` returns an
 acceptance receipt, and `--request-status <id> --json` is a project-independent
 read-only query. `--no-manager` still uses the same execution authority.
+Raw automatic engine requests also recheck the optional automatic-ownership
+policy at their borrowed execution entry, under the existing authenticated queue
+custody. This preserves admission when an older already-running worker drains
+a request for the newer engine. An enrolled Manager/external owner, explicit
+disable or invalid policy returns exit 3 before native update work. An absent
+policy preserves standalone automation; manual requests and Manager-origin
+requests retain their existing admission. No submitting/waiting caller lock
+stands in for executor lifetime.
 `--supervised-debug` uses foreground supervision under that authority.
 `--recovery-status` reports restart-confirmed settlement availability;
 `--recover-after-restart` settles only old-boot interrupted work without
@@ -1983,8 +2343,10 @@ The classification identifies an error class, not the process holding a file.
 
 On Windows, an already-installed payload's update also observes completed write
 bytes from its existing strict containment Job. Useful silent copying may renew
-the unchanged 120-second quiet allowance; reads, CPU use and unchanged counters
-cannot. The 240-second target budget remains absolute, with its existing
+the unchanged 600-second quiet allowance; reads, CPU use and unchanged counters
+cannot. The quiet allowance covers Copilot's read-only fingerprint, copy and
+hash passes over a large payload before it writes. The 1200-second target
+budget remains absolute, with its existing
 process-tree cleanup reserve. Accounting failure stops acquisition after strict
 settlement and never licenses a retry. Default installer, activation-preserving
 install and POSIX observation are unchanged. Write activity does not establish
@@ -2070,7 +2432,7 @@ in place; remove it by hand, or with `uninstall --project <name>
 
 A normal refusal is a **claims bounce**, not an instruction to add `--force`.
 It names active worktree records and their locally recorded unsettled resources,
-then directs the agent to inspect `--project <project> claims <worktree-id>`
+then directs the agent to inspect `--project <project> claims show --worktree-id <worktree-id>`
 with the same selected executable. Help the rightful owners finish the work,
 merge PRs through their required review flow, settle resource obligations,
 and use normal `finalize` before retrying unregister. Keep the unregister
@@ -2151,14 +2513,33 @@ to the effort after release.
 
 `repos gh <repo> -- <gh arguments...>` runs GitHub CLI with the repository's
 resolved account. Keep using this scoped entry rather than switching to an
-ambient `gh` account when a shell argument fails.
+ambient `gh` account when a shell argument fails. For supported
+repository-scoped `pr`, `issue`, `run`, `release`, `workflow`, and `repo`
+command forms, `repos gh` supplies `-R <owner/repo>` (or positional
+`<owner/repo>` for `repo view`) from the selected repository whenever the
+forwarded command lacks an explicit repository selector; explicit selectors
+(`-R`/`--repo`, URL targets, or positional repository arguments) are preserved,
+and `api` and `auth` receive no repository flags. For PR/issue creation,
+description edits (`pr edit`, `issue edit`, and `api` `PATCH`), and PR/issue
+comments/reviews, `repos gh` automatically stamps source-worktree and
+controlling agent-worktree attribution (`<!-- agent-worktrees:source ... -->`)
+per the target repository's policy and restores valid attribution on description
+rewrites; pass `--no-attribution` before or within `<gh arguments...>` to opt
+out explicitly.
+
+On the project-independent route, attribution discovers the source worktree
+from the invocation directory. The explicit GitHub destination still selects
+the account and publication policy; it does not select the source worktree.
 
 **Windows PowerShell with a `.ps1` entry:** quote comma-joined values such as
 `--json 'number,title'` and `--label 'bug,triaged'`. PowerShell evaluates an
 unquoted literal `number,title` as an array before the script starts; forwarding
-`@args` cannot recover the lost grouping. This differs from a native `gh.exe`
-invocation and can also break a command that combines `--json` with a correctly
-quoted, spaced `--search` value.
+`@args` cannot recover the lost grouping. When a forwarded command fails with a
+GitHub CLI argument error matching a comma-split `--json` value, `repos gh`
+keeps the original failure output and exit status and prints one diagnostic line
+on stderr suggesting `--json 'field1,field2'`. This differs from a native
+`gh.exe` invocation and can also break a command that combines `--json` with a
+correctly quoted, spaced `--search` value.
 
 ```powershell
 $aw = '<agent-worktrees catalog argv[0]>'
@@ -2173,6 +2554,11 @@ Both a quoted literal and a string variable preserve the comma list through the
 PowerShell script boundary. Quote spaced values normally as well. This guidance
 does not claim that a native Windows shim is installed or repair arguments
 after PowerShell has already split them.
+
+The generated Worktrees PowerShell payload entry forwards object pipelines to
+the selected command as UTF-8 text. A new-footprint slot must advertise
+pipeline forwarding; otherwise piped calls stay on the compatible payload
+dispatcher. Native redirected standard input remains a separate byte stream.
 
 ### Bulk account resolution (`repos account list --json --with-resolutions`)
 
@@ -2339,7 +2725,7 @@ files untouched and carry no `files=` token:
 | `refreshed` | Ref and files advanced together |
 | `current` | Already up to date; the index matches the ref |
 | `none` | A bare repo with no index or checked-out files; nothing to refresh |
-| `stale-index` | The index does not match the ref (for example, an earlier ref-only sync); ref left unmoved |
+| `stale-index` | The index does not match the ref, and no verified prior ref-only sync chain in the branch reflog explains it (for example, staged local edits, an intentional staged revert, or an unmerged index); ref left unmoved. A clean index whose exact tree matches a commit from an unbroken trailing plumbing `update-ref` chain in the branch reflog, with no affected working-tree files modified after that advance, is refreshed automatically once dirty and collision checks pass. |
 | `dirty` | The checked-out files have local edits; ref left unmoved |
 | `collision` | An untracked or ignored local path is in the way of a newly tracked one; ref left unmoved |
 | `index-locked` | Another git process holds the anchor's `index.lock`; ref left unmoved |
@@ -2356,6 +2742,13 @@ returns `{contract: 1, entries: [...]}` with installed/enabled distinctions,
 payload, selected-runtime and observed-running versions, installation provenance,
 update readiness and actionable limitations. `execution_source` identifies the
 executing engine installation for attribution of its durable requests.
+The additive `automatic_update_capabilities` list declares
+`queued-automatic-ownership/v1` and `borrowed-engine-automatic-ownership/v1`
+only when the executing immutable engine and its shared policy implementation
+belong to that selected runtime. Missing, older or foreign support returns an
+empty list, not inferred capability from a newer payload or package version.
+Older version-1 readers may ignore this list. These declarations do not establish
+support for a separate Manager policy writer or change any caller's dispatch.
 It does not enqueue work, acquire
 payloads, start services or request credentials. Missing running evidence is
 unknown, not the on-disk package version.
@@ -2643,9 +3036,15 @@ attached/detached, changes pushed, worktree finalized/reaped, and
 `~/.agent-worktrees/logs/activity.jsonl`. Unlike the per-PID launcher
 setup logs under `$TMPDIR/worktree-setup-logs` (capped at the 10 newest
 and wiped on reboot), this log persists across reboots and keeps a
-rolling 7-day window, so session-lifecycle anomalies can be reconstructed
-after the fact. Every event carries the worktree id and, where known, the
-session id.
+rolling 7-day window (1 day for high-volume `boot_trace` launch timing), so
+session-lifecycle anomalies can be reconstructed after the fact. Every event
+carries the worktree id and, where known, the session id. Long-lived readers
+such as the resident status monitor never keep a large log decoded in memory:
+a log over 8 MiB is streamed for exact-match filters, retaining only a cursor
+and the matching records, and the monitor's health response reports its own
+`memory.rss_bytes` / `memory.peak_rss_bytes`. A combined worktree/launch and
+lifecycle-event filter reuses that event's incremental cursor, so per-worktree
+sweeps never rescan the whole log for each worktree.
 
 ```bash
 agent-worktrees activity                       # full retained log (table)
@@ -2667,10 +3066,12 @@ directories there come from older launchers, especially unsealed, detached or
 `exec`-style invocations. Current launchers use the shared OS-cache policy and
 disable writes when installation evidence is unavailable, stopping that new
 per-invocation growth. This does not itself remove the old backlog.
-Run `agent-worktrees python-cache prune` (dry run) to
-size the backlog, then `--apply` to reclaim it (on Windows or macOS, where no
-process scan exists, add `--allow-age-only` once no affected runtime is
-running). See
+On Windows, use `python-cache collect --contract`, then the absolute-root
+dry-run command reported by `python-cache status` or `doctor`. Review measured
+and held bytes separately. Only an authorized `--apply` revalidates the
+qualified reclamation proof. Do not substitute age-only pruning for a failed
+proof. The older `prune` interface remains available with its separate policy.
+See
 [Python bytecode caches](#python-bytecode-caches-python-cache-prune).
 
 ### Handoff trace (Tier C)

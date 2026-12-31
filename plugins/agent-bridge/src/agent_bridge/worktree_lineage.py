@@ -61,6 +61,7 @@ _LINEAGE_TIMEOUT_S = 10.0
 
 def _run(
     args: list[str], cwd: str | None = None, *, owner_prefix: tuple[str, ...] | None = None,
+    copilot_home: str | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Shell ``agent-worktrees <args>`` fail-open; return the completed process
     or ``None`` when the selected owner is unavailable / the call could not run.
@@ -88,6 +89,9 @@ def _run(
                 raise AcquisitionRefused("worktree_writer_unconfirmed", "retained lineage owner is unavailable")
             log.debug("agent-worktrees owner unavailable -- lineage operation skipped")
             return None
+        env = _agent_worktrees_environment()
+        if isinstance(copilot_home, str) and copilot_home.strip():
+            env["COPILOT_HOME"] = copilot_home.strip()
         proc = subprocess.run(  # noqa: S603 -- selected owner command prefix
             [*prefix, *args],
             capture_output=True,
@@ -95,7 +99,7 @@ def _run(
             timeout=_LINEAGE_TIMEOUT_S,
             check=False,
             creationflags=no_window_flags(),
-            env=_agent_worktrees_environment(),
+            env=env,
             cwd=run_cwd,
         )
     except Exception as exc:  # broad by design -- fail-open contract
@@ -130,6 +134,7 @@ def register_session(
     worktree_dir: str | None = None,
     owner_prefix: tuple[str, ...] | None = None,
     hosted_activation: dict[str, Any] | None = None,
+    copilot_home: str | None = None,
 ) -> bool:
     """Register an ACP session into the ground layer (idempotent; fail-open).
 
@@ -160,7 +165,7 @@ def register_session(
         args += ["--pane", pane]
     if hosted_activation is not None:
         args += ["--retained-hosted-activation", json.dumps(hosted_activation, sort_keys=True)]
-    proc = _run(args, cwd=worktree_dir, owner_prefix=owner_prefix)
+    proc = _run(args, cwd=worktree_dir, owner_prefix=owner_prefix, copilot_home=copilot_home)
     return bool(proc and proc.returncode == 0)
 
 

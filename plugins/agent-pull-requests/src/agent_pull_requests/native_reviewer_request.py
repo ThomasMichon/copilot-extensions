@@ -1,13 +1,18 @@
 """Capability-selected review requests; acceptance is not a review verdict."""
 from __future__ import annotations
 
+from argparse import Namespace
 import json
 import subprocess
+from typing import Any
 
 from .native_command import run_command
 
 
-def failure(repo, number, error, *, provider=None, status="not-attempted"):
+def failure(
+    repo: str, number: int, error: str, *,
+    provider: str | None = None, status: str = "not-attempted",
+) -> dict[str, Any]:
     """Keep local refusals and post-dispatch uncertainty on the owner's contract."""
     return {
         "schema": "agent-worktrees.pr-review-request", "version": 1,
@@ -17,19 +22,20 @@ def failure(repo, number, error, *, provider=None, status="not-attempted"):
     }
 
 
-def run(args, prefix):
+def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     """Negotiate the selected owner, invoke once and validate its exact result."""
-    from .native_author import capability, config_options
+    from .native_author import capability, claimant_run_kwargs, config_options
 
     if args.number < 1:
         raise ValueError("--number must be positive")
+    run_kwargs = claimant_run_kwargs(args)
     support = capability(args, prefix, "reviewer-request")
     argv = [
         *prefix, "pr-author-nudge", f"--repo={args.repo}", "--json",
         f"--number={args.number}", *config_options(args),
     ]
     try:
-        response = run_command(argv, timeout=90.0)
+        response = run_command(argv, timeout=90.0, **run_kwargs)
         body = json.loads(response.stdout)
         _validate(body, args.repo, args.number, support["provider"], response.returncode)
         return (0 if body["ok"] else response.returncode or 1), body
@@ -41,7 +47,7 @@ def run(args, prefix):
         )
 
 
-def _validate(body, repo, number, provider, code):
+def _validate(body: Any, repo: str, number: int, provider: str, code: int) -> None:
     if not isinstance(body, dict):
         raise ValueError("Invalid reviewer-request response")
     actions = body.get("actions")

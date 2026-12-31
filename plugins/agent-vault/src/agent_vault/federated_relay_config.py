@@ -22,13 +22,15 @@ class AzureAuth(TypedDict):
     tenant: str
 
 
-class Grant(TypedDict):
+class Grant(TypedDict, total=False):
     principal: str
     source: str
     account: str
     recipient: str
     host: str
     action: str
+    resource: str
+    tenant: str
 
 
 class Selection(TypedDict):
@@ -48,6 +50,20 @@ class Selection(TypedDict):
     account_policy_file: str
     grants: list[Grant]
     auth: MachineAuth | AzureAuth
+
+
+RuntimeProfileName = Literal["base", "ssh", "federated-relay", "ssh-federated-relay"]
+RUNTIME_PROFILES: frozenset[str] = frozenset({
+    "base",
+    "ssh",
+    "federated-relay",
+    "ssh-federated-relay",
+})
+
+
+class DeclarativeRuntimePolicy(TypedDict):
+    runtime_profile: RuntimeProfileName
+    windows_scheduled_task: bool
 
 
 def read_reference(path: Path, limit: int = 65536) -> bytes:
@@ -138,16 +154,40 @@ def load(root: Path) -> Selection | None:
         raise ValueError("relay-auth-invalid")
     for item in auth.values():
         text(item)
-    if auth.get("resource") == "*":
+    if auth.get("resource") == "*" or auth.get("tenant") == "*":
         raise ValueError("relay-auth-invalid")
     grants = value["grants"]
     grant_fields = {"principal", "source", "account", "recipient", "host", "action"}
+    azure_extra = {"resource", "tenant"}
     if (type(grants) is not list or not 0 < len(grants) <= 128
-            or any(type(grant) is not dict or set(grant) != grant_fields for grant in grants)):
+            or any(type(grant) is not dict
+                   or set(grant) not in (grant_fields, grant_fields | azure_extra)
+                   for grant in grants)):
         raise ValueError("relay-grants-invalid")
+    normalized_grants: list[Grant] = []
     for grant in grants:
         for item in grant.values():
             text(item)
+        if grant["action"] == "get-azure-token":
+            if (set(grant) != grant_fields | azure_extra
+                    or grant["resource"] == "*" or grant["tenant"] == "*"):
+                raise ValueError("relay-grants-invalid")
+            normalized_grants.append({
+                "principal": grant["principal"], "source": grant["source"],
+                "account": grant["account"], "recipient": grant["recipient"],
+                "host": grant["host"], "action": grant["action"],
+                "resource": grant["resource"], "tenant": grant["tenant"],
+            })
+        elif grant["action"] == "get-github-token":
+            if set(grant) != grant_fields:
+                raise ValueError("relay-grants-invalid")
+            normalized_grants.append({
+                "principal": grant["principal"], "source": grant["source"],
+                "account": grant["account"], "recipient": grant["recipient"],
+                "host": grant["host"], "action": grant["action"],
+            })
+        else:
+            raise ValueError("relay-grants-invalid")
     selected_auth: MachineAuth | AzureAuth
     if auth["kind"] == "machine":
         selected_auth = {
@@ -165,9 +205,38 @@ def load(root: Path) -> Selection | None:
         "prefix": value["prefix"], "gateway_origin": value["gateway_origin"],
         "conduit_file": value["conduit_file"], "gateway_ca": value["gateway_ca"],
         "proof_key_file": value["proof_key_file"], "account_policy_file": value["account_policy_file"],
-        "grants": [{
-            "principal": grant["principal"], "source": grant["source"], "account": grant["account"],
-            "recipient": grant["recipient"], "host": grant["host"], "action": grant["action"],
-        } for grant in grants],
+        "grants": normalized_grants,
         "auth": selected_auth,
+    }
+
+
+def resolve_declarative_runtime_policy(repo_config: Path) -> DeclarativeRuntimePolicy:
+    """Resolve declarative runtime_profile and windows_scheduled_task from .agent-vault.json."""
+    target = repo_config / ".agent-vault.json" if repo_config.is_dir() else repo_config
+    if not os.path.lexists(target):
+        return {"runtime_profile": "base", "windows_scheduled_task": False}
+    value = document(target)
+    profile = value.get("runtime_profile", "base")
+    if type(profile) is not str or profile not in RUNTIME_PROFILES:
+        raise ValueError("declarative-runtime-profile-invalid")
+    raw_task = value.get("windows_scheduled_task", False)
+    if type(raw_task) is bool:
+        scheduled_task = raw_task
+    elif raw_task == "enabled":
+        scheduled_task = True
+    elif raw_task in ("absent", "preserve"):
+        scheduled_task = False
+    else:
+        raise ValueError("declarative-windows-scheduled-task-invalid")
+    if profile == "ssh":
+        resolved_profile: RuntimeProfileName = "ssh"
+    elif profile == "federated-relay":
+        resolved_profile = "federated-relay"
+    elif profile == "ssh-federated-relay":
+        resolved_profile = "ssh-federated-relay"
+    else:
+        resolved_profile = "base"
+    return {
+        "runtime_profile": resolved_profile,
+        "windows_scheduled_task": scheduled_task,
     }

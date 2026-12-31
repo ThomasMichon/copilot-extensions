@@ -12,12 +12,12 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from .models import SessionStatus
+from .session_status import SessionStatus
 
 if TYPE_CHECKING:
-    from .session_manager import Session
+    from .session_manager import Session, SessionManager
 
 log = logging.getLogger("agent-bridge")
 
@@ -38,7 +38,8 @@ def _background_recovery_backoff_seconds(failures: int) -> float:
         return 0.0
     return min(
         _BACKGROUND_RECOVERY_BACKOFF_MAX_S,
-        _BACKGROUND_RECOVERY_BACKOFF_BASE_S * (2 ** (failures - 1)),
+        # Capped before the power: the max is reached long before 2**16.
+        _BACKGROUND_RECOVERY_BACKOFF_BASE_S * (2.0 ** min(failures - 1, 16)),
     )
 
 
@@ -46,6 +47,7 @@ class _RecoveryDormancyMixin:
     """Explicit-stop dormancy, reconnect backoff, and idle auto-dormancy."""
 
     def _clear_disconnected_reattach_retry_state(self, session_id: str) -> None:
+        self = cast("SessionManager", self)
         self._disconnected_reattach_failures.pop(session_id, None)
         self._disconnected_reattach_retry_at.pop(session_id, None)
 
@@ -54,12 +56,16 @@ class _RecoveryDormancyMixin:
     ) -> None:
         from .cold_outages import manual_recovery_stop_token
 
+        self = cast("SessionManager", self)
         session.background_recovery_enabled = self._db.update_session_background_recovery(
             session.session_id, enabled,
             expected_stop_token=manual_recovery_stop_token(self, session.session_id),
         )
         if not session.background_recovery_enabled:
             self._clear_disconnected_reattach_retry_state(session.session_id)
+            from . import queued_recovery
+
+            queued_recovery.settle(session)
 
     def _can_background_dormant_after_failure(
         self, session: "Session", failures: int
@@ -105,6 +111,7 @@ class _RecoveryDormancyMixin:
         dormancy for this session (review of #3058) -- an authoritative
         recovery call below must not run against a session stop just ended.
         """
+        self = cast("SessionManager", self)
         if not session.background_recovery_enabled:
             return
         failures = self._disconnected_reattach_failures.get(rec.session_id, 0) + 1
@@ -157,6 +164,7 @@ class _RecoveryDormancyMixin:
         attempt). Held outside the lock's ``async with`` (non-reentrant) since
         a noted failure can itself call ``stop_session``, which also locks.
         """
+        self = cast("SessionManager", self)
         reattach_ok: bool | None = None
         availability_failure = False
         async with session._lifecycle_lock:

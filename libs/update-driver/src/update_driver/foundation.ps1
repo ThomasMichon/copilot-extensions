@@ -21,9 +21,14 @@ namespace CopilotExtensions {
     public static class NativeFoundationState {
         private const string Schema = "copilot-extensions.installation-foundation-operation";
         private const int MaxBytes = 32768;
-        private static readonly string[] Fields = {
+        private static readonly string[] CoreFields = {
             "schema", "version", "operation_id", "source_hash", "boot_id", "state",
             "started_at", "finished_at", "exit_code", "error", "settled_boot_id", "settled_at"
+        };
+        private static readonly string[] Fields = {
+            "schema", "version", "operation_id", "source_hash", "boot_id", "state",
+            "started_at", "finished_at", "exit_code", "error", "settled_boot_id", "settled_at",
+            "recovery_authority", "released_at"
         };
         private static readonly HashSet<string> Generated = new HashSet<string>(StringComparer.Ordinal) {
             ".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "build", "dist",
@@ -204,13 +209,23 @@ namespace CopilotExtensions {
             return values[key] as string;
         }
         private static void Validate(Dictionary<string, object> value) {
-            if (value.Count != Fields.Length || Text(value, "schema") != Schema
+            bool hasRelease = value.ContainsKey("recovery_authority") || value.ContainsKey("released_at");
+            if ((hasRelease && (!value.ContainsKey("recovery_authority") || !value.ContainsKey("released_at") || value.Count != Fields.Length))
+                || (!hasRelease && value.Count != CoreFields.Length)
+                || Text(value, "schema") != Schema
                 || !(value["version"] is long) || (long)value["version"] != 1)
                 throw Invalid("unsupported operation schema");
+            object authorityObj = hasRelease ? value["recovery_authority"] : null;
+            object releasedObj = hasRelease ? value["released_at"] : null;
+            if ((authorityObj == null) != (releasedObj == null))
+                throw Invalid("malformed recovery authorization");
+            string bootId = Text(value, "boot_id");
             if (!Hex(Text(value, "operation_id"), 32) || !Hex(Text(value, "source_hash"), 64)
-                || !Boot(Text(value, "boot_id"))) throw Invalid("malformed operation identity");
-            foreach (string key in new[] { "started_at", "finished_at", "settled_at" }) {
-                object item = value[key];
+                || (authorityObj == null && !Boot(bootId))
+                || (authorityObj != null && value["boot_id"] != null && !Boot(bootId)))
+                throw Invalid("malformed operation identity");
+            foreach (string key in new[] { "started_at", "finished_at", "settled_at", "released_at" }) {
+                object item = value.ContainsKey(key) ? value[key] : null;
                 if (item == null && key != "started_at") continue;
                 if (!(item is long) && !(item is double) && !(item is LargeInteger))
                     throw Invalid("malformed timestamp");
@@ -234,19 +249,25 @@ namespace CopilotExtensions {
                 || (state == "interrupted" && (value["finished_at"] == null || code != null || error == null)))
                 throw Invalid("inconsistent operation outcome");
             object settled = value["settled_boot_id"], at = value["settled_at"];
-            string settledId = settled as string, bootId = Text(value, "boot_id");
+            string settledId = settled as string;
             if ((settled == null) != (at == null)
-                || (settled != null && (state != "interrupted" || !Boot(settledId)
+                || (settled != null && (state != "interrupted" || !Boot(settledId) || bootId == null
                     || settledId == bootId || settledId.Split(':')[0] != bootId.Split(':')[0])))
                 throw Invalid("malformed positive settlement");
+            if (authorityObj != null && (
+                (authorityObj as string) != "operator_repair" || settled != null
+                || state != "interrupted" || value["finished_at"] == null || reason == null))
+                throw Invalid("malformed recovery authorization");
         }
         private static byte[] Encode(Dictionary<string, object> values) {
             Validate(values);
+            bool includeRelease = values.ContainsKey("recovery_authority") && values["recovery_authority"] != null;
+            string[] activeFields = includeRelease ? Fields : CoreFields;
             using (var stream = new MemoryStream()) {
                 using (var writer = JsonReaderWriterFactory.CreateJsonWriter(stream, Utf8, false)) {
                     writer.WriteStartElement("root");
                     writer.WriteAttributeString("type", "object");
-                    foreach (string key in Fields) {
+                    foreach (string key in activeFields) {
                         object value = values[key];
                         writer.WriteStartElement(key);
                         writer.WriteAttributeString("type", value == null ? "null" : value is string ? "string" : "number");
@@ -317,7 +338,8 @@ namespace CopilotExtensions {
         }
         private static bool Fenced(Dictionary<string, object> value) {
             return value != null && (Text(value, "state") == "running" || Text(value, "state") == "interrupted")
-                && value["settled_at"] == null;
+                && value["settled_at"] == null
+                && (!value.ContainsKey("released_at") || value["released_at"] == null);
         }
         private static void Write(string root, Dictionary<string, object> value, Action owned) {
             owned();
@@ -356,7 +378,7 @@ namespace CopilotExtensions {
             if (Fenced(ReadValue(root))) throw Invalid("fenced; positive settlement required");
             ColdQueue(root);
             var value = new Dictionary<string, object>();
-            foreach (string field in Fields) value.Add(field, null);
+            foreach (string field in CoreFields) value.Add(field, null);
             value["schema"] = Schema;
             value["version"] = 1L;
             value["operation_id"] = Guid.NewGuid().ToString("N");
@@ -420,7 +442,8 @@ namespace CopilotExtensions {
                 "installer_dependency_config.py", "installer_dependency_arguments.py",
                 "runtime_launcher.py", "resolve-runtime.ps1", "versioned_runtime.py",
                 "versioned_runtime_leases.py", "versioned_runtime_construction.py",
-                "versioned_runtime_source.py", "versioned_runtime_publication.py"
+                "versioned_runtime_source.py", "versioned_runtime_publication.py",
+                "bootstrap-capture.ps1", "bootstrap-capture.exe"
             }) Ordinary(Path.Combine(plugin, "scripts", support), false, false);
             files.Sort(delegate(string left, string right) {
                 byte[] first = Utf8.GetBytes(left.Substring(common.Length).Replace('\\', '/'));
@@ -533,7 +556,8 @@ function Start-NativeFoundationProducer {
         [Parameter(Mandatory)][string]$Root,
         [Parameter(Mandatory)][string]$Plugin,
         [string]$ExpectedSourceHash,
-        [string]$AdmissionRuntimeRoot
+        [string]$AdmissionRuntimeRoot,
+        [switch]$NativeBootstrap
     )
     $digest = [CopilotExtensions.NativeFoundationState]::SourceDigest($Plugin)
     if ($PSBoundParameters.ContainsKey('ExpectedSourceHash') -and $digest -cne $ExpectedSourceHash) {
@@ -542,13 +566,20 @@ function Start-NativeFoundationProducer {
     [CopilotExtensions.NativeFoundationState]::CheckExecutionRoot($Root, $Plugin)
     . (Join-Path $Plugin 'src\update_driver\directory.ps1')
     $library = [IO.Path]::GetDirectoryName($Plugin)
-    . (Join-Path $library 'agent-procutil\src\agent_procutil\native_daemon.ps1')
+    $processOwner = Join-Path $library 'agent-procutil\src\agent_procutil'
+    if ($NativeBootstrap) {
+        . (Join-Path $processOwner 'native_bootstrap_launch.ps1')
+    } else { . (Join-Path $processOwner 'native_daemon.ps1') }
     New-NativeExecutionDirectory -Root $Root
     $log = Join-Path $Root ('foundation-launch-' + [Guid]::NewGuid().ToString('N') + '.log')
     $arguments = @($Root, $digest)
     if ($AdmissionRuntimeRoot) { $arguments += $AdmissionRuntimeRoot }
-    return Start-NativeDaemon -Script (Join-Path $Plugin 'scripts\foundation-produce.ps1') `
-        -Arguments $arguments -WorkingDirectory $Root -LogPath $log
+    $launch = @{
+        Script=(Join-Path $Plugin 'scripts\foundation-produce.ps1')
+        Arguments=$arguments; WorkingDirectory=$Root; LogPath=$log
+    }
+    if ($NativeBootstrap) { return Start-CENativeBootstrapProcess @launch -BudgetSeconds 840 }
+    return Start-NativeDaemon @launch
 }
 
 function Complete-NativeFoundationProgress {

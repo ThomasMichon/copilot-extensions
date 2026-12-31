@@ -47,9 +47,14 @@ Classify the change proportionately, following design principle 0 in
 Prefer the simplest complete implementation, composition with existing owners,
 and bounded work over parallel frameworks, extra daemons, repeated discovery
 or speculative abstractions. Assess meaningful performance and lifecycle
-costs, not just the apparent size of the diff. Ground a blocking concern in a
-specific conflict or material structural problem and explain the smallest
-coherent correction.
+costs, not just the apparent size of the diff. Actively challenge slowness
+introduced in the name of "safety": excessive per-call guards, uncached
+defensive refreshes without failure backoff, multi-hop shell wrapper chains on
+hot or polling paths, unbatched per-repo or per-plugin spawns, and coarse state
+locks held across I/O, Git, or subprocesses that starve interactive hooks into
+timeouts or lock-busy blindness. Ground a blocking concern in a specific
+conflict or material structural problem and explain the smallest coherent
+correction.
 
 ## Planning and citations
 

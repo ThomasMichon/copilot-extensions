@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -50,7 +50,7 @@ class _ItemRepresentationMixin:
         source, file_path = records[0].source, records[0].file_path
         content_hash = item_content_hash([r.content_hash for r in records])
 
-        centroids: dict[str, np.ndarray] = {}
+        centroids: dict[str, np.ndarray[Any, Any]] = {}
         chunk_ids = [r.chunk_id for r in records]
         for model_id in models:
             vt = self._vector_tables[model_id]
@@ -62,7 +62,7 @@ class _ItemRepresentationMixin:
                 continue
             # Preserve line order; weight each chunk by its line span so longer
             # chunks pull the centroid proportionally.
-            vlist: list[np.ndarray] = []
+            vlist: list[np.ndarray[Any, Any]] = []
             wlist: list[float] = []
             for r in records:
                 v = vec_map.get(r.chunk_id)
@@ -110,10 +110,35 @@ class _ItemRepresentationMixin:
     def iter_item_representations(self, *, strict: bool = False) -> Iterator[ItemRepresentation]:
         """Yield an ``ItemRepresentation`` for every distinct content item.
 
-        Drives the offline clustering pass.  Items with no pooled centroid
-        (no vectors yet) are skipped.
+        Drives the offline clustering pass via one bulk content-metadata scan
+        plus one streaming scan per registered model table, avoiding N+1
+        per-item queries while preserving deterministic ``(source, file_path)``
+        ordering. Items with no pooled centroid (no vectors yet) are skipped.
         """
-        for source, file_path in self._content.distinct_items(strict=strict):
-            rep = self.item_representation(source, file_path, strict=strict)
-            if rep is not None and rep.centroids:
-                yield rep
+        grouped = self._content.all_item_chunk_meta(strict=strict)
+        if not grouped:
+            return
+        keys = sorted(grouped)
+        chunk_to_item: dict[str, tuple[int, int, float]] = {}
+        for idx, key in enumerate(keys):
+            for pos, (cid, _chash, lstart, lend) in enumerate(grouped[key]):
+                chunk_to_item[cid] = (idx, pos, float(max(lend - lstart + 1, 1)))
+
+        item_centroids: list[dict[str, np.ndarray[Any, Any]]] = [{} for _ in keys]
+        for model_id, vt in self._vector_tables.items():
+            pooled = vt.pool_item_centroids(chunk_to_item, strict=strict)
+            for idx, centroid in pooled.items():
+                item_centroids[idx][model_id] = centroid
+
+        for idx, (source, file_path) in enumerate(keys):
+            centroids = item_centroids[idx]
+            if not centroids:
+                continue
+            chunks = grouped[(source, file_path)]
+            yield ItemRepresentation(
+                source=source,
+                file_path=file_path,
+                centroids=centroids,
+                content_hash=item_content_hash([c[1] for c in chunks]),
+                chunk_count=len(chunks),
+            )

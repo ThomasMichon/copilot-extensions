@@ -2,28 +2,119 @@
 """Native Textual region widgets extracted from ``engine.py``."""
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping, Sequence
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, TypedDict, cast
 
+from rich.console import Group
 from rich.text import Text
-from textual.widget import Widget
+from textual import events
+from textual.app import App
+from textual.geometry import Size
 from textual.visual import Visual
+from textual.widget import Widget
 from textual.widgets import OptionList
 from textual.widgets.option_list import Option
 
 from .deferred_row import DeferredRow
 from .engine_helpers import (
     _NO_FLEX_COLUMN,
-    fit,
     row_sess_pulses,
 )
+from .engine_render_types import (
+    ColumnSpec, FrameSegments, Record, RenderLine, RenderRow, RenderSelection, Stop, WorktreesView,
+    fit_columns, read_feedback,
+)
+from .listview import ListView
+from .pivot_manifest import RegisteredPivot
+from .source_read_notices import ReadFeedback
 
 if TYPE_CHECKING:
-    from .engine import PickerScreen
+    from typing_extensions import Unpack
+
+_SegmentKey = Literal["header", "chrome", "body", "footer"]
+_WidgetT = TypeVar("_WidgetT", bound=Widget)
+_RowFingerprints = tuple[tuple[object, ...], ...]
+_WorkerFingerprints = tuple[tuple[str | None, tuple[tuple[object, ...], ...]], ...]
+_DataSignature = tuple[
+    str, int, int, int, tuple[str, ...], int, str | None, str | None, int, bool,
+    str, int, _RowFingerprints | tuple[str, ...], _WorkerFingerprints,
+    tuple[ReadFeedback, ...], int, int,
+]
 
 
-def _worktree_fingerprint(rows):
-    fields = ("id", "title", "state", "age_secs", "used_at", "used", "sess",
+class _WidgetOptions(TypedDict, total=False):
+    name: str | None
+    id: str | None
+    classes: str | None
+    disabled: bool
+    markup: bool
+
+
+class _OptionListOptions(_WidgetOptions, total=False):
+    compact: bool
+
+
+class RegionHost(Protocol):
+    """Picker state and operations used by the native widgets."""
+
+    sel: Stop
+    btn_idx: int
+    _nav_dirty: bool
+    _nf_syncing: bool
+    _nf_mounted: bool
+    htab: int
+    machine_idx: int
+    cmd_mode: bool
+    pulse: int
+    update_state: str
+    manager_update_state: str
+    list_view: ListView
+    worktrees_view: WorktreesView
+    wt_sel: RenderSelection
+
+    @property
+    def BINDING_KEYS(self) -> Collection[str]: ...
+
+    @property
+    def size(self) -> Size: ...
+
+    @property
+    def app(self) -> App[object]: ...
+
+    def query_one(self, selector: str, expect_type: type[_WidgetT]) -> _WidgetT: ...
+    def refresh(self) -> Widget: ...
+    def _frame_segments(self, *, include_body: bool = True) -> FrameSegments: ...
+    def _join_lines(self, lines: Sequence[RenderLine], width: int) -> Text: ...
+    def _widget_for_zone(self, zone: str) -> str: ...
+    def region_head(self, zone: str) -> Stop: ...
+    def default_sel(self) -> Stop: ...
+    def _dispatch_key(self, key: str, character: str | None = None) -> object: ...
+    def _sync_focus_to_sel(self) -> None: ...
+    def _build_chrome_vrows(self, width: int) -> list[RenderRow]: ...
+    def _chrome_split(self, chrome: list[RenderRow]) -> tuple[list[RenderRow], list[RenderRow]]: ...
+    def _build_data_vrows(self, width: int, sel: Stop | None = None) -> list[RenderRow]: ...
+    def _reg_pivot(self) -> RegisteredPivot | None: ...
+    def button_set(self) -> Sequence[str]: ...
+    def _registered_button_labels(self, reg: RegisteredPivot) -> Sequence[str]: ...
+    def _activate(self) -> None: ...
+    def _kind(self) -> str: ...
+    def _task_rows(self) -> Sequence[Record]: ...
+    def maint_records(self) -> Sequence[Record]: ...
+    def _wt_visible_records(self) -> Sequence[Record]: ...
+    def _worktree_supervised_workers_index(
+        self, records: Sequence[Record],
+    ) -> Mapping[str | None, Sequence[Record]]: ...
+    def _in_configuration(self) -> bool: ...
+    def _config_section_key(self) -> tuple[str, str] | None: ...
+    def current_list(self) -> tuple[Sequence[ColumnSpec], Sequence[tuple[str, Sequence[Record]]]]: ...
+    def _row_key(self, rec: Record) -> str | None: ...
+    def _wt_track_focus(self) -> None: ...
+    def _l_ids(self) -> Sequence[str]: ...
+
+
+def _worktree_fingerprint(rows: Sequence[Record]) -> _RowFingerprints:
+    fields = ("id", "title", "state", "pr_session_active", "age_secs", "used_at", "used", "sess",
               "activity", "live_intent", "live_rest", "status_markers",
               "_manager_scope", "_manager_scope_state")
     return tuple(
@@ -47,14 +138,16 @@ class _PickerSegment(Widget):
 
     can_focus = False
 
-    def __init__(self, screen: PickerScreen, seg_key: str,
-                 rows: slice | None = None, **kw) -> None:
+    def __init__(
+        self, screen: RegionHost, seg_key: _SegmentKey,
+        rows: slice | None = None, **kw: Unpack[_WidgetOptions],
+    ) -> None:
         super().__init__(**kw)
         self._screen = screen
         self._seg_key = seg_key
         self._rows = rows
 
-    def render(self):
+    def render(self) -> Text:
         seg = self._screen._frame_segments(include_body=False)
         lines = seg[self._seg_key]
         if self._rows is not None:
@@ -82,7 +175,7 @@ class _FocusRegion(Widget):
     can_focus = True
     _zone: str = ""
 
-    def __init__(self, screen: PickerScreen, **kw) -> None:
+    def __init__(self, screen: RegionHost, **kw: Unpack[_WidgetOptions]) -> None:
         super().__init__(**kw)
         self._screen = screen
 
@@ -96,7 +189,7 @@ class _FocusRegion(Widget):
             scr.sel = scr.region_head(self._zone)
             scr.refresh()
 
-    def on_key(self, event) -> None:
+    def on_key(self, event: events.Key) -> None:
         scr = self._screen
         key = event.key
         # Global pivot/machine shortcuts stay owned by the picker's BINDINGS: let
@@ -114,7 +207,7 @@ class _FocusRegion(Widget):
         scr._sync_focus_to_sel()
         scr.refresh()
 
-    def on_click(self, event) -> None:
+    def on_click(self, event: events.Click) -> None:
         # Pointer parity (#88 NF4): clicking a region focuses it (Textual does
         # this for a focusable widget; on_focus then points sel at the region
         # head). Subclasses that address a finer target (a data row) override.
@@ -126,7 +219,7 @@ class _PickerPivots(_FocusRegion):
 
     _zone = "V"
 
-    def render(self):
+    def render(self) -> Text:
         scr = self._screen
         seg = scr._frame_segments(include_body=False)
         return scr._join_lines(seg["header"][1:2], seg["W"])
@@ -138,7 +231,7 @@ class _PickerMachine(_FocusRegion):
 
     _zone = "M"
 
-    def render(self):
+    def render(self) -> Text:
         scr = self._screen
         W = scr.size.width or 100
         chrome = scr._build_chrome_vrows(W)
@@ -152,7 +245,7 @@ class _PickerButtons(_FocusRegion):
 
     _zone = "BTN"
 
-    def on_click(self, event) -> None:
+    def on_click(self, event: events.Click) -> None:
         scr = self._screen
         reg = scr._reg_pivot()
         if event.y == 0 and reg is not None and scr.button_set():
@@ -168,7 +261,7 @@ class _PickerButtons(_FocusRegion):
                 x += len(label) + 5
         event.stop()
 
-    def render(self):
+    def render(self) -> Text:
         scr = self._screen
         W = scr.size.width or 100
         chrome = scr._build_chrome_vrows(W)
@@ -180,11 +273,11 @@ class _PickerNotices(Widget):
 
     can_focus = False
 
-    def __init__(self, screen, **kw):
+    def __init__(self, screen: RegionHost, **kw: Unpack[_WidgetOptions]) -> None:
         super().__init__(**kw)
         self._screen = screen
 
-    def render(self):
+    def render(self) -> Text:
         scr = self._screen
         lines = scr.worktrees_view.notice_lines() if scr._kind() == "worktrees" else []
         return scr._join_lines(lines, self.size.width or 100)
@@ -209,13 +302,13 @@ class _PickerStickyHeader(Widget):
 
     can_focus = False
 
-    def __init__(self, **kw) -> None:
+    def __init__(self, **kw: Unpack[_WidgetOptions]) -> None:
         super().__init__(**kw)
-        self._colhdr_line = None
-        self._section_line = None
+        self._colhdr_line: Text | None = None
+        self._section_line: Text | None = None
         self.display = False
 
-    def set_lines(self, colhdr_line, section_line,
+    def set_lines(self, colhdr_line: Text | None, section_line: Text | None,
                   keep_space: bool = False) -> None:
         # ``keep_space`` decouples *what to show* from *does the region exist*:
         # see the class docstring -- while scrolled, this 2-row region stays
@@ -234,8 +327,7 @@ class _PickerStickyHeader(Widget):
         self.display = want_display
         self.refresh()
 
-    def render(self):
-        from rich.console import Group
+    def render(self) -> Group:
         top = self._colhdr_line if self._colhdr_line is not None else Text("")
         bot = self._section_line if self._section_line is not None else Text("")
         return Group(top, bot)
@@ -253,33 +345,33 @@ class _PickerNativeData(OptionList):
     """
 
     can_focus = True
-    _SENTINEL_SEL = ("__native__", -1)
+    _SENTINEL_SEL: Stop = ("__native__", -1)
     #: Keys OptionList owns natively; everything else routes through the manual
     #: model so Tab/pivot/machine behave as elsewhere.
     _NATIVE_KEYS = frozenset({"up", "down", "home", "end", "pageup", "pagedown",
                               "enter"})
 
-    def __init__(self, screen, **kw) -> None:
+    def __init__(self, screen: RegionHost, **kw: Unpack[_OptionListOptions]) -> None:
         super().__init__(**kw)
         self._screen = screen
-        self._stops = []          # option index -> sel stop (None = header row)
-        self._sections = []       # option index -> section label active there
-        self._section_texts = {}  # section label -> its header Text (for sticky)
-        self._kinds = []          # option index -> VRow kind ('section' etc.)
-        self._l_rows = {}         # worktree row key -> (option index, rec, li, alt)
-        self._colhdr_index = None  # option index of the pivot's column header
-        self._colhdr_text = None   # its Text (for sticky), or None (no colhdr)
-        self._sig = None          # last data signature (rebuild only on change)
+        self._stops: list[Stop | None] = []      # None = header row
+        self._sections: list[str | None] = []   # section active at each option
+        self._section_texts: dict[str, Text] = {}
+        self._kinds: list[str | None] = []
+        self._l_rows: dict[str, tuple[int, Record, int, bool]] = {}
+        self._colhdr_index: int | None = None
+        self._colhdr_text: Text | None = None
+        self._sig: _DataSignature | None = None
         self._syncing = False
         self._suppress_activate = False   # one-shot: gutter click toggled, don't open
 
     # ---- data <-> options -------------------------------------------------
-    def _signature(self):
+    def _signature(self) -> _DataSignature:
         scr = self._screen
-        from .source_read_notices import worktree_read_feedback
         wt = tuple(sorted(scr.wt_sel.ids)) if hasattr(scr, "wt_sel") else ()
         kind = scr._kind()
-        worker_fp = ()
+        worker_fp: _WorkerFingerprints = ()
+        fp: _RowFingerprints | tuple[str, ...]
         # A cheap per-pivot data-size probe so the options rebuild when the
         # active pivot's rows change (tasks load, maintenance candidates), not
         # only when the worktrees list does. ``fp`` (review finding, #2228 P4)
@@ -326,12 +418,12 @@ class _PickerNativeData(OptionList):
                 scr.size.width, getattr(scr, "cmd_mode", False),
                 getattr(scr.list_view, "query", ""),
                 getattr(scr.list_view, "sort_index", 0), fp, worker_fp,
-                tuple(notice for notice in worktree_read_feedback(scr) if not notice.cached)
+                tuple(notice for notice in read_feedback(scr) if not notice.cached)
                 if kind == "worktrees" else (),
                 getattr(scr.list_view, "group_index", 0),
                 getattr(scr.list_view, "status_index", 0))
 
-    def _rebuild(self):
+    def _rebuild(self) -> None:
         scr = self._screen
         W = scr.size.width or 100
         # Data-only build (chrome renders separately); resilient to an early mount.
@@ -354,31 +446,33 @@ class _PickerNativeData(OptionList):
             self._colhdr_index = None
             self._colhdr_text = None
             cur_label = None
-            opts = []
+            opts: list[Option] = []
             for vr in data:
-                stop = getattr(vr, "stop", None)
+                # The native data list has one stop per option; multi-stop rows
+                # are only used by the manual renderer's chrome.
+                stop = cast("Stop | None", vr.stop)
                 text = vr.text if isinstance(vr.text, (Text, Visual)) else Text(str(vr.text))
-                kind = getattr(vr, "kind", None)
-                ps = getattr(vr, "pin_section", None)
+                kind = vr.kind
+                ps = vr.pin_section
                 cur_label = ps[0] if ps else cur_label
                 if kind == "section" and cur_label is not None:
-                    self._section_texts[cur_label] = text
+                    self._section_texts[cur_label] = cast(Text, text)
                 if kind == "colhdr" and self._colhdr_index is None:
                     # Exactly one column-header row per pivot (Phase 9 item 1):
                     # pin it independently of the current-section band.
                     self._colhdr_index = len(opts)
-                    self._colhdr_text = text
+                    self._colhdr_text = cast(Text, text)
                 idx = len(opts)
                 opts.append(Option(text, disabled=stop is None))
                 self._stops.append(stop)
                 self._sections.append(cur_label)
                 self._kinds.append(kind)
                 # Row key for the #171 selection-only repaint (skip a full rebuild).
-                rec = getattr(vr, "data", None)
-                if stop is not None and stop[0] == "L" and rec is not None:
+                if stop is not None and stop[0] == "L" and vr.data is not None:
+                    rec = cast(Record, vr.data)
                     rid = scr._row_key(rec)
                     if rid is not None:
-                        self._l_rows[rid] = (idx, rec, stop[1], getattr(vr, "alt", False))
+                        self._l_rows[rid] = (idx, rec, stop[1], vr.alt)
             if opts:
                 self.add_options(opts)
             if preserve_scroll and old_scroll_y:
@@ -389,13 +483,13 @@ class _PickerNativeData(OptionList):
         self._sync_from_sel(quiet=preserve_scroll)
         self._update_sticky()
 
-    def _index_for_stop(self, stop):
+    def _index_for_stop(self, stop: Stop) -> int | None:
         for i, s in enumerate(self._stops):
             if s == stop:
                 return i
         return None
 
-    def _first_enabled_index(self):
+    def _first_enabled_index(self) -> int | None:
         """The option index of the list's topmost focusable row (the first
         non-``None`` stop) -- used to force a full scroll-to-top when focus
         lands there (Phase 9 item 1, #3307), since it is usually several rows
@@ -403,7 +497,7 @@ class _PickerNativeData(OptionList):
         return next((i for i, s in enumerate(self._stops) if s is not None),
                     None)
 
-    def _sync_from_sel(self, *, quiet: bool = False):
+    def _sync_from_sel(self, *, quiet: bool = False) -> None:
         """Point the native cursor at the option owning the engine's ``sel``.
 
         ``quiet`` re-applies ``highlighted`` (via ``set_reactive``, bypassing
@@ -431,7 +525,7 @@ class _PickerNativeData(OptionList):
         finally:
             self._syncing = False
 
-    def _update_sticky(self):
+    def _update_sticky(self) -> None:
         """Pin the column header + current section header above the list when
         their own source rows have scrolled out of view (#88 NF5-5; Phase 9
         item 1, #3307). Hidden at the top of the list when NEITHER needs
@@ -463,7 +557,7 @@ class _PickerNativeData(OptionList):
             section_line = self._section_texts.get(label) if label else None
         sticky.set_lines(colhdr_line, section_line, keep_space=True)
 
-    def refresh_data(self):
+    def refresh_data(self) -> None:
         """Called by the screen on a state change (in place of a plain
         ``refresh()``): rebuild the options only when the data signature changed
         -- so plain cursor moves stay smooth and native -- else just mirror
@@ -516,7 +610,7 @@ class _PickerNativeData(OptionList):
             return
         self._rebuild()
 
-    def _try_content_repaint(self, new_sig) -> bool:
+    def _try_content_repaint(self, new_sig: _DataSignature) -> bool:
         """Repaint only the worktree rows whose own content (title/age_secs/
         sess) changed, in place. Returns True if it fully handled the
         update; False to fall back to :meth:`_rebuild`.
@@ -524,8 +618,8 @@ class _PickerNativeData(OptionList):
         Applies only when the signature delta is *content-only*: the pivot is
         Worktrees, every field except ``fp`` (index 12) is unchanged, the row
         COUNT and ORDER (the ``fp`` id sequence) are unchanged, and -- the
-        safety condition that matters most -- no differing row's ``state``
-        field itself changed. A state change can move a row into a different
+        safety condition that matters most -- no differing row's state or PR
+        session activity changed. Either can move a row into a different
         section (Active/Recent/Completed), which shifts the index of every
         row after it in the rebuilt option list; this fast path can only ever
         be correct for a pure content edit that leaves every row exactly
@@ -548,15 +642,13 @@ class _PickerNativeData(OptionList):
         changed = [i for i in range(len(old_fp)) if old_fp[i] != new_fp[i]]
         if not changed:
             return False
-        # No differing row may have changed STATE (fp index 2 within each
-        # per-row tuple) -- see the docstring above.
-        if any(old_fp[i][2] != new_fp[i][2] for i in changed):
+        if any(old_fp[i][2:4] != new_fp[i][2:4] for i in changed):
             return False
         scr = self._screen
         W = scr.size.width or 100
         try:
             cols, _sections = scr.current_list()
-            lcols = fit(cols, W - 2, _NO_FLEX_COLUMN, 0)
+            lcols = fit_columns(cols, W - 2, _NO_FLEX_COLUMN, 0)
             rows = scr._wt_visible_records()
         except Exception:
             return False
@@ -595,7 +687,7 @@ class _PickerNativeData(OptionList):
             self._l_rows[rid] = (idx, rec, li, alt)
         return True
 
-    def _try_selection_repaint(self, new_sig) -> bool:
+    def _try_selection_repaint(self, new_sig: _DataSignature) -> bool:
         """Invalidate painted checkbox strips without replacing row prompts.
         Returns True if handled; False to fall back to :meth:`_rebuild`.
 
@@ -620,7 +712,7 @@ class _PickerNativeData(OptionList):
         self._clear_caches()
         return True
 
-    def _try_pulse_repaint(self, new_sig) -> bool:
+    def _try_pulse_repaint(self, new_sig: _DataSignature) -> bool:
         """Invalidate live-glyph strips once, retaining deferred row prompts.
         Returns True if handled; False to fall back to :meth:`_rebuild`.
 
@@ -642,7 +734,7 @@ class _PickerNativeData(OptionList):
             return False
         if old[5] == new_sig[5]:
             return False
-        if any(row_sess_pulses(rec.get("sess", ""))
+        if any(row_sess_pulses(cast(str, rec.get("sess", "")))
                for _idx, rec, _li, _alt in self._l_rows.values()):
             # Clear old strips, not off-screen prompts; factories read current pulse.
             self._clear_caches()
@@ -651,7 +743,7 @@ class _PickerNativeData(OptionList):
     def on_mount(self) -> None:
         self._rebuild()
 
-    def on_resize(self, event) -> None:
+    def on_resize(self, event: events.Resize) -> None:
         # Rebuild at the real width once layout assigns it (the first rebuild may
         # run at the size fallback before the screen is sized) -- keeps the
         # full-width section rules in parity with the text-line body.
@@ -670,7 +762,7 @@ class _PickerNativeData(OptionList):
             scr.refresh()
         self._sync_from_sel()
 
-    def on_option_list_option_highlighted(self, event) -> None:
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         if self._syncing:
             return
         scr = self._screen
@@ -709,7 +801,7 @@ class _PickerNativeData(OptionList):
             self.scroll_home(animate=False, immediate=True)
         self._update_sticky()
 
-    def on_option_list_option_selected(self, event) -> None:
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         # Enter / click on a row -> activate (open its submenu etc.), the native
         # parallel to the manual Enter path -- unless the press was a checkbox
         # gutter toggle (mouse multi-select), which suppresses this one open.
@@ -718,7 +810,7 @@ class _PickerNativeData(OptionList):
             return
         self._screen._activate()
 
-    async def _on_mouse_down(self, event) -> None:
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
         # Mouse multi-select (#88 NF5-5): a press in the checkbox gutter (the
         # first two cells) toggles that row's multi-select; the resulting
         # OptionList selection is then suppressed (see above) so the row does not
@@ -739,7 +831,7 @@ class _PickerNativeData(OptionList):
                     scr.refresh()
         await super()._on_mouse_down(event)
 
-    def on_key(self, event) -> None:
+    def on_key(self, event: events.Key) -> None:
         scr = self._screen
         key = event.key
         # Global pivot/machine shortcuts + OptionList's own native bindings

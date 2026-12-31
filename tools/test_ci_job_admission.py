@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import os
-import json
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_job_admission as admission  # noqa: E402
@@ -37,6 +34,7 @@ import ci_job_admission as admission  # noqa: E402
     (".github/workflows/ci.yml", (True, True, True)),
     (".github/actions/future-policy/action.yml", (True, True, True)),
     ("TESTING.md", (True, True, True)),
+    ("docs/testing/focused-packet-catalog.md", (True, True, True)),
     ("pyproject.toml", (True, True, True)),
     ("conftest.py", (True, True, True)),
     ("efforts/active/example/artifacts/probe.py", (True, True, True)),
@@ -96,7 +94,7 @@ def git(repo: Path, *args: str) -> str:
     result = subprocess.run(
         ["git", "-C", str(repo), "-c", "core.hooksPath=", *args],
         capture_output=True, text=True, timeout=15,
-        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
@@ -126,7 +124,7 @@ def test_actual_cli_uses_pinned_diff_and_refuses_unavailable_evidence(tmp_path: 
         [sys.executable, str(Path(admission.__file__)), "--event", "pull_request",
          "--base", "0" * 40, "--head", head, "--repository", str(tmp_path)],
         capture_output=True, text=True, timeout=40,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 1
     assert "cannot establish changed-path admission" in result.stderr
@@ -145,123 +143,3 @@ def test_actual_cli_uses_pinned_diff_and_refuses_unavailable_evidence(tmp_path: 
 def test_incomplete_commit_ids_are_not_accepted(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="full base and head"):
         admission.changed_paths(tmp_path, "HEAD", "0" * 40)
-
-
-def workflow() -> dict:
-    return yaml.safe_load(
-        (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    )
-
-
-@pytest.mark.parametrize("job,key", [
-    ("fleet-native-linux", "fleet_contracts"), ("fleet-native-windows", "fleet_contracts"),
-    ("worktree-manager", "manager_contracts"), ("agent-dispatch-service", "dispatch_contracts"),
-    ("agent-chat-service-linux", "chat_contracts"),
-    ("agent-chat-service-windows", "chat_contracts"),
-])
-def test_actual_job_admission_and_full_manual_override(job: str, key: str) -> None:
-    cfg = workflow()["jobs"][job]
-    assert cfg["needs"] == "discover"
-    expression = cfg["if"]
-    assert "always() && !cancelled()" in expression
-    for event, base, promotion, discovery, validated, selected, cancelled, expected in (
-        ("pull_request", "dev", "", "success", "true", "false", False, False),
-        ("pull_request", "dev", "", "success", "true", "true", False, True),
-        ("pull_request", "main", "", "success", "true", "true", False, False),
-        ("pull_request", "dev", "", "skipped", "true", "true", False, False),
-        ("pull_request", "dev", "", "failure", "true", "true", False, False),
-        ("pull_request", "dev", "", "success", "", "true", False, False),
-        ("pull_request", "dev", "", "success", "true", "true", True, False),
-        ("push", "", "", "success", "true", "true", False, True),
-        ("push", "", "", "failure", "", "", False, True),
-        ("workflow_dispatch", "", "123", "success", "true", "true", False, True),
-        ("workflow_dispatch", "", "123", "failure", "", "", False, True),
-        ("workflow_dispatch", "", "", "skipped", "", "", False, True),
-        ("workflow_dispatch", "", "", "skipped", "", "", True, False),
-    ):
-        replacements = {
-            "always()": "True",
-            "!cancelled()": repr(not cancelled),
-            "github.event_name": repr(event),
-            "github.event.pull_request.base.ref": repr(base),
-            "inputs.promotion_run": repr(promotion),
-            "needs.discover.result": repr(discovery),
-            "needs.discover.outputs.admission_validated": repr(validated),
-            f"needs.discover.outputs.{key}": repr(selected),
-        }
-        translated = expression
-        for name, value in replacements.items():
-            translated = translated.replace(name, value)
-        translated = translated.replace("&&", " and ").replace("||", " or ")
-        assert eval(translated, {"__builtins__": {}}, {}) is expected
-
-
-def gate_result(needs: dict) -> subprocess.CompletedProcess[str]:
-    step = workflow()["jobs"]["pr-gate"]["steps"][0]
-    code = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    return subprocess.run(
-        [sys.executable, "-c", code], env=dict(os.environ, NEEDS_JSON=json.dumps(needs)),
-        capture_output=True, text=True, timeout=10,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
-
-
-def valid_needs(*, selected: bool) -> dict:
-    jobs = workflow()["jobs"]
-    needs = {name: {"result": "skipped"} for name in jobs["pr-gate"]["needs"]}
-    outputs = {"admission_validated": "true"}
-    for key in ("fleet_contracts", "manager_contracts", "dispatch_contracts", "chat_contracts"):
-        outputs[key] = str(selected).lower()
-    needs["discover"] = {"result": "success", "outputs": outputs}
-    if selected:
-        for name in (
-            "fleet-native-linux", "fleet-native-windows", "worktree-manager",
-            "agent-dispatch-service", "agent-chat-service-linux", "agent-chat-service-windows",
-        ):
-            needs[name] = {"result": "success"}
-    return needs
-
-
-def test_actual_discovery_exports_pinned_selection_and_required_noop() -> None:
-    jobs = workflow()["jobs"]
-    discovery = jobs["discover"]
-    step = next(item for item in discovery["steps"] if item.get("id") == "admission")
-    assert "ci_job_admission.py" in step["run"] and '>> "$GITHUB_OUTPUT"' in step["run"]
-    assert "pull_request.head.sha" in step["env"]["HEAD_SHA"]
-    assert "pull_request.base.sha" in step["env"]["BASE_SHA"]
-    for key in (
-        "admission_validated", "fleet_contracts", "manager_contracts",
-        "dispatch_contracts", "chat_contracts",
-    ):
-        assert discovery["outputs"][key] == "${{ steps.admission.outputs." + key + " }}"
-    assert jobs["pr-gate"]["name"] == "PR gate (required check)"
-    assert "!cancelled()" in jobs["pr-gate"]["if"]
-    assert gate_result(valid_needs(selected=False)).returncode == 0
-    assert gate_result(valid_needs(selected=True)).returncode == 0
-
-
-@pytest.mark.parametrize("broken", [
-    "missing", "skipped", "failure", "invalid", "invalid-chat", "no-outputs",
-    "selected-skipped", "selected-chat-linux-skipped", "selected-chat-windows-skipped",
-])
-def test_actual_aggregate_refuses_unknown_or_incomplete_admission(broken: str) -> None:
-    needs = valid_needs(selected=broken in {
-        "selected-skipped", "selected-chat-linux-skipped", "selected-chat-windows-skipped",
-    })
-    if broken == "missing":
-        del needs["discover"]
-    elif broken in {"skipped", "failure"}:
-        needs["discover"]["result"] = broken
-    elif broken == "invalid":
-        needs["discover"]["outputs"]["fleet_contracts"] = ""
-    elif broken == "invalid-chat":
-        needs["discover"]["outputs"]["chat_contracts"] = ""
-    elif broken == "no-outputs":
-        del needs["discover"]["outputs"]
-    elif broken == "selected-skipped":
-        needs["fleet-native-windows"]["result"] = "skipped"
-    else:
-        platform = "linux" if broken == "selected-chat-linux-skipped" else "windows"
-        needs[f"agent-chat-service-{platform}"]["result"] = "skipped"
-    result = gate_result(needs)
-    assert result.returncode == 1, result.stdout + result.stderr

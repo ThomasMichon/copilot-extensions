@@ -86,7 +86,7 @@ def valid_result(value: object, payload: Document) -> bool:
         reserved = result["reserved_bytes"]
         if type(reserved) is not int:
             return False
-        selected = review_intent.intent(result["intent"], persisted=True)
+        selected = review_intent.intent(result["intent"], persisted=True, expanded_verdicts=True)
         baseline = review_intent.new_operation(
             selected, created_at=result["created_at"], receipt_bytes=0,
         )["reserved_bytes"]
@@ -94,7 +94,8 @@ def valid_result(value: object, payload: Document) -> bool:
         if receipt_bytes < 4096:
             return False
         review_intent.validate_operations(
-            [result], receipt_bytes=receipt_bytes, review_bytes=1024 + reserved, retained_active=True,
+            [result], receipt_bytes=receipt_bytes, review_bytes=1024 + reserved,
+            retained_active=True, expanded_verdicts=True,
         )
     except (ValueError, KeyError, TypeError):
         return False

@@ -29,7 +29,7 @@ Use an absolute JSON reference. For example, one configured GitHub repository:
   "profile": "repository-local/v1",
   "root": "/data/pr-cache",
   "namespace": "installation-a",
-  "interval": 5,
+  "interval": 30,
   "operation_seconds": 60,
   "drain_timeout": 60,
   "repository_cache": {
@@ -90,9 +90,182 @@ value belongs in this configuration.
 Unknown/duplicate fields, ambiguous peers/targets, unconfigured resources and
 unsupported selected core/SDK/native contracts refuse. Provision/config parsing
 does not acquire credentials or probe providers.
+The optional top-level `native_read_concurrency` selects an integer from 1 to 4
+for simultaneous native snapshot reads and pending-read admission in the existing
+observer. Omission retains four and the legacy core call shape. Booleans, null,
+nonintegers and out-of-range values refuse. Explicit selection qualifies the
+actual executing WatchService and ReplayObserver keyword support before state,
+service or provider effects; an older core refuses the selection rather than
+silently reverting to four. This is a local Python API contract, independent of
+package versions, with no retirement of the omitted/default form.
+
+Lower concurrency reduces simultaneous subprocess demand; it does not increase
+per-read capture, request or deadline budgets, change inventory/member
+reconciliation fairness, or create a second executor, poller or cache. It also
+does not guarantee that an entire population completes within its unchanged
+cycle deadline. The same optional selection is supported by the filtered local
+profile. The connector host JSON remains unchanged; Python embeddings may select
+it explicitly through WatchService or ReplayObserver.
 The socket cannot select the foreground readiness file, writer lease,
 replay document/lock, or native-subscription filename; those existing owners
 must not replace or misidentify the ingress endpoint.
+
+### Shadow health and display-only reads
+
+Set the optional top-level `"passive_status": true` on the unfiltered
+`repository-local/v1` profile. Omission retains the original behavior. A
+capable owner writes `service-status.v2.json` alongside `service-status.json`
+and advertises `agent-pull-requests.display-query/v1` on admitted targets.
+The existing `ready` command, healthchecks, and adoption proofs are unchanged.
+
+Run `agent-pull-requests-service passive-status --status /data/pr-cache/service-status.v2.json`
+to read the bounded-age v2 JSON, or add `--probe live`, `--probe serve-ready`, or
+`--probe adoption-ready` for a passive exit code. The running owner's event loop
+publishes the heartbeat.
+`live` also requires the expected connector and observer tasks. `serve_ready`
+requires a current writer and connector, a recently successful local projection
+read on valid storage, and no drain. `adoption_ready` mirrors the existing
+fresh-cycle readiness signal only; it is not an adoption receipt.
+
+`--probe adoption-ready` succeeds only when `live`, `serve_ready`, and `adoption_ready` are true, the service is not draining, and the heartbeat contains complete fresh coverage for the configured repositories.
+
+`coverage` is `null` until local storage can be sampled. Each sample is scoped
+to the configured provider and repository, with the last successful inventory
+observation, last complete inventory timestamp (`watermark`), completeness and
+outcome, oldest observed age, known local backlog, a normalized limiting reason
+and next eligible UTC time when supplied by the existing admission owner.
+Unknown values are `null`; older native peers can report an unclassified
+reason and no retry time. An ambiguous native failure is not provider throttle.
+An unsettled native admission gives `unsettled_native_admission` without a
+promised retry time. An admitted stale-pending recovery can report
+`native_recovery_cooldown` and the earliest eligible time from durable state.
+Neither is a credential-budget deferral or a promise that the provider will
+be reached at that time. The next ordinary observation still owns the retry.
+
+For selected GitHub targets with stale-pending recovery enabled, passive
+`coverage` also includes `snapshot_recovery_slots_remaining`: the number of
+unused active-journal receipts before accounting for in-flight queries. A
+shrinking count is an early warning, not a readiness signal. When existing
+pending scopes reserve all active headroom, or a full active journal is awaiting
+cooldown archival, the limiting reason is `snapshot_recovery_capacity` with no
+retry time. Once the pending scope passes `stale_pending_cooldown_seconds`,
+automatic recovery archives the full active ledger into the next immutable
+generation (advancing the `MAX_ARCHIVE_GENERATIONS` sliding window and pruning
+superseded older files post-commit when full), restoring active slots after the
+post-recovery backoff without manual intervention. The diagnostic does not
+change readiness or restart observation.
+
+Use `display-query --socket /data/pr-cache/local.sock --namespace installation-a
+--target example-github` (optionally `--number`) for
+`{facts, observed_at, freshness, complete, generation, retry_at, more, next_after}`.
+When `more` is true, use `--after <next_after>` even if this page contained
+no known facts. This is live cache pagination, not a pinned snapshot cursor.
+No provider
+request or refresh is started by this operation. `facts: null` means unknown,
+not empty, closed, or complete. `generation` identifies the serving instance.
+Data older than two observation intervals, or from degraded inventory or
+failed reads, is not current. Even fresh answers are display-only: existing
+merge, write, cleanup and authorization routes still require their own live
+authoritative evidence. There is no fallback to legacy query or forge polling
+when the capability is unsupported.
+
+The optional [native GitHub batch profile](../../plugins/agent-pull-requests/docs/snapshot-batches.md)
+adds explicit `github_snapshot_batches: true` owner metadata and a per-repository
+`snapshot_batch` protocol selection. Omission retains scalar acquisition.
+Its additive adoption, durable primary/shared-secondary backoff, interrupted-read
+refusal and compatible scalar rollback keep the same writer and cache owners.
+The independently selected
+[compact inventory profile](../../plugins/agent-pull-requests/docs/snapshot-batches.md#compact-inventory-with-independent-snapshot-selection)
+uses `inventory_query: "agent-worktrees.pr-inventory-query/v1"` on a repository
+entry and requires that same metadata owner, including with scalar snapshots.
+Omitting the field retains REST inventory; unsupported explicit selection refuses.
+The optional [owner recovery API](../../plugins/agent-pull-requests/docs/snapshot-batches.md#explicit-owner-recovery-api)
+lets an embedding supervisor retain an unresolved query as unknown while
+admitting future observations after actual graceful drain. It is not a CLI,
+HTTP operation or automatic service-start action; the supervisor retains
+current-owner proof and effect authority. Owners that opt into bounded
+cooldown-gated recovery of stale `pending` fences may additionally set
+top-level `stale_pending_cooldown_seconds` (`60`..`86400`, requiring
+`github_snapshot_batches: true`), which records `outcome-unknown` provenance in
+`recoveries`, automatically archives a full active ledger (`MAX_RECOVERIES`) into
+the next immutable generation file — advancing a bounded sliding window of the
+latest `MAX_ARCHIVE_GENERATIONS` generations and pruning superseded older
+archive files after commit so neither ledger nor archive capacity stalls
+observation — and applies an explicit `secondary_until` backoff window before
+re-probing.
+
+When that history is full, both opt-in automatic stale-pending recovery and the
+stopped-owner recovery API (`archive_full_history=True`) archive it before
+recording a new `outcome-unknown` receipt. Generation 1 uses
+`snapshot-query-recoveries.json` and keeps the active ledger at metadata
+version 2 for legacy rollback compatibility. Once a second or subsequent full
+ledger is archived (`snapshot-query-recoveries.<N>.json`), each
+generation is published without clobbering earlier archives and committed in
+`watch-replay.json` at metadata version 3 with per-generation SHA-256 digests so
+missing or tampered archives in the retained window fail closed and older
+v2-only images refuse rather than silently missing generation 2+ receipts.
+Automatic stale-pending recovery retains at most `MAX_ARCHIVE_GENERATIONS`
+committed generations on a sliding window and unlinks superseded pre-window
+generations after `watch-replay.json` commits (tolerating any leftover
+pre-window file from an interrupted prune). Ordinary explicit recovery without
+`archive_full_history=True` still refuses a full active ledger. An interrupted
+replacement may leave the original receipts in both the active ledger and the
+newest archive; only the identical full retained archive may be reused on retry.
+
+### Optional read allowance
+
+Unfiltered GitHub/Gitea deployments can configure the same `read_allowance`
+object on every repository entry:
+
+```json
+{"protocol": "agent-pull-requests.read-allowance/v1", "rebuild_batch_size": 8}
+```
+
+The configured `credential_command` must accept `--read-class` (`inventory`,
+`watch`, `rebuild`, or `reconcile`) and `--preview`. Preview returns a
+credential-free JSON object with `protocol`, `allowed`, `reason`, and `retry_at`
+(Unix seconds, or `null` when not known). Preview does not charge or grant
+authority: the non-preview credential command must recheck and record its own
+actual charge. A preflight refusal does not launch a native read or open a
+provider query fence. The latest `read_deferrals` are reported in the existing
+passive status snapshot, keyed by repository, without changing the readiness
+predicate. Large diagnostic sets remain in v2; v1 omits them rather than
+exceeding the legacy probe's document bound.
+
+The executing Worktrees binary must advertise
+`agent-worktrees.pr-read-admission/v1`. The credential command
+reports a proven refusal as the same document on stderr, exit 2, no stdout.
+The native result retains that refusal; the observer clears its query fence
+only when the current request did not send and every earlier attempt has
+validated quota evidence. It does not clear a fence based on a later preview
+or on timing alone. Scalar snapshots and REST inventory also preserve typed
+refusals without relabeling arbitrary provider failures as local admission.
+An inventory stopped after a valid page stays partial and not ready.
+Unknown retry times are held briefly in memory to avoid
+re-probing on every wake; they are still reported as `null`.
+
+A batch size from 1 to 16 runs inventories before waiting and rebuild work,
+then admits one batch of missing snapshots per observation pass. It checkpoints
+an ordered PR key in `read-rebuild-cursor.json` under the selected cache root
+after committed progress. The socket cannot use that path. Use `null` to
+classify existing reads without changing the batch selection for shadow
+accounting; omit `read_allowance` entirely to retain legacy invocation.
+
+Upgrade the independently deployed credential command and Worktrees before
+selecting the protocol on all repository entries. Use the existing TERM-only
+observer drain and restart with the same cache and admission state. Start with
+shadow accounting; select enforcement only after checking per-class costs and
+provider inventory coverage. To roll back, first remove `read_allowance` from
+all entries and drain the observer before replacing either executable. Keep
+hard accounting and any outstanding query evidence intact.
+
+Each eligible preview adds at most one local subprocess with a three-second
+execution timeout; cached refusals skip it. The focused `test_read_allowance`
+observer fixtures can compare preview and query counts with cold cache, warm
+entries, retry-time wakes and a restart without contacting a forge. The
+`test_read_allowance_rolling_window` tests additionally drive a shared
+simulated rolling budget for GitHub and Gitea through webhook bursts and a
+complete window turnover without restarting the service.
 
 ## Provision and foreground lifetime
 
@@ -124,6 +297,18 @@ foreground owner and exact cleanup handles until settled; a cancelled wait is
 not proof that work stopped. A stale owned socket is adopted only after the
 existing writer lease excludes another owner and an exact socket check confirms
 it is not serving. No other service or process is killed.
+
+### Cold cache rebuild and service replacement
+
+Starting with an empty private cache is supported for service replacements, including upgrades and rollbacks across cache schema versions. Drain and stop the predecessor writer, configure a new empty private root, then run `provision` followed by `serve`. These commands continue to refuse an incompatible predecessor root in place; they do not modify its cache or silently migrate it.
+
+The forge is authoritative for current PR facts. The replacement rebuilds its observations through the normal read-only provider reader. It does not repeat historical writes or recreate old receipts. You can keep a private copy of the predecessor cache for diagnostics on a best-effort basis, but startup and readiness do not depend on that copy, its schema, its contents, its receipt count, or its receipt IDs.
+
+This procedure covers repository-observation caches only. It does not preserve durable subscriptions that need continuous cursor and ACK identity, or durable write receipts such as review write receipts and ledgers of posted stale-reminder comments. If the predecessor also stores that data, retain it with a compatible reader.
+
+Set a finite warmup timeout for the replacement. A running container can report `unhealthy` while legacy `ready` is false during the first observation sweep; classify this as `warming_up`, not a terminal failure. Classify an exited process, a draining or closed service, or a replacement still not ready when the warmup timeout expires as `terminal_failure`.
+
+Enable `passive_status` and verify fresh coverage before recording adoption. Use `passive-status --probe adoption-ready`, or use `readiness.assess_replacement` with the passive status path and the expected repository keys to verify the configured set explicitly. `readiness.fresh_coverage` checks coverage in a current v2 heartbeat. Legacy readiness alone does not verify repository coverage.
 
 ## Supported client commands
 
@@ -159,6 +344,14 @@ protected by the active registration. `events --after SEQUENCE` can page within
 an already-admitted delivery position; ACK is cumulative through the selected
 delivered event. Independent registrations retain independent positions.
 
+`query` and `subscribe` also accept optional `exclude_authors` (CLI
+`--exclude-author <login>`, repeatable, up to 64 unique forge logins) to exclude
+PRs with a known matching author case-insensitively. Unknown-author PRs remain
+visible rather than being silently dropped. On `subscribe`, the canonical sorted
+list is part of the immutable original request intent and filters both the
+returned baseline page and subsequent PR events while keeping repository-wide
+coverage events intact.
+
 `follow` is a finite repeated cache event read, not a series of terminal waits
 or forge pollers. `--ack` explicitly chooses ACK after successful output; without
 it, events remain unacknowledged for original-ID replay. Output is not proof of
@@ -187,6 +380,48 @@ not the expected-binding fields. Missing/prior support refuses; clients never
 fall back to one-shot watch, a state-file read or an ambient account.
 The separately selected [reviewer-action capability](REVIEWER.md) adds
 `next-actions` and finite local SSE subscriptions under this same envelope.
+Every continuing target also accepts the read-only
+[`audit` operation](REVIEWER.md#operator-audit).
+Activity-enabled targets additionally advertise read-only
+[`worklists`](REVIEWER.md#dispatcher-worklists) for scoped actor and dispatcher views,
+and read-only `stale-reminders` for evaluating configurable author-wait staleness
+milestones (`thresholds`, `exclude_authors`, `actions`, `not_before`).
+
+### Native stale-PR reminders and opt-in comment writes
+
+When `reviewer_actions: true` and top-level `stale_reminders_storage: true` are
+set, a repository entry may configure an optional `stale_reminders` block
+(`thresholds`, `exclude_authors`, `actions`, `not_before`) so `WatchService`
+evaluates due author-wait milestones after each observation cycle and publishes
+durable `stale_reminder_due` events onto the continuing event stream.
+Per-subscription `exclude_authors` filters `stale_reminder_due` events as well.
+Removing per-repository `stale_reminders` while keeping `stale_reminders_storage: true`
+disables new reminder production while preserving read compatibility and retained
+subscription events. To explicitly roll back storage to `repository_activity_version:1`
+once subscribers have acknowledged reminder events, preview with
+`agent-pull-requests-service retire-stale-reminders --config <path> --dry-run`
+and then run `agent-pull-requests-service retire-stale-reminders --config <path>`.
+
+By default, PR observation remains strictly read-only (`forge_comment_status: "disabled"`).
+Enabling in-PR `@mention` comments requires an explicit `stale_reminders.comments`
+block with `enabled: true` and its own separate `credential_command` (plus an
+explicit `not_before` backlog activation boundary for live writes, and optional
+`dry_run: true`, `attribution_header`, and `auth_scheme`). Before posting, the service
+inspects complete PR conversation history for the canonical durable marker
+(`<!-- agent-pull-requests:stale-reminder v=1 milestone=<label> review=<id> due=<YYYY-MM-DD> -->`),
+refuses to post if comment history is truncated, skips duplicates even after local
+state loss, and persists a single-writer ledger at `<root>/stale-reminders.json`.
+The unfiltered `repository-local/v1` observer profile supports GitHub and Gitea
+targets (Azure DevOps repository-cache observation is tracked separately).
+
+### Observation during provider outages
+
+A cycle that reports unavailable or unbound work keeps readiness false.
+Webhook wakes still coalesce, but do
+not pull that cycle's retry forward from the configured poll interval.
+The foreground logger reports bounded cycle counters at most once per minute.
+The passive readiness command reads the same short-lived status without
+loading the service or its network clients.
 
 ### Original-request recovery
 

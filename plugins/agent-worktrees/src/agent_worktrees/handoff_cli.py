@@ -5,53 +5,65 @@ from __future__ import annotations
 import argparse
 import subprocess
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
+from pathlib import Path
+from types import ModuleType
+from typing import Any, ParamSpec, TypeVar, cast
 
-from . import agent_policy, config as cfg, output, profile_assignment, sessions, tracking, tracking_write, worktree_identity
+from . import agent_policy, config as cfg, output, profile_assignment, sessions, tracking, tracking_write, worktree_identity, worktree_trust
+from .execution_spaces import ExecutionSpaceError
+from .launch_preflight import LaunchPreflight
+from .permissions import FolderTrustError
+from .embody_codename import _resolve_codename_anywhere as _resolve_codename_anywhere
 from . import launch_admission, launch_seed_state, embody_resume, embody_completion, embody_receipt
 from . import reclaim_cli, resolve_launch_cli, status_monitor_runtime
 from .worktree_creation import LaunchSeedStagingFailure
-from . import bridge_acquisition_launch, bridge_seed_delivery, native_restart_launch
+from . import bridge_acquisition_launch, bridge_seed_delivery, native_restart_launch, session_driver
 from .launch_passthrough import passthrough_error as _passthrough_error
 from .launch_passthrough import add_launch_passthrough_args
 from .bridge_acquisition_launch import apply_bridge_scope as _apply_bridge_scope
 
 
-def _core():
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _core() -> ModuleType:
     from . import __main__ as core
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: Callable[P, R]) -> Callable[P, R]:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
-        return candidate
+        return cast(Callable[P, R], candidate)
     return local
 
 
-def _apply_assignment_env(*args, **kwargs): return _core_helper("_apply_assignment_env", resolve_launch_cli._apply_assignment_env)(*args, **kwargs)
-def _build_env(*args, **kwargs): return _core()._build_env(*args, **kwargs)
-def _build_launch_cmd(*args, **kwargs): return _core()._build_launch_cmd(*args, **kwargs)
-def _create_worktree_core(*args, **kwargs): return _core()._create_worktree_core(*args, **kwargs)
-def _handoff_cutover_retire_result(*args, **kwargs): return _core()._handoff_cutover_retire_result(*args, **kwargs)
-def _handoff_cutover_retry_result(*args, **kwargs): return _core()._handoff_cutover_retry_result(*args, **kwargs)
-def _handoff_cutover_spawn_result(*args, **kwargs): return _core()._handoff_cutover_spawn_result(*args, **kwargs)
-def _launch_profile_selection(*args, **kwargs): return _core_helper("_launch_profile_selection", resolve_launch_cli._launch_profile_selection)(*args, **kwargs)
-def _perform_remux(*args, **kwargs): return _core_helper("_perform_remux", reclaim_cli._perform_remux)(*args, **kwargs)
-def _preflight_launch(*args, **kwargs): return _core()._preflight_launch(*args, **kwargs)
-def _reflect_assignment(*args, **kwargs): return _core_helper("_reflect_assignment", resolve_launch_cli._reflect_assignment)(*args, **kwargs)
-def _repo_for_record(*args, **kwargs): return _core_helper("_repo_for_record", tracking._repo_for_record)(*args, **kwargs)
-def _repo_session_env(*args, **kwargs): return _core()._repo_session_env(*args, **kwargs)
-def _unsupported_hosted_launch(*args, **kwargs): return _core()._unsupported_hosted_launch(*args, **kwargs)
-def _pending_handoff_retire_requests(*args, **kwargs): return _core()._pending_handoff_retire_requests(*args, **kwargs)
-def _monitor_retire_handoff_predecessor(*args, **kwargs): return _core()._monitor_retire_handoff_predecessor(*args, **kwargs)
-def _monitor_maybe_process_handoff_record(*args, **kwargs): return _core()._monitor_maybe_process_handoff_record(*args, **kwargs)
-def _monitor_session_state_handoff_path(*args, **kwargs): return _core_helper("_monitor_session_state_handoff_path", status_monitor_runtime._monitor_session_state_handoff_path)(*args, **kwargs)
-def _monitor_read_session_state_handoff(*args, **kwargs): return _core_helper("_monitor_read_session_state_handoff", status_monitor_runtime._monitor_read_session_state_handoff)(*args, **kwargs)
-def resolve_worktree_id_by_codename(*args, **kwargs): return _core().resolve_worktree_id_by_codename(*args, **kwargs)
+def _apply_assignment_env(*args: Any, **kwargs: Any) -> dict[str, str]: return _core_helper("_apply_assignment_env", resolve_launch_cli._apply_assignment_env)(*args, **kwargs)
+def _build_env(*args: Any, **kwargs: Any) -> dict[str, str]: return cast(dict[str, str], _core()._build_env(*args, **kwargs))
+def _build_launch_cmd(*args: Any, **kwargs: Any) -> list[str]: return cast(list[str], _core()._build_launch_cmd(*args, **kwargs))
+def _create_worktree_core(*args: Any, **kwargs: Any) -> dict[str, Any]: return cast(dict[str, Any], _core()._create_worktree_core(*args, **kwargs))
+def _handoff_cutover_retire_result(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]: return cast(tuple[int, dict[str, Any]], _core()._handoff_cutover_retire_result(*args, **kwargs))
+def _handoff_cutover_retry_result(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]: return cast(tuple[int, dict[str, Any]], _core()._handoff_cutover_retry_result(*args, **kwargs))
+def _handoff_cutover_spawn_result(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]: return cast(tuple[int, dict[str, Any]], _core()._handoff_cutover_spawn_result(*args, **kwargs))
+def _launch_profile_selection(*args: Any, **kwargs: Any) -> profile_assignment.LaunchProfileSelection: return _core_helper("_launch_profile_selection", resolve_launch_cli._launch_profile_selection)(*args, **kwargs)
+def _perform_remux(*args: Any, **kwargs: Any) -> dict[str, Any]: return _core_helper("_perform_remux", reclaim_cli._perform_remux)(*args, **kwargs)
+def _preflight_launch(*args: Any, **kwargs: Any) -> LaunchPreflight: return cast(LaunchPreflight, _core()._preflight_launch(*args, **kwargs))
+def _reflect_assignment(*args: Any, **kwargs: Any) -> None: _core_helper("_reflect_assignment", resolve_launch_cli._reflect_assignment)(*args, **kwargs)
+def _repo_for_record(*args: Any, **kwargs: Any) -> cfg.RepoConfig | None: return _core_helper("_repo_for_record", tracking._repo_for_record)(*args, **kwargs)
+def _repo_session_env(*args: Any, **kwargs: Any) -> dict[str, str]: return cast(dict[str, str], _core()._repo_session_env(*args, **kwargs))
+def _unsupported_hosted_launch(*args: Any, **kwargs: Any) -> str | None: return cast(str | None, _core()._unsupported_hosted_launch(*args, **kwargs))
+def _pending_handoff_retire_requests(*args: Any, **kwargs: Any) -> list[dict[str, Any]]: return cast(list[dict[str, Any]], _core()._pending_handoff_retire_requests(*args, **kwargs))
+def _monitor_retire_handoff_predecessor(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]: return cast(tuple[int, dict[str, Any]], _core()._monitor_retire_handoff_predecessor(*args, **kwargs))
+def _monitor_maybe_process_handoff_record(*args: Any, **kwargs: Any) -> None: _core()._monitor_maybe_process_handoff_record(*args, **kwargs)
+def _monitor_session_state_handoff_path(*args: Any, **kwargs: Any) -> Path | None: return _core_helper("_monitor_session_state_handoff_path", status_monitor_runtime._monitor_session_state_handoff_path)(*args, **kwargs)
+def _monitor_read_session_state_handoff(*args: Any, **kwargs: Any) -> dict[str, Any] | None: return _core_helper("_monitor_read_session_state_handoff", status_monitor_runtime._monitor_read_session_state_handoff)(*args, **kwargs)
+def resolve_worktree_id_by_codename(*args: Any, **kwargs: Any) -> str | None: return cast(str | None, _core().resolve_worktree_id_by_codename(*args, **kwargs))
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p = sub.add_parser("handoff-cutover", help="Live handoff: spawn a seeded successor Copilot in a new mux window (cut over to it), or retire an old pane")
     p.add_argument("--seed", default=None, help="Seed prompt for the successor's first interactive turn (copilot -i). Required in spawn mode.")
     p.add_argument("--worktree-id", dest="worktree_id", default=None, help="Target worktree (default: infer from cwd)")
@@ -101,9 +113,9 @@ def add_parsers(sub) -> None:
     native_restart_launch.add_arguments(p, r)
     embody_resume.add_arguments(r)
     p.add_argument("--seed-ready-timeout", dest="seed_ready_timeout", type=float, default=180.0, metavar="SECONDS", help="Terminal fallback only: idle window before typing --seed (default 180); native startup does not scrape or wait for an input prompt")
-    p.add_argument("--driver", default=None, help="Label of the agent steering this session; stamps the 'driven by <agent>' banner (AGENT_BRIDGE_DRIVEN_BY) so a human taking over in Neuron Forge sees who's at the wheel")
+    p.add_argument("--driver", default=None, help='Driver label for a cold launch; omit to reuse the saved label, or pass "" to clear it')
     p.add_argument("--verify-timeout", dest="verify_timeout", type=float, default=0.0, metavar="SECONDS", help="Wait up to N seconds for the mux session to come up before returning (default 0: don't wait)")
-    p.add_argument("--wait-session-timeout", type=embody_receipt.wait_timeout, default=None, metavar="SECONDS", help="Opt-in bounded wait for native session liveness bound to this mux (default 0: observe once); not prompt acknowledgement or recovery proof; not supported with native restart")
+    p.add_argument("--wait-session-timeout", type=embody_receipt.wait_timeout, default=None, metavar="SECONDS", help="Opt-in bounded wait for native session liveness bound to this mux (default 0: observe once; recommended 90s on Windows cold starts); reports non-fatal startup-in-progress if the exact pane process is live at deadline; not prompt acknowledgement or recovery proof; not supported with native restart")
     p.add_argument("--recovery", action="store_true", help="Use the repo's recovery launch command")
     p.add_argument("--ensure-mux", dest="ensure_mux", action="store_true", help="Best-effort self-heal a missing tmux/psmux before creating the session (apt-get/dnf/yum/apk, POSIX only). Explicit opt-in only: an operator running a BYO terminal/session manager instead of tmux must never have tmux installed underneath them by an ordinary embody call. Set this only when preparing a venue that has nothing else already managing sessions (e.g. a CLI-mode launch).")
     p.add_argument("--dry-run", action="store_true", help="Print the resolved plan without spawning anything")
@@ -113,7 +125,7 @@ def add_parsers(sub) -> None:
     p.add_argument("--worktree-id", required=True)
 
 
-def cmd_bridge_seed_settle(args):
+def cmd_bridge_seed_settle(args: argparse.Namespace) -> int:
     return bridge_seed_delivery.settle(args)
 
 def cmd_handoff_cutover(args: argparse.Namespace) -> int:
@@ -166,35 +178,6 @@ def cmd_handoff_cutover(args: argparse.Namespace) -> int:
     return rc
 
 
-def _resolve_codename_anywhere(codename_arg: str) -> tuple[str | None, str | None]:
-    """Resolve *codename_arg* to a LOCAL worktree id, falling back to a
-    cross-machine SSH scan (pr-attribution-codenames Phase 3) when no local
-    match exists.
-
-    Returns ``(worktree_id, None)`` on a local match, or ``(None, message)``
-    where *message* is a ready-to-surface error string covering all three
-    "not usable" outcomes: genuinely unmatched anywhere, matched on exactly
-    one OTHER machine (fail-closed -- this never attempts a remote launch,
-    only reports where to go), or an ambiguous cross-machine collision.
-    """
-    resolved_id = resolve_worktree_id_by_codename(codename_arg)
-    if resolved_id is not None:
-        return resolved_id, None
-    from . import codename_reverse_lookup
-    try:
-        remote = codename_reverse_lookup.resolve_codename_cross_machine_unique(codename_arg)
-    except codename_reverse_lookup.AmbiguousCodenameError as exc:
-        return None, str(exc)
-    if remote is not None:
-        return None, (
-            f"Codename '{codename_arg}' resolves to worktree "
-            f"'{remote.worktree_id}' on machine '{remote.machine}', not this "
-            f"machine. Resolve/embody it there directly (e.g. SSH to "
-            f"'{remote.machine}') -- remote launch is not supported."
-        )
-    return None, f"No worktree found with codename '{codename_arg}'"
-
-
 def cmd_embody(args: argparse.Namespace) -> int:
     if native_restart_launch.is_restart_intent(args):
         if getattr(args, "wait_session_timeout", None) is not None:
@@ -203,7 +186,7 @@ def cmd_embody(args: argparse.Namespace) -> int:
     return embody_receipt.run(args, lambda target: _cmd_embody(args, target))
 
 
-def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
+def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
     """Create or resume a **detached** mux+Copilot CLI session in a worktree (D5).
 
     The agent-facing "embodiment" verb: spawn a durable, mux-wrapped interactive
@@ -246,7 +229,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
             "_resolve_codename_anywhere", _resolve_codename_anywhere
         )(codename_arg)
         if resolved_id is None:
-            return output._json_error(error_message, exit_code=1)
+            return output._json_error(cast(str, error_message), exit_code=1)
         raw_id = resolved_id
     if make_new and raw_id:
         return output._json_error(
@@ -308,7 +291,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
         wt_id = created["worktree"]["id"]
         work_dir = created["worktree"]["path"]
     else:
-        wt_id = worktree_identity._resolve_worktree_id(raw_id)
+        wt_id = worktree_identity._resolve_worktree_id(cast(str, raw_id))
         target["worktree_id"] = wt_id
         yaml_path = cfg.tracking_dir() / f"{wt_id}.yaml"
         if not yaml_path.exists():
@@ -378,15 +361,20 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
     if getattr(args, "dry_run", False):
         if acquisition and (error := bridge_acquisition_launch.refusal(args, record, wt_id)):
             return output._json_error(error, exit_code=3)
+        resume_target = (
+            None if already else embody_resume.resume_target(args, record, seed, make_new=make_new)
+        )
+        from . import session_model_state
+
+        persisted_model = session_model_state.record_selection(record, resume_target)
         launch_cmd = _build_launch_cmd(
             config,
             args,
             work_dir,
             profile=selection.profile,
             preflight=launch_preflight,
-        )
-        resume_target = (
-            None if already else embody_resume.resume_target(args, record, seed, make_new=make_new)
+            resume_session=resume_target,
+            **({"session_model": persisted_model} if persisted_model is not None else {}),
         )
         launch_cmd = embody_resume.with_resume(launch_cmd, resume_target)
         output._json_output(
@@ -406,7 +394,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
         )
         return 0
 
-    deferred = {}
+    deferred: dict[str, Any] = {}
     if already:
         if refusal := agent_policy.json_refusal(work_dir):
             return refusal
@@ -415,12 +403,17 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
             cfg=cfg, sessions=sessions, output=output, tracking_write=tracking_write,
         )
 
+    from . import session_model_state
+
+    persisted_model = session_model_state.record_selection(record, profile_resume)
     launch_cmd = _build_launch_cmd(
         config,
         args,
         work_dir,
         profile=selection.profile,
         preflight=launch_preflight,
+        resume_session=profile_resume,
+        **({"session_model": persisted_model} if persisted_model is not None else {}),
     )
     env = _apply_assignment_env(
         _build_env(
@@ -430,20 +423,17 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
         ),
         selection,
     )
-    # D4: stamp the driver so the embodied session registers a "driven by
-    # <agent>" banner (legible when a human takes it over in Neuron Forge).
-    driver = getattr(args, "driver", None)
-    if driver:
-        env["AGENT_BRIDGE_DRIVEN_BY"] = driver
-    _apply_bridge_scope(env, args)
+    record_path = cfg.tracking_dir() / f"{wt_id}.yaml"
     if record is None:
         try:
-            record = tracking.load_record(cfg.tracking_dir() / f"{wt_id}.yaml")
+            record = tracking.load_record(record_path)
         except Exception:
             return output._json_error(f"Worktree record not found: {wt_id}")
     repo = _repo_for_record(config, record)
     if repo is None:
         return output._json_error(f"Repository not found for worktree: {record.repo}")
+    _apply_bridge_scope(env, args)
+    env = worktree_trust.launch_environment(env, work_dir)
     if getattr(args, "bridge_plugin_request", None):
         env = bridge_acquisition_launch.preparation_environment(env, work_dir)
     try:
@@ -499,14 +489,16 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
         # a head that advanced (or a process that started) during preflight or
         # the lock wait is what's resumed -- or refused.
         resume_target = embody_resume.resume_target(args, launch_record, seed, make_new=make_new)
-        if selection.assignment is not None and resume_target != profile_resume:
+        if bool(resume_target) != bool(profile_resume) or (
+            selection.assignment is not None and resume_target != profile_resume
+        ):
             return output._json_error(
                 "Head changed after profile selection; refresh before resuming in a different context",
                 exit_code=3,
             )
-        refusal = embody_resume.live_head_refusal(resume_target, wt_id)
-        if refusal:
-            return output._json_error(refusal, exit_code=3)
+        head_refusal = embody_resume.live_head_refusal(resume_target, wt_id)
+        if head_refusal:
+            return output._json_error(head_refusal, exit_code=3)
         try:
             check_plugin_cancelled()
         except InterruptedError as exc:
@@ -553,10 +545,18 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
                 cfg=cfg, sessions=sessions, output=output, tracking_write=tracking_write,
                 native_seed_id=native_seed_id,
             )
-        if refusal := embody_resume.live_head_refusal(admitted_resume, wt_id):
-            return output._json_error(refusal, exit_code=3)
+        if head_refusal := embody_resume.live_head_refusal(admitted_resume, wt_id):
+            return output._json_error(head_refusal, exit_code=3)
         if refusal := agent_policy.json_refusal(work_dir):
             return refusal
+        try:
+            worktree_trust.ensure_record_trusted(admitted_record, config, environment=env)
+        except (FolderTrustError, ExecutionSpaceError) as exc:
+            return output._json_error(str(exc), exit_code=3)
+        try:
+            driver = session_driver.apply_for_embody(env, getattr(args, "driver", None), admitted_record, record_path)
+        except session_driver.DriverPersistenceError as exc:
+            return output._json_error(str(exc), exit_code=3)
         try:
             mux_command = embody_completion.prepare_mux_command(
                 embody_resume.with_resume(launch_cmd, resume_target),
@@ -567,7 +567,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
             return output._json_error(f"Could not prepare launch-owned setup: {exc}", exit_code=3)
         target.update(launch_attempted=True, resume_session=resume_target)
         result = sessions.mux_new_session(
-            wt_id, work_dir, mux_command, env)
+            wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))
         if result.get("ok"):
             target.update(created=result.get("created", True), new_pane=result.get("new_pane"))
     finally:
@@ -588,7 +588,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
     )
 
 
-def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dict | None = None) -> int:
+def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dict[str, Any] | None = None) -> int:
     """The ``--anchor`` half of :func:`cmd_embody`: create-or-resume a
     detached mux+Copilot session directly in the active project's anchor
     checkout, with no worktree involved at all.
@@ -627,7 +627,7 @@ def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dic
         return output._json_error(
             f"project {repo_name!r} has no resolved anchor path", exit_code=2,
         )
-    deferred = {}
+    deferred: dict[str, Any] = {}
     wt_id = f"anchor-{repo_name}"
     target = target if target is not None else {}
     target.update(anchor=True, worktree_id=wt_id, work_dir=work_dir, session=sessions.mux_session_name(wt_id))
@@ -677,9 +677,7 @@ def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dic
         config, args, work_dir, profile=None, preflight=launch_preflight,
     )
     env = _build_env(None, _repo_session_env(config, work_dir), work_dir=work_dir)
-    driver = getattr(args, "driver", None)
-    if driver:
-        env["AGENT_BRIDGE_DRIVEN_BY"] = driver
+    driver = session_driver.apply_for_anchor(env, getattr(args, "driver", None))
     _apply_bridge_scope(env, args)
 
     # No worktree record, no repo.worktree_root-scoped lifecycle lock to
@@ -733,7 +731,7 @@ def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dic
         return refusal
     seed_ready_timeout = getattr(args, "seed_ready_timeout", None) or 180.0
     seed_result = (
-        sessions.mux_seed_pane(new_pane, seed, session_name=result.get("session"),
+        getattr(sessions, "mux_seed_pane")(new_pane, seed, session_name=result.get("session"),
                                ready_timeout=seed_ready_timeout)
         if (new_pane and seed)
         else {}
@@ -767,8 +765,9 @@ def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dic
         "seed_reason": seed_result.get("reason") if seed else None,
         "mux_verified": verified,
         "verify_hint": (
-            f"agent-bridge live-sessions | grep {wt_id}  "
-            "(the embodied Copilot auto-registers with the local bridge)"
+            f"agent-bridge show {wt_id} --all-projects --json  "
+            "(or `agent-bridge list --active --all-projects --json`; "
+            "the embodied Copilot auto-registers with the local bridge)"
         ),
     })
     return 0
@@ -823,7 +822,7 @@ def cmd_handoffs_check(args: argparse.Namespace) -> int:
     if check_all:
         records = tracking.list_records(cfg.tracking_dir())
     else:
-        resolved = worktree_identity._resolve_worktree_id(worktree_id)
+        resolved = worktree_identity._resolve_worktree_id(cast(str, worktree_id))
         record_path = cfg.tracking_dir() / f"{resolved}.yaml"
         if not record_path.exists():
             return output._json_error(f"Worktree not found: {resolved}")
@@ -886,14 +885,14 @@ def cmd_handoffs_check(args: argparse.Namespace) -> int:
                 output.err(
                     f"{finding['worktree_id']}: could not retire predecessor "
                     f"{finding['predecessor_session_id']}: "
-                    f"{(finding.get('result') or {}).get('method', 'unknown')}"
+                    f"{cast(dict[str, object], finding.get('result') or {}).get('method', 'unknown')}"
                 )
     if execute and any(not f.get("retired") for f in findings):
         return 1
     return 0
 
 
-def _arm_pending_handoff_from_session_state(record) -> bool:
+def _arm_pending_handoff_from_session_state(record: tracking.WorktreeRecord) -> bool:
     """Best-effort: if a registered session's session-state
     ``handoff-request.json`` marker names an unconsumed handoff, (re-)open it
     now (``tracking.open_handoff``) with ``live_cutover=True`` -- mirroring
@@ -910,7 +909,7 @@ def _arm_pending_handoff_from_session_state(record) -> bool:
     opened without the flag permanently unarmed. Scoped to a session
     actually tracked on THIS record. Returns whether an entry was (already,
     or newly) armed."""
-    open_handoff = tracking.open_handoff
+    open_handoff = getattr(tracking, "open_handoff")
     armed = False
     for entry in getattr(record, "sessions", None) or []:
         sid = entry.session_id
@@ -963,7 +962,7 @@ def cmd_handoff_cutover_trigger(args: argparse.Namespace) -> int:
     without needing its own copy of the daemon's internal checks (which
     cannot safely be called twice -- the claim step is one-shot)."""
     worktree_id = getattr(args, "worktree_id", None)
-    resolved = worktree_identity._resolve_worktree_id(worktree_id)
+    resolved = worktree_identity._resolve_worktree_id(cast(str, worktree_id))
     record_path = cfg.tracking_dir() / f"{resolved}.yaml"
     if not record_path.exists():
         return output._json_error(f"Worktree not found: {resolved}")

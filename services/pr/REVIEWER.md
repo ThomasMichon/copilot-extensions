@@ -50,13 +50,122 @@ The projection fingerprint is not an event ID, delivery position, ACK or
 authority. A changed view requires restarting the query, not silently merging
 different positions or inventing a new continuing registration.
 
+## Operator audit
+
+Every continuing repository target also advertises `audit` with protocol
+`agent-pull-requests.repository-audit/v1`, `effects: none` and
+`forge_reads: false`. It is a read-only view of what the cache holds and
+concludes, for an operator audit pane. It never acquires, registers, delivers,
+acknowledges or claims anything:
+
+```text
+agent-pull-requests-service audit --socket /data/pr-cache/local.sock --namespace installation-a --target example-gitea --number 7 --reviewer reviewer-a
+```
+
+`POST /v1/repositories/TARGET/audit` takes optional `number`, `reviewer` and
+`max_age_seconds`. Every result has the repository identity, event cursor,
+retention floor, inventory status and member count. It also lists the calling
+consumer's own registrations, with an opaque registration hash, status, expiry,
+delivered/acknowledged positions, pending retained events and an explicit
+`gap` when acknowledgement is behind retention. Other consumers' registrations
+appear only as counts by status. Raw registration and request IDs are never
+returned.
+
+With `number`, the result adds that pull's observed record: membership,
+observation time, snapshot error, selected head/base/author/state facts,
+review summaries and the cached `candidate`/`conflict` causes. An unobserved
+number reports `not_observed` rather than an empty record. A `reviewer`
+requires `number` and the selected activity storage; it adds the same ranked
+`next_actions` rows and `unavailable` reasons for that pull that `next-actions`
+would return, with the page cursor.
+
+An observed pull also carries `pull.perspectives.author` (root-qualified,
+distinct from the `pull.facts.author` login): the author's single next action
+derived from the cached facts alone, with `action`, `reason`, `actor`,
+`actor_role: author` and the cited review `evidence` (`id`, `user`, `state`, `commit_id`).
+Actions are `none` (merged or closed), `rebase` (conflict), `mark_ready`
+(draft), `address_review` (changes requested on the current head),
+`re_request_review` (changes requested only on an earlier head), `fix_checks`,
+`await_review`, `await_checks` and `merge_consent` (approved on the current
+head with checks complete and explicitly successful). Each reviewer's latest standing verdict counts;
+comments, pending and dismissed reviews and the author's own reviews do not.
+Missing review coverage, author or ordering evidence, or a failed latest
+refresh, or an observation outside the `max_age_seconds` freshness window
+(default 1800), reports `unknown` with a reason, never a guessed action.
+
+The capability lists the supported per-PR `perspectives`.
+
+## Dispatcher worklists
+
+Activity-enabled targets separately advertise
+`agent-pull-requests.repository-worklists/v1`: `effects: none`,
+`forge_reads: false`, `page_cursor: projection-sha256` and author/reviewer
+roles. Clients refuse this operation when the running peer omits that
+capability; the audit protocol alone does not imply worklist support.
+
+```text
+agent-pull-requests-service worklists --socket /data/pr-cache/local.sock --namespace installation-a --target example-gitea --role author
+agent-pull-requests-service worklists --socket /data/pr-cache/local.sock --namespace installation-a --target example-gitea --role reviewer --reviewer reviewer-a
+```
+
+`POST /v1/repositories/TARGET/worklists` requires `role` (`author` or
+`reviewer`). The reviewer role requires an explicit `reviewer`; the author
+role rejects it. Both `worklists` and `next-actions` accept optional
+`exclude_authors` (CLI `--exclude-author <login>`, repeatable, up to 64 unique
+forge logins) to exclude PRs whose known author matches case-insensitively (for
+example, excluding other maintainers in a maintainer-role view); unknown-author
+PRs stay `unavailable`, and the canonical exclusion list participates in the
+projection `cursor`. A scope is the admitted repository identity, including its
+provider, endpoint, account and namespace, not all repositories or all
+possible reviewers. No registration, task assignment or execution authority
+is created.
+
+The result groups current member PRs into `actors`, each with `actor`,
+`actor_role`, page-local `items` and its scope-wide `next_action`. Actor
+logins are grouped case-insensitively. A null actor means that the cache
+cannot attribute the item. The top-level `next_action` is the dispatcher's
+first actionable item across the complete scope, not merely this page.
+Waiting, unavailable and no-action items remain visible but are never
+selected as dispatch recommendations. Reviewer worklists preserve the
+existing reviewer ordering; an author rebase becomes `await_author` rather
+than reviewer work.
+
+Author worklists reuse the per-PR author decision and shared attention
+ranker. Their priority bands are rebase (60), failed checks (50), review
+response/re-request (40), draft readiness (30) and merge consent (20).
+Age adds one point per 300 seconds from the retained conflict/candidate
+cause, or the observation time when no cause is available. This is display
+ranking, not a claim that the cause timestamps when every author action
+first became necessary. Candidate identities and observation provenance
+remain attached to the advice.
+
+The full-scope `counts` distinguish `actionable`, `waiting`, `unavailable`
+and `none`; `total` includes every current member. `coverage: unavailable`
+distinguishes unknown, incomplete or expired inventory from a genuinely
+complete empty scope. It suppresses all dispatch recommendations, even when
+some retained PR facts are fresh. Per-PR freshness defaults to 1800 seconds
+and can be selected with `max_age_seconds` (1-86400).
+
+Pagination uses `after` (zero-based position, initially 0), `limit` (1-16),
+`cursor`, `returned`, `more` and `next_after`. Each item carries its global
+`position` so callers can reconstruct the order across actor groups.
+Continue with the returned cursor and next position; a scope, observation,
+freshness or ranking change refuses continuation and requires a fresh page.
+Actor recommendations remain scope-wide even on later pages. Responses
+share the existing 1-MiB envelope budget; an item that cannot fit is an
+explicit error, never an empty page that loops forever. Audit and worklists
+read the same cache and make no provider calls.
+
 ## Evidence and action ownership
 
 Each result retains the full repository identity, reviewer, consumer, event
 cursor, current inventory status, `next_actions` and explicit `unavailable`
 reasons. Action rows retain full head/base candidate IDs, causing event and
 original pending time, observation/expiry, actual selected review metadata,
-priority and independent attention reasons.
+`review_basis` (`observed-before-candidate`, established either by prior cache
+observation or by verified transient PR commit ancestry `commit_shas` ending at
+`head_sha` without changing the persisted `repository_activity_version:1`
+envelope), priority and independent attention reasons.
 
 The existing pure attention owner projects and ages the queue:
 
@@ -79,20 +188,31 @@ Missing author/candidate identity, incomplete history, invalid reviewer
 timestamps and stale/unavailable evidence remain explicit. Blank submitted-review
 actors make the review evidence unavailable; actorless draft/request records
 remain non-verdicts. A review matching
-the current head alone does not establish its reviewed base: that result is
-`reviewed-base-unknown`, not fabricated handled feedback.
+the current head alone does not establish its reviewed base: an `APPROVED` or
+`COMMENTED` current-head verdict reports `reviewed-base-unknown`, not
+fabricated handled feedback, whereas an undismissed `REQUEST_CHANGES` /
+`CHANGES_REQUESTED` verdict on the current head places the PR in `waiting`
+(`changes-requested-on-head`) because the reviewer is waiting on the author
+regardless of base drift.
 An absent, empty or whitespace-only author remains `author-unavailable`,
 including for author-owned rebase recommendations; it cannot establish that the
 selected reviewer is a different actor.
 
 Dismissed submitted records are never current-review or causal evidence. When
-no independently qualified undismissed verdict remains for the selected reviewer,
-the unchanged unavailable-item shape reports `reason: review-dismissed`.
+no independently qualified undismissed verdict remains for the selected reviewer
+and any dismissed record matches the current head, the unchanged
+unavailable-item shape reports `reason: review-dismissed`. When all dismissed
+records have valid metadata and belong strictly to earlier commits
+(`commit_id != head_sha`, such as stale approvals auto-dismissed on an author
+push), no active verdict exists on the current head and the reviewer receives an
+`initial_verdict` action (`review: null`) so the PR is not stranded.
 With complete, valid history, distinct undismissed verdicts can independently
 supply the existing current-head or observed-before-candidate basis. Every
 qualifying undismissed signature must belong to the original candidate basis
 for a follow-up; a newly observed verdict cannot borrow an older dismissal's
-position. Current-head matching still reports `reviewed-base-unknown`.
+position. Current-head `APPROVED`/`COMMENTED` matching still reports
+`reviewed-base-unknown`, while current-head `REQUEST_CHANGES`/`CHANGES_REQUESTED`
+reports `waiting` (`changes-requested-on-head`).
 Malformed selected-reviewer metadata remains `review-activity-unavailable`,
 including malformed dismissed history or a review ID reported as both dismissed
 and undismissed. The query preserves cached records and

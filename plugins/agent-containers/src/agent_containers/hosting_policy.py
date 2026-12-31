@@ -54,16 +54,23 @@ def guest_check_command(workspace: str, *, operation: str = "launch") -> str:
     )
 
 
-def exec_launch(command: str, workspace: str, *, portable: bool) -> str:
+def exec_launch(
+    command: str, workspace: str, *, portable: bool, subdir: str | None = None,
+) -> str:
     """The guest-guarded launch, or after a portable admission its workspace change only."""
+    from .exec_subdir import resolve_exec_target_cwd, subdir_containment_check
+
+    effective = resolve_exec_target_cwd(workspace, subdir) if subdir else workspace
     if not portable:
-        return guarded_launch(command, workspace)
+        return guarded_launch(command, effective, containment_root=workspace if subdir else None)
     if not isinstance(workspace, str) or not workspace.startswith("/") or "\0" in workspace:
         raise RuntimeError("Repository hosting admission requires an absolute guest checkout")
     # A function, like guarded_launch, so a failed cd stops even a compound command.
+    containment = f"  {subdir_containment_check(workspace, effective)} || return $?\n" if subdir else ""
     return (
         "repository_policy_launch() {\n"
-        f"  cd -- {shlex.quote(workspace)} || return $?\n"
+        f"{containment}"
+        f"  cd -- {shlex.quote(effective)} || return $?\n"
         f'  {command} "$@"\n'
         "}\nrepository_policy_launch"
     )
@@ -79,19 +86,58 @@ def require_exec_hosting(target: LiveExecTarget) -> bool:
     import os
 
     from .config import RESTRICTED_PROFILE
+    from .exec_subdir import resolve_exec_subdir, resolve_exec_target_cwd
     from .resolver import AGENT_CONTAINERS_EXEC_POLICY_CONTEXT_ENV
 
+    exec_subdir = resolve_exec_subdir()
+    effective_target: ExecutionCheckout = target
+    containment_root: str | None = None
+    if exec_subdir:
+        effective_dir = resolve_exec_target_cwd(target.workspace_folder, exec_subdir)
+        containment_root = target.workspace_folder
+        effective_target = SimpleNamespace(
+            container_id=target.container_id,
+            user=target.user,
+            workspace_folder=effective_dir,
+        )
+
+    from ._preflight_progress import PreflightTimer
+
+    timer = PreflightTimer(getattr(target, "name", None) or target.container_id, "exec-hosting")
     context = os.environ.get(AGENT_CONTAINERS_EXEC_POLICY_CONTEXT_ENV)
-    if context and getattr(target.fleet, "driver", None) and target.actual_profile != RESTRICTED_PROFILE:
-        require_portable_hosting(target, context)
-        return True
-    require_container_hosting(target)
-    return False
+    try:
+        with timer.stage("hosting_policy"):
+            if context and getattr(target.fleet, "driver", None) and target.actual_profile != RESTRICTED_PROFILE:
+                require_portable_hosting(
+                    effective_target,
+                    context,
+                    containment_root=containment_root,
+                    allow_shell_snapshot=True,
+                )
+                portable = True
+            else:
+                require_container_hosting(effective_target, containment_root=containment_root)
+                portable = False
+    except BaseException:
+        timer.log_summary(result="error")
+        raise
+    timer.log_summary(result="ok")
+    return portable
 
 
-def guarded_launch(command: str, workspace: str) -> str:
+def guarded_launch(
+    command: str, workspace: str, *, containment_root: str | None = None,
+) -> str:
+    from .exec_subdir import subdir_containment_check
+
+    containment = (
+        f"  {subdir_containment_check(containment_root, workspace)} || return $?\n"
+        if containment_root and containment_root != workspace
+        else ""
+    )
     return (
         "repository_policy_launch() {\n"
+        f"{containment}"
         f"  {guest_check_command(workspace)} >&2 || return $?\n"
         f'  {command} "$@"\n'
         "}\nrepository_policy_launch"
@@ -101,9 +147,11 @@ def guarded_launch(command: str, workspace: str) -> str:
 def require_container_hosting(
     target: ExecutionCheckout, *, worktree_id: str | None = None,
     live_attachment: bool = False,
+    containment_root: str | None = None,
 ) -> None:
     """Refuse before credentials, native launch or first-seed effects."""
     from .config import _installation_owner
+    from .exec_subdir import subdir_containment_check
 
     _installation_owner()
     if live_attachment:
@@ -114,6 +162,8 @@ def require_container_hosting(
         return
     workspace = target.workspace_folder
     command = guest_check_command(workspace)
+    if containment_root and containment_root != workspace:
+        command = f"{subdir_containment_check(containment_root, workspace)} && {command}"
     if worktree_id:
         from plugin_resolve.reflection import parse_execution_checkout
 
@@ -141,21 +191,41 @@ def require_container_checkout(container_id: str, user: str, workspace: str) -> 
     ))
 
 
-def require_portable_hosting(target: ExecutionCheckout, policy_context: str) -> None:
+def require_portable_hosting(
+    target: ExecutionCheckout,
+    policy_context: str,
+    *,
+    containment_root: str | None = None,
+    allow_shell_snapshot: bool = False,
+) -> None:
     """Run the Bridge-bound portable receiver; the guest needs no agent-worktrees."""
-    from repository_policy.receiving import build_receiving_policy_check
+    from repository_policy.receiving import (
+        build_receiving_policy_check,
+        resolve_receiving_policy_output,
+    )
 
     from .config import _installation_owner
+    from .exec_subdir import subdir_containment_check
 
     _installation_owner()
     command, payload = build_receiving_policy_check(
-        target.workspace_folder, policy_context, text_transport=True,
+        target.workspace_folder,
+        policy_context,
+        text_transport=True,
+        allow_shell_snapshot=allow_shell_snapshot,
     )
+    if containment_root and containment_root != target.workspace_folder:
+        command = f"{subdir_containment_check(containment_root, target.workspace_folder)} && {command}"
     result = _run(target, command, input_text=payload.decode("ascii"))
     try:
-        validate_hosting_result(json.loads(result.stdout))
+        if allow_shell_snapshot:
+            validate_hosting_result(
+                resolve_receiving_policy_output(result.stdout, policy_context, operation="launch")
+            )
+        else:
+            validate_hosting_result(json.loads(result.stdout))
     except (AgentHostingError, TypeError, ValueError) as exc:
-        raise RuntimeError("Portable receiving policy returned invalid admission") from exc
+        raise RuntimeError(f"Portable receiving policy returned invalid admission: {exc}") from exc
 
 
 def session_host_launch_inputs(
@@ -211,8 +281,12 @@ def _run(
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"Required guest repository hosting check is unavailable: {exc}") from exc
     if result.returncode:
+        from repository_policy.receiving import summarize_receiving_policy_error
+
         raise RuntimeError(
             "Guest repository hosting refused or receiver unsupported: "
-            + (result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}")
+            + summarize_receiving_policy_error(
+                result.stdout or "", result.stderr or "", result.returncode,
+            )
         )
     return result

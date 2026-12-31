@@ -36,6 +36,40 @@ retain pending conversion/qualification. Current native installers, generated
 adoption for this boundary; this documentation does not change their code or
 weaken their independent safety and durable-state contracts.
 
+### Automatic disposable-debris reclamation
+
+Whole-footprint retirement of superseded legacy `~/.agent-*` installations
+remains an explicit, dry-runnable maintenance action (`footprint` / `cleanup`).
+Separately, normal `agent-dispatch` retention (`ManagedRuntimeRetention.cleanup()`)
+and successful non-context-bound `worktree-manager update` runs perform bounded,
+fail-closed, non-fatal reclamation of strictly disposable runtime/installer
+debris:
+
+- Abandoned `managed-runtimes` / `mr` `.deleting`, `.staging`, and `.failed`
+  residue tracked by bucket-entry observation time (persistent
+  `.materialize-*.lock` files are never unlinked).
+- Superseded Manager `runtime-sources` / `manager-source` preparation caches
+  outside active `.construction-leases` and past the preparation window
+  (persistent `*-leases` directories are never removed).
+- Orphaned retired `snapshots/<version>` directories revalidated and detached
+  under `versioned_runtime` construction/retention/publication ownership.
+- Moved-aside `.venv.legacy-*` / `venv.legacy-*` / `current.legacy-*`
+  directories with no live process consumer or launcher reference.
+- Unreferenced legacy `managed-runtimes` schema-v2 cells (on `selector=new`,
+  preserving `.retention/selections`, live/foreign/process-group leases, local
+  launch receipts, and cross-domain transition-group snapshots) and retired
+  legacy `agent-index/engine` slots (honoring `versioned_runtime` canonical
+  references, selectors, `dev`, and newest-complete-slot fallback).
+- Unreferenced vendored `tool/` directories only when an external `uv` is on
+  `PATH`, the directory holds solely vendored `uv`/`uvx` binaries, and no
+  launcher, service script, engine launcher, or shim backup references it.
+
+Every pass refuses symlinks and Windows reparse points/junctions, enforces
+entry-count and monotonic wall-clock budgets across scanning and removal, keeps
+shared locks free of directory walks and recursive deletes, preserves protected
+SSH carriers and durable user state, and surfaces deferred filesystem errors
+without failing updates.
+
 Manager's separate `worktree-manager-install` frontdoor consumes an already
 prepared explicit application set, copies whole version slots, stages the
 complete selected dependency closure and then invokes full setup in dependency
@@ -45,6 +79,90 @@ owners, not a Worktrees installation. Its
 records the read-only default, new app-root selection and failure boundaries.
 This initial consumer is not complete promotion/Manager-reference adoption;
 the receiving effort retains those pending gates.
+
+The built-in Manager provider registration is a regenerable, versionless
+discovery card. It names the stable binstub and a constant compatibility
+floor, not a selected slot or a content proof. The installer reconciles
+the card after selector publication, while still holding the frontdoor
+leases, and warns if it cannot refresh it. The card itself is not a
+transactional target or an ownership proof.
+Doctor reports a missing, stale, or foreign-owned card as a separate
+diagnostic without marking the installed core unavailable.
+Uninstall uses private, root- and generation-bound publication evidence for
+the exact shared files the installer created. Matching versionless launcher
+bytes and a discovery card cannot prove that those files still belong to that
+installation. Missing or foreign cards are preserved and do not block
+withdrawal of otherwise proved commands.
+Worktrees derives the Manager installation root from its own selected
+layout (or an explicit root override) for slot lookup, resident Picker
+attachment, and mux status and discovery. Registration that pins a slot
+under the selected Manager's `versions` directory is refused.
+Application installations also require the standard
+versionless profile binstub; legacy registrations retain custom command
+support and the existing minimum-version health check.
+When the profile binstub ignores an inherited footprint root, including a
+sibling under the profile's `apps` directory, its baked root must match the
+selected Manager installation.
+Application update admission binds to the selected root rather than the
+card, including when discovery is unavailable. Multiple built-in
+advertisements for that application remain advisory; alternate provider
+changes still invalidate the update's selection. Automatic updates that follow
+the profile leave that root unpinned so the live update policy still applies.
+Bootstrap verifies the selected package and independently attributable bytes
+for every command it may replace. Explicitly selected alternate providers
+are not replaced.
+
+An application Manager is repaired through the Manager application update
+owner with prepared inputs. Worktrees refuses raw-payload recovery for a
+selected application instead of replacing its frontdoor with a legacy one.
+When bootstrap can still verify the selected application and its launchers,
+it hands the ordinary update to that application rather than installing the
+raw bootstrap payload. Unverified application repair still requires prepared
+inputs. Native frontdoors leave final admission and discovery-card repair to
+that installer; they do not treat a damaged canonical card as an alternate
+provider or count it as a second legacy alias.
+An explicit bootstrap repair with live Update Driver custody can settle an
+unresponsive incoming mux daemon from an interrupted publication. It checks
+the recorded route, slot, launch arguments and native process identity under
+cutover custody, rechecks health immediately before termination, and requires
+confirmed exit before recovering selectors. For a healthy incoming daemon,
+the owner can archive an exact exited cutover's record and finish publication
+without restarting it. A record with a predecessor needs an explicit
+no-drain flag; legacy records without that flag retain their drain evidence.
+Stateful or unproven cutover records remain fenced.
+Unattended updates and ambiguous ownership or health do not authorize a stop.
+Rollback restores owned shared and root-local launchers from transaction
+journals without relying on the interrupted slot still being complete.
+An unacknowledged route change preserves those journals for the next update.
+The transaction identity survives retries that open a fresh selector workspace.
+Older installers refuse journals with this new binding; use the updated
+installation owner to settle an in-flight publication before downgrading.
+The project publisher records its own PID and native birth before changing
+the installation. A separate attempt-bound marker precedes installation
+effects. An explicit retry can archive unclaimed staging under the claim lease
+or staging claimed by an exited child with a durable construction-settlement
+record. It rechecks a root-bound publication before probing the shared launcher
+and can settle an exited publisher that never crossed the effect boundary.
+Writing a rollback preimage does not authorize any frontdoor or daemon change;
+the effect marker must follow that preimage but precede the change.
+Attempts that may have made changes still require journal-based recovery. Commit and verified
+recovery record the outcome in the private workspace before retiring launcher
+journals. That receipt can finish a later retry after journal removal but
+before workspace archival. Unconfirmed exit or missing outcome evidence fences
+staging rather than authorizing another publication.
+
+On Windows, Manager frontdoor publication creates new user-profile command
+and provider directories with the token user as owner and a protected
+DACL. File staging uses the same policy for forward publication and
+transaction restoration, without inheriting the elevated token's default
+owner or the parent DACL. This applies only to declared frontdoor outputs;
+existing directory permissions and machine-scope destinations are not
+rewritten. Existing ownership proof and real access failures still apply.
+When Windows bootstrap needs to acquire `uv` at its default user-profile
+bin path, it prepares missing directories with that ownership policy
+and pins that destination for the vendor installer. Custom install locations
+do not require or modify the default bin path. Bootstrap refuses destinations
+that cannot be represented on Windows PATH before running the installer.
 
 **Preparing the Manager footprint.**
 
@@ -81,10 +199,50 @@ owner assigns output versions without changing tracked source declarations.
 seconds and capped at 7200. Existing package/feed, interpreter and process
 policies remain in force. Output JSON names the exported `footprint`; preparation
 diagnostics go to stderr. Preparation performs no installation, active selection,
-registration, global-command change or service startup. Failed attempts retain
-their owned output rather than replacing a previous result. This repository-tool
-adapter does not yet make release promotion publish `apps/` automatically or
-convert bootstrap/default update callers; #12905 retains those boundaries.
+registration, global-command change or service startup. A failed attempt never
+replaces a previous result. By default it retains its owned output; with
+`--published-applications` it instead removes the output directory it just
+created, and retains it (reporting that on stderr) only while a child's native
+cleanup is unconfirmed or removal is incomplete. This repository-tool
+adapter does not make the legacy default install from `apps/`; #12905 retains
+that boundary. A machine whose `~/.copilot-extensions/install-footprint` selector
+is `new` makes the Manager preparation and frozen-seed entries pass
+`--published-applications`, so the slot source is the promoted `apps/<app>` and
+a tree without a valid one fails closed with nothing left behind; an absent or
+`legacy` selector changes nothing, and a malformed one is an error.
+
+*Cost of the opt-in.* Published-application preparation runs once per
+install, update or onboarding (operator-initiated or the existing self-update
+cadence), never on a hook or polling path, inside the producer child that
+already runs under the caller's finite `--timeout` deadline. It adds, per
+selected roster app, one pass over the published `apps/<app>` tree to refuse
+links and content the digest skips, one assembly digest over the same files,
+and one copy over the project the build reads (Manager alone is about 1,900
+files; the full roster is about 14,000). It adds no subprocess, network or Git
+work and holds no shared-state, record or SQLite lock; installation ownership
+stays with the existing dedicated lease. Nothing is cached across runs because
+each tree's identity is verified fresh; failure is a refusal that removes the
+preparation output, not a retry loop. Measure it by running the producer
+(`tools/application_footprint.py`) twice on one frozen commit and composed
+tree, with and without `--published-applications`, repeating each several
+times and comparing median wall time; the added work is deterministic in the
+file count of the selected apps.
+
+*Compatibility.* The flag crosses no independently deployed boundary: Manager
+passes it only to producer tools it ships itself
+(`_runtime_assets/scripts/runtime-source-tools`, or the same checkout's `tools/`
+in source development), never to fetched or latest-payload code. The selected
+Manager runtime therefore always carries a producer that accepts the flag; a
+Manager that predates this change never passes it and a producer that predates
+it still rejects unknown syntax strictly, so skew yields the legacy install or a
+truthful argument error before any effect. Rolling Manager back reverts caller
+and producer together and leaves the selector file inert. The output JSON, exit
+codes and legacy default are unchanged. Readiness, current selections,
+retirement, the incumbent's recovery/provenance/fence veto, and state and
+session preservation under
+[authoritative runtime replacement](../visions/installer/README.md#authoritative-runtime-replacement)
+are untouched: only the *source* the slot is prepared from changes, and an
+unqualified source refuses before any slot is created.
 
 The canonical intent is
 [authoritative runtime replacement](../visions/installer/README.md#authoritative-runtime-replacement).
@@ -233,6 +391,14 @@ The Windows native recipes accept `WheelProfile`, `WheelDirectory`,
 (`init` where that is the recipe's existing action). Manager's Python entry
 uses the corresponding `--wheel-profile`, `--wheel-directory`,
 `--wheel-python` and `--wheel-uv` options.
+MCP's POSIX `init.sh` accepts that same option quartet for `install`, `init`
+and `provision`, with absolute paths and its existing nested `.venv` layout.
+It forwards the original options across marketplace self-staging.
+Without explicit wheel inputs, its existing source path remains unchanged.
+The Bash construction provider accepts the wheel form after its existing
+nine positional arguments and delegates to the same payload's Python
+`--native-session` owner. Old positional callers are unchanged; an older
+payload that does not support the new options must not be sent them.
 
 These are construction inputs, not release/feed approval or a Source
 association. The caller admits the selected release, complete dependency
@@ -277,6 +443,15 @@ reusing the selected healthy `.repair` or `+repair` generation.
 Unsupported native capability/dependency profiles may use only the caller's
 permitted ordinary fallback. A failed native installation or changed retained
 input is an actual failure, not permission to hide it with a source rebuild.
+
+Manager's [current-footprint Main self-update](../worktree-manager/README.md#current-footprint-main-self-update)
+selects published first-party wheels through the existing release/source/profile
+owners before native construction. It retains the prior root and flat version
+slots rather than adopting the application footprint. Release reads require the
+executing engine's strict scoped-credential contract; unsupported older engines
+retain source installation without an unscoped release request. Missing supported inputs
+remain distinct from failed admission or construction; bootstrap and other
+caller families retain their separately tracked conversion gates.
 
 ## Manager first-party artifact and retained hosts
 
@@ -425,7 +600,7 @@ manifest; repair generations retain their package version. Valid pre-marker
 legacy links remain compatible, but cannot hide a broken/different selector or
 missing source receipt. No readiness cache, legacy link or publication permission
 is created. These predicates do not change admission, reconciliation or deadlines.
-`python tools/check-bootstrap-sync.py --sync-readiness` copies the Bridge
+`tools/run-python tools/check-bootstrap-sync.py --sync-readiness` copies the Bridge
 reference predicate to these adopting families; the ordinary check detects drift.
 Other deploy-model families keep their own readiness contracts.
 
@@ -711,6 +886,50 @@ Completed, selected, LKG, non-empty, markerless, malformed, linked/reparsed,
 foreign, and replaced targets fail closed. Generation drift returns
 `revalidation-required`; absent replay returns `ready` with `released: false`,
 without claiming that the absent target was previously owned.
+
+The Python ownership, completion, interpreter and daemon identity readers
+also recognize a short physical slot when its existing ownership receipt
+binds the full logical runtime version to the exact ordinary directory.
+The short name is derived from the logical version; a digest by itself is
+not authority. An unreadable or conflicting short receipt refuses. On-disk
+publication and activation still use the full version basename; `slot-cutover`
+refuses a short-only slot without writing selectors. Legacy
+shell readers are unchanged and must be qualified before any short-slot
+writer is enabled. No existing slot is renamed, migrated or retired by this
+reader support. For an installation that needs a shorter root now, choose
+an explicit, absolute `COPILOT_EXTENSIONS_DURABLE_HOME` at install time;
+changing it does not move an existing installation.
+
+The prepared Source application's `--stage-short-application` mode is an
+explicit construction opt-in. It builds and health-checks an unpublished
+candidate, retains the full logical generation in ownership and completion,
+and does not run setup/start callbacks or change launchers, current, or
+last-known-good. Full-name and short candidates for the same generation
+cannot coexist through this constructor; it refuses collisions and never
+rewrites or cleans up an existing short candidate. Ordinary installations
+continue to allocate full-name slots. The opt-in checks the Windows working
+directory and interpreter/installer path limits before constructing, and
+refuses an application root that is still too long. Short-slot activation
+and retirement are not enabled by staging.
+
+The slot-local retention bootstrap can open a short application slot only
+when its ownership receipt binds the current logical selector to that
+directory and the caller supplies the exact build identity. It leases the
+logical generation and admits only that slot's interpreter environment. It
+does not select a staged candidate, publish a global launcher, or reclaim a
+slot.
+
+The short-capable global launcher renderer bundles the same ownership reader
+next to the entry point, using a fixed existing bootstrap outside the
+application root after resolving its physical path. The short renderer and
+reader must match independently verified construction inputs before the
+bundle is rendered. It reads `current-version` and validates the bound physical
+slot before invoking its command. Switching a selection back to a
+last-known-good generation still uses `current-version`; the entry point
+does not write either selector or implicitly choose a fallback. Legacy
+global launchers remain unchanged and need no bootstrap interpreter to
+dispatch. Source support for this renderer does not enable short activation,
+retirement, or native rollout.
 
 Slot ownership is non-activating. Publication does not write payload content,
 `.install-complete.json`, `current-version`, `last-known-good`,
@@ -1709,7 +1928,7 @@ no legacy receipt is written merely to make capture succeed.
 Unrelated bytes, missing ownership, indirect files, and inconsistent ownership records
 remain refusals; helper evolution does not require a growing release-hash list.
 
-The opt-in [real local-Git acceptance lane](../TESTING.md#shell-first-update-real-local-git-acceptance)
+The opt-in [real local-Git acceptance lane](testing/the-turn-key-runner.md#shell-first-update-real-local-git-acceptance)
 uses harmless fetched bootstraps and actual project CMD/PowerShell/POSIX entries;
 it is separate from required unit promotion and from production installation.
 
@@ -1822,6 +2041,13 @@ Intentional exclusions and already-current runtimes do not require unused
 installers; existing module update/install fallback and cell-specific invocation
 contracts remain intact.
 
+A failed legacy module update whose installer result confirms the target receipt
+was published retains its original nonzero outcome. It does not retry `install`:
+published runtime bytes do not prove successful serving activation, and another
+installer invocation must not mask that failure. The existing install fallback
+remains available when the failed update did not confirm the target receipt.
+Prepared-source execution remains outside this legacy fallback.
+
 This is a cheap configuration preflight, not dependency admission, a retained
 prepared candidate, or a readiness/activation transaction. The installers still
 own their combined construction and activation, live revalidation and recovery.
@@ -1897,7 +2123,7 @@ decides the run. This is in-run recovery, not a persistent acquisition
 checkpoint or permission to retry combined runtime activation.
 
 From a source checkout on an interactive Windows desktop, run
-`python tools/run-plugin-tests.py agent-worktrees --test-file tests/test_update_payload_windowless.py`
+`tools/run-tests agent-worktrees --test-file tests/test_update_payload_windowless.py`
 for the opt-in live launch regression. It observes two `pythonw.exe` parent
 cycles with real console descendants, requires no new visible windows or
 foreground transitions, forces owner deadlines and checks native child handles
@@ -2408,6 +2634,11 @@ that read-only report; it does not update payloads, install runtimes, write
 telemetry, or change saved credentials. `--json` returns the sanitized report.
 Sources and account mappings come from effective user/repository settings and
 the repository registry, not an updater-specific credential configuration.
+When credential fill fails, the report distinguishes helper selection and
+timeouts from provider denial or an account mismatch. For a Vault helper it
+can also report whether the caller could reach the selected owner and what
+that owner reported about its protected cache at startup. These details use
+fixed labels rather than helper commands, child errors, or credentials.
 User `settings.local.json` overrides `settings.json` before repository overrides;
 an exact registered repository keeps its own account override, not a sibling's.
 Repository-account matching retains the remote host and port across HTTPS, SSH
@@ -2533,7 +2764,8 @@ and rollback custody, and runs completion/mux activation under the constructed
 Manager interpreter. It does not import application dependencies into the
 stdlib bootstrap interpreter or recursively run the full update flow. Adoption
 is reverified before publication; failed activation restores both selectors
-using canonical publication receipts.
+using canonical publication receipts. Post-repair health and registration
+checks stay bound to the admitted root, including a nondefault legacy root.
 
 The Worktree Manager consumes the same report through its existing engine JSON
 process seam before its own Git fetch. Its engine environment preserves an
@@ -2575,6 +2807,27 @@ emits new syntax against an older selected provider. Missing/invalid capability
 or unsupported legacy ownership gives explicit refusal without reconstruction;
 existing install/update behavior remains available.
 
+When a project prepares a verified Manager release on behalf of an older
+installation, the prepared candidate publishes its own launchers and selectors
+using the project's adoption verifier. Release preparation is cancellable on
+Windows and POSIX. If staging cleanup cannot be confirmed, the Update Driver
+worker holds the incumbent and adoption evidence while retrying native cleanup.
+If native cleanup cannot be retried safely, staging reports the refusal and
+leaves a workspace fence and its evidence for the cleanup owner.
+A later worker archives prior evidence only after the recorded owner exits
+and a durable phase proves staging never started or already settled.
+After staging, the worker revalidates and retains the candidate and waits for
+the publisher itself, not for output handles inherited by its descendants. It
+does not cancel publication on inactivity or foreground detachment. The
+ordinary foreground update observes the durable request; interrupting that
+wait, or submitting with `--detach`, leaves the worker and its custody intact.
+On Windows, publication and reconciliation launch from the volume root, with
+absolute arguments binding them to the Manager installation. Candidates
+without the adopted publication contract refuse before activation. If the
+settled outcome cannot prove publication, the worker reports it as unknown
+rather than authorizing a retry. Prepared application repair checks every
+shared command it may replace, including secondary launchers.
+
 Construction seals an attributable per-slot inventory before completion.
 The inventory is created privately even under a permissive POSIX umask.
 Manager-owned child interpreters, including daemon, configuration and demo
@@ -2582,7 +2835,44 @@ self-reexecution, disable bytecode writes to preserve that seal.
 Removal validates all present generations and integrations, then revalidates
 under canonical construction, exclusive retention and publication custody.
 Manager frontdoor publication uses that same publication authority. The
-daemon's existing spawn lease prevents ordinary service startup during removal;
+publisher atomically replaces shared launchers and records their physical
+identities in a private root-local
+`.manager-frontdoors.json` outside the sealed slot. Current removal refuses
+present shared frontdoors without a valid matching proof; a legacy sealed
+installation must republish its own frontdoors with an updated installer
+before retrying removal. Legacy shared launchers are byte-distinct across roots,
+so even an older uninstaller using a stale card and byte comparison refuses
+a different root's launchers. Current removal accepts a retained untagged
+inventory only if the physical publication proof matches and stripping the
+expected root tag reproduces the sealed digest. A new generation carries the
+previous physical proof for omitted optional launchers so removal can clean
+up only those unchanged files. When no shared launcher remains, damaged or stale
+proof is preserved without blocking removal of verified slots. An owned
+discovery card is cleaned up separately under the writer's target lease after
+required removal; a changed or
+read-only registration cannot make removal incomplete. An older installer or
+uninstaller does not enforce the new proof contract. Before starting an incoming Manager, the installer
+retains incumbent launchers under publication custody. Private rollback
+records bind the replacement and both selector preimages so the next installer
+can restore the original identity after an uncommitted replacement or release
+it after confirmed selection. The next installer uses the same selector
+receipts under the selector lease to reverse a provably partial write before
+reconciling launchers. The publisher keeps those receipts until the dependent
+launcher journals are gone. Ambiguous changes preserve the rollback evidence.
+A verified incoming daemon route makes recovery forward-only for its exact
+generation. The next update finishes that publication before admitting a newer
+generation. Positive native exit evidence instead permits rollback and a
+normal cold start. A shared launcher journal is settled under its verified
+original installation, including its root-local commands, even when the new
+update targets the other footprint. If a new hard link is unavailable, the
+publisher journals a no-clobber move of the original launcher before writing
+its replacement, preserving the original identity and any unrelated links.
+The publisher keeps already-matching launcher objects on a retry
+and records absent preimages so it can also undo a launcher it created.
+A committed installation with unavailable proof storage
+warns without undoing selection; republishing repairs the proof before removal.
+The daemon's existing spawn lease prevents ordinary
+service startup during removal;
 live/unknown lifecycle custody refuses, while settled routing history and
 persistent control files remain intact. No parallel selector, service or
 force-cleared lock is introduced.
@@ -2669,7 +2959,23 @@ Fix — the **`install-contract:v4 self-stage`** prologue (byte-identical, at ea
 installer entry): when running from the marketplace payload, copy the **whole**
 payload into a **unique per-invocation** dir `~/.<name>/.install-stage/<ts>-<pid>/`
 and **re-exec from there**. The singleton payload is then touched only for the fast
-copy, never the whole (possibly-wedged) install. PowerShell copies ordinary files
+copy, never the whole (possibly-wedged) install. A Unix wrapper with a custom
+stage admission hook can supply the fixed staging name using
+`_install_self_stage_plugin_name`. Its `_install_self_stage_directory` hook
+then verifies the payload manifest before any staging write. Vault uses this
+to check Linux activation before touching the manifest, then validates the
+staging ancestry and creates its invocation directory exclusively with mode
+`0700`. An existing invocation path aborts staging without copying or changing
+it. Other Unix installers still derive their staging name from the manifest.
+Vault's pre-stage and stage-free watchdogs use anonymous pipes, with no temp
+directory or FIFO files to create or remove. A relative alarm bounds the
+dispatcher's lifeline without consulting the wall clock. Closing the lifeline
+requests cancellation even when the deadline is disabled. A signaled dispatcher
+waits for group cleanup before returning. The watchdog checks only its known
+child PIDs, bounds each process query independently of the action deadline,
+refuses to launch after expiry, and rejects late results. The separate
+staged-child watchdog keeps its existing deadline.
+PowerShell copies ordinary files
 through the native .NET file API rather than paying provider overhead per file.
 The complete tree is retained, including hidden entries, empty directories and
 bytecode; reparse points retain `Copy-Item` semantics. Copy errors still reach
@@ -2700,6 +3006,15 @@ Guards:
   index status and dependency-light cell-slot actions remain exempt from legacy
   staging and its filesystem writes. Index cell coordinators and their context
   helper children keep HOME as CWD even while waiting on installation locks.
+  Index's POSIX installer selects its prepared helper through the canonical
+  installer-engine UV provider and exact bootstrap request before entering a
+  cell coordinator or a Python-backed lock. Its fallback selector, optional
+  registry reader, activation-role reader and stdlib health reader share that
+  selection instead of ambient or incumbent Python; health retains its curl
+  fallback. The POSIX runtime gate always uses its generated bootstrap selector,
+  even when the launcher marker is absent. Missing preparation refuses without
+  acquisition. These pre-runtime readers do not change Windows selection,
+  application-generation admission or explicit prerequisite preparation.
 - POSIX watchdogs re-exec as a command rather than retaining the original payload
   script as their input. On Windows, MSYS/Cygwin emulated exec additionally keeps
   the original launch process and its native CWD alive: launch those scripts from
@@ -2740,6 +3055,28 @@ logs `WATCHDOG-KILL` to `~/.<name>/reconcile.err.log`, and exits `124`. Deadline
 default; `<=0` disables. Secondary: `UV_HTTP_TIMEOUT` bounds each uv request so a hung
 download degrades to "failed + retryable" rather than wedging. Backstop:
 `bootstrap-check`'s single-flight + stale-reap.
+
+On Windows, the default 480-second self-stage allowance measures **output
+inactivity**. Concurrent raw stdout and stderr reads renew it when bytes arrive,
+including partial lines; completed forwarding also renews delivery progress.
+Each stream retains one buffer until its asynchronous write completes.
+Output forwarding is cancellable and never blocks the supervision loop, so an
+undrained caller pipe cannot bypass either deadline. The parent forwards both
+streams without decoding or collecting the complete installation log in memory.
+A progressing build does not consume the time needed for a later healthy
+cutover. A quiet child still
+terminates with exit `124`; timer ticks do not count as progress. Explicit
+plugin or global deadline overrides retain the elapsed-time limit above,
+including the disabled value,
+while the Worktrees and Dispatch built-in budgets remain inactivity defaults.
+After the staged root exits, the parent drains buffered output for up to two
+seconds and returns the root's exit code. A descendant that retains an inherited
+pipe does not turn successful root completion into a timeout or an indefinite
+wait, including when watchdog deadlines are disabled. This drain does not
+retire descendants. POSIX self-stage watchdogs retain their existing
+elapsed-time behavior. A watchdog failure does not prove that incoming
+publication did not occur: inspect readiness and current selections before
+retrying.
 
 Unified `agent-worktrees update` gives module and registered-runtime installers
 the selected positive watchdog deadline plus 30 seconds for cleanup and failure
@@ -2990,6 +3327,11 @@ provisioning. Historical `.install.lock.pid` and `.install.lock.pid.reap`
 receipts refuse unchanged until explicitly settled; their presence does not
 authorize stale-owner deletion.
 
+The Python fallback retains its selected interpreter for the final native
+`fstat(8)`/no-follow named-file identity check. Darwin's descriptor-filesystem
+metadata is not the held file's identity; a replaced or linked lock name still
+refuses at that final boundary. Native-flock callers retain their existing check.
+
 The PID-bearing fallback entry `<install-dir>/.install.lock.pid` remains for
 other adopters without `flock`. In the matching
 agent-vault, agent-mcp and agent-ssh fallback blocks, every
@@ -3108,11 +3450,12 @@ ordinary daemon adapters retain their owned service-STOP ordering. Finite
 is validated, only declared immediate children and their own bytecode are
 selected, and unknown siblings are retained.
 
-Agent MCP's `scripts/uninstall-profile.json` uses the version-3
+Agent MCP's `scripts/uninstall-profile.json` uses the version-4
 `copilot-extensions.installed-footprint` current-document contract. Its strict
 fields are `version`, `schema`, `plugin`, `revision`, `contract`, `producers`
-and `change`. The serialization version, semantic footprint revision and current
-source hashes describe different facts. `contract` contains `profile`, `effects`
+and `change`. The serialization version and semantic footprint revision describe
+different facts; `producers` is the sorted list of source scopes the contract
+covers. `contract` contains `profile`, `effects`
 and named `recognizers`; its version-1 finite profile is the same inventory
 consumed by the shared helper and MCP's native adapter. There is no second native
 list or runtime source-history ledger. Existing version-1 finite profiles retain
@@ -3120,11 +3463,14 @@ their own path. The canonical provider also reads version-2 histories through
 an adapter that validates them and exports only their effective current contract,
 without rewriting the installed document.
 
-Source-only edits refresh complete `scripts`/`src` producer hashes in place with
-`python tools/refresh-install-footprint.py`; they do not change `revision`,
-`change` or the number of compatibility rules. The initial explicit
-`--convert-v2` operation preserves the effective contract and its revision.
-Semantic changes, including producer-scope changes, require the next revision
+Source-only edits to producer code leave the declaration unchanged: they do
+not change `revision`, `change` or the number of compatibility rules, and the
+declaration carries no hash of its producers. Version 3 documents also recorded
+per-scope source digests that every source edit had to refresh in the same pull
+request; version 4 drops them under the repository's no same-PR hash pins rule.
+Readers still accept version-3 digests without comparing them, and converting a
+version-3 document to version 4 preserves the effective contract and its
+revision. Semantic changes, including producer-scope changes, require the next revision
 and a `change` with `from_revision`, an exact introduced/changed/retired `delta`,
 and `dispositions` for every retired identity. Effect entries are assessed
 individually. A retired descriptor must reference an equivalent retained current
@@ -3132,7 +3478,7 @@ descriptor (`action: retained`, `target`, `reason`) or explicitly preserve unkno
 remnants (`action: preserve-unknown`, `reason`). Neither action grants deletion
 authority. Only the current assessment ships; Git owns earlier source assessments.
 The source guard compares normalized contracts against the real published baseline
-and continues to reject omitted producer scopes or stale source hashes.
+and continues to reject omitted or missing producer scopes.
 Producer scope identity remains part of the comparison even though digest values
 do not: retiring `src` cannot claim equivalent retention in the unrelated
 `scripts` scope.
@@ -3153,8 +3499,8 @@ plain v1 profile decoding; it never loads a newer provider from another payload.
 Other source dependency fallbacks retain the existing byte-identical canonical
 owner pairing. Thus frozen older payloads
 keep their older reader/document pair; they are not redirected to the new schema.
-New readers support v2/v3 before the co-packaged declaration switches to v3.
-An old-reader/v3 mismatch is an explicit pre-effect refusal, never an effectful
+New readers support v2/v3/v4 in the same payload whose declaration switches to v4.
+An old-reader/newer-document mismatch is an explicit pre-effect refusal, never an effectful
 probe followed by an older retry. Current, predecessor and rollback fixtures
 exercise these actual loading seams. Trusted declarations are ordinary unshared
 files with a separate 1 MiB read bound accommodating already-produced v2 histories;
@@ -3267,18 +3613,18 @@ This bounded process boundary does not clear disposable control state, remove
 old code/reactivation routes, or qualify installed-host survival. The complete
 manifest-driven reset remains a native lifecycle obligation.
 
-`tools/check-install-contract.py` checks this first adopter's complete
-`scripts` and `src` producer trees, including added/removed files, with
-LF-normalized content digests. The manifest itself and Python bytecode caches
-and generated egg-info metadata are excluded, matching materialization.
-Promotion-owned `__version__`/`_FALLBACK_VERSION` literals in
-`src/*/__init__.py` and `src/*/_build_info.py` are normalized; all surrounding
-code remains covered.
-Coverage cannot be narrowed to selected files to hide a new
-producer. A producer change must carry its manifest revision and delta;
+`tools/check-install-contract.py` requires this first adopter's declaration to
+cover the complete `scripts` and `src` producer trees and both to exist.
+Coverage cannot be narrowed to selected files to hide a new producer. A
+semantic footprint change must carry its manifest revision and delta;
 published history is compared with the local publication merge-base, PR base, or CI push
-parent rather than trusting a rewritten baseline. Source digests are omission
-checks, not a signing or runtime-authorization protocol. The complete append-only
+parent rather than trusting a rewritten baseline. Producer edits are not
+acknowledged by hash. Neither the earlier digests nor this guard compare the
+declaration with what the legacy installer actually creates; the uninstall tests
+use fixed fixtures, and [footprint conformance](../tools/footprint_conformance.md)
+covers the Manager-owned application footprint, not this layout. An isolated
+install, inventory and uninstall check for it is tracked in the
+[Conflict-Free Submissions effort](../efforts/2026/12/13%20conflict-free-submissions/README.md). The complete append-only
 manifest has a separate bounded 1 MiB reader; selectors, deployment evidence and
 completion markers retain their 64 KiB budget. Construction and the source guard
 use the same manifest reader, so valid history is not mistaken for one small
@@ -3325,11 +3671,17 @@ and product-verified session-stamped lifecycle-gate forms at the default root.
 Source-bearing legacy commands may also match the installed deployment's
 recorded artifact path, rendered through the current trusted writer. That path
 is literal template data, never a source to execute or project-command ownership.
-Logger also admits the complete byte-exact pre-queue global PowerShell writer
-family recorded at `bea4d7bb70c2ec727b2f38caeff9ec84eaca26c2`. These are
-read-only recognition templates, not programs to execute. Default-root and
-paired-CMD checks remain mandatory, edited siblings remain foreign, and this
-does not establish project-command or installation-cell ownership.
+With no candidate commands, the matcher validates the module and root paths
+without reading payload sources. With candidates, missing or malformed trusted
+sources refuse ownership. Fixed-default-root wrappers never belong to a
+custom-root uninstall; writers that support custom roots are rendered against
+the exact selected root. The caller owns ordinary-file and installation custody.
+Logger also recognizes the pre-queue global PowerShell family recorded at
+`bea4d7bb70c2ec727b2f38caeff9ec84eaca26c2` using command-bound SHA-256 digests of
+the complete bodies after the same BOM and CRLF normalization as current
+templates. The full bodies remain in `tools/fixtures/logger-pre-queue`, not in
+every packaged installer. They are never executed. Default-root and paired-CMD
+checks remain mandatory; edited siblings stay foreign.
 
 Native Linux daemon STOP uses the separate co-packaged
 `installer_engine_stop.py`; the finite-removal helper still never stops a
@@ -3365,12 +3717,14 @@ fallback. Missing eligible tooling gives an actionable explicit result, not a
 partial removal. The [setup plan](../efforts/active/source-managed-runtime-installs/managed-python.md#validation-and-completion)
 keeps actual no-Python-PATH uninstall/dry-run and retained-root qualification open.
 
-**Current legacy removal adoption:** CodeSpaces, SSH and Pull Requests select only an already available
-interpreter whose executable, prefix, base prefix and base interpreter remain
-outside the removable root. Admission-only and dry-run paths use that same
-non-provisioning selector; absence refuses without invoking `uv` or downloading
-Python. This existing PATH/launcher-only selector is not an exception to the
-managed-Python removal target. Construction's bootstrap resolver retains its separate behavior.
+**Current legacy removal adoption:** CodeSpaces, SSH and Pull Requests select
+their exact already-prepared UV-managed installer interpreter through bounded
+native capture. Executable, prefix, base prefix and base interpreter remain
+outside the removable root. Admission-only and supported dry-run paths use that
+same non-provisioning selector; missing UV, preparation or provider support
+refuses without downloads or ambient Python/launcher fallback. Raw checkout and
+materialized payloads use their existing installer-engine support bindings.
+Construction's bootstrap resolver retains its separate behavior.
 Other finite native adapters use the same executable/prefix/base closure
 checks and enumerate all available PATH candidates. An activated removable
 venv, broken first executable or physical alias cannot hide a later eligible
@@ -4009,14 +4363,30 @@ This is the required layering, not a qualification of current cold-entry paths.
 - Retain the selected interpreter/version in construction inputs and normal
   runtime records; create the package's isolated environment and use the
   existing uniform runtime resolver to choose the completed application
-  generation afterward. Every app launcher invokes PATH `uv` with that
-  generation's declared project/environment inputs and delegates interpreter
-  selection to it. Never assume a Python installation path, reverse-engineer
-  `uv`'s storage layout or select Python from PATH, a launcher registry or a
-  sibling runtime. A discovered path recorded as evidence is not a hardcoded
-  deployment location. Different projects can use different versions;
-  compatible managed base installations may be shared without sharing mutable
-  package environments.
+  generation afterward. Slot-local `install` and external `uninstall` entries
+  invoke PATH `uv` with that generation's declared project/environment inputs
+  and `--managed-python` (`install` also precompiles `.venv` bytecode with
+  `--compile-bytecode` into the slot-scoped external
+  `<app_root>/cache/python/<slot>` prefix, skipping `--compile-bytecode` only
+  on Windows slot paths of 220+ characters where `uv`'s worker `cwd` would
+  exceed `MAX_PATH`). Ordinary staged app launchers verify `uv.lock`,
+  `.venv/pyvenv.cfg`, and the staged slot `.venv` interpreter, then execute
+  that slot `.venv` interpreter directly with `-I -X utf8` and the same
+  slot-scoped `-X pycache_prefix=...` (falling back to `-B` outside a
+  `versions/` parent, and falling back to `uv run --no-sync` in PowerShell
+  only for Windows executable paths of 250+ characters where `.NET
+  Process.Start` enforces `MAX_PATH`). On the direct-interpreter path, slot
+  launchers never prepend the slot's versioned `.venv/Scripts` or `.venv/bin`
+  directory onto `PATH`, so inherited child processes resolve bare CLI commands
+  through the stable global shims even after `current-version` advances (on the
+  rare Windows PowerShell `uv run --no-sync` fallback for interpreter paths of
+  250+ characters, `uv run` itself may still prepend `.venv/Scripts` onto
+  `PATH`). Never assume a system Python path,
+  reverse-engineer `uv`'s storage layout or select Python from PATH, a
+  launcher registry or a sibling runtime. A discovered path recorded as
+  evidence is not a hardcoded deployment location. Different projects can use
+  different versions; compatible managed base installations may be shared
+  without sharing mutable package environments.
 - Read-only status/discovery and ordinary launch use already-prepared
   environments only. Missing environments produce an actionable setup result,
   not a download, implicit repair or fallback to ambient Python. Explicit
@@ -4216,7 +4586,7 @@ publisher; it does not select or execute Python, enforce a publisher policy, or
 admit canonical paths, ancestors, drive mappings or the complete interpreter
 and helper closure. Native controls distinguish the held file from a different
 reported pathname, reject unsigned/modified input and exercise state/error
-cleanup. The [bounded test flow](../TESTING.md#optional-stock-windows-bootstrap-building-blocks)
+cleanup. The [bounded test flow](testing/optional-stock-windows-bootstrap-building-blocks.md)
 does not qualify complete PowerShell Core prerequisite parity or enable either
 helper for callers.
 The existing selector and its compiled verifier remain unchanged
@@ -4287,6 +4657,13 @@ and content hash before mutation, including recovery-stage writes. Reading the
 destination after a producer returns never confers ownership: a peer's new file
 with identical bytes remains foreign.
 
+The receipt header is published with an atomic no-replace rename that preserves
+the staged file's identity and single link. On Linux, the publisher uses libc's
+`renameat2` when available. If libc lacks that symbol, the publisher uses the
+kernel's `renameat2` syscall only for a known architecture and pointer width.
+If neither path can publish the receipt, the publisher fails without replacing
+the target.
+
 Native Python validates opaque producer receipts and performs their recovery;
 shell `stat` output is not interchangeable with native Python file identity.
 Required missing, corrupt or insufficient proof refuses the whole restoration
@@ -4317,6 +4694,263 @@ marketplace payload's command-binding ownership.
 
 ### Captured native human output
 
+#### Persistent installer diagnostics (initial Worktrees boundary)
+
+Worktrees' native entrypoints initialize their packaged
+`installer-diagnostics.ps1` / `.sh` before admission and optional human-output
+initialization. This diagnostic exception permits only private per-user state
+under `~/.copilot-extensions/installer-diagnostics/<attempt-id>/` before
+installation admission. `attempt.json` explicitly records `UNATTRIBUTED`;
+neither this record nor inherited correlation identifiers confer installation,
+publication or cleanup authority. An installation association must follow the
+existing installation owner's validation; discovery alone is not attribution.
+
+The representative engine updater reserves a fresh private attempt before
+spawn and returns its exact reference through `InstallerRun.diagnostics` and
+the existing update event stream. `launch-request.json` is caller evidence,
+not an installer-entered record. Actual correlated writer records and private
+logs establish `installer_entry: observed`; absent or unverifiable evidence
+retains explicit `missing_diagnostics` and `missing`/`unknown` status.
+`launch-result.json` records the caller's native exit and returned, spawn-failed,
+timeout or interrupted outcome without completing inherited writers. Parser,
+signature or policy refusal before native entry therefore never masquerades as
+successful installer logging. Diagnostic presentation uses stderr and does not
+replace protocol stdout or native process ownership.
+
+Module and runtime reconciliation also reserve private, per-app caller
+attempts. Non-Worktrees installers are not given a producer identity by this
+reservation. On the Windows runtime path, the caller collects at most 4 KiB
+per stream before presentation, plus the last 4 KiB of stderr. It retains
+recognized phase labels and a redacted stderr log from complete lines.
+For a failed or interrupted launch that exceeds the stderr prefix, it also
+retains a separate redacted stderr tail from complete lines. It treats the
+first nonblank tail record as a possible fragment or credential continuation.
+The capture retains the leading fragment for this decision; the caller omits
+it once. At the boundary and throughout the tail, the caller omits split
+credential headers and their possible values, including chains of headers
+separated by blank records. Records containing only Unicode whitespace or
+replacement characters do not end a credential chain.
+It drops the oldest complete records if redaction exceeds the 4 KiB limit.
+For a failed or interrupted launch, the caller also scans cleaned redacted
+stderr lines (including the cleaned `stderr_tail` after dropping the uncertain
+boundary record) for recognized `Source wheel phase:` (`phases.stderr_tail`,
+retaining explicit `state=failed` over later non-failure markers) and
+`Installer phase:` (`phases.installer` / `phases.installer_tail`) markers
+without overwriting prefix or explicit failure phases, and attaches an optional
+bounded `diagnostic` excerpt inside `caller_output` using a strict structural
+exception/installer-failure prefix, safe-character, and non-credential allowlist
+(preferring cleaned `stderr_tail` and falling back to `stderr` prefix only if
+the tail yields no allowlisted line; skipping credential-header continuations
+across blank lines and header chains and omitting paths, URLs, assignments,
+quotes, cookies, credential substrings, control/escape characters, traceback
+boilerplate, and omission placeholders while keeping full redacted stderr in
+the private `caller-stderr*.log` files; sized to keep both `launch-result.json`
+and update telemetry event details within their serialized bounds; omitted if
+no allowlisted line survives or on success).
+The caller does not archive opaque stdout.
+This evidence is not an
+installer-owned log or proof that the installer entered. The terminal record
+keeps relay exit, native installer exit observed before cleanup, and a matched
+deployment receipt separate. If the relay exits without a receipt and the
+installer has not exited, the native installer result and publication remain
+unverified. A relay failure never authorizes a fallback install.
+Caller announcements and missing-diagnostics warnings are bounded best-effort
+notifications, not synchronous writes on the installer path. At most one raw
+descriptor writer is outstanding per caller module, with a 50 ms presentation
+wait and no queued replay or buffered-stdio lock. A stalled reader may lose the
+notice but cannot withhold launch or interpreter exit; the exact private
+reference and missing/unknown state remain in the result and event stream.
+The canonical Python producer applies the same bounded presentation rule to
+entry announcements, fixed phase labels and missing-diagnostics warnings.
+Phase archival writes occur before optional presentation, so a notice lost to
+backpressure does not erase private producer progress.
+
+The retained Worktrees publication receiver can record `installation.json`
+only inside its existing governance and candidate/rollback retention custody,
+after verifying the published manifest, explicit selection, installed package/
+generation, completion-marker fingerprint and private diagnostic writer/log
+path. Original attempt metadata remains `UNATTRIBUTED`; exact references can
+then carry `VALIDATED_INSTALLATION_RECORDED` and minimal historical publication
+metadata. This is neither current serving proof nor a deployment receipt,
+authorization or new cleanup authority. An association refusal warns and reports
+missing diagnostics without failing installation or changing rollback.
+
+Each native or retained writer has a separate correlated start record.
+PowerShell bootstrap uses filesystem-only path composition and explicitly
+qualified native JSON cmdlets, avoiding provider and broad command discovery
+on the cold child's pre-output path without prewarming its modules.
+The packaged `installer-diagnostics-native.cs` contains the shared native
+presentation classes. If the optional PowerShell diagnostic helper is missing
+or malformed, the entry still forwards healthy stdout/stderr through that same
+writer, retaining the requested encoding. Redirected fallback messages have a
+50-ms presentation bound; pipe modes are restored after each native operation.
+Actual backpressure, write failure or unavailable native support sets
+`COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING`; redirection alone does
+not. Missing presentation support never replaces the native result or adds a
+reader thread, output worker, Python prerequisite or lifecycle owner.
+Sanitized text archives omit known credential patterns and sensitive context/
+witness records; they never intentionally dump the environment or invocation.
+Private `.raw` files are transport, not sanitized archives or export artifacts.
+Their `.pending` marker is retained because direct-child exit does not prove
+every inherited writer has settled. Recovery must not delete them or claim
+complete archival processing without the existing owner's settlement evidence.
+
+The Worktrees Python entry enters its in-process diagnostic boundary before
+implementation imports and argument parsing. Without inherited correlation it
+creates its own `UNATTRIBUTED` attempt; an inherited attempt must match the
+existing plugin/schema/ID and private filesystem contract. POSIX directories
+require current-user ownership and mode 0700; Windows directories require a
+protected TokenUser-only full-control DACL. Files require ordinary, single-link
+identity and user-only access, including read access. Existing public, foreign
+or linked state is refused rather than repaired or treated as available logging.
+Native Windows metadata, logs, raw captures and handoffs also set TokenUser
+ownership explicitly at file creation; private inherited access alone does not
+establish that ownership. Existing files are validated, not re-owned.
+The CLI entry explicitly announces its exact diagnostic directory on stderr.
+Generic in-process writers do not announce by default, preserving their original
+stream bytes. The optional construction progress callback reports fixed labels
+before fingerprinting, authority/lease waits, retained-input preparation,
+construction, preparation and health verification; it does not log inputs,
+change a deadline or alter construction/cutover ownership.
+
+Worktrees also opts its retained Windows construction children into durable
+capture through the existing guardian. The helper comes from the admitted
+frozen plugin's packaged diagnostic closure, never ambient module discovery.
+The existing `SyncProcessOutput` pipe readers preserve both original child
+streams and write borrowed private regular-file descriptors before queueing
+each chunk. There is no second pipe reader or deferred-until-cleanup archive.
+Non-regular archive sinks are refused without changing the native result.
+Ordinary non-streaming completion retains its root-and-pipe-EOF wait; streaming
+execution retains its existing direct-child completion and owned output
+settlement. This is not a new whole-Job natural-exit requirement.
+The original strict Job owner terminates and verifies every owned writer before
+the final bounded drain and sanitized snapshot, including after caller death.
+The guardian's JSON completion protocol is not an archived child stream.
+Capture setup/write failure continues draining, preserves the native result and
+reports missing diagnostics; private raw/pending files remain conservative
+incomplete evidence rather than gaining automatic retirement permission.
+Optional helper-import failures, including syntax and import-time exceptions,
+are guarded separately in the guardian and parent warning-propagation path.
+Native execution, completion validation and settlement stay outside those
+guards. The helper-unavailable fallback warning is also bounded and once-only.
+Other engine consumers remain opted out.
+
+Python text/binary tees preserve original stream descriptors, encoding,
+`isatty`, flush and protocol output. They sanitize bounded logical records
+before archival writes and never hand the archive descriptor to subprocesses.
+Direct descriptor writes remain with the original stdio owner. Root failures
+record their class and native child exit where available; subprocess exceptions
+do not stringify their command/arguments. Available captured error output is
+sanitized separately. Logging failures warn and report missing diagnostics
+without replacing the original exception or result. Interpreter termination
+outside this boundary remains incomplete evidence, not successful installation.
+The same packaged private-filesystem/redaction closure accompanies source,
+staged and retained/frozen Python entrypaths; no additional Python is introduced
+into the native pre-bootstrap flow.
+If the optional Python helper itself is missing or fails to import, entry and
+implementation reuse one warning-only fallback: capture uses inherited streams,
+diagnostic callbacks do nothing, and missing diagnostics remains explicit.
+The fallback warning has the same bounded raw-write presentation rule.
+Implementation imports, parser results, construction ownership and native
+failures remain outside the optional-helper exception boundary.
+
+An explicit text/binary flush also persists bounded incomplete logical and
+decoder state to a private, non-inheritable `<writer>.producer.pending`
+checkpoint journal. It retains credential/oversize context separately from
+sanitized archives and fsyncs the checkpoint before returning. A conservative
+partial preview omits the final incomplete token, partial credential shapes and
+incomplete URL authorities; exact unfinished state stays private. Recovery
+reads only a bounded, fixed-byte tail and writes a separate sanitized recovery
+log. A torn append can expose an earlier complete checkpoint with explicit
+truncation status; an unknown complete record refuses recovery. Neither active
+writer recovery nor normal completion permits raw deletion or implies tree
+quiescence.
+
+Contextual PowerShell staging retains its existing windowless launch and drains
+currently available bytes from both channels fairly into separate files. Its
+final drain snapshots available bytes instead of awaiting descendant EOF.
+The same drain forwards child progress to its original stdout/stderr channels
+through incremental decoders and the admitted producer writers. Presentation
+does not depend on successful raw capture or sanitized archive publication;
+storage warnings are deferred until a final stream boundary rather than
+inserted into a split character. Native capture setup remains independent of
+whether diagnostic storage initialized successfully.
+Diagnostic forwarding to parent pipes uses checked, scoped nonblocking native writes,
+restoring the original mode shared by aliases before returning to installer
+execution. Each channel has a 256KiB queue and a bounded 16-by-1KiB native write
+batch. Bytes already present in the capture buffer are enqueued directly when
+next in order and within capacity; earlier backlog is replayed in bounded 8KiB
+ranges from the existing private raw file, without a second spool or whole-file
+backlog copy. Replay never reads beyond the recorded range or refreshes the
+single final native-byte snapshot. It uses only the original remaining child
+budget, and cannot turn an already-exited child's success into a timeout.
+Storage failure retains the original direct-presentation path where possible;
+a lost range is reported rather than overtaken by later output.
+Indefinitely blocked or slow parents can still lose optional live presentation.
+For retained Windows installers, console forwarding is best-effort even when
+archival is disabled. A failed relay is detached and reaped, and incomplete
+forwarding adds a fixed warning to the returned stderr. This warning does not
+replace the producer's exit, readiness, or publication receipt.
+The guardian signals captured child activity separately from forwarding, so
+relay loss does not expire the caller's quiet window while the child is still
+producing output. The absolute execution deadline still applies.
+`presentation-loss.json` and
+`COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING=1` distinguish that loss
+from capture failure and preserve the primary native result. These records do
+not confer cleanup or installation authority.
+Changing the declared human-output writers rebinds diagnostic presentation
+before subsequent output. A new captured child also receives fresh presentation
+state after the previous state settles within its remaining budget; a transient
+cutoff cannot permanently suppress a later child's healthy channel. Prior loss
+snapshots remain in the private `presentation-loss.history.jsonl`, rather than
+being erased by that reset. Canonical shared staging/error-rendering blocks
+retain their existing behavior; this is not a replacement for every installer
+output owner.
+Retained Python-publication children receive explicit separate regular-file
+destinations. Sanitization reads a fixed written-byte snapshot, never descendant
+EOF. After the publication owner settles, that handoff opts into replay through
+the existing finite runtime byte relays. Each channel presents at most 256KiB
+in a 500-ms delivery window, separate from relay creation and its existing
+bounded retirement. Slow/unread sinks, unavailable relay support and safely
+refused startup create a writer-specific `presentation-loss.json` record;
+the complete private raw snapshot and native result remain. Ambiguous creation
+or unverified relay retirement still propagates exact custody, not a fabricated
+cleanup success. Storage-only capture remains stdlib-only and does not opt in.
+Python archival records over
+64 KiB are replaced with an explicit omission marker rather than retaining
+unbounded partial credential-bearing text in memory. Diagnostic I/O failure
+sets `COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING=1`, warns on stderr when possible,
+and preserves the primary native result. It is not a reason to block installation.
+Native host parse/signature/policy failures before entry execution still
+require caller-owned launch diagnostics.
+
+Bash accepts whitespace in caller-reserved JSON correlation without requiring
+bootstrap Python. One early EXIT handler composes available lease release and
+native diagnostic completion, retaining the original exit code and explicitly
+warning about a secondary cleanup failure.
+
+Header redaction consumes folded credential values before replacing their
+`Authorization:` or `http.extraheader=` prefixes. Erasing a scheme on one line
+must not expose its credential on the next; native helpers and the Python
+archive adapter cover LF/CRLF and header/scheme continuations.
+
+Only completed attempts older than 30 days may be pruned. Active/incomplete
+writers, unsettled transport, foreign records, links and reparse points remain
+protected. Completed records are flushed by their writers; this is not a
+hardware power-loss durability guarantee. Worktrees updater events retain the
+exact representative launch reference even on failure, explicitly without
+asserting current installation authority. Caller-reserved attempts remain
+incomplete until the existing native owner can bind positive tree-quiescence
+evidence to complete writer/raw reconciliation; this initial boundary does not
+invent that handoff or prune those attempts from root exit alone.
+
+These helpers are canonical in `libs/installer-engine/`; the initial adoption
+list in `tools/installer_engine_ref.py` is deliberately limited to Worktrees.
+`tools/sync-installer-engine.py` synchronizes helpers and the existing canonical
+redactor projection. This initial boundary
+does not assert complete coverage of legacy staging, every diagnostic producer,
+every standalone installer, or all interrupted-capture recovery paths.
+
 Declaring PowerShell installers source their packaged
 `installer-human-output.ps1` after strict error setup and before installer
 output. Only an explicitly requested, redirected child initializes UTF-8;
@@ -4324,13 +4958,15 @@ ordinary standalone invocation does not load the helper and retains its
 existing output encoding. Requested missing helpers fail closed. The initializer
 changes only the producer's stdout/stderr text writers, preserving native
 command decoding and pipeline stdin encoding.
-`tools/sync-installer-engine.py` vendors this helper and generates
-`<entrypoint-stem>.human-output.json`, binding the declaration to both source files
-(for example, `install.human-output.json` or Containers' and MCP's
+`tools/sync-installer-engine.py` vendors this helper. On `dev`, the exact strict
+prologue that sources it is the declaration: no digest-bound file is tracked, so
+editing an installer never requires regenerating one. Materialization writes
+`<entrypoint-stem>.human-output.json`, binding the declaration to both shipped
+files (for example, `install.human-output.json` or Containers' and MCP's
 `init.human-output.json`). Standalone adopters declare their actual entrypoint;
 using the output initializer does not adopt the shared installer engine.
-Regenerate after changing either file. Release materialization validates all
-original declarations before any owner rewrites the tree, including when the
+Release materialization validates every sourcing entrypoint and any present
+declaration before any owner rewrites the tree, including when the
 source and destination are the same promotion scratch tree. It refreshes the
 entrypoint digests after all owning materializers finish (including the engine's
 own installer, which has no engine reference) and refuses conflicting helper
@@ -4707,6 +5343,9 @@ previous tree; a mismatch at that linearization point rolls publication back.
 
 ### Inert exact-profile preparation
 
+For operator evidence, feed lag, licensing boundaries, and retention or
+rollback decisions, see [Operating governed Python artifacts](governed-artifact-operations.md).
+
 `tools/runtime_profile.py` provides a repository-only versioned exact-record
 validator and pure selector. It is not shipped in runtime payloads or invoked
 by an installer. Its [reviewed contract](../efforts/active/governed-python-artifact-promotion/exact-profile-contract.md)
@@ -4874,7 +5513,7 @@ installation owner's responsibility; a selected ZIP is not their substitute.
 candidate before transport construction:
 
 ```text
-python tools/core_runtime_profile.py --manifest core-manifest.json --native-profile native-profile.json --wheel-dir wheels --output profile.json
+tools/run-python tools/core_runtime_profile.py --manifest core-manifest.json --native-profile native-profile.json --wheel-dir wheels --output profile.json
 ```
 
 Run it with the repository's profile-tooling interpreter (`packaging` is
@@ -4939,7 +5578,7 @@ finish. Reconstruction itself grants no authority and performs no download.
 producer in one local candidate operation:
 
 ```text
-python tools/core_release_delivery.py --repository <owner/repo> --source-checkout <repo> --source-commit <commit> --main-head <main-commit> --guarded-feed --materials <materials-json> --material-dir <materials-dir> --uv <uv> --output <delivery.zip>
+tools/run-python tools/core_release_delivery.py --repository <owner/repo> --source-checkout <repo> --source-commit <commit> --main-head <main-commit> --guarded-feed --materials <materials-json> --material-dir <materials-dir> --uv <uv> --output <delivery.zip>
 ```
 
 The caller independently selects the committed source and Main head and
@@ -4962,7 +5601,7 @@ single-environment delivery.
 existing native resolver and delivery owners:
 
 ```text
-python tools/core_native_delivery.py --source-checkout <repo> --source-commit <commit> --main-head <main-commit> --core-manifest <manifest> --wheel-dir <wheels> --native-lock <pylock.toml> --materials <materials-json> --material-dir <materials-dir> --uv <uv> --output <delivery.zip>
+tools/run-python tools/core_native_delivery.py --source-checkout <repo> --source-commit <commit> --main-head <main-commit> --core-manifest <manifest> --wheel-dir <wheels> --native-lock <pylock.toml> --materials <materials-json> --material-dir <materials-dir> --uv <uv> --output <delivery.zip>
 ```
 
 It composes the selected Git source, checks it against the exact core
@@ -5102,7 +5741,7 @@ links; existing output is never replaced.
 `tools/runtime_profile_bundle.py` provides the matching repeatable transport producer:
 
 ```text
-python tools/runtime_profile_bundle.py --profile profile.json --wheel-dir wheels --output core.zip
+tools/run-python tools/runtime_profile_bundle.py --profile profile.json --wheel-dir wheels --output core.zip
 ```
 
 It freezes the exact profile, retains and inspects every selected wheel through
@@ -5127,7 +5766,7 @@ for an existing build/publication pipeline, not automatic pipeline activation.
 that unchanged transport:
 
 ```text
-python tools/runtime_profile_delivery.py --profile profile.json --transport core.zip --transport-sha256 sha256:<digest> --materials materials.json --material-dir materials --output delivery.zip
+tools/run-python tools/runtime_profile_delivery.py --profile profile.json --transport core.zip --transport-sha256 sha256:<digest> --materials materials.json --material-dir materials --output delivery.zip
 ```
 
 `materials.json` is an explicit filename-to-record map. Each record contains
@@ -5370,7 +6009,11 @@ source/trust policy. Named environment credentials, retained URL credentials,
 bounded netrc input and native UV credential lookup remain private.
 
 The initial adapter supports Windows/Linux system certificate trust plus
-captured native explicit CA certificates. If UV omits certificate bytes from
+captured native explicit CA certificates. Linux system trust includes roots
+exposed only through OpenSSL's hash-named certificate directory; capture loads
+them eagerly, bounded per file, file count and total size. An oversized
+directory or an empty platform root set is acquisition-unavailable, never an
+empty trust store. If UV omits certificate bytes from
 its settings projection, capture uses only the retained transaction's absolute
 `SSL_CERT_FILE`, with ordinary-file, mutation and 1 MiB size checks. Ambient
 certificate-file settings never replace that selection; unprojected
@@ -5470,7 +6113,7 @@ checks before each backend and around consumption, through the existing
 candidate verifier's nonserialized owner hook, not an approval map. This explicit composition does not enable a
 production consumer, persistent offline discovery, source-cache GC, activation
 or a live-feed exception. See [source preparation](../tools/prepare_runtime_source.md)
-and [validation coverage](../TESTING.md#wheel-input-inspection).
+and [validation coverage](testing/wheel-input-inspection.md).
 
 ### Explicit registered-marketplace source authentication
 
@@ -5552,6 +6195,28 @@ trusted builder comes only from the bundled toolkit, never fetched source or
 publisher tooling. Candidate-root resolution and hashing use explicit root-bound
 calls without reconfiguring the imported builder's module globals. This preserves
 independent candidate inputs and the release loader's namespace-mutation refusal.
+
+For source-backed suite preparation, Manager self-update, and Manager's
+released-wheel verifier, matching the incumbent toolkit's executable build
+inputs permits its reuse. When a published Main candidate changes those inputs,
+Manager acquires the same commit and tree independently from the canonical
+release repository and runs that release's toolkit in a private checkout. The
+producer's byte comparisons still verify candidate helpers and mirrors against
+their independently acquired counterparts. Wheel attestation, member hashes,
+and the selected source closure remain required. A source that cannot be
+independently admitted does not supply its own trusted builder. The fallback
+does not alter source selection, installation authority, or the existing child
+environment contract. When the PR service is selected, the verifier includes
+its build hooks in toolkit selection without adding them to the Manager wheel.
+
+An offline local promotion still verifies retained wheel contents against the
+bundled builder. Its lease and manifests bind the selected generation and its
+bytes; they do not authorize a new executable builder or a network fallback.
+
+The first-hop release keeps its build helper byte-compatible with the earlier
+Manager. Worktrees keeps its cold-bootstrap toolkit outside the wheel's
+`scripts/` resource scan, so the earlier helper does not package it into slots.
+
 `artifact_release_discovery.read_selected_source_artifact`
 checks actual artifact entries, the selected bundle's attestation and source
 binding, and its raw manifest digest. A missing component is absence; conflicting
@@ -5590,11 +6255,28 @@ the retained origin and seed with an admitted semantic child. The original
 process retains their actual live verifier; the child borrows the acquisition,
 plans from its real source checkout and producer, and passes source-built or
 selected artifact inputs plus a second verifier to the existing native lifecycle. Its parent
-waits for settlement before releasing either context. This API remains
-unwired from ordinary installation. Artifact mode does not request source
-fallback or require that fallback be enabled.
-Full semantic construction, final-interpreter independence and artifact-mode
-publication qualification remain required before enablement.
+waits for settlement before releasing either context. Artifact mode does not
+request source fallback or require that fallback be enabled.
+
+The ordinary Worktrees Python install/update entrypoint routes a standalone
+legacy CPU installation into this API only when its existing, owner-matched
+deployment policy requires profile-aware publication and the frontend supplies
+an exact attributed source. This bounded route requires an explicit `cpu`
+backend in the deployment policy; it never infers a migration choice from an
+unprofiled incumbent or an implicit default. It retains the policy through source acquisition
+and keeps the existing source selection, input deadlines, health and rollback
+owners. A refusal does not retry through the plain installer. Unprofiled
+installs, managed or namespaced publication, explicit prepared inputs and
+repair retain their existing paths and gates. This does not enroll a host or
+authorize feed changes or activation. Complete native installer and
+artifact-mode qualification, feed-lag handling and production rollout remain
+separate.
+
+The selected installer engine loads the process owner from the authenticated
+source's separate `agent-procutil` distribution. The admission adapter does
+not import an ambient process owner or introduce another embedded copy. The
+installation-context helper code is loaded once per process, while each live
+verification still resolves current deployment policy and ownership.
 
 ### Worktrees source-profile lifecycle boundary
 
@@ -5616,6 +6298,11 @@ Artifact-profile association separately retains its attested manifest,
 whole-profile binding and exact third-party acquisition subset. Artifact mode
 requires live admission custody and travels through the same governance
 handover; it does not weaken the independent managed-publication gate.
+The Worktrees consumer refuses third-party receipts that only list wheel
+names and digests: the governed feed-policy ID and each selected file's feed,
+upload time, delivery origins, size and non-withdrawn admission state must
+survive the handover. This is a consistency check, not a substitute for live
+feed and retained-byte verification.
 
 The lifecycle's optional `input_verifier` keeps a caller's live verification
 callback in that caller while the actual candidate interpreter owns publication.
@@ -5637,13 +6324,8 @@ but cannot acquire publication custody or publish a manifest. Actual helper
 copy publication remains in the candidate and rechecks its live verifier.
 Cancellation retains the existing wait-for-actual-outcome behavior. Omitting
 this optional verifier preserves the prior explicitly prepared-input path;
-shipping this boundary does not connect or enable an ordinary consumer.
-
-These are native input/publication-boundary controls, not ordinary-path
-enablement. The release-discovery/bootstrap caller, complete source/acquisition
-and revocation checks through the real consumer, installed-state qualification
-and rollout remain separate gates. The supported installation route and
-default-off toolkit selection are unchanged.
+the ordinary profiled route uses the verifier without changing unprofiled
+selection. Installed-state qualification and rollout remain separate gates.
 
 ### Explicit Manager source-install integration
 
@@ -5823,7 +6505,7 @@ the sdist resource path. These layout primitives alone do not declare or qualify
 a complete preparation/install execution path.
 Manager's own `packaged-assets.json` declares the bounded toolkit file set,
 including the canonical construction/profile owners, fixed source-identity
-fragments, trusted build selectors and instruction-projection renderer. Its
+fragments and trusted build selectors. Its
 wheel preserves their repository-relative layout. The provider uses Manager's
 declared Python 3.11+ interpreter and runtime dependencies, including explicit
 `packaging`; it does not depend on checkout imports or provision a parallel
@@ -5978,14 +6660,57 @@ Static setuptools association supports the existing src layout and an explicit
 flat package-discovery root with nonempty include selectors; selected package
 Python members must match the wheel exactly. Unsupported discovery forms still
 refuse rather than executing a backend to discover their meaning.
+Wheel filenames may hint which archive needs that application association;
+they never admit its bytes or exempt any dependency from the complete closure
+and emitted-input inspection before application locking.
 
 Preparation preserves the application's original bytes, including development
 `tool.uv.sources` mappings and local artifacts. A recorded `input_mode` of
 `closed-wheels` selects only the application as local source while the existing
 freezer, retained-input and construction owners use the independently inspected
 runtime wheels. No rewritten manifest or handwritten lock is involved.
+Source extraction prefetches metadata and canonical dependency/resource hints,
+then exports only the unchanged canonical validator's complete application
+closure. Hints never admit inputs or execute candidate code. Prefix lookup is
+bounded by each member's path depth, not the number of selected roots.
+All archive entries,
+including excluded ones, retain path/type/collision checks; archive identity and
+bytes stay bound across passes under the original absolute deadline. Development
+metadata outside that build-export contract retains the original full, data-only
+extraction under the same deadline, never a fallback around archive refusal.
+Metadata discovery and selected extraction use sequential digesting archive
+passes instead of header seeks followed by another full read. Moderate stream
+buffers avoid repeated large tail copies between small members. Each pass binds
+all bytes, including excluded payloads and trailing padding, while the same
+entry validator retains its path/type/collision checks. Final archive identity
+and full-byte rechecks still precede publication and completion; parsing,
+draining and rechecks share the original deadline. No accepted Source cache or
+metadata-only substitute for byte validation is introduced.
+Fresh closed-wheel Git Source reaches the final snapshot without copying that
+same payload again. Closure refusals retain the original Source layout and do
+not start snapshot emission. After admission, only that invocation's fresh
+Source and its record are moved into the final snapshot. The preparer retains the canonical
+closed-source file inventory and complete byte fingerprint before emission,
+then compares the package graph, full file set and bytes after the real lock
+and readback. Generated development data remains included. Source identity,
+complete wheel inspection and all final emitted-input checks still apply;
+this is not reuse of an earlier Source or installed runtime.
 The existing profile/application owners emit the real associated snapshot and
 run the selected UV offline under the existing finite process owner.
+One inspected-wheel scope remains open through emission, offline locking and
+final readback. The emitted profile and Source record must stay exact, and
+the emitted snapshot wheel files and separate application-lock wheel copies
+are independently recaptured against the inspected digests before completion.
+Retained private copies never stand in for that
+final emitted-byte check; all checks share the original absolute deadline.
+One constructor-fact call derives its Source hash and wheel-qualified payload
+hash from the same fresh file read. Later calls and the enclosing Source and
+retained-wheel scope checks still independently observe the actual inputs.
+Generated projects carrying a complete admitted construction profile omit the
+relative resolver-age cutoff: their retained local-wheel lock must remain usable
+when configuration discovery changes or installation happens later.
+Acquisition seasoning remains with the profile owner; ordinary application
+projects without that construction binding retain their existing age policy.
 The result uses the same Source/profile readers and application construction
 bindings; the original artifact provenance remains separate from the computed
 runtime identity. Association changes during retained use refuse.
@@ -6180,6 +6905,11 @@ construction retry when an existing candidate has a classified content or
 health repair requirement. Retained incoming inputs are checked again before
 that attempt, using the same acquisition/construction deadline. A healthy
 selected repair generation for the same source/profile can be reused.
+For agent-containers, removing the former no-op `__source-start` callback is a
+classified repair when every other declaration field is identical. This lets a
+retained source select its intended declaration in a distinct slot without
+replaying the removed callback or rewriting the completed slot. Other valid
+callback differences still require explicit repair.
 Malformed incumbent selection metadata is not an admission requirement.
 Explicit `--repair` starts directly with a distinct generation and does not
 add another repair attempt. Fresh-construction failures, changed incoming
@@ -6387,8 +7117,12 @@ single owner of its source snapshot, resolver configuration and admitted argv;
 the Python lifecycle retains that context through child settlement and installed
 health. It verifies the copied file coverage and content against the admitted
 source identity, and records the transaction's actual non-editable installation
-origins, not a second snapshot's paths. `freeze_inputs()` remains an explicit
-source-copy utility for packaging fixtures, not the construction path.
+origins, not a second snapshot's paths. `freeze_inputs()` also retains the
+pristine source payload for an installed preparation callback, independently
+of UV's rewritten build metadata. Its completed file work renews the existing
+snapshot inactivity deadline; every time check reads that current deadline.
+An inspected closed-wheel input's absolute deadline remains an independent
+ceiling and cannot be renewed by snapshot progress.
 
 Ordinary immutable Python-engine candidates can reuse locally built wheels
 without changing raw-source delivery. `installer_source_build.py` positively
@@ -6711,9 +7445,13 @@ data under the same owned, isolated candidate interpreter. It runs only for
 fresh construction, before the installed-origin/full-surface health gate and
 immutable completion publication; exact reuse never reruns it. It receives
 the `frozen_plugin` field as a pristine, verified source snapshot held by the
-candidate owner through preparation and health. It is separate from UV's
+candidate owner through preparation and health. Ordinary source keeps it
+separate from UV's
 retained build projection, whose dependency metadata may be rewritten to
-disable editable installation. Payload preparation must not copy that build
+disable editable installation. Explicit closed-wheel Source does not rewrite
+that metadata, so its invocation-owned retained copy also serves as the original
+snapshot; content, graph and Source-pin checks still surround the callback.
+Payload preparation must not copy a rewritten build
 projection into an identity-qualified payload or return to live source inputs.
 Both snapshot content and selected source identity are revalidated around the
 callback; installed-origin checks continue to attest the actual UV build inputs.
@@ -7037,7 +7775,11 @@ waiting for cutover.
 Worktrees opts into a process-retention bootstrap before completing a fresh
 candidate. The frozen input's stdlib runtime helper and `runtime_launcher.py`
 are copied into the unpublished slot's `.runtime-bootstrap/`; reuse never
-patches a completed slot. Monitor launch arguments preserve that slot before
+patches a completed slot. During a Worktree Manager self-update the installed
+(older) Manager engine performs that copy, so Manager's candidate construction
+callable adds any helper that the older engine did not know from the same
+frozen input before it seals its inventory, and Manager's health check
+requires the complete helper set. Monitor launch arguments preserve that slot before
 Windows direct-base-interpreter conversion. The slot-local launcher runs with
 `-I -S -B`, admits attributable completion and acquires the canonical shared
 retention lease before `site.main()`, `.pth` files, or application imports.
@@ -7254,6 +7996,9 @@ before closing the descriptor, so a descendant retaining that open-file
 description cannot retain admission after the callback returns. The stable lock
 inode is not unlinked or replaced, and legacy PID markers are ignored rather
 than reclaimed. These guards do not alter daemon/engine lifecycle.
+
+For Windows Index, a caller that explicitly selects a closed-wheel generation can set `AGENT_INDEX_ALLOW_DOWNGRADE=wheel:<generation>` for that installation process. The installer advertises `install-capability: index-selected-wheel-v1` in `install.ps1`. Only an exact match with the admitted wheel generation overrides version ordering; it does not request repair. The legacy value `1` still selects force and repair.
+
 POSIX publication uses a separate installation-wide advisory descriptor (fd9),
 while target/version build admission owns fd8. Invalid-marker preparation and
 final freshness checks, activation, payload/launcher writes, stamping and
@@ -7305,12 +8050,13 @@ installation-mode resolver proves that actual mode. Transition cleanup
 removes only ownership-proven legacy wrappers, preserving unrelated user
 commands; a desired flag or environment hint alone is insufficient.
 
-Most Python runtime plugins **self-reconcile at session start**: they declare
-a `sessionStart` hook that re-runs its own installer **only when the deployed
-version drifts** from the payload -- **unless the bootstrap-killswitch is
-active**, in which case that plugin's hook skips its own reconcile entirely for
-this session (see `libs/bootstrap-killswitch/README.md`; amends the
-*self-provisioning-runtime* vision in `visions/plugin-services/README.md`).
+**Runtime reconciliation is owned by explicit setup/update and Worktree Manager —
+not `sessionStart` hooks.** Runtime plugins do **not** wire `bootstrap-check`
+entries in `hooks.json` `sessionStart`. Explicit `<repo> update`,
+`worktree-manager update`, and first-use payload shims own runtime installation
+and upgrades while `plugins/*/scripts/install.{ps1,sh}` and `init.{ps1,sh}`
+remain intact in repository folders as installer sources.
+
 Explicit `<repo> update` and `worktree-manager update` calls are manual by
 default and do not require clearing an automatic-update hold. All automatic
 producers pass `--auto`, including Manager pre-launch/resume maintenance and
@@ -7331,57 +8077,12 @@ installed schedules or settle an already-running updater.
 Legacy launch-maintenance verbs retain their automatic admission semantics
 while their updated producers also spell out `--auto`.
 
-Every adopting plugin's `bootstrap-check.{ps1,sh}` checks its vendored
-`bootstrap-killswitch-guard.{ps1,sh}` as its very first step, before any
-version comparison below, against one shared, cross-plugin state file
-(`~/.copilot-extensions/killSwitches/bootstrap-killswitch.json`) -- an operator/agent hand-
-diagnosing a venv or install path directly sets this switch so a background
-reconcile can never race that diagnosis; it fails open to "reconcile proceeds
-normally" on a missing or malformed state file. This switch applies **only to
-the default (non-namespaced) installation**: a namespaced marketplace cell's
-own `COPILOT_EXTENSIONS_CONTEXT` reconcile path is a deliberate no-op for this
-guard, so the switch can never cross an installation-cell boundary (see the
-[Marketplace Installation Cells](../visions/plugin-services/installation-cells/README.md)
-vision).
-
-- `plugin.json` sets `"hooks": "hooks.json"`.
-- `hooks.json` `hooks.sessionStart` runs the plugin's `scripts/bootstrap-check.{ps1,sh}`
-  — either the copy the installer deploys to `~/.<plugin>/bin/`, or (the
-  self-locating variant) the one shipped in the plugin payload's `scripts/` dir.
-- For those self-reconciling plugins, `scripts/bootstrap-check.{ps1,sh}` is a **version-gated reconcile**: it compares
-  the deployed version (`~/.<plugin>/deploy-manifest.json` → `source.version`) to
-  the payload (`pyproject.toml`) and, on drift (or a missing venv), re-runs the
-  plugin's canonical installer (`init.*`, or `install.* install`) **in the
-  background** — the atomic versioned-venv swap keeps concurrent use safe, and
-  backgrounding keeps session start non-blocking.
-- **Index is the explicit-first-use exception:** its session-start bootstrap
-  checks the default-installation killswitch, resolves repository and installation
-  admission, then publishes only metadata/binstubs. A validated namespaced-active
-  context stamps only cell-local metadata, never a global compatibility launcher;
-  the default-installation killswitch does not apply to that cell. The hook never
-  invokes an installer, provisions a venv or starts/registers a service or engine.
-  First admitted operational binstub use or explicit `<repo> update` owns
-  provisioning and reconciliation. A stamp is not runtime readiness.
-- A namespaced Agent Machines cell uses the schema-4 distinction defined above:
-  bootstrap compares the loaded payload only with reconciled `source`
-  provenance, validates `runtime` against the cell-local marker/interpreter, and
-  does not treat an intentionally selected historical runtime as payload drift.
-- A separate `sessionStart` command hook runs
-  `scripts/emit-command-catalog.{ps1,sh}` from `COPILOT_PLUGIN_ROOT` and emits
-  exact payload-local `argv` plus `availability`. It never snapshots dynamic
-  runtime state or falls through to the legacy global wrapper. Agent Worktrees
-  additionally reports a read-only, source-qualified ownership binding from
-  lifecycle metadata or validated cell receipts; this is not runtime health.
-  The [shared catalog binding contract](../libs/payload-invocation/README.md#source-qualified-command-binding)
-  owns its schema, compatibility, and refusal rules.
-- Roster-wide tests run every runtime `agent-*` plugin's cheap stamp in an
-  isolated profile with no installation-mode policy and require all declared
-  commands to have a `~/.local/bin` fallback. This protects legacy/default
-  operation while namespaced rollout is still opt-in.
-
-This reconciles the **tool**, never machine state or config. First install remains
-the one-time setup step; a self-reconciling hook keeps an installed runtime
-current. Index instead defers that work to admitted first use or explicit update.
+Retained standalone compatibility `scripts/bootstrap-check.{ps1,sh}` files
+continue to check their vendored `bootstrap-killswitch-guard.{ps1,sh}` against
+`~/.copilot-extensions/killSwitches/bootstrap-killswitch.json` for default
+(non-namespaced) installations, but are no longer invoked from `hooks.json`
+`sessionStart`. Missing-runtime CLI invocations surface an explicit
+setup/update diagnostic when self-provisioning is disabled.
 
 ## Enforcement
 
@@ -7397,19 +8098,15 @@ runtime entrypoint (`install.*` if present, else `init.*`):
 - the source-kind resolver is identical across plugins (per language),
 - each Python runtime's `scripts/versioned_runtime.py` is byte-identical to the
   canonical `libs/versioned-runtime/versioned_runtime.py` (edit the canonical and
-  run `python tools/sync-versioned-runtime.py`; `--check` verifies in CI/pre-push),
+  run `tools/run-python tools/sync-versioned-runtime.py`; `--check` verifies in CI/pre-push),
 - an adopting plugin's `scripts/installer-engine.{ps1,sh}` is byte-identical to
   the canonical `libs/installer-engine/installer-engine.{ps1,sh}`, and no
   unregistered plugin carries a drifted copy (`python
   tools/sync-installer-engine.py --check`, wired into CI's `guards + lint`
   job; see [Shared installer-engine helpers](#shared-installer-engine-helpers-libsinstaller-engine)),
-- each Python runtime wires the **session-start reconcile hook** above
-  (`plugin.json` `hooks` → a `sessionStart` `bootstrap-check`), unless its
-  payload manifest explicitly sets `sessionStartBootstrap: false` for a
-  repository-gated, explicit-first-use runtime whose session start is required
-  to remain non-mutating. Plugins predating
-  the invariant are listed in `EXEMPT_SESSION_HOOK` (tracked in dotfiles#779) —
-  new runtime plugins must comply, not be added to that set.
+- no Python runtime wires a legacy `bootstrap-check` hook in `hooks.json`
+  `sessionStart` (explicit setup/update and Worktree Manager own runtime
+  installation; `hooks.json`, when declared, must remain readable JSON),
 - every plugin PowerShell script routes persistent User/Machine environment
   access through the shared contained-test adapter; direct access is rejected.
 - every plugin's declared `runtimeScope` is one the reconciler accepts, and a
@@ -7451,7 +8148,7 @@ optional-library binding.
 The existing CLI can build this artifact explicitly:
 
 ```bash
-python tools/build_python_artifacts.py core --core --out-dir <outside-source-directory>
+tools/run-python tools/build_python_artifacts.py core --core --out-dir <outside-source-directory>
 ```
 
 Its existing toolchain-source, seasoning and shared-toolchain options are
@@ -7498,7 +8195,7 @@ Source payload assembly publishes the deterministic canonical Python source
 archive and shared shell adapters through:
 
 ```bash
-python tools/sync-versioned-runtime.py --only-installer-instances
+tools/run-python tools/sync-versioned-runtime.py --only-installer-instances
 ```
 
 The same command with `--check` audits source bytes and archive custody.

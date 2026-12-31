@@ -20,7 +20,7 @@ Network observations also require that Main workflow context, so this is not
 an alternate local observer using an ambient account. Manual recovery is a
 targeted workflow dispatch; a local disabled preview never contacts GitHub.
 
-`.github/maintainer-pr-completion.json` owns the repository/base, consent,
+`.copilot-extensions/maintainer-pr-completion.json` owns the repository/base, consent,
 hold and WIP bindings. The initial scope is an open, same-repository Dev PR
 from an invited collaborator in the pinned base's root CODEOWNERS roster.
 Drafts, forks, release candidates, missing consent and holds are excluded.

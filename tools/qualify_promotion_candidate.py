@@ -9,7 +9,9 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,11 +29,11 @@ CANDIDATE_UNIT_PROFILE = "candidate-units-v3"
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
-def receipt_bytes(receipt: dict) -> bytes:
+def receipt_bytes(receipt: dict[str, Any]) -> bytes:
     return (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def receipt_digest(receipt: dict) -> str:
+def receipt_digest(receipt: dict[str, Any]) -> str:
     return hashlib.sha256(receipt_bytes(receipt)).hexdigest()
 
 
@@ -44,10 +46,10 @@ def _snapshot(repository: str, candidate_ref: str, candidate_sha: str, main_befo
 
 
 def _complete_run(
-    repository: str, run: dict, *, workflow_id: int, candidate_ref: str,
+    repository: str, run: dict[str, Any], *, workflow_id: int, candidate_ref: str,
     candidate_sha: str, expected: set[str], allowed_skips: set[str], deadline: float,
     promotion_run: str,
-) -> tuple[int, int, list[dict]]:
+) -> tuple[int, int, list[dict[str, Any]]]:
     if run.get("display_title") != f"CI promotion {promotion_run} at {candidate_sha}":
         raise VerificationError("candidate CI run belongs to a different owning promotion attempt")
     run_id = _identity(
@@ -63,7 +65,7 @@ def _complete_run(
         f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs",
         "jobs", deadline=deadline,
     )
-    rows: dict[str, dict] = {}
+    rows: dict[str, dict[str, Any]] = {}
     for job in jobs:
         name = job.get("name")
         if (
@@ -89,7 +91,7 @@ def qualify(
     *, repository: str, candidate_ref: str, candidate_sha: str, dev_sha: str,
     main_before: str, control_sha: str, promotion_run: str,
     candidate_root: Path, dev_root: Path, wait_seconds: int = 5100,
-) -> dict:
+) -> dict[str, Any]:
     if (
         not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9_.-]+", repository)
         or repository.rsplit("/", 1)[-1] in (".", "..")
@@ -117,7 +119,7 @@ def qualify(
     created_at = _promotion_created_at(repository, promotion_run)
     title = f"CI promotion {promotion_run} at {candidate_sha}"
 
-    def runs() -> list[dict]:
+    def runs() -> list[dict[str, Any]]:
         found = _runs(
             repository, "ci.yml", title, merge_sha=candidate_sha, branch=candidate_ref,
             created_at=created_at, deadline=deadline,
@@ -192,9 +194,60 @@ def _unit_artifact_bytes(repository: str, artifact_id: int, *, timeout: float) -
     result = subprocess.run(
         ["gh", "api", f"repos/{repository}/actions/artifacts/{artifact_id}/zip"],
         check=True, capture_output=True, timeout=timeout, env=env,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     return result.stdout
+
+
+def _derived_units(profile: str, dev_root: Path, unit_manifest: str) -> bool:
+    """Candidate qualification of a Dev commit that carries no unit manifest."""
+    import promotion_commit_units
+
+    return profile == CANDIDATE_UNIT_PROFILE and unit_manifest == promotion_commit_units.LEGACY_MANIFEST and (
+        promotion_commit_units.manifest_absent(dev_root)
+    )
+
+
+def _unit_binding(
+    *, profile: str, candidate_root: Path, dev_root: Path, dev_sha: str, candidate_tree: str,
+    unit_packet_dir: Path, unit_manifest: str,
+) -> Callable[[], tuple[dict[str, Any], str, str | None]]:
+    """Bind the packet to its inputs: the admitted manifest, or the commits when Dev has none."""
+    from candidate_qualification_receipt import input_equivalence, load_manifest, packet_binding, regular_bytes
+    import promotion_commit_units
+
+    if _derived_units(profile, dev_root, unit_manifest):
+        def derived() -> tuple[dict[str, Any], str, str | None]:
+            packet, inputs = promotion_commit_units.packet_binding(
+                unit_packet_dir, dev_root=dev_root, candidate_root=candidate_root,
+                dev_sha=dev_sha, candidate_tree=candidate_tree,
+            )
+            return packet, inputs, None
+
+        return derived
+
+    def admitted() -> tuple[dict[str, Any], str, str | None]:
+        manifest, source_manifest_digest = load_manifest(dev_root, unit_manifest)
+        if regular_bytes(dev_root, unit_manifest) != regular_bytes(candidate_root, unit_manifest):
+            raise VerificationError("candidate does not preserve the admitted source-unit manifest bytes")
+        source_root: Path = dev_root
+        packet_arguments: dict[str, Path] = {}
+        if profile == CANDIDATE_UNIT_PROFILE:
+            from promotion_candidate_units import derive_manifest
+
+            manifest, _development, _candidate = derive_manifest(
+                manifest, development_root=dev_root, candidate_root=candidate_root,
+                dev_sha=dev_sha, candidate_tree=candidate_tree,
+            )
+            source_root = candidate_root
+            packet_arguments["development_root"] = dev_root
+        packet = packet_binding(
+            unit_packet_dir, source_sha=dev_sha, manifest=manifest, source_root=source_root,
+            **packet_arguments,
+        )
+        return packet, input_equivalence(source_root, candidate_root, manifest), source_manifest_digest
+
+    return admitted
 
 
 def qualify_units(
@@ -203,11 +256,12 @@ def qualify_units(
     candidate_root: Path, dev_root: Path, unit_packet_dir: Path, unit_manifest: str,
     unit_artifact_id: int, unit_artifact_digest: str,
     profile: str = UNIT_PROFILE,
-) -> dict:
+) -> dict[str, Any]:
     from candidate_qualification_receipt import (
-        artifact_identity, input_equivalence, load_manifest, owner_identity, packet_binding,
-        producer_binding, regular_bytes, verify_archive,
+        MAX_ARCHIVE_BYTES, MAX_PACKET_BYTES, artifact_identity, owner_identity, producer_binding, verify_archive,
     )
+    from promotion_unit_contract import MAX_UNIT_EVIDENCE_FILE_BYTES
+    import promotion_commit_units
 
     run_id, attempt = owner_identity(
         repository, candidate_ref, candidate_sha, dev_sha, main_before, control_sha, promotion_run,
@@ -218,29 +272,21 @@ def qualify_units(
     identity = validate(candidate_root, candidate_sha, dev_sha, main_before)
     _snapshot(repository, candidate_ref, candidate_sha, main_before)
     _source_snapshot(dev_root, dev_sha)
-    manifest, source_manifest_digest = load_manifest(dev_root, unit_manifest)
-    if regular_bytes(dev_root, unit_manifest) != regular_bytes(candidate_root, unit_manifest):
-        raise VerificationError("candidate does not preserve the admitted source-unit manifest bytes")
     if profile not in (UNIT_PROFILE, CANDIDATE_UNIT_PROFILE):
         raise VerificationError("unknown unit execution profile")
-    source_root, packet_arguments = dev_root, {}
-    if profile == CANDIDATE_UNIT_PROFILE:
-        from promotion_candidate_units import derive_manifest
-
-        manifest, _development, _candidate = derive_manifest(
-            manifest, development_root=dev_root, candidate_root=candidate_root,
-            dev_sha=dev_sha, candidate_tree=identity["tree"],
-        )
-        source_root = candidate_root
-        packet_arguments["development_root"] = dev_root
-    packet = packet_binding(
-        unit_packet_dir, source_sha=dev_sha, manifest=manifest, source_root=source_root,
-        **packet_arguments,
+    bind = _unit_binding(
+        profile=profile, candidate_root=candidate_root, dev_root=dev_root, dev_sha=dev_sha,
+        candidate_tree=identity["tree"], unit_packet_dir=unit_packet_dir, unit_manifest=unit_manifest,
     )
-    inputs = input_equivalence(source_root, candidate_root, manifest)
+    packet, inputs, source_manifest_digest = bind()
+    member_bytes, packet_bytes = (
+        (promotion_commit_units.MAX_DERIVED_FILE_BYTES, promotion_commit_units.MAX_DERIVED_PACKET_BYTES)
+        if _derived_units(profile, dev_root, unit_manifest)
+        else (MAX_UNIT_EVIDENCE_FILE_BYTES, MAX_PACKET_BYTES)
+    )
     deadline = time.monotonic() + 120
 
-    def read(path: str):
+    def read(path: str) -> Any:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise VerificationError("source-unit provider evidence deadline expired")
@@ -256,6 +302,7 @@ def qualify_units(
         repository=repository, run_id=run_id, attempt=attempt, control_sha=control_sha,
         artifact_id=unit_artifact_id, artifact_digest=unit_artifact_digest,
         workflow=workflow, run=run, jobs=jobs, artifact=artifact,
+        max_archive_bytes=packet_bytes + MAX_ARCHIVE_BYTES - MAX_PACKET_BYTES,
     )
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -264,16 +311,11 @@ def qualify_units(
         _unit_artifact_bytes(repository, unit_artifact_id, timeout=min(60, remaining)),
         expected_digest=producer["unit_artifact_digest"],
         expected_size=producer["unit_artifact_size"], packet_files=packet["packet_files"],
+        max_member_bytes=member_bytes, max_packet_bytes=packet_bytes,
     )
     if (
         validate(candidate_root, candidate_sha, dev_sha, main_before) != identity
-        or load_manifest(dev_root, unit_manifest)[1] != source_manifest_digest
-        or regular_bytes(dev_root, unit_manifest) != regular_bytes(candidate_root, unit_manifest)
-        or input_equivalence(source_root, candidate_root, manifest) != inputs
-        or packet_binding(
-            unit_packet_dir, source_sha=dev_sha, manifest=manifest, source_root=source_root,
-            **packet_arguments,
-        ) != packet
+        or bind() != (packet, inputs, source_manifest_digest)
     ):
         raise VerificationError("source-unit qualification inputs changed during admission")
     _source_snapshot(dev_root, dev_sha)
@@ -289,7 +331,7 @@ def qualify_units(
 
 
 def verify_receipt(
-    receipt: dict, *, repository: str, candidate_sha: str, dev_sha: str,
+    receipt: dict[str, Any], *, repository: str, candidate_sha: str, dev_sha: str,
     main_before: str, control_sha: str, promotion_run: str, candidate_root: Path,
     expected_profile: str = LEGACY_PROFILE, dev_root: Path | None = None,
     unit_packet_dir: Path | None = None, unit_manifest: str | None = None,
@@ -303,16 +345,16 @@ def verify_receipt(
             or unit_packet_dir is None or unit_manifest is None
         ):
             raise VerificationError("explicit source-unit v2 qualification evidence is required")
-        expected = qualify_units(
-            repository=repository, candidate_ref=receipt.get("candidate_ref"),
+        expected_receipt = qualify_units(
+            repository=repository, candidate_ref=cast(str, receipt.get("candidate_ref")),
             candidate_sha=candidate_sha, dev_sha=dev_sha, main_before=main_before,
             control_sha=control_sha, promotion_run=promotion_run, candidate_root=candidate_root,
             dev_root=dev_root, unit_packet_dir=unit_packet_dir, unit_manifest=unit_manifest,
-            unit_artifact_id=receipt.get("unit_artifact_id"),
-            unit_artifact_digest=receipt.get("unit_artifact_digest"),
+            unit_artifact_id=cast(int, receipt.get("unit_artifact_id")),
+            unit_artifact_digest=cast(str, receipt.get("unit_artifact_digest")),
             **({"profile": expected_profile} if expected_profile == CANDIDATE_UNIT_PROFILE else {}),
         )
-        if receipt != expected:
+        if receipt != expected_receipt:
             raise VerificationError("source-unit qualification receipt is absent, invalid or stale")
         return receipt_digest(receipt)
     if expected_profile != LEGACY_PROFILE:

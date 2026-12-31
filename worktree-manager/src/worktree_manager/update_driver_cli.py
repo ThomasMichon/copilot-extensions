@@ -13,10 +13,28 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 from urllib.parse import urlsplit
 
-from .engine_acquisition_budget import TIMEOUT_ENV, acquisition_timeout
-
 if TYPE_CHECKING:
-    from update_driver import Request
+    from update_driver import Request, RequestSpec
+
+from .engine_acquisition_budget import DEFAULT_TIMEOUT_S, TIMEOUT_ENV, acquisition_timeout
+
+TARGETED_RUNNER_TIMEOUT_S = 7200.0
+
+
+def _update_runner_timeout(
+    *, target: str | None, engine_acquisition_timeout: float | None = None,
+) -> float:
+    """Size the outer update-driver executor ceiling from the suite's phase budgets."""
+    if target is not None:
+        return TARGETED_RUNNER_TIMEOUT_S
+    from .runtime_source_update import SUITE_RUNNER_TIMEOUT_S
+
+    extra_acquisition = (
+        max(0.0, engine_acquisition_timeout - DEFAULT_TIMEOUT_S)
+        if engine_acquisition_timeout is not None
+        else 0.0
+    )
+    return SUITE_RUNNER_TIMEOUT_S + extra_acquisition
 
 _BOOTSTRAP_PYTHON = "COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"
 _CONTEXT_KEYS = (
@@ -24,6 +42,7 @@ _CONTEXT_KEYS = (
     "AGENT_WORKTREES_UPDATE_CONTEXT",
     "AGENT_WORKTREES_PAYLOAD_ROOT",
     "COPILOT_EXTENSIONS_CONTEXT",
+    "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT",
     "COPILOT_PLUGIN_ROOT",
     "WORKTREE_MANAGER_ROOT",
     "WORKTREE_MANAGER_ENGINE_ARGV",
@@ -49,17 +68,31 @@ _NPM_CONTEXT_ALIASES = {
     "COPILOT_EXTENSIONS_NPM_GLOBALCONFIG": "npm_config_globalconfig",
 }
 _SUPPORTED_CONTEXT_KEYS = (*_CONTEXT_KEYS, *_TOOLCHAIN_CONTEXT_KEYS, _TOOLCHAIN_REQUEST_KEY, *_NPM_CONTEXT_ALIASES)
-_RUNNER_CONTEXT_KEYS = (*_CONTEXT_KEYS, "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG", _TOOLCHAIN_REQUEST_KEY, _BOOTSTRAP_PYTHON)
+_UNATTENDED = "CE_UPDATE_UNATTENDED"
+_TELEMETRY_KEYS = (
+    "COPILOT_EXTENSIONS_UPDATE_RUN_ID", "COPILOT_EXTENSIONS_UPDATE_EVENTS",
+    "COPILOT_EXTENSIONS_UPDATE_OWNER",
+)
+_RUNNER_CONTEXT_KEYS = (
+    *_CONTEXT_KEYS, "COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG", _TOOLCHAIN_REQUEST_KEY,
+    _BOOTSTRAP_PYTHON, _UNATTENDED,
+)
 
 
 class _EngineLaunchOptions(TypedDict, total=False):
     headless: bool
 
 
-def _current_authority(driver: Any, **kwargs: Any) -> Any:
+def _current_authority(driver: Any, *, manual_continuation: bool = False, **kwargs: Any) -> Any:
     inspect = getattr(driver, "current_authority", None)
     if not callable(inspect):
         raise driver.StateError("selected update driver lacks authority support")
+    if (
+        manual_continuation
+        and getattr(driver, "MANUAL_CONTINUATION_CAPABILITY", None)
+        == "update-driver.manual-continuation/v1"
+    ):
+        kwargs["manual_continuation"] = True
     return inspect(**kwargs)
 
 
@@ -103,7 +136,9 @@ def handoff_launch_options(
     return options
 
 
-def parse_options(rest: list[str]) -> tuple[argparse.Namespace, list[str]]:
+def parse_options(
+    rest: list[str], *, allow_receiver_options: bool = False,
+) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(prog="worktree-manager update", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--detach", action="store_true")
@@ -114,13 +149,14 @@ def parse_options(rest: list[str]) -> tuple[argparse.Namespace, list[str]]:
     mode.add_argument("--recover-after-restart", action="store_true")
     mode.add_argument("--recover-for-repair", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--unattended", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--engine-acquisition-timeout", help=argparse.SUPPRESS)
     options, forwarded = parser.parse_known_args(rest)
-    if "--auth-report" in forwarded and (options.detach or options.supervised_debug):
+    if "--auth-report" in forwarded and (options.detach or options.supervised_debug or options.unattended):
         parser.error("--auth-report cannot select an installation execution mode")
     recovery = options.recovery_status or options.recover_after_restart or options.recover_for_repair
     if (options.request_status or recovery) and (
-        forwarded or options.engine_acquisition_timeout is not None
+        forwarded or options.engine_acquisition_timeout is not None or options.unattended
     ):
         parser.error("request inspection/recovery does not accept installation options")
     if "--auth-report" in forwarded and options.engine_acquisition_timeout is not None:
@@ -143,8 +179,22 @@ def parse_options(rest: list[str]) -> tuple[argparse.Namespace, list[str]]:
     canonical.add_argument("--auth-cwd")
     canonical.add_argument("--auth-non-repository", action="store_true")
     canonical.add_argument("--auth-environment", action="store_true")
+    canonical.add_argument(
+        "--automatic-trigger", choices=("manager", "external", "legacy-agent-machines"),
+    )
+    canonical.add_argument("--controller")
     parsed = canonical.parse_args(forwarded)
-    options.auto = parsed.auto
+    unattended_submission = (
+        os.environ.get(_UNATTENDED) == "1" and not parsed.auto
+        and options.request_status is None and not recovery and not parsed.auth_report
+    )
+    if not allow_receiver_options and (
+        parsed.automatic_trigger is not None or options.unattended or unattended_submission
+    ):
+        parser.error("automatic or unattended intent requires an installed Manager update receiver")
+    options.auto = parsed.auto or parsed.automatic_trigger is not None
+    options.automatic_trigger = parsed.automatic_trigger
+    options.controller = parsed.controller
     options.target = parsed.target
     options.repair = bool(
         parsed.force or parsed.force_runtime or parsed.recreate_venv or parsed.repair_engine
@@ -158,6 +208,10 @@ def parse_options(rest: list[str]) -> tuple[argparse.Namespace, list[str]]:
         parsed.recreate_venv, parsed.repair_engine, parsed.auth_report,
     )):
         parser.error("--target cannot be combined with force, repair, auth or module selection")
+    if bool(parsed.controller) != (parsed.automatic_trigger == "external"):
+        parser.error("--controller is required only with --automatic-trigger external")
+    if parsed.automatic_trigger and parsed.auth_report:
+        parser.error("automatic installation triggers cannot select authentication inspection")
     if parsed.repair_engine is not None and forwarded[:1] != ["--repair-engine"]:
         parser.error("bootstrap repair must precede ordinary update arguments")
     if not parsed.auth_report and (
@@ -290,7 +344,10 @@ def _validate_toolchain_urls(selected: Mapping[str, str]) -> None:
 
 
 def _runner_context_keys(context: Mapping[str, str]) -> tuple[str, ...]:
-    return (*_SUPPORTED_CONTEXT_KEYS, _BOOTSTRAP_PYTHON) if context.get(_TOOLCHAIN_REQUEST_KEY) == "1" else _RUNNER_CONTEXT_KEYS
+    return (
+        (*_SUPPORTED_CONTEXT_KEYS, _BOOTSTRAP_PYTHON, _UNATTENDED)
+        if context.get(_TOOLCHAIN_REQUEST_KEY) == "1" else _RUNNER_CONTEXT_KEYS
+    )
 
 
 def request_source_anchor() -> str:
@@ -302,10 +359,43 @@ def request_source_anchor() -> str:
     return str(Path(anchor).resolve())
 
 
+def _automatic_arguments(arguments: list[str] | tuple[str, ...]) -> bool:
+    return "--auto" in arguments or any(
+        arg == "--automatic-trigger" or arg.startswith("--automatic-trigger=") for arg in arguments
+    )
+
+
+def _unattended_request(request: Request) -> bool:
+    return (
+        request.spec.backend == "manager"
+        and ("--unattended" in request.spec.argv or _automatic_arguments(request.spec.argv))
+    )
+
+
+def _retained_automatic_trigger(arguments: list[str], spec: RequestSpec) -> list[str]:
+    if spec.backend != "manager":
+        return arguments
+    retained, _ = parse_options(list(spec.argv), allow_receiver_options=True)
+    if not retained.automatic_trigger:
+        return arguments
+    current, _ = parse_options(arguments, allow_receiver_options=True)
+    if current.automatic_trigger:
+        if (current.automatic_trigger, current.controller) != (
+            retained.automatic_trigger, retained.controller,
+        ):
+            raise ValueError("automatic update trigger differs from its retained request")
+        return arguments
+    return [
+        *arguments, "--automatic-trigger", retained.automatic_trigger,
+        *(["--controller", retained.controller] if retained.controller else []),
+    ]
+
+
 @contextmanager
 def _request_environment(
     context: Mapping[str, str] | Iterable[tuple[str, str]], *,
     killswitch_path: str | None = None, cwd: str | None = None,
+    unattended: bool = False,
 ) -> Iterator[None]:
     from .source_config import SOURCE_ANCHOR_ENV
 
@@ -318,6 +408,7 @@ def _request_environment(
         or not values.get("COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG")
     ):
         raise ValueError("update request requires toolchain request context v1")
+    values.update((key, os.environ[key]) for key in _TELEMETRY_KEYS if key in os.environ)
     if cwd:
         if not Path(cwd).is_absolute():
             raise ValueError("update request source anchor must be absolute")
@@ -348,15 +439,24 @@ def _request_environment(
         keys = (*keys, "BOOTSTRAP_KILLSWITCH_STATE_FILE")
         if killswitch_path:
             values["BOOTSTRAP_KILLSWITCH_STATE_FILE"] = killswitch_path
-    previous = {key: os.environ[key] for key in keys if key in os.environ}
+    previous = dict(os.environ)
     try:
         for key in keys:
             os.environ.pop(key, None)
         os.environ.update(values)
+        if unattended:
+            from .automatic_updates_process import update_environment
+            from .self_install import default_root
+
+            safe = update_environment(default_root().absolute())
+            # Restore only the request's validated provider/installation selection,
+            # never the executor's ambient credentials or transport overrides.
+            safe.update(values)
+            os.environ.clear()
+            os.environ.update(safe)
         yield
     finally:
-        for key in keys:
-            os.environ.pop(key, None)
+        os.environ.clear()
         os.environ.update(previous)
 
 
@@ -425,16 +525,27 @@ def self_install_request(operation: Callable[[], int]) -> int:
             argv, environment = driver.runtime_command("worktree_manager", ["self-install", "--apply"])
             application_slot = running_application_slot()
             workspace = application_slot or running_payload_dir()
-            root = str(default_root().expanduser().resolve())
+            root_path = default_root().expanduser().resolve()
+            if application_slot is not None:
+                from . import _installation_context
+
+                paths_equal: Callable[[str | Path, str | Path], bool] = vars(_installation_context)["paths_equal"]
+                if not paths_equal(application_slot.parent.parent, root_path):
+                    raise RuntimeError("Running Manager application belongs to another installation")
+            root = str(root_path)
             execution_directory = root if application_slot is not None else str(workspace)
             context = {**installation_request_context(), "WORKTREE_MANAGER_ROOT": root}
             selected = _current_authority(
-                driver, context=context.get("COPILOT_EXTENSIONS_CONTEXT", ""), cwd=str(workspace),
+                driver,
+                context=context.get("COPILOT_EXTENSIONS_CONTEXT", ""),
+                cwd=str(workspace),
+                manual_continuation=True,
             )
             request = driver.enqueue(
                 driver.RequestSpec(
                     "manager-self-install", ("--apply",), project=root,
                     cwd=str(workspace), source=_source_key(), context=tuple(context.items()),
+                    repair=True,
                     authority="standalone" if selected.configured and selected.mode == "standalone" else "",
                 ),
                 runner=driver.TrustedRunner(
@@ -447,8 +558,10 @@ def self_install_request(operation: Callable[[], int]) -> int:
             if result.state != "completed" or result.exit_code is None:
                 _report(result, as_json=False)
                 return 1
+            if type(result.exit_code) is not int:
+                raise driver.StateError("update request produced a non-integer exit code")
             return result.exit_code
-    except (driver.DriverError, driver.ParticipantError, OSError, ValueError) as error:
+    except (driver.DriverError, driver.ParticipantError, OSError, RuntimeError, ValueError) as error:
         print(f"Update driver: {error}", file=sys.stderr)
         return 1
 
@@ -459,7 +572,7 @@ def cmd_update_request(rest: list[str]) -> int:
     from .engine_client import EngineError
     from .update_orchestration import extract_project
 
-    options, forwarded = parse_options(rest)
+    options, forwarded = parse_options(rest, allow_receiver_options=True)
     request: Request | None = None
     try:
         if options.recovery_status:
@@ -506,7 +619,7 @@ def cmd_update_request(rest: list[str]) -> int:
                     raise driver.StateError("Manager does not own the active update request")
                 with _request_environment(
                     request.spec.context, killswitch_path=request.spec.killswitch_path,
-                    cwd=request.spec.cwd,
+                    cwd=request.spec.cwd, unattended=_unattended_request(request),
                 ), _acquisition_environment(
                     options.engine_acquisition_timeout,
                 ):
@@ -527,14 +640,24 @@ def cmd_update_request(rest: list[str]) -> int:
                         raise driver.StateError("update authority changed before execution")
                     if requested == "project" and not selected.configured:
                         raise driver.StateError("selected project update authority is unavailable")
+                    forwarded = _retained_automatic_trigger(forwarded, request.spec)
                     if os.environ.get(_TOOLCHAIN_REQUEST_KEY) == "1":
                         if request.spec.backend == "manager" and request.spec.source != _source_key():
                             raise driver.StateError("Manager source changed after submission; submit a new request")
                         custody.assert_owned()
+                        from .automatic_updates_cli import guarded_update
                         from .source_config import default_root
                         from .toolchain_config import configure_selected
 
-                        configure_selected(root=default_root().expanduser().resolve(), apply=True)
+                        def prepare(
+                            _arguments: list[str], _trigger: str, _automatic: str | None,
+                        ) -> int:
+                            configure_selected(root=default_root().expanduser().resolve(), apply=True)
+                            return 0
+
+                        admitted = guarded_update(forwarded, prepare)
+                        if admitted:
+                            return admitted
                     if selected.configured and selected.mode == "standalone":
                         if "--no-project-controller" not in forwarded:
                             forwarded = [*forwarded, "--no-project-controller"]
@@ -564,21 +687,29 @@ def cmd_update_request(rest: list[str]) -> int:
         selected = _current_authority(
             driver,
             context=context.get("COPILOT_EXTENSIONS_CONTEXT", ""), cwd=source_anchor,
+            manual_continuation=not _automatic_arguments(forwarded) and "--auto" not in forwarded,
         )
         if selected.configured and selected.mode == "standalone":
             if "--no-project-controller" not in forwarded:
                 forwarded = [*forwarded, "--no-project-controller"]
         configured = context.get(_TOOLCHAIN_REQUEST_KEY) == "1"
-        if not configured:
+        requires_queue = (
+            configured or options.unattended or os.environ.get(_UNATTENDED) == "1"
+            or _automatic_arguments(forwarded)
+        )
+        if not requires_queue:
             with _request_environment(context):
-                controlled = handoff(forwarded, observer=observer, authority=selected)
+                controlled = handoff(
+                    forwarded, observer=observer, authority=selected, defer_automatic=True,
+                )
             if controlled is not None:
                 return controlled
-        if not configured and options.target is not None and options.target != "worktree-manager":
-            from . import engine_client
+        if not requires_queue and options.target is not None and options.target != "worktree-manager":
             from .runtime_source_config import require_marketplace
 
             require_marketplace()
+            from . import engine_client
+
             project, arguments = extract_project(forwarded)
             observer = [
                 "--" + name.replace("_", "-")
@@ -592,28 +723,48 @@ def cmd_update_request(rest: list[str]) -> int:
                     **launch_options,
                 )
         project, _args = extract_project(forwarded)
+        if selected.configured and selected.mode == "project":
+            project = selected.project
+            forwarded = [*_args, "--project", project]
         _update_context_directory(context)
         cwd = Path.cwd().resolve()
         hold_override = os.environ.get("BOOTSTRAP_KILLSWITCH_STATE_FILE", "")
         hold_path = os.path.abspath(os.path.expanduser(hold_override)) if hold_override else ""
         arguments = list(forwarded)
+        if _automatic_arguments(arguments) and "--auto" not in arguments:
+            arguments.append("--auto")
+        if options.unattended or (
+            os.environ.get(_UNATTENDED) == "1" and not _automatic_arguments(arguments)
+        ):
+            arguments.append("--unattended")
+        selected_acquisition_timeout: float | None = None
         budget = options.engine_acquisition_timeout
         if budget is None and options.target is None:
             budget = os.environ.get(TIMEOUT_ENV)
         if budget is not None:
-            selected_budget = str(acquisition_timeout({TIMEOUT_ENV: budget}))
-            arguments.extend(["--engine-acquisition-timeout", selected_budget])
+            selected_acquisition_timeout = acquisition_timeout({TIMEOUT_ENV: budget})
+            arguments.extend(["--engine-acquisition-timeout", str(selected_acquisition_timeout)])
         spec = driver.RequestSpec(
             backend="manager", argv=tuple(arguments), project=project or "",
             cwd=source_anchor, source=_source_key(), context=tuple(context.items()),
-            repair=not options.auto,
+            repair="--auto" not in arguments,
             killswitch_path=hold_path,
-            authority="standalone" if selected.configured and selected.mode == "standalone" else "",
+            authority=selected.mode if selected.configured else "",
         )
         argv, env = driver.runtime_command("worktree_manager", ["update", *arguments])
         request = driver.enqueue(
             spec, runner=driver.TrustedRunner(
-                argv, str(cwd), env=tuple(env.items()), context_keys=_runner_context_keys(context),
+                argv, str(cwd),
+                timeout=_update_runner_timeout(
+                    target=options.target,
+                    engine_acquisition_timeout=selected_acquisition_timeout,
+                ),
+                env=tuple(env.items()),
+                context_keys=(
+                    (*_runner_context_keys(context), *_TELEMETRY_KEYS)
+                    if "--unattended" in arguments or _automatic_arguments(arguments)
+                    else _runner_context_keys(context)
+                ),
             ),
         )
         print(f"Update request {request.id}; log: {request.log_path}", file=sys.stderr)

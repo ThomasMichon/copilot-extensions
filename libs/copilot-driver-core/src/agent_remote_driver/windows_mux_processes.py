@@ -14,6 +14,9 @@ _IMAGES = {"psmux.exe", "pmux.exe", "tmux.exe"}
 _COMMAND = re.compile(
     r'^(?:"[^"]+"|[^\s"]+)\s+(?:("-L"|-L)\s+(?:"[^"]+"|[^\s"]+)\s+)?("[^"]+"|[^\s"]+)(?:\s|$)',
 )
+_WARM_STANDBY = re.compile(
+    r'(?:"[^"]+"|[^\s"]+)[ \t]+(?:"server"|server)[ \t]+(?:"-s"|-s)[ \t]+(?:"__warm__"|__warm__)[ \t]*',
+)
 _CLIENTS = {
     "attach-session", "attach", "at", "a", "new-session", "new",
     "set-option", "set", "display-message", "display", "has-session", "has",
@@ -24,31 +27,47 @@ _ERROR_NO_MORE_FILES = 18
 _native: Any = ctypes
 
 
-def _processes() -> list[tuple[int, str]]:
-    class ProcessEntry(ctypes.Structure):
-        _fields_ = [
-            ("size", wintypes.DWORD), ("usage", wintypes.DWORD),
-            ("pid", wintypes.DWORD), ("heap", ctypes.c_void_p),
-            ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
-            ("parent", wintypes.DWORD), ("priority", wintypes.LONG),
-            ("flags", wintypes.DWORD), ("image", wintypes.WCHAR * 260),
-        ]
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD), ("usage", wintypes.DWORD),
+        ("pid", wintypes.DWORD), ("heap", ctypes.c_void_p),
+        ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+        ("parent", wintypes.DWORD), ("priority", wintypes.LONG),
+        ("flags", wintypes.DWORD), ("image", wintypes.WCHAR * 260),
+    ]
 
+
+_KERNEL32: Any = None
+_REAL_WINDLL: Any = getattr(ctypes, "WinDLL", None)
+
+
+def _kernel32() -> Any:
+    global _KERNEL32
+    loader = getattr(_native, "WinDLL", None)
+    if _KERNEL32 is not None and loader is _REAL_WINDLL and _REAL_WINDLL is not None:
+        return _KERNEL32
     kernel = _native.WinDLL("kernel32", use_last_error=True)
     kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     for name in ("Process32FirstW", "Process32NextW"):
         function = getattr(kernel, name)
-        function.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+        function.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
         function.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
+    if loader is _REAL_WINDLL and _REAL_WINDLL is not None:
+        _KERNEL32 = kernel
+    return kernel
+
+
+def _processes() -> list[tuple[int, str]]:
+    kernel = _kernel32()
     handle = kernel.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if not handle or handle == ctypes.c_void_p(-1).value:
         raise MuxObservationUnavailable("Native mux process enumeration is unavailable")
     try:
-        entry = ProcessEntry()
-        entry.size = ctypes.sizeof(entry)
+        entry = _ProcessEntry()
+        entry.size = ctypes.sizeof(_ProcessEntry)
         if not kernel.Process32FirstW(handle, ctypes.byref(entry)):
             raise MuxObservationUnavailable("Native mux process enumeration is incomplete")
         result = []
@@ -108,3 +127,24 @@ def servers() -> dict[int, str]:
             # Unknown/global-option forms might be servers; never omit them.
             raise MuxObservationUnavailable(f"Native mux process mode is unconfirmed: pid {pid}")
     return result
+
+
+def classify_uncovered_server(pid: int, expected_start_time: str) -> str | None:
+    """Identify warm-pool launch provenance without changing inventory coverage.
+
+    PSMux retains ``server -s __warm__`` on the process command line even after
+    a standby server is claimed by a live session, so a ``"__warm__"`` result
+    reports launch provenance only, never proof that the process is still an
+    idle standby or safe to terminate.
+    """
+    try:
+        if locks.process_start_time(pid) != expected_start_time:
+            return None
+        command = windows_process_census.command_line(pid)
+        if locks.process_start_time(pid) != expected_start_time:
+            return None
+    except (OSError, AttributeError, RuntimeError, ValueError):
+        return None
+    if command is not None and _WARM_STANDBY.fullmatch(command):
+        return "__warm__"
+    return None

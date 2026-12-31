@@ -39,6 +39,42 @@ class _CompletedSegment:
     value: str
 
 
+def run_project_roster_observation(
+    cleanup_owner: Any,
+    project: str,
+    publish: Callable[[], int],
+    *,
+    wait_timeout: float,
+    wait_admitted: Callable[[], bool] | None = None,
+    before_wait: Callable[[], None] | None = None,
+) -> int:
+    """Run *publish* under *cleanup_owner* with priority wait over normal busy observations."""
+    from . import failure_telemetry
+    from .worktrees_projection_index import ProjectionUnavailable
+
+    def _load_anchor() -> str:
+        return cfg.load_config(
+            cfg.project_dir(project) / "config.yaml", project=project,
+        ).default_repo.anchor
+
+    def _check_admitted() -> None:
+        if wait_admitted is not None and not wait_admitted():
+            raise ProjectionUnavailable("current-roster publication yielded to lifecycle priority")
+
+    run_roster = getattr(cleanup_owner, "run_roster_observation", None)
+    if callable(run_roster):
+        return int(run_roster(
+            project, _load_anchor, publish,
+            wait_timeout=wait_timeout,
+            should_yield=_check_admitted if wait_admitted is not None else None,
+            before_wait=before_wait,
+        ))
+    if cleanup_owner.observation_blocked(project):
+        failure_telemetry.emit_daemon_failure("roster_publish", "project_cleanup_pending")
+        raise push_timeout.ObservationCleanupPending("project cleanup pending")
+    return int(cleanup_owner.run_observation(project, _load_anchor(), None, publish))
+
+
 class _StatusSegmentCache:
     def __init__(self, ttl: float = 60.0) -> None:
         self.ttl = max(15.0, float(ttl))
@@ -47,8 +83,11 @@ class _StatusSegmentCache:
         self._aliases: dict[str, str] = {}
         self._entry_projects: dict[str, str] = {}
         self._lock = threading.RLock()
+        self._observation_changed = threading.Condition(self._lock)
         self._observations: dict[tuple[str, str], _ObservationTicket] = {}
         self._project_scopes: dict[str, set[tuple[str, str]]] = {}
+        self._priority_waiters: dict[str, int] = {}
+        self._priority_waiter_keys: dict[tuple[str, str], int] = {}
         self._closing_observations = False
         self._cancellation: BaseException | None = None
         self._invalidated: set[str] = set()
@@ -97,11 +136,30 @@ class _StatusSegmentCache:
                         pass
         return False
 
+    def _has_priority_waiter(
+        self, project: str, key: tuple[str, str] | None = None,
+    ) -> bool:
+        if self._priority_waiters.get(project, 0) > 0:
+            return True
+        if key is not None and self._priority_waiter_keys.get(key, 0) > 0:
+            return True
+        return any(
+            self._priority_waiter_keys.get(scope, 0) > 0
+            for scope in self._project_scopes.get(project, ())
+        )
+
+    def cleanup_blocked(self, project: str, path: str | None = None) -> bool:
+        """True only when retained cleanup blocks *project* (never normal busy)."""
+        if not git_ops._windows_observation():
+            return False
+        with self._lock:
+            return self._blocked(project, path, cleanup_only=True)
+
     def observation_blocked(self, project: str, path: str | None = None) -> bool:
         if not git_ops._windows_observation():
             return False
         with self._lock:
-            return self._blocked(project, path)
+            return self._blocked(project, path) or self._has_priority_waiter(project)
 
     @contextmanager
     def observation_scope(self, project: str) -> Iterator[bool]:
@@ -155,16 +213,77 @@ class _StatusSegmentCache:
         cfg.set_active_project(project)
 
     def begin_observation(
-        self, project: str, anchor: str | None, path: str | None,
+        self,
+        project: str,
+        anchor: str | None,
+        path: str | None,
+        *,
+        wait_timeout: float = 0.0,
+        should_yield: Callable[[], None] | None = None,
+        before_wait: Callable[[], None] | None = None,
+        priority: bool = False,
     ) -> _ObservationTicket:
         key = ("anchor", self._key(anchor)) if anchor else ("project", project)
-        with self._lock:
+        with self._observation_changed:
             self._project_scopes.setdefault(project, set()).add(key)
-            if self._blocked(project, path) or key in self._observations:
+            if self._blocked(project, path, cleanup_only=True):
+                raise push_timeout.ObservationCleanupPending("project cleanup pending")
+            if self._closing_observations:
                 raise push_timeout.ObservationCleanupPending("observation scope is not settled")
-            ticket = _ObservationTicket(key, project, self._key(path) if path else None)
-            self._observations[key] = ticket
-            return ticket
+            if not (
+                self._blocked(project, path)
+                or key in self._observations
+                or (not priority and self._has_priority_waiter(project, key))
+            ):
+                ticket = _ObservationTicket(key, project, self._key(path) if path else None)
+                self._observations[key] = ticket
+                return ticket
+            if wait_timeout <= 0:
+                raise push_timeout.ObservationCleanupPending("observation scope is not settled")
+            deadline = time.monotonic() + wait_timeout
+            if priority:
+                self._priority_waiters[project] = self._priority_waiters.get(project, 0) + 1
+                self._priority_waiter_keys[key] = self._priority_waiter_keys.get(key, 0) + 1
+        try:
+            if before_wait is not None:
+                before_wait()
+            while True:
+                if should_yield is not None:
+                    should_yield()
+                with self._observation_changed:
+                    if self._blocked(project, path, cleanup_only=True):
+                        raise push_timeout.ObservationCleanupPending("project cleanup pending")
+                    if self._closing_observations:
+                        raise push_timeout.ObservationCleanupPending(
+                            "observation scope is not settled",
+                        )
+                    if not (
+                        self._blocked(project, path)
+                        or key in self._observations
+                        or (not priority and self._has_priority_waiter(project, key))
+                    ):
+                        ticket = _ObservationTicket(key, project, self._key(path) if path else None)
+                        self._observations[key] = ticket
+                        return ticket
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise push_timeout.ObservationCleanupPending("Git observation busy")
+                    wait_slice = min(remaining, 0.25) if should_yield is not None else remaining
+                    self._observation_changed.wait(timeout=wait_slice)
+        finally:
+            if priority:
+                with self._observation_changed:
+                    remaining_proj = self._priority_waiters.get(project, 0) - 1
+                    if remaining_proj > 0:
+                        self._priority_waiters[project] = remaining_proj
+                    else:
+                        self._priority_waiters.pop(project, None)
+                    remaining_key = self._priority_waiter_keys.get(key, 0) - 1
+                    if remaining_key > 0:
+                        self._priority_waiter_keys[key] = remaining_key
+                    else:
+                        self._priority_waiter_keys.pop(key, None)
+                    self._observation_changed.notify_all()
 
     def retain_cleanup(
         self, ticket: _ObservationTicket, error: push_timeout.ObservationCleanupError,
@@ -183,6 +302,7 @@ class _StatusSegmentCache:
             observation_path: str | None = getattr(error, "observation_path", None)
             if ticket.path is None and observation_path:
                 ticket.path = self._key(observation_path)
+            self._observation_changed.notify_all()
 
     def retain_unclaimed_cleanup(
         self, project: str, path: str | None, error: push_timeout.ObservationCleanupError,
@@ -209,13 +329,29 @@ class _StatusSegmentCache:
         with self._lock:
             if self._observations.get(ticket.key) is ticket and ticket.cleanup is None:
                 self._observations.pop(ticket.key)
+                self._observation_changed.notify_all()
 
     def run_observation(
-        self, project: str, anchor: str | None, path: str | None, compute: Callable[[], _T],
+        self,
+        project: str,
+        anchor: str | None,
+        path: str | None,
+        compute: Callable[[], _T],
+        *,
+        wait_timeout: float = 0.0,
+        should_yield: Callable[[], None] | None = None,
+        before_wait: Callable[[], None] | None = None,
+        priority: bool = False,
     ) -> _T:
         if not git_ops._windows_observation():
             return compute()
-        ticket = self.begin_observation(project, anchor, path)
+        ticket = self.begin_observation(
+            project, anchor, path,
+            wait_timeout=wait_timeout,
+            should_yield=should_yield,
+            before_wait=before_wait,
+            priority=priority,
+        )
         try:
             return compute()
         except push_timeout.ObservationCleanupError as error:
@@ -224,6 +360,59 @@ class _StatusSegmentCache:
             raise
         finally:
             self.finish_observation(ticket)
+
+    def run_priority_observation(
+        self,
+        project: str,
+        anchor: str | None,
+        path: str | None,
+        compute: Callable[[], _T],
+        *,
+        wait_timeout: float = 0.0,
+        should_yield: Callable[[], None] | None = None,
+        before_wait: Callable[[], None] | None = None,
+    ) -> _T:
+        """Acquire a project observation slot with priority over background sweeps."""
+        return self.run_observation(
+            project, anchor, path, compute,
+            wait_timeout=wait_timeout,
+            should_yield=should_yield,
+            before_wait=before_wait,
+            priority=True,
+        )
+
+    def run_roster_observation(
+        self,
+        project: str,
+        load_anchor: Callable[[], str | None],
+        publish: Callable[[], _T],
+        *,
+        wait_timeout: float,
+        should_yield: Callable[[], None] | None = None,
+        before_wait: Callable[[], None] | None = None,
+    ) -> _T:
+        """Run roster publication with priority wait over normal busy observations."""
+        from . import failure_telemetry
+
+        if self.cleanup_blocked(project):
+            failure_telemetry.emit_daemon_failure("roster_publish", "project_cleanup_pending")
+            raise push_timeout.ObservationCleanupPending("project cleanup pending")
+        anchor = load_anchor()
+        try:
+            return self.run_priority_observation(
+                project, anchor, None, publish,
+                wait_timeout=wait_timeout,
+                should_yield=should_yield,
+                before_wait=before_wait,
+            )
+        except push_timeout.ObservationCleanupPending as exc:
+            reason = (
+                "project_cleanup_pending"
+                if str(exc) == "project cleanup pending"
+                else "lock_busy"
+            )
+            failure_telemetry.emit_daemon_failure("roster_publish", reason)
+            raise
 
     def _raise_pending_cancellation(self) -> None:
         with self._lock:
@@ -257,6 +446,7 @@ class _StatusSegmentCache:
                     ticket.settling = False
                     if settled and ticket.revision == revision and self._observations.get(ticket.key) is ticket:
                         self._observations.pop(ticket.key)
+                        self._observation_changed.notify_all()
         return self.observation_counts()[1]
 
     def observation_counts(self) -> tuple[int, int]:
@@ -267,6 +457,7 @@ class _StatusSegmentCache:
     def close_observation_admission(self) -> None:
         with self._lock:
             self._closing_observations = True
+            self._observation_changed.notify_all()
 
     def open_observation_admission(self) -> None:
         with self._lock:
@@ -389,7 +580,13 @@ class _StatusSegmentCache:
             cached = self._entries.get(key)
             if cached and now - cached[0] < self.ttl:
                 return cached[1]
-        record = core._self_override("_find_record_for_path", status_bar_cli._find_record_for_path)(path)
+        finder = core._self_override("_find_record_for_path", status_bar_cli._find_record_for_path)
+        default_finder = getattr(status_bar_cli, "_DEFAULT_FIND_RECORD_FOR_PATH", None)
+        record = (
+            status_bar_cli._find_record_for_path(path, copy_result=False)
+            if default_finder is not None and finder is default_finder
+            else finder(path)
+        )
         target = record.worktree_path if record and record.worktree_path else path
         key = self._key(target)
         with self._lock:

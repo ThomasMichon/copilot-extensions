@@ -185,7 +185,7 @@ def _enclosing_scopes(
         parent, field = pmap[id(cur)]
         if isinstance(parent, ast.Try) and field == "body" and parent.handlers:
             scopes.append((parent, _handler_names_for_try(parent), "except"))
-        elif _is_suppress_with(parent) and field == "body":
+        elif isinstance(parent, ast.With) and _is_suppress_with(parent) and field == "body":
             scopes.append((parent, _suppress_names(parent), "contextlib.suppress"))
         cur = parent
     return scopes
@@ -209,10 +209,20 @@ def _classify(call: ast.AST, pmap: dict[int, tuple[ast.AST, str]]) -> tuple[str,
 
 def _analyze(path: Path) -> list[str]:
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (SyntaxError, UnicodeDecodeError):
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
         return []
-    calls = [node for node in ast.walk(tree) if _is_asyncio_wait_for(node)]
+    if text.isascii() and "wait_for" not in text:
+        path.relative_to(REPO)
+        return []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _is_asyncio_wait_for(node)
+    ]
     pmap = _build_parent_field_map(tree) if calls else {}
     rel = path.relative_to(REPO).as_posix()
     problems: list[str] = []
@@ -232,10 +242,20 @@ def _analyze(path: Path) -> list[str]:
 def _list_all() -> None:
     for path in _py_files():
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (SyntaxError, UnicodeDecodeError):
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
             continue
-        calls = [node for node in ast.walk(tree) if _is_asyncio_wait_for(node)]
+        if text.isascii() and "wait_for" not in text:
+            path.relative_to(REPO)
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and _is_asyncio_wait_for(node)
+        ]
         pmap = _build_parent_field_map(tree) if calls else {}
         rel = path.relative_to(REPO).as_posix()
         for node in calls:

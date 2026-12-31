@@ -193,6 +193,7 @@ def _spawn_worker_via_worktree(
     ``_apply_bound_charter()`` path.
     """
     from . import embody
+    from .bridge_continuation_cli import continuation_arguments
 
     if worktree_id:
         ensured_worktree_id = worktree_id
@@ -230,25 +231,22 @@ def _spawn_worker_via_worktree(
             json_output=json_output, timeout=timeout,
         )
 
-    resume_cmd = [*exe, "resume", ensured_worktree_id, "--require-agent-hosting"]
-    resumed = subprocess.run(  # noqa: S603 -- fixed argv, exe resolved via shutil.which
-        resume_cmd,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        **no_window_kwargs(),
+    from . import bridge_reclaim
+
+    resumed, session_id = bridge_reclaim._resume(
+        ensured_worktree_id, exe=exe, force=False, timeout=timeout,
     )
     if resumed.returncode != 0:
         return resumed
+    if session_id is None:
+        return bridge_reclaim._no_session_id_failure(resumed)
 
     send_cmd = [
-        *exe, "send", ensured_worktree_id, "--require-agent-hosting",
-        "--prompt-file", "-", "--caller",
+        *exe, *continuation_arguments(
+            session_id, wait=wait, communication=30.0 if timeout is None else timeout,
+            caller=f"agent-dispatch:{worker_id}",
+        ),
     ]
-    send_cmd.append(f"agent-dispatch:{worker_id}")
-    if not wait:
-        send_cmd.append("--no-wait")
     sent = subprocess.run(  # noqa: S603 -- fixed argv, exe resolved via shutil.which
         send_cmd,
         input=prompt,
@@ -261,45 +259,12 @@ def _spawn_worker_via_worktree(
     if sent.returncode != 0 or not json_output:
         return sent
 
-    resolved = subprocess.run(  # noqa: S603 -- fixed argv, exe resolved via shutil.which
-        [
-            *exe,
-            "--json",
-            "live-sessions",
-            "resolve",
-            "--handle",
-            ensured_worktree_id,
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        **no_window_kwargs(),
-    )
-    if resolved.returncode == 0:
-        try:
-            live = json.loads((resolved.stdout or "").strip() or "{}")
-        except (ValueError, TypeError):
-            live = {}
-        if isinstance(live, dict):
-            session_id = live.get("session_id")
-            if session_id:
-                return subprocess.CompletedProcess(
-                    args=sent.args,
-                    returncode=0,
-                    stdout=json.dumps(
-                        {
-                            "session_id": session_id,
-                            "worktree": ensured_worktree_id,
-                            "reused": False,
-                        }
-                    ),
-                    stderr=sent.stderr,
-                )
     return subprocess.CompletedProcess(
         args=sent.args,
         returncode=0,
-        stdout=json.dumps({"worktree": ensured_worktree_id}),
+        stdout=json.dumps({
+            "session_id": session_id, "worktree": ensured_worktree_id, "reused": False,
+        }),
         stderr=sent.stderr,
     )
 
@@ -309,6 +274,8 @@ def spawn_worker(
     *,
     agent: str = DEFAULT_WORKER_AGENT,
     charter: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     worker_id: str,
     prompt: str | None = None,
     route: str = "",
@@ -404,9 +371,9 @@ def spawn_worker(
             project if isinstance(record, dict) and not _record_is_direct_spawn_target(record)
             else record.get("project") if isinstance(record, dict) else None
         )
-        if local_path is not None:
+        if isinstance(local_path, str):
             require_execution_harness(path=local_path, timeout=timeout)
-        elif selected:
+        elif isinstance(selected, str) and selected:
             require_execution_harness(project=selected, timeout=timeout)
     if prompt is None:
         prompt = worker_prompt(task_id, worker_id=worker_id, route=route)
@@ -425,6 +392,11 @@ def spawn_worker(
         and isinstance(record, dict)
         and not _record_is_direct_spawn_target(record)
     ):
+        if model or reasoning_effort:
+            raise BridgeUnavailable(
+                "spawn_worker: model/reasoning_effort overrides are not supported "
+                f"for worktree-backed charter profile {agent!r}"
+            )
         return _spawn_worker_via_worktree(
             exe=exe,
             task_id=task_id,
@@ -462,6 +434,10 @@ def spawn_worker(
     cmd += [agent, prompt]
     if charter:
         cmd += ["--charter", charter]
+    if model:
+        cmd += ["--model", model]
+    if reasoning_effort:
+        cmd += ["--effort", reasoning_effort]
     cmd += ["--caller", f"agent-dispatch:{worker_id}"]
     if not wait:
         cmd.append("--no-wait")
@@ -476,6 +452,8 @@ def spawn_or_resume_worker(
     *,
     agent: str = DEFAULT_WORKER_AGENT,
     charter: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     worker_id: str,
     prompt: str,
     prior_session_id: str | None = None,
@@ -508,6 +486,8 @@ def spawn_or_resume_worker(
             prompt,
             wait=wait,
             timeout=timeout,
+            model=model,
+            reasoning_effort=reasoning_effort,
         ):
             return subprocess.CompletedProcess(
                 args=[],
@@ -526,6 +506,8 @@ def spawn_or_resume_worker(
         task_id,
         agent=agent,
         charter=charter,
+        model=model,
+        reasoning_effort=reasoning_effort,
         worker_id=worker_id,
         prompt=prompt,
         project=project,
@@ -634,14 +616,27 @@ def resume_worker(
     wait: bool = False,
     timeout: float | None = 30.0,
     startup_process: float = 300.0,
+    idempotency_key: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> bool:
     """Send once; observe startup with renewable silence and a fixed startup cap.
 
     ``timeout`` is the compatibility alias for communication silence (None uses
     the default). Readiness ends both startup clocks, not a subsequent turn.
-    Unknown observation outcomes raise rather than authorize a replacement.
+    When ``idempotency_key`` is supplied, uses Bridge's durable keyed
+    managed-message queue (``send --bridge --all-projects --idempotency-key``)
+    so retries across crashes, lost responses, and overlapping repairs never
+    enqueue duplicate turns. Unknown observation outcomes raise rather than
+    authorize a replacement.
     """
     from agent_procutil.startup import StartupTimeouts
+    from .bridge_continuation_cli import (
+        continuation_arguments,
+        is_dormant_resume_required,
+        resume_worker_keyed,
+        strict_resume_dormant_session,
+    )
 
     policy = StartupTimeouts(
         communication=30.0 if timeout is None else timeout, process=startup_process,
@@ -649,13 +644,31 @@ def resume_worker(
     exe = _agent_bridge_launch_prefix()
     if exe is None:
         return False
-    argv = ["send", session_id, "--require-agent-hosting", "--prompt-file", "-"]
-    if not wait:
-        argv.append("--no-wait")
-    argv.extend([
-        "--startup-communication-timeout", str(policy.communication),
-        "--startup-process-timeout", str(policy.process),
-    ])
+    if idempotency_key is not None:
+        return resume_worker_keyed(
+            exe,
+            session_id,
+            prompt,
+            idempotency_key=idempotency_key,
+            policy=policy,
+            run_startup_fn=run_startup,
+            unavailable_exc=BridgeUnavailable,
+            model=model,
+            effort=reasoning_effort,
+        )
+    if model or reasoning_effort:
+        wake = strict_resume_dormant_session(
+            exe, session_id, timeout=min(policy.process, 180.0),
+            model=model, effort=reasoning_effort,
+        )
+        if wake != "resumed":
+            raise BridgeUnavailable(
+                f"Bridge resume preference verification ({wake}) failed before continuation "
+                f"for session {session_id}; replacement is not authorized"
+            )
+    argv = continuation_arguments(
+        session_id, wait=wait, communication=policy.communication, process=policy.process,
+    )
     from .launch_debug import begin
 
     trace = begin(
@@ -673,6 +686,33 @@ def resume_worker(
         raise
     if trace:
         trace.finish(result=completed)
+    if completed.returncode == 69 and is_dormant_resume_required(completed):
+        wake = strict_resume_dormant_session(
+            exe, session_id, timeout=min(policy.process, 180.0),
+            model=model, effort=reasoning_effort,
+        )
+        if wake == "resumed":
+            retry_trace = begin(
+                exe, argv, prompt_input=prompt, input_reference=session_id,
+                timeout=policy.communication, input_source="continuation_prompt",
+                startup_policy=policy,
+            )
+            try:
+                completed = run_startup(
+                    [*exe, *argv], input_text=prompt, policy=policy,
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                if retry_trace:
+                    retry_trace.finish(error=exc)
+                raise
+            if retry_trace:
+                retry_trace.finish(result=completed)
+            if completed.returncode == 0:
+                return True
+            raise BridgeUnavailable(
+                f"Bridge continuation failed (exit {completed.returncode}) after waking "
+                f"dormant session {session_id}; existing session is live and replacement is not authorized"
+            )
     if completed.returncode == 2:
         raise BridgeUnavailable(
             "Bridge continuation CLI refused its arguments; existing session "
@@ -700,7 +740,7 @@ def resume_session(
     ``fleet-body:<host>:<session>`` reservation handle -- see
     :mod:`agent_dispatch.spawn_factories`); omit it for a local body, which
     delegates straight to :func:`resume_worker`. A fleet resume mirrors that
-    same ``agent-bridge send`` shape over SSH -- the same mesh
+    same startup-bound ``agent-bridge send`` continuation form over SSH -- the same mesh
     :func:`redrive_embodied_worker` uses -- rather than adding a second bridge
     transport. Used by :mod:`agent_dispatch.reattach` to deliver the resume
     prompt once a reattached task is claimed/started/bound, regardless of
@@ -719,9 +759,11 @@ def resume_session(
         return False
     # marketplace-isolation: allow remote-management
     bin_name = "agent-bridge"
-    cmd = [bin_name, "send", session_id, "--require-agent-hosting", "--prompt-file", "-"]
-    if not wait:
-        cmd.append("--no-wait")
+    from .bridge_continuation_cli import continuation_arguments
+
+    cmd = [bin_name, *continuation_arguments(
+        session_id, wait=wait, communication=30.0 if timeout is None else timeout,
+    )]
     remote_cmd = " ".join(shlex.quote(arg) for arg in cmd)
     try:
         proc = run_ssh_command(

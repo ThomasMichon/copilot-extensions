@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 import shutil
 import sys
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -25,7 +24,7 @@ def test_current_bridge_manifest_keeps_json_at_owner_global_parser_boundary(
     inventory = ast.parse((owner / "src" / "agent_bridge" / "inventory_cli.py").read_text(encoding="utf-8"))
     nodes: list[ast.stmt] = [
         node for tree, names in [
-            (main, {"_LazyVersionAction", "build_parser"}),
+            (main, {"_LazyVersionAction", "_base_parser"}),
             (inventory, {"register_inventory_commands"}),
         ] for node in tree.body
         if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
@@ -44,28 +43,22 @@ def test_current_bridge_manifest_keeps_json_at_owner_global_parser_boundary(
                 for target in node.targets)
     )
     namespace["DEFAULT_SUBSCRIBE_INTERVAL"] = ast.literal_eval(interval)
-    package = ModuleType("fixture_bridge")
-    package.__path__ = []
-    monkeypatch.setitem(sys.modules, package.__name__, package)
-    for module, function in [
-        ("attention_cli", "register_attention_commands"),
-        ("owner_membership_cli", "register_commands"),
-        ("session_observation_cli", "register_commands"),
-        ("receiving_cli", "register"),
-        ("acquisition_cli", "register"), ("relationship_cli", "register"),
-    ]:
-        stub = ModuleType(f"fixture_bridge.{module}")
-        setattr(stub, function, lambda sub: None)
-        monkeypatch.setitem(sys.modules, stub.__name__, stub)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "owner-parser", "exec"), namespace)
+    build_parser = next(node for node in main.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "build_parser")
+    assert any(ast.unparse(node) == "_base_parser()" for node in ast.walk(build_parser))
+    assert any(ast.unparse(node) == '__getattr__(\'register_inventory_commands\')(sub)'
+               for node in ast.walk(build_parser))
+    parser, sub = namespace["_base_parser"]()
+    namespace["register_inventory_commands"](sub)
     manifest = json.loads((owner / "pivots" / "agent-bridge.json").read_text())
     argv = pivots.format_template(
         (*manifest["list"], "--stream", "--subscribe"), {"machine": "unused"},
     )
     monkeypatch.setattr(shutil, "which", lambda command: "fixture.exe")
     resolved = command_transport.resolve_command(argv)
-    args = namespace["build_parser"]().parse_args(resolved[1:])
+    args = parser.parse_args(resolved[1:])
     assert args.json and args.command == "agents" and args.stream and args.subscribe
     assert resolved[1:4] == ["--json", "agents", "--stream"]
     with pytest.raises(SystemExit):
-        namespace["build_parser"]().parse_args(["agents", "--json"])
+        parser.parse_args(["agents", "--json"])

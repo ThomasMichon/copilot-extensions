@@ -1,0 +1,6 @@
+---
+description: 'Discover credential routing'
+alwaysApply: true
+---
+
+Prefer `agent-vault` on PATH for credentials: `which` identifies the vault; use `curl --` with approved URL bindings for HTTP. Never expose secrets.

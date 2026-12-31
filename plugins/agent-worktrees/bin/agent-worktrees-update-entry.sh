@@ -140,36 +140,48 @@ _aw_update_entry() (
         *) printf '%s\n' '[agent-worktrees] update bootstrap requires the selected Manager provider.' >&2; exit 126 ;;
     esac
     _root="${WORKTREE_MANAGER_ROOT:-$HOME/.worktree-manager}"
+    _selector="$HOME/.copilot-extensions/install-footprint"
+    if [ -z "${WORKTREE_MANAGER_ROOT:-}${COPILOT_EXTENSIONS_CONTEXT:-}" ] &&
+       [ -f "$_selector" ] && [ ! -L "$_selector" ] &&
+       LC_ALL=C awk 'NR == 1 { sub(/\r$/, ""); new = ($0 == "new"); next }
+                     { new = 0; exit } END { exit !new }' "$_selector"; then
+        _root="$HOME/.copilot-extensions/apps/worktree-manager"
+    fi
     _registry="${AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR:-$HOME/.agent-worktrees/control-plane-providers.d}"
     _registrations=0
-    _manager_root=""
+    _manager_alias=0
+    _manager_card=0
     for _manifest in "$_registry"/*.json; do
-        [ -e "$_manifest" ] || continue
+        [ -e "$_manifest" ] || [ -L "$_manifest" ] || continue
+        [ -f "$_manifest" ] && [ ! -L "$_manifest" ] || exit 126
         _registrations=$((_registrations + 1))
         _query="$_aw_update_entry_dir/agent-worktrees-update-json.awk"
         [ -f "$_query" ] || _query="$_aw_update_entry_dir/../scripts/installation-context/json-query.awk"
         [ -f "$_query" ] || { printf '%s\n' '[agent-worktrees] update source reader is unavailable.' >&2; exit 126; }
+        if [ "${_manifest##*/}" = worktree-manager.json ]; then
+            # The installer admits ownership; a damaged discovery card is not an alternate provider.
+            _provider="$(LC_ALL=C awk -v mode=get -v query_path=provider -f "$_query" "$_manifest")" || _provider=
+            case "$_provider" in
+                ''|worktree-manager) _manager_card=1 ;;
+                *) printf '%s\n' '[agent-worktrees] another provider occupies the Manager registration.' >&2; exit 126 ;;
+            esac
+            continue
+        fi
         _provider="$(LC_ALL=C awk -v mode=get -v query_path=provider -f "$_query" "$_manifest")" || exit 126
         if [ "$_provider" = worktree-manager ]; then
-            [ -z "$_manager_root" ] || { printf '%s\n' '[agent-worktrees] duplicate Manager registration.' >&2; exit 126; }
-            _manager_root="$(LC_ALL=C awk -v mode=get -v query_path=provider_root -f "$_query" "$_manifest")" || exit 126
+            [ "$_manager_alias" = 0 ] || { printf '%s\n' '[agent-worktrees] duplicate Manager registration.' >&2; exit 126; }
+            _manager_alias=1
         elif [ -z "${AGENT_WORKTREES_CONTROL_PLANE_PROVIDER:-}" ]; then
             printf '%s\n' '[agent-worktrees] select the Manager provider explicitly; provider preserved.' >&2
             exit 126
         fi
     done
-    if [ -n "$_manager_root" ]; then
-        case "$_manager_root" in /*) ;; *) printf '%s\n' '[agent-worktrees] Manager root is not absolute.' >&2; exit 126 ;; esac
-        if [ -n "${WORKTREE_MANAGER_ROOT:-}" ] && [ "$WORKTREE_MANAGER_ROOT" != "$_manager_root" ]; then
-            printf '%s\n' '[agent-worktrees] Manager root disagrees with its registration.' >&2
-            exit 126
-        fi
-        _root="$_manager_root"
-        export WORKTREE_MANAGER_ROOT="$_root"
-    elif [ "$_registrations" -gt 0 ] || [ -n "${AGENT_WORKTREES_CONTROL_PLANE_PROVIDER:-}" ]; then
+    if [ "$_manager_alias$_manager_card" = 00 ] &&
+       { [ "$_registrations" -gt 0 ] || [ -n "${AGENT_WORKTREES_CONTROL_PLANE_PROVIDER:-}" ]; }; then
         printf '%s\n' '[agent-worktrees] selected Manager is not registered.' >&2
         exit 126
     fi
+    export WORKTREE_MANAGER_ROOT="$_root"
     # Bootstrap transport is independent of the runtime source read by bootstrap.
     _repo='https://github.com/ThomasMichon/copilot-extensions.git'
     _ref='main'

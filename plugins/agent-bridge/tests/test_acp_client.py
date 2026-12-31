@@ -3,19 +3,86 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+from collections.abc import Awaitable
+from importlib.metadata import version
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from acp.schema import ContentToolCallContent, TextContentBlock, ToolCallProgress, ToolCallStart
+from agent_remote_driver.session_preferences import PreferenceApplicationError
+from acp.client.connection import ClientSideConnection
+from acp.schema import (
+    AgentMessageChunk,
+    ContentToolCallContent,
+    ElicitationFormSessionMode,
+    SetSessionConfigOptionResponse,
+    TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
+)
+from packaging.version import Version
+from pydantic import ValidationError
 
 from agent_bridge.acp_client import AcpClient, resolve_acp_model_config
+from agent_bridge.native_turn_transport import NativeTurnAttempt, NativeTurnTransport
 
 
-def _client_with_recorder() -> tuple[AcpClient, list[tuple[str, dict]]]:
-    events: list[tuple[str, dict]] = []
+def _client_with_recorder() -> tuple[AcpClient, list[tuple[str, dict[str, Any]]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
     client = AcpClient(on_event=lambda t, d: events.append((t, d)))
     return client, events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("lost", [False, True])
+async def test_sdk_compatibility_prompt_wire_and_outcome(native: bool, lost: bool) -> None:
+    client, _ = _client_with_recorder()
+    text = "Original prompt \u03bb\nsecond line"
+    result = SimpleNamespace(stop_reason="end_turn")
+    prompt = AsyncMock(return_value=result)
+    if lost:
+        prompt.side_effect = ConnectionResetError("synthetic transport loss")
+    client._connection = cast(ClientSideConnection, SimpleNamespace(prompt=prompt))
+    client._acp_session_id = "sdk-compat"
+    attempt = None
+    owner = SimpleNamespace(
+        client=client, connection=client._connection, require_current=MagicMock(),
+        consumer=SimpleNamespace(native_session_id="sdk-compat"),
+        installation=object(), admission=object(),
+        db=SimpleNamespace(
+            prepare_native_turn_handoff=MagicMock(return_value={"id": "handoff"}),
+            begin_native_turn_handoff=MagicMock(return_value=True),
+            record_native_turn_handoff=MagicMock(),
+        ),
+    )
+    if native:
+        attempt = NativeTurnAttempt(cast(NativeTurnTransport, owner), 0, text)
+    if lost:
+        with pytest.raises(ConnectionResetError, match="synthetic transport loss"):
+            await client._prompt_or_transport_lost(text, native_attempt=attempt)
+    else:
+        assert await client._prompt_or_transport_lost(text, native_attempt=attempt) is result
+    prompt.assert_awaited_once()
+    assert prompt.await_args is not None
+    assert prompt.await_args.kwargs["session_id"] == "sdk-compat"
+    blocks = prompt.await_args.kwargs["prompt"]
+    assert len(blocks) == 1 and isinstance(blocks[0], TextContentBlock)
+    assert blocks[0].model_dump(mode="json", by_alias=True, exclude_none=True) == {
+        "type": "text", "text": text,
+    }
+    if native:
+        owner.db.begin_native_turn_handoff.assert_called_once()
+        owner.db.record_native_turn_handoff.assert_called_once()
+        assert owner.db.record_native_turn_handoff.call_args.kwargs["outcome"] == (
+            "unknown" if lost else "native_accepted"
+        )
+    else:
+        owner.db.prepare_native_turn_handoff.assert_not_called()
 
 
 def test_tool_call_start_emits_raw_input() -> None:
@@ -216,8 +283,11 @@ def test_read_stderr_always_captures_and_persists_child_log() -> None:
     hang leaves a queryable trace (#1468)."""
     client, events = _client_with_recorder()
     client._prompt_in_flight = False  # idle resume -> _handle_child_exit no-ops
-    client._process = _FakeProcWithStderr(
-        _FakeStderrStream([b"Resuming...\n", b"loading extension foo\n"])
+    client._process = cast(
+        asyncio.subprocess.Process,
+        _FakeProcWithStderr(
+            _FakeStderrStream([b"Resuming...\n", b"loading extension foo\n"])
+        ),
     )
     asyncio.run(client._read_stderr())
 
@@ -233,7 +303,9 @@ def test_read_stderr_caps_persisted_child_log_events() -> None:
     client, events = _client_with_recorder()
     client._prompt_in_flight = False
     n = AcpClient.MAX_CHILD_LOG_EVENTS + 25
-    client._process = _FakeProcWithStderr(_FakeStderrStream([b"line\n"] * n))
+    client._process = cast(
+        asyncio.subprocess.Process, _FakeProcWithStderr(_FakeStderrStream([b"line\n"] * n))
+    )
     asyncio.run(client._read_stderr())
 
     child_logs = [1 for t, _ in events if t == "acp_child_log"]
@@ -257,7 +329,7 @@ def test_transport_lost_wakes_in_flight_prompt() -> None:
 
         conn = MagicMock()
 
-        async def _hang(*_args, **_kwargs):
+        async def _hang(*_args: object, **_kwargs: object) -> None:
             await asyncio.Event().wait()  # never resolves
 
         conn.prompt = _hang
@@ -289,7 +361,7 @@ def test_host_child_exit_wakes_prompt_with_specific_error() -> None:
 
         conn = MagicMock()
 
-        async def _hang(*_args, **_kwargs):
+        async def _hang(*_args: object, **_kwargs: object) -> None:
             await asyncio.Event().wait()
 
         conn.prompt = _hang
@@ -326,11 +398,13 @@ def test_host_child_exit_latches_before_host_mode_initializes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_start_streams_preserves_latched_child_exit() -> None:
+async def test_start_streams_preserves_latched_child_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Host-mode initialization cannot resurrect a child already reported dead."""
     client, _events = _client_with_recorder()
     client.mark_host_child_exited(9)
-    client._init_connection = AsyncMock()
+    monkeypatch.setattr(client, "_init_connection", AsyncMock())
 
     async def _close() -> None:
         return None
@@ -357,7 +431,7 @@ def test_transport_lost_does_not_disturb_a_completing_prompt() -> None:
 
         conn = MagicMock()
 
-        async def _ok(*_args, **_kwargs):
+        async def _ok(*_args: object, **_kwargs: object) -> MagicMock:
             result = MagicMock()
             result.stop_reason = "end_turn"
             return result
@@ -538,6 +612,7 @@ def test_build_mcp_servers_http_and_sse() -> None:
 
 def test_build_mcp_servers_stdio_minimal_defaults() -> None:
     servers = build_mcp_servers([{"name": "m", "command": "/bin/echo"}])
+    assert isinstance(servers[0], McpServerStdio)
     assert servers[0].args == []
     assert servers[0].env == []
 
@@ -556,7 +631,9 @@ def test_build_mcp_servers_rejects_bad_specs() -> None:
 # -- ask_user elicitation ---------------------------------------------------
 
 
-def _form_session_mode(tool_call_id: str, schema: dict):
+def _form_session_mode(
+    tool_call_id: str, schema: dict[str, Any],
+) -> ElicitationFormSessionMode:
     from acp.schema import ElicitationFormSessionMode, ElicitationSchema
 
     return ElicitationFormSessionMode(
@@ -564,6 +641,41 @@ def _form_session_mode(tool_call_id: str, schema: dict):
         tool_call_id=tool_call_id,
         requested_schema=ElicitationSchema.model_validate(schema),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("content", "invalid"), [
+    ({"text": "1", "integer": 1, "number": 1.5, "boolean": False, "choices": ["1", "two"]}, False),
+    ({"answer": {"nested": "value"}}, True),
+    ({"answer": None}, True),
+    ({"answer": [1, 2]}, True),
+])
+async def test_sdk_compatibility_elicitation_value_boundary(
+    content: dict[str, Any], invalid: bool,
+) -> None:
+    client, _ = _client_with_recorder()
+    client._acp_session_id = "acp-1"
+    mode = _form_session_mode("tc-compat", {"type": "object", "properties": {}})
+    task = asyncio.create_task(client._handle_elicitation("Synthetic question", mode))
+    try:
+        await asyncio.sleep(0)
+        assert not task.done() and client.has_pending_elicitation("tc-compat")
+        restricted = Version(version("agent-client-protocol")) >= Version("1")
+        if restricted and invalid:
+            with pytest.raises(ValidationError):
+                client.resolve_elicitation("tc-compat", content)
+            assert not task.done() and client.has_pending_elicitation("tc-compat")
+            content = {"answer": "explicit replacement"}
+        assert client.resolve_elicitation("tc-compat", content)
+        result = await asyncio.wait_for(task, 1)
+        assert result.content == content
+        assert all(type(result.content[key]) is type(value) for key, value in content.items())
+        assert not client.has_pending_elicitation("tc-compat")
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 def test_ask_user_elicitation_emits_request_and_parks() -> None:
@@ -726,7 +838,7 @@ def test_shutdown_cancels_pending_elicitations() -> None:
     asyncio.run(scenario())
 
 
-def _agent_message(text: str):
+def _agent_message(text: str) -> AgentMessageChunk:
     from acp.schema import AgentMessageChunk
 
     return AgentMessageChunk(
@@ -806,12 +918,12 @@ _MODEL_ENV = (
 )
 
 
-def _clear_model_env(monkeypatch) -> None:
+def _clear_model_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _MODEL_ENV:
         monkeypatch.delenv(name, raising=False)
 
 
-def _model_config_options() -> list[dict]:
+def _model_config_options() -> list[dict[str, Any]]:
     """A copilot-shaped session/new configOptions payload (dict form)."""
     return [
         {
@@ -835,13 +947,29 @@ def _model_config_options() -> list[dict]:
 
 def _apply_client() -> AcpClient:
     client = AcpClient()
-    client._connection = MagicMock()
-    client._connection.set_config_option = AsyncMock()
+    connection = MagicMock()
+    connection.set_config_option = AsyncMock()
+    client._connection = connection
     client._acp_session_id = "sess-1"
     return client
 
 
-def test_resolve_model_config_env_overrides_settings(monkeypatch) -> None:
+def _mock_connection(client: AcpClient) -> MagicMock:
+    assert isinstance(client._connection, MagicMock)
+    return client._connection
+
+
+_T = TypeVar("_T")
+
+
+def _run(awaitable: Awaitable[_T]) -> _T:
+    async def scenario() -> _T:
+        return await awaitable
+
+    return asyncio.run(scenario())
+
+
+def test_resolve_model_config_env_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_model_env(monkeypatch)
     monkeypatch.setattr(
         "agent_bridge.acp_client._host_copilot_model_settings",
@@ -853,7 +981,7 @@ def test_resolve_model_config_env_overrides_settings(monkeypatch) -> None:
     assert cfg == {"model": "claude-opus-4.8", "reasoning_effort": "max"}
 
 
-def test_resolve_model_config_falls_back_to_settings(monkeypatch) -> None:
+def test_resolve_model_config_falls_back_to_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_model_env(monkeypatch)
     monkeypatch.setattr(
         "agent_bridge.acp_client._host_copilot_model_settings",
@@ -864,7 +992,7 @@ def test_resolve_model_config_falls_back_to_settings(monkeypatch) -> None:
     }
 
 
-def test_resolve_model_config_opt_out(monkeypatch) -> None:
+def test_resolve_model_config_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_model_env(monkeypatch)
     monkeypatch.setattr(
         "agent_bridge.acp_client._host_copilot_model_settings",
@@ -874,23 +1002,599 @@ def test_resolve_model_config_opt_out(monkeypatch) -> None:
     assert resolve_acp_model_config() == {}
 
 
-def test_apply_model_config_sets_model_and_effort(monkeypatch) -> None:
+def test_resolve_model_config_reads_config_files_in_precedence_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _clear_model_env(monkeypatch)
+    cfg_dir = tmp_path / "bridge-cfg"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+
+    # 1. Machine-local acp-defaults.json overrides host ~/.copilot/settings.json.
+    (cfg_dir / "acp-defaults.json").write_text(
+        json.dumps({"model": "dropin-model", "reasoning_effort": "medium"}),
+        encoding="utf-8",
+    )
+    assert resolve_acp_model_config() == {
+        "model": "dropin-model", "reasoning_effort": "medium",
+    }
+
+    # 2. Machine-local config.yaml#acp_defaults overrides acp-defaults.json per field.
+    (cfg_dir / "config.yaml").write_text(
+        "acp_defaults:\n  model: service-model\n",
+        encoding="utf-8",
+    )
+    assert resolve_acp_model_config() == {
+        "model": "service-model", "reasoning_effort": "medium",
+    }
+
+    # 3. In-repo .copilot-extensions/agent-bridge/config.yaml#acp_defaults wins over machine-local.
+    repo = tmp_path / "sample-repo"
+    (repo / ".git").mkdir(parents=True)
+    repo_cfg = repo / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text(
+        "acp_defaults:\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+    assert resolve_acp_model_config(repo_root=repo) == {
+        "model": "service-model", "reasoning_effort": "high",
+    }
+
+    # 4. Explicit env override still takes precedence when set.
+    monkeypatch.setenv("AGENT_BRIDGE_ACP_MODEL", "env-model")
+    assert resolve_acp_model_config(repo_root=repo) == {
+        "model": "env-model", "reasoning_effort": "high",
+    }
+
+
+def test_resolve_model_config_elevated_inherits_primary_acp_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _clear_model_env(monkeypatch)
+    primary = tmp_path / "bridge-primary"
+    elevated = primary / "elevated"
+    elevated.mkdir(parents=True)
+    (primary / "acp-defaults.json").write_text(
+        json.dumps({"model": "primary-model", "reasoning_effort": "high"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(elevated))
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    assert resolve_acp_model_config() == {
+        "model": "primary-model", "reasoning_effort": "high",
+    }
+
+
+def test_apply_model_config_uses_repo_root_acp_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "gpt-5.4", "reasoning_effort": "low"},
+    )
+    repo = tmp_path / "repo-with-defaults"
+    (repo / ".git").mkdir(parents=True)
+    repo_cfg = repo / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text(
+        "acp_defaults:\n  model: claude-opus-4.8\n  reasoning_effort: max\n",
+        encoding="utf-8",
+    )
+    client = AcpClient(repo_root=repo)
+    connection = MagicMock()
+    connection.set_config_option = AsyncMock()
+    client._connection = connection
+    client._acp_session_id = "sess-1"
+    _run(client._apply_model_config(_model_config_options()))
+    calls = {
+        c.kwargs["config_id"]: c.kwargs["value"]
+        for c in _mock_connection(client).set_config_option.call_args_list
+    }
+    assert calls == {"model": "claude-opus-4.8", "reasoning_effort": "max"}
+
+
+def test_apply_model_config_keeps_event_loop_responsive_during_slow_defaults_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    _clear_model_env(monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_resolve(*, repo_root: Any = None) -> dict[str, str]:
+        started.set()
+        release.wait(timeout=5.0)
+        return {"model": "claude-opus-4.8", "reasoning_effort": "max"}
+
+    monkeypatch.setattr("agent_bridge.acp_client.resolve_acp_model_config", slow_resolve)
+    repo = tmp_path / "slow-repo"
+    (repo / ".git").mkdir(parents=True)
+
+    async def scenario() -> dict[str, str]:
+        from agent_bridge.acp_defaults import prepare_caller_acp_options
+
+        ticks = 0
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            for _ in range(3):
+                ticks += 1
+                await asyncio.sleep(0.01)
+            release.set()
+
+        ticker_task = asyncio.create_task(ticker())
+        opts = await prepare_caller_acp_options({"preference_source": "caller-settings"}, repo)
+        await ticker_task
+        assert ticks == 3
+        assert opts["repo_root"] == repo
+        assert opts["caller_preferences"] == {
+            "model": "claude-opus-4.8", "reasoning_effort": "max",
+        }
+        client = AcpClient(**opts)
+        connection = MagicMock()
+        connection.set_config_option = AsyncMock()
+        client._connection = connection
+        client._acp_session_id = "sess-1"
+        monkeypatch.setattr(
+            "agent_bridge.acp_client.resolve_acp_model_config",
+            lambda **_kw: (_ for _ in ()).throw(AssertionError("should reuse pre-resolved defaults")),
+        )
+        await client._apply_model_config(_model_config_options())
+        return {
+            c.kwargs["config_id"]: c.kwargs["value"]
+            for c in connection.set_config_option.call_args_list
+        }
+
+    assert _run(scenario()) == {"model": "claude-opus-4.8", "reasoning_effort": "max"}
+
+
+def test_remote_repo_hint_uses_controller_checkout_not_remote_cwd_or_affinity_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.acp_defaults import prepare_caller_acp_options, resolve_local_repo_hint
+    from agent_bridge.transport import SpawnTarget
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    unrelated = tmp_path / "unrelated-host-repo"
+    (unrelated / ".git").mkdir(parents=True)
+    unrelated_cfg = unrelated / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    unrelated_cfg.parent.mkdir(parents=True)
+    unrelated_cfg.write_text("acp_defaults:\n  model: wrong-unrelated-model\n", encoding="utf-8")
+
+    controller = tmp_path / "controller-repo"
+    (controller / ".git").mkdir(parents=True)
+    ctrl_cfg = controller / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    ctrl_cfg.parent.mkdir(parents=True)
+    ctrl_cfg.write_text(
+        "acp_defaults:\n  model: controller-model\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+
+    target = SpawnTarget(
+        type="ssh", cwd=str(unrelated), caller_worktree="affinity-worktree-id",
+    )
+
+    async def fake_resolve_controller(
+        _target: Any, *, caller_session_id: str | None = None, affinity_id: str | None = None,
+    ) -> str:
+        return str(controller)
+
+    monkeypatch.setattr("agent_bridge.venue_plugins.resolve_controller_cwd", fake_resolve_controller)
+
+    async def scenario() -> None:
+        hint_explicit = await resolve_local_repo_hint(
+            target, local_cwd=str(unrelated), controller_cwd=str(controller), remote=True,
+        )
+        assert hint_explicit == str(controller)
+
+        hint_resolved = await resolve_local_repo_hint(
+            target, local_cwd=str(unrelated), controller_cwd=None, remote=True,
+        )
+        assert hint_resolved == str(controller)
+        opts = await prepare_caller_acp_options({"preference_source": "caller-settings"}, hint_resolved)
+        assert opts["repo_root"] == controller
+        assert opts["caller_preferences"] == {
+            "model": "controller-model", "reasoning_effort": "high",
+        }
+
+    _run(scenario())
+
+
+def test_core_v2_acp_driver_passes_repo_root_and_caller_preferences(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.acp_driver import (
+        AcpDriverConfig,
+        AcpSessionDriver,
+        _default_acp_client_factory,
+    )
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    repo = tmp_path / "v2-repo"
+    (repo / ".git").mkdir(parents=True)
+    repo_cfg = repo / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    repo_cfg.parent.mkdir(parents=True)
+    repo_cfg.write_text(
+        "acp_defaults:\n  model: v2-repo-model\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+
+    captured: list[AcpClient] = []
+
+    def tracking_factory(**kwargs: Any) -> AcpClient:
+        created = cast(AcpClient, _default_acp_client_factory(**kwargs))
+        created.start_streams = AsyncMock()  # type: ignore[method-assign]
+        created.new_session = AsyncMock(return_value="acp-v2-1")  # type: ignore[method-assign]
+        captured.append(created)
+        return created
+
+    connected = SimpleNamespace(
+        attachment=SimpleNamespace(client=SimpleNamespace(), hello=SimpleNamespace(child_pid=42)),
+    )
+    fake_streams = SimpleNamespace(
+        reader=object(), writer=object(), aclose=AsyncMock(),
+        on_transport_lost=None, on_child_exit=None,
+    )
+    driver = AcpSessionDriver(
+        cast(Any, connected),
+        AcpDriverConfig(cwd=str(repo)),
+        acp_client_factory=tracking_factory,
+        streams_opener=AsyncMock(return_value=fake_streams),
+    )
+
+    assert _run(driver.connect()) == "acp-v2-1"
+    assert len(captured) == 1
+    assert captured[0]._repo_root == repo
+    assert captured[0]._resolve_caller_preferences() == {
+        "model": "v2-repo-model", "reasoning_effort": "high",
+    }
+
+
+def test_core_v2_remote_venue_driver_resolves_controller_checkout_and_retains_remote_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.acp_driver import (
+        AcpDriverConfig,
+        AcpSessionDriver,
+        _default_acp_client_factory,
+    )
+    from agent_bridge.transport import SpawnTarget
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    unrelated_local = tmp_path / "same-path-as-remote"
+    (unrelated_local / ".git").mkdir(parents=True)
+    bad_cfg = unrelated_local / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    bad_cfg.parent.mkdir(parents=True)
+    bad_cfg.write_text("acp_defaults:\n  model: wrong-local-model\n", encoding="utf-8")
+
+    controller = tmp_path / "controller-checkout"
+    (controller / ".git").mkdir(parents=True)
+    ctrl_cfg = controller / ".copilot-extensions" / "agent-bridge" / "config.yaml"
+    ctrl_cfg.parent.mkdir(parents=True)
+    ctrl_cfg.write_text(
+        "acp_defaults:\n  model: remote-ctrl-model\n  reasoning_effort: high\n",
+        encoding="utf-8",
+    )
+
+    seen_caller_sids: list[str | None] = []
+
+    async def fake_resolve_controller(
+        _target: Any, *, caller_session_id: str | None = None, affinity_id: str | None = None,
+    ) -> str:
+        seen_caller_sids.append(caller_session_id)
+        if caller_session_id != "caller-sess-qualified":
+            raise ValueError("missing caller_session_id for session-qualified owner")
+        return str(controller)
+
+    monkeypatch.setattr("agent_bridge.venue_plugins.resolve_controller_cwd", fake_resolve_controller)
+
+    captured: list[AcpClient] = []
+    seen_rpc_cwds: list[str] = []
+
+    def tracking_factory(**kwargs: Any) -> AcpClient:
+        created = cast(AcpClient, _default_acp_client_factory(**kwargs))
+        created.start_streams = AsyncMock()  # type: ignore[method-assign]
+
+        async def _new_session(*, cwd: str, mcp_servers: Any = None) -> str:
+            seen_rpc_cwds.append(cwd)
+            return "acp-v2-remote"
+
+        setattr(created, "new_session", _new_session)
+        captured.append(created)
+        return created
+
+    connected = SimpleNamespace(
+        attachment=SimpleNamespace(client=SimpleNamespace(), hello=SimpleNamespace(child_pid=99)),
+    )
+    fake_streams = SimpleNamespace(
+        reader=object(), writer=object(), aclose=AsyncMock(),
+        on_transport_lost=None, on_child_exit=None,
+    )
+    ssh_target = SpawnTarget(type="ssh", host="remote-box", cwd=str(unrelated_local))
+    driver = AcpSessionDriver(
+        cast(Any, connected),
+        AcpDriverConfig(
+            cwd=str(unrelated_local),
+            remote_venue=True,
+            acp_defaults_target=ssh_target,
+            caller_session_id="caller-sess-qualified",
+        ),
+        acp_client_factory=tracking_factory,
+        streams_opener=AsyncMock(return_value=fake_streams),
+    )
+
+    assert _run(driver.connect()) == "acp-v2-remote"
+    assert seen_caller_sids == ["caller-sess-qualified"]
+    assert seen_rpc_cwds == [str(unrelated_local)]
+    assert len(captured) == 1
+    assert captured[0]._repo_root == controller
+    assert captured[0]._resolve_caller_preferences() == {
+        "model": "remote-ctrl-model", "reasoning_effort": "high",
+    }
+
+
+def test_invalid_acp_defaults_fail_closed_in_preparation_and_application(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.acp_defaults import AcpDefaultsConfigError, prepare_caller_acp_options
+
+    _clear_model_env(monkeypatch)
+    cfg_dir = tmp_path / "bad-bridge-cfg"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setattr(
+        "agent_bridge.acp_client._host_copilot_model_settings",
+        lambda: {"model": "host-model", "reasoning_effort": "low"},
+    )
+    (cfg_dir / "config.yaml").write_text("acp_defaults:\n  model: '   '\n", encoding="utf-8")
+
+    with pytest.raises(AcpDefaultsConfigError):
+        _run(prepare_caller_acp_options({"preference_source": "caller-settings"}, None))
+
+    client = AcpClient()
+    connection = MagicMock()
+    connection.set_config_option = AsyncMock()
+    client._connection = connection
+    client._acp_session_id = "sess-bad-cfg"
+    with pytest.raises(AcpDefaultsConfigError):
+        _run(client._apply_model_config(_model_config_options()))
+
+
+def test_hosted_local_command_uses_local_session_cwd_and_remote_recovery_forwards_caller_session_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.acp_defaults import resolve_local_repo_hint
+    from agent_bridge.transport import SpawnTarget
+
+    local_repo = tmp_path / "hosted-cmd-repo"
+    (local_repo / ".git").mkdir(parents=True)
+    controller_repo = tmp_path / "recovery-controller"
+    (controller_repo / ".git").mkdir(parents=True)
+
+    seen_calls: list[str | None] = []
+
+    async def fake_resolve_controller(
+        _target: Any, *, caller_session_id: str | None = None, affinity_id: str | None = None,
+    ) -> str:
+        seen_calls.append(caller_session_id)
+        if caller_session_id != "recorded-caller-sid":
+            raise ValueError("session-qualified owner requires recorded caller_session_id")
+        return str(controller_repo)
+
+    monkeypatch.setattr("agent_bridge.venue_plugins.resolve_controller_cwd", fake_resolve_controller)
+
+    async def scenario() -> None:
+        # Same-machine hosted command agent (remote=False) keeps local session cwd
+        # without requiring controller context.
+        cmd_target = SpawnTarget(type="command", cwd=str(local_repo))
+        hosted_hint = await resolve_local_repo_hint(
+            cmd_target, local_cwd=str(local_repo), controller_cwd=None, remote=False,
+        )
+        assert hosted_hint == str(local_repo)
+        assert seen_calls == []
+
+        # Remote recovery without controller_cwd forwards caller_session_id so
+        # session-qualified caller_owner_ref resolves cleanly.
+        remote_target = SpawnTarget(type="command", cwd="/workspaces/remote")
+        recovery_hint = await resolve_local_repo_hint(
+            remote_target,
+            local_cwd="/workspaces/remote",
+            controller_cwd=None,
+            caller_session_id="recorded-caller-sid",
+            remote=True,
+        )
+        assert recovery_hint == str(controller_repo)
+        assert seen_calls == ["recorded-caller-sid"]
+
+    _run(scenario())
+
+
+def test_driver_acp_meta_classifies_boundaries_binds_caller_and_facade_builds_config(
+    tmp_path: Path,
+) -> None:
+    from agent_bridge.acp_defaults import driver_acp_meta
+    from agent_bridge.core_v2.facade import CoreV2SessionFacade
+    from agent_bridge.core_v2.session_view import SessionRegistryStore, serialize_spawn_target
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.transport import SpawnTarget
+
+    local_cmd = SpawnTarget(type="command", cwd=str(tmp_path), spawn_command=["echo", "hi"])
+    local_meta = driver_acp_meta({"target": serialize_spawn_target(local_cmd)}, str(tmp_path))
+    assert local_meta["remote_venue"] is False
+    assert local_meta["acp_defaults_target"].cwd == str(tmp_path)
+
+    ssh_target = SpawnTarget(type="ssh", host="remote-host", cwd="/workspaces/app")
+    remote_meta = driver_acp_meta(
+        {
+            "target": serialize_spawn_target(ssh_target),
+            "caller_id": "caller-1",
+            "caller_owner_ref": "box/repo/wt#sess-9",
+            "caller_session_id": "sess-9",
+        },
+        "/workspaces/app",
+    )
+    assert remote_meta["remote_venue"] is True
+    assert remote_meta["caller_session_id"] == "sess-9"
+    bound = remote_meta["acp_defaults_target"]
+    assert bound.venue is not None
+    assert bound.caller_worktree is None or isinstance(bound.caller_worktree, str)
+
+    # Facade _acp_driver_config_for round-trips a serialized target cleanly.
+    registry = SessionRegistryStore(tmp_path / "reg.db")
+    registry.upsert(
+        session_id="v2-meta-1",
+        venue_id="local:v2-meta-1",
+        secret_hex="a" * 64,
+        cwd=str(tmp_path),
+        state=SessionState.IDLE,
+        metadata={"target": serialize_spawn_target(local_cmd), "caller_session_id": "sess-1"},
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=SimpleNamespace(_db=None),
+        engine=cast(Any, SimpleNamespace(get_actor=lambda _sid: None)),
+        registry=registry,
+        transport_factory=cast(Any, lambda _sid, _m: SimpleNamespace()),
+        enabled=True,
+    )
+    cfg = facade._acp_driver_config_for("v2-meta-1")
+    assert cfg.remote_venue is False
+    assert cfg.caller_session_id == "sess-1"
+    assert cfg.acp_defaults_target is not None
+
+
+def test_core_v2_driver_adopt_skips_defaults_discovery_even_when_config_invalid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.acp_driver import (
+        AcpDriverConfig,
+        AcpSessionDriver,
+        _default_acp_client_factory,
+    )
+
+    _clear_model_env(monkeypatch)
+    cfg_dir = tmp_path / "bad-cfg-adopt"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(cfg_dir))
+    (cfg_dir / "config.yaml").write_text("acp_defaults:\n  model: '   '\n", encoding="utf-8")
+
+    def tracking_factory(**kwargs: Any) -> AcpClient:
+        created = cast(AcpClient, _default_acp_client_factory(**kwargs))
+        created.start_streams = AsyncMock()  # type: ignore[method-assign]
+        created.adopt_session = MagicMock()  # type: ignore[method-assign]
+        return created
+
+    connected = SimpleNamespace(
+        attachment=SimpleNamespace(client=SimpleNamespace(), hello=SimpleNamespace(child_pid=77)),
+    )
+    fake_streams = SimpleNamespace(
+        reader=object(), writer=object(), aclose=AsyncMock(),
+        on_transport_lost=None, on_child_exit=None,
+    )
+    driver = AcpSessionDriver(
+        cast(Any, connected),
+        AcpDriverConfig(cwd=str(tmp_path), acp_session_id="existing-acp-1"),
+        acp_client_factory=tracking_factory,
+        streams_opener=AsyncMock(return_value=fake_streams),
+    )
+    assert _run(driver.connect(adopt=True)) == "existing-acp-1"
+
+
+def test_plain_ssh_launch_with_raw_caller_worktree_affinity_id_does_not_fail() -> None:
+    from agent_bridge.acp_defaults import resolve_local_repo_hint
+    from agent_bridge.transport import SpawnTarget
+
+    # Plain SSH target without static plugin preparation: start_session copies
+    # caller_id into caller_worktree without controller-origin metadata. Using
+    # the REAL resolve_controller_cwd with affinity_id must return None cleanly
+    # rather than raising "Venue controller context could not be verified".
+    target = SpawnTarget(
+        type="ssh", host="remote-box", cwd="/remote/ws", caller_worktree="wt-affinity-123",
+    )
+    hint = _run(
+        resolve_local_repo_hint(
+            target,
+            local_cwd="/remote/ws",
+            caller_session_id=None,
+            affinity_id="wt-affinity-123",
+            remote=True,
+        )
+    )
+    assert hint is None
+
+
+def test_driver_acp_meta_preserves_legacy_affinity_and_retains_explicit_validation() -> None:
+    from agent_bridge.acp_defaults import driver_acp_meta, prepare_driver_acp_options
+    from agent_bridge.core_v2.acp_driver import AcpDriverConfig, _default_acp_client_factory
+    from agent_bridge.core_v2.session_view import serialize_spawn_target
+    from agent_bridge.transport import SpawnTarget
+
+    # 1. Legacy affinity shape: persisted plain-SSH target where caller_worktree
+    # equals opaque caller_id with no owner or controller-origin metadata.
+    legacy_ssh = SpawnTarget(
+        type="ssh", host="remote-box", cwd="/remote/ws", caller_worktree="opaque-caller-wt",
+    )
+    legacy_meta = driver_acp_meta(
+        {"target": serialize_spawn_target(legacy_ssh), "caller_id": "opaque-caller-wt"},
+        "/remote/ws",
+    )
+    legacy_cfg = AcpDriverConfig(cwd="/remote/ws", **legacy_meta)
+    opts = _run(prepare_driver_acp_options(legacy_cfg, _default_acp_client_factory))
+    assert "repo_root" not in opts
+
+    # 2. Explicit invalid caller_worktree (distinct from caller_id) still fails validation.
+    explicit_bad = SpawnTarget(
+        type="ssh", host="remote-box", cwd="/remote/ws", caller_worktree="not-a-valid-dir",
+    )
+    bad_meta = driver_acp_meta(
+        {"target": serialize_spawn_target(explicit_bad), "caller_id": "other-caller"},
+        "/remote/ws",
+    )
+    bad_cfg = AcpDriverConfig(cwd="/remote/ws", **bad_meta)
+    with pytest.raises(RuntimeError, match="Venue controller context could not be verified"):
+        _run(prepare_driver_acp_options(bad_cfg, _default_acp_client_factory))
+
+
+def test_apply_model_config_sets_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "claude-opus-4.8", "reasoning_effort": "max"},
     )
     client = _apply_client()
-    asyncio.run(client._apply_model_config(_model_config_options()))
+    _run(client._apply_model_config(_model_config_options()))
     calls = {
         c.kwargs["config_id"]: c.kwargs["value"]
-        for c in client._connection.set_config_option.call_args_list
+        for c in _mock_connection(client).set_config_option.call_args_list
     }
     assert calls == {"model": "claude-opus-4.8", "reasoning_effort": "max"}
-    for c in client._connection.set_config_option.call_args_list:
+    for c in _mock_connection(client).set_config_option.call_args_list:
         assert c.kwargs["session_id"] == "sess-1"
 
 
-def test_apply_model_config_per_session_override_wins(monkeypatch) -> None:
+def test_apply_model_config_per_session_override_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     # The daemon's ambient resolution points one way; an explicit per-session
     # override (agent-bridge create --model/--effort) must win over it.
     monkeypatch.setattr(
@@ -898,56 +1602,58 @@ def test_apply_model_config_per_session_override_wins(monkeypatch) -> None:
         lambda: {"model": "gpt-5.6-sol", "reasoning_effort": "high"},
     )
     client = AcpClient(model_override="claude-opus-4.8", effort_override="max")
-    client._connection = MagicMock()
-    client._connection.set_config_option = AsyncMock()
+    connection = MagicMock()
+    connection.set_config_option = AsyncMock()
+    client._connection = connection
     client._acp_session_id = "sess-1"
-    asyncio.run(client._apply_model_config(_model_config_options()))
+    _run(client._apply_model_config(_model_config_options()))
     calls = {
         c.kwargs["config_id"]: c.kwargs["value"]
-        for c in client._connection.set_config_option.call_args_list
+        for c in _mock_connection(client).set_config_option.call_args_list
     }
     assert calls == {"model": "claude-opus-4.8", "reasoning_effort": "max"}
 
 
-def test_apply_model_config_override_applies_without_ambient(monkeypatch) -> None:
+def test_apply_model_config_override_applies_without_ambient(monkeypatch: pytest.MonkeyPatch) -> None:
     # Even when the ambient env/host-settings resolution is empty, an explicit
     # per-session model override still applies.
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config", lambda: {},
     )
     client = AcpClient(model_override="claude-opus-4.8")
-    client._connection = MagicMock()
-    client._connection.set_config_option = AsyncMock()
+    connection = MagicMock()
+    connection.set_config_option = AsyncMock()
+    client._connection = connection
     client._acp_session_id = "sess-1"
-    asyncio.run(client._apply_model_config(_model_config_options()))
+    _run(client._apply_model_config(_model_config_options()))
     calls = {
         c.kwargs["config_id"]: c.kwargs["value"]
-        for c in client._connection.set_config_option.call_args_list
+        for c in _mock_connection(client).set_config_option.call_args_list
     }
     assert calls == {"model": "claude-opus-4.8"}
 
 
-def test_apply_model_config_skips_when_already_current(monkeypatch) -> None:
+def test_apply_model_config_skips_when_already_current(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "gpt-5.6-sol", "reasoning_effort": "high"},
     )
     client = _apply_client()
-    asyncio.run(client._apply_model_config(_model_config_options()))
-    client._connection.set_config_option.assert_not_awaited()
+    _run(client._apply_model_config(_model_config_options()))
+    _mock_connection(client).set_config_option.assert_not_awaited()
 
 
-def test_apply_model_config_skips_unoffered_value(monkeypatch) -> None:
+def test_apply_model_config_skips_unoffered_value(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "gpt-9-imaginary"},
     )
     client = _apply_client()
-    asyncio.run(client._apply_model_config(_model_config_options()))
-    client._connection.set_config_option.assert_not_awaited()
+    _run(client._apply_model_config(_model_config_options()))
+    _mock_connection(client).set_config_option.assert_not_awaited()
 
 
-def test_apply_model_config_skips_unadvertised_option(monkeypatch) -> None:
+def test_apply_model_config_skips_unadvertised_option(monkeypatch: pytest.MonkeyPatch) -> None:
     # Agent advertises only 'model'; effort resolves but is not offered.
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
@@ -955,49 +1661,66 @@ def test_apply_model_config_skips_unadvertised_option(monkeypatch) -> None:
     )
     client = _apply_client()
     only_model = [_model_config_options()[0]]
-    asyncio.run(client._apply_model_config(only_model))
-    calls = [c.kwargs["config_id"] for c in client._connection.set_config_option.call_args_list]
+    _run(client._apply_model_config(only_model))
+    calls = [c.kwargs["config_id"] for c in _mock_connection(client).set_config_option.call_args_list]
     assert calls == ["model"]
 
 
-def test_apply_model_config_noop_when_nothing_resolved(monkeypatch) -> None:
+def test_apply_model_config_noop_when_nothing_resolved(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config", lambda: {},
     )
     client = _apply_client()
-    asyncio.run(client._apply_model_config(_model_config_options()))
-    client._connection.set_config_option.assert_not_awaited()
+    _run(client._apply_model_config(_model_config_options()))
+    _mock_connection(client).set_config_option.assert_not_awaited()
 
 
-def test_apply_model_config_degrade_safe_on_rpc_error(monkeypatch) -> None:
+def test_apply_model_config_degrade_safe_on_rpc_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "claude-opus-4.8"},
     )
     client = _apply_client()
-    client._connection.set_config_option = AsyncMock(side_effect=RuntimeError("boom"))
+    _mock_connection(client).set_config_option = AsyncMock(side_effect=RuntimeError("boom"))
     # Must not raise -- a failed model set never breaks the session.
-    asyncio.run(client._apply_model_config(_model_config_options()))
+    _run(client._apply_model_config(_model_config_options()))
 
 
-def _capture_client(events: list[tuple[str, dict]]) -> AcpClient:
+def _capture_client(events: list[tuple[str, dict[str, Any]]]) -> AcpClient:
     client = AcpClient(on_event=lambda et, d: events.append((et, d)))
-    client._connection = MagicMock()
-    client._connection.set_config_option = AsyncMock()
+    connection = MagicMock()
+    options = _model_config_options()
+
+    def configure(
+        *, config_id: str, session_id: str, value: str,
+    ) -> SetSessionConfigOptionResponse:
+        for option in options:
+            if option["id"] == config_id:
+                option["currentValue"] = value
+        return SetSessionConfigOptionResponse.model_validate({"configOptions": [
+            {**option, "name": option["id"], "options": [
+                {**choice, "name": choice["value"]} for choice in option["options"]
+            ]} for option in options
+        ]})
+
+    connection.set_config_option = AsyncMock(side_effect=configure)
+    client._connection = connection
     client._acp_session_id = "sess-1"
     return client
 
 
-def test_apply_model_config_emits_applied_model_for_verification(monkeypatch) -> None:
+def test_apply_model_config_emits_applied_model_for_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # The applied model must be surfaced (routed to usage_model -> status) so the
     # dispatched agent's model is VERIFIABLE, not set-and-hope (#790/#1274).
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "claude-opus-4.8", "reasoning_effort": "max"},
     )
-    events: list[tuple[str, dict]] = []
+    events: list[tuple[str, dict[str, Any]]] = []
     client = _capture_client(events)
-    asyncio.run(client._apply_model_config(_model_config_options()))
+    _run(client._apply_model_config(_model_config_options()))
     kinds = [e[0] for e in events]
     assert "usage_update" in kinds
     usage = next(d for et, d in events if et == "usage_update")
@@ -1007,31 +1730,141 @@ def test_apply_model_config_emits_applied_model_for_verification(monkeypatch) ->
     assert "model_fallback" not in kinds
 
 
-def test_apply_model_config_already_current_still_records(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("config_id", "requested", "actual"),
+    [("model", "claude-opus-4.8", "gpt-5.6-sol"),
+     ("reasoning_effort", "max", "high")],
+)
+def test_apply_model_config_does_not_claim_unchanged_readback(
+    monkeypatch: pytest.MonkeyPatch, config_id: str, requested: str, actual: str,
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.acp_client.resolve_acp_model_config",
+        lambda: {config_id: requested},
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    client = _capture_client(events)
+    _mock_connection(client).set_config_option = AsyncMock(
+        return_value=SimpleNamespace(config_options=_model_config_options()),
+    )
+    _run(client._apply_model_config(_model_config_options()))
+    assert not any(kind in {"usage_update", "model_applied"} for kind, _ in events)
+    fallback = next(data for kind, data in events if kind == "model_fallback")
+    assert fallback["fallbacks"] == [{
+        "config": config_id, "requested": requested,
+        "reason": "not-confirmed", "actual": actual,
+    }]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [None, {}, {"configOptions": None}, {"configOptions": "unavailable"}],
+)
+def test_apply_model_config_requires_readback_before_claiming_success(
+    monkeypatch: pytest.MonkeyPatch, response: Any,
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.acp_client.resolve_acp_model_config",
+        lambda: {"model": "claude-opus-4.8"},
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    client = _capture_client(events)
+    _mock_connection(client).set_config_option = AsyncMock(return_value=response)
+    _run(client._apply_model_config(_model_config_options()))
+    assert not any(kind in {"usage_update", "model_applied"} for kind, _ in events)
+    fallback = next(data for kind, data in events if kind == "model_fallback")
+    assert fallback["fallbacks"] == [{
+        "config": "model", "requested": "claude-opus-4.8",
+        "reason": "readback-unavailable",
+    }]
+
+
+def test_apply_model_config_rechecks_model_after_effort_readback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.acp_client.resolve_acp_model_config",
+        lambda: {"model": "claude-opus-4.8", "reasoning_effort": "max"},
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    client = _capture_client(events)
+    selected = _model_config_options()
+    selected[0]["currentValue"] = "claude-opus-4.8"
+    reverted = _model_config_options()
+    reverted[1]["currentValue"] = "max"
+    _mock_connection(client).set_config_option = AsyncMock(side_effect=[
+        {"configOptions": selected}, {"configOptions": reverted},
+    ])
+    _run(client._apply_model_config(_model_config_options()))
+    assert not any(kind == "usage_update" for kind, _ in events)
+    assert next(data for kind, data in events if kind == "model_applied") == {
+        "reasoning_effort": "max",
+    }
+    fallback = next(data for kind, data in events if kind == "model_fallback")
+    assert fallback["fallbacks"] == [{
+        "config": "model", "requested": "claude-opus-4.8",
+        "reason": "not-confirmed", "actual": "gpt-5.6-sol",
+    }]
+
+
+@pytest.mark.parametrize("policy", ["caller-settings", "target-settings"])
+@pytest.mark.parametrize("response", [None, RuntimeError("unverified mutation")])
+def test_apply_model_config_invalidates_claims_after_unverified_mutation(
+    monkeypatch: pytest.MonkeyPatch, policy: str, response: Any,
+) -> None:
+    desired = {"model": "claude-opus-4.8", "reasoning_effort": "max"}
+    monkeypatch.setattr(
+        "agent_bridge.acp_client.resolve_acp_model_config", lambda: desired,
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    client = _capture_client(events)
+    client.preference_source = policy
+    client.target_preferences = {"status": "resolved", "values": desired}
+    selected = _model_config_options()
+    selected[0]["currentValue"] = desired["model"]
+    _mock_connection(client).set_config_option = AsyncMock(side_effect=[
+        {"configOptions": selected}, response,
+    ])
+    if policy == "target-settings":
+        with pytest.raises(PreferenceApplicationError):
+            _run(client._apply_model_config(_model_config_options()))
+    else:
+        _run(client._apply_model_config(_model_config_options()))
+    assert not any(kind in {"usage_update", "model_applied"} for kind, _ in events)
+    fallback = next(data for kind, data in events if kind == "model_fallback")
+    assert any(
+        item["config"] == "model" and item["reason"] == "readback-unavailable"
+        for item in fallback["fallbacks"]
+    )
+
+
+def test_apply_model_config_already_current_still_records(monkeypatch: pytest.MonkeyPatch) -> None:
     # current == desired: no RPC, but still recorded/emitted so status shows it.
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "gpt-5.6-sol"},
     )
-    events: list[tuple[str, dict]] = []
+    events: list[tuple[str, dict[str, Any]]] = []
     client = _capture_client(events)
-    asyncio.run(client._apply_model_config(_model_config_options()))
-    client._connection.set_config_option.assert_not_awaited()
+    _run(client._apply_model_config(_model_config_options()))
+    _mock_connection(client).set_config_option.assert_not_awaited()
     usage = next(d for et, d in events if et == "usage_update")
     assert usage == {"model": "gpt-5.6-sol"}
 
 
-def test_apply_model_config_emits_loud_fallback_when_unoffered(monkeypatch) -> None:
+def test_apply_model_config_emits_loud_fallback_when_unoffered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A silent downgrade must not hide: a requested-but-unoffered model emits a
     # visible model_fallback event (lands in the event log) and NO applied model.
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "gpt-9-imaginary"},
     )
-    events: list[tuple[str, dict]] = []
+    events: list[tuple[str, dict[str, Any]]] = []
     client = _capture_client(events)
-    asyncio.run(client._apply_model_config(_model_config_options()))
-    client._connection.set_config_option.assert_not_awaited()
+    _run(client._apply_model_config(_model_config_options()))
+    _mock_connection(client).set_config_option.assert_not_awaited()
     kinds = [e[0] for e in events]
     assert "usage_update" not in kinds
     assert "model_applied" not in kinds
@@ -1041,13 +1874,13 @@ def test_apply_model_config_emits_loud_fallback_when_unoffered(monkeypatch) -> N
     assert fb["fallbacks"][0]["requested"] == "gpt-9-imaginary"
 
 
-def test_new_session_reports_substep_timings(monkeypatch) -> None:
+def test_new_session_reports_substep_timings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "claude-opus-4.8"},
     )
     client = _apply_client()
-    client._connection.new_session = AsyncMock(
+    _mock_connection(client).new_session = AsyncMock(
         return_value=SimpleNamespace(
             session_id="sess-new",
             config_options=_model_config_options(),
@@ -1055,7 +1888,7 @@ def test_new_session_reports_substep_timings(monkeypatch) -> None:
     )
     timings: list[tuple[str, float]] = []
 
-    sid = asyncio.run(
+    sid = _run(
         client.new_session(
             cwd="/tmp/repo",
             timing_callback=lambda label, elapsed: timings.append((label, elapsed)),
@@ -1072,18 +1905,18 @@ def test_new_session_reports_substep_timings(monkeypatch) -> None:
     assert all(elapsed >= 0 for _label, elapsed in timings)
 
 
-def test_load_session_reports_substep_timings(monkeypatch) -> None:
+def test_load_session_reports_substep_timings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_bridge.acp_client.resolve_acp_model_config",
         lambda: {"model": "claude-opus-4.8"},
     )
     client = _apply_client()
-    client._connection.load_session = AsyncMock(
+    _mock_connection(client).load_session = AsyncMock(
         return_value=SimpleNamespace(config_options=_model_config_options())
     )
     timings: list[tuple[str, float]] = []
 
-    asyncio.run(
+    _run(
         client.load_session(
             cwd="/tmp/repo",
             session_id="sess-load",

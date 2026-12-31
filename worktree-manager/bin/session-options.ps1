@@ -23,11 +23,11 @@
 function Set-AwPsmuxSessionOptions {
     param([string]$Session)
     if ([string]::IsNullOrWhiteSpace($Session)) { return }
-    if (-not (Get-Command psmux -ErrorAction SilentlyContinue)) { return }
     # Use the launcher-resolved psmux path (real WinGet Packages exe when the
     # command on PATH is a 0-byte reparse stub pwsh 7.4.x can't launch); fall
     # back to bare 'psmux' when called outside the launcher's scope.
     $muxBin = if ($script:AwPsmuxBin) { $script:AwPsmuxBin } else { 'psmux' }
+    if (-not (Get-Command $muxBin -ErrorAction SilentlyContinue)) { return }
 
     # Each (option, value) pair is stamped session-scoped via `set-option -t`.
     #
@@ -49,6 +49,7 @@ function Set-AwPsmuxSessionOptions {
     # scroll-enter-copy-mode off: wheel scrolls the inner app, not copy-mode.
     # pwsh-mouse-selection off: let the terminal emulator handle text selection.
     $opts = @(
+        @('status',                       'on'),
         @('status-interval',              '15'),
         @('status-left-length',           '100'),
         @('status-left',                  '#{@aw_ctx} '),
@@ -62,6 +63,56 @@ function Set-AwPsmuxSessionOptions {
     )
     foreach ($opt in $opts) {
         try { & $muxBin set-option -t $Session $opt[0] $opt[1] 2>&1 | Out-Null } catch {}
+    }
+    # Pane-scoped remain-on-exit failed so unattended crashes retain failed panes
+    # instead of collapsing the psmux server via EXIT_EMPTY.
+    try { & $muxBin set-option -p -t $Session remain-on-exit failed 2>&1 | Out-Null } catch {}
+}
+
+function Format-AwConsoleWindowTitle {
+    param(
+        [string]$TabTitle = '',
+        [string]$Project = '',
+        [string]$WorktreeId = ''
+    )
+    $raw = if (-not [string]::IsNullOrWhiteSpace($TabTitle)) {
+        $TabTitle
+    } elseif (-not [string]::IsNullOrWhiteSpace($WorktreeId)) {
+        if (-not [string]::IsNullOrWhiteSpace($Project)) {
+            "${Project}:${WorktreeId}"
+        } else {
+            $WorktreeId
+        }
+    } else {
+        ''
+    }
+    $clean = ($raw -replace '[\x00-\x1f\x7f]+', ' ').Trim()
+    if ($clean.Length -gt 120) { $clean = $clean.Substring(0, 120) }
+    return $clean
+}
+
+function Set-AwConsoleWindowTitle {
+    param(
+        [string]$Action = '',
+        [string]$TabTitle = '',
+        [string]$Project = '',
+        [string]$WorktreeId = '',
+        [string]$TmuxEnv = $env:TMUX,
+        [scriptblock]$Setter = $null
+    )
+    if (-not [string]::IsNullOrWhiteSpace($TmuxEnv)) { return $false }
+    if ($Action -in @('none', 'refresh')) { return $false }
+    $title = Format-AwConsoleWindowTitle -TabTitle $TabTitle -Project $Project -WorktreeId $WorktreeId
+    if (-not $title) { return $false }
+    try {
+        if ($null -ne $Setter) {
+            & $Setter $title
+        } else {
+            $Host.UI.RawUI.WindowTitle = $title
+        }
+        return $true
+    } catch {
+        return $false
     }
 }
 

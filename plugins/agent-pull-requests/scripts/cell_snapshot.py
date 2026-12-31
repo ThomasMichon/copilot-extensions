@@ -7,16 +7,18 @@ import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, cast
 
 PLUGIN = "agent-pull-requests"
 LIBRARIES = (
     "agent-procutil", "single-instance-lease", "work-coalescing-singleton", "zdd",
-    "update-driver", "pr-filters",
+    "update-driver", "pr-filters", "configuration-layers", "process-telemetry",
 )
 
 
-def _ignore(_directory, names):
+def _ignore(_directory: str, names: Iterable[str]) -> set[str]:
     return {
         name for name in names
         if name in {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "build", "dist"}
@@ -24,7 +26,7 @@ def _ignore(_directory, names):
     }
 
 
-def materialize(payload: Path, destination: Path, api) -> None:
+def materialize(payload: Path, destination: Path, api: Any) -> None:
     """A source checkout uses its release producer; published payloads are complete."""
     api._snapshot_content_sha256(payload)
     shutil.copytree(payload, destination, ignore=_ignore, symlinks=True)
@@ -39,6 +41,8 @@ def materialize(payload: Path, destination: Path, api) -> None:
         try:
             sys.path.insert(0, str(producer.parent))
             spec = importlib.util.spec_from_file_location("apr_release_materializer", producer)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"Release materializer is unavailable: {producer}")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             results = module.materialize_file_pointers(destination, canonical_root=repository)
@@ -63,7 +67,7 @@ def materialize(payload: Path, destination: Path, api) -> None:
     api._snapshot_content_sha256(destination)
 
 
-def prepare(*, payload: Path, version: str, api, common: dict) -> dict:
+def prepare(*, payload: Path, version: str, api: Any, common: dict[str, Any]) -> dict[str, Any]:
     """Never overwrite an existing snapshot, including incomplete prior production."""
     resolved = api.resolve_context(
         **common, expected_payload_root=str(payload), environment={},
@@ -100,18 +104,18 @@ def prepare(*, payload: Path, version: str, api, common: dict) -> dict:
             )
             if api._snapshot_content_sha256(target) != digest:
                 raise PermissionError("Existing immutable snapshot differs from prepared content")
-            return result
+            return cast(dict[str, Any], result)
         # Atomic mkdir owns production; provenance is the publication point.
         # Never expose a completed snapshot before its final bytes are checked.
         target.mkdir()
         shutil.copytree(candidate, target, dirs_exist_ok=True, symlinks=True)
         if api._snapshot_content_sha256(target) != digest:
             raise PermissionError("Snapshot content changed before provenance publication")
-        return api.stamp_snapshot_provenance(
+        return cast(dict[str, Any], api.stamp_snapshot_provenance(
             **common, snapshot_id=snapshot_id,
             expected_namespace_generation=resolved["namespaceGeneration"],
             expected_install_generation=resolved["generation"],
-        )
+        ))
     finally:
         # Only this invocation's unexposed staging tree is disposable. An
         # interrupted published candidate remains explicit repair custody.

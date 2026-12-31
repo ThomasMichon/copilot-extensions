@@ -62,6 +62,8 @@ def _validate(value: Any, nonce: str, child_pid: int) -> bool:
         return False
     if any(type(value.get(key)) is not bool for key in ("child_alive", "turn_in_flight")):
         return False
+    if type(value.get("turn_tracking_reliable", False)) is not bool:
+        return False
     if "last_child_frame_age_s" not in value:
         return False
     age = value["last_child_frame_age_s"]
@@ -81,31 +83,9 @@ async def probe(
         nonlocal writer
         reader, writer = await asyncio.open_connection(host, port, limit=MAX_BYTES + 5)
         nonce = secrets.token_hex(16)
-        await proto.write_message(writer, proto.MsgType.PING, encode({
-            "contract": CONTRACT, "version": 1, "nonce": nonce, "credential": credential,
-        }))
+        await proto.write_message(writer, proto.MsgType.PING, probe_request(nonce, credential))
         reply = await proto.read_message(reader, max_bytes=MAX_BYTES + 1)
-        if reply is None:
-            return {"state": "unsupported", "reason": "no-inspection-response"}
-        if reply[0] != proto.MsgType.PONG:
-            return {"state": "invalid", "reason": "unexpected-inspection-response"}
-        value = json.loads(reply[1])
-        if (
-            type(value) is dict and value.get("contract") == CONTRACT
-            and type(value.get("version")) is int and value["version"] > 1
-        ):
-            return {"state": "unsupported", "reason": "unsupported-inspection-version"}
-        if not _validate(value, nonce, child_pid):
-            return {"state": "invalid", "reason": "invalid-inspection-snapshot"}
-        # Unknown additive fields must not become an unbounded public projection.
-        keys = (
-            "host_pid", "host_generation", "child_pid", "child_alive", "turn_in_flight",
-            "max_seq", "frontend_ack", "last_child_frame_age_s", "buffer_depth",
-        )
-        return {
-            "state": "responsive", "rtt_s": time.monotonic() - started,
-            "nonce": nonce, "snapshot": {key: value[key] for key in keys},
-        }
+        return probe_result(reply, nonce, child_pid, started)
 
     try:
         return await asyncio.wait_for(exchange(), timeout)
@@ -122,3 +102,36 @@ async def probe(
                 await asyncio.wait_for(writer.wait_closed(), .1)
             except (OSError, asyncio.TimeoutError):
                 writer.transport.abort()
+
+
+def probe_request(nonce: str, credential: str) -> bytes:
+    return encode({
+        "contract": CONTRACT, "version": 1, "nonce": nonce, "credential": credential,
+    })
+
+
+def probe_result(
+    reply: proto.Message | None, nonce: str, child_pid: int, started: float,
+) -> dict[str, Any]:
+    if reply is None:
+        return {"state": "unsupported", "reason": "no-inspection-response"}
+    if reply[0] != proto.MsgType.PONG:
+        return {"state": "invalid", "reason": "unexpected-inspection-response"}
+    value = json.loads(reply[1])
+    if (
+        type(value) is dict and value.get("contract") == CONTRACT
+        and type(value.get("version")) is int and value["version"] > 1
+    ):
+        return {"state": "unsupported", "reason": "unsupported-inspection-version"}
+    if not _validate(value, nonce, child_pid):
+        return {"state": "invalid", "reason": "invalid-inspection-snapshot"}
+    keys = (
+        "host_pid", "host_generation", "child_pid", "child_alive", "turn_in_flight",
+        "max_seq", "frontend_ack", "last_child_frame_age_s", "buffer_depth",
+    )
+    snapshot = {key: value[key] for key in keys}
+    snapshot["turn_tracking_reliable"] = value.get("turn_tracking_reliable") is True
+    return {
+        "state": "responsive", "rtt_s": time.monotonic() - started,
+        "nonce": nonce, "snapshot": snapshot,
+    }

@@ -253,7 +253,7 @@ def test_load_authority_order_invalid_layer_and_target_contained_dirs(tmp_path: 
     home = tmp_path / "home"
     repo = tmp_path / "repo"
     shared = tmp_path / "shared"
-    paths = [repo / ".github" / "ai-attribution.json",
+    paths = [repo / ".copilot-extensions" / "ai-attribution" / "config.json",
              shared / "ai-attribution.json", home / ".copilot" / "ai-attribution.json"]
     for path, text in zip(paths, ("AI target", "AI shared", "AI personal")):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,6 +267,154 @@ def test_load_authority_order_invalid_layer_and_target_contained_dirs(tmp_path: 
     data, errors = profile.load_profile(home, repo, env)
     assert errors == ["profile layer 3 rejected"]
     assert profile.resolve(data, CONTEXT)["header"] == "AI shared"
+
+
+LEGACY_PROFILE_NOTICE = (
+    "[ai-attribution] deprecated .github/ai-attribution.json; "
+    "move it to .copilot-extensions/ai-attribution/config.json"
+)
+
+
+def _write_profile(path: Path, header: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(parsed({"header": header})), encoding="utf-8")
+
+
+@pytest.mark.parametrize("override", [None, "", "   "])
+def test_default_copilot_home_profiles_and_missing_files(
+    tmp_path: Path, override: str | None,
+) -> None:
+    env = {} if override is None else {"COPILOT_HOME": override}
+    data, errors = profile.load_profile(tmp_path, None, env)
+    assert not errors and not data["_inputs"]
+    config = tmp_path / ".copilot" / "ai-attribution.json"
+    _write_profile(config, "AI default")
+    data, errors = profile.load_profile(tmp_path, None, env)
+    assert not errors
+    assert profile.resolve(data, CONTEXT)["header"] == "AI default"
+
+
+def test_explicit_copilot_home_preserves_personal_precedence_and_tightening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli_home, shared, platform = (tmp_path / name for name in ("cli", "shared", "platform"))
+    _write_profile(tmp_path / ".copilot" / "ai-attribution.json", "AI unused")
+    _write_profile(shared / "ai-attribution.json", "AI shared")
+    _write_profile(cli_home / "ai-attribution.json", "AI personal")
+    is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda path: (
+        path == tmp_path / ".copilot" or is_symlink(path)
+    ))
+    env = {"COPILOT_HOME": str(cli_home), "XDG_CONFIG_HOME": str(platform),
+           "COPILOT_CUSTOM_INSTRUCTIONS_DIRS": os.pathsep.join(map(str, (cli_home, shared)))}
+    data, errors = profile.load_profile(tmp_path, None, env)
+    assert not errors and len(data["_inputs"]) == 2
+    assert profile.resolve(data, CONTEXT)["header"] == "AI personal"
+    config = platform / "ai-attribution" / "config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps(parsed({"header": "AI platform", "required": True})),
+                      encoding="utf-8")
+    data, errors = profile.load_profile(tmp_path, None, env)
+    assert not errors
+    signature = profile.resolve(data, {**CONTEXT, "required": False})
+    assert signature["header"] == "AI platform" and signature["required"]
+
+
+def test_relative_copilot_home_is_rejected_without_fallback(tmp_path: Path) -> None:
+    _write_profile(tmp_path / ".copilot" / "ai-attribution.json", "AI fallback")
+    data, errors = profile.load_profile(tmp_path, None, {"COPILOT_HOME": "relative-home"})
+    assert errors == ["profile discovery rejected"]
+    assert not data["_probes"]
+
+
+def test_nonblank_copilot_home_preserved_verbatim_and_invalid_ancestors_rejected(
+    tmp_path: Path,
+) -> None:
+    spaced = f"{tmp_path / 'cli'} "
+    paths = profile.profile_paths(tmp_path, None, {"COPILOT_HOME": spaced})
+    assert paths[0] == Path(spaced) / "ai-attribution.json"
+
+    regular_file = tmp_path / "not-a-dir"
+    regular_file.write_text("x", encoding="utf-8")
+    data, errors = profile.load_profile(tmp_path, None, {"COPILOT_HOME": str(regular_file)})
+    assert errors == ["profile layer 1 rejected"]
+    assert not data["_inputs"]
+
+
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("unsafe_component", ["home", "file"])
+def test_explicit_copilot_home_rejects_reparse_ancestors_even_when_profile_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool, unsafe_component: str,
+) -> None:
+    cli_home = tmp_path / "cli"
+    config = cli_home / "ai-attribution.json"
+    cli_home.mkdir()
+    if present:
+        _write_profile(config, "AI unsafe")
+    original = Path.lstat
+
+    def metadata(path: Path) -> os.stat_result:
+        result = original(path)
+        if path == (cli_home if unsafe_component == "home" else config):
+            from types import SimpleNamespace
+            return cast(os.stat_result, SimpleNamespace(
+                st_mode=result.st_mode, st_file_attributes=1024,
+            ))
+        return result
+
+    monkeypatch.setattr(Path, "lstat", metadata)
+    data, errors = profile.load_profile(tmp_path, None, {"COPILOT_HOME": str(cli_home)})
+    assert errors == ([] if unsafe_component == "file" and not present
+                      else ["profile layer 1 rejected"])
+    assert not data["_inputs"]
+    assert data["_probes"][0] == {"path": str(config), "sha256": None}
+
+
+def test_repo_profile_prefers_canonical_path_over_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(profile, "_REPORTED_NOTICES", set())
+    repo = tmp_path / "repo"
+    canonical = repo / ".copilot-extensions" / "ai-attribution" / "config.json"
+    _write_profile(canonical, "AI canonical")
+    _write_profile(repo / ".github" / "ai-attribution.json", "AI legacy")
+    data, errors = profile.load_profile(tmp_path / "home", repo, {})
+    assert not errors
+    assert profile.resolve(data, CONTEXT)["header"] == "AI canonical"
+    assert [item["path"] for item in data["_inputs"]] == [str(canonical.resolve())]
+    assert "deprecated" not in capsys.readouterr().err
+
+
+def test_legacy_repo_profile_is_read_with_one_deprecation_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(profile, "_REPORTED_NOTICES", set())
+    repo = tmp_path / "repo"
+    legacy = repo / ".github" / "ai-attribution.json"
+    _write_profile(legacy, "AI legacy")
+    for _ in range(2):
+        data, errors = profile.load_profile(tmp_path / "home", repo, {})
+        assert not errors
+        assert profile.resolve(data, CONTEXT)["header"] == "AI legacy"
+    assert capsys.readouterr().err.splitlines() == [LEGACY_PROFILE_NOTICE]
+    canonical = repo / ".copilot-extensions" / "ai-attribution" / "config.json"
+    watched = [probe for probe in data["_probes"] if probe["path"] == str(canonical)]
+    assert watched == [{"path": str(canonical), "sha256": None}]
+
+
+def test_rejected_canonical_repo_profile_does_not_fall_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(profile, "_REPORTED_NOTICES", set())
+    repo = tmp_path / "repo"
+    _write_profile(repo / ".github" / "ai-attribution.json", "AI legacy")
+    canonical = repo / ".copilot-extensions" / "ai-attribution" / "config.json"
+    canonical.parent.mkdir(parents=True)
+    canonical.write_text('{"version": 1, "rules": [{"required": false}]}', encoding="utf-8")
+    data, errors = profile.load_profile(tmp_path / "home", repo, {})
+    assert errors == ["profile layer 1 rejected"]
+    assert not data["_inputs"]
+    assert "deprecated" not in capsys.readouterr().err
 
 
 def test_personal_profile_keeps_its_last_high_priority_occurrence(tmp_path: Path) -> None:
@@ -390,6 +538,126 @@ def test_actual_cli_is_pure_and_invalid_config_is_visible(tmp_path: Path) -> Non
     result = subprocess.run(command, input="{}", text=True, capture_output=True, env=env)
     assert result.returncode == 2
     assert "discovery rejected" in json.loads(result.stdout)["error"]
+
+
+@pytest.mark.portfolio_tier("T3")
+@pytest.mark.effect("process")
+@pytest.mark.effect("filesystem")
+@pytest.mark.parametrize("entrypoint", ["powershell.exe", "pwsh", "bash"])
+def test_physical_copilot_home_with_legacy_link_and_native_cache(
+    tmp_path: Path, entrypoint: str,
+) -> None:
+    from agent_procutil.owned_process import run_caller_owned
+
+    if (entrypoint == "bash") == (os.name == "nt"):
+        pytest.skip("native platform shell required")
+    shell = shutil.which(entrypoint)
+    if not shell:
+        pytest.skip("native shell unavailable")
+    home, cli_home, repo = (tmp_path / name for name in ("home", "cli", "repo"))
+    for path in (home, cli_home, repo):
+        path.mkdir()
+    directory_link(home / ".copilot", cli_home)
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {**base_env, "HOME": str(home), "USERPROFILE": str(home),
+           "COPILOT_HOME": str(cli_home), "COPILOT_CUSTOM_INSTRUCTIONS_DIRS": "",
+           "XDG_CONFIG_HOME": str(home / "config"), "APPDATA": str(home / "AppData"),
+           "COPILOT_PLUGIN_ROOT": str(SCRIPTS.parent),
+           "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+    env.pop("AI_ATTRIBUTION_FORCE_REFRESH", None)
+
+    def run(argv: list[str], payload: dict[str, object], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return run_caller_owned(
+            argv, cwd=repo, env=environment, input_text=json.dumps(payload),
+            timeout=30, max_stdout_bytes=8192, max_stderr_bytes=8192,
+        )
+
+    command = [sys.executable, "-I", str(SCRIPTS / "attribution_profile.py"), "resolve"]
+    request: dict[str, object] = {"context": {**CONTEXT, "required": False}}
+    # Missing optional profiles succeed without traversing the legacy link.
+    result = run(command, request, env)
+    assert result.returncode == 0, result.stderr
+    assert not json.loads(result.stdout)["signature"]["required"]
+    rejected = run(command, request, {k: v for k, v in env.items() if k != "COPILOT_HOME"})
+    assert rejected.returncode == 2 and "rejected" in json.loads(rejected.stdout)["error"]
+    config = cli_home / "ai-attribution.json"
+    config.write_text(json.dumps(parsed({"header": "AI physical", "required": True})),
+                      encoding="utf-8")
+    result = run(command, request, env)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["signature"]["required"]
+    initialized = run(["git", "init", "-q", str(repo)], {}, env)
+    assert initialized.returncode == 0, initialized.stderr
+    payload: dict[str, object] = {"sessionId": "cold", "cwd": str(repo)}
+    result = run([sys.executable, "-I", str(SCRIPTS / "write_session_guidance.py")], payload, env)
+    assert result.returncode == 0, result.stderr
+    target = cli_home / "session-state" / "cold" / "instructions" / "ai-attribution" / "session-guidance.instructions.md"
+    expected = target.read_text(encoding="utf-8")
+    assert "AI physical" in expected and "Signature profile unavailable" not in expected
+    wrapper = SCRIPTS / ("write-session-guidance.ps1" if os.name == "nt" else "write-session-guidance.sh")
+    native = [shell, "-NoProfile", "-File", str(wrapper)] if os.name == "nt" else [shell, str(wrapper)]
+    if os.name == "nt":
+        env["PATH"] = os.pathsep.join((str(Path(cast(str, shutil.which("git"))).parent),
+                                     str(Path(shell).parent),
+                                     str(Path(os.environ["SystemRoot"]) / "System32")))
+    elif shutil.which("jq") and (shutil.which("sha256sum") or shutil.which("shasum")):
+        tools = tmp_path / "native-tools"
+        tools.mkdir()
+        for name in ("git", "jq", "sha256sum", "shasum", "cat", "cut", "date",
+                     "awk", "dirname", "wc", "mkdir", "mv", "rm"):
+            executable = shutil.which(name)
+            if executable:
+                (tools / name).symlink_to(executable)
+        env["PATH"] = str(tools)
+    else:
+        pytest.skip("native warm-cache tools unavailable")
+    result = run(native, {**payload, "sessionId": "warm"}, env)
+    assert result.returncode == 0, result.stderr
+    warm = target.parents[3] / "warm" / "instructions" / "ai-attribution" / target.name
+    assert warm.read_text(encoding="utf-8") == expected
+    cache = next((cli_home / "ai-attribution-cache").glob("*.json"))
+    cached = json.loads(cache.read_text(encoding="utf-8"))
+    for session, context in (
+        ("old-context", {**cached["profile_environment"], "version": 1}),
+        ("changed-home", {**cached["profile_environment"], "copilot_home": str(home)}),
+        ("case-home", {**cached["profile_environment"], "copilot_home": str(cli_home).swapcase()}),
+    ):
+        cache.write_text(json.dumps({**cached, "profile_environment": context}), encoding="utf-8")
+        result = run(native, {**payload, "sessionId": session}, env)
+        assert result.returncode == 0, result.stderr
+        stale = target.parents[3] / session / "instructions" / "ai-attribution" / target.name
+        if stale.exists():
+            assert stale.read_text(encoding="utf-8") != expected
+    cache.write_text(json.dumps(cached), encoding="utf-8")
+    # A missing optional profile's ancestor turning into a regular file must invalidate warm cache.
+    platform_parent = home / "config"
+    platform_parent.write_text("not a directory", encoding="utf-8")
+    result = run(native, {**payload, "sessionId": "file-ancestor"}, env)
+    assert result.returncode == 0, result.stderr
+    ancestor_file = target.parents[3] / "file-ancestor" / "instructions" / "ai-attribution" / target.name
+    if ancestor_file.exists():
+        assert ancestor_file.read_text(encoding="utf-8") != expected
+    platform_parent.unlink()
+    # A dangling link/junction COPILOT_HOME must be rejected without treating the profile as absent.
+    gone_target = tmp_path / "gone-target"
+    gone_target.mkdir()
+    dangling = tmp_path / "dangling-home"
+    directory_link(dangling, gone_target)
+    gone_target.rmdir()
+    _, dangling_errors = profile.load_profile(home, repo, {**env, "COPILOT_HOME": str(dangling)})
+    assert dangling_errors == ["profile layer 2 rejected"]
+    # A cached lexical probe must still reject a newly introduced unsafe path.
+    config.unlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    directory_link(config, outside)
+    result = run(native, {**payload, "sessionId": "unsafe"}, env)
+    assert result.returncode == 0, result.stderr
+    unsafe = target.parents[3] / "unsafe" / "instructions" / "ai-attribution" / target.name
+    if unsafe.exists():
+        assert unsafe.read_text(encoding="utf-8") != expected
+    _, errors = profile.load_profile(home, repo, env)
+    assert any("rejected" in error for error in errors)
 
 
 @pytest.mark.portfolio_tier("T3")

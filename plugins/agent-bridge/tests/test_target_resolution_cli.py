@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from argparse import Namespace
+
 import json
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -64,6 +66,127 @@ def _workspace(owner: Any="owner", path: Any="/workspace/demo") -> Any:
         "kind": "worktree", "handle": "workspace", "owner": owner, "project": "demo",
         "worktree": {"id": "workspace", "path": path},
     }
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_sessions_complete_catalog_retains_every_inventory_kind_without_hydration(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    json_output: bool,
+) -> None:
+    from agent_bridge.session_maintenance_cli import _cmd_sessions
+
+    client = _client(
+        _workspace(),
+        {"kind": "live", "handle": "anchor-native", "registration": {"worktree_id": None}},
+        {"kind": "session_host", "handle": "standalone-host"},
+        {"kind": "managed", "handle": "managed-native"},
+    )
+    client_calls = []
+
+    def get_client(**kwargs: Any) -> Any:
+        client_calls.append(kwargs)
+        return client
+
+    monkeypatch.setattr(cli, "_get_client", get_client)
+    _cmd_sessions(Namespace(json=json_output, status=None, owned_only=False, all_sources=json_output))
+    output = capsys.readouterr().out
+    expected = {
+        ("worktree", "workspace"), ("live", "anchor-native"),
+        ("session_host", "standalone-host"), ("managed", "managed-native"),
+    }
+    if json_output:
+        result = json.loads(output)
+        assert {(item["kind"], item["handle"]) for item in result["targets"]} == expected
+        assert result["sources"]["worktrees"]["completeness"] == "complete"
+    else:
+        assert all(f"{handle}  [{kind}]" in output for kind, handle in expected)
+    assert client.calls == []
+    assert client_calls == [{"ensure": True}]
+
+
+def test_sessions_status_selection_retains_source_evidence(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_bridge.session_maintenance_cli import _cmd_sessions
+
+    client = _client(
+        {"kind": "managed", "handle": "owned", "session": {"status": "idle"}},
+        {"kind": "live", "handle": "cli", "registration": {"status": "live", "turn_state": "idle"}},
+        _workspace(),
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **kwargs: client)
+    _cmd_sessions(Namespace(json=True, status="idle", all_sources=True))
+    result = json.loads(capsys.readouterr().out)
+    assert [item["handle"] for item in result["targets"]] == ["owned", "cli"]
+    assert result["sources"]["extension"]["availability"] == "available"
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("status", ["stopped", "ended", "failed"])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_explicit_terminal_status_includes_historical_managed_sessions_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    status: str, json_output: bool,
+) -> None:
+    from agent_bridge.session_maintenance_cli import _cmd_sessions
+
+    retained = {"session_id": "history", "status": status}
+    client = _client(
+        {"kind": "managed", "handle": "existing", "session": {"session_id": "existing", "status": status}},
+        {"kind": "managed", "handle": "live", "session": {"session_id": "live", "status": "idle"}},
+    )
+    calls = []
+
+    def sessions(**kwargs: Any) -> list[dict[str, str]]:
+        calls.append(kwargs)
+        return [retained, {"session_id": "existing", "status": status}]
+
+    client.list_sessions = sessions
+    monkeypatch.setattr(cli, "_get_client", lambda **kwargs: client)
+    _cmd_sessions(Namespace(json=json_output, status=status, all_sources=json_output))
+    output = capsys.readouterr().out
+    if json_output:
+        result = json.loads(output)
+        assert [row["handle"] for row in result["targets"]] == ["existing", "history"]
+        assert result["sources"]["managed"]["availability"] == "available"
+    else:
+        assert output.splitlines() == ["existing  [managed]", "history  [managed]"]
+    assert calls == [{"status": status}]
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("owned_only", [False, True])
+def test_sessions_json_default_and_owned_only_preserve_the_legacy_contract(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    owned_only: bool,
+) -> None:
+    from agent_bridge.session_maintenance_cli import _cmd_sessions
+
+    calls = []
+    def sessions(**kwargs: Any) -> list[dict[str, str]]:
+        calls.append(kwargs)
+        return [{"session_id": "original"}]
+
+    client = SimpleNamespace(
+        list_sessions=sessions,
+        list_targets=lambda **kwargs: pytest.fail("explicit legacy selection must not query inventory"),
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **kwargs: client)
+    _cmd_sessions(Namespace(json=True, status="stopped", owned_only=owned_only))
+    assert json.loads(capsys.readouterr().out) == [{"session_id": "original"}]
+    assert calls == [{"status": "stopped"}]
+
+
+def test_sessions_cannot_silently_report_legacy_rows_as_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_maintenance_cli import _cmd_sessions
+
+    client = _client()
+    client.list_targets = lambda **kwargs: (_ for _ in ()).throw(BridgeClientError(426, "unsupported"))
+    monkeypatch.setattr(cli, "_get_client", lambda **kwargs: client)
+    with pytest.raises(BridgeClientError) as refused:
+        _cmd_sessions(Namespace(json=True, status=None, all_sources=True))
+    assert refused.value.status == 426
 
 
 def test_read_workspace_without_row_hydrates_without_resume() -> None:
@@ -150,7 +273,58 @@ def test_incomplete_discovery_cannot_authorize_fresh_profile(source: Any) -> Non
     with pytest.raises(BridgeClientError) as refused:
         cli._resolve_target(client, "unknown")
     assert refused.value.detail["reason"] == "target_inventory_incomplete"
+    assert refused.value.detail["incomplete_sources"] == [
+        {"source": source, "availability": "unavailable"},
+    ]
     assert client.calls == []
+
+
+def test_missing_required_source_is_named_in_the_refusal() -> None:
+    client = _client()
+    observations = dict(client.list_targets()["sources"])
+    observations.pop("managed")
+    client.list_targets = lambda **kwargs: {"version": 1, "targets": [], "sources": observations}
+    with pytest.raises(BridgeClientError) as refused:
+        cli._resolve_target(client, "unknown")
+    assert refused.value.detail["incomplete_sources"] == [
+        {"source": "managed", "availability": "missing"},
+    ]
+    assert client.calls == []
+
+
+def test_workspace_refusal_names_each_incomplete_owner_and_its_reason_code() -> None:
+    owners = {
+        "reachable": {"completeness": "complete", "freshness": "fresh", "diagnostic": None},
+        "offline": {"completeness": "incomplete", "freshness": "stale", "diagnostic": "source-stale"},
+        **{
+            f"bulk-{index:02}": {"completeness": "unknown", "diagnostic": "x" * 300}
+            for index in range(40)
+        },
+    }
+    client = _client(_workspace(), sources={
+        "worktrees": {"completeness": "incomplete", "sources": owners},
+    })
+    with pytest.raises(BridgeClientError) as refused:
+        resolve_workspace(client, "workspace")
+    detail = refused.value.detail
+    assert detail["reason"] == "target_inventory_incomplete"
+    named = detail["incomplete_sources"]
+    assert len(named) == 32 and detail["incomplete_sources_omitted"] == 9
+    assert all(row["source"] != "reachable" for row in named)
+    assert named[0] == {"source": "bulk-00", "completeness": "unknown", "diagnostic": "x" * 128}
+    assert "offline" not in [row["source"] for row in named]
+    assert client.calls == []
+    small = _client(_workspace(), sources={"worktrees": {
+        "completeness": "incomplete",
+        "sources": {name: owners[name] for name in ("reachable", "offline")},
+    }})
+    with pytest.raises(BridgeClientError) as refused:
+        resolve_workspace(small, "workspace")
+    assert refused.value.detail["incomplete_sources"] == [{
+        "source": "offline", "completeness": "incomplete",
+        "freshness": "stale", "diagnostic": "source-stale",
+    }]
+    assert "incomplete_sources_omitted" not in refused.value.detail
 
 
 def test_unsupported_workspace_reports_contract_gap_without_old_effect() -> None:
@@ -338,3 +512,207 @@ def test_targets_parser_preserves_union_and_source_observations(monkeypatch: Any
     assert result["sources"]["session_host"]["availability"] == "unavailable"
     assert calls == [{"ensure": False}]
     assert client.calls == []
+
+
+def test_unconfigured_standalone_session_host_does_not_block_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Absent standalone_session_host source never blocks unscoped or create lookups.
+    absent_client = _client()
+    assert resolve_workspace(absent_client, "worker") is None
+
+    # Failed standalone_session_host observation still fails closed for unscoped
+    # handles (even with an empty target list), but does not DoS explicit create.
+    client = _client(sources={
+        "standalone_session_host": {
+            "availability": "unavailable", "reason": "instance_observation_unavailable",
+        },
+    })
+    client.list_agents = lambda: [{"name": "worker", "project": None, "worktree_discovery": False}]
+    with pytest.raises(BridgeClientError) as unscoped:
+        resolve_workspace(client, "unknown-handle")
+    assert unscoped.value.status == 503
+    assert unscoped.value.detail["reason"] == "target_inventory_incomplete"
+    assert unscoped.value.detail["incomplete_sources"] == [
+        {"source": "standalone_session_host", "availability": "unavailable"},
+    ]
+
+    started: list[tuple[str, str | None]] = []
+
+    def start(_client: Any, agent: str, **kwargs: Any) -> str:
+        started.append((agent, kwargs.get("target_dir")))
+        return "created-session"
+
+    monkeypatch.setattr(cli, "_start_agent_session", start)
+    assert cli._resolve_target(
+        client, "worker", force_new=True, target_dir="/workspace/ephemeral",
+    ) == "created-session"
+    assert started == [("worker", "/workspace/ephemeral")]
+
+
+def test_scoped_workspace_miss_refuses_foreign_project_session() -> None:
+    foreign_workspace = _workspace("foreign-owner", "/workspace/other")
+    foreign_workspace["project"] = "other-repo"
+    foreign_workspace["worktree"]["session_id"] = "control"
+    client = _client(foreign_workspace)
+    client.list_sessions = lambda: [{
+        "session_id": "foreign-sid", "worktree_id": "workspace",
+        "project": "other-repo", "status": "idle",
+    }]
+    with pytest.raises(BridgeClientError) as mismatched:
+        resolve_workspace(client, "workspace", project="target-repo")
+    assert mismatched.value.status == 404
+    assert mismatched.value.detail["reason"] == "workspace_project_mismatch"
+
+    # Session-list fallback also filters by project when resolve_workspace returns None.
+    empty_client = _client()
+    empty_client.list_sessions = lambda: [{
+        "session_id": "foreign-sid", "worktree_id": "workspace",
+        "project": "other-repo", "status": "idle",
+    }]
+    assert _resolve_read_worktree_session(empty_client, "workspace", project="target-repo") is None
+
+
+def test_live_standalone_session_host_collision_still_fails_closed() -> None:
+    colliding = {
+        "kind": "session_host", "handle": "live-standalone",
+        "sources": ["daemon-instance"],
+        "registration": {"session_id": "live-standalone", "cwd": "/workspace/demo"},
+    }
+    client = _client(colliding, sources={
+        "standalone_session_host": {"availability": "unavailable", "reason": "host_metadata_unconfirmed"},
+    })
+    with pytest.raises(BridgeClientError) as refused:
+        cli._resolve_target(client, "live-standalone")
+    assert refused.value.status == 409
+    assert refused.value.detail["reason"] == "registered_transport_unavailable"
+
+    unbound = {
+        "kind": "session_host", "handle": "host-instance:deadbeef",
+        "sources": ["daemon-instance"],
+        "registration": {"session_id": None, "cwd": None},
+    }
+    unscoped_client = _client(unbound, sources={
+        "standalone_session_host": {"availability": "unavailable", "reason": "host_metadata_unconfirmed"},
+    })
+    with pytest.raises(BridgeClientError) as held:
+        resolve_workspace(unscoped_client, "unknown-handle")
+    assert held.value.status == 503
+    assert held.value.detail["reason"] == "target_inventory_incomplete"
+    assert held.value.detail["incomplete_sources"] == [
+        {"source": "standalone_session_host", "availability": "unavailable"},
+    ]
+    assert resolve_workspace(unscoped_client, "worker", creating_agent=True) is None
+
+
+def test_unrelated_degraded_project_does_not_block_scoped_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worktrees_source = {
+        "completeness": "incomplete",
+        "sources": {
+            "healthy-agent": {
+                "completeness": "complete", "freshness": "fresh",
+                "diagnostic": None, "project": "healthy-repo",
+            },
+            "broken-agent": {
+                "completeness": "incomplete", "freshness": "stale",
+                "diagnostic": "source-degraded", "project": "other-repo",
+            },
+        },
+    }
+    client = _client(sources={"worktrees": worktrees_source})
+    client.list_agents = lambda: [
+        {"name": "healthy-agent", "project": "healthy-repo", "worktree_discovery": True},
+        {"name": "standalone-agent", "project": None, "worktree_discovery": False},
+        {"name": "broken-agent", "project": "other-repo", "worktree_discovery": True},
+    ]
+    started: list[tuple[str, str | None, str | None]] = []
+
+    def start(_client: Any, agent: str, **kwargs: Any) -> str:
+        started.append((agent, kwargs.get("worktree_id"), kwargs.get("target_dir")))
+        return f"sid-{agent}"
+
+    monkeypatch.setattr(cli, "_start_agent_session", start)
+    assert cli._resolve_target(
+        client, "healthy-agent", force_new=True, project="healthy-repo",
+        worktree_id="wt-1", target_dir="/workspace/wt-1",
+    ) == "sid-healthy-agent"
+    assert cli._resolve_target(
+        client, "standalone-agent", force_new=True, target_dir="/workspace/ephemeral",
+    ) == "sid-standalone-agent"
+    assert started == [
+        ("healthy-agent", "wt-1", "/workspace/wt-1"),
+        ("standalone-agent", None, "/workspace/ephemeral"),
+    ]
+
+
+def test_degraded_target_project_still_fails_closed() -> None:
+    worktrees_source = {
+        "completeness": "incomplete",
+        "sources": {
+            "healthy-agent": {
+                "completeness": "complete", "freshness": "fresh",
+                "diagnostic": None, "project": "healthy-repo",
+            },
+            "broken-agent": {
+                "completeness": "incomplete", "freshness": "stale",
+                "diagnostic": "source-degraded", "project": "target-repo",
+            },
+        },
+    }
+    client = _client(sources={"worktrees": worktrees_source})
+    client.list_agents = lambda: [
+        {"name": "broken-agent", "project": "target-repo", "worktree_discovery": True},
+    ]
+    with pytest.raises(BridgeClientError) as refused:
+        cli._resolve_target(
+            client, "broken-agent", force_new=True, project="target-repo",
+            worktree_id="wt-1", target_dir="/workspace/wt-1",
+        )
+    assert refused.value.status == 503
+    assert refused.value.detail["reason"] == "target_inventory_incomplete"
+    assert refused.value.detail["incomplete_sources"] == [{
+        "source": "broken-agent", "completeness": "incomplete",
+        "freshness": "stale", "diagnostic": "source-degraded",
+    }]
+
+
+@pytest.mark.parametrize("worktree_discovery", [True, False])
+def test_roster_serialized_standalone_profile_without_target_dir_ignores_unrelated_degraded_project(
+    monkeypatch: pytest.MonkeyPatch, worktree_discovery: bool,
+) -> None:
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+
+    resolver = AgentResolver(
+        agents={
+            "standalone": AgentConfig(
+                name="standalone", project=None, worktree_discovery=worktree_discovery,
+            ),
+        },
+        machines={},
+    )
+    roster = [resolver._agent_to_dict(resolver.agents["standalone"])]
+    assert roster[0]["worktree_discovery"] is worktree_discovery
+
+    client = _client(sources={
+        "worktrees": {
+            "completeness": "incomplete",
+            "sources": {
+                "broken-agent": {
+                    "completeness": "incomplete", "freshness": "stale",
+                    "diagnostic": "source-degraded", "project": "other-repo",
+                },
+            },
+        },
+    })
+    client.list_agents = lambda: roster
+    started: list[str] = []
+
+    def start_standalone(_client: Any, agent: str, **_kwargs: Any) -> str:
+        started.append(agent)
+        return "sid-standalone"
+
+    monkeypatch.setattr(cli, "_start_agent_session", start_standalone)
+    assert cli._resolve_target(client, "standalone", force_new=True) == "sid-standalone"
+    assert started == ["standalone"]

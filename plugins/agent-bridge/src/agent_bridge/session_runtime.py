@@ -46,6 +46,8 @@ def session_manager_from_config(
     drain_auto_release_s: float | None = None, drain_warn_interval_s: float | None = None,
     read_only_rehydrate: bool = False,
     captured_sessions: SessionSnapshot | None = None,
+    defer_rehydrate: bool = False,
+    private_legacy_runtime: bool = False,
 ) -> SessionManager:
     """Build a :class:`SessionManager` wired from service config.
 
@@ -58,7 +60,12 @@ def session_manager_from_config(
 
     Private successor restoration supplies captured manager-only settings and
     read-only hydration. Ordinary callers retain the existing defaults.
+    ``defer_rehydrate`` builds an unloaded manager for a passive cutover start.
+    ``private_legacy_runtime`` restores only the legacy graph represented by the
+    private snapshot; it never creates or probes an uncaptured Core V2 registry.
     """
+    if private_legacy_runtime and not read_only_rehydrate:
+        raise ValueError("Private runtime restoration requires read-only hydration")
     from .session_manager import SessionManager
 
     from .consumer_telemetry import ConsumerTelemetry
@@ -74,6 +81,7 @@ def session_manager_from_config(
             drain_warn_interval_s=drain_warn_interval_s,
             read_only_rehydrate=read_only_rehydrate,
             captured_sessions=captured_sessions,
+            defer_rehydrate=defer_rehydrate,
             context_thresholds=cfg.context_thresholds,
             auto_handoff=cfg.auto_handoff,
             timeouts=cfg.timeouts,
@@ -101,4 +109,33 @@ def session_manager_from_config(
         consumer.attach_manager(manager)
         for session in manager.list_sessions():
             consumer.bind(session)
+
+        if private_legacy_runtime:
+            return manager
+
+        from pathlib import Path
+        from .core_v2.facade import (
+            core_v2_enabled_from_env,
+            create_core_v2_facade,
+        )
+        from .core_v2.session_view import SessionRegistryStore
+
+        v2_enabled = core_v2_enabled_from_env()
+        v2_db_path = Path(db.db_path).expanduser().parent / "core_v2.db"
+        should_wrap = v2_enabled
+        if not should_wrap and v2_db_path.exists():
+            probe = SessionRegistryStore(v2_db_path)
+            try:
+                should_wrap = probe.has_any_sessions()
+            finally:
+                probe.close()
+        if should_wrap:
+            return cast(
+                "SessionManager",
+                create_core_v2_facade(
+                    legacy_manager=manager,
+                    db_path=v2_db_path,
+                    enabled=v2_enabled,
+                ),
+            )
         return manager

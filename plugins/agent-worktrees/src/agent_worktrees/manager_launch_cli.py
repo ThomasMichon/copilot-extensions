@@ -14,6 +14,8 @@ import json
 import os
 import platform
 import re
+import shutil
+import signal
 import subprocess as subprocess
 import sys
 import threading
@@ -80,7 +82,7 @@ def _select_control_plane_provider_manifest() -> _ControlPlaneProviderManifest |
 
 
 def _control_plane_provider_selection(
-    *, directory: Path | None = None,
+    *, directory: Path | None = None, allow_unavailable_application: bool = False,
 ) -> tuple[_ControlPlaneProviderManifest | None, str]:
     # Preserve the upstream selection result; recovery also binds the standalone
     # machine registry explicitly, as the Terminal-profile consumer already does.
@@ -89,15 +91,31 @@ def _control_plane_provider_selection(
         _discover_control_plane_provider_manifests,
     )
     manifests = discover(directory=directory) if directory is not None else discover()
+
+    def unavailable(manifest: _ControlPlaneProviderManifest) -> bool:
+        return bool(getattr(manifest, "binding_unavailable", False)) and not (
+            allow_unavailable_application and manifest.layout_bound and _cpp._application_layout_selected()
+        )
+
     selected = os.environ.get(_CONTROL_PLANE_PROVIDER_ENV, "").strip()
     if selected:
         manifest = manifests.get(selected)
+        if (
+            manifest is None and allow_unavailable_application and selected == _WORKTREE_MANAGER_BIN
+            and _cpp._application_layout_selected()
+        ):
+            return None, ""
         diagnostic = "" if manifest is not None else (
             f"Selected control-plane provider {bounded(selected, 120)!r} is not registered."
         )
+        if manifest is not None and unavailable(manifest):
+            return None, "Selected Worktree Manager application binstub is unavailable."
         return manifest, diagnostic
     if len(manifests) == 1:
-        return next(iter(manifests.values())), ""
+        manifest = next(iter(manifests.values()))
+        if unavailable(manifest):
+            return None, "Selected Worktree Manager application binstub is unavailable."
+        return manifest, ""
     if manifests:
         return None, (
             "Multiple control-plane providers are registered; set "
@@ -122,12 +140,28 @@ def _worktree_manager_path() -> str | None:
     return manifest.command[0] if manifest is not None else None
 
 
+def _windows_powershell_host() -> str:
+    """PowerShell host the launch-session.cmd shim picks: pwsh on PATH, else Windows PowerShell."""
+    return shutil.which("pwsh") or os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+    )
+
+
 def _launch_probe_env() -> dict[str, str]:
     """Subprocess env for Manager/launch probes."""
     env = {**os.environ, "PYTHONUTF8": "1"}
     env.pop("PYTHONHOME", None)
     env.pop("UV_INTERNAL__PYTHONHOME", None)
     return env
+
+
+def _bind_application_command_environment(command: list[str], env: dict[str, str]) -> None:
+    if (
+        command and Path(command[0]) == _cpp._application_binstub_path()
+        and _cpp._application_layout_selected()
+    ):
+        env[_WORKTREE_MANAGER_ROOT_ENV] = str(_cpp._registered_manager_root())
 
 
 def _safe_probe_diagnostic(
@@ -194,6 +228,7 @@ def _probe_worktree_manager_version(
         try:
             environment = _launch_probe_env()
             probe_command = list(command)
+            _bind_application_command_environment(probe_command, environment)
             if os.name == "nt" and probe_command[0].lower().endswith((".cmd", ".bat")):
                 probe_command = _terminal_launch._batch_probe_command(probe_command, environment)
             if timeout is None:
@@ -304,8 +339,7 @@ def _usable_worktree_manager() -> tuple[str, ...] | None:
 
 
 def _worktree_manager_root() -> Path:
-    configured = os.environ.get(_WORKTREE_MANAGER_ROOT_ENV, "").strip()
-    return Path(configured).expanduser() if configured else Path.home() / ".worktree-manager"
+    return _cpp._registered_manager_root()
 
 
 def _current_version_slot(root: Path) -> Path | None:
@@ -313,13 +347,11 @@ def _current_version_slot(root: Path) -> Path | None:
         version = (root / "current-version").read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    if not version:
+    if not version or version in (".", "..") or any(char in version for char in ("/", "\\", "\0")):
         return None
     versions_dir = (root / "versions").resolve()
     slot = (versions_dir / version).resolve()
-    try:
-        slot.relative_to(versions_dir)
-    except ValueError:
+    if slot.parent != versions_dir:
         return None
     return slot
 
@@ -537,21 +569,35 @@ def cmd_launch(argv: list[str]) -> int:
             launch_script = launch_bin / "launch-session.sh"
 
         if plat == "windows":
-            # Two launch shapes on Windows (copilot-extensions #102 -- launcher
+            # Launch shapes on Windows (copilot-extensions #102 -- launcher
             # depth):
-            #   * ACP / --stdio: keep the cmd.exe -> .cmd shim. The .cmd forwards
-            #     stdin verbatim, which a stdio MCP server requires
-            #     (docs/patterns/cross-platform-parity.md); dropping it risks
-            #     corrupting the JSON-RPC channel.
+            #   * ACP / --stdio: start `launch-session.ps1` directly with the same
+            #     host and flags the .cmd uses (pwsh, else Windows PowerShell;
+            #     -NoProfile -NoLogo -ExecutionPolicy Bypass -File) and the same
+            #     PYTHONHOME clearing. The .cmd only forwarded `%*` to that command;
+            #     it never touched stdin, and Popen inherits the same std handles,
+            #     so the JSON-RPC channel is unchanged. Going through cmd.exe
+            #     capped argv at its 8191-char command-line limit ("The command line
+            #     is too long." with ~118 --plugin-dir args); CreateProcess allows
+            #     32767.
             #   * Interactive: hand off straight to `pwsh -File launch-session.ps1`,
             #     dropping the cmd.exe shim entirely -- one fewer resident process
             #     per worktree session. The .cmd's only extra job (native recovery
             #     when the venv is broken) is unreachable here anyway: reaching
             #     cmd_launch means Python already ran, so the venv is healthy.
+            #   * No sibling .ps1 deployed: fall back to the cmd.exe -> .cmd shim.
             is_stdio = "--stdio" in passthrough or "--acp" in passthrough
             ps1 = launch_script.with_name("launch-session.ps1")
-            if is_stdio or not ps1.exists():
+            launch_env: dict[str, str] | None = None
+            if not ps1.exists():
                 argv = ["cmd.exe", "/c", str(launch_script), *launcher_args]
+            elif is_stdio:
+                argv = [
+                    _windows_powershell_host(),
+                    "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ps1), *launcher_args,
+                ]
+                launch_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONHOME"}
             else:
                 argv = ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(ps1), *launcher_args]
             # Popen + wait (never os.exec on Windows, which has no true exec and
@@ -559,7 +605,7 @@ def cmd_launch(argv: list[str]) -> int:
             # KeyboardInterrupt (Ctrl+C) so the child (launch-session.ps1) can finish
             # its try/finally handoff check + post-exit finalization instead of being
             # killed mid-cleanup.
-            proc = subprocess.Popen(argv)
+            proc = subprocess.Popen(argv, env=launch_env)
             _watchdog.cancel()  # resolution is done -- the wait below is expected
             try:
                 rc = proc.wait()
@@ -633,7 +679,21 @@ def _run_direct_launch_fallback(
             if not isinstance(ssh_alias, str) or not isinstance(remote_cmd, str):
                 output.err("Remote launch plan is missing ssh handoff details.")
                 return 1
-            proc = subprocess.Popen(["ssh", "-t", ssh_alias, remote_cmd])  # headless-guard: allow interactive SSH in caller's console
+            argv = ["ssh", "-t", ssh_alias, remote_cmd]
+            if os.name != "nt":
+                if on_handoff is not None:
+                    on_handoff()
+                previous = {}
+                try:
+                    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+                        signum = getattr(signal, name, None)
+                        if signum is not None:
+                            previous[signum] = signal.signal(signum, signal.SIG_DFL)
+                    os.execvp(argv[0], argv)
+                finally:
+                    for signum, handler in previous.items():
+                        signal.signal(signum, handler)
+            proc = subprocess.Popen(argv)  # headless-guard: allow interactive SSH in caller's console
             return _wait_for_launch_child(proc, on_handoff=on_handoff)
         if action != "exec":
             output.err(f"Unknown launch action: {action}")
@@ -663,7 +723,11 @@ def _run_direct_launch_fallback(
 
 
 def _exec_worktree_manager(
-    mgr: str | tuple[str, ...] | list[str], project: str | None, *, subcommand: list[str] | None = None
+    mgr: str | tuple[str, ...] | list[str],
+    project: str | None,
+    *,
+    subcommand: list[str] | None = None,
+    force_tty: bool = False,
 ) -> int:
     """Hand an invocation off to the Worktree Manager (the seam).
 
@@ -695,7 +759,16 @@ def _exec_worktree_manager(
     Picker invocation; only processes that never opted out of this job stay
     tied to it.
     """
-    argv = [mgr] if isinstance(mgr, str) else list(mgr)
+    prefix = [mgr] if isinstance(mgr, str) else list(mgr)
+    if project and subcommand in (["update"], ["update", "--no-project-controller"]):
+        from .manager_recovery import prepare_project_manager_release
+
+        try:
+            prepare_project_manager_release(tuple(prefix), project)
+        except (OSError, RuntimeError, ValueError) as error:
+            output.err(str(error))
+            return 1
+    argv = list(prefix)
     if subcommand:
         argv += list(subcommand)
     if project:
@@ -704,6 +777,7 @@ def _exec_worktree_manager(
         **os.environ,
         _WORKTREE_MANAGER_ENGINE_ARGV_ENV: json.dumps(_agent_worktrees_launch_command(None)),
     }
+    _bind_application_command_environment(prefix, env)
     if subcommand and subcommand[0] == "update":
         from update_driver import participant_environment
 
@@ -712,9 +786,15 @@ def _exec_worktree_manager(
         from .terminal_launch import select_receiver
         from agent_procutil import spawn_sync_in_kill_on_close_job
 
-        prefix = [mgr] if isinstance(mgr, str) else list(mgr)
         selected, env = select_receiver(prefix, env, timeout=10 if subcommand else None)
         argv = [*selected, *argv[len(prefix):]]
+        if force_tty and not subcommand:
+            from . import cli_relearn
+
+            if cli_relearn.manager_supports_force_tty(
+                selected, fallback_prefix=prefix, environ=env
+            ):
+                argv.append("--force-tty")
         proc, job_handle = spawn_sync_in_kill_on_close_job(argv, env=env)
         try:
             try:
@@ -737,6 +817,11 @@ def _exec_worktree_manager(
                 except (ProcessLookupError, OSError):
                     pass
         sys.exit(rc)
+    if force_tty and not subcommand:
+        from . import cli_relearn
+
+        if cli_relearn.manager_supports_force_tty(prefix, environ=env):
+            argv.append("--force-tty")
     os.execvpe(argv[0], argv, env)
     return 1
 
@@ -847,10 +932,16 @@ def cmd_headless_bare() -> int:
     return rc
 
 
-def dispatch_bare_invocation(has_project: bool) -> int:
+def dispatch_bare_invocation(
+    has_project: bool,
+    *,
+    force_tty: bool = False,
+    guard_agent_session: bool = False,
+) -> int:
     """Handle the bare no-args front door."""
     # Local import: cmd_help_unrouted stays in front_door_cli (part A); this
     # module is part B. See this module's own docstring for the split.
+    from . import cli_relearn
     from . import front_door_cli as _fdc
 
     is_noninteractive = _core_helper("_is_noninteractive_invocation", _is_noninteractive_invocation)
@@ -871,12 +962,20 @@ def dispatch_bare_invocation(has_project: bool) -> int:
     if has_project:
         if is_headless():
             return headless_bare()
+    if guard_agent_session:
+        guarded = cli_relearn.guard_agent_interactive_launch(force_tty=force_tty)
+        if guarded is not None:
+            return guarded
     health = (
         manager_health(foreground=True)
         if manager_health is _worktree_manager_health else manager_health()
     )
     project = cfg.active_project() if has_project else None
     if health.command:
+        if force_tty and cli_relearn.accepts_kwarg(exec_worktree_manager, "force_tty"):
+            return cast(Callable[..., int], exec_worktree_manager)(
+                health.command, project, force_tty=True
+            )
         return exec_worktree_manager(health.command, project)
     if health.diagnostic:
         with output.stdout_to_stderr():

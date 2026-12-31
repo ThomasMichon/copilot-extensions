@@ -12,6 +12,133 @@
 
 ## Goal
 
+The new-footprint bootstrap invokes each app's own install and command
+entries directly. **It sets no shims.** Update apps, starting with the
+observed Worktrees first-install failure, to run from a copied, admitted slot
+without a source marketplace, plugin host, original payload or its
+environment. Preserve the existing marketplace installation as a separate
+supported route. Track the eight requested capabilities per app and `uv run`
+per binstub in the [manifest](portfolio-manifest.md#app-capability-matrix).
+Install independent apps concurrently; record an individual failure and
+block only actual dependents, not unrelated apps later in the roster.
+
+Use one user-level selector, `~/.copilot-extensions/install-footprint`, for
+the footprint chosen by tools and services. Absence means legacy. For the
+first consumer, the new bootstrap refuses without opt-in; its explicit
+force-new-footprint option persists `new` before normal setup. This does
+not set a shim or move an active service. Track rollout of the same read
+contract to apps separately from this bootstrap admission change.
+
+Current phase: every roster app is converted and both footprints publish
+side by side, and the committed
+[test lanes](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+the [operator adopted](inception-transcript.md#committed-test-strategy) (F5)
+are merged (T0-T3). Next, their scheduled runs against consecutive promoted
+Main revisions feed the default-flip exit criteria. The operator has directed
+the real-machine dogfood and a fleet
+[migration](app-footprint-transition.md#real-machine-migration-operator-directed)
+(F6); the default flip stays an operator decision.
+
+**Source footprint vs. promoted footprint (2026-12-09 amendment, merged in #15959):**
+a **source footprint** (raw `dev`, PR branch, or worktree) is never a valid
+install-source; promotion turns it into a **promoted footprint**, which is the
+only valid install-source. Repository suite declarations may pin only
+promoted-footprint refspecs (`main`, `main` ancestors, or promotion-snapshot
+branches) or a registered repository name resolving to a local promoted-footprint
+folder. A machine-local override may redirect the install-source to a local
+folder receiving atomic local-promotion snapshots (consuming its locally-produced
+wheels), while unoverridden machines resolve remote promoted refs and pull
+pre-built GitHub Release wheels (preserving `runtime-assembly`'s governed
+client-source fallback from verified promoted inputs when Release assets are
+unavailable). See [F7](#manager-owned-application-footprints) and
+[app-footprint-transition.md](app-footprint-transition.md#promotion-produces-the-installable-unit).
+
+> For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
+
+Use the [portfolio manifest](portfolio-manifest.md) as the work queue:
+**Apps** means everything installable from copilot-extensions, independent of
+marketplace delivery. Separate live-state tools, clients and cache owners.
+Prefer local, push/delta-maintained caches for services. Rebuild derived
+state from live data when fast enough; preserve authoritative records and
+measure the cost. The [operator's clarification](inception-transcript.md#app-portfolio-and-recovery-order)
+distinguishes Worktrees' live roster records from its rebuildable database.
+Execution order:
+first cover startup across the roster, then recovery without an outgoing
+executable, then migration and handoff. No incumbent check, stale record or
+missing old build is a startup prerequisite. A selected service must start
+without requiring every optional service to run on every host.
+
+> Right. So long as a tool call only holds CWD on either the local calling worktree, the user ~/ root, or the tool's owned version slot folder, we don't need a live cutover, if that tool callhas a guaranteed "end" time. Only long-running services, which are expected not to terminate, need to have cutover flows.
+
+> pr-watch doesn't need ZDD cutover: each call routes to the "current install" and runs until done. Since it's a tool-call which exists, we don't need live cutover. Only the `agent-pull-requests` service will need cutover when it comes to the PR toolset.
+
+Keep Manager as the sole CLI selector writer. Installing the tool must not
+start, stop or hand off the service. Existing calls finish on their original
+build; new calls use the selected build. Qualify service readiness, one writer
+and durable subscription recovery separately from tool installation.
+Only a replacement service daemon retires its predecessor. Do not terminate
+finite `list`, `create`, or `embody` calls on update. The mux session outlives
+`embody`; prefer a thin shell launcher for `copilot` that hands the terminal
+to native mux attach. [Operator clarification](inception-transcript.md#finite-pr-watch-calls-and-the-pr-service).
+
+Install base Logger as an on-demand CLI; select and reconcile session-sync
+separately when configured. Installing Logger alone must not start a sync
+or create a schedule.
+
+Keep `.whl`, `.zip`, `.exe`, and `.pyz` artifacts out of both development and
+promoted source trees, including fixtures and reference material. Generate
+test inputs during tests or acquire them from test assets. Build installation
+artifacts during promotion, publish them as release assets, and verify that
+consumers obtain the artifacts for their selected release.
+
+The independent
+[current-footprint wheel-first compatibility track](current-footprint-wheel-first.md)
+converts existing install/setup flows while retaining supported prior-footprint
+transitions. It does not replace the new-footprint scope below or wait on its
+Manager reference before working on current-footprint compatibility.
+
+Give a new user-interactive machine the default harness setup without requiring
+its hostname in the knowledge repository. Fleet Management is not in the base
+profile: a provider inventory alone must neither install Fleet nor block base
+setup. Once the operator configures a Fleet role for interactive participation,
+include eligible interactive machines by default. Participation does not assign
+those machines to host services. Report unreadable or invalid configuration
+distinctly from a valid configuration that requests no optional setup.
+
+Use the same effective configuration on initial setup and `<repo> update`.
+Index needs a configured service target; Logger session-sync needs a configured
+destination. Verify the transition on the same machine: start with no optional
+configuration, add it, then update and observe the requested setup without
+reinstalling the harness or inventing a per-machine assignment.
+
+Local terminal onboarding uses Git and Git Credential Manager for GitHub
+and Azure DevOps, independently for each harness and knowledge remote.
+An SSH agent instead preauthorizes each provider before setup. Verify Git
+read access, not just tool presence or account login. Gitea authentication
+is advanced, operator-configured setup, not a default bootstrap dependency.
+A private knowledge repository is recommended, not required. Verify Git
+access and checkout identity without requiring a repository visibility lookup.
+
+Provide a separate terminal bootstrap for the new footprint without changing
+the current Manager installer. Discover the source root, registered harnesses
+and knowledge pairings before choosing whether to clone or update a harness.
+Refresh registered harnesses before resolving the suite commit. Install that
+commit's Manager first; its onboard tools own pairing, plugin hoisting and
+staging the union of required applications. A fresh machine with no requested
+harness can install Manager alone from current remote Main. A remote harness
+and an explicit source root must work without a preinstalled Manager.
+Successful knowledge setup remembers the default knowledge repository for
+each harness in the user's OneDrive. Existing local pairings remain
+authoritative; an environment input can select the knowledge repo on an
+unbound machine without a prompt. See the [installer vision](../../../visions/installer/README.md#boot-from-zero)
+and [onboarding architecture](../../../docs/architecture.md#new-footprint-onboarding).
+
+The promoted bootstrap from #14007 selected its declared source in a Windows
+trial, but only Manager staged. Registration, a binding file and a composed
+overlay did not prove the required union was installed. Recovery requires
+a retained handoff diagnostic and installer-owned retirement of an inactive
+partial trial before another run. Neither full setup nor recovery is verified.
+
 Fleet Manager is an independently selected application, not a dependency of
 `agent-worktrees`. The bound knowledge repository opts a target machine into
 Fleet Manager by its assigned role (for example, controller). Installing
@@ -180,6 +307,44 @@ not the operator's original request or later refinements. The
 checklists, delivered credit, independent objectives and reasons for consolidation.
 No item is newly passed, no tracker is closed, no custody changes and no native
 or installed operation is authorized by this proposal. The effort remains Active.
+
+## Completion charter
+
+**Kind:** completion.
+
+**Root goal:** the complete outcome in [Goal](#goal), including its construction,
+managed-Python, lifetime, cutoff and finite-scope amendments. The addressed
+installation reaches its required incoming ready/current state while preserving
+configuration, data, sessions and source custody; completing a fixture or PR is
+not this end state.
+
+**Root source:** the existing reviewed Goal and [Request](#request). Original
+operator wording remains verbatim in Request and its linked refinement records;
+this charter does not replace, paraphrase or expand those instructions.
+
+**Acceptance:** resolve the direct [Plan](#plan) and global
+[Validation Plan](#validation-plan) against attributable source, native,
+containing-release and authorized installed evidence. Preserve independently
+owned adopter conditions and every current approval, hold and effect boundary.
+Do not recursively revive retired historical checklists.
+
+**Finalization criterion:** mark the effort Done only after every direct Plan
+and global Validation item is resolved or explicitly transferred to a named
+tracked objective. Record the actual accepted outcomes, settle owned obligations
+and use the normal worktree finalization flow; a merged child is insufficient.
+
+**Now:** the selected legacy first-use foreground receiving contract cleared
+review in #13605. Its finite receiving writer is reconciled through the existing
+execution coordination. Expand receiving support before caller/test migration,
+including honest interruption/recovery across admission and start. The existing
+legacy-consumer qualification and Dispatch contribution retain their own
+source/native gates, original bounds and current holds; neither a non-durable
+launch acknowledgement nor a missing ordinary receipt establishes completion.
+
+**Return:** after this bounded receiving/caller migration, select the next unmet
+criterion from the complete Plan and global Validation Plan, retaining the
+addressed-suite, staging-barrier, managed-Python, lifetime and authorized-adoption
+obligations.
 
 ## Guiding Intent
 
@@ -367,6 +532,11 @@ commits, materialized payload digests, package versions, profiles and dependency
 locks describe different facts; no new competing artifact authority is needed.
 
 ## Request
+
+**App-wide breadth (2026-11-30):** the [verbatim amendment](inception-transcript.md#app-portfolio-and-recovery-order)
+supersedes the sequencing of the earlier reference-first request below.
+Keep the reference acceptance, but do not wait for its outgoing handoff
+before covering startup and independent recovery across the rest of the apps.
 
 **Manager-owned footprints (2026-11-16), settled summary:** move generic install
 management out of Worktrees into Manager; promotion produces wholly-copyable app
@@ -720,6 +890,10 @@ preserves the complete pre-amendment record.
 
 ### Installed portfolio recovery and reversal
 
+- [ ] Cover every manifest row with first-use startup and independent
+  recovery evidence on its supported platforms. Work across uncovered rows
+  before extending any single app's migration or handoff. Preserve earlier
+  bounded evidence; a passing row is not a portfolio pass.
 - [x] Recover a recorded Dispatch wake through a separately installed Bridge
   (#13581). With the queue withheld, the original wake receipt survived both
   installed candidate directions on Windows. An ambiguous admission stayed
@@ -747,8 +921,38 @@ Existing checked rows below retain only their historical scope.
   actual dependency staging/IPC readiness, new application-root coexistence,
   separated durable/disposable state and neutral app/global commands.
   No legacy-installer fallback or historical partial witness counts.
-- [ ] F4: After F3 passes, convert additional apps through bounded existing-owner
-  slices; preserve independently required native and authorized installed gates.
+- [ ] F4: Cover the remaining apps breadth-first through their existing
+  owners, alongside the F3 reference. Prove startup and default recovery for
+  every applicable manifest row before prioritizing outgoing migration. Retain
+  native and authorized installed gates.
+- [x] F5: Realize the [committed test strategy](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+  as reviewed, CI-passing lanes: T0 contract units, T1 per-app conformance
+  harness with a real-profile isolation guard, T2 update/transition matrix and
+  T3 real cold bootstrap. Required PR CI and promotion stay unit-only; the
+  integration lanes are non-required path-filtered, scheduled or manually
+  dispatched. T4 dogfood and the default flip remain operator decisions.
+- [ ] F6: Migrate real machines legacy to new per the operator-directed
+  [real-machine migration](app-footprint-transition.md#real-machine-migration-operator-directed):
+  fix #15681, route legacy launchers by the selector, add a journaled,
+  reversible Manager-owned `footprint migrate`, dogfood with a rollback drill
+  and soak, then migrate the fleet one machine at a time with SSH kept up.
+- [ ] F7: Realize the **promoted-footprint install-source contract** (#15959):
+  (a) validate promoted footprints fail-closed and refuse raw source footprints
+  (`dev`/PR branches/worktrees) across bootstrap, Manager update and repository
+  suite declarations (allowing only promoted-footprint refspecs or a registered
+  repo name resolving to a local promoted-footprint folder);
+  (b) provide an atomic local-promotion producer CLI (`dev` checkout -> local
+  promoted-footprint folder carrying locally-produced wheels);
+  (c) wire the machine-local promoted-footprint folder override in
+  `install/new-footprint` (`bootstrap.{sh,ps1}`, `onboard.py`) and Manager
+  (`harness_onboarding`, `runtime_application_update`, `update`) so overridden
+  machines consume the local folder and its local wheels while unoverridden
+  machines resolve remote promoted refs and GitHub Release wheels (preserving
+  governed client-source fallback from verified promoted inputs when Release
+  assets are unavailable);
+  (d) clear remaining footprint activation/roster blockers (#15666, #15671,
+  #15672) and verify unchanged/advancing-cycle updates from a periodically
+  promoted local folder.
 
 ### Incremental source-install integration
 
@@ -795,6 +999,8 @@ Existing checked rows below retain only their historical scope.
   Manager-owned dependency/downstream-installable discovery.
   The [bounded native consumer qualification](manager-worktrees-native-consumer.md)
   tests this real path without claiming whole-inventory or productive adoption.
+  #12708 merged its retained legacy fixture source only; exact-source native
+  acceptance and the new-footprint reference remain open.
 - [ ] W2: Integrate stage/readiness and activation through existing app adapters
   for the declared installed inventory. Retain the selected activation strategy;
   qualify coordinated toolset selection only where that strategy is used.
@@ -927,6 +1133,28 @@ adoption. Other completed source slices remain credited in the
 
 ## Validation Plan
 
+- [ ] Qualify onboarding using only the bootstrap script and its arguments
+  for all target setup effects. After a blocker, retain the diagnostic,
+  clear only the bootstrap-owned trial footprint, fix the source, and rerun
+  the script from an empty footprint. Preserve source checkouts, legacy
+  installs, credentials, synced preferences, and unrelated or live state.
+  Manually prepared registries, transferred wheels and direct component
+  setup calls do not count as a successful boot-from-zero run.
+
+- [ ] Run the published terminal entry on a fresh machine with an explicit
+  source root and remote harness. Verify clone, registration, resolved commit,
+  installed Manager identity, plugin hoisting and the full staged service
+  union. Repeat with an existing checkout and multiple registered harnesses;
+  verify reuse and include a service required only by the second harness.
+- [ ] Pair a harness on one machine; verify a second unbound machine can
+  discover that pairing through OneDrive without prompting. Test an explicit
+  environment selection without OneDrive, and a conflicting synced default
+  or environment input with an existing local binding: the local binding
+  must remain unchanged. Keep actual repository identities out of shared docs.
+- [ ] On an empty machine, omit the starting harness: install only Manager
+  from remote `main`. On an existing machine, omission must not erase
+  registrations or pairings. Verify the legacy bootstrap remains independent.
+
 - [ ] Build and stage Worktrees without a Fleet distribution or source input.
   Inspect its wheel metadata, including extras. With the same Worktrees build
   and two target-role assignments, only the opted-in target should request the
@@ -987,7 +1215,9 @@ independent objectives, not recursively imported completion gates.
   #11708; technical rows below remain open.
 - [ ] V2: Record a finite addressed inventory of installed commands/services,
   roles/profiles, global roots, configuration/data and relevant protected
-  dependencies. No uninstalled optional role, every runtime root or unrelated
+  dependencies. Reconcile each installation against the [full app
+  roster](portfolio-manifest.md), recording enabled, not selected and unknown
+  separately; absence from one trial is not portfolio coverage. No uninstalled optional role, every runtime root or unrelated
   architecture/provider becomes required merely by appearing in an app matrix.
 - [ ] V3: Qualify authentic selected source, exact per-run selection,
   promotion-produced complete non-editable inputs, unchanged-input reuse and
@@ -1079,6 +1309,75 @@ onto one branch.
 
 ## Journal
 
+- 2026-12-16: [Bounded manual continuation in update-driver merged](journal/2026/12.16%20bounded-manual-continuation.md)
+  records #16596 (`1d035e14de53`) in `libs/update-driver` and Manager/Worktrees
+  update CLI preflight without closing `P4bD`, native qualification, or
+  installed adoption.
+
+- 2026-12-16: [Pre-interpreter foreground receiving continuation](journal/2026/12.16%20pre-interpreter-foreground-boundary.md)
+  identifies the missing provider contract without closing implementation,
+  native or adoption gates.
+
+- 2026-12-13: Phase 3 fleet migration advanced to **three Windows hosts live
+  on `selector=new`** with active Copilot sessions and SSH preserved across
+  every migration, plus five real-host migration defects fixed, merged, and
+  promoted to `main` (`863ca6ad93a0`): #16312 (maintenance-admitted
+  `agent-index` stop/restart from `$HOME`), #16316 (O(1) exclusion of
+  disposable `manager-source/` and `runtime-sources/` caches, dropping copy
+  times from hours to under 2 minutes), #16324 (excluding transient project
+  `telemetry/{spool,runtime,hook-runs}` subtrees and `.mux-link-cache-*` temp
+  files), #16326 (classifying `agent_worktrees.normalized_backend` as a
+  follow-the-move hosted session), and #16331 (preserving `agent-index`
+  `["server", "store"]` host extras during migration). Remaining fleet hosts
+  await operator-only actions (elevated disable of admin-owned scheduled tasks
+  on three Windows hosts, WSL guest registration, and GitHub auth plus `uv` /
+  `copilot` on `PATH` in one Linux container).
+
+- 2026-12-11: Phase 3 T4 local dogfood complete and soaking on the primary
+  Windows host, with the repeatable migration runbook committed in #16170
+  (`docs/footprint-migration.md`). All real-machine migration fixes merged and
+  promoted through `main` (`7205323422b0`: #15771, #15806, #15868, #15927,
+  #15928, #15940, #15964, #15983, #15986, #15999, #16006, #16052, #16097,
+  #16105, #16114, #16150, #16161, #16171). Verified live: `footprint migrate`
+  apply, rollback drill, re-apply, 14+ hour soak on `selector=new` without
+  stopping active Copilot sessions or SSH, bare project launchers opening the
+  Picker TUI, and end-to-end `worktree-manager update --detach --json` exiting
+  `0` across all 13 non-SSH applications (`agent-ssh` kept on legacy). F6
+  remains open for the rest of the fleet, where remaining hosts are blocked on
+  operator-side prerequisites (admin-owned Windows scheduled tasks, a dropped
+  SSH relay tunnel, an unregistered WSL guest identity, and full disk on one
+  container host).
+
+- 2026-12-07: The operator directed T4 on their primary machine and a fleet
+  migration, allowing every operation except SSH to pause meanwhile (F6).
+  Investigation found no state migration or selector-aware launcher routing
+  in source; the [plan](app-footprint-transition.md#real-machine-migration-operator-directed)
+  records the gaps and a journaled, reversible sequence.
+
+- 2026-12-07: F5 complete: the T0-T3
+  [committed test lanes](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+  merged with required review and CI (#15635, #15665, #15645, #15685, #15682,
+  #15695, #15638). T2 found #15681 (two daemons after legacy->new),
+  which stays open and blocks the "no conversion issue open" exit criterion.
+  T4 dogfood, the default flip and rollout remain operator decisions.
+
+- 2026-12-07: Every roster app is converted and side-by-side `plugins/` plus
+  `apps/` publication merged (tracked on #12905). The operator adopted the
+  [committed test strategy](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+  as the plan forward (F5). No default flip, release claim or rollout is implied.
+
+- 2026-11-25: [Python foreground receiver source merged](journal/2026/11.25%20python-foreground-receiver-merged.md)
+  in #14011. The bounded Python-provisioning subset has 40 Windows and 40 Linux
+  controls; whole-chain P4bD, caller/native qualification and adoption remain open.
+
+- [2026-11-21 - Retained legacy fixture source merged; native acceptance open](manager-worktrees-native-consumer.md#2026-11-21---fixture-source-merged-native-acceptance-remains-open).
+  #12708 closes its source extension, not W1/W2, P4bD, lifetime qualification or
+  installed adoption. The complete parent Goal remains Active.
+
+- 2026-11-20: [Legacy first-use foreground receiving contract](journal/2026/11.20%20first-use-foreground-contract.md)
+  reviewed and merged in #13605. Only the intent gate is closed; receiver
+  implementation, caller/test migration, P4bD and lifetime qualification remain
+  open under their existing owners and operational holds.
 - 2026-11-18: [Atomic bootstrap-write headroom](journal/2026/11.17%20manager-footprint-consumer.md#merged-atomic-write-prerequisite)
   merged in #13182 after exact-head approval, required Linux unit/coverage CI
   and independent disposable Windows qualification of the unchanged runtime.
@@ -1139,7 +1438,7 @@ owners, holds and rollout boundaries remain unchanged; technical acceptance
 stays open.
 
 - [2026-11-15 - Fast construction and bounded service cutoff reviewed](fast-construction-and-outgoing-cutoff.md#journal)
-- [2026-11-15 - Bounded Manager/Worktrees consumer qualification accepted](manager-worktrees-native-consumer.md#journal)
+- [2026-11-15 - Manager/Worktrees qualification accepted; selected-slot fixture prerequisite merged](manager-worktrees-native-consumer.md#journal)
 - [2026-11-13 - Foreground update and service-start lifetime clarification](journal/2026/11.13%20foreground-update-service-startup.md)
 
 - [2026-11-13 - Original canonical application integration merged](journal/2026/11.13%20canonical-application-integration.md)

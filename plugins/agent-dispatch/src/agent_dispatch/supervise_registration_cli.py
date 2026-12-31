@@ -23,6 +23,7 @@ def register_supervise_commands(
     supervise_scope.add_argument("--repo", help="lane to supervise (default: the calling repo)")
     supervise_scope.add_argument("--all-repos", action="store_true", help="supervise every lane (no repo scope)")
     p.add_argument("--label", action="append", help="only spawn queued tasks carrying this label (repeatable; opt-in gate)")
+    p.add_argument("--reject-label", action="append", metavar="LABEL", help="never spawn a queued task carrying this label (repeatable)")
     p.add_argument("--max-concurrent", "--max-active-processes", dest="max_concurrent", type=int, default=1, help="pool-local cap on live/launching worker processes (default: 1)")
     p.add_argument("--max-attempts", type=int, default=3, help="dead-letter a task after this many failed spawn attempts (default: 3; 0 = retry forever)")
     p.add_argument("--label-max-attempts", action="append", metavar="LABEL=N", help="per-label override of --max-attempts (repeatable), e.g. --label-max-attempts code-review=3 so raising one label's bound doesn't revive another label's stale tasks (N=0 = retry forever for that label)")
@@ -38,9 +39,24 @@ def register_supervise_commands(
         metavar="LABEL",
         help="never send the generic idle-confirm nudge to a task carrying this label (repeatable) -- for a task type that owns its own resume path (an in-process evaluator, or an external one driven entirely through this CLI), an idle STARTED task with no new activity is its correct resting state, not an unfinished turn",
     )
+    p.add_argument(
+        "--idle-nudge-interval",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="seconds between periodic idle re-check wakes (default: 60)",
+    )
+    p.add_argument(
+        "--wake-filter-command",
+        default=None,
+        metavar="JSON",
+        help="JSON command argv invoked before waking an idle task; receives task JSON on stdin and returns {\"wake\": bool, \"reason\": str, \"message\"?: str}",
+    )
     p.add_argument("--no-pair", action="store_true")
-    p.add_argument("--headless-agent", default="task-worker", metavar="AGENT")
+    p.add_argument("--headless-agent", default="task-worker", metavar="AGENT", help="agent-bridge agent for headless bodies (default: task-worker); with --pool, '@host' targets the agent named after each selected pool host")
     p.add_argument("--charter", metavar="AGENT", help="optional .github/agents/<charter>.agent.md behavior overlay -- passed as Copilot's own --agent flag on the launched session, independent of the venue targeted by --headless-agent")
+    p.add_argument("--model", default=None, metavar="MODEL", help="optional model override applied per spawned session (e.g. gpt-6.2-sol)")
+    p.add_argument("--reasoning-effort", default=None, metavar="EFFORT", help="optional reasoning-effort override applied per spawned session (e.g. low|medium|high)")
     p.add_argument("--ci-repair-bindings", metavar="JSON", help="explicit allowed CI repair venue/charter/workspace selections")
     p.add_argument("--restricted-worker", metavar="JSON", help="trusted provider command and pinned dispatch-only container projection")
     p.add_argument("--ci-repair-admission-command", metavar="JSON", help="independent launch-time CI provenance/policy/auth admission argv")
@@ -78,6 +94,8 @@ def register_supervise_commands(
     rp.add_argument("--script-label", action="append", metavar="LABEL")
     rp.add_argument("--disposable-cli-label", action="append", metavar="LABEL")
     rp.add_argument("--idle-nudge-exempt-label", action="append", metavar="LABEL")
+    rp.add_argument("--idle-nudge-interval", type=float, default=None, metavar="SECONDS")
+    rp.add_argument("--wake-filter-command", default=None, metavar="JSON")
     rp.add_argument(
         "--steering-disallowed-label",
         action="append",
@@ -87,6 +105,8 @@ def register_supervise_commands(
     rp.add_argument("--headless-agent", metavar="AGENT")
     rp.add_argument("--restricted-worker", metavar="JSON")
     rp.add_argument("--charter", metavar="AGENT")
+    rp.add_argument("--model", default=None, metavar="MODEL")
+    rp.add_argument("--reasoning-effort", default=None, metavar="EFFORT")
     rp.add_argument("--evaluator", metavar="SPEC")
     rp.add_argument("--evaluator-ref")
     rp.add_argument("--interval", type=float, default=30.0)

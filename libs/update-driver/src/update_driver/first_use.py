@@ -11,11 +11,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from agent_procutil import no_window_kwargs
 
 from . import core
+from ._directory import create_queue_directory
 from .participant import ENVIRONMENT_KEY, borrowed_custody, participant_environment
 
 
@@ -28,6 +29,7 @@ RECIPES = {
     "agent-logger": "AGENT_LOGGER",
     "agent-bridge": "AGENT_BRIDGE",
     "agent-mcp": "AGENT_MCP",
+    "agent-dispatch": "AGENT_DISPATCH",
 }
 LOGGER_COMMANDS = (
     ("agent-logger", "agent_logger"),
@@ -38,6 +40,7 @@ LOGGER_COMMANDS = (
     ("session-sync", "agent_logger.sync.engine"),
 )
 PROTOCOL = 1
+FOREGROUND_CONTRACT = "copilot-extensions.first-use-execution/1/foreground-finite-v1"
 INSTALLER_ACTIONS = ("provision", "stamp", "stamp-provision", "install")
 CONTEXT_KEYS = (
     "HOME", "USERPROFILE", "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_PLUGIN_ROOT",
@@ -80,6 +83,20 @@ MCP_CONTEXT_KEYS = (
     "AGENT_MCP_NO_CUTOVER", "AGENT_MCP_CUTOVER_DRAIN_TIMEOUT",
     "AGENT_MCP_CUTOVER_HEALTH_TIMEOUT", "AGENT_MCP_NO_VERSION_REAP",
 )
+DISPATCH_SMOKE_KEYS = (
+    "COPILOT_PLUGIN_INSTALL_SMOKE", "COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP",
+    "COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD",
+)
+DISPATCH_CONTEXT_KEYS = (
+    "HOME", "USERPROFILE", "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_PLUGIN_ROOT",
+    "PATH", "UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR",
+    "AGENT_DISPATCH_HOME", "AGENT_DISPATCH_INSTALLATION_ID",
+    "AGENT_DISPATCH_NO_SELFPROVISION", "AGENT_DISPATCH_PINNED_CONTEXT",
+    "AGENT_DISPATCH_ALLOW_DOWNGRADE", "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
+    "AGENT_DISPATCH_SUPERVISE_MACHINE", "AGENT_DISPATCH_BASE_PYTHON",
+    "AGENT_DISPATCH_INSTALLATION_CONFIG",
+    *DISPATCH_SMOKE_KEYS,
+)
 BRIDGE_HELPERS = (
     "installer-engine.ps1", "installer-engine.sh",
     "installer_engine.py", "installer_engine_health.py", "installer_engine_process.py", "runtime_launcher.py",
@@ -109,6 +126,27 @@ MCP_HELPERS = (
     "versioned_runtime_construction.py", "versioned_runtime_source.py",
     "versioned_runtime_publication.py", "versioned_runtime_leases.py", "uninstall-profile.json",
     "versioned_runtime_cache.py", "daemon_instance_runtime.pyz",
+)
+DISPATCH_HELPERS = (
+    "installer-engine.ps1", "installer-engine.sh",
+    "installation-context/cold-first-use.ps1",
+    "installer_provider_roots.py", "versioned_runtime_identity.py",
+    "bootstrap-uv.ps1", "bootstrap-uv.sh", "installer-instance-python-version.txt",
+    "installer_driver.py",
+    "installer_engine.py", "installer_engine_health.py", "installer_engine_process.py", "runtime_launcher.py",
+    "installer_wheel_inputs.py", "installer_wheel_snapshot.py", "installer_wheel_acquisition.py",
+    "installer_dependency_policy.py", "installer_dependency_config.py", "installer_dependency_arguments.py",
+    "installer_source_build.py", "installer_source_wheel_cache.py",
+    "installation-context/installation_context.py",
+    "installation-context/installation-context.ps1", "installation-context/installation-context.sh",
+    "install.ps1", "install.sh", "versioned_runtime_native.ps1", "versioned_runtime.py",
+    "versioned_runtime_construction.py", "versioned_runtime_source.py",
+    "versioned_runtime_publication.py", "versioned_runtime_leases.py",
+    "versioned_runtime_cache.py", "daemon_instance_runtime.pyz",
+    "installer-instance-reconcile.ps1", "installer-instance-reconcile.sh", "installer_instance_reconcile.py",
+    "installer_retained_content.py",
+    "source-runtime.ps1", "source-runtime.sh", "supervisor-lifecycle.ps1", "base-python.ps1",
+    "runtime-gate.ps1", "runtime-gate.sh", "resolve-runtime.ps1", "resolve-runtime.sh",
 )
 
 
@@ -153,6 +191,11 @@ def _environment(payload: Path) -> dict[str, str]:
         "AGENT_BRIDGE_CONFIG_DIR", "AGENT_BRIDGE_INSTALL_DIR",
         "AGENT_MCP_VALIDATED_CONTEXT", "AGENT_MCP_PAYLOAD_ROOT", "AGENT_MCP_ACTION",
         "AGENT_MCP_MARKETPLACE_ROOT",
+        "AGENT_DISPATCH_VALIDATED_CONTEXT", "AGENT_DISPATCH_PAYLOAD_ROOT",
+        "AGENT_DISPATCH_ACTION", "AGENT_DISPATCH_DRY_RUN", "AGENT_DISPATCH_FORCE",
+        "AGENT_DISPATCH_CONFIG_DIR", "AGENT_DISPATCH_INSTALL_DIR",
+        "AGENT_DISPATCH_ROUTING_DIR", "AGENT_DISPATCH_RUN_DIR",
+        "AGENT_DISPATCH_COMMAND_MODULE",
     ):
         result.pop(key, None)
     return result
@@ -206,6 +249,22 @@ def _inspect_payload(
         or manifest.get("windowsCatalogShim") != "cmd"
     ):
         raise ProvisionError("MCP first use requires its native installer lifecycle and CMD catalog")
+    if plugin == "agent-dispatch":
+        if (
+            any(not (scripts / name).is_file() for name in DISPATCH_HELPERS)
+            or not (payload / "src/agent_dispatch/windows-scheduling.ps1").is_file()
+            or (
+                os.path.lexists(runtime_root / "action-controls.json")
+                and not (scripts / "action_controls.py").is_file()
+            )
+        ):
+            raise ProvisionError("Dispatch first use requires its complete materialized installation helpers")
+        if "AGENT_DISPATCH_INSTALLATION_CONFIG" in os.environ:
+            raise ProvisionError("Dispatch first use requires its default installation policy")
+        if any(key in os.environ for key in DISPATCH_SMOKE_KEYS):
+            raise ProvisionError("Dispatch first use does not support installer smoke controls")
+        if manifest.get("installerLifecycle") is not True or manifest.get("windowsCatalogShim") != "cmd":
+            raise ProvisionError("Dispatch first use requires its native lifecycle and CMD catalog declaration")
     if plugin == "agent-bridge" and sys.platform.startswith("linux"):
         for tool in ("xargs", "seq"):
             if shutil.which(tool) is None:
@@ -239,9 +298,9 @@ def _inspect_payload(
         raise ProvisionError("owning plugin self-provisioning is disabled")
     if prefix + "_PINNED_CONTEXT" in os.environ:
         raise ProvisionError("pinned identity reads require a prepared owning runtime")
-    if plugin in ("agent-ssh", "agent-codespaces", "agent-logger", "agent-bridge", "agent-mcp"):
+    if plugin in ("agent-ssh", "agent-codespaces", "agent-logger", "agent-bridge", "agent-mcp", "agent-dispatch"):
         label = {"agent-ssh": "SSH", "agent-codespaces": "CodeSpaces", "agent-logger": "Logger",
-                 "agent-bridge": "Bridge", "agent-mcp": "MCP"}[plugin]
+                 "agent-bridge": "Bridge", "agent-mcp": "MCP", "agent-dispatch": "Dispatch"}[plugin]
         if (
             (plugin != "agent-logger" and manifest.get("module") != plugin.replace("-", "_"))
             or manifest.get("legacyRuntimeRoot") != "." + plugin
@@ -251,7 +310,7 @@ def _inspect_payload(
             }
         ):
             raise ProvisionError(f"{label} first use requires its declared native runtime gate")
-    if plugin in ("agent-codespaces", "agent-logger", "agent-bridge", "agent-mcp") and (
+    if plugin in ("agent-codespaces", "agent-logger", "agent-bridge", "agent-mcp", "agent-dispatch") and (
         prefix + "_INSTALLATION_ID" in os.environ
         or runtime_root != Path.home() / ("." + plugin)
         or not (
@@ -349,6 +408,7 @@ def _inspect_payload(
 
 def inspect(
     payload: Path, runtime_root: Path, project: Path, *, installer_action: str = "provision",
+    caller_owned: bool = False,
 ) -> dict[str, Any]:
     """Read canonical owning-source admission without mutating either installation."""
     if installer_action not in INSTALLER_ACTIONS:
@@ -362,11 +422,19 @@ def inspect(
             "--project", str(project), "--installer-action", installer_action,
         ],
     )
-    result = subprocess.run(
-        argv, executable=argv[0], env={**_environment(payload), **imports}, cwd=project,
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-        timeout=60, **no_window_kwargs(),
-    )
+    if caller_owned:
+        from agent_procutil.owned_process import run_caller_owned
+
+        result = run_caller_owned(
+            list(argv), env={**_environment(payload), **imports}, cwd=project,
+            timeout=60, max_stdout_bytes=65536, max_stderr_bytes=65536,
+        )
+    else:
+        result = subprocess.run(
+            argv, executable=argv[0], env={**_environment(payload), **imports}, cwd=project,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+            timeout=60, **no_window_kwargs(),
+        )
     if result.returncode != 0:
         raise ProvisionError("owning source/publication admission failed:\n" + result.stderr)
     document: object = json.loads(result.stdout)
@@ -375,12 +443,35 @@ def inspect(
     return document
 
 
-def enqueue(
+def execution_contract() -> dict[str, Any]:
+    """This imported generation's support, not a declaration for the native bootstrap fronts."""
+    return {
+        "contract": "copilot-extensions.first-use-execution", "revision": 1,
+        "capabilities": ["foreground-finite-v1"], "scope": "python-provision-only",
+        "entrypoint": "update_driver.first_use foreground",
+        "foundation": "preexisting-required",
+    }
+
+
+def _dispatch_foundation_context(root: Path) -> dict[str, str]:
+    operation = core.foundation_status(root=root)
+    if operation is None or operation.state != "completed":
+        return {}
+    from .foundation_inputs import FoundationInputError
+    from .foundation_linux import prerequisite_environment
+
+    bootstrap = root / "bootstrap" / operation.operation_id
+    try:
+        return prerequisite_environment(bootstrap, path=os.environ.get("PATH", ""))
+    except (OSError, FoundationInputError) as error:
+        raise ProvisionError("Dispatch foundation prerequisites are unavailable or invalid") from error
+
+
+def _prepare(
     payload: Path, runtime_root: Path, project: Path, *, root: Path | None = None,
     expected_source: str | None = None, client_only: bool = False,
-    installer_action: str = "provision",
-) -> core.Request:
-    """Accept only the fixed owning lifecycle actions into the existing queue."""
+    installer_action: str = "provision", foreground: bool = False,
+) -> tuple[core.RequestSpec, core.TrustedRunner]:
     if ENVIRONMENT_KEY in os.environ or participant_environment():
         raise ProvisionError("nested first-use submission is unsupported; retain the current installation owner")
     if type(client_only) is not bool:
@@ -395,7 +486,10 @@ def enqueue(
     for installation in (Path(payload), Path(runtime_root)):
         if execution_root.is_relative_to(installation) or installation.is_relative_to(execution_root):
             raise ProvisionError("execution root must be separate from owning payload and installation")
-    admission = inspect(payload, runtime_root, project, installer_action=installer_action)
+    admission = (
+        inspect(payload, runtime_root, project, installer_action=installer_action, caller_owned=True)
+        if foreground else inspect(payload, runtime_root, project, installer_action=installer_action)
+    )
     if client_only and admission["plugin"] != "agent-vault":
         raise ProvisionError("client-only selection is unsupported by the owning installer")
     if expected_source is not None and admission["source_fingerprint"] != expected_source:
@@ -415,24 +509,55 @@ def enqueue(
         "agent-logger": LOGGER_CONTEXT_KEYS,
         "agent-bridge": BRIDGE_CONTEXT_KEYS,
         "agent-mcp": MCP_CONTEXT_KEYS,
+        "agent-dispatch": DISPATCH_CONTEXT_KEYS,
     }[admission["plugin"]]
     context = {key: os.environ[key] for key in context_keys if key in os.environ}
+    if admission["plugin"] == "agent-dispatch" and sys.platform.startswith("linux"):
+        context.update(_dispatch_foundation_context(execution_root))
     context["COPILOT_PLUGIN_ROOT"] = str(payload)
-    return core.enqueue(
+    return (
         core.RequestSpec(
             "owning-plugin-provision",
             argv=(
                 ("--installer-action", installer_action) if installer_action != "provision" else
                 ("--client-only",) if client_only else ()
-            ),
+            ) + (("--execution-contract", FOREGROUND_CONTRACT) if foreground else ()),
             source=encoded, cwd=str(project),
             context=tuple(context.items()),
         ),
-        runner=core.TrustedRunner(
+        core.TrustedRunner(
             argv, str(project), env=tuple(imports.items()), context_keys=context_keys,
         ),
-        root=root, coalesce_running=True,
     )
+
+
+def enqueue(
+    payload: Path, runtime_root: Path, project: Path, *, root: Path | None = None,
+    expected_source: str | None = None, client_only: bool = False,
+    installer_action: str = "provision",
+) -> core.Request:
+    """Preserve the legacy queued lifetime until its callers explicitly migrate."""
+    spec, runner = _prepare(
+        payload, runtime_root, project, root=root, expected_source=expected_source,
+        client_only=client_only, installer_action=installer_action,
+    )
+    return core.enqueue(spec, runner=runner, root=root, coalesce_running=True)
+
+
+def foreground(
+    payload: Path, runtime_root: Path, project: Path, *, execution_contract: str,
+    root: Path | None = None, expected_source: str | None = None,
+    client_only: bool = False, installer_action: str = "provision",
+    on_admitted: Callable[[core.Request], None] | None = None,
+) -> core.Request:
+    """Run one fixed provision operation in an already available receiving runtime."""
+    if execution_contract != FOREGROUND_CONTRACT:
+        raise ProvisionError("unsupported required first-use execution contract")
+    spec, runner = _prepare(
+        payload, runtime_root, project, root=root, expected_source=expected_source,
+        client_only=client_only, installer_action=installer_action, foreground=True,
+    )
+    return core.run_explicit(spec, runner=runner, root=root, on_admitted=on_admitted)
 
 
 def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False) -> int:
@@ -466,12 +591,13 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
                 "agent-pull-requests", "agent-ssh", "agent-codespaces", "agent-logger",
                 "agent-bridge",
                 "agent-mcp",
+                "agent-dispatch",
             }
             inputs = _path(
                 runtime_root / ".install-stage" if legacy_stage
                 else root / "provision-inputs"
             )
-            inputs.mkdir(mode=0o700, parents=True, exist_ok=True)
+            create_queue_directory(inputs, exist_ok=True)
             destination = inputs / custody.request_id
             if legacy_stage:
                 # Keep legacy staging reapers off this live, queue-owned native tree.
@@ -495,6 +621,9 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
             return 1
         custody.assert_owned()
         environment = _environment(payload)
+        if admission["plugin"] == "agent-dispatch":
+            for key in ("AGENT_DISPATCH_INSTALLATION_CONFIG", *DISPATCH_SMOKE_KEYS):
+                environment.pop(key, None)
         # This trusted adapter, not ambient caller hints, attests the copied
         # source after queue authentication and full before/after verification.
         environment["COPILOT_PLUGIN_INSTALL_STAGED"] = "1"
@@ -504,7 +633,11 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
         environment["PATH"] = os.pathsep.join(filter(None, (
             str(Path(sys.executable).parent), environment.get("PATH"),
         )))
-        if os.name == "nt" and admission["plugin"] in {"agent-mcp", "agent-vault"} and installer_action == "provision":
+        # These installers enter the native installer driver; without this live owner
+        # it queues a child request behind this running one and waits on itself.
+        if os.name == "nt" and installer_action in {"provision", "install"} and (
+            admission["plugin"] in {"agent-bridge", "agent-mcp", "agent-vault", "agent-dispatch"}
+        ):
             environment.update(participant_environment())
             environment["COPILOT_EXTENSIONS_NATIVE_INSTALLER"] = admission["plugin"]
         code = _run_installer(
@@ -610,6 +743,14 @@ export PATH="$(dirname -- "$uv"):$PATH"
 exec "$BASH" "$1/scripts/init.sh" provision --install-dir "$2"
 """
             argv = [shell, "-c", command, "mcp-first-use", str(payload), str(runtime_root)]
+        elif plugin_id == "agent-dispatch" and installer_action == "provision":
+            command = """
+set -eu
+source "$1/scripts/bootstrap-uv.sh"
+resolve_uv_bootstrap_python "$1/scripts/installer-instance-python-version.txt" Prepare >/dev/null
+exec "$BASH" "$1/scripts/install.sh" provision --install-dir "$2"
+"""
+            argv = [shell, "-c", command, "dispatch-first-use", str(payload), str(runtime_root)]
     else:
         raise ProvisionError("native plugin provision execution is not qualified on this platform")
     if plugin_id == "agent-logger":
@@ -633,17 +774,22 @@ exec "$BASH" "$1/scripts/init.sh" provision --install-dir "$2"
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("submit", "_inspect"):
+    for action in ("submit", "foreground", "_inspect"):
         command = commands.add_parser(action)
         command.add_argument("--payload", type=Path, required=True)
         command.add_argument("--runtime-root", type=Path, required=True)
         command.add_argument("--project", type=Path, required=True)
         command.add_argument("--installer-action", choices=INSTALLER_ACTIONS, default="provision")
-        if action == "submit":
+        if action != "_inspect":
             command.add_argument("--root", type=Path)
             command.add_argument("--expected-source")
             command.add_argument("--client-only", action="store_true")
-            command.add_argument("--wait", action="store_true")
+            if action == "submit":
+                command.add_argument("--wait", action="store_true")
+            else:
+                command.add_argument(
+                    "--execution-contract", required=True, choices=(FOREGROUND_CONTRACT,),
+                )
     execute = commands.add_parser("_execute")
     execute.add_argument("--root", type=Path, required=True)
     execute.add_argument("--admission", required=True)
@@ -661,6 +807,20 @@ def main() -> int:
                 json.loads(arguments.admission), root=arguments.root,
                 client_only=arguments.client_only,
             )
+        if arguments.action == "foreground":
+            result = foreground(
+                arguments.payload, arguments.runtime_root, arguments.project,
+                execution_contract=arguments.execution_contract, root=arguments.root,
+                expected_source=arguments.expected_source, client_only=arguments.client_only,
+                installer_action=arguments.installer_action,
+                on_admitted=lambda request: print(json.dumps({
+                    "request_id": request.id, "state": request.state,
+                }), flush=True),
+            )
+            if result.state != "completed" or result.exit_code is None:
+                raise ProvisionError("foreground provision requires explicit identity-bound recovery")
+            core.wait(result.id, root=arguments.root, output=sys.stderr)
+            return result.exit_code
         request = enqueue(
             arguments.payload, arguments.runtime_root, arguments.project, root=arguments.root,
             expected_source=arguments.expected_source,

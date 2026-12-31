@@ -15,9 +15,9 @@ import sys
 import tempfile
 import time
 from contextlib import ExitStack, nullcontext
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from collections.abc import Callable
 from typing import Any, NoReturn, cast
 from unittest.mock import patch
 
@@ -44,7 +44,7 @@ def _function(path: Path, name: str, namespace: dict[str, Any]) -> Callable[...,
     return cast(Callable[..., Any], function)
 
 
-def _module(path: Path, name: str) -> ModuleType:
+def _module(path: Path, name: str) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise ContractViolation(f"cannot load {path.name}")
@@ -195,19 +195,34 @@ def _check_receipt_judgment(source: Path) -> None:
         def unowned(*_args: object, **_kwargs: object) -> NoReturn:
             raise ContractViolation("targeted installer bypassed the receipt owner")
 
-        def result(status: str, rc: int | None, version: str | None, complete: bool, duration: float) -> SimpleNamespace:
-            return SimpleNamespace(
-                status=status, rc=rc, receipt_version=version, receipt_complete=complete, duration_s=duration,
-            )
+        @dataclasses.dataclass
+        class FixtureResult:
+            status: str
+            rc: int | None
+            receipt_version: str | None
+            receipt_complete: bool
+            duration_s: float
+            diagnostics: dict[str, Any] | None = None
+
+        class FixtureLaunch:
+            helper = None
+
+            def __init__(self, _environment: dict[str, str], *, plugin: str) -> None:
+                self.plugin = plugin
+
+            def finish(self, outcome: str, **_kwargs: Any) -> dict[str, str]:
+                return {"plugin": self.plugin, "outcome": outcome}
 
         runner_namespace = {
             "__package__": package_name, "codecs": codecs, "io": io, "math": math, "os": os,
             "subprocess": subprocess, "sys": sys, "tempfile": tempfile, "time": time,
-            "ExitStack": ExitStack, "InstallerRun": result, "_WATCHDOG_EXIT": watchdog,
+            "ExitStack": ExitStack, "InstallerRun": FixtureResult, "_WATCHDOG_EXIT": watchdog,
+            "Launch": FixtureLaunch, "dataclasses": dataclasses,
             "_spawn": spawn, "SyncProcessOutput": Capture, "_kill_tree": lambda *_args: None,
             "contained_test_mode": lambda: True, "_judge": judge,
         }
         _function(source / "installer_run.py", "_run_installer", runner_namespace)
+        _function(source / "installer_run.py", "_run_with_resources", runner_namespace)
         owned = _function(source / "installer_run.py", "run_installer", runner_namespace)
         process = SimpleNamespace(run=unowned, SubprocessError=subprocess.SubprocessError)
         output = SimpleNamespace(
@@ -220,13 +235,19 @@ def _check_receipt_judgment(source: Path) -> None:
             "installer_run": SimpleNamespace(run_installer=owned), "subprocess": process,
             "output": output, "powershell_file_target": lambda _argv: None,
         })
-        execute = _function(source / "update_runtime.py", "_execute_runtime_step", {
+        events: list[tuple[str, dict[str, str], str]] = []
+        execute = _function(source / "update_runtime.py", "_execute_runtime_installer_step", {
             "__package__": package_name, "update_runtime_plan": SimpleNamespace(RuntimeUpdateStep=object),
             "functools": functools, "_run_human_installer": adapter, "output": output,
-            "subprocess": process,
+            "subprocess": process, "cast": cast, "_DiagnosticOptions": dict,
+            "update_events": SimpleNamespace(
+                installer_diagnostics=lambda component, reference, *, phase:
+                    events.append((component, reference, phase)),
+            ),
         })
+        execute = _function(source / "update_runtime.py", "_execute_runtime_step", execute.__globals__)
         step = SimpleNamespace(
-            status="", name="agent-example", source=None, runtime_root=root, project_root=None,
+            status="", phase="runtime_reconcile", name="agent-example", source=None, runtime_root=root, project_root=None,
             payload=Path("receipt-contract-payload"), source_target=None, artifact=Path("receipt-contract-payload"),
             environment={}, deadline_s=60, target_version="2", argv=("installer",), fallback_argv=(),
         )
@@ -243,9 +264,19 @@ def _check_receipt_judgment(source: Path) -> None:
             state.update(rc=rc, expired=expired, deployed=version)
             step.target_version = target
             calls.clear()
+            events.clear()
             status = execute(step)
             _expect(len(calls) == 1 and status.startswith(expected),
                     f"{label}: targeted installer outcome ignored its receipt or failure")
+            _expect(
+                events == [(
+                    "agent-example@copilot-extensions",
+                    {"plugin": "agent-example",
+                     "outcome": "timeout" if expired or rc == watchdog else "returned"},
+                    "runtime_reconcile",
+                )],
+                f"{label}: per-app evidence did not keep its runtime phase",
+            )
 
 
 def check_machine_gate(source: Path) -> list[str]:
@@ -266,11 +297,11 @@ def _check_machine_gate(source: Path) -> None:
     package_name = "_install_machine_gate_contract"
     package = ModuleType(package_name)
     package.__path__ = []
-    config = ModuleType(f"{package_name}.config")
-    identity = ModuleType(f"{package_name}.machine_identity")
-    reconcile = ModuleType(f"{package_name}.reconcile")
-    runtime = ModuleType(f"{package_name}.update_runtime")
-    application = ModuleType(f"{package_name}.update_runtime_application")
+    config: Any = ModuleType(f"{package_name}.config")
+    identity: Any = ModuleType(f"{package_name}.machine_identity")
+    reconcile: Any = ModuleType(f"{package_name}.reconcile")
+    runtime: Any = ModuleType(f"{package_name}.update_runtime")
+    application: Any = ModuleType(f"{package_name}.update_runtime_application")
     modules = {
         module.__name__: module
         for module in (package, config, identity, reconcile, runtime, application)
@@ -303,16 +334,19 @@ def _check_machine_gate(source: Path) -> None:
             "__name__": application.__name__, "__package__": package_name,
             "dataclasses": dataclasses,
         })
+        _module(source / "excluded_runtime_units.py", f"{package_name}.excluded_runtime_units")
         planner = _module(source / "update_runtime_plan.py", f"{package_name}.update_runtime_plan")
         planner.__dict__["shutil"] = SimpleNamespace(which=lambda name: name)
         namespace = {
             "__package__": package_name,
             "update_runtime_plan": planner,
-            "functools": functools,
+            "functools": functools, "cast": cast, "_DiagnosticOptions": dict,
         }
+        _function(source / "update_runtime.py", "_execute_runtime_installer_step", namespace)
         execute = _function(source / "update_runtime.py", "_execute_runtime_step", namespace)
-        name = "agent-example"
+        name = "agent-codespaces"
         reconcile.__dict__.update(
+            _home=lambda: root,
             core_installed_payload_dir=lambda name: payload, payload_version=lambda path: "2",
             runtime_deployed_version=lambda *args, **kwargs: "1",
             _versions_equal=lambda first, second: first == second, _zero_downtime_update=lambda path: False,
@@ -348,8 +382,13 @@ def _check_case(
     force: bool, explicit_context: bool, payload: Path, anchor: Path, context: Path, name: str,
     scope: str, allowed: dict[str, set[str]], present: bool, failure: str | None, admitted: bool,
 ) -> None:
-    detected, gate_reads, presence_reads, consulted, prepared, invoked = [], [], [], [], [], []
-    selected_config = []
+    detected: list[Path] = []
+    gate_reads: list[Path] = []
+    presence_reads: list[Path] = []
+    consulted: list[Any] = []
+    prepared: list[Any] = []
+    invoked: list[Any] = []
+    selected_config: list[SimpleNamespace] = []
 
     def load_config() -> SimpleNamespace:
         if failure == "anchor":

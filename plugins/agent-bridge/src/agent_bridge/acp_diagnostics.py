@@ -25,10 +25,13 @@ manual log correlation into an immediately actionable error message.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 # The exact message acp's NdjsonTransport.receive() logs on a JSON parse
 # failure (see the module docstring above). Matching on it is inherently a
@@ -102,3 +105,264 @@ def describe_truncated_child(records: list[CapturedParseError]) -> str:
         "cleanly, not a real transport drop; check for an upstream copilot "
         "CLI regression before assuming a transient network/process issue"
     )
+
+
+class AcpConnectionClosedError(ConnectionError):
+    """Structured diagnostic when a child ACP process closes its connection."""
+
+    def __init__(
+        self,
+        base_error: str,
+        *,
+        exit_code: int | None = None,
+        stderr_tail: str = "",
+        truncation_note: str = "",
+        attempts: int | None = None,
+    ) -> None:
+        self.base_error = (base_error or "Connection closed").strip()
+        self.exit_code = exit_code
+        self.stderr_tail = (stderr_tail or "").strip()
+        self.truncation_note = (truncation_note or "").strip()
+        self.attempts = attempts
+        parts = [self.base_error]
+        if self.exit_code is not None:
+            parts.append(f"exit_code={self.exit_code}")
+        if self.truncation_note:
+            parts.append(self.truncation_note)
+        message = " -- ".join(parts)
+        if self.stderr_tail:
+            message = f"{message}\n{self.stderr_tail}"
+        super().__init__(message)
+
+    def to_detail(self) -> dict[str, Any]:
+        detail: dict[str, Any] = {
+            "reason": "acp_connection_closed",
+            "detail": str(self),
+            "error": self.base_error,
+        }
+        if self.exit_code is not None:
+            detail["exit_code"] = self.exit_code
+        if self.stderr_tail:
+            detail["stderr_tail"] = self.stderr_tail
+        if self.truncation_note:
+            detail["truncation_note"] = self.truncation_note
+        if self.attempts is not None:
+            detail["attempts"] = self.attempts
+        return detail
+
+
+async def capture_closed_connection(
+    exc: ConnectionError,
+    *,
+    client: Any = None,
+    proc: Any = None,
+    parse_errors: list[CapturedParseError] | None = None,
+    stderr_tail: str = "",
+    attempts: int | None = None,
+) -> AcpConnectionClosedError:
+    """Enrich an ACP ``ConnectionError`` with child exit status and stderr."""
+    if proc is not None and getattr(proc, "returncode", None) is None:
+        wait = getattr(proc, "wait", None)
+        if callable(wait):
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, TypeError, OSError):
+                await asyncio.wait_for(wait(), timeout=0.2)
+    stderr_task = getattr(client, "_stderr_task", None) if client is not None else None
+    if isinstance(stderr_task, asyncio.Task) and not stderr_task.done():
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError, Exception):
+            await asyncio.wait_for(asyncio.shield(stderr_task), timeout=0.1)
+
+    exit_code: int | None = exc.exit_code if isinstance(exc, AcpConnectionClosedError) else None
+    if exit_code is None and client is not None:
+        host_code = getattr(client, "host_child_exit_code", None)
+        if type(host_code) is int:
+            exit_code = host_code
+    if exit_code is None and proc is not None:
+        proc_code = getattr(proc, "returncode", None)
+        if type(proc_code) is int:
+            exit_code = proc_code
+
+    tail = stderr_tail or (exc.stderr_tail if isinstance(exc, AcpConnectionClosedError) else "")
+    if not tail and client is not None:
+        reader = getattr(client, "stderr_tail", None)
+        if callable(reader):
+            with contextlib.suppress(Exception):
+                tail = str(reader() or "")
+
+    truncation = (
+        exc.truncation_note if isinstance(exc, AcpConnectionClosedError) and exc.truncation_note
+        else describe_truncated_child(parse_errors or [])
+    )
+    base = exc.base_error if isinstance(exc, AcpConnectionClosedError) else (str(exc) or "Connection closed")
+    return AcpConnectionClosedError(
+        base,
+        exit_code=exit_code,
+        stderr_tail=tail,
+        truncation_note=truncation,
+        attempts=attempts if attempts is not None else (
+            exc.attempts if isinstance(exc, AcpConnectionClosedError) else None
+        ),
+    )
+
+
+def connection_error_detail(exc: ConnectionError) -> dict[str, Any]:
+    """Return a structured HTTP error detail dict for an ACP ``ConnectionError``."""
+    if isinstance(exc, AcpConnectionClosedError):
+        return exc.to_detail()
+    text = str(exc) or "Connection closed"
+    return {"reason": "acp_connection_closed", "detail": text, "error": text}
+
+
+def unwrap_resume_error(
+    exc: BaseException,
+) -> ConnectionError | TimeoutError | asyncio.TimeoutError | None:
+    """Unwrap a ``ConnectionError`` or timeout from a ``ConnectError`` wrapper.
+
+    Pending-cleanup errors (``RemoteSpawnCleanupPendingError`` /
+    ``CleanupPendingConnectError``) are never unwrapped so callers retain
+    ownership/fences when child teardown is unconfirmed.
+    """
+    from .connect import ConnectError
+    from .session_host.spawner import RemoteSpawnCleanupPendingError
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, RemoteSpawnCleanupPendingError):
+            return None
+        if isinstance(cur, (ConnectionError, TimeoutError, asyncio.TimeoutError)):
+            return cur
+        if not isinstance(cur, ConnectError):
+            return None
+        next_exc = cur.cause if isinstance(cur.cause, BaseException) else cur.__cause__
+        cur = next_exc
+    return None
+
+
+async def settle_pending_resume_teardown(session: Any, db: Any) -> None:
+    """Settle an earlier failed classic-child teardown before admitting another spawn."""
+    pending = getattr(session, "_pending_teardown", None)
+    if pending is None:
+        return
+    pending_client, pending_proc = pending
+    await teardown_failed_resume_client(
+        pending_client, session=session, db=db, proc=pending_proc,
+    )
+    setattr(session, "_pending_teardown", None)
+
+
+async def _terminate_retained_proc(proc: Any) -> None:
+    """Retry process-tree termination directly on a retained subprocess."""
+    from .acp_client import _terminate_process_tree
+
+    await _terminate_process_tree(proc)
+
+
+def _proc_still_alive(proc: Any) -> bool:
+    return isinstance(proc, asyncio.subprocess.Process) and proc.returncode is None
+
+
+async def teardown_failed_resume_client(
+    client: Any,
+    *,
+    session: Any,
+    db: Any,
+    proc: Any = None,
+) -> None:
+    """Shut down a failed resume client or retain cleanup-pending if unconfirmed.
+
+    If ``client.shutdown()`` raises, is cancelled, or leaves a real spawned
+    subprocess alive, retains ``(client, proc)`` on ``session._pending_teardown``
+    and marks the session ``STOPPED`` so callers retain workspace ownership and
+    launch gates and can retry teardown through the retained process owner.
+    """
+    import time
+
+    from .session_host.spawner import RemoteSpawnCleanupPendingError
+    from .session_state import publish
+    from .session_status import SessionStatus
+
+    if client is None and proc is None:
+        setattr(session, "_pending_teardown", None)
+        publish(session, client=None)
+        return
+    try:
+        if client is not None:
+            await client.shutdown()
+        if _proc_still_alive(proc):
+            await _terminate_retained_proc(proc)
+    except asyncio.CancelledError:
+        setattr(session, "_pending_teardown", (client, proc))
+        publish(session, status=SessionStatus.STOPPED)
+        db.update_session_status(session.session_id, SessionStatus.STOPPED.value, time.time())
+        raise
+    except Exception as shutdown_exc:
+        setattr(session, "_pending_teardown", (client, proc))
+        publish(session, status=SessionStatus.STOPPED)
+        db.update_session_status(session.session_id, SessionStatus.STOPPED.value, time.time())
+        if session.event_log:
+            session.event_log.append(
+                "remote_launch_cleanup_pending",
+                {"message": f"ACP child teardown failed: {shutdown_exc}"},
+            )
+        raise RemoteSpawnCleanupPendingError(
+            f"ACP resume teardown failed for {session.session_id}; retaining workspace ownership"
+        ) from shutdown_exc
+    if _proc_still_alive(proc):
+        setattr(session, "_pending_teardown", (client, proc))
+        publish(session, status=SessionStatus.STOPPED)
+        db.update_session_status(session.session_id, SessionStatus.STOPPED.value, time.time())
+        if session.event_log:
+            session.event_log.append(
+                "remote_launch_cleanup_pending",
+                {"message": "ACP child remained alive after teardown"},
+            )
+        raise RemoteSpawnCleanupPendingError(
+            f"ACP resume child remained alive after teardown for {session.session_id}; "
+            "retaining workspace ownership"
+        )
+    setattr(session, "_pending_teardown", None)
+    publish(session, client=None)
+
+
+async def cleanup_interrupted_resume_client(
+    client: Any, *, session: Any, db: Any, proc: Any = None,
+) -> None:
+    """Teardown when an attempt aborts before normal cleanup, retaining failed obligations."""
+    import time
+
+    from .session_state import publish
+    from .session_status import SessionStatus
+
+    failed = False
+    if client is not None or _proc_still_alive(proc):
+        try:
+            if client is not None:
+                await client.shutdown()
+            if _proc_still_alive(proc):
+                await _terminate_retained_proc(proc)
+        except asyncio.CancelledError:
+            setattr(session, "_pending_teardown", (client, proc))
+            if session.status == SessionStatus.STARTING:
+                publish(session, status=SessionStatus.STOPPED)
+                db.update_session_status(session.session_id, SessionStatus.STOPPED.value, time.time())
+            raise
+        except Exception as shutdown_exc:
+            failed = True
+            setattr(session, "_pending_teardown", (client, proc))
+            if session.event_log:
+                session.event_log.append(
+                    "remote_launch_cleanup_pending",
+                    {"message": f"Interrupted ACP child teardown failed: {shutdown_exc}"},
+                )
+        else:
+            if _proc_still_alive(proc):
+                failed = True
+                setattr(session, "_pending_teardown", (client, proc))
+            else:
+                setattr(session, "_pending_teardown", None)
+    if not failed:
+        publish(session, client=None)
+    if session.status == SessionStatus.STARTING:
+        publish(session, status=SessionStatus.STOPPED)
+        db.update_session_status(session.session_id, SessionStatus.STOPPED.value, time.time())

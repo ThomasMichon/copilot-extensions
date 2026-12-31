@@ -45,8 +45,8 @@ re-invoke for a second pass (payload, then runtime).
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 import platform
 import re
@@ -74,14 +74,12 @@ from .installer_capabilities import posix_zero_downtime_flag_supported
 from .installation_probe import (
     run_context_resolution, run_installation_probe, strict_json_object as _strict_json_object,
 )
-from .reconcile_deployment import execution_diagnostic, publication_diagnostic
-from .update_gate import runtime_allowed as runtime_allowed
-
+from .reconcile_application_footprint import application_deployed_slot_manifest as application_deployed_slot_manifest, application_deployed_version, is_application_footprint_managed
 from .reconcile_deployment import (
-    HOOK_SHIM_FILES,
-    hook_shims_drifted as _deployed_hook_shims_drifted,
-    run_plan_step as _run_plan_step,
+    HOOK_SHIM_FILES, execution_diagnostic, publication_diagnostic,
+    hook_shims_drifted as _deployed_hook_shims_drifted, run_plan_step as _run_plan_step,
 )
+from .update_gate import runtime_allowed as runtime_allowed
 
 MARKETPLACE = "copilot-extensions"
 _CORE_SOURCE_FIELDS = (
@@ -207,7 +205,9 @@ def _same_path(left: Path, right: Path) -> bool:
 
 
 def _copilot_home() -> Path:
-    return _home() / ".copilot"
+    from . import config as cfg
+
+    return cfg.copilot_home(fallback_home=_home())
 
 
 def _versions_equal(a: str | None, b: str | None) -> bool:
@@ -277,10 +277,12 @@ def _read_enabled_plugin_settings(
     base: Path,
     rels: Sequence[tuple[str, ...]],
     *,
-    include_self: bool = False,
+    include_self: bool = False, inherited_plugin: str | None = None,
+    inherited_plugins: Sequence[str] = (),
 ) -> list[str]:
     """Read activation settings strictly so callers can fail closed."""
-    enabled: dict[str, bool] = {}
+    inherited = (*inherited_plugins, *((inherited_plugin,) if inherited_plugin else ()))
+    enabled = {f"{name}@{MARKETPLACE}": True for name in inherited}
     for rel in rels:
         path = base.joinpath(*rel)
         try:
@@ -309,7 +311,10 @@ def _read_enabled_plugin_settings(
     return sorted(_ce_plugin_names(enabled, include_self=include_self))
 
 
-def read_enabled_plugins(repo_dir: Path, *, include_self: bool = False) -> list[str]:
+def read_enabled_plugins(
+    repo_dir: Path, *, include_self: bool = False, inherited_plugin: str | None = None,
+    inherited_plugins: Sequence[str] = (),
+) -> list[str]:
     """Return copilot-extensions plugin names enabled in repo settings.
 
     Reads the repo's plugin settings across both the Copilot-native and Claude
@@ -321,7 +326,10 @@ def read_enabled_plugins(repo_dir: Path, *, include_self: bool = False) -> list[
     """
     from plugin_resolve import SETTINGS_RELS
 
-    return _read_enabled_plugin_settings(repo_dir, SETTINGS_RELS, include_self=include_self)
+    return _read_enabled_plugin_settings(
+        repo_dir, SETTINGS_RELS, include_self=include_self,
+        inherited_plugin=inherited_plugin, inherited_plugins=inherited_plugins,
+    )
 
 
 def read_user_enabled_plugins() -> list[str]:
@@ -434,27 +442,35 @@ def installation_cell_eligibility(
 # Deployed runtime version (local, no network)
 # --------------------------------------------------------------------------
 
+def install_footprint(home: Path | None = None) -> str:
+    from .reconcile_application_footprint import install_footprint as _impl
+
+    return _impl(home or _home())
+
+
+def application_runtime_dir(name: str, home: Path | None = None) -> Path:
+    from .reconcile_application_footprint import application_runtime_dir as _impl
+
+    return _impl(name, home or _home())
+
+
 def runtime_dir(name: str, home: Path | None = None) -> Path:
     """Conventional runtime root for a plugin (``~/.<plugin-name>``)."""
     return (home or _home()) / f".{name}"
 
 
 def runtime_deployed_version(
-    name: str,
-    home: Path | None = None,
-    *,
-    root: Path | None = None,
+    name: str, home: Path | None = None, *, root: Path | None = None,
 ) -> str | None:
-    """Version recorded in the plugin's runtime deploy manifest, if present."""
+    """Version recorded in the plugin's runtime deploy manifest or app slot, if present."""
     selected_root = root or runtime_dir(name, home)
-    data = _read_json(selected_root / "deploy-manifest.json")
-    if not data:
-        return None
-    src = data.get("source")
-    if isinstance(src, dict) and src.get("version"):
-        return str(src["version"])
-    v = data.get("version")
-    return str(v) if v else None
+    manifest_path = selected_root / "deploy-manifest.json"
+    data = _read_json(manifest_path)
+    if data:
+        src = data.get("source")
+        v = src.get("version") if isinstance(src, dict) and src.get("version") else data.get("version")
+        return str(v) if v else None
+    return None if os.path.lexists(manifest_path) else application_deployed_version(name, selected_root)
 
 
 def _explicit_context_receipt() -> tuple[Path, dict[str, Any]] | None:
@@ -991,6 +1007,12 @@ def resolve_runtime_installation(
         if plugin_name.startswith("agent-")
         else None
     )
+    if explicit is None and is_application_footprint_managed(plugin_name, _home() if home is None else home):
+        return RuntimeInstallationResolution(
+            runtime_root=application_runtime_dir(plugin_name, home), context=None,
+            actual_mode="application", desired_mode="application", status="ready",
+            reason="install-footprint-new",
+        )
     eligibility = installation_cell_eligibility(plugin_name, plugin_dir)
     if eligibility is False:
         if explicit is not None and explicit[1].startswith("agent-"):
@@ -1725,9 +1747,10 @@ def build_plan(
     runtime operation. The launcher runs them in order and re-invokes for a
     second pass (so a freshly installed payload's runtime is picked up).
     """
-    now = time.time() if now is None else now
+    from .excluded_runtime_units import reconcile_excluded_units
     from .machine_identity import repository_config
 
+    now = time.time() if now is None else now
     config = repository_config(repo_dir)
     if machine is None:
         machine = cfg.detect_machine(
@@ -1742,6 +1765,7 @@ def build_plan(
     gate_present = gate_manifest_present(repo_dir)
     updates: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
+    dispositions: list[dict[str, Any]] = []
 
     for name in names:
         entry: dict[str, Any] = plugins_cache.setdefault(name, {})
@@ -1788,7 +1812,6 @@ def build_plan(
                 })
                 entry["last_payload_update"] = now
 
-        # Runtime reconciliation (local, version-keyed, gated).
         scope = manifest_runtime_scope(pdir) or "none"
         if scope != "none" and runtime_allowed(
             scope, name, machine, gate, gate_present=gate_present, repo_dir=repo_dir,
@@ -1843,6 +1866,12 @@ def build_plan(
                 if diagnostic is not None:
                     diagnostics.append(diagnostic)
                     continue
+                from .reconcile_application_footprint import application_footprint_runtime_diagnostic
+
+                app_diag = application_footprint_runtime_diagnostic(name, runtime_env)
+                if app_diag is not None:
+                    diagnostics.append(app_diag)
+                    continue
                 try:
                     built = runtime_installer_argv(
                         pdir,
@@ -1887,6 +1916,11 @@ def build_plan(
                         },
                         "unset_environment": list(_RUNTIME_ENV_UNSET),
                     })
+        elif scope == "machine-gated":
+            retirement, blocked, preserved = reconcile_excluded_units(name, scope, _home(), _RUNTIME_ENV_UNSET)
+            updates.extend(retirement)
+            diagnostics.extend(blocked)
+            dispositions.extend(preserved)
 
     if save:
         save_cache(cache)
@@ -1898,6 +1932,8 @@ def build_plan(
         result = {"action": "continue", "machine": machine}
     if diagnostics:
         result["diagnostics"] = diagnostics
+    if dispositions:
+        result["excluded_unit_dispositions"] = dispositions
     return result
 
 
@@ -1915,18 +1951,11 @@ def apply_plan(
 
     Native launchers submit ``launch-update reconcile`` and session hooks use
     ``reconcile-plugins --apply`` through the durable execution driver.
-    The second pass picks up a freshly
-    acquired payload's runtime without a second native command executor. The
-    ``provision-check`` sessionStart shim spawns ``reconcile-plugins --apply``
-    (which calls this) **detached**, so a slow first-run venv build never blocks
-    session start.
-
-    Best-effort: a step failure is logged and the loop continues; nothing here
-    raises for a bad step. A ``copilot ...`` step is skipped when ``copilot`` is
-    unavailable (mirrors the launcher, which cannot install a payload without
-    the CLI). The summary retains executed steps and terminal planning
-    diagnostics/skips; best-effort execution does not imply a successful result.
+    The second pass picks up runtimes for newly acquired payloads. The
+    ``provision-check`` hook runs this detached to avoid blocking session start.
+    Step failures and skips are recorded without stopping unrelated steps.
     """
+    from .excluded_runtime_units import apply_excluded_unit_retirement
     _log = log or (lambda _m: None)
 
     def _default_runner(argv: Sequence[str], update: dict[str, Any]) -> int:
@@ -1958,6 +1987,7 @@ def apply_plan(
     executed: list[dict[str, Any]] = []
     final_action = "continue"
     diagnostics: list[dict[str, Any]] = []
+    dispositions: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     completed_action = False
 
@@ -1968,6 +1998,9 @@ def apply_plan(
             include_payload_refresh=include_payload_refresh,
         )
         diagnostics = plan.get("diagnostics", [])
+        dispositions = plan.get("excluded_unit_dispositions", [])
+        for item in dispositions:
+            _log(f"provision: {item.get('service', '?')} [{item.get('disposition', '?')}] {item.get('message', '')}".rstrip())
         for diagnostic in diagnostics:
             _log(
                 "provision: "
@@ -2006,6 +2039,11 @@ def apply_plan(
                 argv[0] = copilot
             _log(f"provision: {service} [{upd.get('reason', '?')}] -> {' '.join(argv)}")
             try:
+                if upd.get("phase") == "runtime-retirement" and runner is None:
+                    record, retired = apply_excluded_unit_retirement(upd, _home(), _log)
+                    executed.append(record)
+                    completed_action = completed_action or retired
+                    continue
                 execution_error = execution_diagnostic(upd)
                 if execution_error is not None:
                     _log(
@@ -2024,29 +2062,16 @@ def apply_plan(
                 )
             except Exception as exc:  # never raise from a background provision
                 _log(f"provision: step FAILED for {service}: {exc}")
-                executed.append({
-                    "service": service,
-                    "argv": argv,
-                    "ok": False,
-                    "error": str(exc),
-                })
+                executed.append({"service": service, "argv": argv, "ok": False, "error": str(exc)})
                 continue
             ok = rc == 0
             completed_action = completed_action or ok
             if ok and upd.get("phase") == "payload":
                 acquired.add(service)
-                skipped = [
-                    item for item in skipped
-                    if (item["service"], item["phase"]) != (service, upd.get("phase"))
-                ]
+                skipped = [i for i in skipped if (i["service"], i["phase"]) != (service, upd.get("phase"))]
             if not ok:
                 _log(f"provision: step for {service} exited {rc}")
-            executed.append({
-                "service": service,
-                "argv": argv,
-                "ok": ok,
-                "returncode": rc,
-            })
+            executed.append({"service": service, "argv": argv, "ok": ok, "returncode": rc})
 
     if diagnostics and completed_action:
         diagnostics = build_plan(
@@ -2055,6 +2080,8 @@ def apply_plan(
     summary = {"action": final_action, "passes": passes, "executed": executed}
     if diagnostics:
         summary["diagnostics"] = diagnostics
+    if dispositions:
+        summary["excluded_unit_dispositions"] = dispositions
     if skipped:
         summary["skipped"] = skipped
     return summary

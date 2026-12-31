@@ -7,9 +7,10 @@ import os
 import sqlite3
 import threading
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import config as cfg
 from . import owner_observation_contract as c
@@ -58,7 +59,7 @@ class NativeIntake:
         self._local = threading.local()
         self._epoch = object()
         self._active = False
-        self._unsubscribe = None
+        self._unsubscribe: Callable[[], None] | None = None
         self._queue: deque[Envelope] = deque()
         self._bytes = 0
         self._computing = 0
@@ -86,7 +87,7 @@ class NativeIntake:
             self._omitted += 1
             self._error = message[:1024]
 
-    def _context(self, payload: dict) -> Context | None:
+    def _context(self, payload: dict[str, Any]) -> Context | None:
         adapter = self.owner.observations
         runtime = adapter.runtime
         args = payload.get("args")
@@ -122,7 +123,7 @@ class NativeIntake:
                 verb,
             )
 
-    def compute(self, kind: str, payload: dict) -> dict:
+    def compute(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         from . import tracking_write
 
         # Native observability is optional; the existing canonical compute is not gated by it.
@@ -171,7 +172,9 @@ class NativeIntake:
             self._bytes += event.encoded_bytes
         identity = event.after.identity
         if identity is not None:
-            self.owner.register_project_demand(identity.project, unready=True)
+            self.owner.register_project_demand(
+                identity.project, unready=True, worktree_id=identity.worktree_id,
+            )
         if self.owner._wake is not None:
             self.owner._wake.set()
 
@@ -322,7 +325,7 @@ class NativeIntake:
                 self._producing -= 1
                 self._condition.notify_all()
 
-    def status(self) -> dict:
+    def status(self) -> dict[str, Any]:
         with self._condition:
             return {
                 "supported": self._active,

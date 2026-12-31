@@ -190,8 +190,7 @@ export class SessionModel {
     switch (type) {
       case "user_message": {
         const text = String(d.content || "");
-        // A message delivered through the bridge inbox is represented only by
-        // its attribution header; show it as a quiet relay marker.
+        // Older inbox turns may contain only the attribution header.
         const relay = /^Message from .* \(via agent-bridge\)\s*$/.test(text.trim());
         changed.push(this._push({ type: "user", text, relay, ts }));
         break;
@@ -383,17 +382,24 @@ export function monitoringPr(p) {
 }
 
 export function isWorking(s, now = Date.now() / 1000) {
-  return s.turn_state === "running" || s.liveness === "active" || s.liveness === "stalled" ||
-    !!(s.last_activity_at && now - s.last_activity_at < WORKING_GRACE);
+  if (s.turn_state_source === "mux") {
+    if (s.turn_state === "busy") return true;
+    if (["idle", "input_required", "autopilot_stopped", "error"].includes(s.turn_state)) return false;
+  }
+  const activity = parseStamp(s.last_activity_at);
+  return s.turn_state === "running" || s.turn_state === "busy" ||
+    s.liveness === "active" || s.liveness === "stalled" ||
+    (Number.isFinite(activity) && activity > 0 && now - activity < WORKING_GRACE);
 }
 
 /** A milestone is stale once the session has gone on working well past it: a
  *  "blocked" reported an hour ago doesn't describe a session that is busy now.
  *  An idle session's last milestone is its last word, so it stays current. */
 export function milestoneStale(s, now = Date.now() / 1000) {
-  const p = s.latest_progress;
-  if (!p || !p.ts || !s.last_activity_at) return false;
-  return isWorking(s, now) && s.last_activity_at - p.ts > WORKING_GRACE;
+  const milestone = parseStamp(s.latest_progress?.ts);
+  const activity = parseStamp(s.last_activity_at);
+  return Number.isFinite(milestone) && milestone > 0 && Number.isFinite(activity) &&
+    isWorking(s, now) && activity - milestone > WORKING_GRACE;
 }
 
 /** needs | monitoring | working | done | idle | gone for one live session. */
@@ -401,6 +407,7 @@ export function sessionBucket(s, now = Date.now() / 1000) {
   const p = s.latest_progress || {};
   if (s.status === "expired") return "gone";
   if (s.status === "wedged") return "needs";
+  if (s.turn_state_source === "mux" && s.turn_state === "input_required") return "needs";
   if (!milestoneStale(s, now)) {
     if (monitoringPr(p)) return "monitoring";
     if (p.phase === "blocked" || p.blocker) return "needs";

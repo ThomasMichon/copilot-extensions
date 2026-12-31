@@ -1,27 +1,12 @@
 ---
 name: log-session
-description: >
-  Write a Markdown session log for the current Copilot session on demand.
-  Use this skill when the user explicitly asks to "write the session log" or
-  "log this session" as a file. It prepares a one-session manifest and hands
-  it to the session-log-writer agent. Voice-neutral by default; honors
-  repository-owned organization configuration.
-  Trigger phrases include: - 'write the session log' - 'generate a log file'
-  - 'log this session to a file' - 'save a session log'
+description: 'Write a voice-neutral Markdown session log for the current Copilot session on demand via a one-session manifest and session-log-writer.'
 ---
 
 # Log Session (interactive)
 
-> **Before you start — payload-local readiness.**
-> Use the exact `argv` for command id `prepare-session-log` from the
-> agent-logger session command catalog. Append the arguments shown below; never
-> search `PATH`, scan installed marketplaces, or invoke the legacy venv path.
-> The payload-local command provisions the shared runtime on first use
-> (~30–120s; watch for `::agent-provisioning::`). Surface an exact provisioning
-> failure instead of improvising a toolchain install.
-> If the catalog is absent or the command is unavailable, fail closed and ask
-> the operator to select this payload explicitly through the host's plugin
-> management surface; do not fall back to a global command.
+> **Readiness (`PATH`-first).** Invoke the plugin CLI directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder retained as a compatibility forwarder when `PATH` was not inherited).
+> First use may self-provision the runtime (~30-120s; watch for `::agent-provisioning::` on stderr). Let it finish and surface any exact provisioning failure rather than improvising a toolchain install.
 
 Write a structured Markdown log for the **current** session, now. This skill
 is the interactive, single-session entry point to the
@@ -36,7 +21,7 @@ Run the prep tool to detect machine, generate a cutoff, render the output
 path, layer any repo-local organization config, and create the log directory:
 
 ```
-<agent-logger catalog "prepare-session-log" argv[0]> --json --title "<Title>" --session "<Session ID>"
+prepare-session-log --json --title "<Title>" --session "<Session ID>"
 ```
 
 Pass the session ID from the session context (omit `--session` to
@@ -93,7 +78,7 @@ explicit error. Do not silently fall back when validation fails.
 > configurable root: set the **user-level** `log.root` (in
 > `~/.agent-logger/config.yaml`, which may be absolute) to the bound <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
 > **knowledge** repo's logs directory — resolvable on this machine with
-> `<agent-worktrees catalog argv[0]> state-root` (append `/logs`). The harness setup flow writes
+> `agent-worktrees state-root` (append `/logs`). The harness setup flow writes
 > this per machine; the repo-local `.agent-logger.yaml` `root` stays relative
 > (it can only point inside the launch repo, so it cannot cross into the
 > knowledge repo). For a non-stateless repo, the default `repo_root/logs` is
@@ -139,8 +124,8 @@ catalog and include their exact `argv[0]` values with the manifest path:
 
 ```text
 Manifest: <manifest-path>
-collate_argv0: <agent-logger catalog "collate-session" argv[0]>
-digest_argv0: <agent-logger catalog "read-session-digest" argv[0]>
+collate_argv0: collate-session
+digest_argv0: read-session-digest
 ```
 
 The writer must forward the exact digest-reader path into every explore
@@ -179,3 +164,7 @@ repo's git policy.
 
 Logging is usually the last task in a session. Sync delegation means the
 caller sees errors immediately and can retry, rather than silently blocking.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`process-backlog`](../../runbooks/process-backlog/RUNBOOK.md), [`session-sync-setup`](../../runbooks/session-sync-setup/RUNBOOK.md).

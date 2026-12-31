@@ -4,29 +4,62 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
 from types import SimpleNamespace
+from typing import Any, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-import pytest_asyncio
+import pytest_asyncio  # type: ignore[import-not-found]  # test-only dependency absent from the checker lock
 from fastapi import FastAPI
 from zdd import routing
 
 from agent_bridge import cold_outages
 from agent_bridge.app import _recover_owned_cold
 from agent_bridge.events import EventLog
-from agent_bridge.models import SessionStatus
 from agent_bridge.routes.sessions import router as sessions_router
 from agent_bridge.session_cold_drain import cold_drain
 from agent_bridge.session_manager import DaemonDrainingError, Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 from test_cold_drain import NATIVE, cleanup, live_session, messages, until
 
 RecoveryFixture = tuple[SessionManager, str, Path]
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _async_fixture(function: _F) -> _F:
+    return cast(_F, pytest_asyncio.fixture(function))
+
+
+def _session(manager: SessionManager, session_id: str) -> Session:
+    session = manager.get_session(session_id)
+    assert session is not None
+    return session
+
+
+def _outage_state(manager: SessionManager, session_id: str) -> Any:
+    row = cold_outages.latest(manager.db, session_id)
+    assert row is not None
+    return row["state"]
+
+
+def _db_status(manager: SessionManager, session_id: str) -> Any:
+    row = manager.db.get_session(session_id)
+    assert row is not None
+    return row["status"]
+
+
+async def _ordinary_recovery(manager: SessionManager, entrypoint: str, session_id: str) -> object:
+    if entrypoint == "resume":
+        return await manager.resume_session(session_id)
+    return await manager.resync_session(session_id)
+
+
+async def _resume(manager: SessionManager, session_id: str) -> object:
+    return await manager.resume_session(session_id)
 
 
 def admitted_reconnect(
@@ -46,7 +79,7 @@ def admitted_reconnect(
     )
 
 
-@pytest_asyncio.fixture
+@_async_fixture
 async def interrupted_successor(
     session_manager: SessionManager,
     tmp_path: Path,
@@ -133,13 +166,13 @@ async def test_cold_recovery_entered_before_drain_finishes_same_native_reconnect
         assert not draining.done()
         release.set()
         assert await asyncio.wait_for(recovering, timeout=10) == 1
-        session = manager.get_session(session_id)
+        session = _session(manager, session_id)
         if session._prompt_task is not None:
             await session._prompt_task
         result = await draining
         assert result["drained"] and result["clean"], result
         assert manager._active_acquisitions == 0
-        assert cold_outages.latest(manager.db, session_id)["state"] == "reconnected"
+        assert _outage_state(manager, session_id) == "reconnected"
         assert session.acp_session_id == NATIVE
         prompts = [
             message
@@ -184,9 +217,12 @@ def dormant_recovery(
     )
     session.event_log = EventLog(db=session_manager.db, session_id=session.session_id)
     session_manager._sessions[session.session_id] = session
-    session_manager._try_reattach_live_host = AsyncMock(return_value=False)
-    session_manager._resume_via_new_remote_host = AsyncMock(return_value=None)
-    session_manager._notify_host_reapable = AsyncMock()
+    for name, value in (
+        ("_try_reattach_live_host", False),
+        ("_resume_via_new_remote_host", None),
+        ("_notify_host_reapable", None),
+    ):
+        monkeypatch.setattr(session_manager, name, AsyncMock(return_value=value))
     mock_acp_client.acp_session_id = NATIVE
     process = MagicMock()
     process.stderr.readline = AsyncMock(return_value=b"")
@@ -226,9 +262,9 @@ async def test_ordinary_recovery_closed_cold_gate_is_503_without_effects(
         spawn.assert_not_awaited()
         client.start.assert_not_awaited()
         client.shutdown.assert_not_awaited()
-        manager._try_reattach_live_host.assert_not_awaited()
+        cast(AsyncMock, manager._try_reattach_live_host).assert_not_awaited()
         assert cold_outages.latest(manager.db, session_id) is None
-        assert manager.db.get_session(session_id)["status"] == "stopped"
+        assert _db_status(manager, session_id) == "stopped"
         assert getattr(manager, "_active_acquisitions", 0) == 0
     finally:
         manager.set_draining(False)
@@ -252,8 +288,7 @@ async def test_ordinary_recovery_entered_before_drain_is_counted(
         return process
 
     spawn.side_effect = blocked_spawn
-    method = manager.resume_session if entrypoint == "resume" else manager.resync_session
-    recovering = asyncio.create_task(method(session_id))
+    recovering = asyncio.create_task(_ordinary_recovery(manager, entrypoint, session_id))
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
         assert manager._active_acquisitions == 1
@@ -273,8 +308,8 @@ async def test_ordinary_recovery_entered_before_drain_is_counted(
         release.set()
         await recovering
         assert manager._active_acquisitions == 0
-        assert manager.get_session(session_id).status == SessionStatus.IDLE
-        assert manager.get_session(session_id).acp_session_id == NATIVE
+        assert _session(manager, session_id).status == SessionStatus.IDLE
+        assert _session(manager, session_id).acp_session_id == NATIVE
         spawn.assert_awaited_once()
     finally:
         release.set()
@@ -296,8 +331,7 @@ async def test_ordinary_recovery_cancellation_releases_drain_accounting(
         await asyncio.Event().wait()
 
     spawn.side_effect = blocked_spawn
-    method = manager.resume_session if entrypoint == "resume" else manager.resync_session
-    recovering = asyncio.create_task(method(session_id))
+    recovering = asyncio.create_task(_ordinary_recovery(manager, entrypoint, session_id))
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
         assert manager._active_acquisitions == 1
@@ -331,7 +365,7 @@ async def test_cold_recovery_admission_is_counted_by_destructive_drain(
             },
         ]
     assert manager._active_acquisitions == 0
-    assert cold_outages.latest(manager.db, session_id)["state"] == "interrupted"
+    assert _outage_state(manager, session_id) == "interrupted"
 
 
 @pytest.mark.asyncio
@@ -347,7 +381,7 @@ async def test_cold_recovery_cancellation_releases_drain_accounting(
         await asyncio.Event().wait()
 
     monkeypatch.setattr(manager, "_connect_via_session_host", blocked_connect)
-    recovering = asyncio.create_task(manager.resume_session(session_id))
+    recovering = asyncio.create_task(_resume(manager, session_id))
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
         assert manager._active_acquisitions == 1
@@ -356,7 +390,7 @@ async def test_cold_recovery_cancellation_releases_drain_accounting(
         with pytest.raises(asyncio.CancelledError):
             await recovering
     assert manager._active_acquisitions == 0
-    assert cold_outages.latest(manager.db, session_id)["state"] == "interrupted"
+    assert _outage_state(manager, session_id) == "interrupted"
 
 
 @pytest.mark.asyncio
@@ -365,6 +399,7 @@ async def test_cold_recovery_drain_exception_requires_exact_task_and_kernel_cust
 ) -> None:
     manager, session_id, _transcript = interrupted_successor
     row = cold_outages.latest(manager.db, session_id)
+    assert row is not None
     delivery_id = "cold-outage:" + row["outage_id"]
     with cold_outages.recovery_admission(manager, session_id):
         with pytest.raises(ValueError, match="kernel operation custody"):

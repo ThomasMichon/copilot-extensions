@@ -3,6 +3,11 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/configuration_context/**/*.py" },
+    { file = "src/configuration_layers/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
@@ -12,7 +17,7 @@ description = "Inert owner-supplied ordinary configuration composition"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = []
 
 [tool.setuptools.packages.find]

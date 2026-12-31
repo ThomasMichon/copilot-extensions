@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
+from typing import Any, Callable, cast
 
 import pytest
 from fastapi.testclient import TestClient
 
+from agent_dispatch import server
 from agent_dispatch.client import DispatchClient, DispatchError
 from agent_dispatch.config import Config
 from agent_dispatch.script_worker import ScriptTaskRuntime
@@ -21,6 +23,25 @@ from tests.test_script_worker import FakeClient
 from tests.test_supervisor import QueueBackedClient, _ok_spawn
 
 
+@pytest.fixture
+def active_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "_owns_active_route", lambda: True)
+
+
+class _ObservedClient(DispatchClient):
+    def __init__(self, url: str, denied: threading.Event) -> None:
+        super().__init__(url)
+        self.denied = denied
+
+    def claim(self, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        try:
+            return super().claim(*args, **kwargs)
+        except DispatchError:
+            self.denied.set()
+            raise
+
+
+@pytest.mark.usefixtures("active_route")
 def test_create_claim_denial_is_atomic_but_enqueue_and_dedup_remain_available(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -51,6 +72,7 @@ def test_create_claim_denial_is_atomic_but_enqueue_and_dedup_remain_available(
         assert acquired.json()["attempts"] == 1
 
 
+@pytest.mark.usefixtures("active_route")
 def test_launched_script_waits_for_clear_without_abandoning_pending_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -71,16 +93,8 @@ def test_launched_script_waits_for_clear_without_abandoning_pending_identity(
     errors: list[BaseException] = []
     url, stop = _boot(app)
 
-    class ObservedClient(DispatchClient):
-        def claim(self, **kwargs: object) -> dict | None:
-            try:
-                return super().claim(**kwargs)
-            except DispatchError:
-                denied.set()
-                raise
-
     runtime = ScriptTaskRuntime(
-        ObservedClient(url), task.id, "script-one", repo=TEST_REPO, heartbeat_seconds=0,
+        _ObservedClient(url, denied), task.id, "script-one", repo=TEST_REPO, heartbeat_seconds=0,
     )
     runtime.admission_retry_seconds = 0.01
 
@@ -113,6 +127,7 @@ def test_launched_script_waits_for_clear_without_abandoning_pending_identity(
         stop()
 
 
+@pytest.mark.usefixtures("active_route")
 def test_create_claim_rechecks_and_rolls_back_a_partially_written_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -165,8 +180,9 @@ def test_exited_unclaimed_script_preserves_task_and_inhibition(
             startup_revision=queue.get_reservation(reservation.key).startup_revision,
         )
     pending = queue.get_reservation(reservation.key)
+    spawn_factory = cast(Callable[[], Callable[[dict[str, Any]], tuple[bool, dict[str, Any]]]], _ok_spawn)
     lane = Supervisor(
-        QueueBackedClient(queue), spawn_fn=_ok_spawn(), repo=TEST_REPO,
+        cast(DispatchClient, QueueBackedClient(queue)), spawn_fn=spawn_factory(), repo=TEST_REPO,
         script_body_verdict_fn=lambda *_: verdict,
     )
     _policy(root, True)
@@ -189,8 +205,6 @@ def test_exited_unclaimed_script_preserves_task_and_inhibition(
 def test_canceled_admission_wait_does_not_report_terminal_failure(
     monkeypatch: pytest.MonkeyPatch, handled: bool,
 ) -> None:
-    from agent_dispatch import script_worker
-
     client = FakeClient()
 
     def deny(**_kwargs: object) -> None:
@@ -202,10 +216,10 @@ def test_canceled_admission_wait_does_not_report_terminal_failure(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(client, "claim", deny)
-    monkeypatch.setattr(script_worker.time, "sleep", cancel)
+    monkeypatch.setattr("agent_dispatch.script_worker.time.sleep", cancel)
 
     def run() -> None:
-        with ScriptTaskRuntime(client, "pending", "worker") as runtime:
+        with ScriptTaskRuntime(cast(DispatchClient, client), "pending", "worker") as runtime:
             try:
                 runtime.announce_start()
             except KeyboardInterrupt:
@@ -220,6 +234,7 @@ def test_canceled_admission_wait_does_not_report_terminal_failure(
     assert not client.abandon_calls and client.closed
 
 
+@pytest.mark.usefixtures("active_route")
 def test_independent_hold_after_admission_wait_preserves_unclaimed_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -233,16 +248,8 @@ def test_independent_hold_after_admission_wait_preserves_unclaimed_task(
     errors: list[BaseException] = []
     url, stop = _boot(app)
 
-    class ObservedClient(DispatchClient):
-        def claim(self, **kwargs: object) -> dict | None:
-            try:
-                return super().claim(**kwargs)
-            except DispatchError:
-                denied.set()
-                raise
-
     runtime = ScriptTaskRuntime(
-        ObservedClient(url), task.id, "script-one", repo=TEST_REPO,
+        _ObservedClient(url, denied), task.id, "script-one", repo=TEST_REPO,
         heartbeat_seconds=0, admission_retry_seconds=0.01,
     )
 
@@ -276,8 +283,6 @@ def test_independent_hold_after_admission_wait_preserves_unclaimed_task(
 def test_invalid_claim_after_admission_wait_does_not_abandon(
     monkeypatch: pytest.MonkeyPatch, claim: object,
 ) -> None:
-    from agent_dispatch import script_worker
-
     client = FakeClient()
     attempts = 0
 
@@ -291,9 +296,9 @@ def test_invalid_claim_after_admission_wait_does_not_abandon(
         return claim
 
     monkeypatch.setattr(client, "claim", deny_then_return)
-    monkeypatch.setattr(script_worker.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr("agent_dispatch.script_worker.time.sleep", lambda _seconds: None)
     with pytest.raises(RuntimeError, match="claim did not return task"):
-        with ScriptTaskRuntime(client, "pending", "worker") as runtime:
+        with ScriptTaskRuntime(cast(DispatchClient, client), "pending", "worker") as runtime:
             runtime.announce_start()
     assert attempts == 2
     assert not client.start_calls and not client.abandon_calls and client.closed

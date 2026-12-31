@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
 
-def _wake_interruptible_wait(wake_event, seconds: float) -> None:
-    """Sleep up to ``seconds``, but return immediately (and clear the event)
-    if :func:`resident_push.notify` sets ``wake_event`` first.
+
+def _wake_interruptible_wait(wake_event: Any, seconds: float) -> bool:
+    """Sleep up to ``seconds``, returning ``True`` if woken early.
 
     This is what turns the periodic sweep interval into a mere **backstop**:
     an explicit status push (or any ``postToolUse`` mutation observed via the
@@ -14,8 +15,10 @@ def _wake_interruptible_wait(wake_event, seconds: float) -> None:
     every other source of staleness (external git activity, a stale mux
     session, etc.) that has no explicit push of its own.
     """
-    if wake_event.wait(timeout=seconds):
+    woke = bool(wake_event.wait(timeout=seconds))
+    if woke:
         wake_event.clear()
+    return woke
 
 
 def _kind_wakes_sweep(kind: str, targets: list[str] | None) -> bool:

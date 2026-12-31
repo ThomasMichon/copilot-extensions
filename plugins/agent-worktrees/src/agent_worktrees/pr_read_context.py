@@ -17,11 +17,14 @@ if TYPE_CHECKING:
 def scoped_read_dispatch(dispatch: Callable[[list[str]], int]) -> Callable[[list[str]], int]:
     @wraps(dispatch)
     def scoped(argv: list[str]) -> int:
-        if argv[:1] and argv[0] in ("snapshot", "status", "threads", "diff", "inventory", "population"):
+        if argv[:1] and argv[0] in ("snapshot", "snapshot-batch", "status", "threads", "diff", "inventory", "population"):
             from .config_cache import ConfigCacheSession
             from .inrepo_config_source import resolution_budget
 
             with ConfigCacheSession().scope(), resolution_budget(reuse_snapshots=True):
+                if argv[0] == "snapshot-batch":
+                    from .pr_snapshot_batch_cli import dispatch as batch_dispatch
+                    return batch_dispatch(argv[1:])
                 if argv[0] == "inventory":
                     from .pr_inventory_cli import dispatch as inventory_dispatch
                     return inventory_dispatch(argv[1:])
@@ -45,6 +48,17 @@ def resolve_read_repo_config(
         repo, name, error = resolve(config, repository, include_control_plane=False)
         if repo is not None or error:
             return pr_config.ForeignRepoResolution(repo, name, error=error)
+        if getattr(config, "repo_name", None) == "pr-worker":
+            worker = config.repos.get("pr-worker")
+            worker_pr = (
+                worker.pr
+                if worker is not None
+                else getattr(config, "checkout_free_pr", {}).get("pr-worker")
+            )
+            if worker_pr is not None and worker_pr.repository:
+                return pr_config.ForeignRepoResolution(
+                    None, error="Explicit worker policy addresses another PR target",
+                )
     return pr_config.resolve_repo_config_for_slug(config, repository)
 
 
@@ -88,7 +102,13 @@ def read_explicit_config(path: Path) -> dict[str, Any]:
 def load_read_config(path: Path | None = None) -> Config:
     from . import config, related, repos
     if path is not None:
-        read_explicit_config(path)
+        raw = read_explicit_config(path)
+        if raw.get("repo_name") == "pr-worker":
+            return config.load_config(
+                path,
+                include_control_plane_related_pr=False,
+                include_knowledge_preferences=False,
+            )
         return config.load_config(path)
     if config.active_project():
         return config.load_config(path)

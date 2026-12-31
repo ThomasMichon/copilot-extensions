@@ -21,6 +21,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
+from agent_procutil.owned_process import OwnedCleanupError
+
 if TYPE_CHECKING:
     from agent_index.index_config import IndexConfig
     from agent_index.indexing.task_store import TaskRecord, TaskStore
@@ -227,6 +229,10 @@ def run_worker(
         if task.change_hints is not None:
             kwargs["change_hints"] = task.change_hints
         with source_writer(config.data_dir, wait=True, cancel_check=cb.check_cancelled):
+            if indexer is None:
+                from agent_index.sources.providers import discover_and_register_providers
+
+                discover_and_register_providers()
             result = run_reindex(**kwargs)
         if isinstance(result, dict):
             store.set_result_stats(task_id, result)
@@ -262,7 +268,12 @@ def run_worker(
         err = f"{type(exc).__name__}: {exc}"
         store.update_status(task_id, TaskStatus.FAILED.value, err)
         log.error("worker: task %s failed: %s", task_id, err, exc_info=True)
+        if isinstance(exc, OwnedCleanupError):
+            raise
         return 1
+
+
+setattr(run_worker, "external_provider_source_versions", (1,))
 
 
 def _run_point_executor(
@@ -305,4 +316,6 @@ def _run_point_executor(
     except Exception as exc:
         log.error("worker: point execution failed; retained state unchanged by dispatcher: %s",
                   exc, exc_info=True)
+        if isinstance(exc, OwnedCleanupError):
+            raise
         return 1

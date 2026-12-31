@@ -4,8 +4,8 @@
 # The Copilot CLI delivers {sessionId, cwd, ...} as a JSON payload on
 # stdin. COPILOT_AGENT_SESSION_ID is NOT reliably set in the sessionStart
 # hook environment, so the stdin payload is the authoritative source for
-# the session id. We forward it to the Python command (--stdin), which
-# parses it and resolves the worktree from cwd when WORKTREE_ID is absent.
+# the session id and cwd. Ambient WORKTREE_ID is never trusted for
+# registration (mirrors hook_client.py).
 
 $ErrorActionPreference = 'SilentlyContinue'
 
@@ -27,11 +27,14 @@ if ($env:COPILOT_PLUGIN_ROOT) {
         )
     } catch { }
 }
+. (Join-Path $PSScriptRoot 'footprint-paths.ps1')
+$_awRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Resolve-CopilotExtensionRoot -Name 'agent-worktrees' }
+$_awRegistry = Resolve-CopilotExtensionsRegistry
 if (-not $ProducerVersion) {
     try {
         $ProducerVersion = (
             Get-Content -Raw -LiteralPath (
-                Join-Path $env:USERPROFILE '.agent-worktrees\current-version'
+                Join-Path $_awRoot 'current-version'
             )
         ).Trim()
     } catch { }
@@ -95,7 +98,7 @@ function Get-LaunchKey([string]$InputPayload, [string]$Version) {
     }
 }
 $LaunchKey = Get-LaunchKey $payload $ProducerVersion
-$ContextDir = Join-Path $env:USERPROFILE '.agent-worktrees\.session-context'
+$ContextDir = Join-Path $_awRoot '.session-context'
 $ContextFile = $null
 if ($LaunchKey) {
     $ContextFile = Join-Path $ContextDir "register-session-$LaunchKey.json"
@@ -139,15 +142,17 @@ if ($ContextOnly) {
     exit 0
 }
 
-$_r = Join-Path $env:USERPROFILE '.agent-worktrees\bin\resolve-runtime.ps1'
-$python = if (Test-Path -LiteralPath $_r) { . $_r; $AwPy } else { $null }
+$_r = Join-Path $_awRoot 'bin\resolve-runtime.ps1'
+$python = if (Test-Path -LiteralPath $_r) {
+    $_prevRt = $env:AGENT_RT_ROOT
+    try { $env:AGENT_RT_ROOT = $_awRoot; . $_r; $AwPy } finally {
+        if ($null -eq $_prevRt) { Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue } else { $env:AGENT_RT_ROOT = $_prevRt }
+    }
+} else { $null }
 if (-not $python) { Publish-Context '{}'; exit 0 }
-
-$wt_id = $env:WORKTREE_ID
 
 $env:PYTHONPATH = ''  # package is installed in the venv (no lib/ shadow)
 $cmdArgs = @('-m', 'agent_worktrees', 'register-session', '--stdin', '--emit-context')
-if ($wt_id) { $cmdArgs += @('--worktree-id', $wt_id) }
 
 try {
     $registrationJson = ($payload | & $python @cmdArgs 2>$null | Out-String).Trim()

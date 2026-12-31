@@ -28,6 +28,7 @@ _JSON_ESCAPE = re.compile(
     rb'\\(?:u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}'
     rb'|u[0-9a-fA-F]{4}|["\\/bfnrt])'
 )
+HeaderPairs = tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ def _credential(binding: HttpBinding, field: str, prompt: bool) -> str:
         finally:
             logging.disable(previous_logging)
     warning = getattr(result, "warning", None)
-    if warning:
+    if warning and binding.scheme != "headers":
         import sys
 
         print(f"Warning: {warning}", file=sys.stderr)
@@ -85,7 +86,32 @@ def _credential(binding: HttpBinding, field: str, prompt: bool) -> str:
     return result.value
 
 
-def authentication(binding: HttpBinding, *, prompt: bool = False) -> tuple[str, list[str]]:
+def _custom_authentication(
+    binding: HttpBinding, prompt: bool,
+) -> tuple[HeaderPairs, list[str]]:
+    headers: list[tuple[str, str]] = []
+    values: dict[str, str] = {}
+    size = 0
+    for name, field in binding.headers:
+        if field not in values:
+            values[field] = _credential(binding, field, prompt)
+        value = values[field]
+        if not value or not value.isascii() or any(not 33 <= ord(char) <= 126 for char in value):
+            raise BindingError("Custom credential contains invalid header characters")
+        size += len(name) + 2 + len(value)
+        if size > 8192:
+            raise BindingError("Credentials exceed the HTTP authentication header limit")
+        headers.append((name, value))
+    if not headers:
+        raise BindingError("Custom authentication has no credential headers")
+    return tuple(headers), [*values.values(), *(f"{name}: {value}" for name, value in headers)]
+
+
+def authentication(
+    binding: HttpBinding, *, prompt: bool = False,
+) -> tuple[str | HeaderPairs, list[str]]:
+    if binding.scheme == "headers":
+        return _custom_authentication(binding, prompt)
     password = _credential(binding, "password", prompt)
     protected = [password]
     # Split scheme literals to avoid authoring pipelines masking credential expressions.
@@ -116,7 +142,8 @@ def authentication(binding: HttpBinding, *, prompt: bool = False) -> tuple[str, 
 
 def _decode_json_escape(match: re.Match[bytes]) -> bytes:
     try:
-        return json.loads(b'"' + match.group() + b'"').encode("utf-8")
+        decoded = json.loads(b'"' + match.group() + b'"')
+        return decoded.encode("utf-8") if isinstance(decoded, str) else match.group()
     except (ValueError, UnicodeError):
         return match.group()
 
@@ -168,7 +195,7 @@ async def _read(stream: asyncio.StreamReader, limit: int) -> bytes:
 
 async def execute(
     arguments: CurlArguments,
-    header: str,
+    header: str | HeaderPairs,
     binary: str,
     protected: list[str],
 ) -> CurlResult:
@@ -198,8 +225,12 @@ async def execute(
         "--url",
         arguments.url,
     ]
-    escaped = header.replace("\\", "\\\\").replace('"', '\\"')
-    stdin = f'header = "Authorization: {escaped}"\n'.encode("utf-8")
+    lines = []
+    headers = (("Authorization", header),) if isinstance(header, str) else header
+    for name, value in headers:
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'header = "{name}: {escaped}"\n')
+    stdin = "".join(lines).encode("utf-8")
     excluded = {"SSLKEYLOGFILE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
     environment = {
         key: value
@@ -219,16 +250,17 @@ async def execute(
     except OSError:
         raise BindingError("Native curl could not be launched") from None
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
-    readers: list[asyncio.Task] = []
+    readers: list[asyncio.Task[bytes] | asyncio.Task[int]] = []
     try:
         process.stdin.write(stdin)
         process.stdin.close()
-        readers = [
-            asyncio.create_task(_read(process.stdout, _BODY_LIMIT + 256)),
-            asyncio.create_task(_read(process.stderr, 65536)),
-            asyncio.create_task(process.wait()),
-        ]
-        output, _, code = await asyncio.wait_for(asyncio.gather(*readers), timeout=65)
+        read_output = asyncio.create_task(_read(process.stdout, _BODY_LIMIT + 256))
+        read_errors = asyncio.create_task(_read(process.stderr, 65536))
+        wait_for_exit = asyncio.create_task(process.wait())
+        readers = [read_output, read_errors, wait_for_exit]
+        output, _, code = await asyncio.wait_for(
+            asyncio.gather(read_output, read_errors, wait_for_exit), timeout=65,
+        )
     except (asyncio.TimeoutError, OSError):
         raise BindingError("Native curl request timed out or its pipe failed") from None
     finally:
@@ -257,7 +289,11 @@ async def execute(
 def command(args: argparse.Namespace) -> int:
     try:
         arguments = parse_arguments(args.curl_arguments)
-        binding = select_binding(arguments.url, read_bindings(binding_file()))
+        binding = select_binding(
+            arguments.url, read_bindings(binding_file()), method=arguments.method,
+        )
+        if arguments.header_names.intersection(name for name, _ in binding.headers):
+            raise BindingError("Caller header conflicts with bound authentication")
         binary = curl_binary()
         header, protected = authentication(binding, prompt=args.prompt)
         operands = "\0".join([arguments.url, arguments.write_out, *arguments.argv]).encode("utf-8")
@@ -288,7 +324,7 @@ def command(args: argparse.Namespace) -> int:
         return 2
 
 
-def add_commands(subparsers: argparse._SubParsersAction) -> None:
+def add_commands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "curl",
         help="Request an opt-in bound URL through native curl without handling credentials",

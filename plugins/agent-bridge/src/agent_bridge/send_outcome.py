@@ -36,9 +36,10 @@ exit with a distinct code, so a caller never parses text:
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 import json
 import sys
-from typing import Any, Callable, cast
+from typing import Any, Callable, Iterator, cast
 
 SEND_BUSY_EXIT = 75
 SEND_UNAVAILABLE_EXIT = 69
@@ -54,6 +55,22 @@ _LIVE_DELIVERY_OUTCOMES = {"queue": "queued", "steer": "steered", "interrupt": "
 
 #: The real stdout while a ``--json`` send runs (progress text goes to stderr).
 _json_stdout: Any = None
+_send_target: ContextVar[str | None] = ContextVar("bridge_send_target", default=None)
+
+
+def current_send_target() -> str | None:
+    """Return the active ``send`` target when executing inside a send command."""
+    return _send_target.get()
+
+
+@contextlib.contextmanager
+def send_context(target: str | None) -> Iterator[None]:
+    """Bind the active ``send`` target so custody timeouts emit typed refusals."""
+    token = _send_target.set("" if target is None else str(target))
+    try:
+        yield
+    finally:
+        _send_target.reset(token)
 
 
 class SendRefused(Exception):
@@ -108,6 +125,10 @@ def refusal_from_live_error(exc: Any, target: str) -> SendRefused | None:
                            retryable=False, target=target)
     if status != 409:
         return None
+    raw_detail = getattr(exc, "detail", None)
+    if isinstance(raw_detail, dict) and raw_detail.get("code") == "retained_inbox_refused":
+        return SendRefused("refused_unavailable", reason="retained_inbox_refused", error=detail,
+                           retryable=False, target=target)
     if "idempotency key" in detail:
         return SendRefused("refused_conflict", reason="idempotency_conflict", error=detail,
                            retryable=False, target=target)
@@ -143,7 +164,10 @@ def run_send(args: Any, send: Callable[[Any], None]) -> None:
         _json_stdout = sys.stdout
     try:
         try:
-            with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
+            with (
+                send_context(target),
+                contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext(),
+            ):
                 send(args)
         except BridgeClientError as exc:
             if (
@@ -162,6 +186,17 @@ def run_send(args: Any, send: Callable[[Any], None]) -> None:
                               target=target, error=str(exc.detail)) from exc
     except StartupObservationError as exc:
         print(f"[UNKNOWN] {exc}", file=sys.stderr, flush=True)
+        bridge = getattr(args, "_bridge_send_identity", None)
+        if not as_json and isinstance(bridge, dict):
+            print(
+                f"    host: {bridge.get('host') or 'local'}; managed owner: {bridge.get('managed_session_id')}; "
+                f"registered inbox: {bridge.get('registered_session_id')}; "
+                f"sender: {bridge.get('sender')}; "
+                f"native: {bridge.get('session_id')}; invocation key: "
+                f"{getattr(args, 'idempotency_key', None)}",
+                file=sys.stderr,
+                flush=True,
+            )
         if as_json:
             payload = {
                 "outcome": "unknown", "target": target, "retryable": False,
@@ -170,10 +205,13 @@ def run_send(args: Any, send: Callable[[Any], None]) -> None:
                 "elapsed_s": round(exc.elapsed, 3),
             }
             if (
-                getattr(args, "expected_native_session_id", None) is not None
+                (getattr(args, "expected_native_session_id", None) is not None
+                 or getattr(args, "_bridge_send_identity", None) is not None)
                 and getattr(args, "idempotency_key", None) is not None
             ):
                 payload["idempotency_key"] = args.idempotency_key
+            if getattr(args, "_bridge_send_identity", None) is not None:
+                payload["bridge"] = args._bridge_send_identity
             emit(payload)
         sys.exit(70)
     except SendRefused as refused:
@@ -181,6 +219,10 @@ def run_send(args: Any, send: Callable[[Any], None]) -> None:
         print(f"[FAIL] {refused.error}", file=sys.stderr)
         if as_json:
             payload = refused.payload()
+            bridge = getattr(args, "_bridge_send_identity", None)
+            if isinstance(bridge, dict) and bridge.get("host"):
+                payload["bridge"] = bridge
+                payload["idempotency_key"] = args.idempotency_key
             if getattr(args, "plugin_context_stdin", False) and refused.reason in {
                 "startup_input", "startup_target", "startup_protocol", "unsupported_protocol",
                 "plugins_not_ready",

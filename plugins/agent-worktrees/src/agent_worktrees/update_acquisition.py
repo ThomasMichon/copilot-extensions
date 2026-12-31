@@ -27,8 +27,10 @@ _TRANSIENT = re.compile(
     r"\bHTTP(?:/\d(?:\.\d)?)?\s+(?:502|503|504)\b",
     re.IGNORECASE,
 )
-_TOTAL_BUDGET_S = 240.0
-_ATTEMPT_TIMEOUT_S = 120.0
+# Copilot CLI fingerprints, copies and hashes the whole payload tree before it
+# writes; large payloads on Windows can stay read-only well past two minutes.
+_TOTAL_BUDGET_S = 1200.0
+_ATTEMPT_TIMEOUT_S = 600.0
 _BACKOFF_S = 1.0
 _WINDOWS = os.name == "nt"
 _POSIX_CLEANUP_S = 2.0
@@ -195,11 +197,20 @@ def acquire(
     cwd: Path | None = None, engine: bool = False,
 ) -> str:
     """Recover original activation before selecting or running either acquisition verb."""
-    from . import activation_preservation
+    from . import activation_preservation, promoted_footprint_overlay, update_runtime
 
     started = monotonic()
     try:
         with activation_preservation.activation_custody() as custody:
+            if engine and marketplace == "copilot-extensions":
+                with promoted_footprint_overlay.promoted_acquisition_contexts(
+                    [cwd], fallback_resolver=update_runtime._project_update_context,
+                ) as effective_contexts:
+                    return _acquire(
+                        name, marketplace, copilot,
+                        cwd=effective_contexts.get(cwd, cwd), engine=engine,
+                        started=started, custody=custody,
+                    )
             return _acquire(
                 name, marketplace, copilot, cwd=cwd, engine=engine,
                 started=started, custody=custody,

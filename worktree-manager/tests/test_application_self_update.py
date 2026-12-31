@@ -20,12 +20,22 @@ import pytest
 from agent_procutil import no_window_kwargs
 
 from worktree_manager import application_footprints as footprints
+from worktree_manager import promoted_footprint
 from worktree_manager import runtime_application_update as update
 from worktree_manager import runtime_source_prepare as preparation
 from worktree_manager import runtime_source as acquisition
 from worktree_manager import self_install, source_config
 from worktree_manager.runtime_source import ResolvedSource, SourceAcquisitionError
 from worktree_manager.runtime_source_config import RuntimeSource
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "selector-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return home
 
 
 def _application_declaration(
@@ -85,13 +95,14 @@ def test_application_update_reuses_complete_setup_without_legacy_fallback(
     selected.mkdir(parents=True)
     (selected / "application.json").write_text("{}")
     (root / "current-version").write_text(previous)
-    source_config.set_source(repo=str(tmp_path / "upstream"), ref="dev", root=root)
+    source_config.set_source(repo=str(tmp_path / "upstream"), ref="main", root=root)
     config = (root / "config.toml").read_bytes()
     monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: "git")
     monkeypatch.setattr("worktree_manager.update_auth.environment", lambda *args, **kwargs: {"SOURCE": "fixture"})
     monkeypatch.setattr(self_install, "self_install", lambda **kwargs: pytest.fail("legacy constructor"))
     monkeypatch.setattr(self_install, "_fetch_via_tarball", lambda *args: pytest.fail("legacy fetch"))
     monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *args, **kwargs: {"kind": "promoted-commit"})
     calls: list[str] = []
     budget: list[float] = []
     acquisition_roots: list[Path] = []
@@ -99,7 +110,7 @@ def test_application_update_reuses_complete_setup_without_legacy_fallback(
 
     @contextmanager
     def acquire(selection: RuntimeSource, **options: Any) -> Iterator[ResolvedSource]:
-        assert selection == RuntimeSource("dev", str(tmp_path / "upstream"), allow_dev=True)
+        assert selection == RuntimeSource("main", str(tmp_path / "upstream"))
         acquisition_roots.append(options["root"])
         assert not options["root"].is_relative_to(root) and options["root"].is_dir()
         assert options["compact"] is True
@@ -163,6 +174,68 @@ def test_application_update_reuses_complete_setup_without_legacy_fallback(
     assert acquisition_roots and not acquisition_roots[0].exists()
 
 
+@pytest.mark.parametrize("cache_state", ["valid", "dirty-fallback", "wrong-repo", "missing"])
+def test_application_update_reuses_validated_cached_runtime_source_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_state: str,
+) -> None:
+    """Reuse root/runtime-sources/<digest>/checkout when present and owned instead of re-cloning into TEMP."""
+    root = tmp_path / "apps" / "worktree-manager"
+    selected = root / "versions" / "1"
+    selected.mkdir(parents=True)
+    (selected / "application.json").write_text("{}")
+    (root / "current-version").write_text("1")
+    upstream = str((tmp_path / "upstream").resolve())
+    source_config.set_source(repo=upstream, ref="main", root=root)
+    digest = hashlib.sha256(upstream.encode("utf-8")).hexdigest()
+    cached = root / "runtime-sources" / digest / "checkout"
+    if cache_state != "missing":
+        (cached / ".git").mkdir(parents=True)
+        owner_repo = upstream if cache_state in {"valid", "dirty-fallback"} else str((tmp_path / "other").resolve())
+        (cached / ".git" / "runtime-source-owner.json").write_text(
+            json.dumps({"schema": "worktree-manager.runtime-source", "repo": owner_repo}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: "git")
+    monkeypatch.setattr("worktree_manager.update_auth.environment", lambda *a, **kw: {})
+    monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *a, **kw: {"kind": "promoted-commit"})
+    seen: list[tuple[Path, bool]] = []
+    commit, tree = "a" * 40, "b" * 40
+
+    @contextmanager
+    def acquire(selection: RuntimeSource, **options: Any) -> Iterator[ResolvedSource]:
+        seen.append((options["root"], options["compact"]))
+        if cache_state == "dirty-fallback" and options["root"] == root:
+            raise SourceAcquisitionError("Runtime source contains modified, untracked or ignored files")
+        yield ResolvedSource(selection, tmp_path / "checkout", commit, tree, commit, "c" * 40)
+
+    monkeypatch.setattr(update, "acquire", acquire)
+    monkeypatch.setattr(update, "prepare_footprint", lambda *a, **kw: tmp_path / "footprint")
+    declaration = json.dumps({"construction": {"identity": {"runtime_source": {
+        "source_commit": commit, "source_tree": tree,
+    }}}}).encode()
+    monkeypatch.setattr(footprints, "plan", lambda *a, **kw: (footprints.Application(
+        "worktree-manager", "2", tmp_path / "footprint" / "apps" / "worktree-manager",
+        root, "WORKTREE_MANAGER_ROOT", declaration, (),
+    ),))
+    monkeypatch.setattr(footprints, "select_generation", lambda app, cur, **kw: app)
+    monkeypatch.setattr(footprints, "install", lambda apps, **kw: (root / "current-version").write_text("2"))
+
+    result = self_install.self_update(root=root, dry_run=False)
+    assert result.action == "updated"
+    if cache_state == "valid":
+        assert seen == [(root, False)]
+    elif cache_state == "dirty-fallback":
+        assert len(seen) == 2
+        assert seen[0] == (root, False)
+        assert seen[1][0] != root and seen[1][1] is True
+        assert cached.is_dir()
+    else:
+        assert len(seen) == 1
+        assert seen[0][0] != root and seen[0][1] is True
+
+
 @pytest.mark.parametrize("fail_setup", [False, True])
 def test_prepared_update_uses_real_plan_outside_installation_and_holds_inputs_through_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_setup: bool,
@@ -178,7 +251,8 @@ def test_prepared_update_uses_real_plan_outside_installation_and_holds_inputs_th
     )
     monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
     monkeypatch.setattr("worktree_manager.runtime_application_update.tempfile.gettempdir", lambda: str(tmp_path))
-    source = RuntimeSource("dev", str(tmp_path / "upstream"), allow_dev=True)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *args, **kwargs: {"kind": "promoted-commit"})
+    source = RuntimeSource("main", str(tmp_path / "upstream"))
     commit, tree = "a" * 40, "b" * 40
     declaration = _application_declaration(commit, tree)
     version = declaration["construction"]["runtime_version"]
@@ -219,7 +293,7 @@ def test_prepared_update_uses_real_plan_outside_installation_and_holds_inputs_th
     monkeypatch.setattr(update, "acquire", acquire)
     monkeypatch.setattr(update, "prepare_footprint", prepare)
     monkeypatch.setattr(footprints, "install", install)
-    result = update.update(root, repo=source.repo, ref="dev", dry_run=False)
+    result = update.update(root, repo=source.repo, ref="main", dry_run=False)
     assert result.action == ("error" if fail_setup else "updated")
     assert (root / "current-version").read_text() == ("1" if fail_setup else version)
     assert workspace and not workspace[0].exists()
@@ -369,10 +443,10 @@ def test_same_source_update_repairs_in_a_distinct_slot_and_reuses_it(
         read = footprints._read
         unreadable = (app if damage == "incoming-unreadable" else old) / "application.json"
 
-        def guarded_read(path: Path) -> bytes:
+        def guarded_read(path: Path, **kwargs: Any) -> bytes:
             if path == unreadable:
                 raise PermissionError("fixture declaration read denied")
-            return read(path)
+            return read(path, **kwargs)
 
         monkeypatch.setattr(footprints, "_read", guarded_read)
     elif damage == "indirect":
@@ -392,8 +466,8 @@ def test_same_source_update_repairs_in_a_distinct_slot_and_reuses_it(
         (app / "application.json").write_bytes(b'{"commands": [')
     before = {path.relative_to(old): (path.read_bytes(), path.stat().st_mtime_ns)
               for path in old.rglob("*") if path.is_file()}
-    source = RuntimeSource("dev", str(tmp_path / "upstream"), allow_dev=True)
-    source_config.set_source(repo=source.repo, ref="dev", root=root)
+    source = RuntimeSource("main", str(tmp_path / "upstream"))
+    source_config.set_source(repo=source.repo, ref="main", root=root)
 
     @contextmanager
     def acquire(*args: Any, **options: Any) -> Iterator[ResolvedSource]:
@@ -402,6 +476,7 @@ def test_same_source_update_repairs_in_a_distinct_slot_and_reuses_it(
     monkeypatch.setattr(update, "acquire", acquire)
     monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
     monkeypatch.setattr(update, "prepare_footprint", lambda *args, **options: footprint)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *args, **kwargs: {"kind": "promoted-commit"})
     monkeypatch.setattr("worktree_manager.update_auth.environment", lambda *args, **options: {})
     monkeypatch.setattr(self_install, "self_install", lambda **options: pytest.fail("legacy constructor"))
     result = self_install.self_update(root=root)
@@ -452,6 +527,48 @@ def test_application_update_refuses_before_source_or_legacy_install(
     assert result.action == ("skipped" if case == "missing-git" else "auth_required")
 
 
+@pytest.mark.parametrize("ref", ["dev", "refs/heads/dev", "pr/example", "refs/pull/9/head"])
+def test_application_update_refuses_raw_source_refs_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str,
+) -> None:
+    monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: "git")
+    monkeypatch.setattr(update, "acquire", lambda *args, **kwargs: pytest.fail("no acquisition"))
+    monkeypatch.setattr(update, "prepare_footprint", lambda *args, **kwargs: pytest.fail("no preparation"))
+    result = update.update(tmp_path / "manager", repo=str(tmp_path / "source"), ref=ref, dry_run=False)
+    assert result.action == "error"
+    assert result.reason is not None and "Raw source footprint" in result.reason
+
+
+def test_application_update_refuses_unpromoted_commit_before_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = tmp_path / "unpromoted-checkout"
+    checkout.mkdir()
+    git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    git_env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=checkout, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Fixture"], cwd=checkout, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=checkout, env=git_env, check=True)
+    (checkout / ".changefiles").mkdir()
+    (checkout / ".changefiles" / "x.json").write_text("{}", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=checkout, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "raw dev commit"], cwd=checkout, env=git_env, check=True)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, env=git_env, text=True).strip()
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=checkout, env=git_env, text=True).strip()
+
+    @contextmanager
+    def acquire(*args: Any, **options: Any) -> Iterator[ResolvedSource]:
+        yield ResolvedSource(RuntimeSource("exact", str(checkout), ref=commit), checkout, commit, tree, commit, commit)
+
+    monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: "git")
+    monkeypatch.setattr("worktree_manager.update_auth.environment", lambda *args, **kwargs: {})
+    monkeypatch.setattr(update, "acquire", acquire)
+    monkeypatch.setattr(update, "prepare_footprint", lambda *args, **kwargs: pytest.fail("no preparation"))
+    result = update.update(tmp_path / "manager", repo=str(checkout), ref=commit, dry_run=False)
+    assert result.action == "error"
+    assert result.reason is not None and "raw source footprint" in result.reason
+
+
 @pytest.mark.parametrize("receipt", ["valid", "other", "late"])
 @pytest.mark.parametrize("local_source", [False, True])
 def test_footprint_preparation_uses_packaged_producer_and_one_budget(
@@ -497,6 +614,73 @@ def test_footprint_preparation_uses_packaged_producer_and_one_budget(
             )
 
 
+def test_footprint_preparation_forwards_existing_reuse_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = tmp_path / "trusted" / "application_footprint.py"
+    provider.parent.mkdir()
+    provider.write_text("# fixture")
+    output = tmp_path / "prepared"
+    reuse_dir = tmp_path / "runtime-sources" / "applications"
+    reuse_dir.mkdir(parents=True)
+    resolved = ResolvedSource(RuntimeSource("main"), tmp_path / "checkout", "a" * 40, "b" * 40, "a" * 40, "a" * 40)
+    seen: list[list[str]] = []
+
+    def run(command: list[str], **options: Any) -> SimpleNamespace:
+        seen.append(command)
+        return SimpleNamespace(stdout=json.dumps({"footprint": str(output / "footprint")}))
+
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        run_owned=run, _native_retained_path=lambda path: str(path),
+    )))
+    assert preparation.prepare_footprint(
+        provider.parent / "prepare_runtime_source.py", resolved, output,
+        deadline=time.monotonic() + 30, reuse_root=reuse_dir,
+    ) == output / "footprint"
+    assert len(seen) == 1
+    assert seen[0][seen[0].index("--reuse-root") + 1] == str(reuse_dir)
+
+
+@pytest.mark.parametrize("selector", [None, "legacy", "legacy\n", "new", "new\r\n", "unknown", "new extra", ""])
+def test_footprint_preparation_takes_published_applications_only_when_opted_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_home: Path, selector: str | None,
+) -> None:
+    if selector is not None:
+        (isolated_home / ".copilot-extensions").mkdir()
+        (isolated_home / ".copilot-extensions" / "install-footprint").write_bytes(selector.encode())
+    provider = tmp_path / "trusted" / "application_footprint.py"
+    provider.parent.mkdir()
+    provider.write_text("# fixture")
+    output = tmp_path / "prepared"
+    resolved = ResolvedSource(RuntimeSource("main"), tmp_path / "checkout", "a" * 40, "b" * 40, "a" * 40, "a" * 40)
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **options: Any) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(stdout=json.dumps({"footprint": str(output / "footprint")}))
+
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        run_owned=run, _native_retained_path=lambda path: str(path),
+    )))
+    deadline = time.monotonic() + 30
+    if selector in ("unknown", "new extra", ""):
+        with pytest.raises(ValueError, match="invalid install footprint selector"):
+            preparation.prepare_footprint(
+                provider.parent / "prepare_runtime_source.py", resolved, output, deadline=deadline,
+            )
+        assert commands == [] and not output.exists()
+        return
+    assert preparation.prepare_footprint(
+        provider.parent / "prepare_runtime_source.py", resolved, output, deadline=deadline,
+        applications=("worktree-manager", "agent-dispatch"),
+    ) == output / "footprint"
+    (command,) = commands
+    assert ("--published-applications" in command) == (selector is not None and selector.startswith("new"))
+    assert [command[index + 1] for index, part in enumerate(command) if part == "--application"] == [
+        "worktree-manager", "agent-dispatch",
+    ]
+
+
 def test_preparer_prefers_complete_packaged_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for relative in ("runtime-source-tools/tools", "runtime-input-provider/tools", "runtime-source-tools"):
         directory = tmp_path / relative
@@ -504,6 +688,32 @@ def test_preparer_prefers_complete_packaged_provider(tmp_path: Path, monkeypatch
         (directory / "prepare_runtime_source.py").write_text("# fixture")
     monkeypatch.setattr(preparation, "_runtime_scripts", lambda: tmp_path)
     assert preparation.preparer() == tmp_path / "runtime-source-tools" / "tools" / "prepare_runtime_source.py"
+
+
+def _materialized_canonical_inputs(checkout: Path) -> list[str]:
+    """Canonical sources promotion materializes into a composed checkout's consumers."""
+    import ast
+    import importlib.util
+
+    engine = ast.parse((checkout / "tools" / "installer_engine_ref.py").read_text(encoding="utf-8"))
+    declared = {
+        node.targets[0].id: ast.literal_eval(node.value) for node in engine.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("FILES", "SUPPORT_FILES")
+    }
+    inputs = [f"libs/installer-engine/{name}" for name in (*declared["FILES"], *declared["SUPPORT_FILES"])]
+    spec = importlib.util.spec_from_file_location(
+        "_fixture_command_evidence", checkout / "libs" / "payload-invocation" / "command_evidence.py",
+    )
+    assert spec and spec.loader
+    evidence = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(evidence)
+    inputs += [
+        f"libs/{library}/src/{package}/{name}"
+        for package, library, names in evidence.INPUTS for name in names
+    ]
+    inputs += [*evidence.NATIVE_INPUTS.values(), "libs/process-telemetry/src/process_telemetry/command_errors_assets.py"]
+    return inputs
 
 
 def test_packaged_footprint_producer_composes_without_checkout_tool_imports(tmp_path: Path) -> None:
@@ -541,6 +751,11 @@ def test_packaged_footprint_producer_composes_without_checkout_tool_imports(tmp_
             destination = bundle / group["payloadDir"].removeprefix(prefix) / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(checkout / group["canonicalDir"] / name, destination)
+    for relative in _materialized_canonical_inputs(checkout):
+        destination = repository / relative
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(checkout / relative, destination)
     generator = bundle / "libs" / "payload-invocation" / "generate.py"
     cached_generator = tmp_path / "cached-generator.py"
     generator.rename(cached_generator)
@@ -727,3 +942,298 @@ def test_native_application_lock_remains_copyable(
         **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("mode", ["advance-config", "repeat-env", "dry-run", "raw-source-error"])
+def test_application_update_local_promoted_override_uses_local_wheels_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from worktree_manager import update_driver_cli
+
+    assert promoted_footprint.OVERRIDE_ENV in update_driver_cli._CONTEXT_KEYS
+
+    suite_root = tmp_path / "suite"
+    root = suite_root / "apps" / "worktree-manager"
+    previous = "2" if mode == "repeat-env" else "1"
+    selected = root / "versions" / previous
+    selected.mkdir(parents=True)
+    (selected / "application.json").write_text("{}")
+    (root / "current-version").write_text(previous)
+    source_config.set_source(repo=str(tmp_path / "upstream"), ref="main", root=root)
+
+    commit, tree = "a" * 40, "b" * 40
+    local_dir = tmp_path / "local-promoted"
+    if mode == "raw-source-error":
+        (local_dir / ".changefiles").mkdir(parents=True)
+    else:
+        gen = local_dir / "generations" / "gen-001"
+        (gen / "apps" / "worktree-manager").mkdir(parents=True)
+        (gen / "wheels").mkdir(parents=True)
+        (local_dir / "promoted-footprint.json").write_text(
+            json.dumps({
+                "schema": "copilot-extensions.promoted-footprint",
+                "version": 1,
+                "kind": "local-promotion",
+                "source_commit": commit,
+                "source_tree": tree,
+                "apps": ["worktree-manager"],
+                "generation_dir": "generations/gen-001",
+                "wheels_dir": "generations/gen-001/wheels",
+            }),
+            encoding="utf-8",
+        )
+
+    if mode == "repeat-env":
+        monkeypatch.setenv(promoted_footprint.OVERRIDE_ENV, str(local_dir))
+    else:
+        (suite_root / promoted_footprint.OVERRIDE_FILE_NAME).write_text(
+            json.dumps({
+                "schema": promoted_footprint.OVERRIDE_SCHEMA,
+                "version": promoted_footprint.OVERRIDE_VERSION,
+                "path": str(local_dir),
+            }),
+            encoding="utf-8",
+        )
+
+    # Local-promotion override must never need git or remote acquisition.
+    monkeypatch.setattr("worktree_manager.runtime_application_update.shutil.which", lambda _: None)
+    monkeypatch.setattr(update, "acquire", lambda *_a, **_k: pytest.fail("unexpected remote acquire"))
+    monkeypatch.setattr(update, "prepare_footprint", lambda *_a, **_k: pytest.fail("unexpected remote prepare"))
+    monkeypatch.setattr(update, "preparer", lambda: tmp_path / "trusted-tool")
+
+    local_calls: list[tuple[Path, str]] = []
+
+    def fake_prepare_local(
+        tool: Path, folder: Path, output: Path, *, commit: str, deadline: float,
+        environment: dict[str, str] | None = None, applications: tuple[str, ...] = (),
+    ) -> Path:
+        assert tool == tmp_path / "trusted-tool"
+        local_calls.append((folder, commit))
+        return tmp_path / "local-footprint"
+
+    def fake_plan(footprint: Path, apps_root: Path, **options: Any) -> tuple[footprints.Application, ...]:
+        assert footprint == tmp_path / "local-footprint"
+        declaration = json.dumps({"construction": {"identity": {"runtime_source": {
+            "source_commit": commit, "source_tree": tree,
+        }}}}).encode()
+        return (footprints.Application(
+            "worktree-manager", "2", footprint / "apps" / "worktree-manager",
+            root.parent / "worktree-manager", "WORKTREE_MANAGER_ROOT", declaration, (),
+        ),)
+
+    def fake_install(apps: tuple[footprints.Application, ...], **options: Any) -> None:
+        (root / "current-version").write_text("2")
+
+    monkeypatch.setattr(update, "prepare_local_footprint", fake_prepare_local)
+    monkeypatch.setattr(footprints, "plan", fake_plan)
+    monkeypatch.setattr(footprints, "select_generation", lambda application, current, **options: application)
+    monkeypatch.setattr(footprints, "install", fake_install)
+
+    result = self_install.self_update(root=root, dry_run=mode == "dry-run")
+    if mode == "raw-source-error":
+        assert result.action == "error"
+        assert result.reason is not None and "raw source footprint" in result.reason
+        assert local_calls == []
+    else:
+        assert local_calls == [(local_dir / "generations" / "gen-001", commit)]
+        assert result.version == "2"
+        if mode == "repeat-env":
+            assert result.action == "already-current"
+        else:
+            assert result.action == "updated"
+        assert (root / "current-version").read_text() == (previous if mode == "dry-run" else "2")
+
+
+def test_application_update_pins_selected_generation_when_selector_advances_before_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite"
+    root = suite_root / "apps" / "worktree-manager"
+    selected = root / "versions" / "1"
+    selected.mkdir(parents=True)
+    (selected / "application.json").write_text("{}")
+    (root / "current-version").write_text("1")
+    source_config.set_source(repo=str(tmp_path / "upstream"), ref="main", root=root)
+
+    commit_a, tree_a = "a" * 40, "b" * 40
+    commit_b, tree_b = "c" * 40, "d" * 40
+    local_dir = tmp_path / "local-promoted"
+    gen_a = local_dir / "generations" / "gen-a"
+    (gen_a / "apps" / "worktree-manager").mkdir(parents=True)
+    (gen_a / "wheels").mkdir(parents=True)
+    gen_a_manifest = {
+        "schema": "copilot-extensions.promoted-footprint", "version": 1, "kind": "local-promotion",
+        "source_commit": commit_a, "source_tree": tree_a, "apps": ["worktree-manager"],
+        "wheels_dir": "wheels",
+    }
+    (gen_a / "promoted-footprint.json").write_text(json.dumps(gen_a_manifest), encoding="utf-8")
+    (local_dir / "promoted-footprint.json").write_text(
+        json.dumps({**gen_a_manifest, "generation_dir": "generations/gen-a", "wheels_dir": "generations/gen-a/wheels"}),
+        encoding="utf-8",
+    )
+    (suite_root / promoted_footprint.OVERRIDE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": promoted_footprint.OVERRIDE_SCHEMA,
+            "version": promoted_footprint.OVERRIDE_VERSION,
+            "path": str(local_dir),
+        }),
+        encoding="utf-8",
+    )
+
+    real_tools = Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.setattr(update, "preparer", lambda: real_tools / "prepare_runtime_source.py")
+
+    orig_resolve = promoted_footprint.resolve_promoted_footprint_override
+
+    def resolve_then_advance(*args: Any, **kwargs: Any) -> tuple[Path, dict[str, Any]] | None:
+        resolved = orig_resolve(*args, **kwargs)
+        # Advance the root selector to gen-b AFTER override resolution and BEFORE lease acquisition.
+        gen_b = local_dir / "generations" / "gen-b"
+        (gen_b / "apps" / "worktree-manager").mkdir(parents=True)
+        (gen_b / "wheels").mkdir(parents=True)
+        gen_b_manifest = {**gen_a_manifest, "source_commit": commit_b, "source_tree": tree_b}
+        (gen_b / "promoted-footprint.json").write_text(json.dumps(gen_b_manifest), encoding="utf-8")
+        (local_dir / "promoted-footprint.json").write_text(
+            json.dumps({**gen_b_manifest, "generation_dir": "generations/gen-b", "wheels_dir": "generations/gen-b/wheels"}),
+            encoding="utf-8",
+        )
+        return resolved
+
+    monkeypatch.setattr(promoted_footprint, "resolve_promoted_footprint_override", resolve_then_advance)
+    seen_targets: list[tuple[Path, str]] = []
+
+    def fake_prepare_local(
+        _tool: Path, folder: Path, _out: Path, *, commit: str, deadline: float,
+        environment: dict[str, str] | None = None, applications: tuple[str, ...] = (),
+    ) -> Path:
+        seen_targets.append((folder, commit))
+        return tmp_path / "fp-a"
+
+    def fake_plan(footprint: Path, apps_root: Path, **options: Any) -> tuple[footprints.Application, ...]:
+        declaration = json.dumps({"construction": {"identity": {"runtime_source": {
+            "source_commit": commit_a, "source_tree": tree_a,
+        }}}}).encode()
+        return (footprints.Application(
+            "worktree-manager", "2", footprint / "apps" / "worktree-manager",
+            root.parent / "worktree-manager", "WORKTREE_MANAGER_ROOT", declaration, (),
+        ),)
+
+    monkeypatch.setattr(update, "prepare_local_footprint", fake_prepare_local)
+    monkeypatch.setattr(footprints, "plan", fake_plan)
+    monkeypatch.setattr(footprints, "select_generation", lambda app, current, **options: app)
+    monkeypatch.setattr(footprints, "install", lambda apps, **options: (root / "current-version").write_text("2"))
+
+    result = self_install.self_update(root=root, dry_run=False)
+    assert result.action == "updated"
+    assert seen_targets == [(gen_a, commit_a)]
+
+
+def test_real_footprints_produce_routes_local_promoted_override_to_local_preparer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import footprint_migration_receivers as receivers
+
+    home = tmp_path / "user-home"
+    cfg_dir = home / ".copilot-extensions"
+    cfg_dir.mkdir(parents=True)
+    commit = "e" * 40
+    local_dir = tmp_path / "local-promoted"
+    gen = local_dir / "generations" / "gen-001"
+    (gen / "apps" / "worktree-manager").mkdir(parents=True)
+    (gen / "wheels").mkdir(parents=True)
+    (local_dir / "promoted-footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": commit,
+            "source_tree": "f" * 40,
+            "apps": ["worktree-manager"],
+            "generation_dir": "generations/gen-001",
+            "wheels_dir": "generations/gen-001/wheels",
+        }),
+        encoding="utf-8",
+    )
+    (cfg_dir / promoted_footprint.OVERRIDE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": promoted_footprint.OVERRIDE_SCHEMA,
+            "version": promoted_footprint.OVERRIDE_VERSION,
+            "path": str(local_dir),
+        }),
+        encoding="utf-8",
+    )
+
+    seen: list[tuple[Path, str, tuple[str, ...]]] = []
+
+    def fake_prepare_local(
+        _tool: Path, folder: Path, out: Path, *, commit: str, deadline: float,
+        applications: tuple[str, ...] = (),
+    ) -> Path:
+        seen.append((folder, commit, applications))
+        return out / "footprint"
+
+    monkeypatch.setattr(preparation, "preparer", lambda: tmp_path / "trusted-tool")
+    monkeypatch.setattr(receivers, "footprint_applications", lambda _home: ("worktree-manager", "agent-worktrees"))
+    monkeypatch.setattr(preparation, "prepare_local_footprint", fake_prepare_local)
+    monkeypatch.setattr(acquisition, "acquire", lambda *_a, **_k: pytest.fail("unexpected remote acquire"))
+
+    out = tmp_path / "out" / "stage"
+    result = receivers.RealFootprints().produce(home, out, time.monotonic() + 60)
+    assert result == out / "footprint"
+    assert seen == [(local_dir / "generations" / "gen-001", commit, ("worktree-manager", "agent-worktrees"))]
+
+    # Preflight on a host without git admits a valid local-promotion override.
+    monkeypatch.setattr(
+        "worktree_manager.footprint_migration_receivers.shutil.which",
+        lambda tool: None if tool == "git" else "/bin/sh",
+    )
+    assert receivers.RealFootprints().preflight(home, prepared=False) == []
+
+    # Invalid override surfaces an explicit stage refusal in preflight.
+    (cfg_dir / promoted_footprint.OVERRIDE_FILE_NAME).write_text("{bad-json", encoding="utf-8")
+    refusals = receivers.RealFootprints().preflight(home, prepared=False)
+    assert any(item["reason"] == "stage-promoted-footprint-override-invalid" for item in refusals)
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o777])
+def test_manager_preparation_helpers_accept_owner_modes_and_refuse_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int,
+) -> None:
+    ancestor = tmp_path / f"anc-{mode:o}"
+    parent = ancestor / "parent"
+    parent.mkdir(parents=True)
+    if os.name != "nt":
+        ancestor.chmod(mode)
+        parent.chmod(mode)
+    try:
+        nested = parent / "missing-a" / "missing-b"
+        preparation._ensure_private_parent(nested)
+        assert nested.is_dir()
+
+        monkeypatch.setattr(
+            "worktree_manager.runtime_application_update.tempfile.gettempdir",
+            lambda: str(parent),
+        )
+        with update._acquisition_root(tmp_path / "app-root", disposable=True) as cache:
+            assert cache.is_dir() and cache.parent == parent
+        assert not cache.exists()
+    finally:
+        if os.name != "nt":
+            parent.chmod(0o700)
+            ancestor.chmod(0o700)
+
+    # Symlink / junction ancestor is still refused by _ensure_private_parent.
+    real_target = tmp_path / "real-target"
+    real_target.mkdir()
+    link = tmp_path / "linked-parent"
+    if os.name == "nt":
+        subprocess.run(
+            [os.environ["COMSPEC"], "/c", "mklink", "/J", str(link), str(real_target)],
+            check=True, capture_output=True, **no_window_kwargs(),
+        )
+    else:
+        link.symlink_to(real_target, target_is_directory=True)
+    with pytest.raises(PermissionError, match="not ordinary"):
+        preparation._ensure_private_parent(link / "child")
+    assert not (real_target / "child").exists()
+

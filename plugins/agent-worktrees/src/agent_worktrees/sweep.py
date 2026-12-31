@@ -23,6 +23,9 @@ import logging
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from agent_procutil import no_window_flags
 
@@ -81,7 +84,7 @@ def load_claim_child_record(
     the lease mirror). A same-machine child that has no local record yields
     ``(None, True)`` -- judgeable, and gone.
     """
-    parsed = tracking.parse_claim_ref(ref)
+    parsed = tracking_claims.parse_claim_ref(ref)
     if parsed is None:
         return (None, False)
     if parsed.machine and parsed.machine != config.machine:
@@ -115,7 +118,8 @@ def repo_for_project(
     try:
         repos = getattr(config, "repos", None) or {}
         if project and project in repos:
-            return repos[project]
+            repo: cfg.RepoConfig = repos[project]
+            return repo
         if not project or project == getattr(config, "repo_name", None):
             return config.default_repo
     except Exception:
@@ -142,7 +146,7 @@ def child_branch_merged(
     checked against the LOCAL ``origin/<default>`` (no fetch), so a stale anchor
     spares rather than misjudges.
     """
-    parsed = tracking.parse_claim_ref(ref)
+    parsed = tracking_claims.parse_claim_ref(ref)
     if parsed is None:
         return None
     repo = repo_for_project(parsed.project, config)
@@ -163,7 +167,10 @@ def child_branch_merged(
         if verify.returncode != 0:
             return None  # branch ref gone -> can't prove -> spare
         from . import finalize as _finalize
-        if _finalize._is_content_on_upstream(branch, upstream, cwd=repo.anchor):
+        # Resolved through finalize (not finalize_ref) so its seam stays patchable.
+        if _finalize._is_content_on_upstream(  # type: ignore[attr-defined]
+            branch, upstream, cwd=repo.anchor,
+        ):
             return True
     except Exception:
         return None
@@ -181,20 +188,36 @@ def gone_of(ref: str) -> bool | None:
     return None if alive is None else (not alive)
 
 
-def safe_of(claim: tracking.ResourceClaim, config: cfg.Config) -> bool | None:
+def safe_of(
+    claim: tracking_claims.ResourceClaim,
+    config: cfg.Config,
+    *,
+    history_index: object = None,
+) -> bool | None:
     """Is the claim's resource **provably safe**? (tri-state, conservative).
 
     Only a ``worktree`` child is provable within agent-worktrees. A ``finalized``
     child is safe (its finalize verified content upstream); an ``orphaned`` child
     (push failed) is unsafe; a gone, non-terminal child is proven safe only when
-    its branch content already landed upstream (:func:`child_branch_merged`).
-    Everything else is ``None`` (spare).
+    its branch content already landed upstream (:func:`child_branch_merged`); an
+    already-pruned child record consults durable local evidence
+    (:func:`sweep_worktree.pruned_child_safe`). Everything else is ``None`` (spare).
     """
     if claim.kind != "worktree":
         return None
     child, judgeable = load_claim_child_record(claim.ref, config)
-    if not judgeable or child is None:
+    if not judgeable:
         return None
+    if child is None:
+        from . import sweep_worktree
+        idx = history_index if isinstance(history_index, sweep_worktree.WorktreeHistoryIndex) else None
+        return sweep_worktree.pruned_child_safe(
+            claim, config, repo_for_project=repo_for_project, history_index=idx,
+        )
+    from . import checkout_hydration_catalog
+
+    if checkout_hydration_catalog.is_dehydrated(child):
+        return None  # a dehydrated child is held, not settled
     if child.status == "finalized":
         return True
     if child.status == "orphaned":
@@ -202,67 +225,34 @@ def safe_of(claim: tracking.ResourceClaim, config: cfg.Config) -> bool | None:
     return child_branch_merged(child, claim.ref, config)
 
 
+_DEFAULT_SAFE_OF = safe_of
+
+
 def lease_disposition_of(
     kind: str, ref: str, config: cfg.Config,
 ) -> obligations.Disposition | None:
-    """Best-effort read of a leaseable resource's **mirrored disposition**.
-
-    A leaseable resource (a CodeSpace, a container) carries its obligation
-    disposition on its **cross-machine lease** -- the lease record's diagnostic
-    ``context`` under :data:`obligations.CONTEXT_KEY`, populated by the owning
-    plugin when it settles/releases (agent-codespaces at clean disconnect ->
-    ``at-rest``, at release -> ``released``). The sweep reads it generically
-    (``obligations.from_context``) so it can reclaim a stale obligation whose
-    resource is provably settled -- both the **missed-settle** case (the local
-    ledger never got flipped) and the **cross-machine** case (the box was
-    settled from another machine; this machine's stale local claim reads the
-    shared lease as the source of truth).
-
-    Fully **degrade-safe**: an unconfigured store, an absent lease, a network
-    failure, or any error -> ``None`` (spare; the sweep never abandons on an
-    unreadable mirror). A present lease with no/``active`` disposition normalizes
-    to ``active`` -> also spare.
-
-    ``kind`` in :data:`_EXTERNALLY_DISCOVERABLE_KINDS` (``task``) resolves its
-    lease origin through :mod:`task_claim_registry`'s 4-tier chain instead of
-    the default bound-knowledge-repo-only :func:`lease_config.load_lease_settings`
-    -- see that module's docstring (ThomasMichon/copilot-extensions#2584).
-    """
-    try:
-        from . import lease_store
-        if kind in _EXTERNALLY_DISCOVERABLE_KINDS:
-            from . import task_claim_registry
-            settings = task_claim_registry.load_task_claim_settings()
-        else:
-            from . import lease_config
-            settings = lease_config.load_lease_settings()
-        snapshot = lease_store.GitLeaseStore(settings).inspect(kind, ref)
-    except Exception as exc:  # unconfigured / network / protocol -> spare
-        log.debug("lease disposition read for %s/%s degraded: %s", kind, ref, exc)
-        return None
-    if snapshot is None:
-        return None  # absent lease -> unproven (spare); release tombstones it
-    return obligations.from_context(snapshot.record.context)
+    """Best-effort read of a leaseable resource's **mirrored disposition**."""
+    from . import sweep_lease
+    return sweep_lease.read_lease_disposition(kind, ref, config)
 
 
 def leaseable_settled(
-    claim: tracking.ResourceClaim, config: cfg.Config,
+    claim: tracking_claims.ResourceClaim, config: cfg.Config,
 ) -> bool | None:
-    """Is a leaseable claim's resource **provably settled** via its lease mirror?
-
-    Returns ``True`` only when the mirrored disposition is a settled value
-    (``at-rest`` / ``released`` / ``abandoned`` -- the work is off-box-safe and
-    the obligation's liability is discharged); otherwise ``None`` (spare -- an
-    ``active``, absent, or unreadable mirror is never reclaimed on a guess). This
-    single settled/unsettled verdict drives **both** the gone and safe tri-states
-    for a leaseable kind: a settled lease means the resource is safe AND the
-    obligation is no longer a live liability.
-    """
+    """Is a leaseable claim's resource **provably settled** via its lease mirror or provider?"""
     disposition = lease_disposition_of(claim.kind, claim.ref, config)
     if disposition in (obligations.AT_REST, obligations.RELEASED,
                        obligations.ABANDONED):
         return True
+    if claim.kind == "task":
+        from . import sweep_lease
+        if sweep_lease.task_claim_terminal(claim.ref) is True:
+            return True
     return None
+
+
+_DEFAULT_LEASE_DISPOSITION_OF = lease_disposition_of
+_DEFAULT_LEASEABLE_SETTLED = leaseable_settled
 
 
 def _github_pr_view_args(ref: str) -> list[str] | None:
@@ -390,28 +380,459 @@ def _ado_pr_merged(ref: str) -> bool | None:
     return True if (proc.stdout or "").strip() == "completed" else None
 
 
-def pr_merged(ref: str) -> bool | None:
-    """Is a PR claim's PR provably **merged**? (tri-state) -- GitHub **or** ADO.
+def _gitea_pr_url_parts(
+    ref: str,
+) -> tuple[str, str, int | None, str, str, int] | None:
+    """Parse a candidate Gitea PR URL into ``(scheme, host, port, prefix, repo, number)``.
+
+    Matches ``https?://<host>[:<port>][/<prefix>]/<owner>/<repo>/pulls/<number>[/]``
+    (rejecting userinfo, queries, fragments, dot-segments, and non-positive PR
+    numbers). Host authorization is checked separately against configured Gitea
+    PR bindings by :func:`_gitea_pr_target` so no hostname is ever hardcoded.
+    """
+    ref = (ref or "").strip()
+    ref = tracking_claims.decanonicalize_ref(
+        ref, expected_kinds=frozenset({"pr"}),
+    )
+    if not ref or "://" not in ref:
+        return None
+    try:
+        parsed = urlsplit(ref)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if (
+        scheme not in ("http", "https")
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    raw_path = parsed.path[:-1] if parsed.path.endswith("/") else parsed.path
+    if not raw_path.startswith("/"):
+        return None
+    segments = raw_path[1:].split("/")
+    if len(segments) < 4 or any(seg in ("", ".", "..") for seg in segments):
+        return None
+    if segments[-2].lower() != "pulls":
+        return None
+    num_text = segments[-1]
+    if not (num_text.isascii() and num_text.isdigit()):
+        return None
+    try:
+        number = int(num_text)
+    except ValueError:
+        return None
+    if number <= 0:
+        return None
+    owner_seg, repo_seg = segments[-4], segments[-3]
+    repo_slug = f"{owner_seg}/{repo_seg}"
+    prefix_path = "/" + "/".join(segments[:-4]) if len(segments) > 4 else ""
+    return (scheme, host, port, prefix_path, repo_slug, number)
+
+
+def _url_authority_matches(
+    parsed_scheme: str,
+    parsed_host: str,
+    parsed_port: int | None,
+    prefix_path: str,
+    *,
+    target_scheme: str,
+    target_host: str,
+    target_port: int | None,
+    target_prefix: str,
+) -> bool:
+    """Compare scheme, lowercased host, normalized effective port, and exact prefix."""
+    if parsed_scheme != target_scheme or parsed_host != target_host:
+        return False
+    default_port = 443 if parsed_scheme == "https" else 80
+    return (
+        (parsed_port or default_port) == (target_port or default_port)
+        and prefix_path == target_prefix
+    )
+
+
+def _gitea_binding_matches_url(
+    binding: object,
+    parsed_scheme: str,
+    parsed_host: str,
+    parsed_port: int | None,
+    prefix_path: str,
+) -> bool:
+    """True when ``binding`` is a configured Gitea PRConfig for the URL's host/prefix."""
+    if (getattr(binding, "provider", "") or "").strip().lower() != "gitea":
+        return False
+    api_base = (getattr(binding, "api_base", "") or "").strip().rstrip("/")
+    if not api_base:
+        return False
+    try:
+        base = urlsplit(api_base)
+        base_port = base.port
+    except ValueError:
+        return False
+    base_scheme = base.scheme.lower()
+    base_host = (base.hostname or "").lower()
+    if (
+        base_scheme not in ("http", "https")
+        or not base_host
+        or base.username is not None
+        or base.password is not None
+        or base.query
+        or base.fragment
+    ):
+        return False
+    return _url_authority_matches(
+        parsed_scheme, parsed_host, parsed_port, prefix_path,
+        target_scheme=base_scheme,
+        target_host=base_host,
+        target_port=base_port,
+        target_prefix=base.path.rstrip("/"),
+    )
+
+
+def _remote_matches_gitea_authority(
+    remote: str,
+    parsed_scheme: str,
+    parsed_host: str,
+    parsed_port: int | None,
+    prefix_path: str,
+    repo_slug: str,
+) -> bool:
+    """True when an HTTP(S) git remote names ``repo_slug`` at the exact same authority."""
+    if not remote or "://" not in remote:
+        return False
+    try:
+        parsed = urlsplit(remote.strip())
+        remote_port = parsed.port
+    except ValueError:
+        return False
+    remote_scheme = parsed.scheme.lower()
+    remote_host = (parsed.hostname or "").lower()
+    if (
+        remote_scheme not in ("http", "https")
+        or not remote_host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    raw_path = parsed.path.rstrip("/")
+    if raw_path.endswith(".git"):
+        raw_path = raw_path[:-4]
+    if not raw_path.startswith("/"):
+        return False
+    segments = raw_path[1:].split("/")
+    if len(segments) < 2 or any(seg in ("", ".", "..") for seg in segments):
+        return False
+    remote_slug = f"{segments[-2]}/{segments[-1]}"
+    if remote_slug.lower() != repo_slug.lower():
+        return False
+    remote_prefix = "/" + "/".join(segments[:-2]) if len(segments) > 2 else ""
+    return _url_authority_matches(
+        parsed_scheme, parsed_host, parsed_port, prefix_path,
+        target_scheme=remote_scheme,
+        target_host=remote_host,
+        target_port=remote_port,
+        target_prefix=remote_prefix,
+    )
+
+
+def _is_http_remote(remote: str) -> bool:
+    stripped = (remote or "").strip().lower()
+    return stripped.startswith(("http://", "https://"))
+
+
+def _ssh_remote_host(remote: str) -> str | None:
+    """Extract the lowercased hostname from an SSH remote (`ssh://...` or `user@host:path`)."""
+    text = (remote or "").strip()
+    if not text or _is_http_remote(text):
+        return None
+    if "://" in text:
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return None
+        if parsed.scheme.lower() not in ("ssh", "git+ssh"):
+            return None
+        return (parsed.hostname or "").lower() or None
+    if ":" not in text:
+        return None
+    host_part = text.split(":", 1)[0].rsplit("@", 1)[-1].strip()
+    if not host_part or "/" in host_part:
+        return None
+    return host_part.lower()
+
+
+def _resolve_authority_related_gitea_binding(
+    active_cfg: cfg.Config,
+    repo_slug: str,
+    scheme: str,
+    host: str,
+    port: int | None,
+    prefix_path: str,
+) -> tuple[cfg.PRConfig | None, bool]:
+    """Find a checkout-free / related Gitea binding matching ``(repo_slug, authority)``.
+
+    Returns ``(binding_or_None, fatal_error)``; refuses multiple definitions at
+    the same authority while ignoring unrelated-host bindings sharing a slug.
+    """
+    from . import pr_related_binding
+
+    try:
+        entries = pr_related_binding.control_plane_pr_map()  # type: ignore[no-untyped-call]
+    except Exception:
+        return (None, True)
+    targets: dict[str, object] = dict(getattr(active_cfg, "repos", None) or {})
+    for name, pr in (getattr(active_cfg, "checkout_free_pr", None) or {}).items():
+        targets[name] = cfg.RepoConfig(anchor="", worktree_root="", default_branch="", pr=pr)
+
+    matches: list[cfg.PRConfig] = []
+    for _name, value in targets.items():
+        pr_obj = getattr(value, "pr", None)
+        if pr_obj is None:
+            continue
+        if (getattr(pr_obj, "repository", "") or "").lower() != repo_slug.lower():
+            continue
+        if _gitea_binding_matches_url(pr_obj, scheme, host, port, prefix_path):
+            matches.append(pr_obj)
+    for name, raw in entries.items():
+        if name in targets or not isinstance(raw, dict):
+            continue
+        try:
+            raw_slug = pr_related_binding.parse_repository(raw.get("repository", ""))
+        except ValueError:
+            return (None, True)
+        if raw_slug.lower() != repo_slug.lower():
+            continue
+        try:
+            pr_obj = cfg._parse_pr(raw)
+        except Exception:
+            return (None, True)
+        if _gitea_binding_matches_url(pr_obj, scheme, host, port, prefix_path):
+            matches.append(pr_obj)
+    if len(matches) > 1:
+        return (None, True)
+    return (matches[0] if matches else None, False)
+
+
+def _load_registered_entry_repo(
+    entry_name: str, active_cfg: cfg.Config | None,
+) -> tuple[cfg.RepoConfig | None, bool]:
+    """Load one registered entry's :class:`RepoConfig`.
+
+    Returns ``(repo_config_or_None, fatal_error)``:
+    - ``(repo_cfg, False)`` on clean load;
+    - ``(None, False)`` on ``ProjectNotRegisteredError`` (checkout-free entry);
+    - ``(None, True)`` on unreadable/malformed configuration (caller must fail closed).
+    """
+    if active_cfg is not None and entry_name == getattr(active_cfg, "repo_name", None):
+        try:
+            return (active_cfg.default_repo, False)
+        except Exception:
+            return (None, True)
+    try:
+        foreign = cfg.load_project_config(entry_name)
+    except cfg.ProjectNotRegisteredError:
+        return (None, False)
+    except Exception:
+        return (None, True)
+    resolved = foreign.repos.get(entry_name)
+    if resolved is None:
+        return (None, False)
+    return (resolved, False)
+
+
+def _gitea_pr_target(
+    ref: str, config: cfg.Config | None = None,
+) -> tuple[str, int, cfg.PRConfig] | None:
+    """Resolve a configured Gitea ``(repo_slug, number, pr_config)`` for ``ref``.
+
+    Disambiguates registered repositories (both HTTP(S) and SSH remotes) by
+    exact URL authority (scheme, host, effective port, and case-sensitive
+    deployment prefix) before falling back to checkout-free/active-config
+    bindings. Fails closed (``None``) on ambiguous matches at the same
+    authority, on unreadable/malformed owning repository configuration, or on
+    any unconfigured host / non-Gitea binding.
+    """
+    parts = _gitea_pr_url_parts(ref)
+    if parts is None:
+        return None
+    scheme, host, port, prefix_path, repo_slug, number = parts
+
+    active_cfg = config
+    if active_cfg is None:
+        try:
+            active_cfg = cfg.load_config()
+        except Exception:
+            active_cfg = None
+
+    try:
+        from . import repos as repos_mod
+        entries = repos_mod.list_repos()
+    except Exception:
+        entries = []
+
+    slug_entries = [
+        entry for entry in entries
+        if (remote := (getattr(entry, "remote", "") or "").strip())
+        and (slug := git_ops.slug_from_url(remote))
+        and slug.lower() == repo_slug.lower()
+    ]
+    http_authority_matches = [
+        entry for entry in slug_entries
+        if _is_http_remote(getattr(entry, "remote", "") or "")
+        and _remote_matches_gitea_authority(
+            getattr(entry, "remote", "") or "",
+            scheme, host, port, prefix_path, repo_slug,
+        )
+    ]
+    if len(http_authority_matches) > 1:
+        return None  # ambiguous HTTP(S) registrations at the same authority
+
+    matched_bindings: list[cfg.PRConfig] = []
+    owned_by_registered = False
+    for entry in http_authority_matches:
+        repo_cfg, fatal = _load_registered_entry_repo(entry.name, active_cfg)
+        if fatal:
+            return None  # unreadable owning config -> fail closed
+        if repo_cfg is not None:
+            owned_by_registered = True
+            if _gitea_binding_matches_url(
+                repo_cfg.pr, scheme, host, port, prefix_path,
+            ):
+                matched_bindings.append(repo_cfg.pr)
+
+    for entry in slug_entries:
+        remote = (getattr(entry, "remote", "") or "").strip()
+        if _is_http_remote(remote):
+            continue  # HTTP(S) entries already filtered by exact authority above
+        ssh_host = _ssh_remote_host(remote)
+        repo_cfg, fatal = _load_registered_entry_repo(entry.name, active_cfg)
+        if fatal:
+            if ssh_host is None or ssh_host == host:
+                return None  # unreadable config on matching/unknown host -> fail closed
+            continue  # unreadable config on an unrelated SSH host must not veto
+        if repo_cfg is not None and _gitea_binding_matches_url(
+            repo_cfg.pr, scheme, host, port, prefix_path,
+        ):
+            matched_bindings.append(repo_cfg.pr)
+
+    if len(matched_bindings) > 1:
+        return None  # ambiguous registered repositories at the same authority
+    if len(matched_bindings) == 1:
+        return (repo_slug, number, matched_bindings[0])
+    if owned_by_registered:
+        return None  # exact-authority registered owner is not a matching Gitea binding
+
+    if active_cfg is not None:
+        related_binding, related_fatal = _resolve_authority_related_gitea_binding(
+            active_cfg, repo_slug, scheme, host, port, prefix_path,
+        )
+        if related_fatal:
+            return None
+        if related_binding is not None:
+            return (repo_slug, number, related_binding)
+
+        if not slug_entries:
+            try:
+                from . import pr_config
+                resolution = pr_config.resolve_repo_config_for_slug(
+                    active_cfg, repo_slug, allow_git=False,
+                )
+            except Exception:
+                return None
+            if resolution.error:
+                return None
+            if (
+                resolution.resolved
+                and resolution.repo_config is not None
+                and _gitea_binding_matches_url(
+                    resolution.repo_config.pr, scheme, host, port, prefix_path,
+                )
+            ):
+                return (repo_slug, number, resolution.repo_config.pr)
+
+        explicit = getattr(active_cfg, "explicit_pr_target", None)
+        if explicit is not None and _gitea_binding_matches_url(
+            getattr(explicit, "pr", None), scheme, host, port, prefix_path,
+        ):
+            return (repo_slug, number, explicit.pr)
+        repos_map = getattr(active_cfg, "repos", None) or {}
+        if isinstance(repos_map, dict):
+            for repo_cfg in repos_map.values():
+                binding = getattr(repo_cfg, "pr", None)
+                if binding is not None and _gitea_binding_matches_url(
+                    binding, scheme, host, port, prefix_path,
+                ):
+                    return (repo_slug, number, binding)
+    return None
+
+
+def _gitea_pr_merged(ref: str, config: cfg.Config | None = None) -> bool | None:
+    """Is a configured **Gitea** PR claim's PR provably **merged**? (tri-state).
+
+    Matches only PR URLs whose host and base path match a configured Gitea
+    provider binding, then queries live PR state via :class:`GiteaProvider`.
+    Returns ``True`` only when definitively merged; open PRs, closed-unmerged
+    PRs, unconfigured hosts, missing tokens, or API/network errors -> ``None``
+    (spare). Never raises.
+    """
+    target = _gitea_pr_target(ref, config)
+    if target is None:
+        return None
+    repo_slug, number, binding = target
+    try:
+        from . import providers
+        token = providers.resolve_token(binding)
+        if not token:
+            return None
+        provider = providers.get_provider("gitea")
+        pull = provider.get_pull(
+            repo_slug, number, api_base=binding.api_base, token=token,
+        )
+    except Exception as exc:
+        log.debug("gitea get_pull for %s degraded: %s", ref, exc)
+        return None
+    return True if pull.merged is True else None
+
+
+def pr_merged(ref: str, config: cfg.Config | None = None) -> bool | None:
+    """Is a PR claim's PR provably **merged**? (tri-state) -- GitHub, ADO, or Gitea.
 
     Dispatches by ref shape: a GitHub ref (full ``github.com`` URL or the
     ``owner/repo#N`` shorthand) -> :func:`_github_pr_merged` (``gh pr view``); an
     ADO PR URL (``*.visualstudio.com`` / ``dev.azure.com``) ->
-    :func:`_ado_pr_merged` (``az repos pr show``). An unrecognized ref (bare
-    number / junk), a missing tool, an auth/visibility failure, or any error ->
-    ``None`` (spare). Never raises. This is the ``pr``-kind analog of the
-    worktree branch-merged check: a merged PR is provably safe AND its obligation
-    discharged, so a stale (manually-journaled, never-settled) cross-repo PR
-    claim -- GitHub or the real-world **example-web ADO** case -- auto-reclaims once
-    the PR lands.
+    :func:`_ado_pr_merged` (``az repos pr show``); a configured Gitea PR URL
+    (``https?://<configured-host>/<owner>/<repo>/pulls/<number>``) ->
+    :func:`_gitea_pr_merged` (:class:`GiteaProvider`). An unrecognized ref, an
+    unconfigured host, a missing tool/token, an auth/visibility failure, or any
+    error -> ``None`` (spare). Never raises.
     """
     if _github_pr_view_args(ref) is not None:
         return _github_pr_merged(ref)
     if _ado_pr_view_args(ref) is not None:
         return _ado_pr_merged(ref)
+    if _gitea_pr_url_parts(ref) is not None:
+        return _gitea_pr_merged(ref, config)
     return None
 
 
-def session_claim_gone(claim: tracking.ResourceClaim, config: cfg.Config) -> bool | None:
+_DEFAULT_PR_MERGED = pr_merged
+
+
+def _invoke_pr_merged(ref: str, config: cfg.Config | None) -> bool | None:
+    """Pass ``config`` to the default :func:`pr_merged` while preserving 1-arg test mocks."""
+    if pr_merged is _DEFAULT_PR_MERGED:
+        return pr_merged(ref, config)
+    return pr_merged(ref)
+
+
+def session_claim_gone(claim: tracking_claims.ResourceClaim, config: cfg.Config) -> bool | None:
     """Is a ``kind="session"`` claim's own Copilot session **provably gone**?
 
     A session claim's ref is self-referential (``format_claim_ref(machine,
@@ -419,14 +840,15 @@ def session_claim_gone(claim: tracking.ResourceClaim, config: cfg.Config) -> boo
     holds the claim, not a child) so :func:`load_claim_child_record` resolves
     it correctly with no special-casing. Corroborated against a real PID
     check for that SPECIFIC session id (:func:`sessions.session_id_is_live`,
-    factored out of ``worktree_session_lock_state``'s "any session" check) --
-    never inferred from staleness/timestamps alone -- so a crashed/killed
-    session cannot wedge finalize forever, matching the invariant every other
-    claim kind already gets from this sweep. Cross-machine (or otherwise
+    factored out of ``worktree_session_lock_state``'s "any session" check),
+    so a crashed/killed session cannot wedge finalize forever, matching the
+    invariant every other claim kind already gets from this sweep. A live
+    process whose activity lease expired (:mod:`session_lease`) is also gone:
+    the claim is a lease, so an idle pane cannot pin it. Cross-machine (or otherwise
     unresolvable) is ``None`` (spare); the record itself being gone entirely
     is a stronger, positive "gone" signal than any per-session PID check.
     """
-    parsed = tracking.parse_claim_ref(claim.ref)
+    parsed = tracking_claims.parse_claim_ref(claim.ref)
     if parsed is None or not parsed.session:
         return None
     record, judgeable = load_claim_child_record(claim.ref, config)
@@ -434,11 +856,20 @@ def session_claim_gone(claim: tracking.ResourceClaim, config: cfg.Config) -> boo
         return None
     if record is None:
         return True
-    from . import sessions
-    return not sessions.session_id_is_live(record, parsed.session)
+    from . import session_lease, sessions
+    from .push_timeout import ObservationUnavailable
+
+    try:
+        if not sessions.session_id_is_live(record, parsed.session):
+            return True
+    except ObservationUnavailable:
+        return None
+    # A live but idle session holds only a lease; expiry releases it without
+    # sessionEnd. Missing activity evidence stays live (False), never gone.
+    return session_lease.lease_expired(record, claim) is True
 
 
-def claim_gone(claim: tracking.ResourceClaim, config: cfg.Config) -> bool | None:
+def claim_gone(claim: tracking_claims.ResourceClaim, config: cfg.Config) -> bool | None:
     """Tri-state **gone** verdict, dispatched by claim kind.
 
     A ``worktree`` claim reuses the same-machine claimant-liveness resolver
@@ -454,13 +885,13 @@ def claim_gone(claim: tracking.ResourceClaim, config: cfg.Config) -> bool | None
     if claim.kind in _LEASEABLE_KINDS:
         return leaseable_settled(claim, config)
     if claim.kind == "pr":
-        return pr_merged(claim.ref)
+        return _invoke_pr_merged(claim.ref, config)
     if claim.kind == "session":
         return session_claim_gone(claim, config)
     return None
 
 
-def claim_safe(claim: tracking.ResourceClaim, config: cfg.Config) -> bool | None:
+def claim_safe(claim: tracking_claims.ResourceClaim, config: cfg.Config) -> bool | None:
     """Tri-state **safe** verdict, dispatched by claim kind.
 
     A ``worktree`` claim proves safety from the child's record/branch
@@ -478,31 +909,69 @@ def claim_safe(claim: tracking.ResourceClaim, config: cfg.Config) -> bool | None
     if claim.kind in _LEASEABLE_KINDS:
         return leaseable_settled(claim, config)
     if claim.kind == "pr":
-        return pr_merged(claim.ref)
+        return _invoke_pr_merged(claim.ref, config)
     if claim.kind == "session":
         return session_claim_gone(claim, config)
     return None
 
 
-def make_resolvers(config: cfg.Config):
+def make_resolvers(config: cfg.Config) -> tuple[
+    Callable[[tracking_claims.ResourceClaim], bool | None],
+    Callable[[tracking_claims.ResourceClaim], bool | None],
+]:
     """Return the ``(gone_of, safe_of)`` pair for :func:`tracking.sweep_abandoned_obligations`.
 
-    Both resolvers now take the **claim** (not just its ref) and are bound to
-    ``config`` -- the gone verdict needs the claim's *kind* to route a leaseable
-    resource to its lease disposition mirror rather than the worktree-liveness
-    resolver.
+    Memoizes PR merge verdicts and uses a bounded, cached :class:`LeaseSweepSession`
+    for leaseable/task claims (preserving test monkeypatches on
+    :func:`lease_disposition_of` / :func:`leaseable_settled`).
     """
-    return (lambda claim: claim_gone(claim, config),
-            lambda claim: claim_safe(claim, config))
+    from . import sweep_lease, sweep_worktree
+
+    pr_cache: dict[str, bool | None] = {}
+    lease_session = sweep_lease.LeaseSweepSession(config)
+    history_index = sweep_worktree.WorktreeHistoryIndex()
+    use_session = (
+        lease_disposition_of is _DEFAULT_LEASE_DISPOSITION_OF
+        and leaseable_settled is _DEFAULT_LEASEABLE_SETTLED
+    )
+    use_indexed_safe = safe_of is _DEFAULT_SAFE_OF
+
+    def _pr_verdict(ref: str) -> bool | None:
+        if ref not in pr_cache:
+            pr_cache[ref] = _invoke_pr_merged(ref, config)
+        return pr_cache[ref]
+
+    def _leaseable_verdict(claim: tracking_claims.ResourceClaim) -> bool | None:
+        if use_session:
+            return lease_session.settled(claim.kind, claim.ref)
+        return leaseable_settled(claim, config)
+
+    def _gone(claim: tracking_claims.ResourceClaim) -> bool | None:
+        if claim.kind == "pr":
+            return _pr_verdict(claim.ref)
+        if claim.kind in _LEASEABLE_KINDS:
+            return _leaseable_verdict(claim)
+        return claim_gone(claim, config)
+
+    def _safe(claim: tracking_claims.ResourceClaim) -> bool | None:
+        if claim.kind == "pr":
+            return _pr_verdict(claim.ref)
+        if claim.kind in _LEASEABLE_KINDS:
+            return _leaseable_verdict(claim)
+        if claim.kind == "worktree" and use_indexed_safe:
+            return safe_of(claim, config, history_index=history_index)
+        return claim_safe(claim, config)
+
+    return (_gone, _safe)
 
 
 def self_heal(
     record: tracking.WorktreeRecord,
     config: cfg.Config,
     *,
-    path=None,
+    path: Path | None = None,
     save: bool = True,
-) -> list[tracking.ResourceClaim]:
+) -> list[tracking_claims.ResourceClaim]:
     """Reclaim ``record``'s **own** blocking claims that are provably gone+safe.
 
     The never-wedge sweep applied to a single owner -- used by finalize's
@@ -514,6 +983,6 @@ def self_heal(
     unknown is spare.
     """
     g, s = make_resolvers(config)
-    return tracking.sweep_abandoned_obligations(
+    return tracking_claims.sweep_abandoned_obligations(
         record, gone_of=g, safe_of=s, save=save, path=path,
     )

@@ -1,11 +1,6 @@
 ---
 name: ai-attribution
-description: >
-  Apply the detailed publication, AI-attribution, ownership, and sanitization
-  workflow before and after publishing code, issues, pull requests, comments,
-  releases, documentation, or other artifacts. Use when preparing a public
-  contribution, deciding whether AI disclosure is required, checking repository
-  ownership, sanitizing private context, or auditing a live published surface.
+description: 'Classify audience, sanitize private context, apply required AI-assistance disclosure, and audit live published code, PRs, issues, comments, or docs.'
 ---
 
 # AI Attribution and Publication Safety
@@ -136,10 +131,19 @@ Inspect both prose and generated/attached material for:
 - credentials, tokens, cookies, keys, connection strings, and secret names;
 - private hosts, domains, IP addresses, subnets, account names, and user names;
 - absolute paths, machine names, repository aliases, and internal service names;
-- session, task, dispatch, incident, record, topic, deployment, or correlation
+- private session links and transcripts, task, dispatch, incident, record, topic, deployment, or correlation
   identifiers;
 - private issue links, rationale, customer/employer context, topology, logs, and
   screenshots.
+
+Remove legacy worktree IDs that encode a machine name. An approved public
+codename with its allocation suffix may equal the stored worktree ID; that
+equality is not a disclosure. Raw attribution fields, private custom names,
+and any separately private host or deployment metadata stay private.
+
+Keep the `Copilot-Session: <GUID>` commit trailer. The bare Copilot session
+GUID is pseudonymous attribution, not a credential. This does not make
+session contents, private links, or access-bearing identifiers public.
 
 Replace necessary examples with obvious generic values such as
 `example.com`, `192.0.2.10`, `your_user`, `<repository>`, and `<record-id>`.
@@ -169,3 +173,7 @@ signature profile may supply presentation defaults and tightening, not exemption
 Unknown, malformed, or unauthorized keys are ignored with diagnostics, and safe
 generic policy remains active. See `docs/configuration.md` in the plugin payload
 for the exact grammar and precedence.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`ai-attribution-setup`](../../runbooks/ai-attribution-setup/RUNBOOK.md).

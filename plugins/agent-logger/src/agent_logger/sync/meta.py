@@ -14,10 +14,12 @@ import uuid
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from agent_logger.sync.health import (
     MAX_DEFERRED_FILE_SAMPLES,
     MAX_DEFERRED_PATH_CHARS,
+    _aggregate_health,
     merge_health,
     migrate_legacy_health,
     validate_recorded_health,
@@ -59,7 +61,7 @@ def write_sync_meta(
     excluded_measurement_complete: bool = True,
     *,
     reason: str | None = None,
-    protection: dict | None = None,
+    protection: dict[str, Any] | None = None,
 ) -> None:
     """Atomically write ``sync-meta.json`` into *dest* (best-effort).
 
@@ -121,6 +123,8 @@ def write_process_log_meta(
     reason: str | None = None,
 ) -> None:
     """Record a log attempt while preserving all session-state diagnostics."""
+    from agent_logger.sync.pass_outcome import derive_pass_status, validate_pass_outcome
+
     try:
         previous = read_sync_meta(dest)
         if previous is None:
@@ -137,13 +141,122 @@ def write_process_log_meta(
             sample_chars=MAX_DEFERRED_PATH_CHARS,
             reason=reason,
         )
+        if "pass_outcome" in metadata or "accounting" in metadata:
+            try:
+                po, _acc = validate_pass_outcome(metadata)
+            except OSError:
+                po = None
+            if po is not None and po["transfer_status"] in {"ok", "partial"}:
+                updated_po = dict(po)
+                updated_po["transfer_status"] = str(metadata["status"])
+                if status == "ok":
+                    updated_po["process_logs_failed"] = False
+                still_failed = (
+                    updated_po["transfer_status"] == "failed"
+                    or updated_po["accounting_status"] == "failed"
+                    or updated_po["process_logs_failed"]
+                    or updated_po["worktree_state_failed"]
+                )
+                updated_po["exit_code"] = (
+                    updated_po["exit_code"] or 1 if still_failed else 0
+                )
+                updated_po["status"] = derive_pass_status(
+                    transfer_status=updated_po["transfer_status"],
+                    accounting_status=updated_po["accounting_status"],
+                    process_logs_failed=updated_po["process_logs_failed"],
+                    worktree_state_failed=updated_po["worktree_state_failed"],
+                    exit_code=updated_po["exit_code"],
+                )
+                updated_po["recorded_utc"] = metadata["last_sync_utc"]
+                metadata["pass_outcome"] = updated_po
+                validate_pass_outcome(metadata)
     except OSError as exc:
         log.warning("cannot update process-log sync health at %s: %s", dest, exc)
         return
     _write_metadata(dest, metadata)
 
 
-def _write_metadata(dest: Path, metadata: dict) -> None:
+def write_pass_outcome_meta(
+    dest: Path,
+    pass_outcome: dict[str, Any],
+    accounting: dict[str, Any],
+    *,
+    session_deferrals: tuple[str, ...] | None = None,
+    prior_session_streak: int | None = None,
+) -> dict[str, Any]:
+    """Record distinct transfer and usage-accounting pass outcomes into ``sync-meta.json``.
+
+    Preserves ``last_sync_utc`` and ``sync_legs`` from the last completed
+    transfer while recording the latest pass's separate transfer and
+    accounting results. When a multi-batch full reconciliation deferred files
+    in an earlier batch and a later clean batch overwrote ``session-state``
+    leg status, *session_deferrals* restores the aggregated partial state.
+    A missing or malformed ``sync-meta.json`` is left untouched rather than
+    overwritten.
+    """
+    from agent_logger.sync.pass_outcome import derive_pass_status, validate_pass_outcome
+
+    try:
+        previous = read_sync_meta(dest)
+        if previous is None:
+            return dict(pass_outcome)
+        if "sync_legs" in previous:
+            legs = validate_recorded_health(previous)
+            aggregate_transfer = str(previous["status"])
+        else:
+            migrated = dict(previous)
+            migrate_legacy_health(migrated)
+            legs = migrated["sync_legs"]
+            aggregate_transfer = str(migrated["status"])
+    except OSError as exc:
+        log.warning("cannot update pass outcome metadata at %s: %s", dest, exc)
+        return dict(pass_outcome)
+
+    metadata = dict(previous)
+    if session_deferrals:
+        ss_leg = dict(legs["session-state"])
+        if ss_leg["status"] != "partial" or ss_leg["deferred_file_count"] < len(session_deferrals):
+            base_streak = (
+                prior_session_streak
+                if prior_session_streak is not None
+                else ss_leg.get("consecutive_partial_count", 0)
+            )
+            ss_leg["status"] = "partial"
+            ss_leg["consecutive_partial_count"] = min(base_streak, 999_999) + 1
+            ss_leg["deferred_file_count"] = len(session_deferrals)
+            ss_leg["deferred_files"] = [
+                str(path)[:MAX_DEFERRED_PATH_CHARS]
+                for path in session_deferrals[:MAX_DEFERRED_FILE_SAMPLES]
+            ]
+            legs["session-state"] = ss_leg
+            metadata["sync_legs"] = legs
+            metadata.update(_aggregate_health(legs))
+            aggregate_transfer = str(metadata["status"])
+
+    resolved = dict(pass_outcome)
+    if resolved.get("transfer_status") == "unchanged":
+        resolved["transfer_status"] = aggregate_transfer
+    elif resolved.get("transfer_status") == "ok" and aggregate_transfer == "partial":
+        resolved["transfer_status"] = "partial"
+    resolved["status"] = derive_pass_status(
+        transfer_status=str(resolved.get("transfer_status", "ok")),
+        accounting_status=str(resolved.get("accounting_status", "ok")),
+        process_logs_failed=bool(resolved.get("process_logs_failed", False)),
+        worktree_state_failed=bool(resolved.get("worktree_state_failed", False)),
+        exit_code=int(resolved.get("exit_code", 0)),
+    )
+    metadata["pass_outcome"] = resolved
+    metadata["accounting"] = dict(accounting)
+    try:
+        validate_pass_outcome(metadata)
+    except OSError as exc:
+        log.warning("refusing invalid pass outcome metadata at %s: %s", dest, exc)
+        return dict(pass_outcome)
+    _write_metadata(dest, metadata)
+    return resolved
+
+
+def _write_metadata(dest: Path, metadata: dict[str, Any]) -> None:
     meta = json.dumps(metadata, indent=2)
     meta_file = dest / "sync-meta.json"
     tmp = meta_file.with_name(f".sync-meta.{uuid.uuid4().hex}.tmp")
@@ -224,7 +337,7 @@ def heartbeat_sync_meta(
             log.warning("cannot remove sync metadata temporary file at %s: %s", tmp, exc)
 
 
-def read_sync_meta(dest: Path) -> dict | None:
+def read_sync_meta(dest: Path) -> dict[str, Any] | None:
     """Read one bounded machine sync metadata object."""
     meta_file = dest / "sync-meta.json"
     try:

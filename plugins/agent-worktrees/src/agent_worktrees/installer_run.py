@@ -30,16 +30,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, BinaryIO, TYPE_CHECKING, cast
+from typing import Any, BinaryIO, TYPE_CHECKING, TypedDict, cast
 
 from agent_procutil import JobHandle, contained_test_mode, no_window_kwargs, spawn_sync_in_kill_on_close_job
+from agent_procutil._output_relay import OutputRelayExitError
 from agent_procutil.streaming import SyncProcessOutput
 
 from . import push_timeout
+from .installer_diagnostics import Launch
 
 if TYPE_CHECKING:
     from agent_procutil.owned_process import UnreapedChild
@@ -57,6 +60,7 @@ class InstallerRun:
     receipt_version: str | None
     receipt_complete: bool
     duration_s: float
+    diagnostics: dict[str, Any] | None = None
 
 
 class InstallerCleanupError(RuntimeError):
@@ -79,6 +83,22 @@ class InstallerActivityError(RuntimeError):
     """Native activity observation failed after verified process-tree settlement."""
 
 
+class InstallerRelayError(OSError):
+    """Receiptless relay failure, with the installer's exit before cleanup."""
+
+    def __init__(self, relay: OutputRelayExitError, native_exit: int | None) -> None:
+        observed = "unknown" if native_exit is None else str(native_exit)
+        super().__init__(
+            f"installer output transport failed: {relay}; "
+            f"installer exit {observed}; publication unverified"
+        )
+        self.native_exit = native_exit
+
+
+class _DiagnosticCapture(TypedDict, total=False):
+    diagnostic_prefix: bool
+
+
 def _spawn(
     argv: Sequence[str], cwd: Path | None, env: Mapping[str, str], capture: bool,
     output_fd: int | None = None, *, require_tree_exit: bool = False,
@@ -96,8 +116,11 @@ def _spawn(
             {"allow_breakaway": False, **no_window_kwargs()}
             if require_tree_exit else {}
         )
-        return spawn_sync_in_kill_on_close_job(
-            list(argv), cwd=cwd, env=dict(env), require_job=True, **strict, **stdio)
+        return cast(
+            "tuple[subprocess.Popen[Any], Any | None]",
+            spawn_sync_in_kill_on_close_job(
+                list(argv), cwd=cwd, env=dict(env), require_job=True, **strict, **stdio),
+        )
     # Contained test mode keeps the child in the harness's own group.
     session: dict[str, Any] = {} if contained_test_mode() else {"start_new_session": True}
     return subprocess.Popen(list(argv), cwd=cwd, env=dict(env), **session, **stdio), None
@@ -305,6 +328,62 @@ def run_installer(
     require_tree_exit: bool = False,
     on_settled: Callable[[], None] | None = None,
     native_write_deadline: float | None = None,
+    diagnostics: bool = False,
+    diagnostic_plugin: str = "agent-worktrees",
+) -> InstallerRun:
+    """Run a deadline-owned installer with optional exact diagnostic discovery.
+
+    ``diagnostics`` reserves an unattributed launch request before spawning;
+    only native writer evidence establishes installer entry. The additive
+    result never changes status, exit, receipt judgment, stdio or containment.
+    See :func:`_run_with_resources` for those existing execution contracts.
+    """
+    arguments: dict[str, Any] = dict(
+        cwd=cwd, env=env, deadline_s=deadline_s, target_version=target_version,
+        receipt=receipt, log=log, output_fd=output_fd, require_tree_exit=require_tree_exit,
+        on_settled=on_settled, native_write_deadline=native_write_deadline,
+    )
+    if not diagnostics:
+        return _run_with_resources(argv, **arguments)
+    launch = Launch(env, plugin=diagnostic_plugin)
+    if diagnostic_plugin == "agent-worktrees":
+        arguments["env"] = launch.environment
+    if launch.helper is not None:
+        arguments["launch"] = launch
+    started = time.monotonic()
+    try:
+        result = _run_with_resources(argv, **arguments)
+    except InstallerRelayError as error:
+        return InstallerRun(
+            str(error), error.native_exit, None, False, time.monotonic() - started,
+            diagnostics=launch.finish(),
+        )
+    except BaseException:
+        launch.finish()
+        raise
+    outcome = "timeout" if result.status.startswith("timed out") else (
+        "spawn-failed" if result.rc is None else "returned"
+    )
+    return dataclasses.replace(result, diagnostics=launch.finish(
+        outcome, native_exit=result.rc,
+        receipt_matched=target_version is not None and result.receipt_complete,
+    ))
+
+
+def _run_with_resources(
+    argv: Sequence[str],
+    *,
+    cwd: Path | None,
+    env: Mapping[str, str],
+    deadline_s: float,
+    target_version: str | None = None,
+    receipt: Callable[[], str | None] | None = None,
+    log: Callable[[str], None] | None = None,
+    output_fd: int | None = None,
+    require_tree_exit: bool = False,
+    on_settled: Callable[[], None] | None = None,
+    native_write_deadline: float | None = None,
+    launch: Launch | None = None,
 ) -> InstallerRun:
     """Keep native output live; deliver legacy logs after verified producer settlement.
 
@@ -345,7 +424,19 @@ def run_installer(
             output_fd=output_fd, require_tree_exit=require_tree_exit,
             output_spools=spools,
             native_write_deadline=native_write_deadline,
+            launch=launch,
         )
+
+
+_CUSTODY_LOCK = threading.Lock()
+
+
+def _participant_environment() -> dict[str, str]:
+    """Serialize shared ``BorrowedCustody`` IPC round trips across parallel workers."""
+    from update_driver import participant_environment
+
+    with _CUSTODY_LOCK:
+        return dict(participant_environment())
 
 
 def _run_posix_owned(
@@ -356,11 +447,10 @@ def _run_posix_owned(
 ) -> InstallerRun:
     from agent_procutil import SyncProcessLaunchError
     from agent_procutil.owned_process import OwnedCleanupError, _PreparationTimeout, run_owned
-    from update_driver import participant_environment
 
     started = time.monotonic()
     try:
-        env = {**env, **participant_environment()}
+        env = {**env, **_participant_environment()}
         fds = (
             {name: spool.fileno() for name, spool in spools.items()} if spools is not None
             else {name: output_fd for name in ("stdout", "stderr")} if output_fd is not None
@@ -408,6 +498,7 @@ def _run_installer(
     output_fd: int | None, require_tree_exit: bool,
     output_spools: Mapping[str, BinaryIO] | None,
     native_write_deadline: float | None = None,
+    launch: Launch | None = None,
 ) -> InstallerRun:
     """Run ``argv`` until it exits or emits nothing for ``deadline_s``; never raises for a
     spawn failure (it becomes the status).
@@ -432,9 +523,14 @@ def _run_installer(
         raise ValueError("installer output_fd and log are mutually exclusive")
     if require_tree_exit and os.name != "nt":
         raise ValueError("confirmed process-tree exit requires a Windows Job")
-    from update_driver import participant_environment
+    helper = globals().get("_participant_environment")
+    if callable(helper):
+        participant_env = helper()
+    else:
+        from update_driver import participant_environment
 
-    env = {**env, **participant_environment()}
+        participant_env = dict(participant_environment())
+    env = {**env, **participant_env}
     decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace")
                 for name in ("stdout", "stderr")}
     pending = {"stdout": "", "stderr": ""}
@@ -471,6 +567,25 @@ def _run_installer(
             while chunk := spool.read(4096):
                 relay(name, chunk)
 
+    def relay_failure(error: BaseException, native_exit: int | None) -> InstallerRelayError | None:
+        if not isinstance(error, OutputRelayExitError):
+            return None
+        if launch is not None and launch.relay_exit is None:
+            launch.relay_exit = error.returncode
+            launch.observed_native_exit = native_exit
+        return InstallerRelayError(error, native_exit)
+
+    cancel_event = None
+    cancel_error: type[BaseException] = KeyboardInterrupt
+    try:
+        from ._update_parallel import _ParallelUpdateCancelled, current_cancel_event
+
+        cancel_event = current_cancel_event()
+        cancel_error = _ParallelUpdateCancelled
+    except ImportError:
+        cancel_event = None
+    if cancel_event is not None and cancel_event.is_set():
+        raise cancel_error("parallel runtime update cancelled")
     if native_write_deadline is not None and time.monotonic() >= native_write_deadline:
         raise InstallerLaunchError("payload absolute budget expired before launch")
     try:
@@ -485,12 +600,16 @@ def _run_installer(
     capture = None
     expired = False
     try:
+        diagnostic_capture: _DiagnosticCapture = (
+            {"diagnostic_prefix": True} if launch is not None else {}
+        )
         capture = SyncProcessOutput(
             proc, on_output=relay if output_spools is None and any(
                 fd is None for fd in descriptors.values()
             ) else None,
             output_fds={name: fd for name, fd in descriptors.items() if fd is not None},
             capture=False,
+            **diagnostic_capture,
         )
         activity: dict[str, Any] = {}
         if native_write_deadline is not None:
@@ -500,6 +619,14 @@ def _run_installer(
                 "activity_observer": JobWriteActivity(cast(JobHandle, job)),
                 "deadline": native_write_deadline,
             }
+        if cancel_event is not None:
+            active_cancel = cancel_event
+
+            def _check_cancelled() -> None:
+                if active_cancel.is_set():
+                    raise cancel_error("parallel runtime update cancelled")
+
+            activity["on_wait"] = _check_cancelled
         try:
             capture.wait(deadline_s, wait_for_eof=False, **activity)
             rc: int | None = proc.returncode
@@ -512,12 +639,19 @@ def _run_installer(
             _kill_tree(proc, job, capture)
             job = None
     except BaseException as exc:
+        native_exit = (
+            proc.poll() if not expired and (require_tree_exit or isinstance(exc, OutputRelayExitError))
+            else None
+        )
+        relay_error = relay_failure(exc, native_exit)
         if require_tree_exit:
             try:
                 _settle_strict_tree(proc, job, capture)
             except BaseException as cleanup_error:
+                cleanup_relay = relay_failure(cleanup_error, native_exit)
                 failure = InstallerCleanupError(
-                    f"process-tree cleanup unverified: {cleanup_error}", process=proc, job=job,
+                    f"process-tree cleanup unverified: {cleanup_relay or cleanup_error}",
+                    process=proc, job=job,
                 )
                 add_note = getattr(failure, "add_note", None)
                 if callable(add_note):
@@ -542,15 +676,20 @@ def _run_installer(
                     f"native write observation failed after verified cleanup: {exc}",
                 ) from exc
         if require_tree_exit and isinstance(exc, OSError):
-            raise InstallerCleanupError(f"installer output failed after verified cleanup: {exc}") from exc
+            raise InstallerCleanupError(
+                f"installer output failed after verified cleanup: {relay_error or exc}",
+            ) from exc
+        if relay_error is not None:
+            raise relay_error from exc
         raise
     else:
         if require_tree_exit:
             try:
                 _settle_strict_tree(proc, job, capture)
             except BaseException as exc:
+                settlement_relay = relay_failure(exc, rc)
                 failure = InstallerCleanupError(
-                    f"process-tree cleanup unverified: {exc}", process=proc, job=job,
+                    f"process-tree cleanup unverified: {settlement_relay or exc}", process=proc, job=job,
                 )
                 job = None
                 raise failure from exc
@@ -560,6 +699,14 @@ def _run_installer(
             # Everything the installer left behind dies with it; daemons it
             # started have broken away.
             job.close()
+        if launch is not None and capture is not None:
+            try:
+                launch.output_prefix = capture.diagnostic_prefix()
+                if stderr_tail := capture.diagnostic_stderr_tail():
+                    launch.output_prefix["stderr_tail"] = stderr_tail
+            except Exception:
+                # Optional evidence never overrides the installer or cleanup result.
+                pass
     deliver_output()
     if rc == _WATCHDOG_EXIT and os.name != "nt" and not contained_test_mode():
         _sweep_exited_session(proc)

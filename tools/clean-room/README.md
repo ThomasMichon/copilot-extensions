@@ -30,8 +30,8 @@ to the Linux starts in both host wrappers, not the Windows container arm.
 | `base` (default) | git, python3, node, uv | Plugin-install checks where a stock dev toolchain is assumed. |
 | `pristine` | **Copilot + git only** — a system `python3` exists (as on any real box) but **no venv module, no pip, no uv, no `~/.local/bin`, no baked feed configuration** | Forces the harness to provision its own toolchain. Select with `-Image pristine`; add `-UvIndex ''` when testing missing feed governance. |
 
-Runtime Python installs default to the anonymous public Microsoft feed,
-`https://packagefeedproxy.microsoft.io/pypi/simple/`. The runners supply
+Runtime Python installs default to the public PyPI index,
+`https://pypi.org/simple/`. The runners supply
 `UV_DEFAULT_INDEX` to the container, not host-specific configuration or credentials.
 This also works for ordinary `uv` calls that do not consume the scenario helper.
 The image itself retains no baked index configuration.
@@ -102,12 +102,12 @@ uninstall in addition to install, explicit update, rollback, and isolation.
 > **Reproducing a network-blocked machine from an unrestricted dev box.**
 > `-BlockPublicFeeds` (`--block-public-feeds` on `run.sh`, or
 > `$env:CR_BLOCK_PUBLIC_FEEDS=1`) null-routes `pypi.org`,
-> `files.pythonhosted.org`, `registry.npmjs.org`, `download.pytorch.org`, and
-> `packagefeedproxy.microsoft.io` at
+> `files.pythonhosted.org`, `registry.npmjs.org`, and
+> `download.pytorch.org` at
 > the container network layer (Docker `--add-host`), regardless of what the
 > HOST machine can actually reach. This lets a fully-connected dev box exercise
-> the same "public feed genuinely unreachable" condition a governed machine
-> (e.g. private-downstream-repo's `owner_user-book2`) already produces naturally, catching a
+> the same "public feed genuinely unreachable" condition a restricted machine
+> already produces naturally, catching a
 > hardcoded public-feed straggler before it ever reaches that machine. Combine
 > with `-UvIndex`/`--uv-index` (a real substitute feed) to prove installs still
 > succeed under the block; omit it to confirm the existing `toolchain-uv` jam
@@ -473,7 +473,7 @@ after inspecting the report.
 
 The Tier-P/F1 `budget-guidance-solo` scenario requires no Copilot or forge
 authentication. It requires Python 3.10+, Node.js 20+, and the standard Bash
-utilities declared in its manifest; version gates run before installation.
+utilities declared in its manifest; version gates run before composition.
 From the candidate repository root:
 
 ```bash
@@ -482,13 +482,9 @@ bash tools/clean-room/run.sh --scenario budget-guidance-solo \
 ```
 
 Use a unique suffix when another run may be active. The candidate is mounted
-read-only and copied into disposable container storage. The scenario stamps
-the payload, removes only that container-local original source copy, proves
-first-use installation, checks installed identity/static/unavailable posture,
-and exercises the installed snapshot's extension with candidate-owned fake-SDK
-fixtures (tests are intentionally not installed). It does not create
-a live Copilot session, acquire account data, or update a host runtime.
-Its Bash proof does not replace native Windows acceptance.
+read-only and copied into disposable container storage. The scenario copies the declared SDK
+adapter and runs the quota extension against a fake session. It never
+installs a runtime or reads a live account.
 
 ### Windows arm — `run.ps1 -Os windows`
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import codecs
 import math
 import os
 import selectors
@@ -20,6 +21,7 @@ from agent_procutil import (
     spawn_sync_in_kill_on_close_job,
 )
 from agent_procutil.owned_budget import OwnedExecutionBudget
+from agent_procutil._windows_owned_output import communicate as _communicate_windows
 from agent_procutil.cleanup_diagnostics import (
     CleanupDiagnostics, _CleanupSettlement, recorded_job_settlement, recorded_native_error,
 )
@@ -241,6 +243,7 @@ def _communicate_unreaped(
     on_root_exit: Callable[[], None] | None = None,
     cleanup_deadline: float | None = None,
     handoff_on_root_exit: bool = False,
+    errors: str = "strict",
 ) -> tuple[str | bytes | None, ...]:
     streams = (process.stdout, process.stderr)
     output = (bytearray(), bytearray())
@@ -330,72 +333,10 @@ def _communicate_unreaped(
     while _observe_unreaped(process) is None:
         time.sleep(min(.01, remaining()))
     return tuple(
-        (bytes(data) if binary else data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+        (bytes(data) if binary else data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n"))
         if stream is not None else None
         for data, stream in zip(output, streams)
     )
-
-
-def _communicate_windows(
-    process: Any, job: Any, *, input_text: str | bytes | None, deadline: float,
-    argv: list[str], timeout: float,
-) -> tuple[str | None, str | None]:
-    if job is None:
-        raise RuntimeError("native child Windows Job custody is unavailable")
-    stop = threading.Event()
-    expired = threading.Event()
-    retirement = threading.Lock()
-    retired = False
-    failures: list[BaseException] = []
-
-    def retire() -> None:
-        nonlocal retired
-        with retirement:
-            if not retired:
-                job.terminate_and_wait(2.0)
-                retired = True
-
-    def supervise() -> None:
-        if stop.wait(max(0.0, deadline - time.monotonic())):
-            return
-        expired.set()
-        try:
-            retire()
-        except BaseException as error:
-            failures.append(error)
-
-    watchdog = (
-        threading.Thread(target=supervise, name="pr-native-input-deadline", daemon=False)
-        if input_text is not None else None
-    )
-    try:
-        if watchdog is not None:
-            watchdog.start()
-        stdout, stderr = process.communicate(
-            input_text, timeout=_remaining(deadline, argv, timeout),
-        )
-        completed_at = time.monotonic()
-        stop.set()
-    finally:
-        stop.set()
-        try:
-            retire()
-        finally:
-            if watchdog is not None and watchdog.ident is not None:
-                watchdog.join()
-            process.wait(timeout=2.0)
-            # All Job-owned pipe ends are now closed. Join readers before the
-            # caller closes their streams; stdin writing ran on this caller.
-            for reader in (
-                getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None),
-            ):
-                if reader is not None:
-                    reader.join()
-        if failures:
-            raise failures[0]
-    if expired.is_set() or completed_at >= deadline:
-        raise subprocess.TimeoutExpired(argv, timeout, stdout, stderr)
-    return stdout, stderr
 
 
 def _communicate_windows_bounded(
@@ -404,6 +345,7 @@ def _communicate_windows_bounded(
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     _settlement: _CleanupSettlement | None = None,
+    errors: str = "strict",
 ) -> tuple[str | bytes | None, ...]:
     if job is None:
         raise RuntimeError("native child Windows Job custody is unavailable")
@@ -641,7 +583,7 @@ def _communicate_windows_bounded(
             primary[0].stderr = bytes(output[1]) if process.stderr is not None else None
         raise primary[0]
     return tuple(
-        (bytes(data) if binary else data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+        (bytes(data) if binary else data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n"))
         if stream is not None else None
         for data, stream in zip(output, (process.stdout, process.stderr))
     )
@@ -649,6 +591,7 @@ def _communicate_windows_bounded(
 
 def _run_owned(
     argv: list[str], *, timeout: float | None, input_text: str | bytes | None = None,
+    stdin_stream: Any = None, stdout_stream: Any = None,
     capture: bool = True, inherit_process_group: bool = False,
     capture_limits: tuple[int, int] | None = None, pass_fds: tuple[int, ...] = (),
     confirm_posix_group: bool = False,
@@ -660,15 +603,32 @@ def _run_owned(
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
     inactivity_timeout: float | None = None,
+    soft_timeout: float | None = None,
+    errors: str = "strict",
     output_fds: Mapping[str, int] | None = None,
     completion_supervisor: bool = False,
+    stdout_fd: int | None = None,
 ) -> subprocess.CompletedProcess[Any]:
-    streaming = inactivity_timeout is not None or output_fds is not None
+    windows = os.name == "nt"
+    codecs.lookup_error(errors)
+    if stdout_fd is not None and (
+        type(stdout_fd) is not int or stdout_fd <= 2 or output_fds is not None
+    ):
+        raise ValueError("stdout_fd requires an open descriptor > 2 and no output_fds")
+    streaming = (
+        inactivity_timeout is not None or output_fds is not None
+        or soft_timeout is not None and not windows
+    )
     if timeout is None and not streaming and capture_limits is None or timeout is not None and (
         type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
     ):
         raise ValueError("native child timeout must be finite and positive")
-    windows = os.name == "nt"
+    if soft_timeout is not None and (
+        type(soft_timeout) not in (int, float)
+        or not math.isfinite(soft_timeout) or soft_timeout <= 0
+        or timeout is None or not capture or capture_limits is not None
+    ):
+        raise ValueError("soft timeout requires captured output and an absolute timeout")
     if type(completion_supervisor) is not bool or completion_supervisor and (
         windows or not inherit_process_group or borrow_parent_scope
     ):
@@ -688,6 +648,10 @@ def _run_owned(
         raise ValueError("binary capture requires explicit stream limits")
     if isinstance(input_text, bytes) and not binary:
         raise ValueError("byte stdin requires binary capture")
+    if stdin_stream is not None and input_text is not None:
+        raise ValueError("inherited stdin cannot be combined with supplied input")
+    if stdout_stream is not None and (capture or streaming or stdout_fd is not None):
+        raise ValueError("inherited stdout requires uncaptured execution without stdout_fd")
     if type(allow_daemon_breakaway) is not bool:
         raise ValueError("allow_daemon_breakaway must be a boolean")
     if inherit_process_group:
@@ -725,14 +689,23 @@ def _run_owned(
         from agent_procutil._windows_caller_owned import spawn as windows_spawn
         spawn = windows_spawn
 
+    from agent_procutil._spawn_signals import SpawnSignals
+
+    spawn_signals = SpawnSignals()
     try:
         process, job = spawn(
             argv, require_job=True, allow_breakaway=allow_daemon_breakaway,
-            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture or streaming else subprocess.DEVNULL,
+            stdin=stdin_stream if stdin_stream is not None else (
+                subprocess.PIPE if input_text is not None else subprocess.DEVNULL
+            ),
+            stdout=stdout_stream if stdout_stream is not None else (
+                stdout_fd if stdout_fd is not None else (
+                    subprocess.PIPE if capture or streaming else subprocess.DEVNULL
+                )
+            ),
             stderr=subprocess.PIPE if capture or streaming else subprocess.DEVNULL,
-            **cast(dict[str, Any], {"text": False, "bufsize": 0} if bounded_windows or streaming else {
-                "text": True, "encoding": "utf-8", "errors": "strict",
+            **cast(dict[str, Any], {"text": False, "bufsize": 0} if bounded_windows or streaming or soft_timeout is not None else {
+                "text": True, "encoding": "utf-8", "errors": errors,
             }),
             **no_window_kwargs(),
             **({"start_new_session": True} if not windows and not inherit_process_group else {}),
@@ -743,9 +716,18 @@ def _run_owned(
                if bounded_windows and budget is not None else {}),
         )
     except subprocess.TimeoutExpired as error:
+        spawn_signals.finish()
         raise subprocess.TimeoutExpired(argv, cast(float, timeout)) from error
     except OwnedCleanupError as error:
+        try:
+            spawn_signals.restore()
+        except BaseException as interruption:
+            error._retain_on_settled(on_settled)
+            raise error from interruption
         error._retain_on_settled(on_settled)
+        raise
+    except BaseException:
+        spawn_signals.finish()
         raise
     retained = False
     stream_capture = None
@@ -754,6 +736,7 @@ def _run_owned(
     stdout: Any
     stderr: Any
     try:
+        spawn_signals.finish()
         if streaming:
             from agent_procutil.streaming import SyncProcessOutput
 
@@ -764,9 +747,11 @@ def _run_owned(
             if deadline is not None:
                 _remaining(deadline, argv, timeout)
             stream_capture.wait(
-                inactivity_timeout, deadline=deadline, wait_for_eof=False,
+                inactivity_timeout, deadline=deadline,
+                wait_for_eof=inactivity_timeout is None and output_fds is None,
                 exit_observer=lambda: _observe_unreaped(process) is not None,
                 cleanup_deadline=budget.deadline if budget else None,
+                soft_timeout=soft_timeout,
             )
             if deadline is not None:
                 _remaining(deadline, argv, timeout)
@@ -777,12 +762,13 @@ def _run_owned(
                 argv=argv, timeout=cast(float, timeout), capture_limits=cast(tuple[int, int], capture_limits),
                 binary=binary,
                 _settlement=settlement,
+                errors=errors,
                 **({"budget": budget} if budget is not None else {}),
             )
         elif windows:
             stdout, stderr = _communicate_windows(
                 process, job, input_text=input_text, deadline=cast(float, deadline),
-                argv=argv, timeout=cast(float, timeout),
+                argv=argv, timeout=cast(float, timeout), soft_timeout=soft_timeout,
             )
         else:
             def settle_exited_group() -> None:
@@ -797,6 +783,7 @@ def _run_owned(
                 binary=binary,
                 on_root_exit=settle_exited_group if timeout is None and not inherit_process_group else None,
                 handoff_on_root_exit=completion_supervisor,
+                errors=errors,
                 cleanup_deadline=budget.deadline if budget is not None else None,
                 **({"capture_timeout": True} if budget is not None else {}),
             )
@@ -805,6 +792,10 @@ def _run_owned(
         error._retain_on_settled(on_settled)
         if stream_capture is not None:
             error.cleanup_resources = (*error.cleanup_resources, ("output", stream_capture))
+        raise
+    except subprocess.TimeoutExpired as error:
+        if timeout is not None:
+            error.timeout = timeout
         raise
     finally:
         try:
@@ -881,9 +872,9 @@ def _run_owned(
                     ) from error
                 if on_settled is not None:
                     on_settled()
-    if streaming and capture and not binary:
+    if (streaming or windows and soft_timeout is not None) and capture and not binary:
         stdout, stderr = (
-            data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            data.decode("utf-8", errors=errors).replace("\r\n", "\n").replace("\r", "\n")
             if data is not None else None for data in (stdout, stderr)
         )
     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -895,6 +886,8 @@ def run_owned(
     cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,
     on_settled: Callable[[], None] | None = None,
     inactivity_timeout: float | None = None,
+    soft_timeout: float | None = None,
+    errors: str = "strict",
     output_fds: Mapping[str, int] | None = None,
     budget: OwnedExecutionBudget | None = None,
 ) -> subprocess.CompletedProcess[Any]:
@@ -903,6 +896,9 @@ def run_owned(
     Borrowed POSIX children are individually retired before reaping. Only their
     outer owner may sweep the inherited group, including descendants, before
     reporting whole-scope completion. Callers retain exclusive Popen custody.
+    ``soft_timeout`` reports output inactivity without terminating or renewing
+    ``timeout``. It requires capture and a finite hard timeout.
+    UTF-8 output decoding remains strict unless ``errors`` explicitly opts in.
     """
     if on_settled is not None and not callable(on_settled):
         raise TypeError("settlement notification must be callable")
@@ -910,6 +906,7 @@ def run_owned(
         raise ValueError("inherited process-group settlement belongs to its enclosing owner")
     if os.name != "nt" and (
         on_settled is not None or inactivity_timeout is not None or output_fds is not None
+        or soft_timeout is not None
     ):
         try:
             require_caller_owned_support()
@@ -924,9 +921,10 @@ def run_owned(
         inherit_process_group=inherit_process_group,
         cwd=cwd, env=env, on_settled=on_settled,
         confirm_posix_group=on_settled is not None or (
-            inactivity_timeout is not None or output_fds is not None
+            inactivity_timeout is not None or output_fds is not None or soft_timeout is not None
         ),
-        inactivity_timeout=inactivity_timeout, output_fds=output_fds, budget=budget,
+        inactivity_timeout=inactivity_timeout, soft_timeout=soft_timeout, errors=errors,
+        output_fds=output_fds, budget=budget,
     )
 
 
@@ -956,12 +954,14 @@ def run_caller_owned(
     argv: list[str], *, timeout: float | None, max_stdout_bytes: int, max_stderr_bytes: int,
     input_text: str | None = None, capture: bool = True,
     input_bytes: bytes | None = None,
+    stdin_stream: Any = None, stdout_stream: Any = None,
     on_settled: Callable[[], None] | None = None,
     cwd: str | os.PathLike[str] | None = None,
     env: dict[str, str] | None = None,
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
+    stdout_fd: int | None = None, errors: str = "strict",
 ) -> subprocess.CompletedProcess[Any]:
     """Execute with caller lifetime/stream bounds and an optional execution deadline."""
     from agent_procutil._caller_owned import run
@@ -971,16 +971,18 @@ def run_caller_owned(
         max_stderr_bytes=max_stderr_bytes, input_text=input_text, capture=capture,
         on_settled=on_settled, input_bytes=input_bytes, cwd=cwd, env=env,
         binary=binary, budget=budget, borrow_parent_scope=borrow_parent_scope,
+        stdin_stream=stdin_stream, stdout_stream=stdout_stream,
+        stdout_fd=stdout_fd, errors=errors,
     )
 
 
 def run_installation_owned(
     argv: list[str], *, timeout: float, max_stdout_bytes: int, max_stderr_bytes: int,
-    on_settled: Callable[[], None] | None = None,
+    on_settled: Callable[[], None] | None = None, input_text: str | None = None,
     cwd: str | os.PathLike[str] | None = None,
-    env: dict[str, str] | None = None,
+    env: dict[str, str] | None = None, errors: str = "replace",
 ) -> subprocess.CompletedProcess[Any]:
-    """Own a trusted installer or service transition, allowing detached product daemons.
+    """Own a trusted installer, service or daemon-lifecycle call (optional stdin).
 
     Ordinary descendants remain in the cleanup Job. Only a daemon's explicit
     breakaway can leave it; an external restrictive Job is never bypassed.
@@ -990,7 +992,7 @@ def run_installation_owned(
 
     return run(
         argv, timeout=timeout, max_stdout_bytes=max_stdout_bytes,
-        max_stderr_bytes=max_stderr_bytes, input_text=None, capture=True,
+        max_stderr_bytes=max_stderr_bytes, input_text=input_text, capture=True,
         on_settled=on_settled, allow_daemon_breakaway=not contained_test_mode(),
-        cwd=cwd, env=env,
+        cwd=cwd, env=env, errors=errors,
     )

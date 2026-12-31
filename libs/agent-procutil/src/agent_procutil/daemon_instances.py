@@ -10,11 +10,17 @@ import math
 import os
 import functools
 import inspect
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+
+if TYPE_CHECKING:
+    from ._daemon_instance_prune import InstancePruneResult
 
 Purpose = Literal["production", "unattended-test", "interactive-test"]
+_EntryPoint = TypeVar("_EntryPoint", bound=Callable[..., Any])
 INSTANCE_SCHEMA = 1
 INSTANCE_ENV = "COPILOT_EXTENSIONS_DAEMON_INSTANCE"
 REGISTRY_ENV = "COPILOT_EXTENSIONS_DAEMON_REGISTRY"
@@ -108,7 +114,20 @@ def default_registry_root() -> Path:
     return registry_root()
 
 
-def reserve_instance(spec: DaemonInstanceSpec, *, environment=None) -> DaemonInstanceReceipt:
+def admitted_registry_root() -> Path | None:
+    """Return this process's admitted daemon registry root, if currently admitted."""
+    from . import _daemon_instance_store as store
+
+    with store._local_lock:
+        admitted = store._admitted
+        if admitted is not None and admitted[0] == os.getpid():
+            return admitted[1].registry_root
+    return None
+
+
+def reserve_instance(
+    spec: DaemonInstanceSpec, *, environment: Mapping[str, str] | None = None,
+) -> DaemonInstanceReceipt:
     from ._daemon_instance_store import reserve
 
     return reserve(spec, environment=environment)
@@ -138,7 +157,10 @@ def cancel_instance_reservation(
     cancel_reservation(receipt, creation_refused)
 
 
-def spawn_instance(argv, *, instance: DaemonInstanceSpec, popen=None, **kwargs):
+def spawn_instance(
+    argv: Sequence[str | os.PathLike[str]], *, instance: DaemonInstanceSpec,
+    popen: Callable[..., Any] | None = None, **kwargs: Any,
+) -> Any:
     """Track a spawn without changing its existing stdio or containment policy."""
     import subprocess
     from ._daemon_instance_store import _test_context
@@ -148,7 +170,7 @@ def spawn_instance(argv, *, instance: DaemonInstanceSpec, popen=None, **kwargs):
     environment = dict(os.environ if environment is None else environment)
     if not environment.get(TEST_CONTEXT_ENV) and os.environ.get(TEST_CONTEXT_ENV):
         environment[TEST_CONTEXT_ENV] = os.environ[TEST_CONTEXT_ENV]
-    python_environment = {}
+    python_environment: dict[str, str] = {}
     if (
         instance.lease is not None or instance.lifecycle == "finite-worker"
         or _test_context(environment) is not None
@@ -195,13 +217,15 @@ def spawn_instance(argv, *, instance: DaemonInstanceSpec, popen=None, **kwargs):
             "instance commit failed", cleanup_confirmed=exited,
             process_created=True, process_identity=identity,
         )
-        failure.instance_receipt = receipt
+        setattr(failure, "instance_receipt", receipt)
         raise failure from error
-    process.instance_receipt = receipt
+    setattr(process, "instance_receipt", receipt)
     return process
 
 
-def spawn_finite_worker(argv, *, instance: DaemonInstanceSpec, **kwargs):
+def spawn_finite_worker(
+    argv: Sequence[str | os.PathLike[str]], *, instance: DaemonInstanceSpec, **kwargs: Any,
+) -> Any:
     """Finite Python work with normal daemon escape/stdio policy, not a TTL."""
     from dataclasses import replace
     from . import spawn_daemon
@@ -241,13 +265,49 @@ def inspect_instances(registry_root: Path | None = None) -> list[dict[str, str]]
     return inspect(registry_root)
 
 
+_DEFAULT_INSPECT_INSTANCES = inspect_instances
+
+
+def inspect_instance(
+    instance_id: str, registry_root: Path | None = None,
+) -> dict[str, str] | None:
+    """Inspect one daemon instance record in O(1) without scanning the registry."""
+    import errno
+    from . import _daemon_instance_store as store
+
+    if inspect_instances is not _DEFAULT_INSPECT_INSTANCES:
+        return next(
+            (row for row in inspect_instances(registry_root) if row.get("instance_id") == instance_id),
+            None,
+        )
+    if not isinstance(instance_id, str) or store._ID.fullmatch(instance_id) is None:
+        return None
+    root = Path(registry_root) if registry_root is not None else store.registry_root()
+    if not store._inventory_exists(root):
+        return None
+    store._root(root)
+    if not os.access(root, os.R_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, "daemon instance inventory unreadable", str(root))
+    path = root / f"{instance_id}.instance"
+    try:
+        record = store._read(path)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, UnicodeError):
+        return {"instance_id": instance_id, "state": "held", "reason": "invalid-record"}
+    if record.get("instance_id") != instance_id:
+        return {"instance_id": instance_id, "state": "held", "reason": "invalid-record"}
+    return record
+
+
 def cleanup_instance(
     receipt: DaemonInstanceReceipt, *, terminate: bool = True,
+    deadline: float | None = None, runtime_root: str | os.PathLike[str] | None = None,
 ) -> InstanceCleanupResult:
     """Stop only expired disposable instances, then settle exact owned artifacts."""
     from ._daemon_instance_store import cleanup
 
-    return cleanup(receipt, terminate=terminate)
+    return cleanup(receipt, terminate=terminate, deadline=deadline, runtime_root=runtime_root)
 
 
 def reconcile_instances(
@@ -260,14 +320,46 @@ def reconcile_instances(
     return reconcile(registry_root, limit, max_seconds, terminate=terminate, runtime_root=runtime_root)
 
 
-def daemon_entrypoint(service: str, *, source, runtime_root=None, purpose: Purpose | None = None):
+def prune_finished_instances(
+    *,
+    registry_root: Path | None = None,
+    max_retained_finished: int = 128,
+    finished_ttl_seconds: float = 3600.0,
+    orphan_lock_grace_seconds: float = 300.0,
+    batch_limit: int = 256,
+    max_seconds: float = 2.0,
+    runtime_root: Path | None = None,
+    dry_run: bool = False,
+) -> InstancePruneResult:
+    """Bounded, fail-safe GC for finished instance records and aged orphan locks."""
+    from . import _daemon_instance_store as store
+    from ._daemon_instance_prune import prune_finished_instances as _prune
+
+    return _prune(
+        store,
+        registry_root,
+        max_retained_finished=max_retained_finished,
+        finished_ttl_seconds=finished_ttl_seconds,
+        orphan_lock_grace_seconds=orphan_lock_grace_seconds,
+        batch_limit=batch_limit,
+        max_seconds=max_seconds,
+        runtime_root=runtime_root,
+        dry_run=dry_run,
+    )
+
+
+def daemon_entrypoint(
+    service: str, *, source: str | os.PathLike[str] | None,
+    runtime_root: str | os.PathLike[str] | Callable[..., str | os.PathLike[str] | None] | None = None,
+    purpose: Purpose | None = None,
+) -> Callable[[_EntryPoint], _EntryPoint]:
     """Retain admission across a synchronous or asynchronous service callable.
 
     ``runtime_root`` may be a literal path or a resolver with the decorated
     callable's arguments. Source defaults never classify a test as disposable.
     """
-    def decorate(function):
-        def admission(args, kwargs):
+    def decorate(function: _EntryPoint) -> _EntryPoint:
+        def admission(args: tuple[Any, ...], kwargs: dict[str, Any]) -> DaemonInstanceGuard:
             from ._daemon_instance_store import require_declaration
             require_declaration(purpose)
             root = runtime_root(*args, **kwargs) if callable(runtime_root) else runtime_root
@@ -277,16 +369,16 @@ def daemon_entrypoint(service: str, *, source, runtime_root=None, purpose: Purpo
 
         if inspect.iscoroutinefunction(function):
             @functools.wraps(function)
-            async def asynchronous(*args, **kwargs):
+            async def asynchronous(*args: Any, **kwargs: Any) -> Any:
                 with admission(args, kwargs):
                     return await function(*args, **kwargs)
-            return asynchronous
+            return cast(_EntryPoint, asynchronous)
 
         @functools.wraps(function)
-        def synchronous(*args, **kwargs):
+        def synchronous(*args: Any, **kwargs: Any) -> Any:
             with admission(args, kwargs):
                 return function(*args, **kwargs)
-        return synchronous
+        return cast(_EntryPoint, synchronous)
     return decorate
 
 
@@ -294,7 +386,7 @@ def daemon_test_lifecycle(
     *, owner: str, registry_root: Path, purpose: Purpose = "unattended-test",
     lease: DaemonLeasePolicy | None = None,
     deadline: float | None = None, cleanup_results: list[InstanceCleanupResult] | None = None,
-):
+) -> AbstractContextManager[dict[str, str]]:
     """Context yielding an explicit test environment, renewed by this owner.
 
     The caller layers the yielded mapping into the actual test process's
@@ -346,15 +438,30 @@ if __name__ == "__main__":
     import json
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("reconcile", "inspect"))
+    parser.add_argument("command", choices=("reconcile", "inspect", "prune"))
     parser.add_argument("--registry-root", type=Path)
     parser.add_argument("--limit", type=int, default=128)
     parser.add_argument("--max-seconds", type=float, default=5)
     parser.add_argument("--runtime-root", type=Path)
     parser.add_argument("--terminate", action="store_true")
+    parser.add_argument("--max-retained-finished", type=int, default=128)
+    parser.add_argument("--finished-ttl-seconds", type=float, default=3600.0)
+    parser.add_argument("-n", "--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.dry_run and args.command != "prune":
+        parser.error("--dry-run/-n is only supported with the 'prune' command")
     if args.command == "inspect":
         print(json.dumps(inspect_instances(args.registry_root)))
+    elif args.command == "prune":
+        print(json.dumps(dataclasses.asdict(prune_finished_instances(
+            registry_root=args.registry_root,
+            max_retained_finished=args.max_retained_finished,
+            finished_ttl_seconds=args.finished_ttl_seconds,
+            batch_limit=args.limit,
+            max_seconds=args.max_seconds,
+            runtime_root=args.runtime_root,
+            dry_run=args.dry_run,
+        ))))
     else:
         print(json.dumps([
             dataclasses.asdict(result) for result in reconcile_instances(

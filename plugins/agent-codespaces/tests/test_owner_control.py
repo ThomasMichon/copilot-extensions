@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import Any, cast
 
 import pytest
 
@@ -83,7 +84,7 @@ def test_changed_acknowledgement_never_counts_as_target_cleanup(
     owner._write_liveness(1)
     read = control._read
 
-    def changed() -> dict:
+    def changed() -> dict[str, Any] | None:
         value = read()
         return {**value, "pid": -1, "state": "stopped"} if value else value
 
@@ -98,27 +99,28 @@ def test_stop_waits_for_normal_channel_cleanup(
 ) -> None:
     from agent_codespaces import owner_control as control
 
-    class Channels:
-        def active_codespaces(self) -> set[str]:
-            return set()
-
-        async def reconcile(self) -> None:
-            await asyncio.sleep(.001)
-
-        async def shutdown(self) -> None:
-            cleanup_started.set()
-            await release_cleanup.wait()
-            if fail_cleanup:
-                raise RuntimeError("channel cleanup failed")
-
     # Admission is covered by native daemon tests; this case controls only the
     # existing loop's stop/cleanup ordering and never starts a resident process.
     monkeypatch.setattr(owner, "list_holds", lambda: [])
 
     async def exercise() -> None:
-        nonlocal cleanup_started, release_cleanup
         cleanup_started, release_cleanup = asyncio.Event(), asyncio.Event()
-        daemon = asyncio.create_task(owner.run_owner_daemon.__wrapped__(Channels(), interval=.01))
+
+        class Channels:
+            def active_codespaces(self) -> set[str]:
+                return set()
+
+            async def reconcile(self) -> None:
+                await asyncio.sleep(.001)
+
+            async def shutdown(self) -> None:
+                cleanup_started.set()
+                await release_cleanup.wait()
+                if fail_cleanup:
+                    raise RuntimeError("channel cleanup failed")
+
+        run_daemon = cast(Any, owner.run_owner_daemon).__wrapped__
+        daemon = asyncio.create_task(run_daemon(Channels(), interval=.01))
         while owner.read_liveness() is None:
             await asyncio.sleep(.001)
         stop = asyncio.create_task(asyncio.to_thread(control.request_owner_stop, timeout=5, poll=.005))
@@ -137,8 +139,6 @@ def test_stop_waits_for_normal_channel_cleanup(
             assert result["pid"] == os.getpid()
         assert not owner.LIVE_FILE.exists()
 
-    cleanup_started: asyncio.Event
-    release_cleanup: asyncio.Event
     asyncio.run(exercise())
 
 
@@ -160,13 +160,13 @@ def test_owner_lock_retries_transient_access_denied_without_stealing(
     original = os.open
     calls = 0
 
-    def open_lock(path: str, flags: int, *args: object, **kwargs: object) -> int:
+    def open_lock(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
         nonlocal calls
         if Path(path) == owner._LOCK_FILE:
             calls += 1
             if calls == 1:
                 raise PermissionError("delete pending")
-        return original(path, flags, *args, **kwargs)
+        return original(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "open", open_lock)
     with owner._owner_lock(timeout=.1, poll=.001):

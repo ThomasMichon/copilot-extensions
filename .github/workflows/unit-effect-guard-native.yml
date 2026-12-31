@@ -10,6 +10,10 @@ on:
       - tools/promotion_unit_tests/test_effects.py
       - tools/test_promotion_unit_effects_native.py
 
+concurrency:
+  group: unit-effect-guard-native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -28,8 +32,10 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
       - name: Validator tooling only
         run: >-
           python tools/seasoned_uv.py --uv uv --registry-only --

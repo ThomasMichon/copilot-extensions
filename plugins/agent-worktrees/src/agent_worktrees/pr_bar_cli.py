@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from typing import Any
 
 from . import output
 
@@ -31,7 +32,7 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _target(operands: list[str], config) -> tuple[str, int, str]:
+def _target(operands: list[str], config: Any) -> tuple[str, int, str]:
     """``(repo slug, number, error)`` for the operands."""
     from . import tracking, worktree_identity
     from . import config as cfg
@@ -58,7 +59,7 @@ def _target(operands: list[str], config) -> tuple[str, int, str]:
     return active.repo or record.repo or "", int(active.number), ""
 
 
-def read_target(operands: list[str], config_path: str | None, verb: str) -> tuple[int, dict]:
+def read_target(operands: list[str], config_path: str | None, verb: str) -> tuple[int, dict[str, Any]]:
     """Resolve the PR the operands name and read it once through its repo's own
     ``PRProvider`` (``get_bar_snapshot``): ``(0, context)``, or ``(exit code, {})``
     after reporting why. Shared by ``pr bar`` and ``pr rounds``."""
@@ -76,7 +77,7 @@ def read_target(operands: list[str], config_path: str | None, verb: str) -> tupl
         output.err(error or f"'{slug}' isn't an owner/name repo slug.")
         return 2, {}
     resolution = pr_config.resolve_repo_config_for_slug(config, slug)
-    if not resolution.resolved:
+    if not resolution.resolved or resolution.repo_config is None:
         output.err(f"pr {verb}: {slug!r} isn't a registered repo this machine can resolve a PR "
                    "binding for; register it (agent-worktrees repos add) so its own provider, "
                    "host and token are used. Refusing to use another repo's binding.")
@@ -115,14 +116,20 @@ def cmd_pr_bar(argv: list[str]) -> int:
         # Demoted by live authority (e.g. a read-only contributor in a self-merge repo):
         # a real human's approval is required, as pr-watch waits for one.
         demoted = actor_flow.resolution == "actor-authority"
+        flow = getattr(actor_flow, "flow", None)
     except Exception:
-        policy_cfg, demoted = prcfg, False  # the configured base policy
+        policy_cfg, demoted, flow = prcfg, False, None  # the configured base policy
         review_blocking = bool(getattr(prcfg, "review_blocking", True))
+    from .pr_contract import PROFILE_PR_SELF_MERGE
     policy = {"approval_required": bool(getattr(policy_cfg, "approval_required", True)) or demoted,
               "human_approval_required": demoted,
               "hold_labels": tuple(getattr(policy_cfg, "hold_labels", ()) or ()),
               "wip_title_prefixes": tuple(getattr(policy_cfg, "wip_title_prefixes", ()) or ()),
-              "review_blocking": review_blocking}
+              "review_blocking": review_blocking,
+              # Only a self-merge flow's configured reviewer can stand in for the
+              # bypassed required review (see pr_bar._bypass_review_basis).
+              "bypass_reviewer": (getattr(flow, "reviewer", "") or ""
+                                  if getattr(flow, "profile", None) == PROFILE_PR_SELF_MERGE else "")}
     gate = getattr(providers.get_provider(name), "pull_review_exception", None)
     if snap.review_decision == "REVIEW_REQUIRED" and gate is not None:
         try:

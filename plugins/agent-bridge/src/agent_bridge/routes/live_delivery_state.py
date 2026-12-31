@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..compatible_inbox import delivery_blocker
 from ..live_delivery_state import DeliveryStateObservation
 from ..live_message_models import SendMessageRequest
 from ..live_message_receipts import receipt
@@ -47,11 +48,19 @@ def _exact(request: Request, session_id: str) -> dict[str, Any]:
 async def publish_state(
     session_id: str, body: DeliveryStateObservation, request: Request,
 ) -> dict[str, Any]:
+    from ..bridge_observations import local_machine
+    from ..live_delivery_state import is_local_native_registration
+
     row = _exact(request, session_id)
     if row.get("pid") != body.pid or row.get("process_started_at") != body.process_started_at:
         raise HTTPException(409, "native extension incarnation changed")
+    host = local_machine(getattr(request.app.state, "resolver", None))
     try:
-        request.app.state.live_delivery_state.publish(session_id, body)
+        state = request.app.state.live_delivery_state
+        if is_local_native_registration(row, host):
+            await state.publish_local(session_id, body)
+        else:
+            state.publish(session_id, body)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return {"ok": True}
@@ -81,6 +90,19 @@ async def _observe(
         if fact["stage"] == "consumed":
             return {"receipt": fact, "outcome": "consumed", "attention": attention,
                     "evidence": "attributed_root_user_message"}
+        blocker = await asyncio.to_thread(
+            delivery_blocker, request.app.state.db, session_id, message_id,
+        )
+        if blocker is not None:
+            attention = {
+                "availability": "available", "state": "blocked",
+                "reasons": [*attention["reasons"], blocker],
+                "reason": (
+                    "native control admission is unavailable; original receipt is unchanged"
+                    if blocker == "native_control_admission"
+                    else "unconsumed native input blocks interrupt; no abort or replay"
+                ),
+            }
         if attention["state"] == "blocked":
             return {"receipt": fact, "outcome": "blocked", "attention": attention}
         if time.monotonic() >= deadline:

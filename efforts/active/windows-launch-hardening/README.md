@@ -54,12 +54,19 @@ kind:
 3. **`.cmd`/`.ps1` binstub window audit** — confirm the `~/.local/bin` binstubs
    (the `.cmd` fallback especially) never flash a `cmd.exe` window; headless any
    that do.
-4. **agent-bridge's own `bootstrap-check.ps1`** — its stdio-redirecting variant
-   needs the reconcile pwsh to self-redirect under `conhost --headless` so it is
-   both headless and observable.
+4. ~~**agent-bridge's own `bootstrap-check.ps1`**~~ — _(Superseded 2026-12-04 by
+   `#15387`: all 12 per-plugin `bootstrap-check` `sessionStart` hooks, including
+   `agent-bridge`'s, are retired. Do not re-add or harden retired
+   `bootstrap-check` hooks; apply headless containment only to live installer,
+   binstub, and daemon launch paths.)_
 5. **Shared helper + guard** — extract a `Start-Headless` pwsh helper (the
-   `conhost --headless` wrapper) for uniform pwsh launches, and a guard that
-   flags a pwsh/python launch site that isn't headless.
+   `conhost --headless` wrapper) for infrequent background/scheduled-task pwsh
+   launches only — per `consolidated-session-hooks-and-batched-discovery` and
+   `docs/patterns/cold-spawn-latency-budget.md` (`#15438`), hot or polling
+   paths must prefer warm local IPC or direct invocation (`CREATE_NO_WINDOW` /
+   GUI-subsystem daemon) instead of adding multi-hop shell wrapper chains
+   (`cmd -> conhost -> pwsh -> python`). Keep the guard flagging any
+   non-headless pwsh/python launch site.
 6. **SSH ProxyCommand descendant containment** — tracked by #1742. Use an
    inherited hidden console for non-interactive SSH trees on Windows because
    `CREATE_NO_WINDOW` suppresses `ssh.exe` itself but does not reliably contain
@@ -185,6 +192,21 @@ Terminal / DefTerm. The `CREATE_NO_WINDOW`-vs-`DETACHED_PROCESS`-vs-`conhost
 against real behavior.
 
 ## Journal
+
+### 2026-12-04 - Vision alignment steering (`#15438`)
+
+- Marked remaining item #4 (`agent-bridge`'s `bootstrap-check.ps1`) superseded:
+  `#15387` retired all 12 per-plugin `bootstrap-check` `sessionStart` hooks.
+- Qualified item #5 (`Start-Headless` / `conhost --headless` wrapper) against
+  `visions/plugin-services/README.md`
+  (`consolidated-session-hooks-and-batched-discovery`) and
+  `docs/patterns/cold-spawn-latency-budget.md`: reserve `conhost --headless`
+  wrapping for infrequent background/scheduled-task PowerShell launches; hot
+  and polling paths must prefer warm local IPC or direct `CREATE_NO_WINDOW` /
+  GUI-subsystem invocation instead of multi-hop shell wrapper chains
+  (`cmd -> conhost -> pwsh -> python`).
+- Preserved all `#5518` baseline cohort rows, `#786` remaining items, and
+  Windows validation requirements unchanged.
 
 ### 2026-11-17 - #5518 documentary routing receipt
 

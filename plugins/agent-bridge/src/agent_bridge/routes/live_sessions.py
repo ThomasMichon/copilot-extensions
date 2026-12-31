@@ -14,12 +14,20 @@ import asyncio as asyncio
 from collections.abc import AsyncIterator
 import json
 import math
+import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from ..live_event_models import QualifiedLiveSessionRegistration
+from ..live_registration_info import (
+    live_liveness,
+    parse_progress as _parse_progress,
+    parse_venue as _parse_venue,
+    to_info as _to_info,
+)
 from ..models import (
     AckMessagesRequest,
     AckMessagesResult,
@@ -34,12 +42,11 @@ from ..models import (
     LiveProgressRequest,
     LiveSessionInfo,
     LiveSessionListResponse,
-    LiveSessionVenue,
-    RegisterLiveSessionRequest,
     SendMessageRequest,
     SendMessageResult,
 )
 from ..events import EventLog
+from ..bridge_runtime_activity import read_live_infos
 from ..live_controls import (
     CLAIMED_CONTROL_GRACE_SECONDS,
     CONTROL_MAX_AGE_SECONDS,
@@ -59,25 +66,26 @@ from ..live_representation import (
     progress_from_events,
     await_turn_reply,
     build_progress_snapshot,
-    derive_turn_state,
     translate_reconnect_cursor,
 )
 from ..result_tokens import retarget, ResultHistoryChangedError, ResultTokenError
+from ..native_result_snapshot import build_represented_result_snapshot
 from ..result_snapshot import (
     DEFAULT_MAX_ITEMS,
     DEFAULT_MAX_TEXT_CHARS,
     MAX_MAX_ITEMS,
     MAX_MAX_TEXT_CHARS,
-    build_represented_result_snapshot,
     expand_represented_result_ref,
 )
 from .sessions import _sse_event_stream
 from .live_message_receipts import router as receipt_router
+from .live_session_shutdown import finish_live_session, router as shutdown_router
+from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
+from ..live_exact_end_state import claim_live_controls_fenced, live_end_fence_active, raise_if_live_end_fenced, record_live_subagent_events, register_live_session_fenced
 
-#: A running turn with no activity for longer than this reads as "stalled".
-_TURN_STALL_SECONDS = 90.0
+_live_liveness = live_liveness
 
 if TYPE_CHECKING:
     from ..db import Database
@@ -85,6 +93,7 @@ if TYPE_CHECKING:
 
 router = APIRouter(prefix="/api/v1/live-sessions", tags=["live-sessions"])
 router.include_router(receipt_router)
+router.include_router(shutdown_router)
 router.include_router(pending_queue_router, prefix="")
 
 
@@ -141,96 +150,7 @@ def _result_history(request: Request, session_id: str) -> tuple[EventLog | None,
 
 
 def _resolve_registration(db: Database, ref: str) -> dict[str, Any] | None:
-    exact = db.get_live_session(ref)
-    if exact is not None:
-        return exact
-    ownership = db.get_worktree_ownership(ref)
-    if ownership:
-        owned = db.get_session(ownership.get("session_id") or "")
-        if owned is not None and owned.get("status") in {"running", "idle"}:
-            return None
-    session_id = db.current_represented_session_for_worktree(
-        ref, now=time.time()
-    )
-    return db.get_live_session(session_id) if session_id else None
-
-
-def _live_liveness(row: dict[str, Any], *, now: float | None = None) -> str | None:
-    """Compute a friendly liveness label from turn-state + activity recency.
-
-    ``active`` (running, recent), ``stalled`` (running but silent past the
-    threshold -- the mid-turn-stall signal), ``idle`` (last turn ended), or None
-    when the session has pushed no turn signal yet.
-    """
-    turn_state = row.get("turn_state")
-    if not turn_state:
-        return None
-    if turn_state == "idle":
-        return "idle"
-    if turn_state == "running":
-        last = row.get("last_activity_at")
-        ts = time.time() if now is None else now
-        if isinstance(last, (int, float)) and ts - last > _TURN_STALL_SECONDS:
-            return "stalled"
-        return "active"
-    return cast(str, turn_state)
-
-
-def _parse_progress(raw: Any) -> dict[str, Any] | None:
-    """Parse the stored ``latest_progress`` JSON string into an object, or None."""
-    if not raw or not isinstance(raw, str):
-        return None
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _parse_venue(raw: Any) -> LiveSessionVenue | None:
-    """Parse the stored ``venue`` JSON string into a model, or None.
-
-    Malformed/legacy-shaped stored JSON reads back as "no venue" rather than
-    raising -- this is read-side reattach guidance, not an admission gate.
-    """
-    if not raw or not isinstance(raw, str):
-        return None
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    try:
-        return LiveSessionVenue(**data)
-    except (TypeError, ValueError):
-        return None
-
-
-def _to_info(row: dict[str, Any]) -> LiveSessionInfo:
-    from ..dispatch_cli_origin import inspect
-
-    return LiveSessionInfo(
-        session_id=row["session_id"],
-        machine=row.get("machine"),
-        cwd=row.get("cwd"),
-        worktree_id=row.get("worktree_id"),
-        repo=row.get("repo"),
-        branch=row.get("branch"),
-        pid=row.get("pid"),
-        role=row.get("role"),
-        driven_by=row.get("driven_by"),
-        dispatch_origin=inspect(row),
-        status=row.get("status") or "live",
-        turn_state=row.get("turn_state"),
-        last_activity_at=row.get("last_activity_at"),
-        liveness=_live_liveness(row),
-        latest_progress=_parse_progress(row.get("latest_progress")),
-        cli_mode=bool(row.get("cli_mode")),
-        venue=_parse_venue(row.get("venue")),
-        registered_at=row["registered_at"],
-        updated_at=row["updated_at"],
-    )
+    return resolve_registration_target(db, ref)[0]
 
 
 def _require_finite_start(started: float | None) -> None:
@@ -242,33 +162,56 @@ def _require_finite_start(started: float | None) -> None:
 
 @router.post("", response_model=LiveSessionInfo)
 async def register_live_session(
-    body: RegisterLiveSessionRequest, request: Request
+    body: QualifiedLiveSessionRegistration, request: Request
 ) -> LiveSessionInfo:
-    """Register (or heartbeat-refresh) a live interactive CLI session.
+    """Register or refresh the lease for a live interactive CLI session."""
+    return await asyncio.shield(_register_and_rebind(body, request))
 
-    Idempotent: a re-POST for the same ``session_id`` upserts the row and
-    refreshes ``updated_at``, which is how the extension heartbeats liveness.
-    """
+
+async def _register_and_rebind(body: QualifiedLiveSessionRegistration, request: Request) -> LiveSessionInfo:
+    bf = _backfill.backfill(request.app.state)
+    async with bf.registration(body.session_id, body.worktree_id):
+        ready = asyncio.Event()
+        try:
+            return await _register_with_fold_receipt(body, request, bf, ready)
+        finally:
+            bf.finish_folds(ready)
+
+
+async def _register_with_fold_receipt(
+    body: QualifiedLiveSessionRegistration, request: Request, bf: _backfill.HistoryBackfill, ready: asyncio.Event,
+) -> LiveSessionInfo:
+    from ..ordinary_resume_gates import cached_local_worktree_head
+    from ..placement_locality import sync_resolver_locality
+    from ..live_producer_events import ProducerFold
+
     _require_finite_start(body.process_started_at)
+    raise_if_live_end_fenced(session_id=body.session_id, worktree_id=body.worktree_id)
     db = _db(request)
     now = time.time()
-    # Whether another process may take this id over is decided inside the
-    # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
-    status = db.register_live_session(
-        body.session_id,
-        machine=body.machine,
-        cwd=body.cwd,
-        worktree_id=body.worktree_id,
-        repo=body.repo,
-        branch=body.branch,
-        pid=body.pid,
-        role=body.role,
-        driven_by=body.driven_by,
-        venue=body.venue.model_dump_json() if body.venue is not None else None,
-        process_started_at=body.process_started_at,
-        clear_targeting_metadata=body.clear_targeting_metadata,
-        now=now,
-    )
+    local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
+    producer_folds: list[ProducerFold] = []
+    store = getattr(request.app.state, "live_event_store", None)
+    try:
+        status = await asyncio.to_thread(
+            register_live_session_fenced, db, body.session_id,
+            machine=body.machine, cwd=body.cwd, worktree_id=body.worktree_id,
+            repo=body.repo, branch=body.branch, pid=body.pid, role=body.role,
+            driven_by=body.driven_by,
+            venue=body.venue.model_dump_json() if body.venue is not None else None,
+            process_started_at=body.process_started_at,
+            clear_targeting_metadata=body.clear_targeting_metadata, local_machine=local_host,
+            head_lookup=lambda wid: cached_local_worktree_head(request.app.state, wid), now=now,
+            producer_folds=producer_folds,
+            preparing_fold=(lambda fold: bf.preparing_fold(fold, ready)) if store is not None else None,
+        )
+    except sqlite3.IntegrityError as exc:
+        if "acquisition launch fence held" not in str(exc):
+            raise
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "launch_gate_held", "session_id": body.session_id, "worktree_id": body.worktree_id},
+        ) from exc
     if status != "live":
         # Registration refused by an ownership primitive (#2912): either an
         # active owned-ACP reservation holds the worktree (``reserved``) or this
@@ -282,15 +225,18 @@ async def register_live_session(
                 "worktree_id": body.worktree_id,
             },
         )
-    row = db.get_live_session(body.session_id)
+    row = db.get_live_session(body.session_id) if producer_folds else await bf.registration_row(db, body.session_id)
     if row is None:  # pragma: no cover -- write-then-read on the same connection
         raise HTTPException(status_code=500, detail="registration not persisted")
-    store = getattr(request.app.state, "live_event_store", None)
     if store is not None:
+        for fold in producer_folds:
+            if fold.destination.matches(row):
+                bf.complete_fold(db, store, fold, ready)
+                row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])
-    _backfill.on_registration(request, row)  # a session that lost its history in a restart replays it
-    return _to_info(row)
+    bf.finish_folds(ready)
+    return _to_info(_backfill.on_registration(request, row, body) or row)
 
 
 # -- CLI-mode Session Host reservations (agent-bridge-cli-mode-sessions) -----
@@ -314,6 +260,7 @@ async def create_cli_mode_reservation(
             status_code=400,
             detail="worktree_id path segment and body must match",
         )
+    raise_if_live_end_fenced(worktree_id=worktree_id)
     now = time.time()
     reservation_id = db.create_cli_mode_reservation(
         worktree_id, now=now, ttl_seconds=body.ttl_seconds,
@@ -381,43 +328,45 @@ async def list_live_sessions(
     """
     db = _db(request)
     rows = db.list_live_sessions(worktree_id=worktree_id, include_dead=include_dead)
-    return LiveSessionListResponse(live_sessions=[_to_info(r) for r in rows])
+    return LiveSessionListResponse(live_sessions=await read_live_infos(request.app.state, rows, _to_info))
 
 
 @router.get("/resolve", response_model=LiveSessionInfo)
 async def resolve_live_session(handle: str, request: Request, qualified_peer: bool = False) -> LiveSessionInfo:
-    """Resolve a handle (session id OR **worktree handle**) -> its live session.
+    """Resolve exact IDs or fresh handles with passive canonical owner scope.
 
-    This is D3's addressing endpoint: an agent is a series of sessions in one
-    worktree, so a peer addresses it by worktree handle and the bridge resolves
-    that to whichever session is live *now* -- letting ``reply-to`` survive a
-    handoff. An exact ``session_id`` still resolves to itself. 404 when the
-    handle names neither a known session nor a currently-live worktree.
-
-    Declared before ``/{session_id}`` so the literal ``/resolve`` path wins over
-    the path-param route.
+    This literal route precedes ``/{session_id}``; no lifecycle effect is added.
     """
-    db = _db(request)
+    _db(request)
+    from ..bridge_inventory import BridgeSelectionError
+    from ..represented_scope import resolve_registration
+
     try:
-        row = db.resolve_live_session(handle, now=time.time(), qualified_peer=qualified_peer)
+        row = resolve_registration(
+            request.app.state, handle, now=time.time(), qualified_peer=qualified_peer,
+        )
+    except BridgeSelectionError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.reason) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if row is None:
         raise HTTPException(
             status_code=404, detail="no live session for handle"
         )
-    return _to_info(row)
+    return (await read_live_infos(request.app.state, [row], _to_info))[0]
 
 
-@router.get("/result-target", response_model=LiveSessionInfo)
-def resolve_live_result_target(handle: str, request: Request) -> LiveSessionInfo:
+@router.get("/result-target", response_model=LiveResultTarget)
+def resolve_live_result_target(handle: str, request: Request) -> LiveResultTarget:
     """Resolve an exact session or readable live/wedged worktree target."""
-    row = _resolve_registration(_db(request), handle)
+    row, inspection_id = resolve_registration_target(_db(request), handle)
     if row is None:
         raise HTTPException(
             status_code=404, detail="no represented result target for handle"
         )
-    return _to_info(row)
+    return LiveResultTarget(
+        **_to_info(row).model_dump(), message_inspection_session_id=inspection_id,
+    )
 
 
 @router.get("/{session_id}", response_model=LiveSessionInfo)
@@ -427,7 +376,7 @@ async def get_live_session(session_id: str, request: Request) -> LiveSessionInfo
     row = db.get_live_session(session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    return _to_info(row)
+    return (await read_live_infos(request.app.state, [row], _to_info))[0]
 
 
 @router.get(
@@ -442,6 +391,7 @@ def get_live_result_snapshot(
     max_text_chars: int = Query(
         default=DEFAULT_MAX_TEXT_CHARS, ge=256, le=MAX_MAX_TEXT_CHARS
     ),
+    native_only: bool = Query(default=False),
 ) -> DelegatedResultSnapshot:
     """Return a bounded reduced-fidelity result for a represented session."""
     db = _db(request)
@@ -449,6 +399,7 @@ def get_live_result_snapshot(
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
     log, history = _result_history(request, row["session_id"])
+    retired_ids = frozenset(db.live_session_aliases_to(row["session_id"]))
     position = retarget(position, history)
     if log is None:
         log = EventLog(
@@ -458,15 +409,19 @@ def get_live_result_snapshot(
         )
     try:
         return build_represented_result_snapshot(
+            db=db,
             registration=_to_info(row).model_dump(mode="json"),
             event_log=log,
             requested_ref=session_ref,
             position=position,
             max_items=max_items,
             max_text_chars=max_text_chars,
-            retired_ids=frozenset(db.live_session_aliases_to(row["session_id"])),
+            retired_ids=retired_ids,
             inbox=db.inspect_live_inbox(row["session_id"], max_items + 1),
+            native_only=native_only,
         )
+    except ResultHistoryChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ResultTokenError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -544,75 +499,116 @@ async def deregister_live_session(
     pid: int | None = Query(default=None),
     process_started_at: float | None = Query(default=None),
 ) -> dict[str, Any]:
-    """Deregister a live interactive CLI session (best-effort on session exit).
-
-    Deleting an unknown session_id is a no-op (idempotent), so a duplicate or
-    late deregister never errors. Also drops any represented event log so the
-    live tail's memory is reclaimed when the session goes away. An extension
-    passes its own ``pid``/``process_started_at``: a row another process has
-    since registered under the id is then left alone.
-    """
-    _require_finite_start(process_started_at)
-    db = _db(request)
-    # Only the call that deletes the exact registration drops the represented
-    # log: a late DELETE through a retired id (or one that lost a race with a
-    # rollover) deletes nothing and must not drop the live successor's log.
-    deleted = db.deregister_live_session(
-        session_id, pid=pid, process_started_at=process_started_at)
-    store = getattr(request.app.state, "live_event_store", None)
-    if store is not None and deleted:
-        for sid in store.ids_of(session_id) or [session_id]:
-            store.drop(sid)
-    return {"ok": True, "session_id": session_id}
+    """Deregister a live interactive CLI session (best-effort on session exit)."""
+    return finish_live_session(
+        request,
+        session_id,
+        pid=pid,
+        process_started_at=process_started_at,
+        reason="deregister",
+        source="extension",
+    )
 
 
 @router.post("/{session_id}/events", response_model=IngestLiveEventsResult, response_model_exclude_none=True)
 async def ingest_live_events(
     session_id: str, body: IngestLiveEventsRequest, request: Request, replay: bool = False
 ) -> IngestLiveEventsResult:
-    """Ingest a batch of raw SDK events from a represented session's extension.
-
-    The bridge translates each SDK event into its existing event vocabulary
-    (see ``live_representation.translate_sdk_event``) and appends the result to
-    the session's in-memory represented event log, which the SSE read endpoint
-    below streams to viewers (e.g. Neuron Forge). 404 if ``session_id`` is not a
-    registered live session -- representation follows registration.
-    """
+    """Translate and retain SDK events from a registered session's extension."""
     db = _db(request)
-    registration = db.get_live_session(session_id)
+    bf = _backfill.backfill(request.app.state)
+    registration = await bf.registration_row(db, session_id)
     if registration is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    # A retired id forwards here: ingest, derive and report under the current id.
+    ingress_session_id = session_id
     session_id = registration["session_id"]
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
-    ingested, accepted = _backfill.ingest(request, registration, raw, replay=replay)
-    record_consumption(db, session_id, raw)
-    if replay:  # an older history, replayed: it never re-derives the session's current state
+    from ..live_producer_events import ProducerPin
+    from ..live_turn_state import (
+        apply_live_turn_state,
+        apply_replayed_turn_state,
+        is_subagent_event,
+        snapshot_seen_ids,
+    )
+    pin = None
+    if body.producer is not None:
+        pin = ProducerPin.from_registration(registration)
+        if pin is None or (pin.pid, pin.process_started_at) != (
+            body.producer.pid, body.producer.process_started_at,
+        ):
+            raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
+        if replay and ingress_session_id != session_id:
+            return IngestLiveEventsResult(
+                session_id=session_id, ingested=0,
+                last_id=_backfill.latest_id(store, session_id), replay_accepted=False,
+            )
+
+    already_seen = (
+        snapshot_seen_ids(store, session_id)
+        | bf.held_event_ids(session_id)
+        if not replay
+        else frozenset()
+    )
+
+    def current(original: ProducerPin, release_id: str) -> bool:
+        selected = original.renamed(db, release_id)
+        return selected is not None and selected.matches(db.get_live_session_exact(release_id))
+
+    admission = _backfill.IngestAdmission(ingress_session_id != session_id, body.history_gap and not replay)
+    if pin is not None and admission.history_gap:
+        store.producer_turn_evidence.apply(db, pin, [], replay=False, folding=bf.folding, lost_history=True)
+    def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
+                held_live: dict[str, dict[str, Any]] | None, history_missing: bool) -> None:
+        if admission.capturing and original == pin and release_id == session_id:
+            admission.accepted = accepted_events
+        selected = original.renamed(db, release_id)
+        if selected is not None:
+            store.producer_turn_evidence.apply(
+                db, selected, accepted_events, replay=replay, folding=bf.folding, held_live=held_live,
+                alias_only=admission.alias_only, lost_history=(
+                    history_missing or (replay and body.replay_complete is not True)),
+            )
+
+    ingested, accepted = _backfill.ingest(
+        request, registration, raw, replay=replay, pin=pin, current=current, observed=observe, admission=admission,
+        deferred=(lambda: pin.defer_activity(db, raw, already_seen))
+        if pin is not None and ingress_session_id == session_id else None,
+    )
+    admission.capturing = False
+    if pin is not None and not current(pin, session_id):
+        destination = await bf.finish_ingest(db, pin, admission, raw, already_seen) if not replay else None
+        if destination is None:
+            raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
+        record_consumption(db, ingress_session_id, raw)
+        return IngestLiveEventsResult(session_id=destination.session_id, ingested=ingested,
+                                      last_id=_backfill.latest_id(store, destination.session_id))
+    if pin is not None and not replay and raw and ingress_session_id == session_id:
+        pin.renew_lease(db, time.time())
+    record_consumption(db, ingress_session_id, raw)
+    if replay:
+        if pin is None:
+            apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
+    record_live_subagent_events(session_id, raw, already_seen=already_seen)
+    if pin is not None and ingress_session_id != session_id:
+        return IngestLiveEventsResult(
+            session_id=session_id, ingested=ingested, last_id=_backfill.latest_id(store, session_id),
+        )
     from ..status_producers import represented
     represented(db, session_id, raw)
-    # Phase 7 Channel A: fold the raw batch into a coarse turn_state so the
-    # tracker sees running/idle/stalled -- objective and token-free.
-    prior = (db.get_live_session(session_id) or {}).get("turn_state")
-    new_state, saw_activity = derive_turn_state(raw, prior_state=prior)
-    # A represented turn-end can arrive even while the current process-lifetime
-    # tail still has an open root tool call. In that case the open tool is the
-    # strongest local evidence: status surfaces must not read idle while
-    # active_work can name a running command.
-    log = store.get(session_id)
-    if (
-        new_state == "idle"
-        and log is not None
-        and log.active_tool_call(include_nested=False) is not None
-    ):
-        new_state = "running"
-        saw_activity = True
-    if new_state != prior or saw_activity:
-        db.update_live_turn_state(
-            session_id, turn_state=new_state, last_activity_at=time.time()
+    if pin is None:
+        apply_live_turn_state(
+            db, store, session_id, raw, now=time.time(), already_seen=already_seen
         )
+    log = store.get(session_id)
+    if pin is None and log is not None and any(
+        ev["type"] == "tool.execution_start" and not is_subagent_event(ev) for ev in raw
+    ) and log.active_tool_call(include_nested=False) is not None:
+        legacy_pin = ProducerPin.from_registration(registration)
+        if legacy_pin is not None and ingress_session_id == session_id:
+            store.producer_turn_evidence.note_legacy_open_tool(db, legacy_pin, folding=bf.folding)
     beat = progress_from_events(
         raw, _parse_progress(registration.get("latest_progress")), ts=time.time(),
     )
@@ -675,6 +671,8 @@ async def stream_live_events(
                 announced = following
                 yield f"event: continuity\ndata: {json.dumps(note)}\n\n"
             yield chunk
+            if "\nevent: session_ended\n" in chunk or chunk.startswith("event: session_ended\n"):
+                return
 
     return StreamingResponse(
         _announcing_continuity(_sse_event_stream(
@@ -721,6 +719,7 @@ async def post_live_message(
     now = time.time()
     target = db.get_live_session(session_id)
     target_session_id = target["session_id"] if target is not None else session_id
+    raise_if_live_end_fenced(session_id=target_session_id, worktree_id=target.get("worktree_id") if target else None)
     message_kind = body.kind
     expected_session_id = body.expected_session_id
     if body.plugin_readiness is not None:
@@ -730,13 +729,8 @@ async def post_live_message(
         )
         now = time.time()
 
-    # Freshness lease (#2906): validate the target registration's heartbeat
-    # lease and enqueue *atomically* -- the check + insert run under one write
-    # lock, so a concurrent reaper / take-over invalidation / session roll can't
-    # strand a message on a just-expired registration. Rejects a stale, expired,
-    # or superseded target (409) rather than durably queuing a write that a
-    # later, unrelated incarnation could receive. The race-free enforcement NF's
-    # client-side pre-send freshness guard (#2905) can only approximate.
+    # Ordinary acceptance records the exact selected conversation, not a lease
+    # on its current receiver. Consumer admission independently fences effects.
     after = 0
     if body.wait:
         # Capture the represented head WITHOUT creating a store entry -- a
@@ -748,8 +742,8 @@ async def post_live_message(
 
     from .live_inbox import enqueue_message
 
-    message_id, reason = enqueue_message(
-        request, db, session_id, body, kind=message_kind,
+    message_id, reason = await asyncio.to_thread(
+        enqueue_message, request, db, session_id, body, kind=message_kind,
         expected_session_id=expected_session_id, now=now,
     )
     duplicate = reason == "duplicate"
@@ -843,6 +837,7 @@ MODE_POLL_SECONDS = 0.25
 async def plugin_readiness(
     session_id: str, body: PluginReadinessRequest, request: Request,
 ) -> PluginReadinessResult:
+    live_startup_controls.require_original_control_target(_db(request), session_id)
     try:
         return await wait_plugin_readiness(_db(request), session_id, body)
     except PluginReadinessError as exc:
@@ -883,8 +878,8 @@ async def list_live_controls(
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
     target_session_id = row["session_id"]
-    rows = db.claim_live_controls(
-        target_session_id, time.time(), CONTROL_MAX_AGE_SECONDS,
+    rows = await asyncio.to_thread(
+        claim_live_controls_fenced, db, target_session_id, time.time(), CONTROL_MAX_AGE_SECONDS,
         **({"readiness_only": True} if readiness_only else {}),
     )
     return LiveMessageListResponse(
@@ -937,14 +932,19 @@ async def list_live_messages(
     """Pending (undelivered) messages for a live session, oldest-first.
 
     This is the extension's inbox **poll**: it drains these, injects each via
-    ``session.send``, then acks. 404 if the session is not registered.
+    the native session, then acks after observing consumption. 404 if the
+    session is not registered.
     """
     db = _db(request)
     row = db.get_live_session(session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="live session not found")
     target_session_id = row["session_id"]
-    rows = db.list_pending_live_messages(target_session_id)
+    if live_end_fence_active(target_session_id):
+        return LiveMessageListResponse(messages=[])
+    rows = db.list_pending_live_messages(
+        target_session_id, exact_native=exact_native, plugin_readiness=plugin_readiness,
+    )
     messages = []
     for r in rows:
         if r["exact_session"] and not exact_native:
@@ -974,16 +974,18 @@ async def list_live_messages(
 async def ack_live_messages(
     session_id: str, body: AckMessagesRequest, request: Request
 ) -> AckMessagesResult:
-    """Mark delivered messages acked (the extension acks after ``session.send``).
+    """Mark delivered messages acked after the extension observes native consumption.
 
     Idempotent and scoped to ``session_id``: re-acking an already-delivered id
     is a no-op, so a redelivered ack never errors or double-counts.
     """
+    from ..legacy_inbox import owns
+
     db = _db(request)
     row = db.get_live_session(session_id)
-    if row is None:
+    if row is None and not owns(db, session_id, body.ids):
         raise HTTPException(status_code=404, detail="live session not found")
-    target_session_id = row["session_id"]
+    target_session_id = row["session_id"] if row else session_id
     now = time.time()
     acked = db.ack_live_messages(session_id, body.ids, now=now)
     if acked:

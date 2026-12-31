@@ -63,7 +63,7 @@ def test_original_guards_execute_without_any_process(
 
 @pytest.mark.parametrize("engine", ["powershell.exe", "pwsh"])
 @pytest.mark.parametrize("kind", ["preToolUse", "postToolUse"])
-@pytest.mark.parametrize("case", ["warm", "large", "large-html", "cold", "unsupported", "closed", "invalid", "timeout"])
+@pytest.mark.parametrize("case", ["warm", "large", "large-html", "cold", "unsupported", "closed", "busy", "invalid", "timeout"])
 def test_command_entry_never_launches_python(
     tmp_path: Path, engine: str, kind: str, case: str,
     record_property: Any,
@@ -94,6 +94,10 @@ def test_command_entry_never_launches_python(
 
     def decide(operation: str, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
         seen.append((operation, payload))
+        if case == "busy":
+            from agent_worktrees.hook_ipc import HookUnavailable
+
+            raise HookUnavailable("state-lock-busy")
         if case in {"large", "large-html"}:
             def sibling(name: str) -> ModuleType:
                 if name in {"tool_call_forms.py", "hook_pre_policy.py", "hook_client.py"}:
@@ -143,6 +147,7 @@ def test_command_entry_never_launches_python(
         environment = dict(os.environ)
         for key in (
             "COPILOT_EXTENSIONS_CONTEXT", "AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION",
+            "AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION",
             "AGENT_HOME", "PRETOOL_KILLSWITCH_STATE_FILE",
         ):
             environment.pop(key, None)
@@ -196,6 +201,8 @@ def test_command_entry_never_launches_python(
             response = json.loads(result.stdout)
             assert "permissionDecision" not in response
             assert "not authorization" in response["additionalContext"]
+            if case == "busy":
+                assert "resident policy response (state-lock-busy)" in response["additionalContext"]
         else:
             assert "unconfirmed" in result.stderr
         if case in {"cold", "unsupported", "closed"}:
@@ -204,3 +211,172 @@ def test_command_entry_never_launches_python(
             assert len(seen) == 1
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("engine", ["powershell.exe", "pwsh"])
+@pytest.mark.parametrize("case", [
+    "bash-deny", "powershell-ask", "pwsh-missing", "read", "read-unprepared",
+    "batch", "write", "context",
+])
+def test_shell_fallback_prepares_membership_only_for_native_proofs(
+    tmp_path: Path, engine: str, case: str,
+) -> None:
+    shell = shutil.which(engine)
+    if not shell:
+        pytest.skip(f"{engine} is unavailable")
+    scripts = tmp_path / "payload" / "scripts"
+    scripts.mkdir(parents=True)
+    policy = json.loads((PLUGIN / "scripts" / "hook-read-policy.json").read_text())
+    for name in (
+        "pre-tool-hook.ps1", "post-tool-hook.ps1", "managed-session.ps1",
+        "hook-facts.ps1", "hook-read-policy.json", "hook_pre_relevance.py",
+        *policy["guards"], *policy["nativeWriteDependencies"],
+    ):
+        shutil.copyfile(PLUGIN / "scripts" / name, scripts / name)
+    membership = tmp_path / "membership"
+    prepared = "$false" if case in {"context", "read-unprepared"} else "$true"
+    with (scripts / "managed-session.ps1").open("a", encoding="utf-8") as output:
+        output.write(
+            "\nfunction Test-PreparedManagedWorktreesSession {\n"
+            "  [IO.File]::AppendAllText($env:MEMBERSHIP_MARKER, 'called')\n"
+            f"  return {prepared}\n"
+            "}\n"
+            "function Test-ManagedWorktreesSession { throw 'compatibility admission requested' }\n"
+        )
+    home = tmp_path / "home"
+    registry = home / ".agent-worktrees"
+    registry.mkdir(parents=True)
+    seen: list[dict[str, Any]] = []
+    decision = "ask" if case == "powershell-ask" else "deny"
+
+    def decide(operation: str, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
+        assert operation == "preToolUse"
+        seen.append(payload)
+        return {"permissionDecision": decision, "permissionDecisionReason": "fixture policy"}
+
+    event: dict[str, Any] = {
+        "sessionId": "fixture", "cwd": str(home), "toolName": case.split("-")[0],
+        "toolArgs": {"command": "git status --short"},
+    }
+    if case in {"read", "read-unprepared"}:
+        event.update(toolName="powershell", toolArgs={"command": "Get-Location"})
+    elif case == "batch":
+        event.update(toolName="bash", toolCalls=[{"name": "powershell", "args": "git status"}])
+    elif case == "write":
+        event.update(toolName="edit", toolArgs={"path": "fixture.txt"})
+    elif case == "context":
+        event["toolName"] = "bash"
+    environment = dict(os.environ)
+    for key in ("COPILOT_EXTENSIONS_CONTEXT", "AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION",
+                "AGENT_HOME", "PRETOOL_KILLSWITCH_STATE_FILE"):
+        environment.pop(key, None)
+    environment.update(
+        HOME=str(home), USERPROFILE=str(home), COPILOT_PLUGIN_ROOT=str(scripts.parent),
+        MEMBERSHIP_MARKER=str(membership),
+    )
+    if case == "context":
+        environment["COPILOT_EXTENSIONS_CONTEXT"] = str(tmp_path / "unprepared" / "install.json")
+    server = HookIpcServer(decide)
+    server.start()
+    try:
+        if case != "pwsh-missing":
+            (registry / "status-monitor.lock").write_text(json.dumps(server.rendezvous()), encoding="utf-8")
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-File", str(scripts / "pre-tool-hook.ps1")],
+            input=json.dumps(event), encoding="utf-8", capture_output=True,
+            timeout=10, cwd=home, env=environment, **no_window_kwargs(),
+        )
+        assert result.returncode == 0, result.stderr
+        needs_membership = case in {"read", "read-unprepared", "batch", "write", "context"}
+        assert membership.read_text() == "called" if needs_membership else not membership.exists()
+        if case == "read":
+            assert result.stdout == "" and not seen
+        elif case in {"pwsh-missing", "context"}:
+            response = json.loads(result.stdout)
+            assert "permissionDecision" not in response
+            assert "not authorization" in response["additionalContext"]
+            assert not seen
+        else:
+            assert json.loads(result.stdout) == {
+                "permissionDecision": decision, "permissionDecisionReason": "fixture policy",
+            }
+            assert len(seen) == 1
+            assert {key: seen[0][key] for key in event} == event
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("engine", ["powershell.exe", "pwsh"])
+@pytest.mark.parametrize("case", ["warm", "refused", "timeout"])
+def test_native_connect_does_not_use_expected_socket_exceptions(
+    tmp_path: Path, engine: str, case: str,
+) -> None:
+    shell = shutil.which(engine)
+    if not shell:
+        pytest.skip(f"{engine} is unavailable")
+    seen: list[str] = []
+
+    def decide(operation: str, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
+        seen.append(operation)
+        if case == "timeout":
+            time.sleep(0.65)
+        return {"permissionDecision": "deny", "permissionDecisionReason": "fixture refusal"}
+
+    server = HookIpcServer(decide)
+    server.start()
+    try:
+        discovery = server.rendezvous()
+        if case == "refused":
+            server.close()
+        source = str(PLUGIN / "scripts" / "post-tool-hook.ps1").replace("'", "''")
+        endpoint = json.dumps(discovery).replace("'", "''")
+        harness = tmp_path / "connect.ps1"
+        harness.write_text(
+            f". '{source}'\n"
+            f"$endpoint = ConvertFrom-PostToolJson '{endpoint}'\n"
+            "$Error.Clear()\n"
+            "$result = $null\n"
+            "try {\n"
+            "    $result = Invoke-ResidentPostTool -Endpoint $endpoint "
+            "-PayloadJson '{\"toolName\":\"edit\"}' -Kind preToolUse\n"
+            "} catch {}\n"
+            "$errors = $Error.Count\n"
+            "ConvertTo-Json -Compress @{ result = $result; errors = $errors }\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+            encoding="utf-8", capture_output=True, timeout=10, cwd=tmp_path,
+            **no_window_kwargs(),
+        )
+        assert result.returncode == 0, result.stderr
+        reply = json.loads(result.stdout)
+        if case == "warm":
+            assert json.loads(reply["result"]) == {
+                "permissionDecision": "deny", "permissionDecisionReason": "fixture refusal",
+            }
+            assert reply["errors"] == 0
+        else:
+            assert reply["result"] is None
+        assert seen == ([] if case == "refused" else ["preToolUse"])
+    finally:
+        server.close()
+
+
+def test_native_powershell_hot_path_avoids_module_discovery_and_cmdlet_autoload() -> None:
+    """PowerShell tool-hook hot paths must not trigger module discovery or Get-Item autoload."""
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    post_source = (scripts / "post-tool-hook.ps1").read_text(encoding="utf-8")
+    assert "InvokeCommand.GetCommand(" not in post_source
+    assert "-not ${function:Get-PostToolRuntimeRoot}" in post_source
+    assert "-not ${function:Invoke-PreparedPostToolRead}" in post_source
+
+    facts_source = (scripts / "hook-facts.ps1").read_text(encoding="utf-8")
+    start = facts_source.index("function Get-SelectedWorktreesRuntime")
+    end = facts_source.index("function Get-PostToolRuntimeRoot", start)
+    assert "Get-Item" not in facts_source[start:end]
+    assert "[IO.FileInfo]::new(" in facts_source[start:end]
+
+    pre_source = (scripts / "pre-tool-hook.ps1").read_text(encoding="utf-8")
+    assert "-DecodedEvent $payload" in pre_source
+

@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext, redi
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import shutil as shutil
@@ -18,14 +19,20 @@ import sys as sys
 import tempfile as tempfile
 import time as time
 from types import ModuleType
-from typing import Any, Protocol, TYPE_CHECKING, TypedDict, cast
-from urllib.parse import urlsplit
+from typing import Any, TYPE_CHECKING, TypedDict, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "installer-engine"))
 from installer_dependency_config import native_retained_path as native_retained_path
 
 import prepare_runtime_source as prepare_runtime_source
+from local_install_adopter import (
+    DECLARED_INVENTORY as DECLARED_INVENTORY, adopter_remote, declared_roster, declared_sources,
+    repository_source as repository_source,
+)
+from local_install_export import (
+    extract_application, selected_project_paths, verify_project_declaration,
+)
 import materialize_main as materialize_main
 import source_preparation_process as source_preparation_process
 if TYPE_CHECKING:
@@ -33,105 +40,28 @@ if TYPE_CHECKING:
     from standalone_python_artifacts import ArtifactBuilder as _Builder
     from versioned_runtime_source import SourceIdentity
 preparation, materialization, preparation_process = prepare_runtime_source, materialize_main, source_preparation_process
-
-
-class _NormalizedSource(Protocol):
-    @property
-    def kind(self) -> str: ...
-    @property
-    def canonical(self) -> str: ...
-    @property
-    def ref(self) -> str: ...
-
-
-class _Normalizer(Protocol):
-    def normalize_source(self, descriptor: dict[str, Any]) -> _NormalizedSource: ...
+_PROFILE_PYTHON: list[str] = globals().get("_PROFILE_PYTHON", [sys.executable])
 
 
 _Execution = TypedDict("_Execution", {"uv": str | Path, "deadline": float}, total=False)
 _CompositionOptions = TypedDict("_CompositionOptions", {"select_inputs": Callable[[Path], tuple[str, ...]]}, total=False)
+DEFAULT_WHEEL_BUILD_TIMEOUT_S: float = 600.0
+WHEEL_BUILD_TIMEOUT_ENV = "COPILOT_EXTENSIONS_WHEEL_BUILD_TIMEOUT_S"
+
+
+def _wheel_build_timeout_s() -> float:
+    raw = os.environ.get(WHEEL_BUILD_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_WHEEL_BUILD_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_WHEEL_BUILD_TIMEOUT_S
+    return value if value > 0 and math.isfinite(value) else DEFAULT_WHEEL_BUILD_TIMEOUT_S
 _ExtractionOptions = TypedDict("_ExtractionOptions", {"include_paths": tuple[str, ...]}, total=False)
 
 MANIFEST = "install-source.json"
 SCHEMA = "copilot-extensions.install-source"
-
-
-def _verify_project_declaration(
-    repository: Path, commit: str, source: Path, deadline: float,
-) -> None:
-    entry = preparation._git(
-        repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline,
-    )
-    declaration = source / "pyproject.toml"
-    if not entry:
-        if declaration.exists() or declaration.is_symlink():
-            raise ValueError("repository project declaration differs from the source commit")
-        return
-    fields = entry.split()
-    if (
-        fields[0] not in {"100644", "100755"}
-        or declaration.is_symlink() or not declaration.is_file()
-    ):
-        raise ValueError("repository project declaration differs from the source commit")
-    content = declaration.read_bytes()
-    digest = hashlib.new("sha1" if len(fields[2]) == 40 else "sha256")
-    digest.update(f"blob {len(content)}\0".encode("ascii"))
-    digest.update(content)
-    if digest.hexdigest() != fields[2]:
-        raise ValueError("repository project declaration differs from the source commit")
-    preparation._remaining(deadline)
-    from application_sources import declared_projects
-
-    declared_projects(source)
-
-
-def _selected_project_paths(
-    repository: Path, commit: str, projects: tuple[str, ...] | None, deadline: float,
-) -> tuple[str, ...] | None:
-    if projects is None:
-        return None
-    from promotion_python_artifacts import _PLUGIN
-    from standalone_python_artifacts import COMPONENTS
-    from application_sources import project_locations
-    if TYPE_CHECKING:
-        if sys.version_info >= (3, 11):
-            import tomllib
-        else:
-            import tomli as tomllib
-    else:
-        from application_sources import tomllib
-
-    if (
-        not isinstance(projects, tuple) or not projects
-        or any(not isinstance(key, str) for key in projects)
-        or len(set(projects)) != len(projects)
-    ):
-        raise ValueError("source selection requires unique declared Python project keys")
-    root_manifest = preparation._git(
-        repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline,
-    )
-    locations = {}
-    if root_manifest:
-        if root_manifest.split()[0] not in {"100644", "100755"}:
-            raise ValueError("repository project declaration is not ordinary at the source commit")
-        locations = project_locations(tomllib.loads(preparation._git(
-            repository, "show", f"{commit}:pyproject.toml", deadline=deadline,
-        )))
-    paths = []
-    for key in projects:
-        if key.startswith("standalone:") and key[11:] in COMPONENTS:
-            relative = COMPONENTS[key[11:]]
-        elif _PLUGIN.fullmatch(key):
-            relative = locations.get(key, "plugins/" + key)
-        else:
-            raise ValueError("unsupported selected source project")
-        entry = preparation._git(
-            repository, "ls-tree", commit, "--", relative + "/pyproject.toml", deadline=deadline,
-        )
-        if not entry or entry.split()[0] not in {"100644", "100755"}:
-            raise ValueError("selected Python project is absent or not ordinary at the source commit")
-        paths.append(relative)
-    return tuple(paths)
 
 
 @contextmanager
@@ -154,42 +84,6 @@ def _load_module(path: Path, name: str) -> ModuleType:
     return module
 
 
-def repository_source(repository: Path, descriptor: dict[str, Any] | None, *, deadline: float) -> dict[str, Any] | None:
-    if descriptor is None:
-        names = preparation._git(repository, "remote", deadline=deadline).splitlines()
-        if "origin" not in names:
-            return None
-        remote = preparation._git(repository, "remote", "get-url", "origin", deadline=deadline)
-        if remote.startswith("git@") and ":" in remote:
-            host, path = remote[4:].split(":", 1)
-            remote = "ssh://git@" + host + "/" + path
-        parsed = urlsplit(remote)
-        if (
-            parsed.password or parsed.username and not (
-                parsed.scheme == "ssh" and parsed.username == "git"
-            ) or parsed.query or parsed.fragment
-        ):
-            raise ValueError("installation source repository must not contain credentials or query data")
-        descriptor = {
-            "source": "github" if parsed.hostname == "github.com" else "git",
-            "url": remote,
-        }
-    if not isinstance(descriptor, dict):
-        raise ValueError("installation source requires an existing source descriptor object")
-    name = "_local_install_source_provenance"
-    spec = importlib.util.spec_from_file_location(
-        name,
-        Path(__file__).resolve().parents[1] / "libs" / "installation-context" / "installation_context.py",
-    )
-    if spec is None or spec.loader is None:
-        raise ValueError("installation source provenance normalizer is unavailable")
-    primitive = importlib.util.module_from_spec(spec)
-    sys.modules[name] = primitive
-    spec.loader.exec_module(primitive)
-    normalized = cast(_Normalizer, primitive).normalize_source(descriptor)
-    return {"kind": normalized.kind, "canonical": normalized.canonical, "ref": normalized.ref}
-
-
 def compose(
     repository: Path, commit: str, main_head: str | None, output: Path, *,
     finalized_main: bool = False, deadline: float | None = None,
@@ -197,19 +91,25 @@ def compose(
     projects: tuple[str, ...] | None = None,
     observer: Callable[[int, int, float], None] | None = None,
     closed_wheel_source: bool = False,
+    published_applications: bool = False,
+    source_remote: str | None = "origin",
 ) -> dict[str, Any]:
     """Materialize one Git object; only finalized Main selection needs ancestry."""
     started = time.monotonic()
     deadline = started + 600 if deadline is None else deadline
     preparation._remaining(deadline)
     if type(closed_wheel_source) is not bool or closed_wheel_source and (
-        projects is None or finalized_main or main_head is not None
+        projects is None or (not finalized_main and main_head is not None)
     ):
         raise ValueError("closed-wheel source requires explicit projects from one uncomposed Git source")
+    if type(published_applications) is not bool or published_applications and (
+        projects is None or main_head is None
+    ):
+        raise ValueError("published applications require explicit projects from one composed Git source")
     if observer is not None and not callable(observer):
         raise ValueError("source phase observer must be callable")
     repository = repository.resolve(strict=True)
-    descriptor = repository_source(repository, source_descriptor, deadline=deadline)
+    descriptor = repository_source(repository, source_descriptor, deadline=deadline, remote=source_remote)
     output = Path(native_retained_path(output))
     selected = [("source", commit)]
     if main_head is not None:
@@ -219,7 +119,9 @@ def compose(
             raise ValueError(f"{name} requires a full Git commit")
         if preparation._git(repository, "rev-parse", f"{value}^{{commit}}", deadline=deadline) != value:
             raise ValueError(f"{name} does not name the requested Git commit")
-    project_paths = _selected_project_paths(repository, commit, projects, deadline)
+    project_paths = selected_project_paths(repository, commit, projects, deadline)
+    if project_paths is not None and len(project_paths) != len(projects or ()):
+        raise ValueError("selected project paths do not match the selected projects")
     if output.exists() or output.is_symlink():
         raise ValueError("install-source output already exists; retain previous attempts")
     if finalized_main:
@@ -237,8 +139,9 @@ def compose(
 
         composition = compose_runtime(
             repository, source_commit=commit, main_seed=main_head, deadline=deadline,
-            **cast(_CompositionOptions, {"select_inputs": lambda source: _application_export_paths(source, projects)}
-                   if projects is not None else {}),
+            **cast(_CompositionOptions, {"select_inputs": lambda source: _application_export_paths(
+                source, projects, published=published_applications,
+            )} if projects is not None else {}),
         )
         preparation._remaining(deadline)
     preparation._private_output_directory(output)
@@ -252,13 +155,20 @@ def compose(
     source.mkdir()
     file_pointer_candidates: list[Path] = []
     with _source_phase(observer, 2, started):
-        preparation._extract_archive(
-            archive, source, deadline=deadline,
-            file_pointer_candidates=file_pointer_candidates,
-            **cast(_ExtractionOptions, {"include_paths": composition.export_paths}
-                   if composition is not None and composition.export_paths is not None else {}),
-        )
-    _verify_project_declaration(repository, commit, source, deadline)
+        if closed_wheel_source:
+            assert projects is not None and project_paths is not None
+            extract_application(
+                archive, source, project_paths=project_paths, projects=projects,
+                deadline=deadline, select=_application_export_paths,
+            )
+        else:
+            preparation._extract_archive(
+                archive, source, deadline=deadline,
+                file_pointer_candidates=file_pointer_candidates,
+                **cast(_ExtractionOptions, {"include_paths": composition.export_paths}
+                       if composition is not None and composition.export_paths is not None else {}),
+            )
+    verify_project_declaration(repository, commit, source, deadline)
     if closed_wheel_source:
         from versioned_runtime_source import SOURCE_FILE
 
@@ -269,6 +179,17 @@ def compose(
                     raise ValueError("Source payload already contains reserved deployment metadata")
     archive.unlink()
     source_tree = preparation._git(repository, "rev-parse", f"{commit}^{{tree}}", deadline=deadline)
+    if published_applications:
+        from materialize_source_applications import adopt_published
+
+        assert project_paths is not None
+        with _source_phase(observer, 3, started):
+            for key, relative in zip(projects or (), project_paths, strict=True):
+                if adopt_published(
+                    source, source / relative, source_commit=commit, source_tree=source_tree,
+                    bound=not finalized_main,
+                ) is None:
+                    raise ValueError(f"project {key} is not a declared application")
     if not finalized_main and composition is None and not closed_wheel_source:
         with _source_phase(observer, 3, started):
             if project_paths is None:
@@ -328,10 +249,9 @@ def _build_input_roots(source: Path, selected: tuple[str, ...], builder: _Builde
             roots.add(project)
             roots.update(path for _name, path in builder.resolve_vendored_libs(project))
             if (project / "setup.py").is_file():
-                from plugin_runtime_resources import build_inputs
+                from plugin_runtime_resources import build_resource_roots
 
-                _data, injected = build_inputs(project, root=source)
-                roots.update(path.parent for path in injected.values())
+                roots.update(build_resource_roots(project, root=source))
     result: list[Path] = []
     for path in sorted(roots, key=lambda value: (len(value.parts), str(value))):
         if not path.is_relative_to(source) or builder.uer._find_symlinked_ancestor(path, source):
@@ -354,7 +274,9 @@ def _build_input_fingerprint(roots: tuple[Path, ...]) -> tuple[tuple[str, ...], 
     )
 
 
-def _application_export_paths(source: Path, projects: tuple[str, ...]) -> tuple[str, ...]:
+def _application_export_paths(
+    source: Path, projects: tuple[str, ...], *, published: bool = False,
+) -> tuple[str, ...]:
     import build_python_artifacts as builder
     from application_sources import canonical_application, declared_projects
     from standalone_python_artifacts import COMPONENTS
@@ -364,7 +286,11 @@ def _application_export_paths(source: Path, projects: tuple[str, ...]) -> tuple[
     for key in projects:
         if key == "composition:core":
             continue
-        if not (canonical_application(source, key) / "pyproject.toml").is_file():
+        proj_dir = (
+            (source / COMPONENTS[key[11:]] if key[11:] in COMPONENTS else None)
+            if key.startswith("standalone:") else canonical_application(source, key)
+        )
+        if proj_dir is None or not (proj_dir / "pyproject.toml").is_file():
             raise ValueError("local source requires unique declared Python projects")
     builder_view = cast("_Builder", _load_module(Path(builder.__file__), "_local_install_export_builder"))
     builder_view.REPO, builder_view.PLUGINS_DIR, builder_view.LIBS_DIR = source, source / "plugins", source / "libs"
@@ -375,6 +301,9 @@ def _application_export_paths(source: Path, projects: tuple[str, ...]) -> tuple[
         source / relative / "pyproject.toml"
         for relative in COMPONENTS.values() if (source / relative).exists()
     )
+    if published and (source / "libs" / "agent-procutil").is_dir():
+        # A published application embeds its process ownership; the library is its reference copy.
+        roots.add(source / "libs" / "agent-procutil")
     roots.update(
         source / relative
         for relative in ("pyproject.toml", "bundle/core.json", ".github/plugin/marketplace.json")
@@ -452,7 +381,7 @@ def _reuse_projects(
     previous = source_inputs._read(snapshot / MANIFEST)
     binding = (
         "schema", "version", "kind", "source_commit", "source_tree",
-        "main_head", "composition", "source_descriptor",
+        "main_head", "composition", "source_descriptor", "project_inventory",
     )
     if any(previous.get(key) != record.get(key) for key in binding):
         raise ValueError("reused installation source/composition differs from the selected source")
@@ -494,7 +423,8 @@ def _reuse_projects(
         if shared_toolchain is not None and toolchain != shared_toolchain:
             raise ValueError("reused artifacts do not share one admitted build-toolchain closure")
         shared_toolchain = toolchain
-        validate_source_binding(manifest, output / "source")
+        with declared_sources(record):
+            validate_source_binding(manifest, output / "source")
         rows = manifest["wheels"]
         archives = {
             row["filename"]: source_inputs._member(
@@ -544,15 +474,17 @@ def _source_projects(source: Path, record: dict[str, Any], projects: tuple[str, 
         SOURCE_FILE, SourceIdentity, assembly_hash, payload_package_version, runtime_version,
     )
 
-    roster = candidate_projects(source)
-    selected = tuple(roster) if projects is None else projects
-    if not selected or len(set(selected)) != len(selected) or set(selected) - roster.keys():
-        raise ValueError("local source requires unique declared Python projects")
+    with declared_sources(record):
+        declared = record.get("project_inventory") == DECLARED_INVENTORY
+        roster = declared_roster(source, projects) if declared else candidate_projects(source)
+        selected = tuple(roster) if projects is None else projects
+        if not selected or len(set(selected)) != len(selected) or set(selected) - roster.keys():
+            raise ValueError("local source requires unique declared Python projects")
+        payloads = {
+            key: canonical_application(source, key)
+            for key in selected if key != "composition:core"
+        }
     identities = {}
-    payloads = {
-        key: canonical_application(source, key)
-        for key in selected if key != "composition:core"
-    }
     for key in sorted(payloads, key=lambda key: len(payloads[key].parts), reverse=True):
         payload = payloads[key]
         component = key.split(":", 1)[1] if key.startswith("standalone:") else key
@@ -574,14 +506,15 @@ def _source_projects(source: Path, record: dict[str, Any], projects: tuple[str, 
 @contextmanager
 def _built_projects(
     output: Path, record: dict[str, Any], *, projects: tuple[str, ...] | None = None,
-    source_policy: str = "governed", min_age_days: int | None = None,
-    reuse_source: Path | None = None,
-    uv: str | Path | None = None, deadline: float | None = None,
-    retain_toolchain: bool = False,
+    source_policy: str = "governed", min_age_days: int | None = None, reuse_source: Path | None = None,
+    uv: str | Path | None = None, deadline: float | None = None, retain_toolchain: bool = False,
 ) -> Iterator[tuple[dict[str, Any], ToolchainLock | None]]:
     """Keep one existing builder/toolchain alive through complete profile readback."""
     import build_python_artifacts as builder_module
     from build_toolchain_lock import resolve_toolchain_lock
+    from local_install_wheel_cache import (
+        active_reuse_roots, install_builder_wheel_cache, resolve_shared_toolchain_dir, resolve_toolchain_with_fallback,
+    )
     from promotion_python_artifacts import project_key
     from standalone_python_artifacts import build_standalone_artifacts
     from versioned_runtime_source import assembly_hash
@@ -608,7 +541,7 @@ def _built_projects(
                 kwargs["uv"] = str(uv)
             if deadline is not None:
                 preparation._remaining(deadline)
-                kwargs["deadline"] = min(deadline, time.monotonic() + 180)
+                kwargs["deadline"] = min(deadline, time.monotonic() + _wheel_build_timeout_s())
             return build_wheel(*args, **kwargs)
 
         builder.build_wheel = bounded_build_wheel
@@ -618,15 +551,25 @@ def _built_projects(
         workspace = _build_workspace(
             source, output, selected, builder, retain_toolchain=retain_toolchain,
         )
-    with workspace as (build_source, toolchain_dir, verify_workspace):
+    with declared_sources(record), workspace as (build_source, default_toolchain_dir, verify_workspace):
         toolchain = None
         if reused is None:
             cast("_Builder", builder).REPO = build_source
             cast("_Builder", builder).PLUGINS_DIR, cast("_Builder", builder).LIBS_DIR = build_source / "plugins", build_source / "libs"
-            toolchain = resolve_toolchain_lock(
-                toolchain_dir, python=getattr(sys, "_base_executable", sys.executable),
-                source_policy=source_policy, min_age_days=min_age_days,
-                **execution,
+            wheel_cache_roots = active_reuse_roots()
+            shared_toolchain_dir = next((d for r in wheel_cache_roots if (d := resolve_shared_toolchain_dir(r)) is not None), None)
+            toolchain = resolve_toolchain_with_fallback(
+                default_toolchain_dir,
+                shared_toolchain_dir,
+                resolver=lambda target: resolve_toolchain_lock(
+                    target, python=getattr(sys, "_base_executable", sys.executable),
+                    source_policy=source_policy, min_age_days=min_age_days, **execution,
+                ),
+                deadline=deadline,
+            )
+            install_builder_wheel_cache(
+                builder, toolchain=toolchain, candidate_root=build_source,
+                adopter=record.get("project_inventory") == DECLARED_INVENTORY, search_roots=wheel_cache_roots, deadline=deadline,
             )
         prepared = {}
         for key in selected:
@@ -666,8 +609,10 @@ def _built_projects(
             prepared["worktree-manager" if key == "standalone:worktree-manager" else key] = project
         if deadline is not None:
             preparation._remaining(deadline)
-        if any(assembly_hash(payloads[key]) != identity.assembly_hash for key, identity in identities.items()):
-            raise ValueError("local artifact construction changed its associated source payload")
+        # On Windows, verify_workspace() already re-hashes every retained root (including all payloads).
+        if os.name != "nt" or builder is None:
+            if any(assembly_hash(payloads[key]) != identity.assembly_hash for key, identity in identities.items()):
+                raise ValueError("local artifact construction changed its associated source payload")
         verify_workspace()
         preparation._remaining(deadline)
         record["projects"].update(prepared)
@@ -704,7 +649,7 @@ def _prepare_profiles(
     preparation._remaining(deadline)
     result = preparation_process.run(
         [
-            sys.executable, str(Path(__file__).with_name("local_install_profile.py")),
+            *_PROFILE_PYTHON, str(Path(__file__).with_name("local_install_profile.py")),
             "--install-source", str(built), "--output", str(output / "profiles"),
             "--uv", uv, "--deadline", str(deadline),
             "--application-components", json.dumps(components),
@@ -719,6 +664,7 @@ def _prepare_profiles(
         ],
         capture_output=True, text=True, env=sanitize_subprocess_env(),
         deadline=deadline,
+        profile_progress=(output / "profiles", components) if reuse_source is None else None,
     )
     preparation._remaining(deadline)
     if result.returncode == 3 and reuse_source is not None:
@@ -784,7 +730,7 @@ def _reused_applications(
                 old = _read(_member(previous, "inputs/" + MANIFEST))
                 if any(old.get(key) != record.get(key) for key in (
                     "schema", "version", "kind", "source_commit", "source_tree",
-                    "main_head", "composition", "source_descriptor",
+                    "main_head", "composition", "source_descriptor", "project_inventory",
                 )):
                     continue
                 candidates.append((entry.stat(follow_symlinks=False).st_mtime_ns, previous, old))
@@ -793,14 +739,15 @@ def _reused_applications(
     for _modified, previous, old in sorted(candidates, reverse=True)[:32]:
         preparation._remaining(deadline)
         try:
+            from local_install_wheel_cache import find_reusable_toolchain_dir
+
             permissions.check(previous, private=True)
-            permissions.check_bytecode(
-                previous, max_entries=100_000,
-                seconds=preparation._remaining(deadline),
-            )
+            permissions.check_bytecode(previous, max_entries=100_000, seconds=preparation._remaining(deadline))
+            reusable_toolchain = find_reusable_toolchain_dir(previous, search_root=output.parent, deadline=deadline)
+            if reusable_toolchain is None:
+                continue
             toolchain = resolve_toolchain_lock(
-                _member(previous, "inputs/build-tools"),
-                python=getattr(sys, "_base_executable", sys.executable),
+                reusable_toolchain, python=getattr(sys, "_base_executable", sys.executable),
                 uv=uv, deadline=deadline, reuse_only=True,
             )
             projects = old.get("projects")
@@ -826,15 +773,24 @@ def _reused_applications(
 
 
 def prepare_applications(
-    repository: Path, commit: str, main_head: str, output: Path, *,
-    components: tuple[str, ...], branch: str, uv: str, deadline: float,
+    repository: Path, commit: str, main_head: str | None, output: Path, *,
+    components: tuple[str, ...], branch: str | None = None, uv: str, deadline: float,
     extras: dict[str, tuple[str, ...]] | None = None,
     source_descriptor: dict[str, Any] | None = None,
+    published_applications: bool = False,
+    adopter_ref: str | None = None,
+    reuse_root: Path | None = None,
 ) -> dict[str, str]:
-    """Prepare complete applications through the existing composition/profile owners."""
+    """Prepare applications from a fetched suite commit and Main seed, or declared adopter projects
+    from an exact commit merged into the adopter's fetched ref (no suite Main seed)."""
     from standalone_python_artifacts import COMPONENTS
 
     preparation._remaining(deadline)
+    if adopter_ref is None:
+        if branch is None or not isinstance(main_head, str):
+            raise ValueError("suite application preparation requires a branch and Main head")
+    elif branch is not None or main_head is not None or published_applications:
+        raise ValueError("adopter application preparation excludes suite branch, Main head and publication")
     if (
         not components or len(components) > 64
         or any(not isinstance(name, str) or not preparation._PLUGIN.fullmatch(name)
@@ -859,47 +815,77 @@ def prepare_applications(
     if output.is_symlink():
         raise ValueError("application output must be new and outside the source checkout")
     output = output.absolute()
-    permissions = preparation_process.procutil_module("python_cache_permissions")
-    permissions.check(output.parent, ancestor=True)
-    permissions.check_ancestors(output.parent)
+    preparation._check_ordinary_directory_chain(output.parent)
     output = output.resolve()
     if output.exists() or output == repository or output.is_relative_to(repository):
         raise ValueError("application output must be new and outside the source checkout")
     output = Path(native_retained_path(output))
-    projects = tuple("standalone:" + name if name in COMPONENTS else name for name in components)
-    admitted = preparation._admit(repository, commit, branch, deadline=deadline)
+    if adopter_ref is not None and any(name in COMPONENTS for name in components):
+        raise ValueError("adopter application preparation cannot select a suite component")
+    projects = tuple(
+        name if adopter_ref is not None else "standalone:" + name if name in COMPONENTS else name
+        for name in components
+    )
+
+    def admit() -> tuple[str, str]:
+        if adopter_ref is not None:
+            return preparation.admit_adopter(repository, commit, adopter_ref, deadline=deadline)
+        return preparation._admit(repository, commit, cast(str, branch), deadline=deadline)
+
+    admitted = admit()
     owner = preparation_process.procutil_module("_daemon_instance_owner")
     owner.mkdir_private(output)
-    permissions.check(output, private=True)
     built = output / "inputs"
-    record = compose(
-        repository, commit, main_head, built, finalized_main=branch == "main",
-        deadline=deadline, source_descriptor=source_descriptor, projects=projects,
-    )
-    if record["source_commit"] != commit or record["source_tree"] != admitted[1]:
-        raise ValueError("application composition differs from the admitted source")
-    reused = _reused_applications(
-        built, record, output, components, extras, uv=uv, deadline=deadline,
-    )
-    if reused is not None:
-        if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
-            raise ValueError("source checkout changed during application reuse")
-        preparation._remaining(deadline)
-        return reused
-    with _built_projects(
-        built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
-    ) as (_record, toolchain):
-        snapshots = _prepare_profiles(
-            built, record, output, components, extras, toolchain, uv=uv, deadline=deadline,
+    options: dict[str, Any] = {"published_applications": True} if published_applications else {}
+    if adopter_ref is not None:
+        # Provenance names the remote the admitted ref tracks, never an assumed origin.
+        options["source_remote"] = adopter_remote(repository, adopter_ref, deadline=deadline)
+    from application_sources import adopter_sources, declared_projects
+
+    with preparation_process.discard_on_failure(output, enabled=published_applications), (
+        adopter_sources() if adopter_ref is not None else nullcontext()
+    ):
+        record = compose(
+            repository, commit, main_head if adopter_ref is None else None, built,
+            finalized_main=adopter_ref is None and branch == "main",
+            deadline=deadline, source_descriptor=source_descriptor, projects=projects,
+            **options,
         )
-    if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
-        raise ValueError("source checkout changed during application preparation")
-    preparation._remaining(deadline)
-    completion = _application_completion(cast(dict[str, str], snapshots), deadline=deadline)
-    preparation._remaining(deadline)
-    (output / "applications.json").write_text(
-        json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
-    )
+        if record["source_commit"] != commit or record["source_tree"] != admitted[1]:
+            raise ValueError("application composition differs from the admitted source")
+        if adopter_ref is not None:
+            # Adopters name projects only through their committed root declaration, never
+            # through the suite's implicit plugins/<name> layout.
+            if set(components) - declared_projects(built / "source").keys():
+                raise ValueError("adopter application is not declared by the source repository")
+            # Construction, reuse and the profile worker read this persisted marker so they
+            # version only the selected declared projects instead of the suite-wide roster.
+            record["project_inventory"] = DECLARED_INVENTORY
+        reused = _reused_applications(
+            built, record, output, components, extras, uv=uv, deadline=deadline,
+        )
+        if reused is not None:
+            if admit() != admitted:
+                raise ValueError("source checkout changed during application reuse")
+            preparation._remaining(deadline)
+            return reused
+        from local_install_wheel_cache import reuse_roots_scope
+
+        cache_roots = tuple(dict.fromkeys((*([] if reuse_root is None else [reuse_root]), output.parent)))
+        with reuse_roots_scope(cache_roots), _built_projects(
+            built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
+        ) as (_record, toolchain):
+            snapshots = _prepare_profiles(
+                built, record, output, components, extras, toolchain, uv=uv, deadline=deadline,
+            )
+        if admit() != admitted:
+            raise ValueError("source checkout changed during application preparation")
+        preparation._remaining(deadline)
+        completion = _application_completion(cast(dict[str, str], snapshots), deadline=deadline)
+        preparation._remaining(deadline)
+        (output / "applications.json").write_text(
+            json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
+        )
     return cast(dict[str, str], snapshots)
 
 
@@ -910,14 +896,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-descriptor", type=json.loads, help="Existing installation source descriptor")
     parser.add_argument("--main-head", help="Fetched Main head; required only for --finalized-main")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
-        "--reuse-install-source", type=Path,
-        help="Reuse matching first-party wheels from this explicitly selected prior snapshot",
-    )
+    parser.add_argument("--reuse-install-source", type=Path, help="Reuse matching first-party wheels from this explicitly selected prior snapshot")
+    parser.add_argument("--reuse-root", type=Path, help="Optional private preparation directory to scan for verified wheel/toolchain reuse")
     parser.add_argument("--finalized-main", action="store_true")
     parser.add_argument("--prepare-applications", action="store_true")
     parser.add_argument("--application-extras", type=json.loads)
     parser.add_argument("--branch", choices=("dev", "main"))
+    parser.add_argument(
+        "--adopter-ref",
+        help="Admit an adopter repository commit merged into this fetched refs/remotes/ ref "
+             "(excludes --branch and --main-head)",
+    )
     parser.add_argument("--uv")
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--timeout", type=float)
@@ -941,13 +930,23 @@ def main(argv: list[str] | None = None) -> int:
     deadline = args.deadline
     if args.timeout is not None:
         deadline = time.monotonic() + args.timeout
+    if args.adopter_ref is not None and (
+        not args.prepare_applications or args.branch is not None or args.main_head is not None
+    ):
+        parser.error("--adopter-ref requires --prepare-applications and excludes --branch and --main-head")
     if args.prepare_applications:
         if (
-            args.branch is None or args.main_head is None or not args.projects or args.suite
+            (args.adopter_ref is None and (args.branch is None or args.main_head is None))
+            or not args.projects or args.suite
             or args.reuse_install_source is not None or args.finalized_main
             or args.toolchain_source != "governed" or args.uv is None
         ):
-            parser.error("application preparation requires branch, Main head and selected projects only")
+            parser.error(
+                "application preparation requires branch and Main head (or --adopter-ref) "
+                "and selected projects only",
+            )
+        if args.adopter_ref is not None and any(name.startswith("standalone:") for name in args.projects):
+            parser.error("--adopter-ref selects ordinary declared projects only")
         components = tuple(name.removeprefix("standalone:") for name in args.projects)
         extras = args.application_extras
         if extras is not None:
@@ -962,6 +961,7 @@ def main(argv: list[str] | None = None) -> int:
                 components=components, branch=args.branch, uv=args.uv,
                 deadline=time.monotonic() + 600 if deadline is None else deadline,
                 extras=extras, source_descriptor=args.source_descriptor,
+                adopter_ref=args.adopter_ref, reuse_root=args.reuse_root,
             )
         print(json.dumps(snapshots, sort_keys=True))
         return 0

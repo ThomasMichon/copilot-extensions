@@ -10,30 +10,36 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from agent_procutil import no_window_kwargs
 
 from . import config, launch, rendezvous
 from .cache_manifests import read_cache_manifest
-from .cache_machine_cli import cmd_cache_verify as cmd_cache_verify, register_prepare
+from .cache_machine_cli import cmd_cache_verify as cmd_cache_verify, register_prepare, register_verify
+from .cache_observation_client import command as cmd_cache_inspect, register as register_inspect  # noqa: F401
 from .cache_targets import command_entries as command_entries, command_plan, status_command as cmd_cache_status
+from .cli_diagnostics import register as register_diagnostics
+from .gateway_token_client import register as register_gateway_token
+from .token_cache_cli import register as register_token_cache
 from .cli_status import (
     _TRANSPORT_LABELS as _TRANSPORT_LABELS,
     _vault_status_label as _vault_status_label,
 )
-from .config import IS_WINDOWS, SOCKET_PATH, ResolvedVault
+from .config import IS_WINDOWS as IS_WINDOWS
+from .config import SOCKET_PATH, ResolvedVault
+from .command_transport import CommandRoute, has_read_sender, startup_ping
 from .credential_reads import cmd_get as cmd_get, legacy_cache_entry
+from .mutation_client import _ensure_unlocked_service as _ensure_unlocked_service, ordinary_mutation
+from .password_lifetime import register as register_password_policy
 from .prompt import prompt_password as gui_prompt_password
 from .terminal_input import (
     _has_controlling_tty as _has_controlling_tty,
     _read_password_from_tty as _read_password_from_tty,
 )
 from .transport_binding import MutationBinding
+from .vault_registry_cli import cmd_vault_add as cmd_vault_add, register as register_vault_registry
 from .winpipe import pipe_send
-
-if TYPE_CHECKING:
-    from .command_transport import CommandRoute
 
 _read_cache_manifest = read_cache_manifest
 
@@ -185,7 +191,7 @@ def _read_windows_endpoint(
 def _discover_endpoint(
     context: ResolvedVault,
     *,
-    strict: bool = False,
+    strict: bool = False, native_local_only: bool = False,
 ) -> "rendezvous.Endpoint | None":
     """Discover the daemon endpoint via the rendezvous ladder, or ``None``.
 
@@ -198,6 +204,8 @@ def _discover_endpoint(
     if override == "" and config.PINNED_CONTEXT_ENV in os.environ:
         override = None
     expected_installation = config.installation_id()
+    if native_local_only:
+        return rendezvous.discover_local_native(config.run_dir(), override, expected_installation, is_windows=IS_WINDOWS)
     endpoint: rendezvous.Endpoint | None
     if strict:
         if override is not None:
@@ -283,33 +291,33 @@ def send_command(
 # ---------------------------------------------------------------------------
 
 
+def _startup_ping() -> dict[str, Any] | None:
+    """Do not accept an unrelated legacy TCP listener as this installation."""
+    if not (IS_WSL or IS_WINDOWS) or has_read_sender():
+        return startup_ping(send_command, rendezvous.EndpointUnavailable)
+    route = CommandRoute()
+    response = startup_ping(partial(send_command, _route=route), rendezvous.EndpointUnavailable)
+    return route.qualify_health(response) if response is not None else None
+
+
 def _start_service_systemd() -> bool:
-    """Start the vault service via systemd user unit if available."""
-    unit = os.environ.get(config.SYSTEMD_UNIT_ENV) or "agent-vault.service"  # marketplace-isolation: allow legacy-compatibility
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-enabled", unit],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.returncode != 0:
-            return False
-        subprocess.run(
-            ["systemctl", "--user", "start", unit],
-            capture_output=True, timeout=10,
-        )
-        for _ in range(20):
-            time.sleep(0.25)
-            resp = send_command({"action": "ping"})
-            if _ready_for_work(resp):
-                return True
+    return launch.start_systemd(_startup_ping, _ready_for_work)
+
+
+def _unverified_windows_owner(response: dict[str, Any]) -> bool:
+    if not IS_WINDOWS and response.get("_host_owned_selection") is not True:
         return False
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+    from .serving_context import unverified_provider
+    return unverified_provider(
+        response, is_windows=IS_WINDOWS, delegated_core=response.get("_delegated_core") is True,
+        host_owned_selection=response.get("_host_owned_selection") is True,
+    )
 
 
 def _ready_for_work(response: dict[str, Any] | None) -> bool:
-    return bool(
-        response and response.get("ok") and response.get("accepting_work", True) is True
+    return (isinstance(response, dict) and response.get("ok") is True
+        and response.get("accepting_work", True) is True
+        and not _unverified_windows_owner(response)
     )
 
 
@@ -322,30 +330,37 @@ def _runtime_active() -> bool:
     return True
 
 
-def start_service(tcp_port: int | None = None) -> bool:
+def start_service(tcp_port: int | None = None, *, quiet: bool = False) -> bool:
     """Start the vault service in the background."""
+    if tcp_port is not None and tcp_port != 0:
+        raise ValueError(
+            "Static TCP ports are not supported; local agent-vault always uses "
+            "a dynamic loopback port (0)"
+        )
     if not _runtime_active():
         return False
-    if tcp_port is None:
-        context = config.resolve_context()
-        default_target = context.sources.get("port") == "default"
-        if not IS_WINDOWS and default_target and config.BIND_PORT_ENV not in os.environ and _start_service_systemd():
-            return True
-        tcp_port = config.daemon_bind_port(context)
+    context = config.resolve_context()
+    if IS_WSL:
+        discovered = _discover_endpoint(context)
+        if discovered is not None and discovered.source == "windows":
+            return _ready_for_work(_startup_ping())
+    bound_port = config.daemon_bind_port(context)
+    if (
+        tcp_port is None and not IS_WINDOWS and context.sources.get("port") == "default"
+        and config.BIND_PORT_ENV not in os.environ and _start_service_systemd()
+    ):
+        return True
+    from .serving_context import ServingContextError
 
-    # spawn_daemon already detaches the service; --foreground keeps POSIX's
-    # self-daemonize (cwd HOME, stdio to /dev/null) from undoing that launch.
-    launch.spawn_service(["--tcp-port", str(tcp_port), "--foreground"])
-
-    for _ in range(20):
-        time.sleep(0.25)
-        resp = send_command({"action": "ping"})
-        if _ready_for_work(resp):
-            return True
-    return False
+    try:
+        return launch.start_serialized(bound_port, ping=_startup_ping, ready=_ready_for_work)
+    except ServingContextError as error:
+        if not quiet:
+            print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
+        return False
 
 
-def ensure_service(tcp_port: int | None = None) -> bool:
+def ensure_service(tcp_port: int | None = None, *, quiet: bool = False) -> bool:
     """Ensure the service is running, starting it if needed.
 
     On WSL, when the daemon we must reach is the cross-boundary **Windows**
@@ -357,20 +372,25 @@ def ensure_service(tcp_port: int | None = None) -> bool:
     fail fast when the host daemon is unreachable, rather than starting a
     shadowing local daemon (#3464).
     """
-    resp = send_command({"action": "ping"})
+    if tcp_port is not None and tcp_port != 0:
+        raise ValueError(
+            "Static TCP ports are not supported; local agent-vault always uses "
+            "a dynamic loopback port (0)"
+        )
+    resp = _startup_ping()
     if resp and resp.get("ok"):
         if _ready_for_work(resp):
             return True
         for _ in range(20):
             time.sleep(0.25)
-            if _ready_for_work(send_command({"action": "ping"})):
+            if _ready_for_work(_startup_ping()):
                 return True
         return False
     if IS_WSL:
         discovered = _discover_endpoint(config.resolve_context())
         if discovered is not None and discovered.source == "windows":
             return False
-    return start_service(tcp_port)
+    return start_service(tcp_port, quiet=True) if quiet else start_service(tcp_port)
 
 
 # ---------------------------------------------------------------------------
@@ -577,51 +597,47 @@ Write-Output $box1.Text
 
 
 def cmd_has(args: Any) -> int:
-    if not ensure_service():
-        print("Error: could not start vault service", file=sys.stderr)
-        return 1
+    from .read_client import command_has
 
-    resp = send_command({"action": "has", "entry": args.entry}, timeout=None)
-    if resp and resp.get("ok"):
-        if resp["exists"]:
-            print("true")
-            return 0
-        print("false")
-        return 1
-
-    error = resp.get("error", "unknown") if resp else "service unreachable"
-    print(f"Error: {error}", file=sys.stderr)
-    return 1
+    return command_has(args)
 
 
 def cmd_search(args: Any) -> int:
-    if not ensure_service():
-        print("Error: could not start vault service", file=sys.stderr)
-        return 1
+    from .read_client import command_query
 
-    resp = send_command({"action": "search", "query": args.query}, timeout=None)
-    if resp and resp.get("ok"):
-        for path in resp["results"]:
-            print(path)
-        return 0
-
-    error = resp.get("error", "unknown") if resp else "service unreachable"
-    print(f"Error: {error}", file=sys.stderr)
-    return 1
+    return command_query(args, "search")
 
 
 def cmd_ping(args: Any) -> int:
-    from .service_status import format_service_status
+    from .service_status import format_service_status, service_status_payload
+    from .cache_warm_client import scoped_status
 
-    resp = send_command({"action": "ping"})
+    as_json = bool(getattr(args, "json", False))
+    try:
+        resp = scoped_status()
+    except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
+        msg = "selected vault context or status could not be qualified"
+        if as_json:
+            print(json.dumps({"ok": False, "running": False, "error": msg}, sort_keys=True))
+        else:
+            print(f"Error: {msg}", file=sys.stderr)
+        return 1
     if resp and resp.get("ok"):
         status = _vault_status_label(resp["cli"])
-        transport = _TRANSPORT_LABELS.get(
-            resp.get("_transport", ""), resp.get("_transport", "unknown")
-        )
-        print(format_service_status(resp, status=status, transport=transport))
+        transport_name = resp.get("_transport", "unknown")
+        if not isinstance(transport_name, str):
+            transport_name = "unknown"
+        transport = _TRANSPORT_LABELS.get(transport_name, transport_name)
+        if as_json:
+            payload = service_status_payload(resp, status=status, transport=transport)
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(format_service_status(resp, status=status, transport=transport))
         return 0
-    print("Vault service not running")
+    if as_json:
+        print(json.dumps({"ok": False, "running": False, "status": "not_running"}, sort_keys=True))
+    else:
+        print("Vault service not running")
     return 1
 
 
@@ -641,25 +657,37 @@ def cmd_installer_readiness(args: Any) -> int:
         context = config.resolve_context(strict=True)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return emit(evaluate(None, None, [str(exc)]))
+    route = CommandRoute()
     try:
-        service = send_command({"action": "ping"}, strict_endpoint=True)
+        service = send_command(
+            {"action": "ping"}, strict_endpoint=True, _route=route if IS_WINDOWS or IS_WSL else None,
+        )
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return emit(evaluate(context, None, service_errors=[str(exc)]))
-    return emit(evaluate(context, service))
+    return emit(evaluate(context, service, route=route))
 
 
 def cmd_start(args: Any) -> int:
     if not _runtime_active():
         return 2
-    resp = send_command({"action": "ping"})
+    resp = _startup_ping()
     if _ready_for_work(resp):
         assert resp is not None
         status = _vault_status_label(resp["cli"])
         print(f"Already running - PID {resp['pid']}, status={status}")
         return 0
+    if resp and resp.get("ok") and _unverified_windows_owner(resp):
+        print(
+            "Error: the delegated Vault core has not verified its serving context."
+            if resp.get("_delegated_core") is True else
+            "Error: the existing Windows Vault has not verified its serving context; "
+            "use the managed interactive AgentVault cutover",
+            file=sys.stderr,
+        )
+        return 1
 
     if ensure_service():
-        resp = send_command({"action": "ping"})
+        resp = _startup_ping()
         if _ready_for_work(resp):
             assert resp is not None
             status = _vault_status_label(resp["cli"])
@@ -673,6 +701,17 @@ def cmd_source_start(args: Any) -> int:
     from .source_start import command
 
     return command(args)
+
+
+def cmd_boot_enrollment(args: Any) -> int:
+    from . import boot_enrollment
+
+    try:
+        print(boot_enrollment.enroll(dry_run=args.dry_run, expect_sha256=args.expect_sha256), end="")
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Vault boot enrollment refused: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_stop(args: Any) -> int:
@@ -707,42 +746,18 @@ def _current_vault_unlocked(resp: dict[str, Any] | None, context: ResolvedVault 
 
 
 def cmd_unlock(args: Any) -> int:
-    if getattr(args, "terminal", False) or os.environ.get("VAULT_UNLOCK_TERMINAL"):
-        if _terminal_unlock_local():
-            print("Vault unlocked (local service, via terminal)")
-            return 0
-        return 1
+    from .unlock_client import command
 
-    if not ensure_service():
-        print("Error: could not start vault service", file=sys.stderr)
-        return 1
-
-    resp = send_command({"action": "ping"})
-    if _current_vault_unlocked(resp):
-        print("Vault available")
-        return 0
-
-    if auto_unlock():
-        print("Vault available")
-        return 0
-    return 1
+    return command(args)
 
 
-def _ensure_unlocked_service() -> bool:
-    """Ensure service is running and unlocked. Returns True on success."""
-    if not ensure_service():
-        print("Error: could not start vault service", file=sys.stderr)
-        return False
-    resp = send_command({"action": "ping"})
-    if _current_vault_unlocked(resp):
-        return True
-    if auto_unlock():
-        return True
-    print("Error: vault unavailable", file=sys.stderr)
-    return False
-
-
+@ordinary_mutation
 def cmd_add(args: Any) -> int:
+    from .keepassxc import password_write_error
+
+    if not args.generate and (error := password_write_error(args.password)):
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
     if not _ensure_unlocked_service():
         return 1
 
@@ -763,6 +778,9 @@ def cmd_add(args: Any) -> int:
         if pw is None:
             print("Error: no password provided", file=sys.stderr)
             return 1
+        if error := password_write_error(pw):
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
         request["password"] = pw
 
     resp = send_command(request, timeout=10.0)
@@ -775,140 +793,12 @@ def cmd_add(args: Any) -> int:
 
 
 def cmd_set_password(args: Any) -> int:
-    if not _ensure_unlocked_service():
-        return 1
+    from .password_command import command
 
-    password = args.password
-    if not password:
-        import getpass
-
-        password = getpass.getpass("New password: ")
-        if not password:
-            print("Error: no password provided", file=sys.stderr)
-            return 1
-
-    from .cache import get_cache
-
-    persistent = get_cache()
-    cache_entry = config.normalize_entry(
-        args.entry,
-        config.resolve_context().group,
-    )
-    with persistent.replacement_lock():
-        legacy = legacy_cache_entry(args.entry, cache_entry)
-        if legacy is not None:
-            persistent.migrate_entry(legacy, cache_entry, "password")
-        pending = persistent.pending_replace(cache_entry, "password")
-        if pending is not None:
-            recovery = send_command({
-                "action": "get",
-                "entry": args.entry,
-                "field": "password",
-                "refresh": True,
-            }, timeout=PASSWORD_MUTATION_TIMEOUT)
-            if (
-                not recovery
-                or not recovery.get("ok")
-                or not persistent.replace(
-                    cache_entry,
-                    "password",
-                    recovery["value"],
-                    int(recovery.get("generation", 0)),
-                )
-            ):
-                print(
-                    "Error: could not reconcile the caller's pending password rotation",
-                    file=sys.stderr,
-                )
-                return 2
-
-        operation = time.time_ns()
-        if (
-            persistent.enabled
-            and not persistent.begin_replace(
-                cache_entry,
-                "password",
-                password,
-                operation,
-            )
-        ):
-            print(
-                "Error: could not journal the caller's password rotation",
-                file=sys.stderr,
-            )
-            return 2
-
-        resp = send_command({
-            "action": "set-password",
-            "entry": args.entry,
-            "password": password,
-        }, timeout=PASSWORD_MUTATION_TIMEOUT)
-        if resp and (resp.get("ok") or resp.get("committed")):
-            cache_updated = True
-            if persistent.enabled:
-                generation = resp.get("generation")
-                if generation is None:
-                    authoritative = send_command({
-                        "action": "get",
-                        "entry": args.entry,
-                        "field": "password",
-                        "refresh": True,
-                    }, timeout=PASSWORD_MUTATION_TIMEOUT)
-                    cache_updated = bool(
-                        authoritative
-                        and authoritative.get("ok")
-                        and persistent.replace(
-                            cache_entry,
-                            "password",
-                            authoritative["value"],
-                            int(authoritative.get("generation", 0)),
-                        )
-                    )
-                else:
-                    cache_updated = persistent.complete_replace(
-                        cache_entry,
-                        "password",
-                        password,
-                        operation,
-                        int(generation),
-                    )
-            if not cache_updated:
-                print(
-                    "Error: password was updated, but the caller's offline cache "
-                    "could not be updated",
-                    file=sys.stderr,
-                )
-                return 2
-            if resp.get("ok"):
-                print(resp.get("message", "Password updated"))
-                return 0
-            print(
-                "Error: password was updated, but caching is incomplete: "
-                f"{resp.get('error', 'unknown cache failure')}",
-                file=sys.stderr,
-            )
-            return 2
-        if resp and persistent.enabled and not resp.get("cache_pending"):
-            rolled_back = persistent.rollback_replace(
-                cache_entry,
-                "password",
-                operation,
-            )
-            if (
-                not rolled_back
-                and persistent.pending_replace(cache_entry, "password") is not None
-            ):
-                print(
-                    "Error: password was not updated, but the caller cache remains "
-                    "in a recoverable pending state",
-                    file=sys.stderr,
-                )
-                return 2
-        error = resp.get("error", "unknown") if resp else "service unreachable"
-        print(f"Error: {error}", file=sys.stderr)
-        return 1
+    return command(args)
 
 
+@ordinary_mutation
 def cmd_set_username(args: Any) -> int:
     if not _ensure_unlocked_service():
         return 1
@@ -927,42 +817,18 @@ def cmd_set_username(args: Any) -> int:
 
 
 def cmd_list(args: Any) -> int:
-    if not ensure_service():
-        print("Error: could not start vault service", file=sys.stderr)
-        return 1
+    from .read_client import command_query
 
-    request = {"action": "list", "path": args.path or "/"}
-    if args.recursive:
-        request["recursive"] = True
-    if args.flatten:
-        request["flatten"] = True
-    resp = send_command(request, timeout=None)
-    if resp and resp.get("ok"):
-        for entry in resp["entries"]:
-            print(entry)
-        return 0
-    error = resp.get("error", "unknown") if resp else "service unreachable"
-    print(f"Error: {error}", file=sys.stderr)
-    return 1
+    return command_query(args, "list")
 
 
 def cmd_show(args: Any) -> int:
-    if not ensure_service():
-        print("Error: could not start vault service", file=sys.stderr)
-        return 1
+    from .read_client import command_query
 
-    request = {"action": "show", "entry": args.entry}
-    if args.show_protected:
-        request["show_protected"] = True
-    resp = send_command(request, timeout=None)
-    if resp and resp.get("ok"):
-        print(resp["output"], end="")
-        return 0
-    error = resp.get("error", "unknown") if resp else "service unreachable"
-    print(f"Error: {error}", file=sys.stderr)
-    return 1
+    return command_query(args, "show")
 
 
+@ordinary_mutation
 def cmd_remove(args: Any) -> int:
     if not _ensure_unlocked_service():
         return 1
@@ -979,6 +845,7 @@ def cmd_remove(args: Any) -> int:
     return 1
 
 
+@ordinary_mutation
 def cmd_move(args: Any) -> int:
     if not _ensure_unlocked_service():
         return 1
@@ -996,48 +863,9 @@ def cmd_move(args: Any) -> int:
 
 
 def cmd_git_credential(args: Any) -> int:
-    """git credential helper: delegate an allowlisted host's credential to GCM.
+    from .git_credential_cli import command
 
-    Reads the git-credential protocol (key=value lines, blank-line terminated)
-    on stdin. Only ``get`` resolves a credential (via the daemon's
-    ``git-credential`` action); ``store``/``erase`` are no-ops because the vault
-    is the source of truth and GCM manages its own cache.
-    """
-    if args.op != "get":
-        return 0
-
-    fields: dict[str, str] = {}
-    for line in sys.stdin:
-        line = line.rstrip("\n")
-        if not line:
-            break
-        key, _, value = line.partition("=")
-        if key:
-            fields[key.strip()] = value.strip()
-
-    host = fields.get("host", "")
-    if not host:
-        return 0
-
-    if not ensure_service():
-        return 0  # helper: stay silent so git falls through to other helpers
-
-    request = {
-        "action": "git-credential",
-        "protocol": fields.get("protocol", "https"),
-        "host": host,
-    }
-    if fields.get("path"):
-        request["path"] = fields["path"]
-    if fields.get("username"):
-        request["username"] = fields["username"]
-    resp = send_command(request, timeout=None)
-    if resp and resp.get("ok"):
-        print(f"protocol={resp.get('protocol', request['protocol'])}")
-        print(f"host={resp.get('host', host)}")
-        print(f"username={resp.get('username', '')}")
-        print(f"password={resp.get('password', '')}")
-    return 0
+    return command(args.op)
 
 
 def cmd_import_key(args: Any) -> int:
@@ -1049,39 +877,9 @@ def cmd_import_key(args: Any) -> int:
         print("Error: --require-running requires --create-only for import-key", file=sys.stderr)
         return 1
 
-    import base64
+    from .legacy_attachment_cli import command_import
 
-    key_file = Path(args.key_file)
-    pub_file = key_file.with_suffix(key_file.suffix + ".pub") if key_file.suffix else Path(
-        str(key_file) + ".pub"
-    )
-    if not key_file.exists():
-        print(f"Error: key file not found: {key_file}", file=sys.stderr)
-        return 1
-    if not pub_file.exists():
-        print(f"Error: public key not found: {pub_file}", file=sys.stderr)
-        return 1
-
-    if not _ensure_unlocked_service():
-        return 1
-
-    key_data = base64.b64encode(key_file.read_bytes()).decode()
-    pub_data = base64.b64encode(pub_file.read_bytes()).decode()
-    key_name = key_file.name
-
-    resp = send_command({
-        "action": "import-key",
-        "entry": args.entry,
-        "key_name": key_name,
-        "key_data": key_data,
-        "pub_data": pub_data,
-    }, timeout=15.0)
-    if resp and resp.get("ok"):
-        print(resp.get("message", f"Imported {key_name}"))
-        return 0
-    error = resp.get("error", "unknown") if resp else "service unreachable"
-    print(f"Error: {error}", file=sys.stderr)
-    return 1
+    return command_import(args)
 
 
 def cmd_export_key(args: Any) -> int:
@@ -1093,38 +891,9 @@ def cmd_export_key(args: Any) -> int:
         print("Error: --require-running requires --exclusive for export-key", file=sys.stderr)
         return 1
 
-    import base64
+    from .legacy_attachment_cli import command_export
 
-    dest_dir = Path(args.dest_dir)
-    if not dest_dir.is_dir():
-        print(f"Error: destination directory not found: {dest_dir}", file=sys.stderr)
-        return 1
-
-    if not _ensure_unlocked_service():
-        return 1
-
-    resp = send_command({
-        "action": "export-key",
-        "entry": args.entry,
-        "key_name": args.key_name,
-    }, timeout=15.0)
-    if not resp or not resp.get("ok"):
-        error = resp.get("error", "unknown") if resp else "service unreachable"
-        print(f"Error: {error}", file=sys.stderr)
-        return 1
-
-    key_file = dest_dir / args.key_name
-    pub_file = dest_dir / (args.key_name + ".pub")
-
-    key_file.write_bytes(base64.b64decode(resp["key_data"]))
-    pub_file.write_bytes(base64.b64decode(resp["pub_data"]))
-
-    if not IS_WINDOWS:
-        key_file.chmod(0o600)
-        pub_file.chmod(0o644)
-
-    print(f"Exported {args.key_name} to {dest_dir}")
-    return 0
+    return command_export(args)
 
 
 def _read_seal_input(args: Any) -> bytes | None:
@@ -1220,6 +989,10 @@ def cmd_cache_populate(args: Any) -> int:
     ``--manifest`` file, declared targets, and registered cache-source extensions.
     Each entry is fetched so the daemon caches it (and missing entries surface early).
     """
+    from .multi_repo import run_scoped_aggregate, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_aggregate(args, cmd_cache_populate, include_entries=True)
     plan = command_plan(args)
     if plan is None:
         return 1
@@ -1239,8 +1012,8 @@ def cmd_cache_populate(args: Any) -> int:
 
     verb = "Verifying" if args.verify else "Populating"
     print(f"{verb} cache for {len(pairs)} entr{'y' if len(pairs) == 1 else 'ies'}...")
-
     from .cache import get_cache
+    from .cache_write import format_local_failure
 
     cache = get_cache()
     if not args.verify:
@@ -1297,7 +1070,7 @@ def cmd_cache_populate(args: Any) -> int:
                         generation if cache._recovery or generation is None else int(generation),
                     ):
                         present = False
-                        failure = f"cache update failed: {entry} [{field}]"
+                        failure = format_local_failure(cache, entry, field)
         except (OSError, RuntimeError, ValueError):
             present, failure = False, f"cache update failed: {entry} [{field}]"
         if present:
@@ -1331,6 +1104,10 @@ def cmd_cache_clear(args: Any) -> int:
 
 
 def cmd_which(args: Any) -> int:
+    from .multi_repo import run_scoped_which, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_which(args)
     context = config.resolve_context()
     payload = {
         "vault_name": context.vault_name,
@@ -1375,37 +1152,6 @@ def cmd_vault_list(args: Any) -> int:
             print(f"  group: {item['group']}")
         if item.get("port"):
             print(f"  port: {item['port']}")
-    return 0
-
-
-def cmd_vault_add(args: Any) -> int:
-    # A relative database path names the caller's directory, but the global
-    # settings resolve relative paths against their own directory: anchor it.
-    kpdb = args.kpdb
-    if kpdb and not os.path.isabs(os.path.expandvars(os.path.expanduser(kpdb))):
-        kpdb = os.path.abspath(kpdb)
-    config.add_vault(args.name, kpdb, group=args.group, port=args.port)
-    print(f"Vault added: {args.name}")
-    return 0
-
-
-def cmd_vault_set_default(args: Any) -> int:
-    try:
-        config.set_default_vault(args.name)
-    except KeyError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    print(f"Default vault: {args.name}")
-    return 0
-
-
-def cmd_vault_remove(args: Any) -> int:
-    try:
-        config.remove_vault(args.name)
-    except KeyError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    print(f"Vault removed: {args.name}")
     return 0
 
 
@@ -1497,9 +1243,10 @@ def _main(argv: list[str] | None = None) -> int | None:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=ssh_key_install_command)
 
-    from . import authenticated_curl, batch_reads
+    from . import authenticated_curl, batch_reads, registry_copy
     batch_reads.add_commands(sub, cmd_get)
     authenticated_curl.add_commands(sub)
+    registry_copy.add_commands(sub)
 
     p = sub.add_parser("has", help="Check if an entry exists")
     p.add_argument("entry", help="Entry path")
@@ -1507,9 +1254,11 @@ def _main(argv: list[str] | None = None) -> int | None:
 
     p = sub.add_parser("search", help="Search entries")
     p.add_argument("query", help="Search query")
+    p.add_argument("--json", action="store_true", help="Print metadata as JSON")
     p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("ping", help="Check service status")
+    p.add_argument("--json", action="store_true", help="Print service status as JSON")
     p.set_defaults(func=cmd_ping)
 
     p = sub.add_parser(
@@ -1524,6 +1273,11 @@ def _main(argv: list[str] | None = None) -> int | None:
     p = sub.add_parser("__source-start", help=argparse.SUPPRESS, allow_abbrev=False)
     p.add_argument("--no-service", action="store_true")
     p.set_defaults(func=cmd_source_start)
+
+    p = sub.add_parser("enroll-boot", help="Enroll the selected Linux application without restarting")
+    p.add_argument("--dry-run", action="store_true", help="Preview the unit and legacy fingerprint")
+    p.add_argument("--expect-sha256", help="Confirm this exact disabled historical unit")
+    p.set_defaults(func=cmd_boot_enrollment)
 
     p = sub.add_parser("stop", help="Stop the vault service")
     p.set_defaults(func=cmd_stop)
@@ -1560,6 +1314,7 @@ def _main(argv: list[str] | None = None) -> int | None:
     p.add_argument("path", nargs="?", default="/", help="Group path (default: /)")
     p.add_argument("-R", "--recursive", action="store_true", help="Recurse into subgroups")
     p.add_argument("-f", "--flatten", action="store_true", help="Flatten to full paths")
+    p.add_argument("--json", action="store_true", help="Print metadata as JSON")
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("show", help="Show all fields of an entry")
@@ -1649,18 +1404,13 @@ def _main(argv: list[str] | None = None) -> int | None:
     p.add_argument("--json", action="store_true", help="Print JSON")
     p.set_defaults(func=cmd_cache_status)
 
+    register_inspect(sub)
+    register_diagnostics(sub)
+    register_gateway_token(sub)
+    register_token_cache(sub)
     register_prepare(sub)
-    p = sub.add_parser("cache-verify",
-                       help="Check the persistent cache holds a set of entries "
-                            "(no unlock); exit 2 if any missing")
-    p.add_argument("--entry", action="append", metavar="PATH[:FIELD]",
-                   help="An entry to check (repeatable; FIELD defaults to password)")
-    p.add_argument("--manifest", help="File of 'entry | field' lines to check")
-    p.add_argument("--machine", help="Machine hint passed to cache-source extensions")
-    p.add_argument("--json", action="store_true", help="Print JSON")
-    p.add_argument("--machine-fallback", action="store_true",
-                   help="Verify through the redundant machine copy, without user decryption")
-    p.set_defaults(func=cmd_cache_verify)
+    register_verify(sub)
+    register_password_policy(sub)
 
     p = sub.add_parser("vault", help="Manage named vaults")
     vault_sub = p.add_subparsers(dest="vault_command")
@@ -1669,20 +1419,7 @@ def _main(argv: list[str] | None = None) -> int | None:
     vp.add_argument("--json", action="store_true", help="Print JSON")
     vp.set_defaults(func=cmd_vault_list)
 
-    vp = vault_sub.add_parser("add", help="Add or update a named vault")
-    vp.add_argument("name", help="Vault name")
-    vp.add_argument("--kpdb", required=True, help="KeePass database path")
-    vp.add_argument("--group", help="Default group")
-    vp.add_argument("--port", type=int, help="Service TCP port")
-    vp.set_defaults(func=cmd_vault_add)
-
-    vp = vault_sub.add_parser("set-default", help="Set the default vault")
-    vp.add_argument("name", help="Vault name")
-    vp.set_defaults(func=cmd_vault_set_default)
-
-    vp = vault_sub.add_parser("remove", help="Remove a named vault")
-    vp.add_argument("name", help="Vault name")
-    vp.set_defaults(func=cmd_vault_remove)
+    register_vault_registry(vault_sub)
 
     from .extensions import get_registry
     get_registry().apply_cli_commands(sub)
@@ -1700,11 +1437,9 @@ def _main(argv: list[str] | None = None) -> int | None:
     try:
         return cast("int | None", args.func(args))
     except RepositoryContextRequired:
-        print(
-            "Error: Agent Vault repository context is missing. Run from an adopted "
-            "repository or use '<repo> vault unlock' from any directory.",
-            file=sys.stderr,
-        )
+        from .multi_repo import missing_context_message
+
+        print(missing_context_message(), file=sys.stderr)
         return 3
 
 

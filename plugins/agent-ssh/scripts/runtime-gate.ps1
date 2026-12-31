@@ -1,15 +1,34 @@
 # Installation driver contract: ssh-first-use-v1
 $ErrorActionPreference = 'Stop'
+function Write-SshEntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    try {
+        . (Join-Path $PSScriptRoot 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-ssh -Source agent-ssh-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (SSH entry); inspect command-error discovery') }
+        catch {}
+    }
+}
+function Exit-SshEntry {
+    param([int]$Code, [string]$Cause = 'runtime-selection-failed')
+    if ($Code -ne 0) { Write-SshEntryError $Code $Cause }
+    exit $Code
+}
+trap {
+    Write-SshEntryError $null explicit-error
+    break
+}
 $env:PYTHONUTF8 = '1'
 Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
 $OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 
-$forwardArgs = @($args)
+$forwardArgs = [string[]]@($args)
 $payloadRoot = [Environment]::GetEnvironmentVariable('AGENT_SSH_PAYLOAD_ROOT', 'Process')
 if (-not $payloadRoot -or -not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {
     [Console]::Error.WriteLine('[agent-ssh] owning payload root is unavailable.')
-    exit 126
+    Exit-SshEntry 126 entrypoint-unavailable
 }
 $payloadRoot = (Resolve-Path -LiteralPath $payloadRoot).Path
 $scriptDir = Join-Path $payloadRoot 'scripts'
@@ -25,13 +44,13 @@ if (
     [Console]::Error.WriteLine(
         '[agent-ssh] installation-context runtime support is unavailable.'
     )
-    exit 126
+    Exit-SshEntry 126 entrypoint-unavailable
 }
 
 $hostExe = (Get-Process -Id $PID).Path
 if (-not $hostExe) {
     [Console]::Error.WriteLine('[agent-ssh] PowerShell host executable is unavailable.')
-    exit 126
+    Exit-SshEntry 126 entrypoint-unavailable
 }
 
 $runtimeRoot = $legacyRoot
@@ -54,7 +73,7 @@ if ($LASTEXITCODE -ne 0) {
     [Console]::Error.WriteLine(
         '[agent-ssh] installation context could not be resolved.'
     )
-    exit 126
+    Exit-SshEntry 126
 }
 try {
     $resolution = ($resolutionJson -join "`n") | ConvertFrom-Json
@@ -62,7 +81,7 @@ try {
     [Console]::Error.WriteLine(
         '[agent-ssh] installation context returned malformed status.'
     )
-    exit 126
+    Exit-SshEntry 126
 }
 
 $resolutionStatus = [string]$resolution.status
@@ -80,7 +99,7 @@ if (
         [Console]::Error.WriteLine(
             '[agent-ssh] requested installation context is not active.'
         )
-        exit 126
+        Exit-SshEntry 126
     }
 }
 elseif (
@@ -104,7 +123,7 @@ elseif (
             "[agent-ssh] installation context blocks invocation: " +
             "status=$resolutionStatus reason=$resolutionReason."
         )
-        exit 126
+        Exit-SshEntry 126
     }
     $runtimeRoot = [string]$resolution.runtimeRoot
     $context = [string]$resolution.context
@@ -112,7 +131,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-ssh] active installation context is incomplete.'
         )
-        exit 126
+        Exit-SshEntry 126
     }
     $validationDurableHome = $context
     1..5 | ForEach-Object {
@@ -131,7 +150,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-ssh] installation context validation failed.'
         )
-        exit 126
+        Exit-SshEntry 126
     }
     try {
         $validatedContext = ($validationJson -join "`n") | ConvertFrom-Json
@@ -139,13 +158,13 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-ssh] installation context validation was malformed.'
         )
-        exit 126
+        Exit-SshEntry 126
     }
     if ([string]$validatedContext.generation -cne $installGeneration) {
         [Console]::Error.WriteLine(
             '[agent-ssh] installation context generation does not match governance.'
         )
-        exit 126
+        Exit-SshEntry 126
     }
 }
 else {
@@ -153,7 +172,7 @@ else {
         "[agent-ssh] installation context blocks invocation: " +
         "status=$resolutionStatus reason=$resolutionReason."
     )
-    exit 126
+    Exit-SshEntry 126
 }
 
 function Resolve-RuntimePython {
@@ -166,8 +185,47 @@ function Resolve-RuntimePython {
     return $AgentRtPy
 }
 
+function Get-AdmittedRuntimePython([string]$Interpreter) {
+    try {
+        $supportRoot = Join-Path $scriptDir '_bootstrap_python'
+        . (Join-Path $supportRoot 'bootstrap-uv.ps1')
+        $windowsCapture = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+        if ($windowsCapture) {
+            . (Join-Path $supportRoot 'bootstrap-capture.ps1')
+        } else {
+            . (Join-Path $supportRoot 'versioned_runtime_native.ps1')
+        }
+        $admissionBudget = Get-UvRuntimeAdmissionBudget
+        $capture = {
+            param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+            if ($windowsCapture) {
+                return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
+                    -Environment $Environment -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                    -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            }
+            $diagnostic = ''
+            $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+                -InputText '' -ErrorOutput ([ref]$diagnostic) `
+                -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            [pscustomobject]@{
+                ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic
+            }
+        }
+        $selected = Resolve-UvRuntimePython -ExpectedPython $Interpreter -InvokeCaptured $capture
+        if ($selected.Status -cne 'selected') {
+            throw 'Prepared UV prerequisites are unavailable; use explicit installation management.'
+        }
+        return $selected.Python
+    } catch {
+        [Console]::Error.WriteLine("[agent-ssh] application runtime admission failed: $($_.Exception.Message)")
+        Exit-SshEntry 126 python-unavailable
+    }
+}
+
 function Invoke-Runtime {
     param([Parameter(Mandatory)][string]$Python)
+    $Python = Get-AdmittedRuntimePython $Python
     $env:AGENT_SSH_HOME = $runtimeRoot
     $env:AGENT_SSH_PAYLOAD_ROOT = $payloadRoot
     if ($context) {
@@ -179,14 +237,30 @@ function Invoke-Runtime {
     # exit code is the only contract this dispatcher relays, so a
     # legitimate stderr diagnostic from a non-zero exit must never become
     # a terminating exception here (copilot-extensions#5494).
+    $argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
+    if ($PSVersionTable.PSVersion -lt [version]'7.3') { $argumentMode = 'Legacy' }
+    $entryArchive = Join-Path $scriptDir 'command-errors.pyz'
+    $nativeArgs = @('-m', 'agent_ssh') + $forwardArgs
+    if (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
+        $nativeArgs = @(
+            $entryArchive, 'run', 'agent-ssh', 'agent-ssh-runtime', 'agent_ssh', '--'
+        ) + $forwardArgs
+    } else {
+        [Console]::Error.WriteLine('[agent-ssh] command evidence support unavailable; original command continues.')
+    }
+    if (-not $argumentMode -or $argumentMode -eq 'Legacy') {
+        $nativeArgs = @($nativeArgs | ForEach-Object {
+            '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
+        })
+    }
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $Python -m agent_ssh @forwardArgs
+        & $Python @nativeArgs
     } finally {
         $ErrorActionPreference = $previousEap
     }
-    exit $LASTEXITCODE
+    Exit-SshEntry $LASTEXITCODE native-command-failed
 }
 
 $runtimePython = Resolve-RuntimePython
@@ -198,21 +272,21 @@ if ($env:AGENT_SSH_NO_SELFPROVISION) {
     [Console]::Error.WriteLine(
         '[agent-ssh] runtime not provisioned (AGENT_SSH_NO_SELFPROVISION set).'
     )
-    exit 1
+    Exit-SshEntry 1 python-unavailable
 }
 
 if (Test-Path Env:AGENT_SSH_PINNED_CONTEXT) {
     [Console]::Error.WriteLine('[agent-ssh] pinned invocation requires a prepared owning runtime; provision independently.')
-    exit 126
+    Exit-SshEntry 126 python-unavailable
 }
 if ($context -or $runtimeRoot -ine $legacyRoot -or
     ($env:AGENT_SSH_HOME -and $env:AGENT_SSH_HOME -ine $legacyRoot)) {
     [Console]::Error.WriteLine('[agent-ssh] cold namespaced/custom-root provisioning requires explicit installation management.')
-    exit 126
+    Exit-SshEntry 126 bootstrap-failed
 }
 if (Test-Path Env:UPDATE_DRIVER_WITNESS) {
     [Console]::Error.WriteLine('[agent-ssh] nested first-use submission is unsupported; retain the current installation owner.')
-    exit 126
+    Exit-SshEntry 126 bootstrap-failed
 }
 $location = Get-Location
 if ($location.Provider.Name -cne 'FileSystem') {
@@ -238,11 +312,11 @@ function Invoke-FirstUse {
             -Project $project -InstallerAction $Action -Wait
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previousEap }
-    if ($code -ne 0) { exit $code }
+    if ($code -ne 0) { Exit-SshEntry $code bootstrap-failed }
 }
 
 Invoke-FirstUse -Payload $payloadRoot -Action stamp-provision
 $runtimePython = Resolve-RuntimePython
 if ($runtimePython) { Invoke-Runtime -Python $runtimePython }
 [Console]::Error.WriteLine('[agent-ssh] driver completed without a resolvable runtime.')
-exit 1
+Exit-SshEntry 1 bootstrap-failed

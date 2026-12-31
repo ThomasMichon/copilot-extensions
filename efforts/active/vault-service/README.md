@@ -194,6 +194,9 @@ not narrow the complete effort.
   fake-provider explicit interaction, protected synthetic credential adoption,
   consumer-readiness acknowledgement and reconnectable CLI observation.
   Prove dismissal is not cancellation and no discovery starts interaction.
+  Review the [durable intake and recovery proposal](architecture.md#durable-intake-and-recovery-proposal)
+  under P0 before implementation. This does not change the R2-R4 reservation
+  or assign Vault transaction ownership to the relay.
 
 ### P2 - Complete credential lifecycle and durable recovery
 

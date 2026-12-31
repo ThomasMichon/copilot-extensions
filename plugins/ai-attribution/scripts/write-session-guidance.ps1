@@ -23,33 +23,21 @@ $script = Join-Path (Join-Path $root 'scripts') 'write_session_guidance.py'
 
 $MaxInputBytes = 65536
 $GuidanceMaxBytes = 4096
-$CacheFormatVersion = 3
+$CacheFormatVersion = 4
 $GuidanceHeader = "# AI attribution session guidance`n`n"
 $SessionIdPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 
 function Invoke-PythonFallback {
     param([string]$StdinText)
-    $python = $null
-    foreach ($candidate in @('python3', 'python', 'py')) {
-        $found = Get-Command $candidate -CommandType Application -All -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '\\WindowsApps\\' } |
-            Select-Object -First 1
-        if ($found) {
-            $python = $found
-            break
-        }
-    }
-    if (-not $python -or -not (Test-Path -LiteralPath $script -PathType Leaf)) {
+    $helper = Join-Path (Join-Path $root 'scripts') 'hook-uv-python.ps1'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $script -PathType Leaf)) {
         [Console]::Out.Write('{}')
         return
     }
-    $env:PYTHONPATH = ''
     try {
-        if ($null -ne $StdinText) {
-            $StdinText | & $python.Source $script
-        } else {
-            & $python.Source $script
-        }
+        . $helper
+        Invoke-HookUvPython -ArgumentList @($script) -InputText $StdinText
         if ($LASTEXITCODE -ne 0) {
             [Console]::Out.Write('{}')
         }
@@ -107,7 +95,24 @@ try {
             $key = -join ($hashBytes | ForEach-Object { $_.ToString('x2') })
             $key = $key.Substring(0, 16)
 
-            $cacheDir = Join-Path (Join-Path $resolvedHome '.copilot') 'ai-attribution-cache'
+            $copilotBase = Join-Path $resolvedHome '.copilot'
+            if ($env:COPILOT_HOME -and $env:COPILOT_HOME.Trim()) {
+                $ch = $env:COPILOT_HOME
+                if ($ch -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid COPILOT_HOME' }
+                $anc = [IO.Path]::GetFullPath($ch)
+                while ($anc) {
+                    $ancItem = Get-Item -LiteralPath $anc -Force -ErrorAction SilentlyContinue
+                    if ($ancItem -and (
+                        $ancItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or
+                        -not $ancItem.PSIsContainer
+                    )) {
+                        throw 'COPILOT_HOME traverses an unsafe path'
+                    }
+                    $anc = [IO.Path]::GetDirectoryName($anc)
+                }
+                $copilotBase = [IO.Path]::GetFullPath($ch)
+            }
+            $cacheDir = Join-Path $copilotBase 'ai-attribution-cache'
             $cachePath = Join-Path $cacheDir "$key.json"
             if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
                 $cacheItem = Get-Item -LiteralPath $cachePath -Force -ErrorAction Stop
@@ -130,7 +135,8 @@ try {
                         if ($null -ne $data.profile_environment) {
                             $context = $data.profile_environment
                             if (
-                                $context.version -ne 1 -or
+                                $context.version -ne 2 -or
+                                $context.copilot_home -cne [string]$env:COPILOT_HOME -or
                                 $context.home_environment -ne $resolvedHome -or
                                 $context.repo -ne $repoRoot -or
                                 $context.cwd -ne [System.IO.Directory]::GetCurrentDirectory() -or
@@ -144,11 +150,16 @@ try {
                             foreach ($probe in $data.profile_probes) {
                                 $profilePath = $probe.path
                                 $componentPath = $profilePath
+                                $isLeaf = $true
                                 while ($componentPath) {
                                     $component = Get-Item -LiteralPath $componentPath -Force -ErrorAction SilentlyContinue
-                                    if ($component -and $component.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
+                                    if ($component -and (
+                                        $component.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) -or
+                                        (-not $isLeaf -and -not $component.PSIsContainer)
+                                    )) {
                                         throw 'Unsafe profile path'
                                     }
+                                    $isLeaf = $false
                                     $parentPath = Split-Path -Parent $componentPath
                                     if ($parentPath -eq $componentPath) { break }
                                     $componentPath = $parentPath
@@ -188,7 +199,7 @@ try {
                         # Session-scoped target: create each level and refuse
                         # (falling through to the unchanged python path) at
                         # the first sign of a symlink/reparse point.
-                        $copilotRoot = Join-Path $resolvedHome '.copilot'
+                        $copilotRoot = $copilotBase
                         $stateRoot = Join-Path $copilotRoot 'session-state'
                         $sessionRoot = Join-Path $stateRoot $sessionId
                         $instructionsDir = Join-Path $sessionRoot 'instructions'

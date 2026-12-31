@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from agent_procutil import no_window_kwargs
 
 from . import discover
 from .manifest import ManifestError, load_package
@@ -64,9 +67,13 @@ class NotGitRepositoryError(ManifestError):
     """The selected path exists but is not contained by a Git repository."""
 
 
+class GitProbeError(ManifestError):
+    """Git could not determine whether the selected path is in a repository."""
+
+
 def _legacy_moves(repo_path: Path, repo_name: str) -> list[tuple[Path, Path]]:
     structured_legacy = repo_path / discover.LEGACY_MACHINE_STATE_ROOT
-    flat_legacy = repo_path / discover.LEGACY_MACHINE_STATE_DIR
+    flat_legacy = repo_path / discover.RETIRED_MACHINE_STATE_DIR
     if structured_legacy.exists() and flat_legacy.exists():
         raise ManifestError(
             f"refusing migration with both {structured_legacy} and {flat_legacy} present"
@@ -140,7 +147,7 @@ def inspect_repo_layout(
     repo_path = repo_path.expanduser().absolute()
     root = repo_path / discover.MACHINE_STATE_ROOT
     structured_legacy = repo_path / discover.LEGACY_MACHINE_STATE_ROOT
-    legacy = repo_path / discover.LEGACY_MACHINE_STATE_DIR
+    legacy = repo_path / discover.RETIRED_MACHINE_STATE_DIR
     findings: list[LayoutFinding] = []
 
     if root.exists() and not root.is_dir():
@@ -239,55 +246,47 @@ def inspect_repo_layout(
         )
 
     if legacy.is_dir():
-        try:
-            packages = discover.packages_in_repo(
-                repo_path,
-                repo_name,
-                machine,
-                accepted_machines=accepted_machines,
-            )
-        except ManifestError as exc:
-            return LayoutReport(
-                repo_name,
-                str(repo_path),
-                "malformed",
-                0,
-                [LayoutFinding("error", "legacy-not-migratable", str(exc))],
-            )
+        # Discovery no longer reads the retired flat directory; its packages
+        # stay unapplied until they move to the canonical root.
         try:
             moves = _legacy_moves(repo_path, repo_name)
         except ManifestError as exc:
             findings.append(LayoutFinding(
-                "advisory",
-                "legacy-not-migratable",
-                f"{exc}; migrate this repo manually",
+                "error",
+                "retired-layout",
+                f"{legacy} is no longer read; {exc}; move its packages to "
+                f"{root / discover.ALL_PACKAGES_DIR} manually",
             ))
         else:
-            code = "legacy-layout" if moves else "empty-legacy-layout"
-            message = (
-                f"run `agent-machines migrate --repo {repo_name}` to preview migration"
-                if moves
-                else "legacy directory is empty; remove it or add canonical packages"
-            )
-            findings.append(LayoutFinding("advisory", code, message))
-        return LayoutReport(
-            repo_name, str(repo_path), "legacy", len(packages), findings
-        )
+            if moves:
+                findings.append(LayoutFinding(
+                    "error",
+                    "retired-layout",
+                    f"{legacy} is no longer read; run `agent-machines migrate "
+                    f"--repo {repo_name}` to move its packages to {root}",
+                ))
+            else:
+                findings.append(LayoutFinding(
+                    "advisory",
+                    "empty-retired-layout",
+                    f"{legacy} is empty and no longer read; remove it",
+                ))
+        return LayoutReport(repo_name, str(repo_path), "retired", 0, findings)
 
     return LayoutReport(repo_name, str(repo_path), "absent")
 
 
 def _adopted_repos(
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> list[discover.RepoCandidate]:
     return discover.candidate_repos(registry, projects)
 
 
 def resolve_repo(
     value: str,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> tuple[str, Path]:
     for candidate in _adopted_repos(registry, projects):
         if candidate.name.casefold() == value.casefold():
@@ -295,30 +294,60 @@ def resolve_repo(
             if not path.is_dir():
                 raise ManifestError(f"registered repo {name!r} is unavailable at {path}")
             return name, path
-    candidate = Path(value).expanduser()
-    if candidate.is_dir():
-        return candidate.resolve().name, candidate.resolve()
+    directory = Path(value).expanduser()
+    if directory.is_dir():
+        return directory.resolve().name, directory.resolve()
     raise ManifestError(
         f"repo {value!r} is neither a directory nor an adopted project name"
     )
 
 
-def _git_path(repo_path: Path, argument: str) -> Path | None:
+def _require_git() -> str:
     git = shutil.which("git")
     if git is None:
-        return None
+        raise GitUnavailableError(
+            "git is required to infer repository scope from a path; install Git, "
+            "pass --repo <registered-name>, or pass --all-projects"
+        )
+    return git
+
+
+def _git_path(repo_path: Path, argument: str, *, git: str | None = None) -> Path | None:
+    if git is None:
+        git = _require_git()
+    context = f"Git could not resolve {argument} at {repo_path}"
+    hint = "pass --repo <name-or-path> or --all-projects"
     try:
         result = subprocess.run(  # noqa: S603 - resolved executable, fixed argv
             [git, "-C", str(repo_path), "rev-parse", argument],
             capture_output=True,
             text=True,
             timeout=5,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"},
+            **no_window_kwargs(),
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0 or not result.stdout.strip():
-        return None
-    path = Path(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitProbeError(f"{context}: {exc}; {hint}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip()
+        diagnostic = detail.casefold()
+        # A bad explicit GIT_DIR also reports "not a git repository", followed by its path.
+        if (
+            argument == "--show-toplevel"
+            and result.returncode == 128
+            and (
+                diagnostic == "fatal: not a git repository"
+                or diagnostic.startswith("fatal: not a git repository (or any ")
+            )
+        ):
+            return None
+        raise GitProbeError(
+            f"{context} (exit {result.returncode}): {detail or 'no stderr'}; {hint}"
+        )
+    output = result.stdout.strip()
+    if not output:
+        raise GitProbeError(f"{context}: Git returned an empty path; {hint}")
+    path = Path(output)
     if not path.is_absolute():
         path = repo_path / path
     return path.resolve()
@@ -326,8 +355,8 @@ def _git_path(repo_path: Path, argument: str) -> Path | None:
 
 def resolve_cwd_repo(
     cwd: Path | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> tuple[str, Path, Path]:
     """Resolve the package-owning repository containing ``cwd``.
 
@@ -336,18 +365,14 @@ def resolve_cwd_repo(
     directory and basename.
     """
     current = (cwd or Path.cwd()).resolve()
-    if shutil.which("git") is None:
-        raise GitUnavailableError(
-            "git is required to infer repository scope from a path; install Git, "
-            "pass --repo <registered-name>, or pass --all-projects"
-        )
-    top_level = _git_path(current, "--show-toplevel")
+    git = _require_git()
+    top_level = _git_path(current, "--show-toplevel", git=git)
     if top_level is None:
         raise NotGitRepositoryError(
             f"{current} is not inside a Git repository; pass --repo "
             "<name-or-path> or --all-projects"
         )
-    current_common = _git_path(top_level, "--git-common-dir")
+    current_common = _git_path(top_level, "--git-common-dir", git=git)
     current_anchor = (
         current_common.parent
         if current_common is not None and current_common.name.casefold() == ".git"
@@ -365,8 +390,8 @@ def resolve_cwd_repo(
 def inspect_layouts(
     machine: str,
     repo: str | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
     accepted_machines: tuple[str, ...] | None = None,
 ) -> list[LayoutReport]:
     if repo:
@@ -409,7 +434,7 @@ def migrate_repo_layout(
     repo_path = repo_path.expanduser().absolute()
     root = repo_path / discover.MACHINE_STATE_ROOT
     structured_legacy = repo_path / discover.LEGACY_MACHINE_STATE_ROOT
-    legacy = repo_path / discover.LEGACY_MACHINE_STATE_DIR
+    legacy = repo_path / discover.RETIRED_MACHINE_STATE_DIR
 
     if root.exists() and not root.is_dir():
         raise ManifestError(f"{root}: canonical package path is not a directory")

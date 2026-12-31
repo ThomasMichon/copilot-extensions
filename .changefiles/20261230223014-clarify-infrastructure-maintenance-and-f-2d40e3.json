@@ -1,0 +1,9 @@
+{
+  "comment": "Clarify infrastructure maintenance and fleet repair guidance to capture diagnostic evidence first, then execute supported restart/retry",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}

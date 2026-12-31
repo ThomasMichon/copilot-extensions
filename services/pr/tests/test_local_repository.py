@@ -89,6 +89,244 @@ def test_local_config_is_passive_strict_fresh_and_has_no_gateway_credentials(tmp
         load_service_config(path)
 
 
+def test_passive_status_selection_refuses_prior_core_before_provision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_service
+    import inspect
+
+    path, value, _state, log = configuration(tmp_path)
+    original = inspect.signature
+
+    def prior_signature(factory: Any) -> inspect.Signature:
+        signature = original(factory)
+        if factory is watch_service.WatchService:
+            return signature.replace(parameters=[
+                parameter for parameter in signature.parameters.values()
+                if parameter.name != "passive_status"
+            ])
+        return signature
+
+    monkeypatch.setattr(inspect, "signature", prior_signature)
+    assert isinstance(load_service_config(path), LocalHostConfig)
+    value["passive_status"] = True
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="core/SDK unsupported"):
+        load_service_config(path)
+    assert not Path(value["root"]).exists() and not log.exists()
+
+
+def test_optional_batch_owner_fresh_adoption_and_scalar_rollback_retain_state(tmp_path: Path) -> None:
+    path, value, _state, log = configuration(tmp_path)
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig)
+    config.provision()
+    before = json.loads(config.store().path.read_bytes())
+    value["github_snapshot_batches"] = True
+    path.write_text(json.dumps(value))
+    selected = load_service_config(path)
+    assert isinstance(selected, LocalHostConfig) and selected.github_snapshot_batches
+    assert not log.exists()
+    assert main(["adopt-snapshot-batches", "--config", str(path)]) == 0
+    after = json.loads(selected.store().path.read_bytes())
+    assert after.pop("github_snapshot_batches_version") == 1
+    assert after.pop("github_snapshot_batches") == {"scopes": []}
+    assert after == before
+    # Keeping the metadata owner while omitting per-repository batch selection
+    # supports scalar rollback without clearing account-level holds.
+    assert all(binding.snapshot_batch is None for binding in selected.observations)
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("field,protocol", [
+    ("snapshot_batch", "agent-worktrees.pr-snapshot-batch/v1"),
+    ("inventory_query", "agent-worktrees.pr-inventory-query/v1"),
+])
+def test_query_binding_requires_selected_persistence_and_executing_core_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, protocol: str,
+) -> None:
+    import inspect
+    path, value, _state, log = configuration(tmp_path)
+    entry = value["repository_cache"]["repositories"][0]
+    entry["identity"]["endpoint"] = "https://api.github.com"
+    entry[field] = protocol
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="durable owner"):
+        load_service_config(path)
+    value["github_snapshot_batches"] = True
+    path.write_text(json.dumps(value))
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig) and getattr(config.observations[0], field) == protocol
+    original = inspect.signature
+    def old_signature(factory: Any) -> inspect.Signature:
+        signature = original(factory)
+        return signature.replace(parameters=[
+            parameter for parameter in signature.parameters.values()
+            if parameter.name != "github_snapshot_batches"
+        ])
+    monkeypatch.setattr(inspect, "signature", old_signature)
+    with pytest.raises(ValueError, match="core/SDK unsupported"):
+        load_service_config(path)
+    assert not log.exists()
+
+
+def test_omitted_batch_selection_accepts_the_prior_core_binding_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_pull_requests_service import repository_config
+    from agent_pull_requests.watch_observer import NativeObservationBinding
+    path, _value, _state, log = configuration(tmp_path)
+    def legacy_binding(*args: Any, **kwargs: Any) -> Any:
+        assert not {"snapshot_batch", "inventory_query"}.intersection(kwargs)
+        current = NativeObservationBinding(*args, **kwargs)
+        return SimpleNamespace(**{
+            name: value for name, value in vars(current).items()
+            if name not in ("snapshot_batch", "inventory_query")
+        })
+    monkeypatch.setattr(repository_config, "NativeObservationBinding", legacy_binding)
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig) and not config.github_snapshot_batches
+    assert all(not hasattr(binding, name) for binding in config.observations
+               for name in ("snapshot_batch", "inventory_query"))
+    assert not log.exists() and not config.root.exists()
+
+
+def test_local_config_stale_pending_cooldown_validation_and_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    path, value, _state, log = configuration(tmp_path)
+    for bad in (True, 59, 86_401, "300"):
+        path.write_text(json.dumps(value | {
+            "github_snapshot_batches": True, "stale_pending_cooldown_seconds": bad,
+        }))
+        with pytest.raises(ValueError, match="stale_pending_cooldown_seconds"):
+            load_service_config(path)
+    path.write_text(json.dumps(value | {"stale_pending_cooldown_seconds": 300}))
+    with pytest.raises(ValueError, match="stale_pending_cooldown_seconds"):
+        load_service_config(path)
+    path.write_text(json.dumps(value | {
+        "github_snapshot_batches": True, "stale_pending_cooldown_seconds": 300,
+    }))
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig) and config.stale_pending_cooldown_seconds == 300
+    assert config.store().stale_pending_cooldown_seconds == 300
+    original = inspect.signature
+    def old_signature(factory: Any) -> inspect.Signature:
+        signature = original(factory)
+        return signature.replace(parameters=[
+            parameter for parameter in signature.parameters.values()
+            if parameter.name != "stale_pending_cooldown_seconds"
+        ])
+    monkeypatch.setattr(inspect, "signature", old_signature)
+    with pytest.raises(ValueError, match="core/SDK unsupported"):
+        load_service_config(path)
+    assert not log.exists()
+
+
+def test_local_config_burst_limit_and_pacing_validation(tmp_path: Path) -> None:
+    path, value, _state, log = configuration(tmp_path)
+    for bad_burst in (True, 0, 33, "8", 1.5):
+        path.write_text(json.dumps(value | {"native_read_burst_limit": bad_burst}))
+        with pytest.raises(ValueError, match="native_read_burst_limit"):
+            load_service_config(path)
+    for bad_pacing in (True, -0.1, 10.5, "0.5"):
+        path.write_text(json.dumps(value | {"native_read_pacing_seconds": bad_pacing}))
+        with pytest.raises(ValueError, match="native_read_pacing_seconds"):
+            load_service_config(path)
+    path.write_text(json.dumps(value | {
+        "native_read_burst_limit": 10,
+        "native_read_pacing_seconds": 0.35,
+    }))
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig)
+    assert config.native_read_burst_limit == 10
+    assert config.native_read_pacing_seconds == 0.35
+    assert not log.exists()
+
+
+def test_recovery_requires_executing_core_support_before_owner_or_state_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import snapshot_batch_recovery
+    from agent_pull_requests_service import snapshot_batch_transition
+
+    path, value, _state, log = configuration(tmp_path)
+    path.write_text(json.dumps(value | {"github_snapshot_batches": True}))
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig)
+    assert snapshot_batch_transition.recovery_contract() == "agent-pull-requests.snapshot-query-recovery/v1"
+    monkeypatch.delattr(snapshot_batch_recovery, "RECOVERY_PROTOCOL")
+    selection = snapshot_batch_recovery.RecoverySelection("a" * 64, "b" * 32, "c" * 32, "retain-unknown")
+
+    def unwanted_access() -> None:
+        pytest.fail("unselected recovery runtime checked owner")
+
+    with pytest.raises(ValueError, match="executing .* unsupported"):
+        snapshot_batch_transition.recover(config, selection, owner_checkpoint=unwanted_access, expires_at=2000)
+    assert not config.root.exists() and not log.exists()
+
+
+def test_transition_adapter_archives_and_reads_multiple_recovery_generations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import snapshot_batch_recovery as core_recovery
+    from agent_pull_requests.snapshot_batch_state import BatchAdmission, scope
+    from agent_pull_requests_service import snapshot_batch_transition as transition
+
+    path, value, _state, _log = configuration(tmp_path)
+    path.write_text(json.dumps(value | {"github_snapshot_batches": True}))
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig)
+    config.provision()
+    assert transition.archive_generations_contract() == core_recovery.ARCHIVE_GENERATIONS_PROTOCOL
+
+    monkeypatch.setattr(core_recovery, "MAX_RECOVERIES", 1)
+    identity = config.observations[0].repository_identity
+    assert identity is not None and identity.provider == "github"
+    key = scope(identity)
+    store = config.store()
+    expires_at = int(time.time()) + 120
+
+    def next_selection(rid_char: str) -> core_recovery.RecoverySelection:
+        pending = BatchAdmission(store).begin(key, expires_at=expires_at)
+        assert pending is not None
+        return core_recovery.RecoverySelection(key, pending, rid_char * 32, "retain-unknown")
+
+    s1 = next_selection("1")
+    r1 = transition.recover(config, s1, owner_checkpoint=lambda: None, expires_at=expires_at)
+    s2 = next_selection("2")
+    r2 = transition.recover(
+        config, s2, owner_checkpoint=lambda: None, expires_at=expires_at, archive_full_history=True,
+    )
+    s3 = next_selection("3")
+    r3 = transition.recover(
+        config, s3, owner_checkpoint=lambda: None, expires_at=expires_at, archive_full_history=True,
+    )
+
+    assert (config.root / core_recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    assert core_recovery.archive_path_for_generation(config.root, 2).is_file()
+    assert transition.read_recovery(config, s1, expires_at=expires_at) == r1
+    assert transition.read_recovery(config, s2, expires_at=expires_at) == r2
+    assert transition.read_recovery(config, s3, expires_at=expires_at) == r3
+
+
+def test_local_config_parses_without_multigen_core_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import snapshot_batch_recovery as core_recovery
+
+    monkeypatch.delattr(core_recovery, "is_recovery_archive_filename", raising=False)
+    path, value, _state, _log = configuration(tmp_path)
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig) and not config.github_snapshot_batches
+    value["repository_cache"]["socket"] = str(Path(value["root"]) / "snapshot-query-recoveries.2.json")
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="collides"):
+        load_service_config(path)
+
+
 def test_local_adoption_rechecks_private_serving_user_root_without_repair(tmp_path: Path) -> None:
     path, _value, _state, log = configuration(tmp_path)
     config = load_service_config(path)
@@ -109,7 +347,8 @@ def test_local_adoption_rechecks_private_serving_user_root_without_repair(tmp_pa
 
 @pytest.mark.parametrize("name", [
     "service-status.json", "watch-replay.json", "watch-replay.lock", "watch-subscriptions.json",
-    "agent-pull-requests-watch.lock",
+    "agent-pull-requests-watch.lock", "snapshot-query-recoveries.json",
+    "snapshot-query-recoveries.2.json", "snapshot-query-recoveries.02.json",
 ])
 def test_local_socket_cannot_collide_with_existing_readiness_or_store_owner(
     tmp_path: Path, name: str,

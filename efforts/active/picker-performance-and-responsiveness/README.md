@@ -365,10 +365,42 @@ was invisible until an operator noticed it. Prevents a repeat.)_
 
 ## Proposal
 
-_Pending — file the umbrella issue once Phase 0 is sent for review, per this
-effort's own "Umbrella issue" field above._
+**Vision-alignment steering (2026-12-04, `#15438`):** Align remaining Phase 1,
+Phase 2, Phase 4, and Phase 5 work (plus any follow-up on Phase 3's
+`status-monitor` CPU budget) with
+[`visions/plugins/agent-worktrees/README.md`](../../../visions/plugins/agent-worktrees/README.md)
+and [`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`proportionate-cooperation-safeguards`,
+`consolidated-session-hooks-and-batched-discovery`):
+
+1. **Cached observations and failure backoff in background reconciliation:**
+   `status-monitor` and pivot refreshers must reuse unchanged Git, path, and
+   slot observations behind cheap mtime/generation/TTL invalidation and back off
+   persistently failing classifications (such as stale-worktree `git cherry`
+   timeouts) instead of spinning CPU on every cycle.
+2. **Non-blocking shared-data lock discipline:** background reconciliation and
+   Picker refreshes must never hold shared-data or SQLite locks across Git
+   commands, subprocesses, network I/O, or directory walks (snapshot under a
+   short lock -> compute lock-free -> commit atomically) so interactive Picker
+   reads and hot-path hooks are never starved into `state-lock-busy` timeouts.
+3. **Batched/warm discovery over N-per-item spawns:** Phase 2 and Phase 4
+   boot/refresh optimizations must prefer batched or cached map reads and warm
+   local IPC over per-worktree/per-repo subprocess loops or multi-hop shell
+   wrappers (`cmd -> conhost -> pwsh -> python`).
+
+_Pending umbrella issue filing once Phase 0 clears review, per this effort's
+"Umbrella issue" field above._
 
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Proposal to incorporate `#15438`'s updated `agent-worktrees` and
+  `plugin-services` vision invariants for remaining Phases 1–5: mtime/generation/
+  TTL caching, bounded backoff for persistently failing stale-worktree
+  classifications (`git cherry` timeouts), short lock critical sections that
+  never hold shared-data locks across Git/subprocesses, and batched/warm
+  discovery over N-per-item CLI spawns.
 
 ### 2026-10-04 — Kickoff + Phase 0 landed
 

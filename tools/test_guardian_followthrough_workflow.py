@@ -310,7 +310,7 @@ def test_exact_packet_has_no_broad_suite_or_timeout_override() -> None:
     packet = [
         step for step in JOB["steps"] if step.get("if")
     ]
-    assert len(packet) == 5
+    assert len(packet) == 4
     assert packet[0] is CALLER
     for step in packet:
         assert step["if"] == "${{ !cancelled() && steps.guardian-tooling.outcome == 'success' }}"
@@ -318,9 +318,6 @@ def test_exact_packet_has_no_broad_suite_or_timeout_override() -> None:
         ("agent-worktrees", "tests/test_installer_guardian.py", None),
         ("agent-worktrees", "tests/test_creation_tail_repair.py",
          "test_creation_retains_companion_lifecycle_through_guidance_against_cmd_embody"),
-        ("customizing-copilot", "tests/test_instruction_delivery.py",
-         "test_shipped_inline_allowlist_is_explicit_and_substantive or "
-         "test_shipped_sources_all_declare_non_discovered_fallbacks"),
         ("copilot-extensions-maintainer", "tests/test_reviewer_source.py",
          "test_windows_command_shim_uses_cmd"),
     ]

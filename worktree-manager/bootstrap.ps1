@@ -459,7 +459,7 @@ function Find-SystemBootstrapPython {
             throw 'System Python acquisition requires a real interactive Windows terminal; no package was installed.'
         }
         Write-BootstrapProgress 'No signed Python 3.11+ found; installing user-scoped Python through WinGet...'
-        & $winget.Source install --id Python.Python.3.11 --exact --source winget --scope user `
+        & $winget.Source install --id Python.Python.3.12 --exact --source winget --scope user `
             --accept-source-agreements --accept-package-agreements |
             ForEach-Object { [Console]::Error.WriteLine([string]$_) }
         if ($LASTEXITCODE -ne 0) { throw "System Python acquisition failed (WinGet exit $LASTEXITCODE)." }
@@ -510,12 +510,65 @@ function Find-BootstrapUv {
     return $null
 }
 
+function Find-PhysicalManagedBootstrapPython([string]$Uv) {
+    # RedirectionGuard (os error 448) refuses uv's minor-version junction, such as
+    # cpython-3.12-windows-x86_64-none, in some network-logon sessions. Select the
+    # physical patch-level installation instead, without traversing any junction.
+    $directory = @(& $Uv python dir 2>$null)
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $directory = @($directory | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
+    if ($directory.Count -ne 1) { return $null }
+    $directory = ([string]$directory[0]).Trim()
+    $root = [IO.Path]::GetPathRoot($directory)
+    if (-not $directory -or -not [IO.Path]::IsPathRooted($directory) -or -not $root -or
+        $root -in @('\', '/') -or $root -match '^[A-Za-z]:$') { return $null }
+    $hostArchitecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    # Only architectures this host can execute, natively or through supported emulation.
+    $runnable = @(switch ($hostArchitecture) {
+        'AMD64' { 'x86_64', 'x86' }
+        'ARM64' { 'aarch64', 'x86_64', 'x86' }
+        'x86' { 'x86' }
+    })
+    if (-not $runnable.Count) { return $null }
+    $native = $runnable[0]
+    $candidates = @(
+        foreach ($item in @(Get-ChildItem -LiteralPath $directory -Directory -Force -ErrorAction Stop)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $match = [regex]::Match($item.Name, '\Acpython-3\.12\.(0|[1-9][0-9]*)-windows-(x86_64|aarch64|x86)-none\z')
+            if (-not $match.Success -or $runnable -cnotcontains $match.Groups[2].Value) { continue }
+            $python = [IO.Path]::Combine($item.FullName, 'python.exe')
+            $file = Get-Item -LiteralPath $python -Force -ErrorAction SilentlyContinue
+            if (-not $file -or $file.PSIsContainer -or
+                ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            [pscustomobject]@{
+                Python = $python
+                Patch = [int]$match.Groups[1].Value
+                Native = [int]($match.Groups[2].Value -ceq $native)
+            }
+        }
+    )
+    if (-not $candidates.Count) { return $null }
+    $selected = $candidates | Sort-Object -Property @(
+        @{Expression = 'Patch'; Descending = $true},
+        @{Expression = 'Native'; Descending = $true}
+    ) | Select-Object -First 1
+    return Resolve-BootstrapExecutable $selected.Python
+}
+
+function Get-BootstrapPythonPolicyFailure([string[]]$Lookup) {
+    return ('Manager managed Python lookup is blocked by operating-system policy, and no physical ' +
+        'cpython-3.12.<patch> installation was found under the uv Python directory. ' +
+        'Reinstall it from an interactive logon with `uv python install --reinstall 3.12`, ' +
+        'or run this update from an interactive logon session. Lookup failed: ' + ($Lookup -join "`n"))
+}
+
 function Find-BootstrapPython {
     param(
         [string]$Uv,
         [ValidateSet('Inspect', 'Prepare')][string]$Operation = 'Prepare'
     )
     $ErrorActionPreference = 'Continue'
+    $onWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     # Inherited switches must not contradict this bootstrap's explicit Python request.
     $selectors = @('UV_PYTHON', 'UV_PYTHON_PREFERENCE', 'UV_MANAGED_PYTHON', 'UV_NO_MANAGED_PYTHON')
     $savedSelectors = @{}
@@ -524,42 +577,52 @@ function Find-BootstrapPython {
     }
     try {
         foreach ($key in $selectors) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }
-        $lookup = @(& $Uv python find --no-project --system --managed-python --no-python-downloads 3.11 2>&1)
+        $lookup = @(& $Uv python find --no-project --system --managed-python --no-python-downloads 3.12 2>&1)
         $lookupExit = $LASTEXITCODE
         if ($lookupExit -eq 0) {
             $output = @($lookup | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
             if ($output.Count -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$output[0])) {
-                if ($Operation -eq 'Inspect') {
-                    $selected = [string]$output[0]
-                    $root = [IO.Path]::GetPathRoot($selected)
-                    if (-not [IO.Path]::IsPathRooted($selected) -or -not $root -or
-                        ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and
-                            ($root -in @('\', '/') -or $root -match '^[A-Za-z]:$'))) {
-                        throw 'Manager managed Python inspection returned an invalid executable.'
-                    }
-                    return Resolve-BootstrapExecutable $selected
+                $selected = [string]$output[0]
+                $root = [IO.Path]::GetPathRoot($selected)
+                if (-not [IO.Path]::IsPathRooted($selected) -or -not $root -or
+                    ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and
+                        ($root -in @('\', '/') -or $root -match '^[A-Za-z]:$'))) {
+                    throw 'Manager managed Python lookup returned an invalid executable.'
                 }
-                return [string]$output[0]
+                # uv reports its minor-version junction on Windows; hand off the physical home.
+                if ($Operation -eq 'Inspect' -or $onWindows) { return Resolve-BootstrapExecutable $selected }
+                return $selected
             }
             throw 'Manager Python lookup returned an invalid executable.'
         }
         if (($lookup -join "`n") -match '(?i)(?:os error|WinError)\s+448\b') {
-            throw ('Manager managed Python lookup is blocked by operating-system policy: ' + ($lookup -join "`n"))
+            $physical = $null
+            try { $physical = Find-PhysicalManagedBootstrapPython $Uv } catch { }
+            if ($physical) { return $physical }
+            throw (Get-BootstrapPythonPolicyFailure $lookup)
         }
         if ($Operation -eq 'Inspect') {
-            throw ('Recovery requires prepared uv-managed Python 3.11; run explicit Manager setup first. ' +
+            throw ('Recovery requires prepared uv-managed Python 3.12; run explicit Manager setup first. ' +
                 'No interpreter was installed. Lookup failed: ' + ($lookup -join "`n"))
         }
-        & $Uv python install --no-bin --no-registry 3.11 | ForEach-Object { [Console]::Error.WriteLine([string]$_) }
+        & $Uv python install --no-bin --no-registry 3.12 | ForEach-Object { [Console]::Error.WriteLine([string]$_) }
         if ($LASTEXITCODE -ne 0) { throw 'Manager base Python acquisition failed.' }
-        $python = @(& $Uv python find --no-project --system --managed-python --no-python-downloads 3.11 2>&1)
+        $python = @(& $Uv python find --no-project --system --managed-python --no-python-downloads 3.12 2>&1)
         if ($LASTEXITCODE -ne 0) {
-            throw ('Manager uv-managed Python 3.11 lookup failed: ' + ($python -join "`n"))
+            if (($python -join "`n") -match '(?i)(?:os error|WinError)\s+448\b') {
+                $physical = $null
+                try { $physical = Find-PhysicalManagedBootstrapPython $Uv } catch { }
+                if ($physical) { return $physical }
+                throw (Get-BootstrapPythonPolicyFailure $python)
+            }
+            throw ('Manager uv-managed Python 3.12 lookup failed: ' + ($python -join "`n"))
         }
         $python = @($python | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
-        if ($python.Count -ne 1 -or [string]::IsNullOrWhiteSpace([string]$python[0])) {
-            throw 'Manager uv-managed Python 3.11 lookup returned an invalid executable.'
+        if ($python.Count -ne 1 -or [string]::IsNullOrWhiteSpace([string]$python[0]) -or
+            -not [IO.Path]::IsPathRooted([string]$python[0])) {
+            throw 'Manager uv-managed Python 3.12 lookup returned an invalid executable.'
         }
+        if ($onWindows) { return Resolve-BootstrapExecutable ([string]$python[0]) }
         return [string]$python[0]
     } finally {
         foreach ($key in $selectors) {
@@ -593,7 +656,7 @@ if ($args -ccontains '--recover-source' -or $args -ccontains '--describe-recover
     # Neither configured transport nor an installed dispatcher supplies this toolkit.
     $uv = Find-BootstrapUv
     if (-not $uv) {
-        throw 'Recovery requires uv 0.8.0+ on PATH and prepared uv-managed Python 3.11; run explicit Manager setup first. Nothing was provisioned.'
+        throw 'Recovery requires uv 0.8.0+ on PATH and prepared uv-managed Python 3.12; run explicit Manager setup first. Nothing was provisioned.'
     }
     $python = Find-BootstrapPython $uv -Operation Inspect
     if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
@@ -697,6 +760,11 @@ if ((Test-Path -LiteralPath $Config) -and -not $explicitSource) {
 
 $installerArgs = @()
 $commandArgs = @($args)
+$DescribeInstall = $commandArgs -ccontains '--describe-install'
+if ($DescribeInstall) {
+    if ($commandArgs.Count -ne 1) { throw '--describe-install accepts no application or installation arguments.' }
+    $commandArgs = @()
+}
 $InstallSource = $null
 if ($commandArgs.Count -and $commandArgs[0] -ceq '--install-source') {
     if ($commandArgs.Count -lt 2 -or -not [IO.Path]::IsPathRooted($commandArgs[1])) {
@@ -783,11 +851,99 @@ $LocalBin = Join-Path $env:USERPROFILE '.local\bin'
 $Uv = Find-BootstrapUv
 if (-not $Uv) {
     Write-BootstrapProgress 'uv 0.8.0+ required - preparing it (user-local, no admin)...'
-    try { Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression }
+    $UvInstallBin = $LocalBin
+    $useDefaultBin = $true
+    $pinDefaultUvBin = $false
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $explicitUvDir = @($env:UV_INSTALL_DIR, $env:CARGO_DIST_FORCE_INSTALL_DIR, $env:UV_UNMANAGED_INSTALL) |
+            Where-Object { $_ } | Select-Object -First 1
+        if ($explicitUvDir) {
+            $useDefaultBin = $false
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            $UvInstallBin = if ($explicitUvDir.Replace('\\', '\') -eq $cargoHome) {
+                Join-Path $explicitUvDir 'bin'
+            } else { $explicitUvDir }
+        } elseif ($env:XDG_BIN_HOME) {
+            $useDefaultBin = $false
+            $UvInstallBin = $env:XDG_BIN_HOME
+        } elseif ($env:XDG_DATA_HOME) {
+            $useDefaultBin = $false
+            $UvInstallBin = Join-Path $env:XDG_DATA_HOME '..\bin'
+        }
+        $pinDefaultUvBin = $useDefaultBin
+        $provider = $null
+        $drive = $null
+        $UvInstallBin = [IO.Path]::GetFullPath(
+            $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+                $UvInstallBin, [ref]$provider, [ref]$drive
+            )
+        )
+        if ($provider.Name -cne 'FileSystem') {
+            throw 'Windows uv installation directory must use the filesystem provider.'
+        }
+        $defaultBin = [IO.Path]::GetFullPath($LocalBin).TrimEnd([char[]]'\/')
+        $useDefaultBin = [string]::Equals(
+            $UvInstallBin.TrimEnd([char[]]'\/'), $defaultBin, [StringComparison]::OrdinalIgnoreCase
+        )
+        if ($UvInstallBin -match '[;\x00-\x1f]') {
+            throw 'Windows uv installation directory cannot be represented safely on PATH; no installer was run.'
+        }
+    }
+    if ($useDefaultBin -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $profileRoot = [IO.Path]::GetFullPath($env:USERPROFILE)
+        $localRoot = Join-Path $profileRoot '.local'
+        if (-not [IO.Directory]::Exists($profileRoot)) { throw 'Windows user profile directory is unavailable.' }
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        foreach ($directory in @($profileRoot, $localRoot, $LocalBin)) {
+            if (-not [IO.Directory]::Exists($directory)) {
+                $security = [Security.AccessControl.DirectorySecurity]::new()
+                $security.SetOwner($user)
+                $security.SetAccessRuleProtection($true, $false)
+                foreach ($sid in @($user.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+                    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                        [Security.Principal.SecurityIdentifier]::new($sid),
+                        [Security.AccessControl.FileSystemRights]::FullControl,
+                        [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',
+                        [Security.AccessControl.PropagationFlags]::None,
+                        [Security.AccessControl.AccessControlType]::Allow)
+                    $security.AddAccessRule($rule)
+                }
+                $info = [IO.DirectoryInfo]::new($directory)
+                if ($PSVersionTable.PSEdition -eq 'Core') {
+                    [IO.FileSystemAclExtensions]::Create($info, $security)
+                    $actual = [IO.FileSystemAclExtensions]::GetAccessControl($info)
+                } else {
+                    [void][IO.Directory]::CreateDirectory($directory, $security)
+                    $actual = $info.GetAccessControl()
+                }
+                if (-not $actual.AreAccessRulesProtected -or
+                    $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $user.Value) {
+                    throw "Windows bootstrap could not confirm user-owned uv destination: $directory"
+                }
+            }
+            if (([IO.File]::GetAttributes($directory) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Windows bootstrap refuses a reparse point in the uv destination: $directory"
+            }
+        }
+    }
+    $priorUvInstallDir = $env:UV_INSTALL_DIR
+    $priorCargoHome = $env:CARGO_HOME
+    $clearCargoHome = $pinDefaultUvBin -and $priorCargoHome -and
+        $priorCargoHome -eq $UvInstallBin
+    try {
+        # Pin the path we prepared; the vendor's $HOME may differ from USERPROFILE.
+        if ($pinDefaultUvBin) { $env:UV_INSTALL_DIR = $UvInstallBin }
+        # A forced destination equal to CARGO_HOME changes uv's install layout.
+        if ($clearCargoHome) { $env:CARGO_HOME = $null }
+        Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
+    }
     catch { throw "uv install failed: $_" }
-    # uv installs into ~\.local\bin; amend THIS session's PATH so we can continue
-    # without a restart (the installer persists PATH for future shells).
-    $env:PATH = $LocalBin + [IO.Path]::PathSeparator + $env:PATH
+    finally {
+        if ($clearCargoHome) { $env:CARGO_HOME = $priorCargoHome }
+        if ($pinDefaultUvBin) { $env:UV_INSTALL_DIR = $priorUvInstallDir }
+    }
+    # Continue with the chosen destination even if the vendor installer did not update PATH.
+    $env:PATH = $UvInstallBin + [IO.Path]::PathSeparator + $env:PATH
     $Uv = Find-BootstrapUv
     if (-not $Uv) { throw 'uv 0.8.0 or newer is required after prerequisite preparation.' }
 }
@@ -894,7 +1050,9 @@ try {
     $Python = if ($SystemPythonRequested) { $SystemPython } else { Find-BootstrapPython $Uv }
     $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $Python
     $env:PATH = Add-BootstrapPythonPath $env:PATH ([IO.Path]::GetDirectoryName($Python))
-    if ($commandArgs.Count) {
+    if ($DescribeInstall) {
+        & $Python -I -S -B -X utf8 (Join-Path $PWD 'scripts\runtime_install.py') --describe-install
+    } elseif ($commandArgs.Count) {
         & $Python -I -S -B -X utf8 (Join-Path $PWD 'scripts\runtime_install.py') --root $Root --payload $PWD @installerArgs -- @commandArgs
     } else {
         & $Python -I -S -B -X utf8 (Join-Path $PWD 'scripts\runtime_install.py') --root $Root --payload $PWD @installerArgs

@@ -30,26 +30,28 @@ def _app(**state: Any) -> FastAPI:
     return app
 
 
-@pytest.mark.parametrize("ready", [True, False])
+@pytest.mark.parametrize("exit_code", [0, 1, 78])
 def test_application_start_uses_installed_callback_and_retains_failure(
-    monkeypatch: pytest.MonkeyPatch, ready: bool,
+    monkeypatch: pytest.MonkeyPatch, exit_code: int,
 ) -> None:
     calls = []
 
-    def start() -> bool:
+    def start_exit_code() -> int:
         calls.append("start")
-        return ready
+        return exit_code
 
     monkeypatch.setitem(
-        sys.modules, "agent_bridge.source_start", SimpleNamespace(start_installed_slot=start),
+        sys.modules,
+        "agent_bridge.source_start",
+        SimpleNamespace(start_installed_slot_exit_code=start_exit_code),
     )
     arguments = main.build_parser().parse_args(["__source-start"])
-    if ready:
+    if exit_code == 0:
         arguments.func(arguments)
     else:
         with pytest.raises(SystemExit) as error:
             arguments.func(arguments)
-        assert error.value.code == 1
+        assert error.value.code == exit_code
     assert calls == ["start"]
 
 
@@ -158,6 +160,8 @@ def test_installed_application_starts_its_slot_not_the_healthy_predecessor(
     monkeypatch.setattr(install_paths, "__file__", str(path.parent / "install_paths.py"))
     if not root_override:
         monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR")
+    elif sys.platform == "win32":
+        monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", "\\\\?\\" + str(root.resolve()))
     original = importlib.metadata.version
     monkeypatch.setattr(
         importlib.metadata, "version",
@@ -171,6 +175,10 @@ def test_installed_application_starts_its_slot_not_the_healthy_predecessor(
     assert len(state.launches) == 1 and state.releases == [3]
     assert state.launches[0][1]["contained_last_resort"] is False
     monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(root / "foreign"))
+    with pytest.raises(ServingReconcileError, match="installation root differs"):
+        callback.start_installed_slot()
+    assert len(state.launches) == 1
+    (root / "foreign").mkdir()
     with pytest.raises(ServingReconcileError, match="installation root differs"):
         callback.start_installed_slot()
     assert len(state.launches) == 1
@@ -190,6 +198,230 @@ def test_selected_but_unready_application_waits_without_duplicate_launch(
     monkeypatch.setattr(source_start.time, "sleep", lambda _: setattr(state, "ready", True))
     assert source_start.start_selected_source()
     assert state.launches == []
+
+
+def test_default_source_start_timeout_survives_cold_windows_venv_startup(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newly built venv taking >30s (e.g. 40s) succeeds under the default timeout."""
+    _, state, core, source_start = runtime
+    assert 90.0 <= source_start.DEFAULT_SOURCE_START_TIMEOUT_S < 180.0
+    now = [0.0]
+    state.ready = False
+
+    def slow_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        state.endpoint = Endpoint(
+            bind="127.0.0.1", port=int(argv[-1]), pid=21, generation=2,
+            version=GENERATION, process_start_time="21",
+        )
+        return SimpleNamespace(pid=21, poll=lambda: None)
+
+    def advance(_seconds: float) -> None:
+        now[0] += 10.0
+        if now[0] >= 40.0:
+            state.ready = True
+
+    core._launch_bridge_daemon = slow_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=advance,
+    ))
+    assert source_start.start_selected_source()
+    assert now[0] == 40.0
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "expected_timeout", "ready_at", "expected_ok"),
+    [
+        ("win32", 150.0, 105.0, True),
+        ("linux", 90.0, 105.0, False),
+    ],
+)
+def test_platform_source_start_default_timeout_bounds_windows_and_posix(
+    runtime: Runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform_name: str,
+    expected_timeout: float,
+    ready_at: float,
+    expected_ok: bool,
+) -> None:
+    """Windows source startup tolerates >90s cold starts inside the declared
+    360s start callback budget while POSIX keeps its 90s default."""
+    _, state, core, source_start = runtime
+    monkeypatch.setattr(source_start.sys, "platform", platform_name)
+    assert source_start.default_source_start_timeout() == expected_timeout
+    assert 90.0 <= source_start.default_source_start_timeout() < 180.0
+    now = [0.0]
+    state.ready = False
+
+    def slow_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        state.endpoint = Endpoint(
+            bind="127.0.0.1", port=int(argv[-1]), pid=25, generation=2,
+            version=GENERATION, process_start_time="25",
+        )
+        return SimpleNamespace(pid=25, poll=lambda: None)
+
+    def advance(_seconds: float) -> None:
+        now[0] += 15.0
+        if now[0] >= ready_at:
+            state.ready = True
+
+    core._launch_bridge_daemon = slow_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=advance,
+    ))
+    assert source_start.start_selected_source() is expected_ok
+    if expected_ok:
+        assert now[0] == ready_at
+    else:
+        err = capsys.readouterr().err
+        assert f"did not become ready within {expected_timeout:.1f}s" in err
+
+
+def test_pyproject_declares_start_callback_timeout_above_windows_source_start_wait() -> None:
+    """agent-bridge declares callback_timeout_seconds so install_timeout is not capped at 180s."""
+    import importlib
+
+    from agent_bridge import source_start
+
+    tomllib = importlib.import_module("tomllib")
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    metadata = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    application = metadata["tool"]["copilot-extensions"]["application"]
+    assert application["setup"] == []
+    assert application["start"] == ["__source-start"]
+    assert application["callback_timeout_seconds"] == {"start": 360}
+    start_budget = application["callback_timeout_seconds"]["start"]
+    assert start_budget > source_start._WINDOWS_SOURCE_START_TIMEOUT_S
+
+
+def test_source_start_fails_fast_when_spawned_child_exits_early(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, state, core, source_start = runtime
+    state.ready = False
+
+    def crashing_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        return SimpleNamespace(pid=22, poll=lambda: 1)
+
+    core._launch_bridge_daemon = crashing_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: 0.0,
+        sleep=lambda _: pytest.fail("must fail fast when child exits instead of sleeping"),
+    ))
+    assert not source_start.start_selected_source()
+    err = capsys.readouterr().err
+    assert "exited before becoming ready" in err
+    assert "pid=22" in err and "exit_code=1" in err
+
+    definite_exit: list[int] = []
+    assert not source_start.start_selected_source(definite_exit_holder=definite_exit)
+    assert definite_exit == [1]
+
+    # If the child published its route and then died between polls, do NOT signal 78.
+    state.endpoint = Endpoint(
+        bind="127.0.0.1", port=32122, pid=22, generation=2,
+        version=GENERATION, process_start_time="dead-pid",
+    )
+    published_then_exited: list[int] = []
+    assert not source_start.start_selected_source(definite_exit_holder=published_then_exited)
+    assert published_then_exited == []
+
+    # Corrupt active.json must also stay uncertain (no 78 rollback).
+    state.endpoint = None
+    (Path(core._INSTALL_DIR) / "active.json").write_text("{corrupt", encoding="utf-8")
+    corrupt_active: list[int] = []
+    assert not source_start.start_selected_source(definite_exit_holder=corrupt_active)
+    assert corrupt_active == []
+
+    monkeypatch.setattr(
+        source_start, "start_installed_slot",
+        lambda *, definite_exit_holder=None: (definite_exit_holder.append(70), False)[1]
+        if definite_exit_holder is not None else False,
+    )
+    assert source_start.start_installed_slot_exit_code() == source_start.STARTUP_ROLLED_BACK_EXIT_CODE
+    monkeypatch.setattr(source_start, "start_installed_slot", lambda *, definite_exit_holder=None: False)
+    assert source_start.start_installed_slot_exit_code() == 1
+
+
+def test_source_start_timeout_emits_diagnostic_on_stderr(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, state, core, source_start = runtime
+    state.ready = False
+    now = [0.0]
+
+    def hung_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        return SimpleNamespace(pid=23, poll=lambda: None)
+
+    def advance(_seconds: float) -> None:
+        now[0] += 1.0
+
+    core._launch_bridge_daemon = hung_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=advance,
+    ))
+    assert not source_start.start_selected_source(timeout=2.0)
+    err = capsys.readouterr().err
+    assert "did not become ready within 2.0s" in err
+    assert "pid=23" in err and "child_exit_code=None" in err
+
+
+def test_source_start_renews_ensure_lock_across_overlapping_start_past_30s(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping callers arriving past 30s cannot steal the ensure lock and launch a duplicate."""
+    import os
+    import time as real_time
+    from agent_bridge.service_process_cli import _acquire_ensure_lock, _release_ensure_lock
+
+    _, state, core, source_start = runtime
+    configuration = Path(core._INSTALL_DIR)
+    lock = configuration / "ensure.lock"
+    monkeypatch.setattr(main, "_ENSURE_LOCK", str(lock))
+    core._ENSURE_LOCK = str(lock)
+    core._acquire_ensure_lock = _acquire_ensure_lock
+    core._release_ensure_lock = _release_ensure_lock
+    now = [0.0]
+    state.ready = False
+    overlap_checked = [False]
+
+    def slow_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        state.endpoint = Endpoint(
+            bind="127.0.0.1", port=int(argv[-1]), pid=24, generation=2,
+            version=GENERATION, process_start_time="24",
+        )
+        return SimpleNamespace(pid=24, poll=lambda: None)
+
+    def advance(_seconds: float) -> None:
+        now[0] += 10.0
+        if now[0] == 20.0:
+            # Backdate mtime past _ENSURE_BACKOFF_S (30s) before the next renewal tick.
+            stale = real_time.time() - (main._ENSURE_BACKOFF_S + 5.0)
+            os.utime(lock, (stale, stale))
+        elif now[0] == 30.0:
+            # The tick at t=20s renewed the lock; an overlapping caller arriving past 30s
+            # must see a live lock and must not launch a second daemon.
+            assert _acquire_ensure_lock() is None
+            assert not source_start.start_selected_source(timeout=0)
+            assert len(state.launches) == 1
+            overlap_checked[0] = True
+        elif now[0] >= 40.0:
+            state.ready = True
+
+    core._launch_bridge_daemon = slow_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=advance,
+    ))
+    assert source_start.start_selected_source()
+    assert overlap_checked[0] is True
+    assert len(state.launches) == 1
+    assert not lock.exists()
 
 
 def test_displaced_or_forwarded_selection_cannot_start_local_application(runtime: Runtime) -> None:
@@ -496,6 +728,132 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
     assert published.is_set() and app.state.cold_recovery_ready
     assert not app.state.uvicorn_server.should_exit
     assert (routing.read_table(tmp_path) or {})["active"]["version"] == GENERATION
+
+
+@pytest.mark.asyncio
+async def test_complete_source_start_serializes_route_publication_with_publication_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rollback under the publication lease prevents a racing candidate from publishing."""
+    import os
+    from contextlib import contextmanager, nullcontext
+    from collections.abc import Iterator
+    from agent_bridge import runtime_version, source_start
+    from zdd import routing
+
+    monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
+    monkeypatch.setattr(runtime_version, "__version__", GENERATION)
+    monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "current-version").write_text(GENERATION, encoding="utf-8")
+    routing.publish_active(tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old")
+
+    lease_entered: list[Path] = []
+
+    @contextmanager
+    def rollback_wins_lease(root: Path) -> Iterator[None]:
+        lease_entered.append(root)
+        # Simulate installer rollback completing under the publication lease right
+        # before the standalone candidate acquires it to publish active.json.
+        (root / "current-version").write_text("old\n", encoding="utf-8")
+        yield
+
+    monkeypatch.setattr(source_start, "_publication_lease_for", rollback_wins_lease)
+    app = _app(
+        uvicorn_server=SimpleNamespace(started=True, should_exit=False),
+        ready=True, shutting_down=False, bound_port=32001,
+        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=False),
+        session_manager=SimpleNamespace(_generation_id="new"),
+    )
+    published = asyncio.Event()
+    await source_start.complete_source_start(app, published, None)
+    assert lease_entered == [tmp_path]
+    assert not published.is_set()
+    assert app.state.uvicorn_server.should_exit is True
+    assert (routing.read_table(tmp_path) or {})["active"]["version"] == "old"
+
+    # Direct non-source (+repair.*) publication path also checks selection under the lease.
+    with pytest.raises(ServingReconcileError):
+        source_start._publish_selected_route(
+            tmp_path, tmp_path, bind="127.0.0.1", port=32002, pid=202,
+            version="0.4.1+repair.deadbeef", require_selector=False,
+        )
+    assert (routing.read_table(tmp_path) or {})["active"]["version"] == "old"
+
+    # Ordinary installed slot spelling (0.4.1-dev3) matches physical slot dir even when
+    # distribution metadata reports PEP 440 normalized __version__ (0.4.1.dev3).
+    ordinary_slot = tmp_path / "versions" / "0.4.1-dev3" / ".venv"
+    ordinary_slot.mkdir(parents=True)
+    (tmp_path / "current-version").write_text("0.4.1-dev3\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(ordinary_slot))
+    monkeypatch.setattr(source_start, "_publication_lease_for", lambda _root: nullcontext())
+    published_ordinary, _ = source_start._publish_selected_route(
+        tmp_path, tmp_path, bind="127.0.0.1", port=32003, pid=203,
+        version="0.4.1.dev3", require_selector=False,
+    )
+    assert published_ordinary.port == 32003
+
+    # Canonical versioned_runtime.py returning slot_python() -> None falls back to LKG
+    # cleanly instead of raising AttributeError before fallback.
+    lkg_slot = tmp_path / "versions" / "0.4.1-dev3"
+    lkg_py = lkg_slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    lkg_py.parent.mkdir(parents=True, exist_ok=True)
+    lkg_py.write_bytes(b"")
+    runtime_dir = tmp_path / "scripts"
+    runtime_dir.mkdir(exist_ok=True)
+    (runtime_dir / "versioned_runtime.py").write_text(
+        "from pathlib import Path\n"
+        "def is_complete(root, name):\n"
+        "    return name in ('0.4.2-dev1', '0.4.1-dev3')\n"
+        "def slot_python(root, name):\n"
+        f"    return Path({str(lkg_py)!r}) if name == '0.4.1-dev3' else None\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "current-version").write_text("0.4.2-dev1\n", encoding="utf-8")
+    (tmp_path / "last-known-good").write_text("0.4.1-dev3\n", encoding="utf-8")
+    assert source_start._slot_is_usable(tmp_path, "0.4.2-dev1") is False
+    assert source_start._slot_is_usable(tmp_path, "0.4.1-dev3") is True
+    source_start._check_ordinary_selection(tmp_path, "0.4.1.dev3")
+
+    # Unreadable completion marker (OSError from is_complete) falls back to LKG cleanly.
+    (runtime_dir / "versioned_runtime.py").write_text(
+        "from pathlib import Path\n"
+        "def is_complete(root, name):\n"
+        "    if name == '0.4.2-rc1':\n"
+        "        raise PermissionError('unreadable marker')\n"
+        "    return name == '0.4.1-rc1'\n"
+        "def slot_python(root, name):\n"
+        f"    return Path({str(lkg_py)!r})\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "current-version").write_text("0.4.2-rc1\n", encoding="utf-8")
+    (tmp_path / "last-known-good").write_text("0.4.1-rc1\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "external"))
+    assert source_start._slot_is_usable(tmp_path, "0.4.2-rc1") is False
+    source_start._check_ordinary_selection(tmp_path, "0.4.1rc1")
+
+
+def test_source_start_keeps_uncertain_when_candidate_publishes_exits_and_is_reaped(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a candidate publishes, exits, and is reaped between polls, exit stays 1 (not 78)."""
+    from zdd import routing
+
+    root, state, core, source_start = runtime
+    cfg_dir = Path(core._INSTALL_DIR)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    routing.publish_active(cfg_dir, bind="127.0.0.1", port=32000, pid=101, version="old")
+
+    def launch_publish_exit_reap(argv: list[str], **_options: Any) -> SimpleNamespace:
+        # Simulate candidate publishing active.json, exiting, and being reaped (table cleared).
+        routing.publish_active(cfg_dir, bind="127.0.0.1", port=int(argv[-1]), pid=202, version=GENERATION)
+        (cfg_dir / "active.json").unlink()
+        return SimpleNamespace(pid=202, poll=lambda: 1)
+
+    core._launch_bridge_daemon = launch_publish_exit_reap
+    definite_exit: list[int] = []
+    assert source_start.start_selected_source(timeout=5.0, definite_exit_holder=definite_exit) is False
+    assert definite_exit == []
 
 
 def test_settled_native_call_finishes_when_asyncio_run_cancels_pending_tasks() -> None:

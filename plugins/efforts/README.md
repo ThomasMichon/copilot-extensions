@@ -35,8 +35,8 @@ fallback, and cross-platform policy producers:
 | Skill | Role |
 |-------|------|
 | [**planning-efforts**](skills/planning-efforts/SKILL.md) | The workflow: start, plan, resume, and archive efforts. Governs the canonical effort pattern (folder layout, README schema, lifecycle, journal, the participants seam) and optionally binds a managed worktree to its declared active effort slice. Ships the reference guide and the effort README template as skill assets. |
-| [**efforts-setup**](skills/efforts-setup/SKILL.md) | Adoption: how a repo takes on the efforts system — create the `efforts/` tree and write a short repo **addendum** that specializes the bindings. |
-| [**driving-backlog-burndown**](skills/driving-backlog-burndown/SKILL.md) | Execution: charter a scoped backlog recovery, maintain the item/owner ledger, supervise original owners through verified outcomes, and preserve state across native rollover or explicit transfer. Ships charter, dashboard, checkpoint and handoff templates; no scheduler or runtime is started. |
+| [**efforts-setup**](runbooks/efforts-setup/RUNBOOK.md) | Adoption: how a repo takes on the efforts system — create the `efforts/` tree and write a short repo **addendum** that specializes the bindings. |
+| [**driving-backlog-burndown**](runbooks/driving-backlog-burndown/RUNBOOK.md) | Execution: charter a scoped backlog recovery, maintain the item/owner ledger, supervise original owners through verified outcomes, and preserve state across native rollover or explicit transfer. Ships charter, dashboard, checkpoint and handoff templates; no scheduler or runtime is started. |
 | [**driving-effort-agendas**](skills/driving-effort-agendas/SKILL.md) | Opt-in execution aide: accepted tail queues, scoped subqueues, saved continuations and explicit context-qualified source CLI. Retains the transactional store and strict legacy count policy; installed copies must support the selected contract. No hook or service is required. |
 
 The optional agenda helper is invoked directly from the skill's payload path
@@ -108,10 +108,9 @@ An adopting repository commits
 ```
 
 That file, not directory presence or a repository name, declares support and
-required use. The canonical hook-less completion fallback is
-`instructions/completion-gate.instructions.md`, declared by
-`instruction-projections.json`; `efforts-setup` routes adopters through the
-projection manager rather than duplicating that policy in repository prose.
+required use. The canonical hook-less completion fallback is the always-applied
+plugin rule `rules/completion-gate.mdc`, loaded with the plugin; `efforts-setup`
+confirms it is loaded rather than duplicating that policy in repository prose.
 
 For cross-repository placement, the same strict validator exposes a read-only
 target capability probe. Resolve an authoritative local checkout or worktree
@@ -139,7 +138,7 @@ not yet registered in `plugin.json`: Copilot CLI issue
 [#1234](https://github.com/ThomasMichon/copilot-extensions/issues/1234) currently
 discards all but one enabled plugin's valid `sessionStart` `additionalContext`
 result. Registering another producer before deterministic aggregation is fixed
-could displace a sibling's command catalog. The static fallback is therefore the
+could displace a sibling's command catalog. The static rule is therefore the
 primary ambient path until #1234 closes; the producer is staged for immediate
 registration afterward.
 
@@ -215,13 +214,13 @@ the normal Copilot CLI plugin configuration/marketplace flow for your harness;
 because this is payload-only, that makes the skills and policy assets available.
 
 Then run the **efforts-setup** skill in a repo to create the exact adoption
-config, effort tree/addendum, and static completion-gate projection.
+config and effort tree/addendum, and to confirm the completion-gate rule loads.
 
 ## See also
 
 - `skills/planning-efforts/references/efforts.md` — the full reference guide
 - `skills/planning-efforts/assets/TEMPLATE.md` — the effort README template
 - `skills/planning-efforts/scripts/effort_digest.py` — read-only effort digest for targeted readback (outline, open items, latest journal, `--since` changes)
-- [Backlog burndown](skills/driving-backlog-burndown/SKILL.md) — the charter-driven recovery loop and reusable state/continuity templates
+- [Backlog burndown](runbooks/driving-backlog-burndown/RUNBOOK.md) — the charter-driven recovery loop and reusable state/continuity templates
 - [docs/install-contract.md](../../docs/install-contract.md) — plugin/runtime
   contract (efforts has no runtime; payload-only)

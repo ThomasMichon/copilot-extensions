@@ -5,30 +5,29 @@ from __future__ import annotations
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 import argparse
+import errno
 import os
 import sys
 from collections.abc import Callable
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from .sessions_pane_args import sweep_registered_mux_pane_args as sweep_mux_pane_args
+from .sessions_pane_args import PeriodicPaneArgsSweeper, sweep_registered_mux_pane_args as sweep_mux_pane_args
 from .status_monitor_idle import (
     _TRACKING_WRITE_SHUTDOWN_GRACE_S as _TRACKING_WRITE_SHUTDOWN_GRACE_S,
     _wait_for_tracking_write_idle as _wait_for_tracking_write_idle,
 )
-from .status_monitor_presentation import PresentationProgress, run_monitor_sweep
-from .status_monitor_roster_demand import scheduled_roster_projects
-from .status_monitor_content import refresh_monitor_content
+from .status_monitor_presentation import PresentationProgress, passive_presentation_snapshot, run_monitor_sweep
+from .status_monitor_roster_demand import RosterPublishCadence, scheduled_roster_projects
+from .status_monitor_startup import PREPARED_PORT_BUSY_EXIT
+from .status_monitor_content import monitor_content_refresher
 from .status_monitor_wake import _kind_wakes_sweep, _wake_interruptible_wait
+from .checkout_hydration_resident import DehydrationMaintenance
+from .resident_hook_admission import ROSTER_MUTATIONS, acquire_policy_lock, try_stateless_native_pre, unadmitted_reply
 
 if TYPE_CHECKING:
     from single_instance_lease import SingleInstance
     from . import config_cache as cfg
-
-    _MonitorEntry = Callable[[argparse.Namespace], int]
-    daemon_entrypoint = cast(
-        Callable[..., Callable[[_MonitorEntry], _MonitorEntry]], daemon_entrypoint,
-    )
 else:
     from . import config as cfg
 
@@ -83,7 +82,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     from . import runtime_monitor_preparation as preparation
     from .runtime_monitor_identity import publish_lock
     from . import repository_map, tracking_write
-    from . import handoff_prompt_receipt_control as receipt_control
     from .owner_observation_transport import (
         HISTORY_ACTION as OBSERVATION_HISTORY_ACTION,
         READ_ACTION as OBSERVATION_READ_ACTION,
@@ -93,7 +91,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     from .status_monitor_retirement import drain_observations, prune_retired_surfaces, surface_busy
     from .worktrees_runtime import READ_ACTION, WorktreesRuntime
     from .worktrees_projection_index import ProjectionError, ProjectionUnavailable
-    from .worktrees_producer import publish_active_project
+    from .worktrees_producer import publish_active_project, recheck_publication
     from .allocation_link_runtime import AllocationLinkRuntime
     from .hook_ipc import HookIpcServer, HookUnavailable
 
@@ -119,7 +117,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     status_segment_cache_type = core._StatusSegmentCache
     resident_hook_policy_type = core._ResidentHookPolicy
     resident_lifecycle_runway = core._RESIDENT_LIFECYCLE_RUNWAY_S
-    status_monitor_governance_deferred = core._StatusMonitorGovernanceDeferred
+    status_monitor_governance_deferred = loop_governance.StatusMonitorGovernanceDeferred
     claim_resident_lifecycle = core._claim_resident_lifecycle
     resident_hook_lock_timeout = core._resident_hook_lock_timeout
     resident_hook_should_yield = core._resident_hook_should_yield
@@ -223,12 +221,10 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             "_register_session_for_monitor", status_monitor_runtime._register_session_for_monitor
         )(sess, path)
 
-    reconciler = session_catalog.ResidentSessionReconciler(
-        register_monitor_session=_register_unmanaged_monitor_session
-    )
-    pane_reconciler = pane_reaper.ResidentPaneReconciler(
-        activate_project=activate_project_for_path
-    )
+    reconciler = session_catalog.ResidentSessionReconciler(register_monitor_session=_register_unmanaged_monitor_session)
+    pane_reconciler = pane_reaper.ResidentPaneReconciler(activate_project=activate_project_for_path)
+    from . import psmux_hibernate_restore
+    resume_restorer = psmux_hibernate_restore.create_monitor_restorer(mux)
     try:
         cache_ttl = float(os.environ.get("AGENT_WORKTREES_STATUS_CACHE_SECONDS", "60"))
     except ValueError:
@@ -237,24 +233,23 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     config_cache_sessions: dict[str, cfg.ConfigCacheSession] = {}
 
     def _config_cache_for_project(project: str) -> cfg.ConfigCacheSession:
-        session = config_cache_sessions.get(project)
-        if session is None:
-            session = cfg.ConfigCacheSession(ttl=config_cache_ttl)
-            config_cache_sessions[project] = session
-        return session
+        if project not in config_cache_sessions:
+            config_cache_sessions[project] = cfg.ConfigCacheSession(ttl=config_cache_ttl)
+        return config_cache_sessions[project]
 
     segment_cache = status_segment_cache_type(cache_ttl)
     presentation_progress = PresentationProgress(interval) if mux == "psmux" else None
     wake_event = threading.Event()
+    roster_cadence = RosterPublishCadence(background_interval=max(300.0, 10.0 * interval), full_backstop_interval=max(1800.0, 60.0 * interval))
     installation_context = registry_paths.installation_context()
-    repositories_runtime = repository_map.RepositoryMapRuntime(
-        status_monitor_runtime._aw_runtime_home()
-    )
+    repositories_runtime = repository_map.RepositoryMapRuntime(status_monitor_runtime._aw_runtime_home())
     worktrees_runtime = WorktreesRuntime.for_monitor(wake_event, handover.read_admitted, installation_context, interval=interval)
     resident_push.bind(wake_event, segment_cache, changed=worktrees_runtime.note_changed)
     published: dict[tuple[str, str], str] = {}
     incarnations: dict[str, str] = {}
     session_projects: dict[str, str] = {}
+    fast_project_resolver = resident_push.CachedProjectResolver(session_projects, segment_cache)
+    worktrees_runtime.set_project_resolver(fast_project_resolver, config_cache_for_project=_config_cache_for_project)
     state_lock = threading.RLock()
     lifecycle_priority = threading.Event()
     lifecycle_count_lock = threading.Lock()
@@ -263,21 +258,18 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     governance = loop_governance.LoopGovernance()
 
     def _allocation_owner_elected() -> bool:
-        core._status_monitor_recheck(governance, "pre-mutation:allocation-link")
+        loop_governance.recheck_status_monitor(governance, "pre-mutation:allocation-link")
         return status_monitor_cutover.active_generation_for_pid(os.getpid()) is not None
 
     allocation_linker = AllocationLinkRuntime(
         elected=_allocation_owner_elected, context_lock=state_lock, wake=wake_event,
     )
+    dehydration = DehydrationMaintenance(admitting=False)
+    pane_args_sweeper = PeriodicPaneArgsSweeper()
     hook_client = load_hook_client_module()
     hook_policy = resident_hook_policy_type(hook_client)
     if hook_policy.ready():
         hook_policy.plugin_related_anchors()
-    receipts = receipt_control.for_runtime(
-        status_monitor_runtime._aw_runtime_home(), cast(str, PROCESS_GENERATION),
-        lambda: published_lock and not admission_closed and not shutdown_requested.is_set(),
-        port=lambda: control_server.port,
-    )
 
     def _classify_compute(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -295,11 +287,11 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
 
     def _decide(kind: str, payload: dict[str, Any], deadline: float) -> dict[str, Any] | None:
         if kind in {"preToolUse", "postToolUse", "nativeToolMutation", "nativeToolBatchMutation", "shellToolMutation", "mixedToolBatchMutation", "sessionStart", "sessionEnd"} and not getattr(hook_client, "_managed_session_admitted", lambda _: False)(payload):
-            return None if kind in {"nativeToolMutation", "nativeToolBatchMutation", "shellToolMutation", "mixedToolBatchMutation"} else {}
+            return None if kind in {"nativeToolMutation", "nativeToolBatchMutation", "shellToolMutation", "mixedToolBatchMutation"} else unadmitted_reply(kind, payload)
         if admission_closed and core.git_ops._windows_observation():
             if kind == "snapshot":
                 return {"segment": segment_cache.pending_segment_for_path(core._hook_payload_cwd(payload))}
-            raise HookUnavailable
+            raise HookUnavailable("admission-closed")
         if kind == "snapshot" and core.git_ops._windows_observation():
             cached = segment_cache.get_cached(core._hook_payload_cwd(payload))
             if cached is not None:
@@ -316,32 +308,33 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     return {}
                 lifecycle_count += 1
                 lifecycle_priority.set()
-        remaining = deadline - time.time()
-        lock_timeout = resident_hook_lock_timeout(kind, remaining)
         try:
-            if (
-                remaining <= 0
-                or resident_hook_should_yield(kind, lifecycle_priority)
-                or not state_lock.acquire(timeout=lock_timeout)
-            ):
-                raise HookUnavailable
+            handled, stateless = try_stateless_native_pre(
+                kind, payload, deadline, lifecycle_priority, should_yield=resident_hook_should_yield,
+                recheck=lambda: loop_governance.recheck_status_monitor(governance, "pre-mutation:hook-response"),
+                decide=lambda: core._resident_hook_decision(
+                    kind, payload, segment_cache=segment_cache, policy=hook_policy, deadline=deadline,
+                ),
+            )
+            if handled:
+                return stateless
+            acquire_policy_lock(
+                kind, deadline, state_lock, lifecycle_priority, resident_lifecycle_runway,
+                timeout=resident_hook_lock_timeout, should_yield=resident_hook_should_yield,
+            )
             try:
-                if is_lifecycle and deadline - time.time() < resident_lifecycle_runway:
-                    raise HookUnavailable
-                core._status_monitor_recheck(governance, "pre-mutation:hook-response")
+                loop_governance.recheck_status_monitor(governance, "pre-mutation:hook-response")
+                targets = hook_policy.native_batch_targets(payload, include_shell=kind == "mixedToolBatchMutation") if kind in {"nativeToolBatchMutation", "mixedToolBatchMutation"} else hook_policy.mutation_targets(payload) if kind in {"postToolUse", "nativeToolMutation", "shellToolMutation"} else None
+                if kind in ROSTER_MUTATIONS and targets != []:
+                    worktrees_runtime.invalidate_targets(targets, fallback_cwd=core._hook_payload_cwd(payload))
+                elif kind == "handoffWake":
+                    worktrees_runtime.note_handoff_wake(payload.get("worktree_id"), worktree_path=payload.get("worktree_path"))
                 result = core._resident_hook_decision(
-                    kind,
-                    payload,
-                    segment_cache=segment_cache,
-                    policy=hook_policy,
-                    deadline=deadline,
-                    provisioning_start_event=provisioning_start_event,
+                    kind, payload, segment_cache=segment_cache, policy=hook_policy,
+                    deadline=deadline, provisioning_start_event=provisioning_start_event,
                 )
                 lifecycle_completed = True
-                targets = hook_policy.native_batch_targets(payload, include_shell=kind == "mixedToolBatchMutation") if kind in {"nativeToolBatchMutation", "mixedToolBatchMutation"} else hook_policy.mutation_targets(payload) if kind in {"postToolUse", "nativeToolMutation", "shellToolMutation"} else None
                 if _kind_wakes_sweep(kind, targets):
-                    # Mutations and explicit wake kinds bypass the backstop.
-                    # Read-only calls do not wake recomputation.
                     wake_event.set()
                 return cast(dict[str, Any] | None, result)
             finally:
@@ -350,21 +343,16 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     provisioning_start_event.set()
         except status_monitor_governance_deferred as exc:
             print(
-                "resident hook refused "
-                f"{kind} at {exc.result.get('checkpoint')}: "
+                f"resident hook refused {kind} at {exc.result.get('checkpoint')}: "
                 f"{exc.result.get('reason')} ({exc.result.get('status')})",
                 file=sys.stderr,
             )
-            raise HookUnavailable from exc
+            raise HookUnavailable("governance-deferred") from exc
         finally:
             if is_lifecycle:
                 with lifecycle_count_lock:
                     lifecycle_count -= 1
-                    release_resident_lifecycle(
-                        lifecycle_key,
-                        lifecycle_claims,
-                        completed=lifecycle_completed,
-                    )
+                    release_resident_lifecycle(lifecycle_key, lifecycle_claims, completed=lifecycle_completed)
                     if lifecycle_count == 0:
                         lifecycle_priority.clear()
 
@@ -391,6 +379,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             return False
         repositories_runtime.activate()
         allocation_linker.activate()
+        dehydration.activate()
         if hook_server is None and hook_policy.ready():
             try:
                 hook_server = HookIpcServer(
@@ -400,6 +389,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     ),
                     read_demand_lock=state_lock,
                     native_mutation_decide=_decide,
+                    native_mutation_admitted=getattr(hook_client, "_managed_session_admitted", lambda _: False),
                     worktree_changed=resident_push.notify,
                 )
                 hook_server.start()
@@ -457,15 +447,13 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
         published_lock = False
         if core.git_ops._windows_observation():
             segment_cache.close_observation_admission()
-        receipts.close_admission()
         worktrees_runtime.close_admission("draining")
         repositories_runtime.close_admission("draining")
         allocation_linker.close_admission()
+        dehydration.close_admission()
         _close_request_surface_admission()
-        # Stop admitting new managed-mux push observations too (a genuine
-        # "new source" admission vector, distinct from worktree_status_runtime's
-        # stateless per-worktree reads, which stay open -- see close_admission's
-        # own docstring).
+        # Managed-mux pushes are a new-source admission vector; stateless
+        # per-worktree status reads stay open (see close_admission's docstring).
         managed_mux_runtime.close_admission()
 
     worktree_status_runtime = worktree_status_daemon.InProcessRuntime()
@@ -482,34 +470,18 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     )
 
     def _lock_extra() -> dict[str, Any]:
-        extra: dict[str, Any] = {
-            "prefix": my_prefix, "mux": bool(mux_bin),
-            "runtime_generation": PROCESS_GENERATION,
-            "version": PROCESS_VERSION,
-            "runtime_slot": os.path.basename(my_slot),
-        }
-        if isinstance(installation_context, dict):
-            extra.update(
-                {
-                    "marketplaceId": str(installation_context.get("marketplaceId") or ""),
-                    "installReceipt": str(installation_context.get("installReceipt") or ""),
-                    "pluginRoot": str(installation_context.get("pluginRoot") or ""),
-                }
-            )
-        if hook_server is not None and published_lock:
-            extra.update(hook_server.rendezvous())
-        if classify_server is not None and published_lock:
-            extra.update(classify_daemon.rendezvous_fields(classify_server))
-        if tracking_write_server is not None and published_lock:
-            extra.update(tracking_write.rendezvous_fields(tracking_write_server), checkout_relocation_writer_generation=1)
-        if published_lock:
-            extra.update(
-                hook_facts_version=2,
-                hook_facts_generation=worktrees_runtime.hook_facts.generation,
-            )
-            extra.update(worktree_status_runtime.lock_extra())
-            extra.update(managed_mux_runtime.lock_extra())
-        return extra
+        from .status_monitor_publication import lock_extra
+
+        return lock_extra(
+            prefix=my_prefix, mux=mux_bin, generation=PROCESS_GENERATION,
+            version=PROCESS_VERSION, slot=my_slot, installation_context=installation_context,
+            hook_server=hook_server, classify_server=classify_server,
+            tracking_write_server=tracking_write_server, published=published_lock,
+            worktrees_runtime=worktrees_runtime, worktree_status_runtime=worktree_status_runtime,
+            managed_mux_runtime=managed_mux_runtime, configuration_ready=configuration_ready,
+            control_port=control_server.port, classify_fields=classify_daemon.rendezvous_fields,
+            tracking_fields=tracking_write.rendezvous_fields,
+        )
 
     def _publish_lock(*, routing_held: bool = False) -> bool:
         nonlocal discovery_published
@@ -546,6 +518,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             reasons.append("tracking-write")
         if allocation_linker.active_count():
             reasons.append("allocation-link")
+        reasons.extend(["dehydration"] if dehydration.busy() else [])
         if worktrees_runtime.feed.active_count():
             reasons.append("worktrees-feed")
         reasons.extend(worktrees_runtime.agenda_busy(control_server))
@@ -554,10 +527,10 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             reasons.append("worktrees-read")
         if control_server.current_read_count(repository_map.READ_ACTION):
             reasons.append("repos-map-read")
+        if control_server.current_read_count("configuration-owner-read"):
+            reasons.append("configuration-owner-read")
         if repositories_runtime.health()["repositories"]["refreshing"]:
             reasons.append("repos-map-producer")
-        if receipts.active_count():
-            reasons.append("prompt-receipt")
         reasons.extend(segment_cache.custody_busy_reasons(worktree_status_runtime))
         return reasons
 
@@ -569,21 +542,31 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             writers=([tracking_write_server] if tracking_write_server is not None else []) + retired_tracking_write_servers,
             tracking_write=tracking_write, allocation_linker=allocation_linker,
             worktrees_runtime=worktrees_runtime, control_server=control_server,
-            repositories_runtime=repositories_runtime, receipts=receipts, lifecycle_count=lifecycle_count,
+            repositories_runtime=repositories_runtime, lifecycle_count=lifecycle_count,
             segment_cache=segment_cache, worktree_status_runtime=worktree_status_runtime,
         )
 
-    control_server = status_monitor_cutover.ControlServer(
-        lambda action, payload: _handle_control(action, payload),
-        port=getattr(args, "control_port", None),
-        stream_handle=worktrees_runtime.stream,
-    )
+    from . import configuration_resident, status_monitor_recovery_contract as guarded_recovery
+
+    configuration_ready = configuration_resident.prepare()
+    try:
+        control_server = status_monitor_cutover.ControlServer(
+            lambda action, payload: _handle_control(action, payload),
+            port=getattr(args, "control_port", None),
+            stream_handle=worktrees_runtime.stream,
+        )
+    except OSError as error:
+        if (
+            sys.platform == "linux" and passive_mode and os.environ.get(preparation.ENV)
+            and error.errno == errno.EADDRINUSE
+        ):
+            print(f"Status monitor successor could not bind: {error}", file=sys.stderr, flush=True)
+            return PREPARED_PORT_BUSY_EXIT
+        raise
     empty_strikes = 0
     idle_guard = None
     max_empty_strikes = 3
     exit_reason = "loop-error"
-
-    from . import status_monitor_recovery_contract as guarded_recovery
 
     def _handle_control(action: str, payload: dict[str, Any], *, routing_held: bool = False) -> dict[str, Any]:
         nonlocal admission_closed, published_lock, exit_reason
@@ -596,7 +579,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 return _handle_control("shutdown", {})
         if action == "health":
             health = guarded_recovery.monitor_health(
-                worktrees_runtime, receipts, repositories_runtime, allocations=allocation_linker,
+                worktrees_runtime, repositories_runtime, allocations=allocation_linker,
                 shutdown=shutdown_requested.is_set(), draining=admission_closed,
                 published=published_lock and discovery_published,
             )
@@ -604,28 +587,38 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             health["drain"] = _drain_observations()
             health["capabilities"].append(preparation.CAPABILITY)
             health["capabilities"].append(HANDOFF_CAPABILITY)
+            health["configurationOwner"] = {"status": "ready" if configuration_ready else "unavailable"}
+            if configuration_ready:
+                health["capabilities"].append("configuration-owner-read/v1")
             return health
+        if action == "configuration-owner-read":
+            from .configuration_resident import read_configuration
+
+            if not configuration_ready or admission_closed or shutdown_requested.is_set() or not handover.read_admitted():
+                return {"contract_version": 1, "status": "unavailable"}
+            result = read_configuration(payload, runtime_home=status_monitor_runtime._aw_runtime_home())
+            if admission_closed or shutdown_requested.is_set() or not handover.read_admitted():
+                return {"contract_version": 1, "status": "unavailable"}
+            return result
         if action == HANDOFF_ACTION:
             with state_lock:
-                return cast(dict[str, Any], handover.accept(status_monitor_cutover.routing_dir(), os.getpid(), payload))
-        if action == receipt_control.ACTION:
-            return cast(dict[str, Any], receipts.handle(payload))
-        if action in {"agenda-read", "agenda-publish"}:
-            return cast(dict[str, Any], worktrees_runtime.agenda_handle(action, payload))
+                return handover.accept(status_monitor_cutover.routing_dir(), os.getpid(), payload)
+        if action in {"agenda-read", "agenda-publish", "fleet-mirror-read", "fleet-mirror-apply", "terminal-control"}:
+            return worktrees_runtime.agenda_handle(action, payload)
         if action in {OBSERVATION_READ_ACTION, OBSERVATION_HISTORY_ACTION}:
             if not handover.read_admitted():
                 worktrees_runtime.close_admission("superseded")
-            return cast(dict[str, Any], (
+            return (
                 worktrees_runtime.observation_history(payload)
                 if action == OBSERVATION_HISTORY_ACTION
                 else worktrees_runtime.observation_read(payload)
-            ))
+            )
         if action == "picker-bootstrap":
-            return cast(dict[str, Any], worktrees_runtime.picker_bootstrap(payload))
+            return worktrees_runtime.picker_bootstrap(payload)
         if action == READ_ACTION:
             if not handover.read_admitted():
                 worktrees_runtime.close_admission("superseded")
-            return cast(dict[str, Any], worktrees_runtime.handle(payload))
+            return worktrees_runtime.handle(payload)
         if action == repository_map.READ_ACTION:
             if not handover.read_admitted():
                 repositories_runtime.close_admission("superseded")
@@ -654,7 +647,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         trace.emit("promotion-refused", "fail")
                         wake_event.set()
                         return {"adopted": False, "error": "current-roster authority unavailable"}
-                    receipts.open_admission()
                     if core.git_ops._windows_observation():
                         segment_cache.open_observation_admission()
                     with trace.stage("publish-lock"):
@@ -669,7 +661,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 ready=lambda: guarded_recovery.serving_ready(_handle_control("health", {})),
             )
             trace.emit("complete", "ok")
-            wake_event.set()
+            roster_cadence.reset(); wake_event.set()
             return {"adopted": True}
         if action == "shutdown":
             with state_lock:
@@ -709,7 +701,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         trace.emit("undrain-refused", "fail")
                         wake_event.set()
                         return {"draining": True, "error": "current-roster authority unavailable"}
-                    receipts.open_admission()
                     if core.git_ops._windows_observation():
                         segment_cache.open_observation_admission()
                     with trace.stage("publish-lock"):
@@ -718,7 +709,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                             return {"draining": True, "error": "monitor discovery publication refused"}
                     exit_reason = "loop-error"
             trace.emit("complete", "ok")
-            wake_event.set()
+            roster_cadence.reset(); wake_event.set()
             return {"draining": False}
         if action != "drain":
             return {"ok": False, "error": f"unsupported action {action!r}"}
@@ -739,8 +730,9 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
 
     from . import guarded_anchors
 
-    guarded_anchors.prepare_resident()
     control_server.start()
+    # Slow fail-open guard preparation must not delay the update health gate.
+    guard_prep = guarded_anchors.start_resident_preparation()
     if not passive_mode:
         status_monitor_cutover.publish_route(control_server.port, pid=os.getpid(), version=None)
     published_lock = _start_request_surfaces()
@@ -763,12 +755,15 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             and exit_trace.check("repositories", not repositories_runtime.has_active_demand())
             and exit_trace.check("in-flight", not _drain_busy_reasons())
             and exit_trace.check("allocation", not allocation_linker.has_demand())
+            and exit_trace.check("dehydration", not dehydration.has_demand())
+            and exit_trace.check("psmux-restore", resume_restorer is None or not resume_restorer.has_demand)
             and exit_trace.check("retirement", not retirements.pending)
+            and exit_trace.check("guard-preparation", not guard_prep.is_alive())
             # A completed handler publishes demand before its busy count drops.
             and exit_trace.check("recent-tool-hook", hook_server is None or not hook_server.has_recent_hook_demand())
         )
-
     try:
+        from . import failure_telemetry; failure_telemetry.init_daemon_writer()
         repositories_runtime.start(interval)
         while True:
             complete_publication(
@@ -806,6 +801,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     if not any(segment_cache.observation_counts()):
                         exit_reason = "superseded-runtime"
                         break
+                elif not handover.promotion_requested and handover.passive_superseded_ready(handover.generation is None and runtime_superseded(), self_retire_confirmations):
+                    exit_reason = "superseded-passive"; break
             if shutdown_requested.is_set():
                 if shutdown_requested_since is None:
                     shutdown_requested_since = time.monotonic()
@@ -830,7 +827,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 _lease = handover.release_cold_lease(
                     _lease, status_monitor_cutover.routing_dir(), os.getpid(),
                 )
-                if superseded and not _drain_busy_reasons():
+                if handover.retirement_drain_satisfied(superseded=superseded, reasons=_drain_busy_reasons(), observation_busy=segment_cache.observation_busy(worktree_status_runtime), max_grace_s=_SELF_RETIRE_MAX_GRACE_S):
                     self_retire_confirms += 1
                     if self_retire_confirms >= self_retire_confirmations:
                         if exit_reason != "idle-no-demand":
@@ -846,18 +843,24 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 _wake_interruptible_wait(wake_event, interval)
                 continue
             try:
-                core._status_monitor_recheck(governance, "iteration-boundary")
-                core._status_monitor_recheck(governance, "pre-mutation:lock-renewal")
-                _publish_lock()
+                loop_governance.recheck_status_monitor(governance, "iteration-boundary")
+                from . import status_monitor_log_rotation
 
-                sweep_mux_pane_args()
+                status_monitor_log_rotation.rotate_live_log(
+                    status_monitor_cutover.monitor_log_path(status_monitor_runtime._daemon_cwd()),
+                )
+                loop_governance.recheck_status_monitor(governance, "pre-mutation:lock-renewal")
+                _publish_lock()
+                pane_args_sweeper.maybe_sweep(sweep_mux_pane_args)
+                fast_project_resolver.refresh()
                 with state_lock:
                     allocation_linker.discover()
                 allocation_linker.tick()
+                dehydration.tick()
                 external_projects = scheduled_roster_projects(
                     monitor_roots.live_picker_projects(), core.list_cache.recent_demand_projects(),
                     worktrees_runtime.demand_projects(), managed_mux_runtime.cache,
-                )
+                ) | worktrees_runtime.active_claimed_projects()
                 registered_content: dict[str, str | None] = {}
                 served = run_monitor_sweep(
                     core._monitor_sweep,
@@ -867,58 +870,54 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     ctx_done,
                     progress=presentation_progress,
                     content_paths=registered_content,
-                    state_snapshot=lambda project: worktrees_runtime.handle({
-                        "contract_version": 1, "project": project, "passive": True,
-                    }),
+                    refresh_content=monitor_content_refresher(
+                        registered_content, segment_cache, loop_governance.recheck_status_monitor,
+                        status_monitor_governance_deferred, project_lock=state_lock,
+                        lifecycle_priority=lifecycle_priority, governance=governance,
+                        config_cache_for_project=_config_cache_for_project,
+                    ),
+                    state_snapshot=lambda project: passive_presentation_snapshot(worktrees_runtime, project),
                     interval=interval,
-                    picker_projects=external_projects | worktrees_runtime.take_changed_projects(
-                        resident_push.project_resolver(session_projects, segment_cache)),
-                    catalog_observer=reconciler.observe_mux,
+                    picker_projects=roster_cadence.select_projects(
+                        external_projects,
+                        worktrees_runtime.take_changed_projects(fast_project_resolver, deferred=roster_cadence.deferred_projects()),
+                        worktrees_runtime.pending_refresh_ids(),
+                        interval=interval,
+                    ),
+                    catalog_observer=psmux_hibernate_restore.monitor_catalog_observer(
+                        reconciler.observe_mux, resume_restorer, managed_mux_cache=managed_mux_runtime.cache,
+                        session_projects=session_projects, project_resolver=fast_project_resolver,
+                    ),
                     pane_observer=pane_reconciler.observe,
-                    segment_cache=segment_cache,
-                    published=published,
-                    incarnations=incarnations,
-                    session_projects=session_projects,
-                    project_lock=state_lock,
-                    lifecycle_priority=lifecycle_priority,
-                    governance=governance,
+                    segment_cache=segment_cache, published=published, incarnations=incarnations,
+                    session_projects=session_projects, project_lock=state_lock,
+                    lifecycle_priority=lifecycle_priority, governance=governance,
                     managed_mux_cache=managed_mux_runtime.cache,
                     config_cache_for_project=_config_cache_for_project,
-                    roster_publisher=lambda: publish_active_project(
+                    roster_publisher=lambda: roster_cadence.publish_active(lambda: publish_active_project(
                         worktrees_runtime, observe_records=allocation_linker.observe,
-                        managed_mux_cache=managed_mux_runtime.cache,
-                        on_progress=presentation_progress,
-                        content_cache=segment_cache,
-                        content_admitted=lambda: not lifecycle_priority.is_set(),
-                        content_recheck=lambda: core._status_monitor_recheck(
-                            governance, "pre-mutation:render-status",
-                        ),
+                        managed_mux_cache=managed_mux_runtime.cache, on_progress=presentation_progress,
+                        content_cache=segment_cache, content_admitted=lambda: not lifecycle_priority.is_set(),
+                        content_recheck=lambda: loop_governance.recheck_status_monitor(governance, "pre-mutation:render-status"),
+                        publication_lock=state_lock,
+                        publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
+                        allow_incremental=roster_cadence.incremental_allowed(core.cfg.project_name()), sweep_mode=roster_cadence.sweep_mode(core.cfg.project_name()),
                         **({"cleanup_owner": segment_cache} if core.git_ops._windows_observation() else {}),
-                    ),
+                    ), was_incremental=worktrees_runtime.last_publish_was_incremental),
                     roster_failure=worktrees_runtime.producer_failed,
                 )
-                refresh_monitor_content(
-                    registered_content, segment_cache, project_lock=state_lock,
-                    lifecycle_priority=lifecycle_priority, governance=governance,
-                    recheck=core._status_monitor_recheck, governance_deferred=status_monitor_governance_deferred,
-                    config_cache_for_project=_config_cache_for_project,
-                )
+                fast_project_resolver.refresh_sessions()
                 wait_for_lifecycle_priority(lifecycle_priority)
                 with state_lock:
-                    try:
-                        core._status_monitor_recheck(governance, "pre-mutation:reconcile-sessions")
-                        reconciler.step()
-                    except status_monitor_governance_deferred:
-                        raise
-                    except Exception:
-                        pass
-                    try:
-                        core._status_monitor_recheck(governance, "pre-mutation:reap-panes")
-                        pane_reconciler.step(mux_bin)
-                    except status_monitor_governance_deferred:
-                        raise
-                    except Exception:
-                        pass
+                    due_restore = psmux_hibernate_restore.run_resident_reconcile_steps(
+                        reconciler=reconciler, pane_reconciler=pane_reconciler, resume_restorer=resume_restorer,
+                        mux_bin=mux_bin, governance=governance, managed_mux_cache=managed_mux_runtime.cache,
+                        deferred_exc=status_monitor_governance_deferred,
+                    )
+                if due_restore is not None and resume_restorer is not None:
+                    psmux_hibernate_restore.run_due_restore_step(
+                        resume_restorer=resume_restorer, due=due_restore, governance=governance, deferred_exc=status_monitor_governance_deferred,
+                    )
                 sweep_active = False
             except status_monitor_governance_deferred as exc:
                 sweep_active = False
@@ -931,7 +930,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 time.sleep(core._GOVERNANCE_BACKOFF_SECONDS)
                 continue
             if served < 0:
-                _wake_interruptible_wait(wake_event, interval)
+                roster_cadence.wait(wake_event, external_projects, interval=interval, wait_fn=_wake_interruptible_wait)
                 continue
 
             if (
@@ -950,7 +949,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     if retry_wt or not _idle_candidate_still_empty():
                         empty_strikes = 0
                     else:
-                        idle_guard = cast(Callable[..., SingleInstance | None], handover.idle_guard)(status_monitor_cutover.routing_dir())
+                        idle_guard = cast("Callable[..., SingleInstance | None]", handover.idle_guard)(status_monitor_cutover.routing_dir())
                         if idle_guard is not None:
                             with state_lock:
                                 if _idle_candidate_still_empty():
@@ -970,10 +969,9 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         empty_strikes = 0
             else:
                 empty_strikes = 0
-            _wake_interruptible_wait(wake_event, interval)
+            roster_cadence.wait(wake_event, external_projects, interval=interval, wait_fn=_wake_interruptible_wait)
     finally:
         from .status_monitor_retirement import retire_monitor
-
         def _close_monitor_admission() -> None:
             if core.git_ops._windows_observation():
                 segment_cache.close_observation_admission()
@@ -982,12 +980,14 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 _enter_drain_only_state()
                 worktrees_runtime.close_admission("shutdown")
                 repositories_runtime.close_admission("shutdown")
+            dehydration.shutdown_or_raise()  # an unsettled pass keeps ownership; retirement retries
+            guarded_anchors.settle_resident_preparation(guard_prep)  # bounded; outside state_lock
 
         with exit_trace.retiring(exit_reason, sys.exc_info()[1]):
             retire_monitor(
                 close_admission=_close_monitor_admission, repositories_runtime=repositories_runtime,
                 worktrees_runtime=worktrees_runtime, close_request_surfaces=_close_request_surfaces,
-                control_server=control_server, receipts=receipts,
+                control_server=control_server,
                 worktree_status_runtime=worktree_status_runtime, managed_mux_runtime=managed_mux_runtime,
                 lock=lock, original_error=sys.exc_info()[1],
                 allocation_linker=allocation_linker,

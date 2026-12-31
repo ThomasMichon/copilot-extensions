@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from . import effort_focus, tracking, tracking_write
 
@@ -10,14 +11,14 @@ from . import effort_focus, tracking, tracking_write
 def _result(
     record: tracking.WorktreeRecord,
     inspection: effort_focus.EffortInspection | None,
-    **extra,
-) -> dict:
+    **extra: Any,
+) -> dict[str, Any]:
     from .session_metadata_cli import _effort_focus_output
 
     return {"ok": True, "payload": _effort_focus_output(record, inspection), **extra}
 
 
-def apply_bind(args: dict) -> dict:
+def apply_bind(args: dict[str, Any]) -> dict[str, Any]:
     path = Path(args["yaml_path"])
     root = Path(args["repo_root"])
     try:
@@ -25,9 +26,10 @@ def apply_bind(args: dict) -> dict:
         effort_focus.validate_binding(root, ref)
         with tracking._RecordLock(path.parent / ".effort-bindings.yaml", require_sidecar=True):
             records = tracking.list_records(path.parent)
+            record_list: list[object] = list(records)
             initial = tracking.load_record(path)
             conflict = effort_focus.duplicate_binding(
-                records, initial.worktree_id, initial.repo, ref
+                record_list, initial.worktree_id, initial.repo, ref
             )
             if conflict:
                 return {
@@ -64,7 +66,7 @@ def apply_bind(args: dict) -> dict:
         return {"error": str(error)}
 
 
-def apply_release(args: dict) -> dict:
+def apply_release(args: dict[str, Any]) -> dict[str, Any]:
     path = Path(args["yaml_path"])
     root = None if args.get("repo_root") is None else Path(args["repo_root"])
     try:
@@ -113,7 +115,7 @@ def apply_release(args: dict) -> dict:
         return {"error": str(error)}
 
 
-def dispatch(verb: str, args: dict) -> dict:
+def dispatch(verb: str, args: dict[str, Any]) -> dict[str, Any]:
     from . import locks, status_monitor_runtime
 
     try:
@@ -125,10 +127,11 @@ def dispatch(verb: str, args: dict) -> dict:
                 status_monitor_runtime._ensure_status_monitor
                 if status_monitor_runtime._status_monitor_enabled() else None
             ),
+            min_version=2 if verb == "effort_bind" else 1,
         )
     except tracking_write.ResidentRecoveryHeld as error:
         return {"error": str(error)}
 
 
-tracking_write.register_verb("effort_bind", apply_bind)
+tracking_write.register_verb("effort_bind", apply_bind, version=2)
 tracking_write.register_verb("effort_release", apply_release)

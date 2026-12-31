@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from .handoff_trace import _append_lock
 from .registry_paths import registry_path
 from .tracking import _atomic_write
 
 
-def digest(value) -> str:
+def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -23,20 +25,20 @@ class RemediationError(ValueError):
 
 
 class Ledger:
-    def __init__(self, target: str, *, state_dir: Path | None = None):
+    def __init__(self, target: str, *, state_dir: Path | None = None) -> None:
         root = state_dir if state_dir is not None else registry_path("pr-remediation")
         self.path = Path(root) / (target + ".json")
         self.lock_path = self.path.with_suffix(".lock")
         self.target = target
-        self.records = {}
+        self.records: dict[str, dict[str, Any]] = {}
 
     @contextmanager
-    def locked(self):
+    def locked(self) -> Iterator[Ledger]:
         with _append_lock(self.lock_path):
             if self.path.exists():
                 try:
                     data = json.loads(self.path.read_text(encoding="utf-8"))
-                    if (not isinstance(data, dict) or data.get("version") != 1
+                    if (not isinstance(data, dict) or data.get("version") not in (1, 2)
                             or data.get("target") != self.target
                             or not isinstance(data.get("records"), dict)):
                         raise ValueError()
@@ -52,9 +54,13 @@ class Ledger:
                     raise RemediationError("Remediation ledger is corrupt or unreadable; refusing writes") from exc
             yield self
 
-    def save(self):
+    def save(self) -> None:
+        # Runtimes that predate per-build requeue records read only version 1
+        # and key expiry per head, so they cannot see a per-build reservation.
+        # Version 2 makes them refuse the ledger instead of requeueing again.
+        version = 2 if any("build_id" in row for row in self.records.values()) else 1
         _atomic_write(self.path, json.dumps({
-            "version": 1, "target": self.target, "records": self.records,
+            "version": version, "target": self.target, "records": self.records,
         }, sort_keys=True))
         with self.path.open("r+b") as stream:
             os.fsync(stream.fileno())
@@ -65,12 +71,12 @@ class Ledger:
             finally:
                 os.close(descriptor)
 
-    def consume(self, key, request_hash, **metadata):
+    def consume(self, key: str, request_hash: str, **metadata: Any) -> None:
         if key in self.records:
             raise RemediationError("Remediation already consumed; reconcile without another write")
         self.records[key] = {"state": "in_flight", "request_hash": request_hash, **metadata}
         self.save()
 
-    def update(self, key, **fields):
+    def update(self, key: str, **fields: Any) -> None:
         self.records[key].update(fields)
         self.save()

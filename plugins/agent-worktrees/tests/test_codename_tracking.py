@@ -21,10 +21,10 @@ from agent_worktrees.codename_tracking import (
     find_record_by_codename,
     wordlist_for_repo,
 )
-from agent_worktrees.tracking import create_new_record, load_record_by_id
+from agent_worktrees.tracking import WorktreeRecord, create_new_record, load_record_by_id
 
 
-def _make_config(wordlist_path: str = ""):
+def _make_config(wordlist_path: str = "") -> SimpleNamespace:
     """A minimal stand-in for ``agent_worktrees.config.Config`` carrying just
     the ``default_repo.codename.wordlist_path`` attribute path
     ``wordlist_for_repo`` reads.
@@ -247,7 +247,9 @@ class TestEnsureCodename:
             raise AssertionError("expected CodenameAttributionPolicyError")
         # The record must NOT have been allocated a codename by the failed
         # attempt.
-        assert load_record_by_id("wt-a", tracking_path=tmp_path).codename is None
+        record = load_record_by_id("wt-a", tracking_path=tmp_path)
+        assert record is not None
+        assert record.codename is None
 
     def test_concurrent_writer_already_assigned_branch_never_reraises_policy(
         self, tmp_path: Path,
@@ -306,26 +308,27 @@ class TestEnsureCodename:
 
         from agent_worktrees import tracking
 
-        yaml_path = tmp_path / "wt-race.yaml"
         errors: list[BaseException] = []
 
-        for _ in range(20):
+        for iteration in range(20):
+            worktree_id = f"wt-race-{iteration}"
+            yaml_path = tmp_path / f"{worktree_id}.yaml"
             rec = create_new_record(
-                "wt-race", "worktree/wt-race", "/tmp/wt-race", "repo", "machine", "wsl",
+                worktree_id, f"worktree/{worktree_id}", f"/tmp/{worktree_id}", "repo", "machine", "wsl",
                 tmp_path,
             )
             assert yaml_path.exists()
 
             barrier = threading.Barrier(2)
 
-            def _retire(barrier=barrier, rec=rec) -> None:
+            def _retire(barrier: threading.Barrier = barrier, rec: WorktreeRecord = rec) -> None:
                 try:
                     barrier.wait(timeout=5)
                     tracking.retire_record(rec, tmp_path)
                 except BaseException as exc:
                     errors.append(exc)
 
-            def _backfill(barrier=barrier, rec=rec) -> None:
+            def _backfill(barrier: threading.Barrier = barrier, rec: WorktreeRecord = rec) -> None:
                 try:
                     barrier.wait(timeout=5)
                     ensure_codename(rec, tmp_path)

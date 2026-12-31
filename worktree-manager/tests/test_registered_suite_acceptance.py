@@ -67,9 +67,22 @@ def test_standalone_fleet_is_selected_by_service_binding_target(tmp_path: Path) 
             observe=lambda *_: suite.HarnessPolicy((), (target,), fleet_config=config, fleet_target=target),
         )}
 
+    policy = json.loads(config.read_bytes())
+    inventory = policy["extensions"]["role_bindings"]
+    assignments = inventory["bindings"]
+    inventory["bindings"] = {}
+    write(config, policy)
+    assert targets("selected") == {"worktree-manager"}
+    provider = inventory["providers"]["provider"]
+    implementation = provider.pop("implementation")
+    write(config, policy)
+    with pytest.raises(ValueError, match="Fleet"):
+        targets("selected")
+    provider["implementation"] = implementation
+    inventory["bindings"] = assignments
+    write(config, policy)
     assert targets("selected") == {"worktree-manager", "fleet-manager"}
     assert targets("other") == {"worktree-manager"}
-    policy = json.loads(config.read_bytes())
     policy["roles"]["custom"] = {"description": "application-specific role"}
     bindings = policy["extensions"]["role_bindings"]["bindings"]
     bindings["custom"] = {**bindings["controller"], "target": "custom-host", "resource": "custom-app"}
@@ -184,3 +197,37 @@ def test_registered_stage_matrix(case: str, tmp_path: Path, monkeypatch: pytest.
             stage(BASE | {"new-app"}, "2.0")
             after = fingerprint(root / "apps")
             assert all(after.get(k) == v for k, v in before.items())
+
+
+def test_registered_plan_allows_coexisting_mutually_exclusive_apps_in_footprint(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "footprint"
+    reg = root / "registry"
+    write(reg / "repos.yaml", {"repos": {"A": {harness_state._platform_key(): str(tmp_path / "A")}}})
+    write(reg / "projects.yaml", {"projects": {"A": {}}})
+    write(reg / "footprint.json", {
+        "schema": "copilot-extensions.suite-footprint", "version": 1,
+        "root": str(root), "default_project": "A",
+    })
+    write(tmp_path / "A" / ".copilot-extensions/config.yaml", {"current_version": "main"})
+    write(tmp_path / "A" / ".github/copilot/settings.json", {
+        "enabledPlugins": {"agent-dispatch@copilot-extensions": True},
+    })
+
+    catalog = prepared(
+        tmp_path / "full", "1.0", OLD,
+        {"worktree-manager", "agent-dispatch", "agent-dispatch-service"},
+    )
+    for name in ("agent-dispatch", "agent-dispatch-service"):
+        decl = catalog.footprint / "apps" / name / "application.json"
+        record = json.loads(decl.read_text(encoding="utf-8"))
+        record["root_environment"] = "AGENT_DISPATCH_INSTALL_DIR"
+        decl.write_text(json.dumps(record), encoding="utf-8")
+
+    planned = suite.registered_plan(
+        root,
+        resolve=lambda *_: catalog,
+        observe=lambda *_: suite.HarnessPolicy((), ()),
+    )
+    assert {app.name for app in planned} == {"worktree-manager", "agent-dispatch"}

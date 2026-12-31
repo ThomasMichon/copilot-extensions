@@ -163,6 +163,13 @@ selection, including the default selection, rather than inheriting another
 request's worker override. See the [execution contract](../../libs/update-driver/README.md#automatic-update-killswitch-and-explicitmanual-admission)
 for worker/version-skew and installation-scope behavior.
 
+Recurring ownership publication additionally takes the actual installation
+queue's execution lock, so a detached update cannot lose its enrollment barrier
+when its waiting CLI exits. Raw automatic engine requests honor the optional
+ownership policy at execution. See
+[queued automatic ownership](../../libs/update-driver/README.md#queued-automatic-ownership)
+for the shared reader, compatibility limits and separate qualification gates.
+
 ### Maintained components and explicit updates
 
 The table distinguishes delivered **Payload**, **Selected runtime**, **Observed

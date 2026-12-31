@@ -29,6 +29,54 @@ full verb catalog, see [cli-reference.md](cli-reference.md).
 The [worktree flow diagram](../../../docs/agent-lifecycle/worktree.md#what-moves-and-who-moves-it)
 shows the decisions rather than treating display labels as sequential writes.
 
+## Agent-bound vs. owned/driven worktrees
+
+Two independent axes describe how a worktree participates in work: **session
+binding** (whether the worktree has its own head Copilot session) and
+**upstream ownership** (whether another worktree or session created or drives
+it). Keep them separate during inventory, tracing, finalization, and cleanup:
+
+| | **Root** (no upstream `owner_ref`) | **Owned child** (has `owner_ref` or active `controllers`) |
+|---|---|---|
+| **Agent-bound** (`reciprocal_relation.binding.state` is `bound-here` or `handed-off`) | Owns an objective directly through its own head session (for example, a user-launched worktree). | Hybrid agent-bound child: runs its own head session *and* answers to an upstream owner (for example, a dispatched worker session). |
+| **Owned / driven (headless)** (`reciprocal_relation.binding.state` is `unbound` or `terminal`) | Standalone checkout with no bound agent (for example, a manually allocated workspace). | Companion or child checkout driven indirectly by another worktree or session (for example, a paired knowledge checkout or a cross-repo child checkout). |
+
+- **Identifying agent-bound worktrees:** inspect `reciprocal_relation.binding.state`
+  in `list --json` (`bound-here` or `handed-off` means the worktree has a head
+  session; `unbound` or `terminal` means it does not).
+- **Tracing upstream and outbound claims:** run
+  `claims show --worktree-id <id> --json` to read `owner_ref` (recorded creator)
+  and `outbound` (resources this worktree holds as `active` or `at-rest`
+  claims). Because `claims show` omits controller records and a
+  controller-owned child can have an empty `owner_ref`, also inspect active
+  `controllers` and `controller_findings` in `list --json`, following
+  `controller_ref` or tracing `controller_session_id` (and leaving unresolved
+  responsibility unknown rather than assuming a root). Use
+  `claimant-liveness "<owner_ref>" --json` to check whether the upstream owner
+  is still alive, and `claims transitive --worktree-id <id> --json` to walk
+  nested child worktrees. Close out owned children and paired companions
+  bottom-up before finalizing an agent-bound parent.
+
+### Tracking `status: finalized` vs. closure label `FINAL`
+
+Keep tracking state, durable display state, and fresh removal proof separate:
+
+- **`status: finalized`** records only that `finalize` completed at least once.
+- **`closure.display.label == "FINAL"`** is a durable lifecycle display
+  projection that can survive fetch-free cached polling and settled `at-rest`
+  session claims; it shows completed closeout, not permission to delete storage.
+- **Fresh `closure.closure.final: true`** requires confirmed default-branch
+  containment, zero effective held claims, zero open follow-ups, and a
+  cleanable disposition. Removal always relies on the owning cleanup
+  operation's fresh revalidation checks, never a cached display label.
+
+A worktree whose tracking record says `status: finalized` still renders as
+`MERGED` (not `FINAL`) when lingering self-session claims, unreleased outbound
+claims, or open follow-ups remain. Inventory and closeout workflows must check
+the closure descriptor (`closure.closure.final`, `closure.label`,
+`closure.display.label`, and `cleanup_bucket`) rather than trusting
+`status: finalized` alone.
+
 **Committed ≠ merged ≠ deployed.** A commit lives only on the worktree branch;
 **merged** (via the default-branch landing) makes the change shared and *primes*
 deployment; **deployed** means a running system reflects it (a separate install
@@ -144,8 +192,19 @@ remote-ref-based worktree creation.
 ### Folder trust follows admitted checkout entry
 
 Creation (including paired knowledge and retained-creation repair), non-preview
-resume planning, and successful `register-session` / `bind-session` entry ensure
-the native checkout is in Copilot's `config.json` `trustedFolders`. Resume
+resume planning, cold managed `embody`, and successful `register-session` /
+`bind-session` entry ensure the native checkout is in Copilot's `config.json`
+`trustedFolders`. Cold embodiment establishes trust after launch admission and
+the final live-owner checks, before starting Copilot; an unreadable or malformed
+trust configuration refuses launch rather than starting an unattended trust prompt.
+Cold embodiment currently supports only the active Copilot home (`$COPILOT_HOME`
+when absolute, otherwise `~/.copilot`), matching finalization and reap cleanup.
+A launch overlay, account-home override, or relative `COPILOT_HOME` that resolves
+to a different home refuses launch before trust-file mutation until per-launch
+cleanup is supported. Relative launch homes resolve against the admitted checkout.
+The active home is passed explicitly to the mux, so a retained mux server cannot
+select a different configuration; the parent environment is unchanged.
+An already-live embodiment does not change folder trust. Resume
 planning does this before local guidance rendering even with
 `--defer-projections`; bare resume trusts the recorded checkout, not HOME.
 Restore establishes required trust before reclaiming an existing owner;
@@ -206,9 +265,9 @@ Land the knowledge changes through that repository's configured publication
 flow, finalize the knowledge sibling, then finalize the harness. The sibling's
 successful finalization settles the parent claim bottom-up. Even an unused
 sibling requires that explicit conclusion; no cascade infers it complete.
-Both records remain subject to the existing BOTH-finalized removal gate and
-fresh liveness/cleanup checks. Finalization does not remove the knowledge half
-while the harness half is still unfinished.
+Both records remain subject to the BOTH-finalized removal gate. Finalize
+retains paired checkouts even after both records are finalized. Physical removal
+requires the explicit joint operation below, not two independent cleanup calls.
 
 The final sibling probe and physical removal share a bounded sibling-record
 lock through the terminal save. Contention refuses cleanup rather than trusting
@@ -231,6 +290,107 @@ and the replacement sibling's finalized state through that same save.
 If a sibling reopens during a repeated finalize, failed rollback of the old
 finalized state restores an active harness and an active paired obligation.
 The checkout and reopened work remain intact, and reconciliation can retry.
+
+### Recover an existing harness's missing companion
+
+Use the selected runtime's native operation; it does not consume, recreate or
+reset a New prompt, launch another agent, or stop the existing harness:
+
+```text
+agent-worktrees knowledge repair-pair --worktree-id <harness-id> --json
+agent-worktrees knowledge repair-pair --worktree-id <harness-id> --apply --creation-nonce <inspected-nonce> --json
+```
+
+The first call inspects and returns the harness incarnation (`creation_nonce`).
+The second requires that exact incarnation and revalidates the allocation, binding and
+receiving namespaces under native launch, lifecycle and record locks. It uses
+normal paired allocation, permission preparation, reciprocal claims and plugin
+composition. An unpaired harness with no retained companion can obtain its
+original aligned allocation. A retained, clean, inactive companion can be
+reassociated after interrupted harness publication. A lost directory with an
+exact retained companion record and branch is rebuilt from that branch, not
+from the current default branch. The operation retains the companion's record,
+creation nonce, claims and committed content. Repetition reuses that allocation.
+
+When both the companion record and checkout registration are absent, inspection
+can identify an unoccupied retained companion branch. Apply requires both the
+harness incarnation and `--adopt-retained-head <inspected-retained-head>`.
+This explicit adoption creates a new companion record around the original Git
+branch. It preserves committed work and does not reset or replace a branch,
+checkout or registration. A changed branch head or retained parent pair/claim
+evidence refuses adoption. Adoption cannot recover missing record or session
+history; use retained-record recovery when that history exists.
+Existing dehydration catalogs and branch reservations remain with the native
+hydration recovery owner. Pair repair refuses them instead of replacing their
+retained agency or claims with a new record.
+Local checkout publication requires Git's `--no-lazy-fetch` support and checks
+that capability before allocation. Missing promised objects refuse rather than
+fetch while tracking-record locks are held. Prepare the required source objects
+outside recovery's publication locks, then inspect and retry; no empty
+replacement or automatic data discard is authorized.
+
+Missing records with retained pair/data evidence, missing retained branches,
+dirty or live companions, unknown execution, foreign ownership, changed
+binding and conflicting pair identities refuse rather than overwrite data or
+create a fresh empty replacement. Lost uncommitted bytes cannot be reconstructed
+from Git. Interrupted allocation or composition is reported as an error with
+retained effects; inspect and repeat the same operation. An interrupted joint
+cleanup must finish before restoration can reuse that pair.
+
+### Remove a pair in one admitted cleanup pass
+
+After both members have been explicitly finalized and the harness has stopped:
+
+Independent companion dehydration is also refused. Reversible storage removal
+must not remove the knowledge checkout that a retained harness can still use.
+
+```text
+agent-worktrees cleanup --worktree-id <harness-id> --paired --json
+```
+
+Select the harness, not the companion. This composes both canonical cleanup
+admissions under both projects' finalization locks and both launch admissions.
+Each member retains its native lifecycle and record fence through removal.
+Both content/claim/follow-up checks must pass. Strict mux, registered session
+lock and process-use checks run for both members at each physical boundary.
+Live, foreign or unavailable execution evidence vetoes removal, even when both
+records say finalized. `--force` is not accepted. The explicit-unused and
+conversation retention choices remain separate options.
+
+Ordinary per-item cleanup, bulk cleanup, managed sweeps and finalize do not
+remove paired checkouts independently. Orphan GC conservatively retains `-k`
+directories whose companion ownership is no longer provable.
+
+Deletion is not filesystem-wide atomic. Before the first removal, the owner
+retains an exact pair/incarnation journal beside the harness record. A failed
+checkout or branch removal retains both records and that journal. Retry the
+same joint command; it rechecks both members and completes the remaining work.
+The native receiving authority recognizes that operation's exact reciprocal
+child after its own parent checkout is removed. This command-local authority
+requires the retained operation receipt and both identity fences; an absent
+parent without that receipt does not authorize companion removal. The same
+refusal applies to an already-missing companion, including its retained branch.
+The receipt binds both original locations to their receiving Git families, so
+an allocation-root change does not erase the authority of this operation's
+already-removed member. A changed Git family or allocation incarnation remains
+a hold.
+Successful joint cleanup retains both history-bearing terminal records rather
+than hard-deleting their session and claim history. It atomically marks the
+journal completed. Record history is flushed before physical removal and before durable completion.
+A failed history barrier retains the operation evidence for retry. `removed`
+reports that both checkout directories are absent; `ok` requires completed
+record retirement and durable completion publication.
+Routine session sweeps skip those completed histories; repeating the command
+reports the pair already retired without deleting a
+later branch. Changed identities or new obligations remain holds. This protects supported
+managed lifecycle operations, not arbitrary manual operating-system deletion.
+
+These are additive CLI operations. Discover support with the selected
+executable's `knowledge repair-pair --help` and `cleanup --help`. Older runtimes
+reject the new syntax; do not substitute creation-tail repair or independent
+companion deletion. Deploy the provider before adopting these calls. Rollback
+does not authorize an older cleanup implementation to discharge an unfinished
+joint-removal journal.
 
 ### Finished-session cleanup cadence
 
@@ -312,7 +472,18 @@ refuse rather than allocating again. Concurrent or interrupted creation returns
 an explicit pending/recovery error (exit 3), including the reserved identity
 when known. It never treats a missing response as permission to repeat create.
 Pending effects require reconciliation; no automatic replacement is authorized
-by an absent local receipt.
+by an absent local receipt. Callers may discover support via
+`create --capabilities` and pass `--reconcile-pending` alongside a non-empty
+`--creation-key` and the exact original local options (rejected for remote
+`--machine` destinations before effects) to inspect and promote an interrupted
+creation once its per-key creator lease is clear (for lease-participating
+intents) and its original tracking record, checkout directory, retained
+creation nonce, required companion pairing, and requested `--seed` staging are
+verified durable; live creators, legacy unleased rows, missing records/checkouts,
+or incomplete pairing/seeding remain explicitly `pending` (exit 3), mismatched
+identities or replaced records report `conflict` (exit 1), and verified
+retired/finalized records transition to `terminal` (exit 1) while preserving the
+original worktree identity in the journal receipt.
 Profile, readiness, pairing and codename validation (including the under-lock
 recheck) precede reservation of the allocation identity. Source/root preparation
 may already have occurred, but no checkout, tracking record or reciprocal child
@@ -423,10 +594,27 @@ remains finalized and its recorded HEAD/branch identity still matches, without
 requiring every normal poll to fetch again. Legacy records without a checkout
 stamp remain conservative until explicitly finalized again. An
 attached concluding shell does not erase that assertion; liveness remains
-visible independently and continues to prevent removal. New claims/session
-activation or follow-ups reopen responsibility through their owning writers;
+visible independently and continues to prevent removal. New downstream
+claims or follow-ups reopen responsibility through their owning writers;
 observed dirtiness, checkout drift, open PRs, and pending handoffs suppress
 the finalized display.
+
+Finalize is a one-way **latch** at the stamped HEAD. Continued conversation,
+tool calls, or a session resuming/re-registering on a finalized worktree do
+not reopen it: registration records an `at-rest` session claim, and session
+claims never reopen a finalized owner. Only uncommitted/untracked changes,
+commits beyond the stamped finalized HEAD (still ahead of the base), a new
+downstream claim, or a follow-up do.
+
+Session self-claims are **activity leases** that need no explicit release.
+The lease is renewed by the session's own Copilot session-state activity
+(`events.jsonl`/`workspace.yaml` mtimes, written on every prompt and tool
+call; no extra hook writes). An `active` session claim expires after 2 hours
+of inactivity (`AGENT_WORKTREES_SESSION_LEASE_TTL_S`); an `at-rest` claim on a
+finalized worktree after 30 minutes (`AGENT_WORKTREES_SESSION_LEASE_GRACE_S`).
+An expired lease makes the claim gone for sweeps and stops an idle open pane
+from keeping a finalized worktree ACTIVE. Missing activity data (for example a
+cross-machine session) stays unknown and is spared.
 
 This does not change destructive authorization: the existing `closure.final`
 and `action` fields still require fresh evidence. A cached descriptor can
@@ -467,6 +655,19 @@ true). The mux/PSMux status segment (below) renders `compact` directly, so
 it picks up both markers automatically; the Picker does not yet consume
 `compact` (still a separate, unstarted slice -- see the 2026-09-15 Journal
 entry on Picker label parity).
+
+The resident status monitor keeps the per-repo fetch-freshness ledger warm
+only for repos that still have an **active** worktree on this machine, and
+fetches each such repo at most once per 300s. The ledger's freshness window
+is 360s; after its cooldown the sweep re-checks the ledger whenever its
+bounded record scan next visits one of the repo's active records, and
+fetches once the ledger has lapsed. An active repo is therefore unconfirmed
+only until that revisit: one tick while the catalog fits the per-tick record
+budget, or one full catalog pass when it does not. A repo whose worktrees
+are all finalized, archived or completed is no longer fetched in the
+background, so its records can carry `U*` until an on-demand caller --
+`status`, the status bar, `sync`, `finalize`, or a PR command -- fetches it
+again. This only withholds confirmation; it never upgrades a label.
 
 ##### Cross-machine held claims (worktree-claims-transitive-finalization, Phase 4)
 
@@ -635,7 +836,19 @@ branch, and pushes. `finalize` verifies the content actually landed before
 removing the worktree/branch — and defers the prune while a session is still
 live. Never hand-run `git merge`/`push`/`worktree remove`.
 
+A direct-push repository can still track a PR that was opened out of band
+(`set-pr`). `finalize` refuses while that PR is open or its state is
+unverified. When the PR URL is a hosted Azure DevOps URL that names the
+repository's own `origin` remote, `finalize` reads the PR from Azure DevOps
+without inferring or writing any `pr.*` setting, and accepts the answer only
+if it names the same project and repository. A completed PR then settles its
+claim, so a retried `finalize` can proceed.
+
 ### Pausing a worktree instead of finalizing (a runbook, not a subcommand)
+
+`closeout-plan` recommends only the read-only `claims sweep --json` preview
+for blockers needing a project-wide sweep. Those steps are manual: the plan
+for one worktree does not authorize applying a sweep to unrelated owners.
 
 `finalize` is all-or-nothing on its resource-obligation-settlement gate: any
 unsettled outbound legacy claim either blocks it outright, or `--abandon
@@ -748,6 +961,14 @@ See [`references/pr-workflow.md`](../skills/worktree/references/pr-workflow.md)
 for head-scheme/branch topology, provider delegation, comment-thread handling,
 and the disposition modes.
 
+`finalize --explain-landing` reports the bases checked for the live checkout
+without fetching or changing refs. If a retained branch from an earlier PR
+cannot be verified against those bases, the landing check can also use that
+branch's own target after the provider confirms the merge. That target does
+not apply to the live checkout or other branches. If a ref lock forces
+`finalize` to fetch commit IDs instead of updating tracking refs, an
+unfetched target cannot satisfy the check.
+
 ### Held and follow-up PRs
 
 - **Held / draft.** A PR you're not ready to have reviewed is a **draft**
@@ -817,7 +1038,7 @@ Maintenance view has been folded into those actions).
 |-------------|---------|------------------|
 | **SAFE** | `clean` (landed on default branch) | Auto-prunable — `cleanup --clean` removes it. |
 | **REVIEW** | `unused`, `conversation`, `follow-up`, `closed-unmerged`, `gone` | Cleanable but **confirmed first** (the flag/opt-in gate) — never silently purged. |
-| **UNSAFE** | `dirty`, `wip`, `unmerged`, `orphan`, `active` | **Never** auto-pruned — it holds un-landed work or is in use. |
+| **UNSAFE** | `dirty`, `wip`, `unmerged`, `orphan`, `active`, `dehydrated` | **Never** auto-pruned — it holds un-landed work, is in use, or is a [dehydrated checkout](checkout-hydration.md) whose branch and agency are stored. |
 | neutral | `open-pr` (healthy, in review), `unknown` (remote too old to classify) | No chip; not offered for cleanup. |
 
 Two things move a worktree *out* of SAFE even when git says it's clean: an
@@ -862,6 +1083,13 @@ already confirmed discarding is correct. The durable fix is for the owning
 service to `remove-system` on task
 completion.
 
+An unclean shutdown can leave a just-created `sys-*` tracking record as 0 bytes.
+`gc` skips such an unparseable record, so `remove-system <id>` retires it: it
+deletes the empty record once no checkout remains at `<worktree_root>/<id>` in
+any configured repository, and otherwise names the remaining checkout to remove
+first. The branch, if any, is left in place. Every record write is flushed before
+its atomic replace so this truncation should not recur.
+
 ### The managed-reap invariant — what `gc` will never touch
 
 A **system/bridge** worktree is reaped only when **all** hold: it is **FINAL or
@@ -891,6 +1119,7 @@ why running it after resolving follow-ups only removes what genuinely landed.
 | Inspect | `status` | `pr-status` |
 | Clean up | `finalize` → `cleanup` / `gc` if retained | Same, after source reconciliation |
 | Reap residue | `reap-sessions` (mux) · `reap-shells` (launchers) · `remove-system <id>` (system worktree) | same |
+| Store checkout (manual) | `dehydrate <id>` → `rehydrate <id>`; see [checkout dehydration](checkout-hydration.md) | same |
 
 ## See also
 

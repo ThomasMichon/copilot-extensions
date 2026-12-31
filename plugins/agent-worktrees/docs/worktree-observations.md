@@ -66,6 +66,109 @@ heartbeat therefore does not create an event or advance the history cursor.
 `observed_at` describes the accepted roster observation; it is not the canonical
 record's commit time, proof of activity or a rigid freshness deadline.
 
+A roster row's Git disposition may also be reused from an earlier sweep. While
+file-only stamps (HEAD, branch ref and reflog, index, checkout root, ignore and
+configuration files) are unchanged, the resident producer reuses its
+classification and finalized-checkout snapshot. Reuse is bounded by demand
+tier: live, attached or recently active worktrees re-check dirtiness at least
+every 60 seconds; idle and finalized worktrees use longer backstops. An in-place
+edit of a tracked file, or an untracked file created below the checkout root,
+can therefore appear only when that backstop elapses. Point refreshes bypass
+reuse. Finalize, cleanup, closeout and readiness gates never use this reuse and
+always observe Git directly (`display_observation_memo`). Its tests budget Git
+starts for an hour of unchanged 30-second sweeps per tier and check that each
+stamp change, the dirty backstop and point refreshes observe Git again.
+
+A far-behind branch whose capped `git cherry` probe times out gets a provisional
+tree-comparison result (WIP, COMPLETED or UNUSED) instead of a final verdict.
+The display memo keeps that result for the longer of the cherry backoff and the
+dirty backstop of the tier that reads it, so a roster pass that takes longer
+than the backoff does not repeat the slow merge-base and tree-diff probes for
+every such record. Gates still observe Git directly.
+
+Within each display scope (a publication enters one to classify and one to
+materialize rows), the stamp checks that validate stored answers, and the
+file-only HEAD probe that keeps a finalized checkout latched at its recorded
+HEAD, share one read of each common directory's `packed-refs` while the file's inode,
+device, size and modification and change times are unchanged. Every check
+re-stats the file; a read is shared only when that identity matched before and
+after it, and missing or unreadable files are never shared. Git replaces the
+file by renaming a lock file, which changes the identity. Recomputation, the
+stamps around it and point-refreshed records read the file directly, and the shared reads end with the
+scope. A shared read also carries one scan for `refs/replace/` names, which those
+stamp checks reuse instead of rescanning; they treat the shared map as read-only.
+Outside that sharing, packed refs are read on every file-only
+observation. Their pure parsing is reused, keyed by the complete freshly read
+text, with at most two entries of at most 2,000,000 characters each. Larger inputs parse without
+retention. The thread-safe memo returns a new dictionary per caller and never
+substitutes a prior success for a missing file or read/decode error; simultaneous
+misses may parse more than once. This does not extend any freshness window.
+
+The actor-free `tools/promotion_unit_tests/test_packed_refs_work_counts.py`
+control substitutes file text to count reads and parses and check caller
+isolation. Real file errors, same-metadata replacement, eviction, oversized
+inputs and concurrent misses are covered separately by this plugin's
+`tests/test_packed_refs_memo.py`.
+
+Native cold/warm cost of that observation stage is an explicit diagnostic, not
+a CI gate. Prepare the isolated environment with
+`python tools/run-plugin-tests.py agent-worktrees --prepare-only`, select its
+platform interpreter, then run against a **fresh** directory:
+
+```text
+<isolated-python> tools/performance/roster_observation_probe.py --run-dir <new-owned-directory>
+```
+
+It builds a real repository with linked worktrees (default rosters of 10 and
+40), packs every ref into `packed-refs` (`--extra-refs N` packs N more tags to
+model a large repository), and classifies each worktree per sweep directly and
+under each display tier. Each tier runs with one display scope per
+classification (`worktree`, where stored-answer validations cannot share a
+read) and with one scope around the whole sweep (`sweep`, as the resident
+producer does); `--scopes` selects either. It writes `report.json` with
+per-sweep monotonic wall time, process CPU, reaped
+child CPU (unavailable on Windows), Git starts and the `packed-refs` files this
+process opened for reading with their bytes, plus p50 and nearest-rank
+p95/p99/max for the warm sweeps (p95 needs 20 and p99 needs 100 samples,
+otherwise each is labeled insufficient for tail qualification). Git starts are
+counted from the `subprocess.Popen` audit event, which both the standard
+library and the native Windows launcher raise; reads are counted from the
+`open` audit event, so Git's own child-process reads are excluded. Compare the
+`worktree` and `sweep` rows' warm reads, bytes, wall and CPU to measure the
+shared validation reads. Indexes are
+settled before measuring so racy index rewrites do not masquerade as changed
+stamps. Any exception or state other than the fixture's expected WIP/UNUSED is
+recorded as an error and makes the probe exit non-zero. The display memo's
+clock advances by `--interval` per sweep; the classification memo keeps real
+time. Session, multiplexer, configuration and publication stages and any
+visible frame are reported unavailable.
+
+The whole active-project sweep (`worktrees_producer._publish_active_project`)
+has its own explicit diagnostic, also not a CI gate. With the same isolated
+interpreter and a **fresh** directory:
+
+```text
+<isolated-python> tools/performance/status_sweep_probe.py --run-dir <new-owned-directory> [--source <checkout>]...
+```
+
+It builds one fixture: a real repository with linked worktrees, extra tags in
+`packed-refs`, tracking records with many resource claims to model large ledger
+records, and Copilot session directories with `workspace.yaml` files. All harness
+state stays under the run directory: the probe drops inherited Git,
+agent-worktrees and installation/cell context variables and refuses to run if
+project state would resolve elsewhere. Each `--source` checkout (default: this
+one) runs the real producer in a fresh interpreter for `--sweeps` sweeps and
+records per-sweep wall time, process CPU, reaped child CPU, Git starts, opens of
+`workspace.yaml` and `packed-refs`, and top-level `copy.deepcopy` calls. Every
+sweep's rows, cold and warm, are compared with the same sweep of the first
+source, ignoring only the sweep's `computed_at` and `observed_at` wall-clock
+stamps. A failed source or a row difference makes the probe exit non-zero. To compare a change with its base,
+extract the base's `plugins/agent-worktrees/src` (for example with `git archive`)
+and pass it as the first `--source`. Multiplexer status is stubbed
+confirmed-absent on every platform, and the host process scan for orphaned
+sessions is stubbed empty. Resident IPC, publication
+and any visible frame are reported unavailable, as is reaped child CPU on
+Windows.
 Selected facts also omit machine/environment naming snapshots. The selected
 record's observation incarnation uses project, exact worktree ID and its required
 creation nonce, not reporter names. Renaming or withdrawing row names therefore
@@ -272,7 +375,10 @@ advertises `read-hook-demand-v1` in `hook_capabilities` and its process-local
 `hook_generation` through the same bounded discovery record. This support is
 independent of advisory-row availability, reminder opt-out and late guidance.
 It is selected for native Windows prepared read events, including the
-qualified installation-cell subset below.
+qualified installation-cell subset below. Because the tool hooks' `matcher`
+selects only write and shell tools (see the README's tool hook scope), `view`,
+`rg` and `glob` no longer start the hook; recognized read-only shell commands
+still reach this path.
 
 The version-1 notification contains only `version`, `kind`, `token`,
 `hook_generation` and `deadline`; it carries no tool arguments, session content

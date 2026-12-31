@@ -1,15 +1,34 @@
 # Installation driver contract: logger-first-use-v1
 $ErrorActionPreference = 'Stop'
+function Write-LoggerEntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    try {
+        . (Join-Path $PSScriptRoot 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-logger -Source agent-logger-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (Logger entry); inspect command-error discovery') }
+        catch {}
+    }
+}
+function Exit-LoggerEntry {
+    param([int]$Code, [string]$Cause = 'runtime-selection-failed')
+    if ($Code -ne 0) { Write-LoggerEntryError $Code $Cause }
+    exit $Code
+}
+trap {
+    Write-LoggerEntryError $null explicit-error
+    break
+}
 $env:PYTHONUTF8 = '1'
 Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
 $OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 
-$forwardArgs = @($args)
+$forwardArgs = [string[]]@($args)
 $payloadRoot = [Environment]::GetEnvironmentVariable('AGENT_LOGGER_PAYLOAD_ROOT', 'Process')
 if (-not $payloadRoot -or -not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {
     [Console]::Error.WriteLine('[agent-logger] owning payload root is unavailable.')
-    exit 126
+    Exit-LoggerEntry 126 entrypoint-unavailable
 }
 $commandName = if ($env:COPILOT_EXTENSIONS_PAYLOAD_COMMAND) {
     [string]$env:COPILOT_EXTENSIONS_PAYLOAD_COMMAND
@@ -33,7 +52,7 @@ if (-not ($allowedTargets.ContainsKey($commandName) -and $allowedTargets[$comman
     [Console]::Error.WriteLine(
         "[agent-logger] unsupported payload dispatch target: $commandName -> $moduleName"
     )
-    exit 126
+    Exit-LoggerEntry 126 invalid-arguments
 }
 $payloadRoot = (Resolve-Path -LiteralPath $payloadRoot).Path
 $scriptDir = Join-Path $payloadRoot 'scripts'
@@ -53,13 +72,13 @@ if (
     [Console]::Error.WriteLine(
         '[agent-logger] installation-context runtime support is unavailable.'
     )
-    exit 126
+    Exit-LoggerEntry 126 entrypoint-unavailable
 }
 
 $hostExe = (Get-Process -Id $PID).Path
 if (-not $hostExe) {
     [Console]::Error.WriteLine('[agent-logger] PowerShell host executable is unavailable.')
-    exit 126
+    Exit-LoggerEntry 126 entrypoint-unavailable
 }
 
 $runtimeRoot = $legacyRoot
@@ -84,7 +103,7 @@ if ($LASTEXITCODE -ne 0) {
     [Console]::Error.WriteLine(
         '[agent-logger] installation context could not be resolved.'
     )
-    exit 126
+    Exit-LoggerEntry 126
 }
 try {
     $resolution = ($resolutionJson -join "`n") | ConvertFrom-Json
@@ -92,7 +111,7 @@ try {
     [Console]::Error.WriteLine(
         '[agent-logger] installation context returned malformed status.'
     )
-    exit 126
+    Exit-LoggerEntry 126
 }
 
 $resolutionStatus = [string]$resolution.status
@@ -140,13 +159,13 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-logger] installation policy could not be read.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     if ($policyDocument -isnot [pscustomobject]) {
         [Console]::Error.WriteLine(
             '[agent-logger] installation context blocks invocation: invalid policy document.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     $installationMode = $policyDocument.PSObject.Properties['installationMode']
     if (
@@ -156,7 +175,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-logger] installation context blocks invocation: invalid installation mode.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     $enabled = if ($null -ne $installationMode) {
         $installationMode.Value.PSObject.Properties['enabled']
@@ -190,12 +209,12 @@ if (
         [Console]::Error.WriteLine(
             '[agent-logger] requested installation context is not active.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     $runtimeRoot = [string]$resolution.legacy.root
     if (-not $runtimeRoot -or -not [IO.Path]::IsPathRooted($runtimeRoot)) {
         [Console]::Error.WriteLine('[agent-logger] installation context is missing the canonical legacy root.')
-        exit 126
+        Exit-LoggerEntry 126
     }
 }
 elseif (
@@ -210,7 +229,7 @@ elseif (
             "[agent-logger] installation context blocks invocation: " +
             "status=$resolutionStatus reason=$resolutionReason."
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     $context = [string]$resolution.context
     $marketplaceId = [string]$resolution.marketplaceId
@@ -218,7 +237,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-logger] active installation context is incomplete.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     $validationDurableHome = $context
     1..5 | ForEach-Object {
@@ -237,7 +256,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-logger] installation context validation failed.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     try {
         $validatedContext = ($validationJson -join "`n") | ConvertFrom-Json
@@ -245,7 +264,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-logger] installation context validation was malformed.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     if (
         $installGeneration -and
@@ -254,14 +273,14 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-logger] installation context generation does not match governance.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     $runtimeRoot = [string]$validatedContext.pluginRoot
     if (-not $runtimeRoot) {
         [Console]::Error.WriteLine(
             '[agent-logger] active installation context is missing the plugin root.'
         )
-        exit 126
+        Exit-LoggerEntry 126
     }
     $normalizedRoot = [IO.Path]::GetFullPath($runtimeRoot).ToLowerInvariant()
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -281,7 +300,7 @@ else {
         "[agent-logger] installation context blocks invocation: " +
         "status=$resolutionStatus reason=$resolutionReason."
     )
-    exit 126
+    Exit-LoggerEntry 126
 }
 
 function Resolve-RuntimePython {
@@ -292,6 +311,7 @@ function Resolve-RuntimePython {
         throw 'Read-only runtime resolver is unavailable; update or repair the owning payload.'
     }
     . $runtimeResolver -TraceMode $TraceMode
+    if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     return $AgentRtPy
 }
 
@@ -313,21 +333,76 @@ function Set-RuntimeEnvironment {
     }
 }
 
+function Get-AdmittedRuntimePython([string]$Interpreter) {
+    try {
+        $supportRoot = Join-Path $scriptDir '_bootstrap_python'
+        . (Join-Path $supportRoot 'bootstrap-uv.ps1')
+        $windowsCapture = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+        if ($windowsCapture) {
+            . (Join-Path $supportRoot 'bootstrap-capture.ps1')
+        } else {
+            . (Join-Path $supportRoot 'versioned_runtime_native.ps1')
+        }
+        $admissionBudget = Get-UvRuntimeAdmissionBudget
+        $capture = {
+            param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+            if ($windowsCapture) {
+                return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
+                    -Environment $Environment -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                    -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            }
+            $diagnostic = ''
+            $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+                -InputText '' -ErrorOutput ([ref]$diagnostic) `
+                -TimeoutMilliseconds $admissionBudget.TimeoutMilliseconds `
+                -CleanupMilliseconds $admissionBudget.CleanupMilliseconds
+            [pscustomobject]@{
+                ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic
+            }
+        }
+        $selected = Resolve-UvRuntimePython -ExpectedPython $Interpreter -InvokeCaptured $capture
+        if ($selected.Status -cne 'selected') {
+            throw 'Prepared UV prerequisites are unavailable; use explicit installation management.'
+        }
+        return $selected.Python
+    } catch {
+        [Console]::Error.WriteLine("[agent-logger] application runtime admission failed: $($_.Exception.Message)")
+        Exit-LoggerEntry 126 python-unavailable
+    }
+}
+
 function Invoke-Runtime {
     param([Parameter(Mandatory)][string]$Python)
+    $Python = Get-AdmittedRuntimePython $Python
     Set-RuntimeEnvironment
     # Relax EAP for just this forwarding call: the wrapped module's own
     # exit code is the only contract this dispatcher relays, so a
     # legitimate stderr diagnostic from a non-zero exit must never become
     # a terminating exception here (copilot-extensions#5494).
+    $argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
+    if ($PSVersionTable.PSVersion -lt [version]'7.3') { $argumentMode = 'Legacy' }
+    $entryArchive = Join-Path $scriptDir 'command-errors.pyz'
+    $nativeArgs = @('-m', $moduleName) + $forwardArgs
+    if (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
+        $nativeArgs = @(
+            $entryArchive, 'run', 'agent-logger', 'agent-logger-runtime', $moduleName, '--'
+        ) + $forwardArgs
+    } else {
+        [Console]::Error.WriteLine('[agent-logger] command evidence support unavailable; original command continues.')
+    }
+    if (-not $argumentMode -or $argumentMode -eq 'Legacy') {
+        $nativeArgs = @($nativeArgs | ForEach-Object {
+            '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
+        })
+    }
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $Python -m $moduleName @forwardArgs
+        & $Python @nativeArgs
     } finally {
         $ErrorActionPreference = $previousEap
     }
-    exit $LASTEXITCODE
+    Exit-LoggerEntry $LASTEXITCODE native-command-failed
 }
 
 $runtimePython = Resolve-RuntimePython
@@ -339,22 +414,22 @@ if ($env:AGENT_LOGGER_NO_SELFPROVISION) {
     [Console]::Error.WriteLine(
         "[$commandName] runtime not provisioned (AGENT_LOGGER_NO_SELFPROVISION set)."
     )
-    exit 1
+    Exit-LoggerEntry 1 python-unavailable
 }
 
 if (Test-Path Env:AGENT_LOGGER_PINNED_CONTEXT) {
     [Console]::Error.WriteLine('[agent-logger] pinned invocation requires a prepared owning runtime; provision independently.')
-    exit 126
+    Exit-LoggerEntry 126 python-unavailable
 }
 $defaultRoot = Join-Path $env:USERPROFILE '.agent-logger'
 if ($context -or $runtimeRoot -ine $defaultRoot -or
     (Test-Path Env:AGENT_LOGGER_INSTALLATION_ID)) {
     [Console]::Error.WriteLine('[agent-logger] cold namespaced/custom-root provisioning requires explicit installation management.')
-    exit 126
+    Exit-LoggerEntry 126 bootstrap-failed
 }
 if (Test-Path Env:UPDATE_DRIVER_WITNESS) {
     [Console]::Error.WriteLine('[agent-logger] nested first-use submission is unsupported; retain the current installation owner.')
-    exit 126
+    Exit-LoggerEntry 126 bootstrap-failed
 }
 $location = Get-Location
 if ($location.Provider.Name -cne 'FileSystem') {
@@ -377,8 +452,8 @@ try {
         -Project $location.ProviderPath -InstallerAction provision -Wait
     $code = $LASTEXITCODE
 } finally { $ErrorActionPreference = $previousEap }
-if ($code -ne 0) { exit $code }
+if ($code -ne 0) { Exit-LoggerEntry $code bootstrap-failed }
 $runtimePython = Resolve-RuntimePython
 if ($runtimePython) { Invoke-Runtime -Python $runtimePython }
 [Console]::Error.WriteLine("[$commandName] driver completed without a resolvable runtime.")
-exit 1
+Exit-LoggerEntry 1 bootstrap-failed

@@ -123,10 +123,26 @@ def test_runtime_agent_plugins_bootstrap_and_write_their_command_glossary() -> N
         required_hook_names = [
             "hook_client.py" if name == "agent-worktrees" else "write-session-guidance"
         ]
-        if data["sessionStartBootstrap"]:
-            required_hook_names.insert(
-                0, "bootstrap-check.admission" if name == "agent-pull-requests" else "bootstrap-check",
+        if any(
+            "bootstrap-check" in str(hook.get(field, ""))
+            for hook in command_hooks
+            for field in ("bash", "powershell")
+        ):
+            failures.append(
+                f"{name}: {hooks_rel} must not wire bootstrap-check in sessionStart"
             )
+        # Plugins whose static command catalog is consolidated into agent-worktrees'
+        # single sessionStart pass retire their own per-plugin write-session-guidance hook
+        # and ship their static guidance as always-applied plugin rules
+        # (rules/*.mdc) instead (#15385).
+        consolidated_static = (
+            name != "agent-worktrees"
+            and not command_hooks
+            and any((plugin / "rules").glob("*.mdc"))
+            and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
+        )
+        if consolidated_static:
+            continue
         for shell_field, required_hooks in (
             (
                 "bash",
@@ -190,9 +206,8 @@ def canonical_agent_roster(
     (plugin / "hooks.json").write_text(json.dumps({
         "hooks": {"sessionStart": [
             {"type": "command",
-             "bash": f"$COPILOT_PLUGIN_ROOT/scripts/{stem}.sh",
-             "powershell": f"$COPILOT_PLUGIN_ROOT/scripts/{stem}.ps1"}
-            for stem in ("bootstrap-check", "write-session-guidance")
+             "bash": "$COPILOT_PLUGIN_ROOT/scripts/write-session-guidance.sh",
+             "powershell": "$COPILOT_PLUGIN_ROOT/scripts/write-session-guidance.ps1"}
         ]},
     }), encoding="utf-8")
     outputs: dict[Path, str | bytes] = {

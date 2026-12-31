@@ -91,9 +91,8 @@ def admit(state: Any, request: ReadRequest) -> KnownSource:
     if mgr is None:
         raise ObservationError("source-unavailable", "session manager is not ready")
     generation = text(getattr(mgr, "_generation_id", None), "hosting generation")
-    # get_session is an in-memory lookup, but also accepts ACP aliases: reject
-    # that alias rather than making it a new observation admission.
-    session = mgr.get_session(selection.session_id)
+    # A native alias is not a new observation admission.
+    session = mgr.get_session(selection.session_id, exact=True)
     if session is not None and session.session_id == selection.session_id:
         worktree = session.target.worktree_id
         project = session.target.project
@@ -108,6 +107,12 @@ def admit(state: Any, request: ReadRequest) -> KnownSource:
         if row.get("status") != "live":
             raise ObservationError("source-unavailable", "represented registration is not live")
         worktree, project = row.get("worktree_id"), None
+        if worktree != selection.worktree_id or project != selection.project:
+            from .represented_scope import registration_scope
+
+            scoped = registration_scope(state, row)
+            if scoped is not row:
+                worktree, project = scoped.get("worktree_id"), scoped.get("repo")
         from .live_representation import MergePendingError
 
         try:

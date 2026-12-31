@@ -15,7 +15,7 @@ from machine_transport import detect_platform
 import pytest
 
 from agent_worktrees import __main__ as m
-from agent_worktrees import claim_providers, claims_owner
+from agent_worktrees import claim_providers, claims_cli, claims_owner
 from agent_worktrees import activity, peer_launch_adapter, tracking_claims, tracking_lifecycle
 from agent_worktrees._peer_launch import ContextRefused
 from agent_worktrees import config as cfg
@@ -26,12 +26,28 @@ from agent_worktrees import worktree_identity
 
 # --- parser + registration --------------------------------------------------
 
-def test_claims_parser_optional_id() -> None:
+def test_claims_parser_explicit_worktree_id() -> None:
     args = m.build_parser().parse_args(["claims"])
     assert args.command == "claims"
     assert args.target == []
-    args2 = m.build_parser().parse_args(["claims", "wt-x", "--json"])
-    assert args2.target == ["wt-x"] and args2.json is True
+    args2 = m.build_parser().parse_args(
+        ["claims", "show", "--worktree-id", "wt-x", "--json"])
+    assert args2.target == ["show"] and args2.claim_worktree_ids == ["wt-x"]
+    assert args2.json is True
+
+
+@pytest.mark.parametrize("columns", ["40", "80"])
+def test_claims_help_preserves_the_runtime_capability_token(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], columns: str,
+) -> None:
+    monkeypatch.setenv("COLUMNS", columns)
+    with pytest.raises(SystemExit) as result:
+        m.build_parser().parse_args(["claims", "--help"])
+
+    assert result.value.code == 0
+    help_text = capfd.readouterr().out
+    assert "agent-worktrees.claims-cli/v1" in help_text
+    assert "explicit-worktree-selector-v1" in help_text
 
 
 def test_claims_release_parser() -> None:
@@ -90,7 +106,15 @@ def test_inbound_parses_dispatch_output(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
     captured: dict[str, Any] = {}
 
-    def _run(provider: claim_providers.ClaimProviderManifest, *, callback_args: tuple[str, ...], legacy_command: tuple[str, ...], timeout: float, cwd: str | None=None) -> _Proc:
+    def _run(
+        provider: claim_providers.ClaimProviderManifest,
+        *,
+        callback_args: tuple[str, ...],
+        legacy_command: tuple[str, ...],
+        timeout: float,
+        cwd: str | None = None,
+        failure: dict[str, Any] | None = None,
+    ) -> _Proc:
         captured["provider"] = provider.plugin
         captured["callback_args"] = callback_args
         captured["legacy_command"] = legacy_command
@@ -132,7 +156,53 @@ def test_inbound_handles_dispatch_error(monkeypatch: pytest.MonkeyPatch) -> None
         lambda *a, **k: _Proc(),
     )
     res = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
-    assert res["available"] is False and res["reason"] == "boom"
+    assert res == {"available": False, "reason": "boom", "exit_code": 2}
+
+
+def test_inbound_truncates_stderr_and_surfaces_exit_code_when_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import claim_providers as cp
+    provider = cp.ClaimProviderManifest(
+        namespace="dispatch-task", plugin="agent-dispatch@marketplace",
+        plugin_root="/x", status_command=("agent-dispatch",))
+    monkeypatch.setattr(claim_providers, "discover_claim_providers",
+                        lambda *a, **k: ({"dispatch-task": provider}, ()))
+
+    class _EmptyErr:
+        returncode = 3
+        stdout = ""
+        stderr = "   \n "
+
+    monkeypatch.setattr(claim_providers, "_run_provider_process", lambda *a, **k: _EmptyErr())
+    res_empty = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
+    assert res_empty == {"available": False, "reason": "agent-dispatch exited 3", "exit_code": 3}
+
+    class _LongErr:
+        returncode = 1
+        stdout = ""
+        stderr = "error: " + ("x" * 700)
+
+    monkeypatch.setattr(claim_providers, "_run_provider_process", lambda *a, **k: _LongErr())
+    res_long = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
+    assert res_long["available"] is False
+    assert res_long["exit_code"] == 1
+    assert len(res_long["reason"]) <= 512
+    assert res_long["reason"].endswith("...")
+
+    class _BadJson:
+        returncode = 0
+        stdout = "not-json output"
+        stderr = ""
+
+    monkeypatch.setattr(claim_providers, "_run_provider_process", lambda *a, **k: _BadJson())
+    res_bad = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
+    assert res_bad == {
+        "available": False,
+        "reason": "unparseable agent-dispatch output",
+        "exit_code": 0,
+        "detail": "not-json output",
+    }
 
 
 def test_inbound_refuses_unsafe_identity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,7 +217,11 @@ def test_inbound_refuses_unsafe_identity(monkeypatch: pytest.MonkeyPatch) -> Non
     called = {"n": 0}
     monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: called.__setitem__("n", 1))
     res = m._dispatch_assigned_tasks("anomalous-potato&whoami", "wt-a", "")
-    assert res["available"] is False
+    assert res == {
+        "available": False,
+        "reason": "agent-dispatch call failed",
+        "detail": "invalid worktree identity argument",
+    }
     assert called["n"] == 0
 
 
@@ -201,7 +275,46 @@ def test_inbound_refusal_does_not_fallback_to_legacy(monkeypatch: pytest.MonkeyP
     )
     monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: pytest.fail("legacy fallback used"))
     res = m._dispatch_assigned_tasks("anomalous-potato", "wt-a", "")
-    assert res == {"available": False, "reason": "agent-dispatch call failed"}
+    assert res == {"available": False, "reason": "agent-dispatch call failed", "detail": "refused"}
+
+
+def test_claims_show_text_includes_inbound_exit_code_and_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        m,
+        "_dispatch_assigned_tasks",
+        lambda *_a: {"available": False, "reason": "agent-dispatch call failed", "detail": "refused"},
+    )
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = m.cmd_claims(
+            argparse.Namespace(
+                target=["show"], claim_worktree_ids=["wt-A"], json=False,
+                dry_run=False, expected_record_nonce=None, expected_claim_nonce=None,
+                expected_kind=None,
+            )
+        )
+    assert rc == 0
+    assert "(unavailable: agent-dispatch call failed (refused))" in buf.getvalue()
+
+    monkeypatch.setattr(
+        m,
+        "_dispatch_assigned_tasks",
+        lambda *_a: {"available": False, "reason": "boom", "exit_code": 2},
+    )
+    buf2 = io.StringIO()
+    with redirect_stdout(buf2):
+        rc2 = m.cmd_claims(
+            argparse.Namespace(
+                target=["show"], claim_worktree_ids=["wt-A"], json=False,
+                dry_run=False, expected_record_nonce=None, expected_claim_nonce=None,
+                expected_kind=None,
+            )
+        )
+    assert rc2 == 0
+    assert "(unavailable: boom (exit=2))" in buf2.getvalue()
 
 
 # --- cmd_claims end-to-end --------------------------------------------------
@@ -265,12 +378,134 @@ def test_claims_json_outbound_and_owner(monkeypatch: pytest.MonkeyPatch, tmp_pat
           resources=[claim])
     rc = m.cmd_claims(argparse.Namespace(target=["wt-A"], json=True))
     assert rc == 0
-    out = json.loads(capfd.readouterr().out)
+    captured = capfd.readouterr()
+    out = json.loads(captured.out)
     assert out["worktree_id"] == "wt-A"
     assert out["owner_ref"] == "anomalous-potato/test-chamber/wt-owner#s1"
     assert len(out["outbound"]) == 1
     assert out["outbound"][0]["ref"] == "anomalous-potato/copilot-extensions/wt-B"
     assert out["inbound"]["available"] is False
+    assert "Deprecated positional worktree selector" in captured.err
+
+
+@pytest.mark.parametrize("selection", [[], ["--worktree-id", "wt-A"]])
+def test_claims_show_reads_the_full_ledger_without_a_show_worktree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    capfd: pytest.CaptureFixture[str], selection: list[str],
+) -> None:
+    claim = tracking_claims.ResourceClaim(kind="task", ref="task-example", state="at-rest")
+    _seed(tmp_path, monkeypatch, owner_ref="host/project/creator", resources=[claim])
+    args = m.build_parser().parse_args(["claims", "show", *selection, "--json"])
+
+    assert m.cmd_claims(args) == 0
+
+    captured = capfd.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["worktree_id"] == "wt-A"
+    assert payload["owner_ref"] == "host/project/creator"
+    assert payload["outbound"][0]["ref"] == "task-example"
+    assert payload["inbound"]["available"] is False
+    assert "Deprecated" not in captured.err
+
+
+@pytest.mark.parametrize("argv", [
+    ["claims", "show", "wt-A", "--json"],
+    ["claims", "show", "--worktree-id", "wt-A", "--worktree-id", "wt-B", "--json"],
+    ["claims", "show", "--worktree-id", "../outside", "--json"],
+    ["claims", "show", "--owner-ref", "host/project/wt-A", "--json"],
+    ["claims", "wt-A", "--expected-record-nonce", "record-pin", "--json"],
+    ["claims", "sweep", "--worktree-id", "wt-A", "--apply", "--json"],
+    ["claims", "add", "task", "task-example", "--worktree-id", "wt-A",
+     "--owner-ref", "host/project/wt-B", "--json"],
+    ["claims", "add", "task", "task-example", "--worktree", "wt-A",
+     "--owner-ref", "host/project/wt-B", "--json"],
+])
+def test_claims_rejects_ambiguous_or_unenforceable_selectors_before_effects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    capfd: pytest.CaptureFixture[str], argv: list[str],
+) -> None:
+    _seed(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        claims_cli, "_dispatch_claim",
+        lambda *a, **k: pytest.fail("invalid selector reached a claim mutation"),
+    )
+    monkeypatch.setattr(
+        claims_cli, "_claims_sweep",
+        lambda *a, **k: pytest.fail("ignored selector widened a sweep"),
+    )
+
+    assert m.cmd_claims(m.build_parser().parse_args(argv)) == 2
+    assert "error" in json.loads(capfd.readouterr().out)
+
+
+def test_claims_typo_is_a_command_error_not_a_missing_worktree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    _seed(tmp_path, monkeypatch)
+    assert m.cmd_claims(m.build_parser().parse_args(["claims", "shwo", "--json"])) == 2
+    error = json.loads(capfd.readouterr().out)["error"]
+    assert "unknown claims command" in error
+    assert "claims show --worktree-id ID" in error
+    assert "worktree not found" not in error
+
+
+@pytest.mark.parametrize("action", ["show", "accept-source"])
+@pytest.mark.parametrize("selector", ["--worktree-id", "--worktree"])
+def test_handoff_actions_reject_ignored_worktree_selectors_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    action: str, selector: str,
+) -> None:
+    monkeypatch.setattr(
+        claims_cli, "_claims_handoff",
+        lambda *a, **k: pytest.fail("ignored selector reached handoff dispatch"),
+    )
+    args = m.build_parser().parse_args([
+        "claims", "handoff", action, "bundle-example", "--actor", "host/project/consumer",
+        selector, "unrelated", "--json",
+    ])
+
+    assert m.cmd_claims(args) == 2
+    assert "does not accept a worktree selector" in json.loads(capfd.readouterr().out)["error"]
+
+
+def test_claims_explicit_owner_selection_preserves_the_release_target(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    tdir = _seed(tmp_path, monkeypatch)
+    tracking_lifecycle.create_new_record(
+        "wt-B", "worktree/wt-B", str(tmp_path / "wt-B"), "test-chamber",
+        "anomalous-potato", detect_platform(), tdir,
+    )
+    mutations: list[dict[str, Any]] = []
+
+    def dispatch(operation: str, payload: dict[str, Any]) -> dict[str, str]:
+        mutations.append({"operation": operation, **payload})
+        return {"action": "released"}
+
+    monkeypatch.setattr(claims_cli, "_dispatch_claim", dispatch)
+    args = m.build_parser().parse_args(
+        ["claims", "release", "show", "--worktree-id", "wt-B", "--json"])
+    assert m.cmd_claims(args) == 0
+    assert [(row["operation"], row["worktree_id"], row["ref"]) for row in mutations] == [
+        ("claim_release", "wt-B", "show"),
+    ]
+    assert json.loads(capfd.readouterr().out)["worktree_id"] == "wt-B"
+
+
+def test_claims_transitive_forwards_the_named_worktree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected: list[str | None] = []
+
+    def show_transitive(args: argparse.Namespace, wid: str | None) -> int:
+        selected.append(wid)
+        return 0
+
+    monkeypatch.setattr(claims_cli, "_claims_transitive", show_transitive)
+    args = m.build_parser().parse_args(
+        ["claims", "transitive", "--worktree-id", "wt-selected", "--json"])
+    assert m.cmd_claims(args) == 0
+    assert selected == ["wt-selected"]
 
 
 def test_claims_show_includes_abandoned_resource(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
@@ -330,7 +565,8 @@ def test_claims_missing_worktree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     monkeypatch.setattr("agent_worktrees.config.load_config",
                         lambda *a, **k: types.SimpleNamespace(machine="m"))
     monkeypatch.setattr(worktree_identity, "_infer_worktree_id", lambda wid, cfg_: "ghost")
-    rc = m.cmd_claims(argparse.Namespace(target=["ghost"], json=True))
+    rc = m.cmd_claims(m.build_parser().parse_args(
+        ["claims", "show", "--worktree-id", "ghost", "--json"]))
     assert rc == 1
 
 
@@ -366,7 +602,7 @@ def _seed_project_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, projec
     tracking.save_record(rec, tdir / f"{worktree_id}.yaml")
     monkeypatch.setattr(
         "agent_worktrees.installer.read_projects_registry",
-        lambda: {"projects": {"proj-a": {}, "proj-b": {}}},
+        lambda **_kw: {"projects": {"proj-a": {}, "proj-b": {}}},
     )
     monkeypatch.setattr(
         "agent_worktrees.config.project_dir",

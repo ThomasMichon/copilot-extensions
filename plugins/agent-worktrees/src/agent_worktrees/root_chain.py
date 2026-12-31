@@ -31,9 +31,12 @@ further -- both are at their ``tools/check-module-size.py`` ceiling (see
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import cast
 
 from . import config as cfg
 from . import tracking
+from .codename_attribution import public_codename
 
 #: Defensive cap on chain depth -- protects against a corrupted/cyclic
 #: owner_ref graph (hand-edited YAML, a bug elsewhere) looping forever. A
@@ -70,28 +73,27 @@ def _is_safe_path_component(value: str | None) -> bool:
     return value not in (".", "..")
 
 
-def _freeze_path(project: str | None, worktree_id: str):
+def _freeze_path(project: str | None, worktree_id: str) -> Path:
     return cfg.tracking_dir(project) / f"{worktree_id}{_FREEZE_SUFFIX}"
 
 
 def _hop_identity(
     project: str | None, record: tracking.WorktreeRecord,
 ) -> tuple[str | None, str, str, str] | None:
-    """One hop's identity fingerprint: ``(project, worktree_id, owner_ref,
-    creation_nonce)``, lazily BACKFILLING ``creation_nonce`` (under this
-    record's own tracking-record lock) when *record* predates that field --
-    the same first-touch backfill pattern
-    ``codename_tracking.ensure_codename`` already uses for the primary
-    codename. Without this, a legacy worktree (created before this field
-    existed) would NEVER satisfy the freeze guarantee -- every call would
-    permanently re-derive its root-publish decision from live config,
-    silently reopening the exact retroactive-exposure gap freezing exists
-    to close, for every worktree that predates this release. Returns
-    ``None`` only when the backfill itself fails (a lock contention or
-    write error -- best-effort, never raises; that hop simply can't freeze
-    THIS time, tried again next call).
+    """Bind one hop to its nonce or verified nonce-free relocation identity.
+
+    Other older records retain the normal locked first-touch nonce backfill.
+    A relocated legacy record must keep birth metadata absent without losing
+    the chain's frozen publication decision.
     """
-    nonce = _ensure_creation_nonce(record, project)
+    nonce = record.creation_nonce
+    if not nonce:
+        from .checkout_legacy_identity import attribution_identity
+
+        path = cfg.tracking_dir(project) / f"{record.worktree_id}.yaml"
+        nonce = attribution_identity(record, path) or ""
+    if not nonce:
+        nonce = _ensure_creation_nonce(record, project)
     if not nonce:
         return None
     return (project, record.worktree_id, record.owner_ref or "", nonce)
@@ -125,7 +127,7 @@ def _ensure_creation_nonce(
 
 
 def _chain_identity_key(
-    chain: tuple[tuple[str | None, str, str, str], ...],
+    chain: tuple[tuple[str | None, str, str, str] | None, ...],
 ) -> str | None:
     """A stable, comparable fingerprint of an ENTIRE walked chain (leaf
     through root, inclusive) -- not just the leaf. Binding only to the
@@ -139,7 +141,7 @@ def _chain_identity_key(
     """
     if any(hop is None for hop in chain):
         return None
-    return json.dumps([list(hop) for hop in chain])
+    return json.dumps([list(hop) for hop in chain if hop is not None])
 
 
 def _load_frozen_root(
@@ -251,7 +253,7 @@ def _load_local_record(
     return record
 
 
-def _load_root_config(root_project: str | None):
+def _load_root_config(root_project: str | None) -> cfg.Config | None:
     """Load *root_project*'s own layered config, or ``None`` on any failure."""
     try:
         return (
@@ -360,9 +362,12 @@ def _walk_to_root(
     """
     current = record
     current_project = project
-    chain: list[tuple[str | None, str, str, str] | None] = [
-        _hop_identity(project, record),
-    ]
+    try:
+        chain: list[tuple[str | None, str, str, str] | None] = [
+            _hop_identity(project, record),
+        ]
+    except (OSError, ValueError):
+        return None
     seen: set[tuple[str | None, str]] = set()
     # _MAX_CHAIN_DEPTH + 1: a chain of exactly the documented cap's worth of
     # ANCESTORS needs one more iteration than that to actually CONFIRM the
@@ -400,7 +405,10 @@ def _walk_to_root(
             return None  # owner record gone/unreadable; chain unresolved
         current = parent
         current_project = parent_project
-        chain.append(_hop_identity(parent_project, parent))
+        try:
+            chain.append(_hop_identity(parent_project, parent))
+        except (OSError, ValueError):
+            return None
     else:
         return None  # exceeded depth cap; treat as unresolved
 
@@ -415,6 +423,7 @@ def resolve_root_codename(
     project: str | None = None,
     this_machine: str | None = None,
     ensure: bool = True,
+    include_short_id: bool = False,
 ) -> str | None:
     """Walk *record*'s ``owner_ref`` chain to its root, returning the root
     worktree's own public-safe codename -- or ``None`` when there is no
@@ -422,11 +431,17 @@ def resolve_root_codename(
     machine, the chain is cyclic/exceeds the depth cap, an intermediate
     owner record can't be loaded, or the resolved root's own codename can't
     be determined/isn't safe to publish.
+    A failed nonce-free relocation witness makes the whole walk unresolved;
+    it never falls back to live configuration for an unfrozen decision.
 
     *project* is *record*'s own project identity (defaults to the active
     project when omitted) -- used only to resolve a BARE (same-repo)
     ``owner_ref`` at the first hop; each subsequent bare hop resolves within
     its own immediate parent's project, never the caller's.
+
+    *include_short_id* pairs the returned name with the validated root's
+    allocation suffix from this same chain snapshot. The frozen name/schema
+    stays compatible with older readers; no second walk supplies the suffix.
 
     Never returns *record*'s own codename: a childless/root worktree has no
     chain worth annotating -- the caller's existing ``codename=`` marker
@@ -444,7 +459,8 @@ def resolve_root_codename(
     predating ``creation_nonce`` (a worktree created before this field
     existed) gets that hop's nonce lazily BACKFILLED on first touch
     (:func:`_ensure_creation_nonce`, same first-touch pattern as the
-    primary codename) and then freezes normally from then on; only an
+    primary codename), or uses its verified nonce-free relocation identity
+    without backfilling birth metadata, and then freezes normally; only an
     actual backfill failure this call (a lock contention or write error)
     falls back to computing fresh, unfrozen, for that one call. The read-check -> compute -> write
     is itself serialized under this worktree's own tracking record lock
@@ -479,8 +495,11 @@ def resolve_root_codename(
     root, root_project, chain = walked
     chain_key = _chain_identity_key(chain)
 
+    def _format(name: str | None, ancestor: tracking.WorktreeRecord) -> str | None:
+        return public_codename(name, ancestor.worktree_id) if name and include_short_id else name
+
     def _compute() -> str | None:
-        return _ensure_publishable_root_codename(root, root_project, ensure=ensure)
+        return _format(_ensure_publishable_root_codename(root, root_project, ensure=ensure), root)
 
     if chain_key is None:
         # Some hop's creation_nonce backfill failed THIS call (a lock
@@ -498,7 +517,7 @@ def resolve_root_codename(
 
     frozen, frozen_codename = _load_frozen_root(project, record.worktree_id, chain_key)
     if frozen:
-        return frozen_codename
+        return _format(frozen_codename, root)
 
     if not _is_safe_path_component(record.worktree_id) or (
         project is not None and not _is_safe_path_component(project)
@@ -516,7 +535,7 @@ def resolve_root_codename(
             project, record.worktree_id, chain_key,
         )
         if frozen:
-            return frozen_codename
+            return _format(frozen_codename, root)
         # Bounded revalidate-before-freeze: a claim handoff can rewrite an
         # ANCESTOR's owner_ref under ITS OWN record lock (not this freeze
         # lock) at any moment, including between the walk above and this
@@ -526,8 +545,7 @@ def resolve_root_codename(
         # freezing; a changed chain retries against the NEW snapshot
         # rather than persisting a stale one. The tiny, fixed retry cap
         # guards against looping forever under a pathological rapid-fire
-        # handoff; exhausting it returns the last computed result UNFROZEN
-        # (safe -- the next call simply redoes this).
+        # handoff; exhausting it omits the unstable root for this publication.
         cur_root, cur_root_project, cur_chain_key = root, root_project, chain_key
         for _ in range(3):
             result = _ensure_publishable_root_codename(
@@ -545,16 +563,16 @@ def resolve_root_codename(
                     _freeze_root(
                         project, record.worktree_id, new_chain_key, result,
                     )
-                return result
+                return _format(result, cur_root)
             if new_chain_key is None:
-                return result  # can no longer freeze at all; return as-is
+                return None
             cur_root, cur_root_project, cur_chain_key = (
                 new_root, new_root_project, new_chain_key,
             )
-        return result  # exhausted retries; return last computed, unfrozen
+        return None  # no stable root snapshot within the bounded retries
 
 
-def root_codename_for_marker(record: tracking.WorktreeRecord, config) -> str | None:
+def root_codename_for_marker(record: tracking.WorktreeRecord, config: object) -> str | None:
     """``resolve_root_codename`` convenience wrapper for a PR-marker publish
     site: resolves *record*'s own repo project name off *config* and
     swallows any error -- a best-effort annotation must never block or alter
@@ -562,13 +580,13 @@ def root_codename_for_marker(record: tracking.WorktreeRecord, config) -> str | N
     """
     try:
         repo_name = getattr(config, "repo_name", None) or None
-        return resolve_root_codename(record, project=repo_name)
+        return resolve_root_codename(record, project=repo_name, include_short_id=True)
     except Exception:
         return None
 
 
 def _identity_field_for_marker(
-    record: tracking.WorktreeRecord | None, config, *, head: str = "",
+    record: tracking.WorktreeRecord | None, config: object, *, head: str = "",
 ) -> str | None:
     """Best-effort ``enc=<identity>`` field for a publish site -- never
     raises; a resolution failure (missing key, missing ``cryptography``,
@@ -576,18 +594,27 @@ def _identity_field_for_marker(
     shape. *record* may be ``None`` (an untracked worktree), in which case
     there is nothing to encrypt.
     """
-    if record is None:
-        return None
     from . import identity_marker
 
+    if record is None:
+        if identity_marker.is_encrypted_identity_required():
+            raise identity_marker.IdentityMarkerError(
+                "Encrypted PR attribution is required, but no managed worktree record is available."
+            )
+        return None
     project = getattr(config, "repo_name", None) or ""
-    return identity_marker.identity_marker_field_for_record(
+    token = identity_marker.identity_marker_field_for_record(
         record, project=project, head=head, this_machine=getattr(config, "machine", "") or "",
     )
+    if not token and identity_marker.is_encrypted_identity_required():
+        raise identity_marker.IdentityMarkerError(
+            "Encrypted PR attribution is required, but source identity encryption produced no envelope."
+        )
+    return token
 
 
 def build_codename_marker_with_root(
-    codename: str, record: tracking.WorktreeRecord, config, head: str = "",
+    codename: str, record: tracking.WorktreeRecord, config: object, head: str = "",
 ) -> str:
     """One-call convenience for a PR-marker publish site: builds the
     ``codename`` marker augmented with a best-effort ``root=<codename>``
@@ -600,7 +627,7 @@ def build_codename_marker_with_root(
     from .providers import attribution as attr
 
     return attr.build_codename_marker(
-        codename,
+        public_codename(codename, record.worktree_id),
         root=root_codename_for_marker(record, config),
         identity=_identity_field_for_marker(record, config, head=head),
     )
@@ -611,7 +638,7 @@ def compose_codename_body(
     codename: str | None,
     marker_published: bool,
     record: tracking.WorktreeRecord | None,
-    config,
+    config: object,
     *,
     head: str = "",
 ) -> str:
@@ -627,12 +654,19 @@ def compose_codename_body(
     is then never requested by the caller, but this degrades safely either
     way by treating it the same as "no root/identity to resolve".
     """
+    from . import identity_marker
     from .providers import attribution as attr
 
     if not marker_published:
+        if identity_marker.is_encrypted_identity_required():
+            raise identity_marker.IdentityMarkerError(
+                "Encrypted PR attribution is required, but codename source attribution "
+                "could not be published for this worktree."
+            )
         return attr.strip_marker(body or "")
     root = root_codename_for_marker(record, config) if record is not None else None
     identity = _identity_field_for_marker(record, config, head=head)
+    name = public_codename(cast(str, codename), record.worktree_id) if record else cast(str, codename)
     return attr.append_marker(
-        body or "", attr.build_codename_marker(codename, root=root, identity=identity),
+        body or "", attr.build_codename_marker(name, root=root, identity=identity),
     )

@@ -692,6 +692,476 @@ def test_explicit_remote_qualified_mode_is_fenced_and_cannot_hit_a_colliding_exa
         hosting.close()
 
 
+@pytest.mark.parametrize(
+    "row,expected",
+    [
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "live", "liveness": "fresh"},
+         "live:host-a:proj:wt"),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "expired", "liveness": "expired"},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "wedged", "liveness": "wedged"},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "live", "liveness": "stale"},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "taken-over"},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "live",
+          "liveness": "idle", "updated_at": time.time() - 600},
+         None),
+        ({"machine": "host-a", "repo": "proj", "worktree_id": "wt", "status": "live",
+          "liveness": "idle", "updated_at": time.time()},
+         "live:host-a:proj:wt"),
+    ],
+)
+def test_non_routable_registration_rejected_for_reply_address(
+    row: dict[str, Any], expected: str | None,
+) -> None:
+    parsed = LivePeerAddress.from_registration(row)
+    assert (str(parsed) if parsed is not None else None) == expected
+
+
+def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, hosting = Database(tmp_path / "source.db"), Database(tmp_path / "hosting.db")
+    try:
+        _register(hosting, "recipient", "host-b", worktree="wt-b")
+        source_app, source_client = _bridge(source)
+        source_app.state.resolver = SimpleNamespace(
+            _local_machine=SimpleNamespace(key="host-a"), agents={},
+        )
+        _hosting_app, hosting_client = _bridge(hosting)
+        _route_through_versioned_carrier(source_app, hosting_client, 5)
+        monkeypatch.setattr(cli, "_get_client", lambda: source_client)
+        monkeypatch.setattr(cli, "_live_sender_label", lambda _: "wt-a")
+
+        # Transition 1: first send while unregistered -> reply_to omitted; retry after registering
+        # with the same idempotency key reuses omission instead of raising HTTP 409 conflict.
+        args1 = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed transition 1",
+            reply_to="live:host-a:project-a:wt-a",
+            idempotency_key="key-unreg-to-reg",
+            no_wait=True,
+            json=True,
+        )
+        cli._cmd_send(args1)
+        first = json.loads(capsys.readouterr().out)
+        _register(source, "sender-live", "host-a", project="project-a", worktree="wt-a")
+        cli._cmd_send(args1)
+        retry1 = json.loads(capsys.readouterr().out)
+        assert retry1["message_id"] == first["message_id"]
+        assert retry1["duplicate"] is True
+
+        # Transition 2: first send while freshly registered -> reply_to kept; retry after lease
+        # expires with the same idempotency key reuses original reply_to without HTTP 409.
+        args2 = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed transition 2",
+            reply_to="live:host-a:project-a:wt-a",
+            idempotency_key="key-reg-to-expired",
+            no_wait=True,
+            json=True,
+        )
+        cli._cmd_send(args2)
+        second = json.loads(capsys.readouterr().out)
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-live"),
+        )
+        cli._cmd_send(args2)
+        retry2 = json.loads(capsys.readouterr().out)
+        assert retry2["message_id"] == second["message_id"]
+        assert retry2["duplicate"] is True
+
+        # Transition 3: reusing the same idempotency_key with a DIFFERENT unregistered
+        # local reply_to must be rejected (HTTP 409 idempotency_conflict), not treated
+        # as a duplicate after both normalize to None.
+        args_conflict = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed transition 1",
+            reply_to="live:host-a:project-a:wt-other-unregistered",
+            idempotency_key="key-unreg-to-reg",
+            no_wait=True,
+            json=True,
+        )
+        with pytest.raises(BridgeClientError) as conflict:
+            cli._cmd_send(args_conflict)
+        assert conflict.value.status == 409
+        assert isinstance(conflict.value.detail, dict)
+        assert conflict.value.detail["code"] == "idempotency_conflict"
+
+        # Unread owner cache (503 owner_source_unavailable) must omit local reply_to
+        # rather than forwarding an unverified address.
+        from agent_bridge.live_peer_address import verify_local_reply_to
+
+        source_app.state.worktree_discovery_cache = SimpleNamespace(
+            _refresh=SimpleNamespace(initialized=False),
+            get_all=lambda: {},
+        )
+        eff, reason = verify_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-never-seen", now=time.time(),
+        )
+        assert eff is None
+        assert reason == "local_reply_to_unverified"
+
+        # Transition 4 (automatic reply-to without --reply-to): fresh registration on
+        # first attempt supplies qualified reply-to; after registration becomes stale,
+        # unchanged keyed retry sends reply_to=None (reply_to_auto=True) and recovers
+        # the original message as an idempotent duplicate (zero HTTP 409).
+        source_app.state.worktree_discovery_cache = None
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "sender-auto")
+        monkeypatch.setattr(cli, "_worktrees_get", lambda _: "/fixture/wt-auto")
+        args_auto = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed auto fresh-to-stale",
+            idempotency_key="key-auto-fresh-to-stale",
+            no_wait=True,
+            json=True,
+        )
+        cli._cmd_send(args_auto)
+        auto_first = json.loads(capsys.readouterr().out)
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        cli._cmd_send(args_auto)
+        auto_retry = json.loads(capsys.readouterr().out)
+        assert auto_retry["message_id"] == auto_first["message_id"]
+        assert auto_retry["duplicate"] is True
+
+        # Transition 5 (stale-to-fresh automatic keyed retry): first attempt while stale
+        # forwards reply_to=None; after sender re-registers, retry still forwards None and
+        # the human CLI output reports "(no reply-to:" rather than the newly computed address.
+        args_auto2 = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed auto stale-to-fresh",
+            idempotency_key="key-auto-stale-to-fresh",
+            no_wait=True,
+            json=False,
+        )
+        cli._cmd_send(args_auto2)
+        capsys.readouterr()
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        cli._cmd_send(args_auto2)
+        retry_human = capsys.readouterr()
+        assert "(no reply-to:" in retry_human.out
+        assert "reply-to: live:host-a:project-a:wt-auto" not in retry_human.out
+
+        # Transition 6 (404 proven non-admission): initial send to an unregistered target
+        # fails with 404; after sender expires and target registers, retry re-evaluates
+        # and omits the now-stale local reply_to instead of replaying it.
+        args_404 = argparse.Namespace(
+            target="live:host-b:project-a:wt-late-recipient",
+            prompt="refused then retried",
+            reply_to="live:host-a:project-a:wt-auto",
+            idempotency_key="key-404-reeval",
+            no_wait=True,
+            json=True,
+        )
+        with pytest.raises(SystemExit) as not_found:
+            cli._cmd_send(args_404)
+        assert not_found.value.code == 69
+        capsys.readouterr()
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        _register(hosting, "late-recipient", "host-b", worktree="wt-late-recipient")
+        cli._cmd_send(args_404)
+        retried_after_404 = json.loads(capsys.readouterr().out)
+        assert retried_after_404["reply_to"] is None
+        assert retried_after_404["reply_to_omitted_reason"] == "local_reply_to_unregistered"
+        late_msgs = hosting.list_pending_live_messages("late-recipient")
+        assert len(late_msgs) == 1 and late_msgs[0]["reply_to"] is None
+
+        # Transition 7 (successful send -> transient recipient 404 -> recipient recovery):
+        # a 404 on a retry MUST NOT clear the already-accepted reply-to binding; if the
+        # sender then becomes stale and retries again after recipient recovery, the retry
+        # still forwards the original reply_to and gets duplicate=True (no HTTP 409).
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        args_transient_404 = argparse.Namespace(
+            target="live:host-b:project-a:wt-late-recipient",
+            prompt="accepted then recipient transiently 404",
+            reply_to="live:host-a:project-a:wt-auto",
+            idempotency_key="key-accepted-then-404-then-recover",
+            no_wait=True,
+            json=True,
+        )
+        cli._cmd_send(args_transient_404)
+        accepted_first = json.loads(capsys.readouterr().out)
+        # Recipient temporarily expires -> retry sees 404 session_not_found.
+        hosting.execute_write(
+            "UPDATE live_sessions SET status='expired', updated_at=? WHERE session_id=?",
+            (time.time() - 600, "late-recipient"),
+        )
+        with pytest.raises(SystemExit) as transient_404:
+            cli._cmd_send(args_transient_404)
+        assert transient_404.value.code == 69
+        capsys.readouterr()
+        # Sender becomes stale AND recipient recovers -> retry must still return the
+        # original receipt as a duplicate rather than failing with 409 idempotency_conflict.
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        _register(hosting, "late-recipient", "host-b", worktree="wt-late-recipient")
+        cli._cmd_send(args_transient_404)
+        recovered_retry = json.loads(capsys.readouterr().out)
+        assert recovered_retry["message_id"] == accepted_first["message_id"]
+        assert recovered_retry["duplicate"] is True
+
+        # Transition 8 (overlapping double-404 vs overlapping 404 + accepted):
+        # Two overlapping same-key sends that both get 404 must release the binding
+        # once both settle, so a later retry after sender expiry re-evaluates and omits
+        # the stale reply_to. Conversely, if one overlapping send is accepted/uncertain,
+        # the binding becomes sticky and survives the other's 404.
+        from agent_bridge.live_peer_address import bind_local_reply_to, settle_reply_to_decision
+
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        now_t = time.time()
+        eff_a, reason_a, tok_a = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=now_t,
+            host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404",
+        )
+        eff_b, reason_b, tok_b = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=now_t,
+            host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404",
+        )
+        assert eff_a == eff_b == "live:host-a:project-a:wt-auto"
+        assert reason_a is None and reason_b is None
+        assert tok_a and tok_a == tok_b
+        # First overlapping 404 keeps the binding alive while the second is still in flight.
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404", origin_token=tok_a,
+            admitted_or_uncertain=False,
+        )
+        assert source.execute_read(
+            "SELECT in_flight, sticky FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-overlapping-double-404",),
+        )[0]["in_flight"] == 1
+        # Second overlapping 404 settles the last outstanding attempt -> binding deleted.
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404", origin_token=tok_b,
+            admitted_or_uncertain=False,
+        )
+        assert source.execute_read(
+            "SELECT 1 FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-overlapping-double-404",),
+        ) == []
+        # Sender now expires -> next retry re-evaluates fresh and omits stale reply_to.
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        eff_c, reason_c, tok_c = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-double-404",
+            idempotency_key="key-overlapping-double-404",
+        )
+        assert eff_c is None and reason_c == "local_reply_to_unregistered" and tok_c
+
+        # Overlapping 404 + accepted (200) keeps the binding sticky.
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        _, _, tok_d1 = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200",
+        )
+        _, _, tok_d2 = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200",
+        )
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200", origin_token=tok_d1,
+            admitted_or_uncertain=True,
+        )
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200", origin_token=tok_d2,
+            admitted_or_uncertain=False,
+        )
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        eff_d3, reason_d3, _ = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-mixed",
+            idempotency_key="key-overlapping-404-and-200",
+        )
+        assert eff_d3 == "live:host-a:project-a:wt-auto" and reason_d3 is None
+
+        # Transition 9 (readiness refusal before binding): when Bridge is still
+        # initializing (ready=False -> HTTP 503), no reply-to binding is allocated;
+        # after sender expires and Bridge becomes ready, same-key retry evaluates fresh
+        # and omits the stale reply_to instead of replaying an un-sent binding.
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        source_app.state.ready = False
+        args_unready = argparse.Namespace(
+            target="live:host-b:project-a:wt-late-recipient",
+            prompt="sent during init",
+            reply_to="live:host-a:project-a:wt-auto",
+            idempotency_key="key-unready-503",
+            no_wait=True,
+            json=True,
+        )
+        with pytest.raises(BridgeClientError) as unready_err:
+            cli._cmd_send(args_unready)
+        assert unready_err.value.status == 503
+        assert source.execute_read(
+            "SELECT 1 FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-unready-503",),
+        ) == []
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        source_app.state.ready = True
+        cli._cmd_send(args_unready)
+        after_ready = json.loads(capsys.readouterr().out)
+        assert after_ready["reply_to"] is None
+        assert after_ready["reply_to_omitted_reason"] == "local_reply_to_unregistered"
+
+        # Transition 10 (replacement interleaving atomicity): while attempt A evaluates
+        # outside the write lock, a conflicting attempt B binds and is refused/deleted,
+        # and a matching attempt C binds; when A enters the atomic write transaction, A
+        # returns C's token AND atomically increments in_flight to 2 so C's 404 cannot
+        # delete the binding while A is still in flight.
+        import agent_bridge.live_peer_address as lpa
+
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        orig_eval = lpa._evaluate_local_reply_to
+        c_token_holder: list[str] = []
+        interleaved = {"done": False}
+
+        def interleaved_eval(state: Any, reply_to_arg: str | None, *, now: float) -> tuple[str | None, str | None]:
+            res = orig_eval(state, reply_to_arg, now=now)
+            if not interleaved["done"]:
+                interleaved["done"] = True
+                # Conflicting B binds and is refused (404 -> deleted), then matching C binds.
+                _, _, tok_b_conflict = bind_local_reply_to(
+                    state, "live:host-a:project-a:wt-other", now=now,
+                    host="host-b", target="live:host-b:project-a:wt-replace",
+                    idempotency_key="key-replace-interleave",
+                )
+                settle_reply_to_decision(
+                    state, host="host-b", target="live:host-b:project-a:wt-replace",
+                    idempotency_key="key-replace-interleave", origin_token=tok_b_conflict,
+                    admitted_or_uncertain=False,
+                )
+                _, _, tok_c_match = bind_local_reply_to(
+                    state, "live:host-a:project-a:wt-auto", now=now,
+                    host="host-b", target="live:host-b:project-a:wt-replace",
+                    idempotency_key="key-replace-interleave",
+                )
+                assert tok_c_match is not None
+                c_token_holder.append(tok_c_match)
+            return res
+
+        monkeypatch.setattr(lpa, "_evaluate_local_reply_to", interleaved_eval)
+        eff_a_rep, reason_a_rep, tok_a_rep = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-replace",
+            idempotency_key="key-replace-interleave",
+        )
+        assert eff_a_rep == "live:host-a:project-a:wt-auto" and reason_a_rep is None
+        assert len(c_token_holder) == 1 and tok_a_rep == c_token_holder[0]
+        row_rep = source.execute_read(
+            "SELECT in_flight, sticky FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-replace-interleave",),
+        )[0]
+        assert row_rep["in_flight"] == 2 and row_rep["sticky"] == 0
+        # C gets 404 -> binding must survive with in_flight=1 while A is in flight.
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-replace",
+            idempotency_key="key-replace-interleave", origin_token=c_token_holder[0],
+            admitted_or_uncertain=False,
+        )
+        row_after_c = source.execute_read(
+            "SELECT in_flight, sticky FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-replace-interleave",),
+        )
+        assert len(row_after_c) == 1 and row_after_c[0]["in_flight"] == 1
+        # A succeeds -> binding becomes sticky=1, in_flight=0.
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-replace",
+            idempotency_key="key-replace-interleave", origin_token=tok_a_rep,
+            admitted_or_uncertain=True,
+        )
+        row_after_a = source.execute_read(
+            "SELECT in_flight, sticky FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-replace-interleave",),
+        )[0]
+        assert row_after_a["in_flight"] == 0 and row_after_a["sticky"] == 1
+    finally:
+        source.close()
+        hosting.close()
+
+
+def test_remote_send_omits_unregistered_local_reply_to_and_keeps_verified_or_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, hosting = Database(tmp_path / "source.db"), Database(tmp_path / "hosting.db")
+    try:
+        _register(hosting, "recipient", "host-b", worktree="wt-b")
+        source_app, source_client = _bridge(source)
+        source_app.state.resolver = SimpleNamespace(_local_machine=SimpleNamespace(key="host-a"))
+        _hosting_app, hosting_client = _bridge(hosting)
+        _route_through_versioned_carrier(source_app, hosting_client, 5)
+        monkeypatch.setattr(cli, "_get_client", lambda: source_client)
+        monkeypatch.setattr(cli, "_live_sender_label", lambda _: "wt-a")
+
+        # 1) Unregistered local reply-to is omitted before forwarding, with a warning.
+        cli._cmd_send(argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="hello without inbox",
+            reply_to="live:host-a:project-a:wt-unregistered",
+            no_wait=True,
+            json=False,
+        ))
+        out = capsys.readouterr()
+        assert "Omitted unroutable reply-to" in out.err
+        assert "(no reply-to:" in out.out
+        msgs = hosting.list_pending_live_messages("recipient")
+        assert len(msgs) == 1 and msgs[0]["reply_to"] is None
+
+        # 2) Registered fresh local reply-to is verified and preserved.
+        _register(source, "sender-live", "host-a", project="project-a", worktree="wt-a")
+        cli._cmd_send(argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="hello with inbox",
+            reply_to="live:host-a:project-a:wt-a",
+            no_wait=True,
+            json=False,
+        ))
+        out2 = capsys.readouterr()
+        assert "reply-to: live:host-a:project-a:wt-a" in out2.out
+        msgs = hosting.list_pending_live_messages("recipient")
+        assert msgs[-1]["reply_to"] == "live:host-a:project-a:wt-a"
+
+        # 3) Foreign-machine reply-to passes through untouched (not verified locally).
+        cli._cmd_send(argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="hello foreign reply-to",
+            reply_to="live:host-c:project-a:wt-c",
+            no_wait=True,
+            json=False,
+        ))
+        msgs = hosting.list_pending_live_messages("recipient")
+        assert msgs[-1]["reply_to"] == "live:host-c:project-a:wt-c"
+    finally:
+        source.close()
+        hosting.close()
+
+
 def test_address_metadata_is_not_a_session_id() -> None:
     assert str(LivePeerAddress.from_registration({
         "machine": "host-a", "repo": "project-a", "worktree_id": "wt-a", "session_id": "temporary",

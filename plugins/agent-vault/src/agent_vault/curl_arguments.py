@@ -6,7 +6,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from .http_bindings import BindingError, destination
+from .http_bindings import SUPPORTED_HTTP_METHODS, BindingError, destination
 
 _VALUES = {
     "-X": "--request",
@@ -43,6 +43,7 @@ _AUTH_HEADERS = {
     "host",
     "cookie",
     "x-api-key",
+    "x-api-secret",
     "x-auth-token",
     "private-token",
     "x-access-token",
@@ -53,11 +54,13 @@ _AUTH_HEADERS = {
 class CurlArguments:
     url: str
     argv: list[str]
+    method: str | None
     discard_errors: bool = False
     write_out: str = ""
+    header_names: frozenset[str] = frozenset()
 
 
-def _header(value: str) -> None:
+def _header(value: str) -> str:
     name, separator, _ = value.partition(":")
     if (
         not separator
@@ -66,6 +69,7 @@ def _header(value: str) -> None:
         or any(ord(character) < 32 or ord(character) == 127 for character in value)
     ):
         raise BindingError("Caller authentication, Host and file-based headers are not allowed")
+    return name.lower()
 
 
 def _seconds(value: str) -> None:
@@ -83,8 +87,12 @@ def parse_arguments(arguments: list[str]) -> CurlArguments:
     values = list(arguments[1:])
     forwarded: list[str] = []
     urls: list[str] = []
+    header_names: set[str] = set()
     discard = False
     write_out = ""
+    requested_method: str | None = None
+    head = False
+    has_data = False
     index = 0
     while index < len(values):
         word = values[index]
@@ -104,6 +112,7 @@ def parse_arguments(arguments: list[str]) -> CurlArguments:
                 if operation == "fail":
                     discard = True
                 elif operation:
+                    head |= operation == "--head"
                     forwarded.append(operation)
             continue
         option, equals, value = word.partition("=") if word.startswith("--") else (word, "", "")
@@ -127,27 +136,29 @@ def parse_arguments(arguments: list[str]) -> CurlArguments:
             write_out = value
         else:
             if operation == "--header":
-                _header(value)
-            elif operation == "--request" and value.upper() not in {
-                "GET",
-                "HEAD",
-                "POST",
-                "PUT",
-                "PATCH",
-                "DELETE",
-                "OPTIONS",
-            }:
-                raise BindingError("Unsupported HTTP request method")
+                header_names.add(_header(value))
+            elif operation == "--request":
+                if value.upper() not in SUPPORTED_HTTP_METHODS:
+                    raise BindingError("Unsupported HTTP request method")
+                requested_method = value
             elif operation in {"--max-time", "--connect-timeout"}:
                 _seconds(value)
-            elif operation in {"--data", "--data-binary"} and value.startswith("@"):
-                raise BindingError(
-                    "File or stdin request data is not supported; use inline --data-raw"
-                )
+            elif operation in {"--data", "--data-raw", "--data-binary"}:
+                if operation != "--data-raw" and value.startswith("@"):
+                    raise BindingError(
+                        "File or stdin request data is not supported; use inline --data-raw"
+                    )
+                has_data = True
             if "\0" in value:
                 raise BindingError("Curl argument contains NUL")
             forwarded.extend((operation, value))
     if len(urls) != 1:
         raise BindingError("Exactly one target URL is required")
     destination(urls[0])
-    return CurlArguments(urls[0], forwarded, discard, write_out)
+    # curl preserves the last explicit method's spelling and rejects --head with data.
+    method = None if head and has_data else requested_method or (
+        "HEAD" if head else "POST" if has_data else "GET"
+    )
+    return CurlArguments(
+        urls[0], forwarded, method, discard, write_out, frozenset(header_names),
+    )

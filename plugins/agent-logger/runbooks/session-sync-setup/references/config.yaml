@@ -1,0 +1,120 @@
+# ~/.agent-logger/config.yaml -- session-sync configuration (reference example)
+#
+# Canonical, copy-pasteable example showing every sync target. Pick ONE with
+# `sync.target` and keep the matching block under `sync.targets`. Field docs:
+# the session-sync-setup SKILL.md. Verify with `session-sync doctor`.
+#
+# Repositories that need their own log tree/format should commit a repo-local
+# `.agent-logger.yaml` with a `log:` block instead of putting repo-specific
+# layout here. Machine-local config remains the place for sync targets.
+
+sync:
+  target: local                 # local | onedrive | ssh | ssh-tunnel | ingest
+  source: null                  # null => ~/.copilot
+  retention_days: 90            # or "infinite" to keep everything
+  repo_allowlist: []            # include matching repos only; [] => all
+  repo_allowlist_fail_closed: false
+  repo_denylist: []             # exclude matching repos
+  harness_repos: []             # origin.json derivation for downstream routing
+  require_repo_opt_in: false    # additional gate: matched repo (or its bound
+                                 # knowledge repo) must commit
+                                 # .copilot-extensions/agent-logger/config.yaml
+                                 # with `sync: {opt_in: true}` -- see SKILL.md
+  # Protected publication (opt-in; local/onedrive targets only -- ssh,
+  # ssh-tunnel and ingest refuse to run with either setting on). See SKILL.md's
+  # "Protected publication" section. Changing either setting forces one full
+  # reconcile that replaces differing selected files of sessions still synced
+  # and removes no copy: unselected, withheld and no-longer-synced copies stay
+  # as published (NOT retroactively protected); `session-sync doctor` warns.
+  redact_secrets: false         # true => [REDACTED] known secret shapes in
+                                 # each pushed copy (source bytes untouched);
+                                 # unreadable JSONL is deferred, never raw
+  session_files: all            # all | essential (events.jsonl, canonical
+                                 # rotated events.<n>.jsonl segments,
+                                 # usage-evidence.json, workspace.yaml,
+                                 # origin.json, context.json,
+                                 # agent-worktrees.json, checkpoints/index.md,
+                                 # review-annotations.json only)
+  # Cold-session compaction (opt-in). Archive very old, inactive sessions into
+  # a compressed store to reclaim space. Run by `session-sync compact` (local)
+  # and `session-sync compact-hub` (the OneDrive/local hub backlog); with
+  # `enabled: true`, `session-sync run` also pushes the archive store to the
+  # hub and reconciles away the uncompressed duplicates.
+  compact:
+    enabled: false              # opt-in; works with session_files: essential
+                                 # (and redact_secrets: true when essential)
+    codec: targz                # targz | zip (stdlib); pluggable (zstd later)
+    min_age_days: 30            # only sessions at least this old
+    require_untracked_worktree: true  # skip sessions of picker-tracked worktrees
+    archive_root: null          # null => <home>/archived-sessions (out of ~/.copilot)
+  # Process-log evidence alongside session-state (opt-in; filesystem targets
+  # only -- local/onedrive). Publishes `<sync.source>/logs/` under each
+  # machine's `logs/` subfolder, reusing the same incremental size/mtime copy
+  # as session-state. Only runs on an unfiltered pass: it is SKIPPED (not
+  # filtered) whenever repo_allowlist/repo_denylist/require_repo_opt_in above
+  # narrow a pass, since a process log can span several repos/worktrees
+  # across one CLI process's lifetime and isn't scoped per-repo the way
+  # session-state is. See process-log-evidence.md's "Sync publication"
+  # section.
+  process_logs:
+    enabled: false              # opt-in
+    # Additive settled-log ZIP snapshots; never delete or retire originals.
+    # Only attest local_source for this OS's original producer logs.
+    zip_snapshots:
+      enabled: false
+      local_source: false
+      min_quiet_seconds: 600    # positive quiet threshold, not retention
+  # Incremental sync via a local, stat-only change signature db. On by
+  # default -- disables only with `enabled: false` (then every run always
+  # pushes everything, as before this existed). See SKILL.md's "Change
+  # tracking" section for the `--delete-excluded` tradeoff and the doctor
+  # (`run --full`) realignment workflow.
+  change_tracking:
+    enabled: true
+    full_sync_interval_hours: 24  # periodic full/segmented reconciliation
+    batch_size: 100              # sessions per push call during a full pass
+    db_path: null                # null => <home>/sync-state.db
+
+  notify:
+    url: null                   # optional post-push HTTP POST; {machine} expands
+    bearer_token_file: null
+    timeout: 5
+
+  targets:
+    # Local (default) -- explicit path.
+    local:
+      path: ~/SessionArchive
+
+    # OneDrive hub.
+    onedrive:
+      subfolder: Apps/agent-logger/sessions
+      # root: C:/Users/<you>/OneDrive   # set if no OneDrive* env var / ~/OneDrive
+
+    # SSH to a host you control.
+    ssh:
+      host: user@hub.example.com
+      remote_path: /srv/copilot-sessions
+      proxy_jump: jump.example.com      # optional
+
+    # SSH routed through a jump host.
+    ssh-tunnel:
+      host: user@hub.example.com
+      remote_path: /srv/copilot-sessions
+      tunnel_host: jump.example.com
+
+    # Ingest -- push to a processing service's rsync-daemon sink.
+    ingest:
+      url: rsync://hub.example.com/sessions       # or host::module/path
+      password_file: ~/.agent-logger/rsync.pass   # optional # marketplace-isolation: allow doc-example
+      notify_url: https://hub.example.com/api/notify?machine={machine}  # optional
+
+# Optional global fallback for repos with no repo-local .agent-logger.yaml.
+log:
+  root: null
+  path_template: "{year}/{month}/{day} {hhmmss} {title}.md"
+  timezone: null
+  note_marker: "SESSION NOTE:"
+  template: null
+  narration_style: null
+  exemplars: null
+  closing_remark: null

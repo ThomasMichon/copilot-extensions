@@ -13,6 +13,8 @@ module at call time, so they stay single-sourced (and patchable) there.
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import stat
 from contextlib import ExitStack
@@ -20,7 +22,27 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from agent_logger.sync import protection as _protection
+from agent_logger.sync.protected_archive_receipts import (
+    ProtectedArchiveError,
+    _atomic_replace_regular,
+)
+from agent_logger.sync.usage_evidence_protection import (
+    EvidenceBundleUnpublishedError,
+    RedactedEvidenceFile,
+    _read_bounded_if_regular,
+    is_v2_usage_evidence_manifest,
+    redact_sharded_evidence_bundle,
+    try_publish_unredacted_v2_member,
+)
 from agent_logger.sync.worktree_state_preservation import refuse_collection_destination
+from agent_logger.usage_ledger import (
+    ARTIFACT as _USAGE_EVIDENCE_ARTIFACT,
+    MAX_BYTES as _USAGE_EVIDENCE_MAX_BYTES,
+    SCHEMA as _USAGE_EVIDENCE_SCHEMA,
+    UsageEvidenceError,
+    is_usage_evidence_member,
+    usage_evidence_shard_number,
+)
 
 # ``filesystem`` imports this module while it is still loading; binding the
 # partially initialised module is safe because it is only read at call time.
@@ -137,6 +159,147 @@ def _protected_copy(
     return outcome, source_tuple, _regular_file_tuple(dst), True
 
 
+def _write_derived_bytes(
+    dst: Path,
+    item: RedactedEvidenceFile,
+    *,
+    compare_existing: bool = True,
+) -> tuple[tuple[int, int] | None, bool]:
+    """Durably publish pre-derived bytes at *dst*, preserving identical destinations."""
+    refuse_collection_destination(dst)
+    if compare_existing and _same_content(io.BytesIO(item.data), dst, len(item.data)):
+        return _regular_file_tuple(dst), False
+    temporary = dst.with_name(f".{dst.name}.{_fs.short_unique_id()}.tmp")
+    temporary_io = _fs._windows_extended_path(temporary)
+    try:
+        with open(temporary_io, "xb") as target:
+            target.write(item.data)
+            target.flush()
+            os.fsync(target.fileno())
+        stamp = item.source_tuple[1] - (1_000_000_000 if item.outcome.changed else 0)
+        try:
+            os.utime(temporary_io, ns=(item.source_atime_ns, stamp))
+            os.chmod(temporary_io, item.source_mode)
+        except OSError:
+            pass
+        _atomic_replace_regular(temporary, dst)
+    finally:
+        _fs._unlink_replace_target(temporary)
+    return _regular_file_tuple(dst), True
+
+
+def _read_v2_manifest_shard_names(path: Path) -> list[str] | None:
+    """Return ordered shard names from a regular v2 manifest file, else ``None``."""
+    try:
+        with _fs.open_regular_no_follow(path) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _USAGE_EVIDENCE_MAX_BYTES:
+                return None
+            raw = stream.read(_USAGE_EVIDENCE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _USAGE_EVIDENCE_MAX_BYTES:
+        return None
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeError, RecursionError):
+        return None
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != _USAGE_EVIDENCE_SCHEMA
+        or type(doc.get("version")) is not int
+        or doc.get("version") != 2
+    ):
+        return None
+    shards = doc.get("shards")
+    if not isinstance(shards, list) or not shards:
+        return None
+    names: list[str] = []
+    for entry in shards:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            return None
+        name = entry["name"]
+        if usage_evidence_shard_number(name) is None:
+            return None
+        names.append(name)
+    return names
+
+
+def _try_reuse_v2_evidence_bundle(
+    src_session: Path,
+    dst_session: Path,
+    receipt: _protection.Receipt | None,
+    fingerprint: str,
+) -> dict[str, dict[str, Any]] | None:
+    """Reuse a published v2 evidence bundle when source revisions and dest match."""
+    if receipt is None or receipt.settings != fingerprint:
+        return None
+    src_manifest_path = src_session / _USAGE_EVIDENCE_ARTIFACT
+    dst_manifest_path = dst_session / _USAGE_EVIDENCE_ARTIFACT
+    try:
+        src_m_info = _fs._lstat(src_manifest_path)
+    except OSError:
+        return None
+    if _fs.is_link_or_reparse(src_manifest_path, src_m_info.st_mode) or not stat.S_ISREG(
+        src_m_info.st_mode
+    ):
+        return None
+    manifest_reuse = _protection.reusable_entry(
+        receipt, fingerprint, _USAGE_EVIDENCE_ARTIFACT, src_m_info.st_size, src_m_info.st_mtime_ns,
+    )
+    if manifest_reuse is None or manifest_reuse["state"] != _protection.PUBLISHED:
+        return None
+    dst_m_tuple = _regular_file_tuple(dst_manifest_path)
+    if dst_m_tuple != (manifest_reuse["dest_size"], manifest_reuse["dest_mtime_ns"]):
+        return None
+
+    src_shards = _read_v2_manifest_shard_names(src_manifest_path)
+    dst_shards = _read_v2_manifest_shard_names(dst_manifest_path)
+    if src_shards is None or dst_shards is None or len(src_shards) != len(dst_shards):
+        return None
+
+    reused: dict[str, dict[str, Any]] = {_USAGE_EVIDENCE_ARTIFACT: manifest_reuse}
+    for src_name, dst_name in zip(src_shards, dst_shards, strict=True):
+        try:
+            src_s_info = _fs._lstat(src_session / src_name)
+        except OSError:
+            return None
+        if _fs.is_link_or_reparse(
+            src_session / src_name, src_s_info.st_mode
+        ) or not stat.S_ISREG(src_s_info.st_mode):
+            return None
+        shard_reuse = _protection.reusable_entry(
+            receipt, fingerprint, dst_name, src_s_info.st_size, src_s_info.st_mtime_ns,
+        )
+        if shard_reuse is None or shard_reuse["state"] != _protection.PUBLISHED:
+            return None
+        dst_s_tuple = _regular_file_tuple(dst_session / dst_name)
+        if dst_s_tuple != (shard_reuse["dest_size"], shard_reuse["dest_mtime_ns"]):
+            return None
+        reused[dst_name] = shard_reuse
+
+    # Reject if the receipt records any extra stale usage-evidence members.
+    receipt_ue_keys = {k for k in receipt.files if is_usage_evidence_member(k)}
+    if receipt_ue_keys != set(reused):
+        return None
+    return reused
+
+
+def _cleanup_stale_dest_shards(dst_session: Path, keep_names: set[str]) -> None:
+    try:
+        with os.scandir(_fs._windows_extended_path(dst_session)) as listing:
+            stale = [
+                entry.name
+                for entry in listing
+                if usage_evidence_shard_number(entry.name) is not None
+                and entry.name not in keep_names
+            ]
+    except OSError:
+        return
+    for name in stale:
+        _fs._unlink_replace_target(dst_session / name)
+
+
 def _read_receipt(dest: Path, session_id: str) -> _protection.Receipt | None:
     """The projection receipt last written for *session_id*, if usable."""
     try:
@@ -198,70 +361,116 @@ def _unprotected_destination_files(
                     return stale, True
                 stale += 1
     state = _fs._existing_relative_directory(dest, Path("session-state"))
-    if state is None:
-        return stale, False
-    with os.scandir(_fs._windows_extended_path(state)) as listing:
-        session_ids = sorted(
-            entry.name for entry in listing if entry.is_dir(follow_symlinks=False)
-        )
-    for session_id in session_ids:
-        session_dir = state / session_id
-        receipt = (
-            _read_receipt(dest, session_id)
-            if settings.redact_secrets and _protection.safe_member(session_id)
-            else None
-        )
-        for path in _fs._iter_regular_source_files(session_dir):
-            if _fs._is_excluded_name(path.name):
+    if state is not None:
+        with os.scandir(_fs._windows_extended_path(state)) as listing:
+            session_ids = sorted(
+                entry.name for entry in listing if entry.is_dir(follow_symlinks=False)
+            )
+        for session_id in session_ids:
+            session_dir = state / session_id
+            receipt = (
+                _read_receipt(dest, session_id)
+                if settings.redact_secrets and _protection.safe_member(session_id)
+                else None
+            )
+            for path in _fs._iter_regular_source_files(session_dir):
+                if _fs._is_excluded_name(path.name):
+                    continue
+                budget -= 1
+                if budget < 0:
+                    return stale, True
+                member = path.relative_to(session_dir).as_posix()
+                if not settings.member_included(member):
+                    stale += 1
+                elif settings.redact_secrets:
+                    entry = receipt.files.get(member) if receipt is not None else None
+                    if (
+                        _protection.classify_prior_copy(entry, _regular_file_tuple(path))
+                        != _protection.PRIOR_COPY_PROTECTED
+                    ):
+                        stale += 1
+    archived = _fs._existing_relative_directory(dest, Path("archived"))
+    if archived is not None:
+        from agent_logger import sessions as _sessions
+        from agent_logger.sync import protected_archive as _pa
+
+        with os.scandir(_fs._windows_extended_path(archived)) as listing:
+            archive_names = sorted(
+                entry.name for entry in listing if entry.is_file(follow_symlinks=False)
+            )
+        for name in archive_names:
+            path = archived / name
+            sid = _sessions.archive_stem(path)
+            if sid is None:
                 continue
             budget -= 1
             if budget < 0:
                 return stale, True
-            member = path.relative_to(session_dir).as_posix()
-            if not settings.member_included(member):
+            ref = _sessions.SessionRef(id=sid, kind="archive", path=path, store=archived)
+            if not _pa.has_valid_archive_receipt(archived, ref, settings):
                 stale += 1
-            elif settings.redact_secrets:
-                entry = receipt.files.get(member) if receipt is not None else None
-                if (
-                    _protection.classify_prior_copy(entry, _regular_file_tuple(path))
-                    != _protection.PRIOR_COPY_PROTECTED
-                ):
-                    stale += 1
     return stale, False
 
 
 def _protection_doctor_detail(
-    settings: _protection.ProtectionSettings, root: Path, machine: str | None = None,
+    settings: _protection.ProtectionSettings,
+    root: Path,
+    machine: str | None = None,
+    source: Path | None = None,
 ) -> str:
-    """Doctor detail for session protection, warning about earlier copies.
-
-    A settings change replaces only differing selected files of sessions that
-    are still synced and removes no copy, so a destination can still hold
-    files the current settings did not produce.
-    """
+    """Doctor detail for session protection, warning about earlier copies."""
     detail = settings.describe()
+    from agent_logger.sync.protected_archive_reclaim import (
+        count_quarantined_reclaim_entries,
+    )
+
+    warnings: list[str] = []
+    q_truncated = False
+    if source is not None:
+        src_q, src_trunc = count_quarantined_reclaim_entries(source, _DOCTOR_SCAN_LIMIT)
+        q_truncated = q_truncated or src_trunc
+        if src_q:
+            bound = "at least " if src_trunc else ""
+            warnings.append(
+                f"{bound}{src_q} local session tree(s) retained in "
+                "source/.session-sync-reclaim/ after interrupted or conflicting "
+                "reclamation (inspect and recover any newer events before removing)"
+            )
     if not machine:
-        return (
+        base_note = (
             f"{detail}; note: a settings change replaces only differing "
             "selected files of sessions still synced and removes no copy -- "
             "files outside session_files, withheld files and copies of "
             "sessions no longer synced stay as previously published"
         )
+        return f"{base_note}; warning: " + "; ".join(warnings) if warnings else base_note
     try:
         dest = _fs._existing_relative_directory(root, Path(machine))
         if dest is None:
-            return f"{detail}; nothing published for this machine yet"
+            base_note = f"{detail}; nothing published for this machine yet"
+            return f"{base_note}; warning: " + "; ".join(warnings) if warnings else base_note
         stale, truncated = _unprotected_destination_files(settings, dest)
+        quarantined, dst_trunc = count_quarantined_reclaim_entries(dest, _DOCTOR_SCAN_LIMIT)
+        q_truncated = q_truncated or dst_trunc
     except (OSError, ValueError):
         return f"{detail}; warning: destination not inspected"
     if stale:
         bound = "at least " if truncated else ""
-        return (
-            f"{detail}; warning: {bound}{stale} destination file(s) were not "
-            "produced under these settings and stay as previously published "
-            "(remove them manually if they must not be kept)"
+        warnings.append(
+            f"{bound}{stale} destination file(s) were not produced under these "
+            "settings and stay as previously published (remove them manually "
+            "if they must not be kept)"
         )
-    if truncated:
+    if quarantined:
+        q_bound = "at least " if q_truncated else ""
+        warnings.append(
+            f"{q_bound}{quarantined} session tree(s) retained in "
+            ".session-sync-reclaim/ after interrupted or conflicting "
+            "reclamation (inspect and recover any newer events before removing)"
+        )
+    if warnings:
+        return f"{detail}; warning: " + "; ".join(warnings)
+    if truncated or q_truncated:
         return (
             f"{detail}; warning: destination check stopped after "
             f"{_DOCTOR_SCAN_LIMIT} files"
@@ -286,7 +495,12 @@ def add_doctor_row(target: FilesystemTarget, result: DoctorResult, root: Path) -
         result.add(
             "session protection",
             True,
-            _protection_doctor_detail(target.protection, root, target.doctor_machine),
+            _protection_doctor_detail(
+                target.protection,
+                root,
+                target.doctor_machine,
+                getattr(target, "doctor_source", None),
+            ),
         )
 
 
@@ -364,6 +578,7 @@ def _publish_protected(
     withheld: list[dict[str, str]] = []
     receipts: dict[str, _protection.Receipt | None] = {}
     entries: dict[str, dict[str, dict[str, Any]]] = {}
+    v2_evidence_sessions: set[str] = set()
 
     def hold(rel: Path, entry: dict[str, Any]) -> None:
         item = _protection_entry(rel, entry["reason"], entry["prior_copy"])
@@ -432,6 +647,16 @@ def _publish_protected(
             except OSError as exc:
                 return PushResult(ok=False, detail=f"unsafe destination: {exc}")
             if not redacting:
+                handled, b_copied, b_bytes, b_total, b_err = try_publish_unredacted_v2_member(
+                    source, dest, rel, v2_evidence_sessions, locked_paths,
+                )
+                if b_err is not None:
+                    return PushResult(ok=False, detail=b_err)
+                if handled:
+                    copied += b_copied
+                    nbytes += b_bytes
+                    current += b_total
+                    continue
                 if _fs._needs_copy(src_file, dst_file):
                     try:
                         _fs._copy_replace(src_file, dst_file)
@@ -458,6 +683,164 @@ def _publish_protected(
                 if sid not in entries:
                     receipts[sid] = _read_receipt(dest, sid)
                     entries[sid] = {}
+                if is_usage_evidence_member(member):
+                    if sid in v2_evidence_sessions:
+                        continue
+                    src_session = source / "session-state" / sid
+                    dst_session = dest / "session-state" / sid
+                    manifest_rel = Path("session-state") / sid / _USAGE_EVIDENCE_ARTIFACT
+                    receipt = receipts[sid]
+                    has_receipt_shards = (
+                        receipt is not None
+                        and receipt.settings == fingerprint
+                        and any(
+                            usage_evidence_shard_number(k) is not None
+                            for k in receipt.files
+                        )
+                    )
+                    if has_receipt_shards:
+                        reused_bundle = _try_reuse_v2_evidence_bundle(
+                            src_session, dst_session, receipt, fingerprint,
+                        )
+                        if reused_bundle is not None:
+                            v2_evidence_sessions.add(sid)
+                            entries[sid].update(reused_bundle)
+                            current += len(reused_bundle)
+                            continue
+                    elif (
+                        member == _USAGE_EVIDENCE_ARTIFACT
+                        and receipt is not None
+                        and receipt.settings == fingerprint
+                    ):
+                        info = _fs._lstat(src_file)
+                        v1_reuse = _protection.reusable_entry(
+                            receipt, fingerprint, member, info.st_size, info.st_mtime_ns,
+                        )
+                        if (
+                            v1_reuse is not None
+                            and v1_reuse["state"] == _protection.PUBLISHED
+                            and _regular_file_tuple(dst_file)
+                            == (v1_reuse["dest_size"], v1_reuse["dest_mtime_ns"])
+                        ):
+                            entries[sid][member] = v1_reuse
+                            current += 1
+                            continue
+                    if is_v2_usage_evidence_manifest(src_session / _USAGE_EVIDENCE_ARTIFACT):
+                        v2_evidence_sessions.add(sid)
+                        try:
+                            bundle = redact_sharded_evidence_bundle(src_session, sid)
+                        except _protection.SourceChangedError:
+                            locked_paths.append(manifest_rel)
+                            if receipt is not None and receipt.settings == fingerprint:
+                                for rname, rentry in receipt.files.items():
+                                    if is_usage_evidence_member(rname):
+                                        entries[sid][rname] = rentry
+                            continue
+                        except OSError as exc:
+                            if _fs._is_windows_sharing_violation(exc):
+                                locked_paths.append(manifest_rel)
+                                if receipt is not None and receipt.settings == fingerprint:
+                                    for rname, rentry in receipt.files.items():
+                                        if is_usage_evidence_member(rname):
+                                            entries[sid][rname] = rentry
+                                continue
+                            return PushResult(
+                                ok=False,
+                                detail=f"copy failed for {manifest_rel}: {exc}",
+                            )
+                        except EvidenceBundleUnpublishedError as exc:
+                            prev_manifest = (
+                                receipt.files.get(_USAGE_EVIDENCE_ARTIFACT)
+                                if receipt is not None
+                                else None
+                            )
+                            dest_tuple = _regular_file_tuple(
+                                dst_session / _USAGE_EVIDENCE_ARTIFACT
+                            )
+                            entry = _protection.unpublished_entry(
+                                exc.outcome.state,
+                                exc.outcome.reason or "",
+                                *exc.source_tuple,
+                                _protection.classify_prior_copy(prev_manifest, dest_tuple),
+                                dest_tuple,
+                            )
+                            entries[sid][_USAGE_EVIDENCE_ARTIFACT] = entry
+                            hold(manifest_rel, entry)
+                            continue
+                        except UsageEvidenceError:
+                            prev_manifest = (
+                                receipt.files.get(_USAGE_EVIDENCE_ARTIFACT)
+                                if receipt is not None
+                                else None
+                            )
+                            manifest_src_tuple = _regular_file_tuple(
+                                src_session / _USAGE_EVIDENCE_ARTIFACT
+                            ) or (0, 0)
+                            dest_tuple = _regular_file_tuple(
+                                dst_session / _USAGE_EVIDENCE_ARTIFACT
+                            )
+                            entry = _protection.unpublished_entry(
+                                _protection.DEFERRED,
+                                _protection.REASON_MALFORMED_RECORD,
+                                *manifest_src_tuple,
+                                _protection.classify_prior_copy(prev_manifest, dest_tuple),
+                                dest_tuple,
+                            )
+                            entries[sid][_USAGE_EVIDENCE_ARTIFACT] = entry
+                            hold(manifest_rel, entry)
+                            continue
+                        if bundle is not None:
+                            dst_manifest_path = dst_session / _USAGE_EVIDENCE_ARTIFACT
+                            prior_dst_manifest_bytes = _read_bounded_if_regular(
+                                dst_manifest_path, _USAGE_EVIDENCE_MAX_BYTES,
+                            )
+                            newly_created_shards: list[Path] = []
+                            try:
+                                shard_results: list[
+                                    tuple[RedactedEvidenceFile, tuple[int, int] | None, bool]
+                                ] = []
+                                for shard_item in bundle.shards:
+                                    dst_shard = dst_session / shard_item.published_name
+                                    existed_before = os.path.lexists(
+                                        _fs._windows_extended_path(dst_shard)
+                                    )
+                                    s_dest, s_replaced = _write_derived_bytes(
+                                        dst_shard, shard_item, compare_existing=True,
+                                    )
+                                    if s_replaced and not existed_before:
+                                        newly_created_shards.append(dst_shard)
+                                    shard_results.append((shard_item, s_dest, s_replaced))
+                                m_dest, m_replaced = _write_derived_bytes(
+                                    dst_manifest_path, bundle.manifest, compare_existing=True,
+                                )
+                            except (OSError, ProtectedArchiveError) as exc:
+                                current_manifest_bytes = _read_bounded_if_regular(
+                                    dst_manifest_path, _USAGE_EVIDENCE_MAX_BYTES,
+                                )
+                                if current_manifest_bytes == prior_dst_manifest_bytes:
+                                    for created_shard in newly_created_shards:
+                                        _fs._unlink_replace_target(created_shard)
+                                return PushResult(
+                                    ok=False, detail=f"copy failed for {manifest_rel}: {exc}",
+                                )
+                            keep_names = {s.published_name for s in bundle.shards}
+                            _cleanup_stale_dest_shards(dst_session, keep_names)
+                            for item, d_tuple, was_replaced in [
+                                *shard_results,
+                                (bundle.manifest, m_dest, m_replaced),
+                            ]:
+                                current += 1
+                                redacted += item.outcome.redacted
+                                if was_replaced:
+                                    copied += 1
+                                    nbytes += item.source_tuple[0]
+                                if d_tuple is not None:
+                                    entries[sid][item.published_name] = (
+                                        _protection.published_entry(
+                                            *item.source_tuple, *d_tuple, item.outcome,
+                                        )
+                                    )
+                            continue
                 receipt = receipts[sid]
                 if receipt is not None:
                     previous = receipt.files.get(member)

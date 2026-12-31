@@ -38,6 +38,7 @@ from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, TypedDict, cast
 
 from plugin_test_cli import build_argument_parser
@@ -49,8 +50,11 @@ else:
 from standalone_consumers import standalone_build_resources as standalone_build_resources
 from plugin_test_cache import (
     advance_preparation_generation, clear_cache_contents, declared_test_requirements,
-    dependency_fingerprint, has_dev_extra,
-    ordinary_cache_root, retained_build_resources, source_resolution_arguments,
+    dependency_fingerprint, extra_editable_arguments, has_dev_extra,
+    interpreter_version as _test_python_version, ordinary_cache_root,
+    prepare_version_sources, read_preparation_stamp, retained_build_resources,
+    run_with_test_tooling, source_resolution_arguments, stage_cached_preparation,
+    write_preparation_stamp,
 )
 from plugin_test_resources import record_owner, retirement_venv_root, run_prefix, runs_root, venv_root
 # Preserve the runner's existing public map as an explicit re-export.
@@ -66,15 +70,19 @@ from plugin_test_selection import (
 from plugin_test_containment import (
     ContainmentError,
     Limits,
+    SandboxCleanupError,
     TestSandbox as _TestSandbox,
     UnreapedProcessError as UnreapedProcessError,
+    cleanup_reaped_directory,
     isolated_environment,
     partition,
     run_contained,
 )
 from plugin_test_command_safety import UnsafeTestCommand, check_test_sources
 from plugin_test_owned_scratch import (
-    OwnedTestSandbox, add_cli_argument, admit_owned_root, finish_owned_run, prepare_owned, test_sandbox,
+    OwnedTestSandbox, add_cli_argument, admit_owned_root, bind_prepared_test_inputs,
+    ensure_preparation, finish_owned_run, preparation_scope, run_preparation_command,
+    run_preparation_install, test_sandbox,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -85,7 +93,9 @@ PORTFOLIO_PLUGIN = "pytest_portfolio_guard"
 RUNNER_DEPENDENCIES = ("pytest-timeout>=2.3,<3",)
 EXTERNAL_TEST_DEPENDENCIES = {
     "repository-policy": ("pyyaml>=6.0.3",),
-    "payload-invocation": ("pyyaml>=6.0.3", "-e", str(REPO / "libs" / "update-driver")),
+    "payload-invocation": (
+        "pyyaml>=6.0.3", "setuptools>=84.2.1", "-e", str(REPO / "libs" / "update-driver"),
+    ),
     "runtime-source": ("pyyaml>=6.0.3",),
 }
 LEASE_LIB = REPO / "libs" / "single-instance-lease" / "src"
@@ -95,6 +105,12 @@ OWNED_SCRATCH_OWNER: str | None = None
 
 class _InstallOptions(TypedDict, total=False):
     non_editable: bool
+
+
+class _DeadlineOptions(TypedDict, total=False):
+    deadline: float
+    limits: Limits
+    sandbox: Path
 
 
 class _PreparationOptions(TypedDict, total=False):
@@ -213,6 +229,22 @@ def _has_pyproject(name: str) -> bool:
     return (_plugin_dir(name) / "pyproject.toml").is_file()
 
 
+def released_without_tests(names: list[str]) -> list[str]:
+    """Named plugins whose test tree the Main release scope removed."""
+    from promotion_release_scope import load_scope
+    try:
+        if (scope := load_scope(REPO)) is None:
+            return []
+    except (OSError, ValueError):
+        return []
+    tests = {name: _plugin_dir(name) / "tests" for name in names}
+    return [
+        name for name, path in tests.items()
+        if path.is_relative_to(REPO) and not scope.released(path.relative_to(REPO).as_posix())
+        and not _has_suite(name)
+    ]
+
+
 def all_plugins_with_suites() -> list[str]:
     if not PLUGINS.is_dir():
         return []
@@ -288,6 +320,8 @@ def _dep_fingerprint(name: str) -> str:
         declared_test_tooling_requirements(name) if name in SOURCE_ONLY_TEST_TARGETS
         else (*RUNNER_DEPENDENCIES, *EXTERNAL_TEST_DEPENDENCIES.get(name, ())),
     )
+    # A cached environment built by a different interpreter version is stale.
+    fingerprint = hashlib.sha256(f"{fingerprint}:python-{_test_python_version()}".encode()).hexdigest()
     if name == "worktree-manager":
         return hashlib.sha256(f"{fingerprint}:non-editable-manager-v1".encode()).hexdigest()
     return fingerprint
@@ -304,31 +338,17 @@ def _ensure_venv(
     limits: Limits | None = None, wall_seconds: float | None = None,
 ) -> Path:
     """Detach build children before preparation, not only before pytest."""
-    started = time.monotonic() if OWNED_SCRATCH_OWNER is not None else 0
-    parent = runs_root(REPO) if OWNED_SCRATCH_OWNER is None else None
-    with test_sandbox(OWNED_SCRATCH_OWNER, REPO, _TestSandbox, stage="preparation", prefix="ce-prep-", dir=parent) as private:
-        retained = _venv_root()
-        record_owner(Path(private), REPO, retention="disposable after verified preparation cleanup")
-        from plugin_test_environment import preparation_environment
-
-        environment = preparation_environment(os.environ, Path(private), _plugin_dir(name), uv=uv)
-        cache = retained / ".uv-cache"
-        cache.mkdir(parents=True, exist_ok=True)
-        environment["UV_CACHE_DIR"] = str(cache.resolve())
-        interpreters = retained / ".python"
-        interpreters.mkdir(parents=True, exist_ok=True)
-        environment["UV_PYTHON_INSTALL_DIR"] = str(interpreters.resolve())
-        if OWNED_SCRATCH_OWNER is not None:
-            budget = wall_seconds - (time.monotonic() - started) if wall_seconds is not None else None
-            prepare_owned(
-                name, uv, reinstall, retained=retained, environment=environment,
-                sandbox=private, limits=limits, wall_seconds=budget,
-            )
-            return _venv_python(name)
-        return _prepare_venv(name, uv, reinstall=reinstall, environment=environment)
+    return ensure_preparation(
+        SimpleNamespace(**globals()), name, uv, reinstall=reinstall, limits=limits,
+        wall_seconds=wall_seconds, scope=preparation_scope,
+    )
 
 
-def _prepare_venv(name: str, uv: str, *, reinstall: bool, environment: dict[str, str]) -> Path:
+def _prepare_venv(
+    name: str, uv: str, *, reinstall: bool, environment: dict[str, str],
+    deadline: float | None = None,
+    limits: Limits | None = None, sandbox: Path | None = None,
+) -> Path:
     """Prepare the cached venv and return its Python interpreter.
 
     The caller must establish the environment directory and hold its
@@ -337,18 +357,28 @@ def _prepare_venv(name: str, uv: str, *, reinstall: bool, environment: dict[str,
     venv = ordinary_cache_root(_venv_root() / name)
     from plugin_test_retirement import require_active
     require_active(venv)
+    execution: _DeadlineOptions = {}
+    if deadline is not None:
+        if limits is None or sandbox is None:
+            raise ValueError("preparation execution requires its original Limits and physical owner")
+        execution = {"deadline": deadline, "limits": limits, "sandbox": sandbox}
     py = _venv_python(name)
-    stamp = venv / ".dep-fingerprint"
     fingerprint = _dep_fingerprint(name)
     fresh = not py.exists()
     # Rebuild a cached venv whose dependency fingerprint has drifted (e.g. a
     # dependency added across a rebase) -- otherwise the stale venv silently
     # masks or introduces failures instead of testing the current deps.
     drifted = False
+    source_record = None
     if not fresh and not reinstall:
         try:
-            drifted = stamp.read_text(encoding="utf-8").strip() != fingerprint
-        except OSError:
+            previous = read_preparation_stamp(
+                name, _plugin_dir(name), REPO, venv, deadline=deadline,
+            )
+            drifted = previous != fingerprint
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, KeyError):
             drifted = True
         if name == "agent-worktrees" and not (venv / ".bootstrap-uv-cache").is_dir():
             drifted = True
@@ -360,34 +390,30 @@ def _prepare_venv(name: str, uv: str, *, reinstall: bool, environment: dict[str,
         fresh = True
     if fresh:
         before = venv.stat()
-        subprocess.run(
-            [uv, "venv", "--allow-existing", str(venv)], check=True,
-            env={key: value for key, value in environment.items() if key != "UV_VENV_CLEAR"},
-        )
+        command = [uv, "venv", "--allow-existing", "--python", sys.executable, str(venv)]
+        create_environment = {key: value for key, value in environment.items() if key != "UV_VENV_CLEAR"}
+        if deadline is None:
+            subprocess.run(command, check=True, env=create_environment, cwd=REPO)
+        else:
+            run_preparation_command(command, check=True, env=create_environment, cwd=REPO, **execution)
         after = venv.stat()
         if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
             raise RuntimeError("uv replaced the leased environment directory")
     if fresh or reinstall:
+        source_repo, source_plugin, source_record = prepare_version_sources(
+            name, _plugin_dir(name), REPO, venv, deadline=deadline,
+        ) if _has_pyproject(name) and name not in SOURCE_ONLY_TEST_TARGETS else (
+            REPO, _plugin_dir(name), None,
+        )
+        install = run_preparation_install if deadline is not None else run_uv_install
         if _has_pyproject(name) and name not in SOURCE_ONLY_TEST_TARGETS:
             # Use the project cwd so uv reads its declared local sources.
-            spec = ".[dev]" if has_dev_extra(_plugin_dir(name)) else "."
+            spec = ".[dev]" if has_dev_extra(source_plugin) else "."
             cmd = [uv, "pip", "install", "--python", str(py)]
             # Manager embeds first-party imports that must outlive retained build inputs.
             cmd.extend([spec] if name == "worktree-manager" else ["-e", spec])
-            if name == "agent-index":
-                cmd.extend(["-e", str(REPO / "fleet-manager") + "[auth]"])
-            if name == "agent-worktrees":
-                cmd.extend(["-e", str(REPO / "fleet-manager") + "[auth]"])
-            if name == "agent-dispatch":
-                cmd.extend(["-e", str(REPO / "plugins" / "agent-pull-requests") + "[fleet]"])
-                cmd.extend(["-e", str(REPO / "fleet-manager") + "[service-gateway]"])
-            if name == "agent-pull-requests":
-                cmd.extend(["-e", str(REPO / "fleet-manager") + "[service-gateway]"])
-            if name == "agent-vault":
-                cmd.extend(["-e", str(REPO / "fleet-manager") + "[service-gateway]"])
-            if name == "agent-ssh":
-                cmd.extend(["-e", str(REPO / "fleet-manager")])
-            cmd.extend(source_resolution_arguments(name, _plugin_dir(name), REPO, venv))
+            cmd.extend(extra_editable_arguments(name, source_repo))
+            cmd.extend(source_resolution_arguments(name, source_plugin, source_repo, venv))
             if reinstall or drifted:
                 # A new venv can still consume uv's stale local-path wheels.
                 cmd.append("--reinstall")
@@ -399,29 +425,39 @@ def _prepare_venv(name: str, uv: str, *, reinstall: bool, environment: dict[str,
                 # dependencies after the container loses network access.
                 cmd.extend(["--cache-dir", str(venv / ".bootstrap-uv-cache")])
             install_options: _InstallOptions = {"non_editable": True} if name == "worktree-manager" else {}
-            run_uv_install(
-                uv, cmd[3:], env=environment, cwd=_plugin_dir(name), trusted_source_roots=(REPO,), check=True,
+            install(
+                uv, cmd[3:], env=environment, cwd=source_plugin, trusted_source_roots=(source_repo,), check=True,
                 **install_options,
-                retained_resource_roots=retained_build_resources(name, REPO),
+                retained_resource_roots=retained_build_resources(name, source_repo),
+                **execution,
             )
             if name == "worktree-manager":
                 # Materialized consumers have separate copies of shared libraries;
                 # resolving both source graphs together gives UV conflicting URLs.
-                bridge = REPO / "plugins" / "agent-bridge"
+                bridge = source_repo / "plugins" / "agent-bridge"
                 arguments = ["--python", str(py), "-e", str(bridge)]
+                arguments.extend(source_resolution_arguments(name, source_plugin, source_repo, venv))
                 if reinstall or drifted:
                     arguments.append("--reinstall")
-                run_uv_install(
-                    uv, arguments, env=environment, cwd=bridge, trusted_source_roots=(REPO,), check=True,
+                install(
+                    uv, arguments, env=environment, cwd=bridge, trusted_source_roots=(source_repo,), check=True,
+                    **execution,
                 )
         else:
             # Source-only targets and pyproject-less plugins import their
             # owning scripts directly; they need test tooling, not an editable.
-            run_uv_install(
+            install(
                 uv, ["--python", str(py), *declared_test_tooling_requirements(name)],
                 env=environment, cwd=_plugin_dir(name), trusted_source_roots=(REPO,), check=True,
+                **execution,
             )
-        stamp.write_text(fingerprint, encoding="utf-8")
+        write_preparation_stamp(
+            venv, fingerprint, source_record, private_state=environment.get("TEMP"),
+            deadline=deadline,
+            current_fingerprint=_dep_fingerprint(name) if source_record is not None else fingerprint,
+        )
+    else:
+        stage_cached_preparation(venv)
     return py
 
 
@@ -464,7 +500,9 @@ def _test_file_groups(
 
 
 @contextmanager
-def _group_cleanup_worker() -> Iterator[tuple[ThreadPoolExecutor, list[Future[None]]]]:
+def _group_cleanup_worker(
+    sandbox: _TestSandbox | OwnedTestSandbox,
+) -> Iterator[tuple[ThreadPoolExecutor, list[Future[None]]]]:
     pool = ThreadPoolExecutor(max_workers=1)
     cleanups: list[Future[None]] = []
     try:
@@ -480,6 +518,8 @@ def _group_cleanup_worker() -> Iterator[tuple[ThreadPoolExecutor, list[Future[No
                     break
                 except BaseException as exc:
                     print(f"[FAIL] Group sandbox cleanup failed: {exc}", file=sys.stderr)
+                    if isinstance(exc, SandboxCleanupError):
+                        sandbox.retain("Cleanup retry exhausted")
                     if failure is None:
                         failure = exc
                     if cancellation is None and isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -552,6 +592,18 @@ def run_plugin(
             )
     if test_files and prepare_only:
         raise ValueError("--test-file cannot be combined with --prepare-only")
+    if prepare_only and (_has_pyproject(name) or _has_suite(name)):
+        # Builds/updates the venv ONLY -- never imports a single test
+        # module or conftest.py, unlike `--collect-only` (which still
+        # runs pytest's own collection, executing module-level code and
+        # collection hooks). This is the mode a network-enabled
+        # "dependency preparation" pass can safely run before network
+        # access is removed for the real test pass.
+        print(f"[RUN ] {name}: preparing venv only (--prepare-only) ...")
+        preparation_options: _PreparationOptions = {"limits": limits, "wall_seconds": plugin_timeout}
+        _ensure_venv(name, uv, reinstall=reinstall, **preparation_options)
+        print(f"[PASS] {name} (prepared)")
+        return 0
     groups = _test_file_groups(
         name, max_files_per_subsuite, filtered=bool(guards or kexpr or selection),
         test_files=test_files,
@@ -563,21 +615,6 @@ def run_plugin(
     partitioned_plan = any(selector is not None for _, selector in plan)
     if not _has_suite(name) and selection is None:
         print(f"[SKIP] {name}: no test suite")
-        return 0
-    if prepare_only:
-        # Builds/updates the venv ONLY -- never imports a single test
-        # module or conftest.py, unlike `--collect-only` (which still
-        # runs pytest's own collection, executing module-level code and
-        # collection hooks). This is the mode a network-enabled
-        # "dependency preparation" pass can safely run before network
-        # access is removed for the real test pass.
-        print(f"[RUN ] {name}: preparing venv only (--prepare-only) ...")
-        preparation_options: _PreparationOptions = (
-            {"limits": limits, "wall_seconds": plugin_timeout}
-            if OWNED_SCRATCH_OWNER is not None else {}
-        )
-        _ensure_venv(name, uv, reinstall=reinstall, **preparation_options)
-        print(f"[PASS] {name} (prepared)")
         return 0
     plugin_started = time.monotonic()
     try:
@@ -596,9 +633,9 @@ def run_plugin(
         report_directory = junit_dir.expanduser().resolve() / name
         # A fresh plugin directory prevents retries from overwriting prior evidence.
         report_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    preparation: _PreparationOptions = {}
-    if OWNED_SCRATCH_OWNER is not None:
-        preparation = {"limits": limits, "wall_seconds": plugin_timeout - (time.monotonic() - plugin_started)}
+    preparation: _PreparationOptions = {
+        "limits": limits, "wall_seconds": plugin_timeout - (time.monotonic() - plugin_started),
+    }
     py = _ensure_venv(name, uv, reinstall=reinstall, **preparation)
     sandbox_scope = test_sandbox(OWNED_SCRATCH_OWNER, REPO, _TestSandbox, stage="tests",
         prefix=run_prefix(name), dir=runs_root(REPO) if OWNED_SCRATCH_OWNER is None else None,
@@ -608,7 +645,7 @@ def run_plugin(
     with (sandbox_scope as raw_sandbox, finish_owned_run(
         OWNED_SCRATCH_OWNER, sandbox_scope, lambda: 0 if skipped_guards else returncode,
         plugin_started + plugin_timeout, time.monotonic,
-    ), _group_cleanup_worker() as (cleanup_pool, cleanups)):
+    ), _group_cleanup_worker(sandbox_scope) as (cleanup_pool, cleanups)):
         sandbox = Path(raw_sandbox)
         record_owner(sandbox, REPO, retention="disposable after verified process cleanup")
         basetemp = sandbox / "t"
@@ -620,7 +657,7 @@ def run_plugin(
         )
         tools_path = str(REPO / "tools")
         env["PYTHONPATH"] = tools_path
-        env["COPILOT_EXTENSIONS_TEST_VENV_ROOT"] = str(_venv_root())
+        bind_prepared_test_inputs(name, env, _venv_root())
         # Ambient profile state must never silently relax an ordinary run.
         env.pop(_CODESPACES_PROFILE_ENV, None)
         env.pop(_SSH_PROFILE_ENV, None)
@@ -715,7 +752,7 @@ def run_plugin(
             # Only this group's pytest files are disposable after verified
             # reaping; shared seeds and environment roots outlive every group.
             cleanups.append(cleanup_pool.submit(
-                _TestSandbox._rmtree, group_temp,
+                cleanup_reaped_directory, group_temp,
             ))
             passed_group |= returncode == 0
             if returncode == 1 and partition_selector is not None:
@@ -819,6 +856,16 @@ def main(argv: list[str] | None = None) -> int:
     if not targets:
         print("No plugin suites to run.")
         return 0
+
+    absent = released_without_tests(targets) if args.plugins and not args.prepare_only else []
+    if absent:
+        print(
+            f"[ERROR] This checkout has no test suite for: {', '.join(absent)}. "
+            "tools/promotion-release-scope.json keeps it off Main; run from dev or a published "
+            "candidate branch (for example: gh workflow run <workflow> --ref dev).",
+            file=sys.stderr,
+        )
+        return 2
 
     uv = shutil.which("uv")
     if not uv:
@@ -949,4 +996,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_with_test_tooling(main))

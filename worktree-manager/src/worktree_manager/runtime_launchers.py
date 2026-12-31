@@ -1,6 +1,60 @@
 """Manager-owned native launchers for retained and compatible legacy runtimes."""
 
 import base64
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+from types import ModuleType
+
+
+def application_renderer(slot: Path) -> ModuleType:
+    script = slot / "runtime_application_binstubs.py"
+    spec = importlib.util.spec_from_file_location("_manager_application_binstubs", script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Manager application launchers are unavailable")
+    launchers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launchers)
+    return launchers
+
+
+def application_binstubs(slot: Path) -> dict[str, str]:
+    from .self_install_recovery_targets import MANAGER_COMMANDS
+
+    launchers = application_renderer(slot)
+    declaration = slot / "application.json"
+    record = json.loads(declaration.read_text(encoding="utf-8")) if declaration.exists() else {}
+    if not isinstance(record, dict):
+        raise ValueError("Manager application declaration must be an object")
+    commands = record.get("commands", ["worktree-manager"])
+    if (
+        not isinstance(commands, list) or not commands
+        or any(not isinstance(command, str) or command not in MANAGER_COMMANDS for command in commands)
+        or "worktree-manager" not in commands or len(set(commands)) != len(commands)
+    ):
+        raise ValueError("Manager application must name supported, unique commands and include Manager")
+    contents: dict[str, str] = {}
+    for command in commands:
+        contents.update(launchers.global_binstubs(
+            command, "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=slot.parent.parent,
+        ))
+    return contents
+
+
+def legacy_binstubs(root: Path | None) -> dict[str, str]:
+    contents = ({"worktree-manager.cmd": _cmd_binstub(), "worktree-manager.ps1": _ps1_binstub()}
+                if os.name == "nt" else {})
+    contents["worktree-manager"] = _sh_binstub()
+    if root is None:
+        return contents
+    identity = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(root)))).hexdigest()
+    return {
+        name: body + (f"rem manager-installation: {identity}\r\n" if name.endswith(".cmd")
+                      else f"# manager-installation: {identity}\n")
+        for name, body in contents.items()
+    }
+
 
 _CACHE_SELECTOR_SH = (
     "import sys\n"
@@ -56,6 +110,23 @@ def _legacy_runtime_probe() -> str:
     )
 
 
+# A pre-rollback session's app-footprint pin selects the retained root. Windows
+# spellings compare case-insensitively with either separator, using only shell
+# built-ins because every launch runs this; HOME may be unset.
+_SH_INHERITED_ROOT = r'''root="${WORKTREE_MANAGER_ROOT:-}"
+if [[ -n "$root" ]]; then
+    pin=$root
+    [[ "${OS:-}" != Windows_NT ]] || { pin=${pin//\\//}; shopt -s nocasematch; }
+    for profile in "${HOME:-}" "${USERPROFILE:-}"; do
+        [[ -n "$profile" ]] || continue
+        [[ "${OS:-}" != Windows_NT ]] || profile=${profile//\\//}
+        case "$pin" in "${profile%/}/.copilot-extensions/apps/"*) root= ;; esac
+    done
+    shopt -u nocasematch
+fi
+'''
+
+
 def _sh_binstub() -> str:
     probe = _legacy_runtime_probe()
     return (
@@ -63,7 +134,8 @@ def _sh_binstub() -> str:
         "# worktree-manager binstub (versioned) — resolves the current-version marker.\n"
         'set -euo pipefail\n'
         'unset __PYVENV_LAUNCHER__\n'
-        'root="${WORKTREE_MANAGER_ROOT:-$HOME/.worktree-manager}"\n'
+        + _SH_INHERITED_ROOT +
+        'root="${root:-$HOME/.worktree-manager}"\n'
         'export WORKTREE_MANAGER_ROOT="$root"\n'
         'ver="$(cat "$root/current-version")"\n'
         'slot="$root/versions/$ver"\n'
@@ -113,6 +185,12 @@ def _cmd_binstub() -> str:
         ':runtime\r\n'
         'set "PYTHONUTF8=1"\r\n'
         'set "__PYVENV_LAUNCHER__="\r\n'
+        'if defined WORKTREE_MANAGER_ROOT set "INHERITED_PIN=%WORKTREE_MANAGER_ROOT:/=\\%"\r\n'
+        'if defined WORKTREE_MANAGER_ROOT set '
+        '"INHERITED_TAIL=%INHERITED_PIN:*\\.copilot-extensions\\apps\\=%"\r\n'
+        'if defined WORKTREE_MANAGER_ROOT if /I '
+        '"%USERPROFILE%\\.copilot-extensions\\apps\\%INHERITED_TAIL%"=="%INHERITED_PIN%" '
+        'set "WORKTREE_MANAGER_ROOT="\r\n'
         'if "%WORKTREE_MANAGER_ROOT%"=="" set "WORKTREE_MANAGER_ROOT=%USERPROFILE%\\.worktree-manager"\r\n'
         'set "VER="\r\n'
         'for /L %%R in (1,1,4096) do (\r\n'
@@ -151,8 +229,17 @@ def _ps1_binstub() -> str:
         "$PSNativeCommandUseErrorActionPreference = $false\n"
         "$env:PYTHONUTF8 = '1'\n"
         "$env:__PYVENV_LAUNCHER__ = $null\n"
-        '$root = if ($env:WORKTREE_MANAGER_ROOT) { $env:WORKTREE_MANAGER_ROOT } '
-        'else { Join-Path $env:USERPROFILE ".worktree-manager" }\n'
+        "$root = $env:WORKTREE_MANAGER_ROOT\n"
+        "if ($root) {\n"
+        "    $inherited = $root.Replace('\\', '/')\n"
+        "    foreach ($profileRoot in @($env:USERPROFILE, $env:HOME)) {\n"
+        "        if (-not $profileRoot) { continue }\n"
+        "        $profileRoot = $profileRoot.Replace('\\', '/').TrimEnd('/')\n"
+        '        if ($inherited.StartsWith("$profileRoot/.copilot-extensions/apps/", '
+        "[StringComparison]::OrdinalIgnoreCase)) { $root = $null }\n"
+        "    }\n"
+        "}\n"
+        'if (-not $root) { $root = Join-Path $env:USERPROFILE ".worktree-manager" }\n'
         '$env:WORKTREE_MANAGER_ROOT = $root\n'
         '$ver = (Get-Content (Join-Path $root "current-version") -Raw -ErrorAction Stop).Trim()\n'
         '$slot = Join-Path (Join-Path $root "versions") $ver\n'

@@ -11,7 +11,7 @@ from typing import Literal
 from dropin_registry import ScanAuthority
 from plugin_activation._config_io import _read_settings
 from plugin_activation.state import read_json_object, validate_identity
-from plugin_resolve import SETTINGS_RELS, load_marketplace, plugin_dir, split_source
+from plugin_resolve import SETTINGS_RELS, RepoPluginSettings, load_marketplace, plugin_dir, split_source
 from repository_policy.runtime_gate import allows_runtime, parse_gate_manifest
 import yaml
 
@@ -72,16 +72,8 @@ def _gate(paths: tuple[Path, ...]) -> tuple[bool, dict[str, set[str]]]:
     return present, gate
 
 
-def plan(
-    worktree: Path, source: Path, *, gate_paths: tuple[Path, ...],
-    machines: tuple[str, ...], index_role: Literal["host", "client", "unconfigured"] | None = None,
-    vault_state: Literal["configured", "configuration-empty"] | None = None,
-) -> dict[str, object]:
-    """Consume composed settings and ordered gate inputs; never consult installed inventory."""
-    if index_role not in (None, "host", "client", "unconfigured") or vault_state not in (
-        None, "configured", "configuration-empty",
-    ):
-        raise ValueError("Invalid app policy observation")
+def composed_settings(worktree: Path) -> RepoPluginSettings:
+    """The worktree's strict effective plugin selection (committed, local and overlay tiers)."""
     target = _directory(worktree)
     for parts in SETTINGS_RELS:
         entry = target
@@ -98,6 +90,20 @@ def plan(
     settings = _read_settings(target, SETTINGS_RELS)
     if settings.authority is ScanAuthority.INDETERMINATE:
         raise ValueError("Effective worktree plugin settings are indeterminate")
+    return settings.settings
+
+
+def plan(
+    worktree: Path, source: Path, *, gate_paths: tuple[Path, ...],
+    machines: tuple[str, ...], index_role: Literal["host", "client", "unconfigured"] | None = None,
+    vault_state: Literal["configured", "configuration-empty"] | None = None,
+) -> dict[str, object]:
+    """Consume composed settings and ordered gate inputs; never consult installed inventory."""
+    if index_role not in (None, "host", "client", "unconfigured") or vault_state not in (
+        None, "configured", "configuration-empty",
+    ):
+        raise ValueError("Invalid app policy observation")
+    settings = composed_settings(worktree)
     market = load_marketplace(_directory(source))
     if market is None or market.name != "copilot-extensions":
         raise ValueError("Selected folder has no copilot-extensions marketplace")
@@ -105,7 +111,7 @@ def plan(
     rows: dict[str, dict[str, object]] = {}
     required = ["worktree-manager"]
     unresolved = []
-    for identity in sorted(settings.settings.enabled_sources()):
+    for identity in sorted(settings.enabled_sources()):
         validate_identity(identity)
         name, marketplace = split_source(identity)
         if marketplace != market.name:

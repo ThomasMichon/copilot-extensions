@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 import importlib.util
 import io
 import json
@@ -9,13 +10,10 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import cast
 
 import pytest
-
-
 REPO = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO / "tools" / "sync-installer-engine.py"
 HUMAN_CAPABILITY_PATH = (
@@ -34,7 +32,6 @@ def _human_admission() -> Callable[[Path], bool]:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return cast(Callable[[Path], bool], module.powershell_human_utf8_supported)
-
 
 def test_human_capability_probe_does_not_require_an_installed_runtime() -> None:
     program = """
@@ -55,20 +52,123 @@ assert module.powershell_human_utf8_supported(pathlib.Path(sys.argv[2]))
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_human_output_declarations_bind_real_packaged_entrypoints() -> None:
+def test_real_packaged_entrypoints_declare_human_output_by_source_line() -> None:
     contract = sync_installer_engine.ier
     source = REPO / "libs" / "installer-engine" / contract.HUMAN_HELPER
     supports = _human_admission()
-    for name in contract.human_output_adopters(REPO, contract.ADOPTERS):
+    adopters = contract.human_output_adopters(REPO, contract.ADOPTERS)
+    for name in adopters:
         script = contract.human_output_entrypoint(REPO / "plugins" / name)
         assert (script.parent / contract.HUMAN_HELPER).read_bytes() == source.read_bytes()
+        # Dev tracks no digest-bound declaration; materialization generates it.
+        assert not script.with_suffix(".human-output.json").exists(), name
         assert supports(script), name
-        declaration = json.loads(script.with_suffix(".human-output.json").read_text("utf-8"))
-        assert declaration == contract.human_output_declaration(script)
+        contract.human_output_declaration(script)
+    declared = sync_installer_engine.materializer.validate_human_output_sources(REPO)
+    assert declared == {(REPO / "plugins" / name).resolve() for name in adopters}
+
+
+def test_check_cli_verifies_the_development_source_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    phases: list[str] = []
+
+    def verify(*, phase: str = "materialized") -> list[str]:
+        phases.append(phase)
+        return []
+
+    monkeypatch.setattr(sync_installer_engine, "verify", verify)
+    monkeypatch.setattr(sys, "argv", ["sync-installer-engine.py", "--check"])
+    assert sync_installer_engine.main() == 0
+    assert phases == ["development"]
+
+
+def test_human_capability_source_prologue_matches_the_generator() -> None:
+    spec = importlib.util.spec_from_file_location("prologue_capability", HUMAN_CAPABILITY_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    contract = sync_installer_engine.ier
+    assert module.HUMAN_SOURCE_PROLOGUE == (
+        "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE
+    )
+
+
+@pytest.mark.parametrize("case", (
+    "source", "crlf", "no-helper", "loose-prologue", "two-lines", "stale-declaration",
+    "bound-declaration",
+))
+def test_human_capability_admits_only_exact_source_or_bound_declaration(
+    case: str, tmp_path: Path,
+) -> None:
+    contract = sync_installer_engine.ier
+    supports = _human_admission()
+    script = tmp_path / "install.ps1"
+    prologue = "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE
+    body = {
+        "loose-prologue": contract.HUMAN_PROLOGUE + "\n$ErrorActionPreference = 'Stop'\n",
+        "two-lines": prologue + "\n" + contract.HUMAN_SOURCE_LINE + "\n",
+    }.get(case, prologue + "\nWrite-Output 'ready'\n")
+    if case == "crlf":
+        body = body.replace("\n", "\r\n")
+    script.write_bytes(body.encode("utf-8"))
+    if case != "no-helper":
+        shutil.copyfile(
+            REPO / "libs" / "installer-engine" / contract.HUMAN_HELPER,
+            tmp_path / contract.HUMAN_HELPER,
+        )
+    if case == "bound-declaration":
+        script.with_suffix(".human-output.json").write_text(
+            contract.human_output_json(script), encoding="utf-8",
+        )
+    if case == "stale-declaration":
+        script.with_suffix(".human-output.json").write_text(
+            contract.human_output_json(script), encoding="utf-8",
+        )
+        script.write_bytes(body.encode("utf-8") + b"Write-Output 'changed'\n")
+    assert supports(script) is (case in {"source", "crlf", "bound-declaration"})
+
+
+def test_undeclared_source_line_is_declared_and_materialized(tmp_path: Path) -> None:
+    contract = sync_installer_engine.ier
+    materializer = sync_installer_engine.materializer
+    root = tmp_path / "repo"
+    engine = root / "libs" / "installer-engine"
+    engine.mkdir(parents=True)
+    shutil.copyfile(REPO / "libs/installer-engine" / contract.HUMAN_HELPER, engine / contract.HUMAN_HELPER)
+    sourcing, plain, malformed = (
+        root / "plugins" / name for name in ("agent-bridge", "agent-ssh", "agent-vault")
+    )
+    prologue = "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE + "\n"
+    for consumer, text in (
+        (sourcing, prologue),
+        (plain, "$ErrorActionPreference = 'Stop'\n"),
+        (malformed, contract.HUMAN_SOURCE_LINE + "\n"),
+    ):
+        (consumer / "scripts").mkdir(parents=True)
+        (consumer / "scripts/install.ps1").write_text(text, encoding="utf-8")
+    assert materializer.validate_human_output_sources(
+        root, consumers=(sourcing, plain),
+    ) == {sourcing.resolve()}
+    with pytest.raises(ValueError, match="conflicting native human-output assets"):
+        materializer.validate_human_output_sources(root, consumers=(malformed,))
+    dest = tmp_path / "dest"
+    for consumer in (sourcing, plain):
+        shutil.copytree(consumer, dest / "plugins" / consumer.name)
+    materializer.materialize_human_output_declarations(
+        dest, canonical_root=root, human_sources=frozenset({sourcing.resolve()}),
+    )
+    scripts = dest / "plugins" / sourcing.name / "scripts"
+    assert (scripts / contract.HUMAN_HELPER).read_bytes() == (
+        engine / contract.HUMAN_HELPER
+    ).read_bytes()
+    assert (scripts / "install.human-output.json").read_text(encoding="utf-8") == (
+        contract.human_output_json(scripts / "install.ps1")
+    )
+    assert not (dest / "plugins" / plain.name / "scripts/install.human-output.json").exists()
+    assert not (sourcing / "scripts/install.human-output.json").exists()
 
 
 @pytest.mark.parametrize("plugin", (
-    "agent-mcp", "agent-machines", "agent-containers", "budget-guidance", "agent-worktrees",
+    "agent-mcp", "agent-machines", "agent-containers", "agent-worktrees",
 ))
 def test_native_cleanup_ships_its_engine_and_finite_process_supervisor(plugin: str, tmp_path: Path) -> None:
     contract = sync_installer_engine.ier
@@ -95,6 +195,19 @@ def test_native_machines_materializes_its_declared_retained_gui_bootstrap(tmp_pa
     assert not (tmp_path / "plugins" / "agent-containers" / "scripts" / launcher.name).exists()
 
 
+def test_native_bootstrap_readers_materialize_their_managed_selector(tmp_path: Path) -> None:
+    contract = sync_installer_engine.ier
+    names = ("bootstrap-uv.ps1", "installer-instance-python-version.txt")
+    for index, consumer in enumerate(contract.python_adopter_dirs(REPO)):
+        area = tmp_path / str(index)
+        area.mkdir()
+        candidate = _materialized_consumer(consumer, area, names)
+        for name in names:
+            assert (candidate / "scripts" / name).read_bytes() == (
+                REPO / "libs/installer-engine" / name
+            ).read_bytes(), consumer
+
+
 def _materialized_consumer(consumer: Path, tmp_path: Path, names: Iterable[str]) -> Path:
     import materialize_installer_engine as materializer
 
@@ -106,6 +219,16 @@ def _materialized_consumer(consumer: Path, tmp_path: Path, names: Iterable[str])
     )
     assert log and not any(line.startswith("SKIP") for line in log), log
     return candidate
+
+
+def test_bridge_materializes_complete_bootstrap_capture_boundary(tmp_path: Path) -> None:
+    consumer = REPO / "plugins" / "agent-bridge"
+    names = ("bootstrap-uv.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe")
+    candidate = _materialized_consumer(consumer, tmp_path, names)
+    for name in names:
+        assert (candidate / "scripts" / name).read_bytes() == (
+            REPO / "libs" / "installer-engine" / name
+        ).read_bytes()
 
 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell"])
@@ -193,6 +316,14 @@ write_deploy_manifest svc plugin "$2" "$3" "$4" '"preserved":"value"' '' 1.2.3
     assert built["preserved"] == "value"
 
 
+def test_diagnostics_assets_are_self_contained_canonical_projections() -> None:
+    pairs = sync_installer_engine.ier.diagnostics_pairs(REPO)
+    assert len(pairs) == 6
+    for source, destination in pairs:
+        assert destination.read_bytes() == source.read_bytes()
+        assert destination.parent.name == "scripts"
+
+
 @pytest.mark.parametrize("shell", ["bash", "pwsh", "powershell"])
 def test_installer_action_identity_uses_existing_progress_helpers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str,
@@ -213,7 +344,7 @@ def test_installer_action_identity_uses_existing_progress_helpers(
     expected = []
     states = []
     for plugin in (
-        "agent-dispatch", "agent-vault", "agent-pull-requests", "agent-ssh", "budget-guidance",
+        "agent-dispatch", "agent-vault", "agent-pull-requests", "agent-ssh",
         "agent-bridge", "agent-index", "agent-logger",
         "agent-containers", "agent-mcp", "agent-machines",
         "agent-worktrees", "agent-codespaces",
@@ -230,7 +361,7 @@ def test_installer_action_identity_uses_existing_progress_helpers(
         source_lines = source.splitlines()
         actions = ["install", "update"] if plugin in {"agent-dispatch", "agent-vault"} \
             else ["install"] if plugin in {
-                "agent-pull-requests", "agent-ssh", "budget-guidance",
+                "agent-pull-requests", "agent-ssh",
             } else []
         cases = [(state, f"{plugin} {action}") for action in actions
                  for state in ("running", "done")]
@@ -239,7 +370,8 @@ def test_installer_action_identity_uses_existing_progress_helpers(
             "agent-worktrees", "agent-codespaces",
         }:
             deferred = "explicit setup" if plugin == "agent-index" else "first use"
-            cases.append(("running", f"{plugin} stamp; runtime deferred to {deferred}"))
+            message = f"{plugin} stamp; runtime deferred to {deferred}"
+            cases.append(("running", message))
         if initializer:
             cases.append(("running", f"{plugin} init"))
         if powershell and plugin == "agent-bridge":
@@ -436,9 +568,18 @@ def _copy_real_installer_engine(root: Path) -> None:
     canonical = root / "libs" / "installer-engine"
     canonical.mkdir(parents=True)
     origin = REPO / "libs" / "installer-engine"
-    for asset in (*contract.FILES, *contract.support_files(origin)):
-        (canonical / asset).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(origin / asset, canonical / asset)
+    extras = {
+        name
+        for files in (
+            *contract.STANDALONE_NATIVE_EXTRA_FILES.values(),
+            *contract.NATIVE_SUPPORT_FILES.values(),
+        )
+        for name in files
+    }
+    for asset in (*contract.FILES, *contract.support_files(origin), *sorted(extras)):
+        destination = contract.native_source(canonical, asset)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(contract.native_source(origin, asset), destination)
 
 
 def test_real_engine_fixture_retains_nested_support_assets(
@@ -447,19 +588,23 @@ def test_real_engine_fixture_retains_nested_support_assets(
     contract = sync_installer_engine.ier
     origin = tmp_path / "input"
     canonical = origin / "libs" / "installer-engine"
-    assets = (*contract.FILES, "nested/support.py")
+    native_support = (
+        asset for files in contract.NATIVE_SUPPORT_FILES.values() for asset in files
+    )
+    assets = (*contract.FILES, "nested/support.py", *native_support)
     for asset in assets:
-        path = canonical / asset
+        path = contract.native_source(canonical, asset)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"fixture {asset}\n", encoding="utf-8")
     monkeypatch.setattr(contract, "support_files", lambda _: ("nested/support.py",))
+    monkeypatch.setattr(contract, "STANDALONE_NATIVE_EXTRA_FILES", {})
     monkeypatch.setattr(f"{__name__}.REPO", origin)
     destination = tmp_path / "output"
     _copy_real_installer_engine(destination)
     for asset in assets:
-        assert (destination / "libs" / "installer-engine" / asset).read_bytes() == (
-            canonical / asset
-        ).read_bytes()
+        assert contract.native_source(
+            destination / "libs/installer-engine", asset,
+        ).read_bytes() == contract.native_source(canonical, asset).read_bytes()
 
 
 def _real_human_consumer(root: Path, name: str, layout: str) -> Path:
@@ -629,7 +774,7 @@ def test_whole_payload_human_contract(
         report = materialize_main.build(destination, source_root=source_root)
     assert not [line for line in report if line.startswith("SKIP")], report
     supports = _human_admission()
-    assert len(names) == 13
+    assert len(names) == 12
     for name in names:
         script = contract.human_output_entrypoint(destination / "plugins" / name)
         assert supports(script), name
@@ -654,7 +799,7 @@ def test_promotion_refreshes_declared_human_helper_preimages(
             root / "libs" / "installer-engine" / name,
         )
     interpreter = Path("libs/agent-procutil/src/agent_procutil/_interpreter.py")
-    (root / interpreter).parent.mkdir(parents=True)
+    (root / interpreter).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(REPO / interpreter, root / interpreter)
     consumer = _real_human_consumer(root, plugin, "canonical")
     script = contract.human_output_entrypoint(consumer)
@@ -695,8 +840,7 @@ def test_promotion_refreshes_declared_human_helper_preimages(
 @pytest.mark.parametrize(
     ("plugin", "entrypoint"),
     [("agent-bridge", "install.ps1"), ("agent-containers", "init.ps1"),
-     ("agent-mcp", "init.ps1"), ("agent-machines", "init.ps1"),
-     ("budget-guidance", "install.ps1")],
+     ("agent-mcp", "init.ps1"), ("agent-machines", "init.ps1")],
 )
 @pytest.mark.parametrize("asset", ["entrypoint", "declaration", "initializer"])
 def test_same_root_invalid_human_source_fails_before_any_rewrite(
@@ -713,8 +857,11 @@ def test_same_root_invalid_human_source_fails_before_any_rewrite(
         "declaration": Path(entrypoint).with_suffix(".human-output.json").name,
         "initializer": "installer-human-output.ps1",
     }
-    for name in assets.values():
+    for name in (assets["entrypoint"], assets["initializer"]):
         shutil.copyfile(source / name, scripts / name)
+    (scripts / assets["declaration"]).write_text(
+        sync_installer_engine.ier.human_output_json(scripts / entrypoint), encoding="utf-8",
+    )
     canonical = root / "libs" / "installer-engine"
     canonical.mkdir(parents=True)
     shutil.copyfile(source / "installer-human-output.ps1", canonical / "installer-human-output.ps1")
@@ -753,6 +900,7 @@ def _mk_plugin_scripts(repo: Path, name: str) -> Path:
 def test_evaluator_bootstrap_delivery_is_scoped_and_byte_identical(fake_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sync_installer_engine, "ADOPTERS", ())
     monkeypatch.setattr(sync_installer_engine.ier, "STANDALONE_NATIVE_ADOPTERS", ())
+    monkeypatch.setattr(sync_installer_engine.ier, "NATIVE_SUPPORT_FILES", {})
     source = sync_installer_engine.CANONICAL_DIR / sync_installer_engine.BOOTSTRAP_FILE
     source.write_bytes(b"function Resolve-EvaluatorBootstrapPython {}\n")
     for plugin in (*sync_installer_engine.BOOTSTRAP_ADOPTERS, "agent-unrelated"):
@@ -778,6 +926,7 @@ def test_evaluator_bootstrap_delivery_is_scoped_and_byte_identical(fake_repo: Pa
 
 def test_evaluator_bootstrap_refuses_linked_delivery(fake_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sync_installer_engine, "ADOPTERS", ())
+    monkeypatch.setattr(sync_installer_engine.ier, "NATIVE_SUPPORT_FILES", {})
     source = sync_installer_engine.CANONICAL_DIR / sync_installer_engine.BOOTSTRAP_FILE
     source.write_bytes(b"canonical\n")
     scripts = _mk_plugin_scripts(fake_repo, "agent-codespaces")
@@ -837,16 +986,19 @@ def test_standalone_native_engine_uses_existing_sync_owner(fake_repo: Path, monk
     monkeypatch.setattr(contract, "STANDALONE_PYTHON_ADOPTERS", ())
     consumer = fake_repo / "libs" / "update-driver"
     consumer.mkdir()
-    for name in contract.SUPPORT_FILES:
-        (sync_installer_engine.CANONICAL_DIR / name).write_text(
+    native_files = contract.native_files(consumer, fake_repo)
+    for name in native_files:
+        if name in contract.FILES:
+            continue
+        contract.native_source(sync_installer_engine.CANONICAL_DIR, name).write_text(
             "canonical native support\n", encoding="utf-8",
         )
-    assert len(sync_installer_engine.verify()) == len(contract.STANDALONE_NATIVE_FILES)
-    assert len(sync_installer_engine.sync()) == len(contract.STANDALONE_NATIVE_FILES)
+    assert len(sync_installer_engine.verify()) == len(native_files)
+    assert len(sync_installer_engine.sync()) == len(native_files)
     assert sync_installer_engine.verify() == []
-    for name in (*contract.STANDALONE_NATIVE_FILES, *contract.SUPPORT_FILES):
+    for name in native_files:
         assert (consumer / "scripts" / name).read_bytes() == (
-            sync_installer_engine.CANONICAL_DIR / name
+            contract.native_source(sync_installer_engine.CANONICAL_DIR, name)
         ).read_bytes()
     (consumer / "scripts" / "installer_dependency_config.py").write_text("drift", encoding="utf-8")
     assert len(sync_installer_engine.verify()) == 1
@@ -1197,11 +1349,13 @@ def _promotion_installer_source(
     contract = sync_installer_engine.ier
     _copy_real_installer_engine(root)
     canonical = root / "libs" / "installer-engine"
-    native_extras = {
-        name for names in contract.STANDALONE_NATIVE_EXTRA_FILES.values() for name in names
-    }
-    for name in (*contract.PYTHON_FILES, *sorted(native_extras)):
+    for name in contract.PYTHON_FILES:
         (canonical / name).write_bytes((REPO / "libs" / "installer-engine" / name).read_bytes())
+    # Native aliases can create another registered adopter's source directory.
+    for plugin in contract.ADOPTERS:
+        scripts = root / "plugins" / plugin / "scripts"
+        if scripts.is_dir():
+            _write_canonical_refs(scripts)
     consumers = {root / "plugins" / name for name in (*contract.ADOPTERS, *contract.PYTHON_ADOPTERS)}
     consumers.update(root / name for name in (
         *contract.STANDALONE_PYTHON_ADOPTERS, *contract.STANDALONE_NATIVE_ADOPTERS,
@@ -1232,7 +1386,7 @@ def test_promotion_materializes_all_declared_installer_consumers_without_source_
     shutil.copytree(source, candidate)
     log = materializer.materialize_refs(candidate, canonical_root=source)
     assert not any(line.startswith("SKIP") for line in log), log
-    assert len(consumers) == 15
+    assert len(consumers) == 14
     for consumer in consumers:
         actual = candidate / consumer.relative_to(source) / "scripts" / "installer_engine_commands.py"
         assert actual.read_bytes() == before[Path("libs/installer-engine/installer_engine_commands.py")]
@@ -1358,7 +1512,7 @@ def test_materialized_vault_copied_recognizer_preserves_foreign_commands(tmp_pat
     scripts = source_payload / "scripts"
     actual_scripts = REPO / "plugins/agent-vault/scripts"
     (source_payload / "plugin.json").write_bytes((actual_scripts.parent / "plugin.json").read_bytes())
-    for name in ("install.sh", "install.ps1", "install.human-output.json", "installer-human-output.ps1"):
+    for name in ("install.sh", "install.ps1", "installer-human-output.ps1"):
         (scripts / name).write_bytes((actual_scripts / name).read_bytes())
     if initial == "dev-copy":
         (scripts / "installer_engine_commands.py").write_bytes(

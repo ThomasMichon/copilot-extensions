@@ -14,24 +14,27 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import socket
+import socket as socket
 import sys
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from dataclasses import replace as replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-import yaml
-from machine_transport import MachineEntry, SSHEnvironment  # noqa: F401 (re-exported)
+import yaml as yaml
+from machine_transport import MachineEntry as MachineEntry, SSHEnvironment as SSHEnvironment
 from machine_transport import find_machine_entry as _mt_find_machine_entry
 from machine_transport import machine_name  # noqa: F401 (re-export)
-from machine_transport import detect_platform
+from machine_transport import detect_platform as detect_platform
 from machine_transport import find_machine_metadata as _mt_find_machine_metadata
 from machine_transport import merge_machines_yaml as _mt_merge_machines_yaml  # noqa: F401 (acquisition seam)
 from machine_transport import normalize_machine_entries as _mt_normalize_machine_entries  # noqa: F401 (acquisition seam)
 from machine_transport import parse_machines_yaml_file as _mt_parse_machines_yaml_file  # noqa: F401 (acquisition seam)
 
 from . import config_acquisition
+from . import project_context
+from .project_context import project_scope as project_scope
 from . import machine_registry_acquisition
 from .machine_registry_acquisition import load_machines_yaml_report as load_machines_yaml_report
 from .config_acquisition import (
@@ -40,7 +43,8 @@ from .config_acquisition import (
     load_config_report as load_config_report,
 )
 
-from . import config_migrations, inrepo_config_source, project_state, publication_deadline, registry_paths
+from . import config_migrations as config_migrations
+from . import inrepo_config_source, project_state, publication_deadline, registry_paths
 from . import machine_instructions
 from .codename_config import CodenameConfig, parse_codename
 from .pr_observation_config import ObservationConfig, parse_observation
@@ -285,7 +289,7 @@ class PRConfig:
     # ``{topic}`` itself to use it.
     head_scheme: str = "refspec"   # refspec (default) | snapshot
     head_pattern: str = ""         # empty -> provider-aware default (see above)
-    push_timeout_seconds: float = publication_deadline.DEFAULT_PUSH_TIMEOUT
+    push_timeout_seconds: float = cast(float, getattr(publication_deadline, "DEFAULT_PUSH_TIMEOUT"))
     # Provider endpoint: required for self-hosted Gitea and Azure DevOps;
     # GitHub defaults to its public API. A token_command (printing a token)
     # takes precedence over token_env; GitHub otherwise uses gh auth. ``labels``
@@ -446,11 +450,14 @@ class PRConfig:
     fork: ForkConfig = field(default_factory=ForkConfig)
     # Free-text repo guidance surfaced by every pr_reminder().
     notes: str = ""
+    shadow_only: bool = False
     observation: ObservationConfig | None = None
     publication_checks: PublicationChecksConfig | None = None
 
     def __post_init__(self) -> None:
         publication_deadline.validate(self.push_timeout_seconds)
+        if type(self.shadow_only) is not bool:
+            raise ValueError("pr.shadow_only must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -629,6 +636,7 @@ class Config:
     ThomasMichon/copilot-extensions#3296."""
     copilot_identity_switch_enabled: bool = False
     """Master switch for :mod:`copilot_identity`; default false, config-file based. See docs/config-reference.md."""
+    update_parallelism: int = config_acquisition.DEFAULT_UPDATE_PARALLELISM
     checkout_free_pr: dict[str, PRConfig] = field(default_factory=dict, kw_only=True)
     explicit_pr_target: RepoConfig | None = field(default=None, kw_only=True, repr=False)
     ordinary_provenance: dict[str, Any] = field(default_factory=dict, kw_only=True)
@@ -679,7 +687,7 @@ def machines_yaml_path(repo_dir: str | Path, *, config: Config | None = None) ->
     the launch/default repo, never an arbitrary ``repo_dir`` (a product repo with
     no ``machines.yaml`` still reports its own canonical path, unchanged).
     """
-    return machine_registry_acquisition.path(repo_dir, config=config)
+    return cast(Callable[..., Path], machine_registry_acquisition.path)(repo_dir, config=config)
 
 
 def _overlay_machines_yaml_path(
@@ -692,7 +700,7 @@ def _overlay_machines_yaml_path(
     requires an external state root -- so a plain product repo without a
     ``machines.yaml`` is never silently redirected.
     """
-    return machine_registry_acquisition.overlay(repo_dir, config=config)
+    return cast(Callable[..., Path | None], machine_registry_acquisition.overlay)(repo_dir, config=config)
 
 
 def _parse_machines_yaml_file(
@@ -707,7 +715,9 @@ def _parse_machines_yaml_file(
     dropped entirely here (not kept with ``alias=""``), preserving this
     module's own historical behavior exactly.
     """
-    return machine_registry_acquisition.parse(path, require_alias=require_alias)
+    return cast(Callable[..., dict[str, MachineEntry]], machine_registry_acquisition.parse)(
+        path, require_alias=require_alias,
+    )
 
 
 def load_machines_yaml(
@@ -719,7 +729,9 @@ def load_machines_yaml(
     canonical entry wins a key collision; the two files carry disjoint keys
     in practice.
     """
-    return machine_registry_acquisition.load(repo_dir, config=config, require_alias=require_alias)
+    return cast(Callable[..., dict[str, MachineEntry]], machine_registry_acquisition.load)(
+        repo_dir, config=config, require_alias=require_alias,
+    )
 
 
 _MACHINES_PATH_OWNER = machines_yaml_path
@@ -786,12 +798,17 @@ def _home() -> Path:
     stomping -- or being stomped by -- the active deployment. This is the seam
     the ``preview-picker`` harness and any isolated test deployment use.
     """
-    override = os.environ.get("AGENT_HOME", "").strip()
-    if override:
-        return Path(os.path.abspath(override))
-    if sys.platform == "win32":
-        return Path(os.environ.get("USERPROFILE", str(Path.home())))
-    return Path.home()
+    from .install_root import home_dir
+
+    return home_dir()
+
+
+def copilot_home(*, fallback_home: Path | None = None) -> Path:
+    """Return Copilot CLI home ($COPILOT_HOME if absolute, else ~/.copilot)."""
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override):
+        return Path(override)
+    return (fallback_home if fallback_home is not None else Path.home()) / ".copilot"
 
 
 # ── Active project (in-process, git-like context) ───────────────────────
@@ -811,12 +828,14 @@ _ACTIVE_PROJECT: str | None = None
 def set_active_project(name: str | None) -> None:
     """Set the in-process active project (resolved from CWD or ``--project``)."""
     global _ACTIVE_PROJECT
-    _ACTIVE_PROJECT = name.strip() if name else None
+    value = name.strip() if name else None
+    if not project_context.select_scoped(value):
+        _ACTIVE_PROJECT = value
 
 
 def active_project() -> str | None:
     """Return the in-process active project name, or ``None`` if unresolved."""
-    return _ACTIVE_PROJECT
+    return project_context.active_project(_ACTIVE_PROJECT)
 
 
 def project_name() -> str:
@@ -830,7 +849,7 @@ def project_name() -> str:
     be resolved -- callers that must render without context (e.g. the ``repos``
     usage banner) catch it and fall back to the generic binstub name.
     """
-    name = (_ACTIVE_PROJECT or "").strip()
+    name = (active_project() or "").strip()
     if not name:
         raise RuntimeError(
             "No active project could be resolved. agent-worktrees discovers its "
@@ -851,8 +870,10 @@ def legacy_install_dir() -> Path:
 
 
 def install_dir() -> Path:
-    """Selected lexical absolute legacy/cell root, preserving filesystem aliases."""
-    return Path(os.path.abspath(registry_paths.registry_root(legacy_install_dir())))
+    """Control/monitor namespace; suite registries are separate in an app footprint."""
+    from .install_root import install_dir as resolve_install_dir
+
+    return resolve_install_dir()
 
 
 def project_dir(name: str | None = None) -> Path:
@@ -884,6 +905,27 @@ def legacy_inrepo_config_path(anchor: str | Path) -> Path:
     return Path(anchor) / LEGACY_INREPO_CONFIG_DIRNAME / GLOBAL_CONFIG_FILENAME
 
 
+def _machine_config_layers(
+    path: Path, *, project: str | None = None, fallback_project: str | None = None,
+    strict: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    return config_acquisition.machine_layers(
+        path, project=project, fallback_project=fallback_project, strict=strict,
+    )
+
+
+def load_configuration_identity(
+    path: Path | None = None, *, project: str | None = None,
+    fallback_project: str | None = None, absolute_only: bool = False,
+) -> Config:
+    """Read native identity data without acquiring launch or publication policy."""
+    from .configuration_identity import load_identity
+
+    return load_identity(
+        path, project=project, fallback_project=fallback_project, absolute_only=absolute_only,
+    )
+
+
 def _load_config_uncached(
     path: Path | None = None,
     *,
@@ -892,6 +934,7 @@ def _load_config_uncached(
     project: str | None = None,
     _machine_binding: dict[str, str] | None = None,
     strict_inrepo_config: bool = False,
+    project_only: bool = False,
 ) -> Config:
     """Load and parse the layered project config.
 
@@ -938,6 +981,7 @@ def _load_config_uncached(
             setting and never persisted.
         strict_inrepo_config: Refuse malformed or duplicate YAML policy sources for finite
             selected-owner reads; ordinary callers retain fail-soft loading.
+        project_only: Resolve only the selected project's repository configuration.
 
     Returns:
         Parsed Config object.
@@ -949,37 +993,11 @@ def _load_config_uncached(
     config_acquisition.full_load_started()
     if path is None:
         path = default_config_path()
-    strict_sources = {"strict": True} if strict_inrepo_config else {}
+    strict_sources: config_acquisition.StrictOptions = {"strict": True} if strict_inrepo_config else {}
 
-    # Tier 1 (lowest): global machine-wide defaults. Lazily migrate the parsed
-    # doc to the current schema in memory (never persists here; never raises) so
-    # a still-old ~/.agent-worktrees/config.yaml loads correctly before an
-    # install/update has rewritten it.
-    global_raw = config_migrations.migrate_loaded(
-        _load_yaml_safe(global_config_path(), **strict_sources), config_migrations.SCHEMA_CONFIG
+    global_raw, machine_raw = _machine_config_layers(
+        path, project=project, strict=strict_inrepo_config,
     )
-    # Tier 3 (highest): machine-local. Optional -- absent is fine. Service
-    # config-drop-ins (``<config-dir>/config.d/*.yaml``) form a base UNDER the
-    # machine-local ``config.yaml`` (so an explicit config.yaml still wins),
-    # letting a service register machine-local settings -- e.g. the vault
-    # contributing ``session_env.SUDO_ASKPASS`` -- without editing the shared
-    # config.yaml. Drop-ins deep-merge with everything else, so a per-repo
-    # ``session_env`` addition survives alongside the repo's own keys.
-    machine_raw = _load_yaml_safe(path, **strict_sources)
-    preliminary_repo_name = (
-        project
-        or machine_raw.get("repo_name")
-        or global_raw.get("repo_name")
-        or _project_name_safe()
-    )
-    dropins = _load_config_d(
-        path.parent / "config.d",
-        project_name=str(preliminary_repo_name or ""),
-        warn=True,
-        **strict_sources,
-    )
-    if dropins:
-        machine_raw = _deep_merge(dropins, machine_raw)
 
     from .config_sources import knowledge_binding_value
     knowledge_repo = knowledge_binding_value(machine_raw, global_raw)
@@ -1018,12 +1036,12 @@ def _load_config_uncached(
     # computed once: a checked-in control-plane view of how to land PRs in a
     # FOREIGN repo, layered per-repo below. Fail-safe -> ``{}``.
     from .pr_related_binding import control_plane_pr_map
-    cp_related_pr = control_plane_pr_map() if include_control_plane_related_pr else {}
+    cp_related_pr = cast(Callable[[], dict[str, dict[str, Any]]], control_plane_pr_map)() if include_control_plane_related_pr else {}
 
     # Build the set of repos to resolve: those named in the machine-local file,
     # plus the active project (so a convention-adopted repo with no
     # machine-local block still loads, with its anchor from the registry).
-    names = [n for n in machine_repos if isinstance(machine_repos[n], dict)]
+    names = [] if project_only else [n for n in machine_repos if isinstance(machine_repos[n], dict)]
     if repo_name and repo_name not in names:
         names.append(repo_name)
 
@@ -1041,7 +1059,11 @@ def _load_config_uncached(
         )
         if not anchor:
             from .pr_related_binding import remember_checkout_free_pr
-            remember_checkout_free_pr(checkout_free_pr, name, machine_repo, cp_related_pr.get(name, {}))
+            remember = cast(
+                Callable[[dict[str, PRConfig], str, dict[str, Any], dict[str, Any]], None],
+                remember_checkout_free_pr,
+            )
+            remember(checkout_free_pr, name, machine_repo, cp_related_pr.get(name, {}))
             continue
 
         worktree_root = machine_repo.get("worktree_root") or derive_worktree_root(
@@ -1144,14 +1166,9 @@ def _load_config_uncached(
         headless=bool(ordinary.get("headless", False)),
         auto_fast_forward=bool(ordinary.get("auto_fast_forward", True)),
         agenda_default=parse_agenda_default(ordinary.get("agendas")),
-        default_copilot_account=str(
-            machine_raw.get(
-                "default_copilot_account",
-                global_raw.get("default_copilot_account", ""),
-            )
-            or ""
-        ),
+        default_copilot_account=str(machine_raw.get("default_copilot_account", global_raw.get("default_copilot_account", "")) or ""),
         copilot_identity_switch_enabled=bool(machine_raw.get("copilot_identity_switch_enabled", global_raw.get("copilot_identity_switch_enabled", False))),
+        update_parallelism=config_acquisition.parse_update_parallelism(machine_raw.get("update_parallelism", global_raw.get("update_parallelism"))),
     )
     config = config_acquisition.owner_call(
         config_acquisition.execution_config, config_acquisition.EXECUTION_CONFIG_OWNER,
@@ -1174,6 +1191,7 @@ def load_config(
     include_knowledge_preferences: bool = True,
     project: str | None = None,
     strict_inrepo_config: bool = False,
+    project_only: bool = False,
 ) -> Config:
     """Load config; memoized inside ``cached_load_config_scope()`` (see
     :mod:`agent_worktrees.config_cache`), else identical to the unwrapped loader."""
@@ -1184,23 +1202,18 @@ def load_config(
             include_knowledge_preferences=include_knowledge_preferences,
             project=project,
             **({"strict_inrepo_config": True} if strict_inrepo_config else {}),
+            **({"project_only": True} if project_only else {}),
         )
 
 
 def load_project_config(
-    name: str, *, include_control_plane_related_pr: bool = True
+    name: str, *, include_control_plane_related_pr: bool = True,
+    strict_inrepo_config: bool = False, project_only: bool = False,
 ) -> Config:
     """Load one project's layered config without inheriting caller identity.
-    Args:
-        name: Project identity to load.
-        include_control_plane_related_pr: Forwarded to :func:`load_config`.
-            Callers resolving the *control-plane project itself* (see
-            ``_control_plane_related_pr_map``) must pass ``False`` here --
-            otherwise, when the control-plane anchor is the same project
-            already being loaded (the common case: a harness resolving
-            itself as its own control plane), this recurses into
-            ``_control_plane_related_pr_map`` -> ``load_project_config`` ->
-            ``load_config`` -> ``_control_plane_related_pr_map`` without end.
+
+    The control-plane reader disables ``include_control_plane_related_pr`` to
+    avoid recursively grafting its own related policies.
     """
     previous = active_project()
     set_active_project(name)
@@ -1209,19 +1222,22 @@ def load_project_config(
             project_dir(name) / "config.yaml",
             project=name,
             include_control_plane_related_pr=include_control_plane_related_pr,
+            **({"strict_inrepo_config": True} if strict_inrepo_config else {}),
+            **({"project_only": True} if project_only else {}),
         )
     finally:
         set_active_project(previous)
 
 
-def _load_yaml_safe(path: Path, *, strict=False) -> dict[str, Any]:
+def _load_yaml_safe(path: Path, *, strict: bool = False) -> dict[str, Any]:
     """Load a YAML file into a dict, returning ``{}`` on any problem.
 
     Never raises: config loading is on the critical path of every command, so a
     missing, empty, or malformed file degrades to an empty mapping rather than
     breaking the whole CLI.
     """
-    return config_acquisition.yaml_value(path, **({"strict": True} if strict else {}))
+    options: config_acquisition.StrictOptions = {"strict": True} if strict else {}
+    return config_acquisition.yaml_value(path, **options)
 
 
 def _load_inrepo_config(anchor: str, *, strict: bool = False) -> dict[str, Any]:
@@ -1243,7 +1259,9 @@ def _load_inrepo_config(anchor: str, *, strict: bool = False) -> dict[str, Any]:
 
     merged = inrepo_config_source.load_config_base(root, rel_candidates, strict=strict)
 
-    context = registry_paths.installation_context_call(registry_paths.installation_context)
+    context = cast(
+        Callable[..., dict[str, Any] | None], registry_paths.installation_context_call,
+    )(registry_paths.installation_context)
     marketplace_id = (
         str(context.get("marketplaceId", "")).strip()
         if isinstance(context, dict)
@@ -1280,9 +1298,8 @@ def _load_config_d(
     independent fault boundary and uncertainty retains only its last-known
     contribution.
     """
-    return config_acquisition.dropin_value(
-        config_d, project_name=project_name, warn=warn, **({"strict": True} if strict else {}),
-    )
+    options: config_acquisition.StrictOptions = {"strict": True} if strict else {}
+    return config_acquisition.dropin_value(config_d, project_name=project_name, warn=warn, **options)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -1313,7 +1330,7 @@ def _project_name_safe() -> str:
         return ""
 
 
-def _resolve_anchor_from_registry(name: str, platform: str, *, strict=False) -> str | None:
+def _resolve_anchor_from_registry(name: str, platform: str, *, strict: bool = False) -> str | None:
     """Return the anchor path for ``name`` from ``repos.yaml``, or None.
 
     Lets a convention-adopted repo load with no machine-local config: the
@@ -1356,7 +1373,7 @@ _KNOWLEDGE_ANCHOR_OWNER = _resolve_anchor_from_registry
 
 
 @contextlib.contextmanager
-def _config_owner_outcome(source, *, complete=True):
+def _config_owner_outcome(source: str, *, complete: bool = True) -> Iterator[None]:
     start = config_acquisition.registry_call_started()
     try:
         yield
@@ -1601,7 +1618,7 @@ def _build_repo_config(
     )
 
 
-def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
+def _control_plane_related_pr_map(*, strict: bool = False) -> dict[str, dict[str, Any]]:
     """Map ``repo-name -> raw pr: block`` from the control plane's related index.
 
     A checked-in control-plane source may drive a FOREIGN repo's PR workflow --
@@ -1627,8 +1644,9 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
         from . import repos
         from . import state_root
 
+        strict_sources: config_acquisition.StrictOptions = {"strict": True} if strict else {}
         cp = related.find_control_plane_anchor()
-        anchors: list[str] = list(related.installed_plugin_related_anchors())
+        anchors: list[str | Path] = list(related.installed_plugin_related_anchors())
         if cp:
             cp_sources = []
             with _config_owner_outcome("control-plane-related-pr", complete=False):
@@ -1636,16 +1654,17 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
                 cp_project = next(
                     (
                         entry.name
-                        for entry in repos.list_repos()
+                        for entry in repos.list_repos(**strict_sources)
                         if entry.local_path()
-                        and related._anchor_key(entry.local_path()) == cp_key
+                        and related._anchor_key(cast(str, entry.local_path())) == cp_key
                     ),
                     None,
                 )
                 cp_sources = (
                     state_root.config_source_anchors(
                         load_project_config(
-                            cp_project, include_control_plane_related_pr=False
+                            cp_project, include_control_plane_related_pr=False,
+                            **({"strict_inrepo_config": True, "project_only": True} if strict else {}),
                         ),
                         base_anchor=cp,
                     )
@@ -1654,14 +1673,13 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
                 )
             if cp_sources:
                 anchors.extend(
-                    related.config_contribution_anchor(
+                    (related.config_contribution_anchor(
                         source.anchor, source.origin,
                         state_repo=getattr(source, "state_repo", ""),
-                        **({
-                            "directory_form": getattr(source, "directory_form", False),
-                            "source_tier": getattr(source, "tier", None),
-                        } if getattr(source, "directory_form", False) else {}),
-                    )
+                        directory_form=True, source_tier=getattr(source, "tier", None),
+                    ) if getattr(source, "directory_form", False) else related.config_contribution_anchor(
+                        source.anchor, source.origin, state_repo=getattr(source, "state_repo", ""),
+                    ))
                     for source in cp_sources
                     if source.anchor
                 )
@@ -1671,7 +1689,7 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
                 )
         if not anchors:
             return {}
-        rc = related.read_related_grafted(anchors)
+        rc = related.read_related_grafted(anchors, **strict_sources)
         return {
             name: entry.pr
             for name, entry in rc.related.items()
@@ -1716,6 +1734,7 @@ def _parse_pr(raw: Any) -> PRConfig:
             return "codename" if value.strip().lower() == "codename" else False
         return value is True
 
+    from .providers.shadow_only import parse_shadow_only_flag
     head_scheme = str(raw.get("head_scheme", "refspec")).strip().lower()
     if head_scheme not in ("snapshot", "refspec"):
         # A present-but-garbage value signals misconfiguration -- fall back to
@@ -1733,7 +1752,7 @@ def _parse_pr(raw: Any) -> PRConfig:
         head_scheme=head_scheme,
         head_pattern=str(raw.get("head_pattern", "")),
         push_timeout_seconds=publication_deadline.validate(
-            raw.get("push_timeout_seconds", publication_deadline.DEFAULT_PUSH_TIMEOUT)),
+            raw.get("push_timeout_seconds", getattr(publication_deadline, "DEFAULT_PUSH_TIMEOUT"))),
         api_base=str(raw.get("api_base", "")),
         token_env=str(raw.get("token_env", "")),
         token_command=str(raw.get("token_command", "")),
@@ -1772,6 +1791,7 @@ def _parse_pr(raw: Any) -> PRConfig:
         roles=_parse_pr_roles(raw.get("roles")),
         fork=_parse_fork(raw.get("fork")),
         notes=str(raw.get("notes", "")).strip(),
+        shadow_only=parse_shadow_only_flag(raw["shadow_only"]) if "shadow_only" in raw else False,
         observation=parse_observation(raw.get("observation")),
         publication_checks=parse_publication_checks(raw.get("publication_checks")),
     )
@@ -1875,7 +1895,7 @@ def _parse_profiles(raw_list: list[Any]) -> list[CopilotProfile]:
 
         profiles.append(CopilotProfile(
             name=name,
-            label=entry.get("label", name),
+            label=cast(str, entry.get("label", name)),
             env=env,
             copilot_args=copilot_args,
         ))

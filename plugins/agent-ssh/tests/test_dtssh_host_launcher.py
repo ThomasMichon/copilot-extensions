@@ -223,3 +223,40 @@ def test_session_pressure_classifies_idle_command_and_forwarding_roots() -> None
         "IdleRoots": 1,
         "ActiveRoots": 2,
     }
+
+
+@pytest.mark.skipif(PWSH is None, reason="PowerShell is unavailable")
+@pytest.mark.guard
+@pytest.mark.parametrize(
+    ("tunnel", "expected"),
+    [
+        (" explicit-id.usw3 ", "explicit-id.usw3"),
+        ("", "stale-id.usw3"),
+        ("   ", "stale-id.usw3"),
+        (None, "stale-id.usw3"),
+    ],
+)
+def test_resolve_tunnel_id_prefers_explicit_tunnel(
+    tmp_path: Path, tunnel: str | None, expected: str
+) -> None:
+    text = LAUNCHER.read_text(encoding="utf-8")
+    start = text.index("function Resolve-TunnelId")
+    end = text.index("function Get-HostConnections", start)
+    record = tmp_path / "dtssh" / "host" / "service-box.tunnel"
+    record.parent.mkdir(parents=True)
+    record.write_text("stale-id.usw3\n", encoding="utf-8")
+    script = f"$env:LOCALAPPDATA = '{tmp_path}'\n"
+    if tunnel is not None:
+        script += f"$Tunnel = '{tunnel}'\n"
+    script += text[start:end] + "\nResolve-TunnelId 'box'\n"
+    assert PWSH is not None
+    result = subprocess.run(  # noqa: S603 - resolved local PowerShell, fixed script
+        [PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected

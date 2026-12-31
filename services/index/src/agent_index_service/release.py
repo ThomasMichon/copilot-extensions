@@ -43,6 +43,8 @@ _DISTRIBUTIONS = frozenset({
     "agent-index-service", "agent-index", "agent-zdd", "agent-procutil", "agent-dropin-registry",
 })
 _FLEET_DISTRIBUTIONS = _DISTRIBUTIONS | {"fleet-manager"}
+_CPU_QUERY_DISTRIBUTIONS = _DISTRIBUTIONS | {"agent-index-engine"}
+_CONFIGURATION_LAYERS = "agent-configuration-layers"
 _FIELDS = {
     "schema", "schema_version", "source_commit", "service_version", "core_version",
     "config_schema_version", "artifacts",
@@ -70,7 +72,9 @@ def _distributions(profile: str) -> frozenset[str]:
         return _DISTRIBUTIONS
     if profile == "fleet":
         return _FLEET_DISTRIBUTIONS
-    raise ReleaseError("release profile must be native or fleet")
+    if profile == "cpu-query":
+        return _CPU_QUERY_DISTRIBUTIONS | {_CONFIGURATION_LAYERS}
+    raise ReleaseError("release profile must be native, fleet or cpu-query")
 
 
 @dataclass(frozen=True)
@@ -397,7 +401,20 @@ def inspect_wheel(
 
 
 def _dependencies(wheels: dict[str, _Wheel], profile: str) -> None:
-    if set(wheels) != _distributions(profile):
+    required = _distributions(profile)
+    if profile == "cpu-query":
+        required = _CPU_QUERY_DISTRIBUTIONS
+        core = wheels.get("agent-index")
+        if core is not None and any(
+            canonicalize_name(req.name) == _CONFIGURATION_LAYERS for req in core.requirements
+        ):
+            required |= {_CONFIGURATION_LAYERS}
+    if set(wheels) != required:
+        if profile == "cpu-query":
+            raise ReleaseError(
+                "CPU query bundle must contain exactly the required first-party distributions: "
+                + ", ".join(sorted(required))
+            )
         raise ReleaseError(
             "bundle must contain exactly the "
             + ("five" if profile == "native" else "six")
@@ -437,6 +454,13 @@ def _dependencies(wheels: dict[str, _Wheel], profile: str) -> None:
     }
     if not {"agent-zdd", "agent-procutil", "agent-dropin-registry"} <= unconditional:
         raise ReleaseError("core must declare the bundled shared-library requirements")
+    if profile == "cpu-query":
+        engine_requirements = {
+            canonicalize_name(req.name)
+            for req in wheels["agent-index-engine"].requirements if req.marker is None
+        }
+        if not {"agent-index", "torch", "sentence-transformers"} <= engine_requirements:
+            raise ReleaseError("CPU query engine must declare its core and inference requirements")
     if profile == "fleet":
         for wheel, dependency, extras in (
             (service, "agent-index", {"store", "server", "fleet"}),
@@ -461,7 +485,7 @@ def _assemble(wheels: list[_Wheel], commit: str, profile: str) -> dict[str, Any]
     _dependencies(by_name, profile)
     return {
         "schema": _SCHEMA, "schema_version": 1 if profile == "native" else 2,
-        **({"profile": profile} if profile == "fleet" else {}),
+        **({"profile": profile} if profile != "native" else {}),
         "source_commit": commit,
         "service_version": by_name["agent-index-service"].artifact["version"],
         "core_version": by_name["agent-index"].artifact["version"],
@@ -527,22 +551,27 @@ def verify_descriptor(
         descriptor = _keys(json.loads(
             text.decode("utf-8"), object_pairs_hook=_unique_object,
             parse_constant=_reject_constant,
-        ), _FIELDS | ({"profile"} if profile == "fleet" else set()), "descriptor")
+        ), _FIELDS | ({"profile"} if profile != "native" else set()), "descriptor")
         if (
             descriptor["schema"] != _SCHEMA
             or type(descriptor["schema_version"]) is not int
             or descriptor["schema_version"] != (1 if profile == "native" else 2)
             or type(descriptor["config_schema_version"]) is not int
             or descriptor["config_schema_version"] != 1
-            or profile == "fleet" and descriptor["profile"] != profile
+            or profile != "native" and descriptor["profile"] != profile
         ):
             raise ReleaseError("unsupported descriptor/config schema")
         if _commit(descriptor["source_commit"]) != expected:
             raise ReleaseError("descriptor source_commit does not match trusted revision")
         artifacts = descriptor["artifacts"]
-        if not isinstance(artifacts, list) or len(artifacts) != len(distributions):
+        sizes = (
+            {len(_CPU_QUERY_DISTRIBUTIONS), len(distributions)}
+            if profile == "cpu-query" else {len(distributions)}
+        )
+        if not isinstance(artifacts, list) or len(artifacts) not in sizes:
             raise ReleaseError(
-                "descriptor requires exactly " + ("five" if profile == "native" else "six")
+                "descriptor requires exactly "
+                + ("six or seven" if profile == "cpu-query" else "five" if profile == "native" else "six")
                 + " artifacts"
             )
         root = _root(path.parent)

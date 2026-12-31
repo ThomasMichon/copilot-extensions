@@ -497,6 +497,8 @@ def prepare_container_context(
     created = False
     identity = None
     try:
+        if profile not in ("native", "fleet"):
+            raise ContainerError("container profile must be native or fleet")
         base_image = _base(base_image)
         environment = target.environment()
         if any(type(value) is not int or not 1 <= value <= 2147483647 for value in (uid, gid)):

@@ -133,8 +133,15 @@ def _drain(
     )
 
 
-def _retire_failed_predecessor(self: CutoverOrchestrator, old: Endpoint, result: CutoverResult) -> None:
-    """Cleanup failure cannot reverse a healthy incoming generation."""
+def _retire_failed_predecessor(
+    self: CutoverOrchestrator, old: Endpoint, result: CutoverResult, *, designed: bool = False,
+) -> None:
+    """Cleanup failure cannot reverse a healthy incoming generation.
+
+    ``designed`` marks the configured native-owner retirement path (no drain
+    was requested and no earlier recovery failed), so its step is not reported
+    as a recovery failure.
+    """
     result.retirement_requested = True
     try:
         retire = self.retire_failed_predecessor
@@ -147,10 +154,11 @@ def _retire_failed_predecessor(self: CutoverOrchestrator, old: Endpoint, result:
         cleanup = {"exit_confirmed": False, "reason": type(exc).__name__}
     result.predecessor_cleanup = cleanup
     result.retirement_confirmed = cleanup.get("exit_confirmed") is True
-    result.steps.append(
-        "predecessor recovery failed; best-effort retirement "
-        + ("confirmed" if result.retirement_confirmed else "unconfirmed")
-    )
+    outcome = "confirmed" if result.retirement_confirmed else "unconfirmed"
+    if designed:
+        result.steps.append(f"predecessor retired by bounded native owner; retirement {outcome}")
+    else:
+        result.steps.append(f"predecessor recovery failed; best-effort retirement {outcome}")
 
 
 def shutdown_predecessor(
@@ -159,7 +167,8 @@ def shutdown_predecessor(
     from .cutover import CutoverError
 
     if not self.drain_predecessor or result.predecessor_cleanup is not None:
-        _retire_failed_predecessor(self, old, result)
+        designed = not self.drain_predecessor and result.predecessor_cleanup is None
+        _retire_failed_predecessor(self, old, result, designed=designed)
         return
     try:
         retirement = client.shutdown()

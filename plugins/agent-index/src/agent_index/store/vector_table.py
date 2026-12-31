@@ -280,11 +280,23 @@ class VectorTable:
         """Remove vectors for specific chunk IDs."""
         if not chunk_ids:
             return
+        if self._table is None:
+            page_token = None
+            while True:
+                listing = self._db.list_tables(page_token=page_token)
+                if self._table_name in listing.tables:
+                    break
+                page_token = listing.page_token
+                if not page_token:
+                    return
         table = self._get_or_create_table()
+        id_list = ", ".join(f"'{cid}'" for cid in chunk_ids)
+        predicate = f"chunk_id IN ({id_list})"
+        if table.count_rows(predicate) == 0:
+            return
         if self._source_domain is not None:
             self._source_domain.effect(f"vector-delete:{self._table_name}")
-        id_list = ", ".join(f"'{cid}'" for cid in chunk_ids)
-        table.delete(f"chunk_id IN ({id_list})")
+        table.delete(predicate)
 
     @source_write
     def delete_stale(self, *, before: float) -> int:
@@ -317,6 +329,7 @@ class VectorTable:
         *,
         limit: int = 10,
         chunk_ids: list[str] | None = None,
+        strict: bool = False,
     ) -> list[VectorHit]:
         """Cosine-similarity search. Returns (chunk_id, score) hits.
 
@@ -342,6 +355,8 @@ class VectorTable:
         try:
             results = query.to_list()
         except Exception:
+            if strict:
+                raise
             return []
 
         return [
@@ -445,6 +460,44 @@ class VectorTable:
             if arr.shape == (self._dim,):
                 out[r["chunk_id"]] = arr
         return out
+
+    #: Peak multi-chunk vectors retained in memory during streaming centroid pooling.
+    _MAX_PENDING_VECTORS = 4096
+
+    @source_read
+    def pool_item_centroids(
+        self,
+        chunk_to_item: dict[str, tuple[int, int, float]],
+        *,
+        strict: bool = False,
+        max_pending_vectors: int = _MAX_PENDING_VECTORS,
+        _peak_observer: list[int] | None = None,
+    ) -> dict[int, np.ndarray[Any, Any]]:
+        """Stream stored vectors once and pool per-item L2-normalized centroids.
+
+        Replaces per-item ``get_vectors`` N+1 queries during offline clustering
+        while preserving canonical chunk line-order float32 reduction and
+        enforcing a hard ``max_pending_vectors`` RAM cap via temporary spill.
+        """
+        from .centroid_pooling import stream_pool_item_centroids
+
+        if not chunk_to_item:
+            return {}
+        table = self._get_or_create_table()
+        try:
+            return stream_pool_item_centroids(
+                table,
+                self._dim,
+                chunk_to_item,
+                strict=strict,
+                max_pending_vectors=max_pending_vectors,
+                peak_observer=_peak_observer,
+            )
+        except Exception:
+            if strict:
+                raise
+            logger.warning("Bulk vector pooling scan failed", exc_info=True)
+            return {}
 
     # -- maintenance ---------------------------------------------------------
 

@@ -67,11 +67,11 @@ Windows checks below exercise the shipped setup script and outer wrapper;
 the required unit packet uses a temporary installation path and does not execute
 PowerShell. Plugin tests also cover validated same-cell and legacy path selection,
 invalid installation context, and a copied setup script outside the owner path.
-Its exact cases, source hashes and
-coverage targets are enrolled in `tools/promotion-unit-manifest.json`; adding
-a plugin test alone does not enroll it in required PR unit checks.
+The packet file runs in required PR unit checks
+because it lives in `tools/promotion_unit_tests/`; adding a plugin test alone
+does not enroll it.
 
-[`test_local_launch_arguments.py`](../tests/test_local_launch_arguments.py)
+[`test_local_launch_arguments.py`](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/test_local_launch_arguments.py)
 also builds complete plans through Worktrees' launch builder and deferred
 preparation function in temporary, isolated state. It checks fresh/resume
 requests with and without plugin preparation. It additionally runs the
@@ -144,7 +144,9 @@ remain independent. Missing, malformed or unavailable exact records refuse
 while retaining the allocation and creation key; they do not establish disposal
 or authorize another create. A changed path/nonce conflicts before lifecycle
 classification, and finalizing/terminal workspaces cannot start another native
-conversation. Positive sessionless admission requires zero sessions, indexed
+conversation. Finalizing metadata refuses with retryable `transition_pending`,
+preserving the keyed allocation; legacy `completed` is terminal.
+Positive sessionless admission requires zero sessions, indexed
 history, absent execution/backend bindings, and nonopaque owner facts.
 A positively observed terminal workspace or retired native result still
 refuses replay. Ordinary same-key replay reconciles a
@@ -212,7 +214,7 @@ native-bound delivery still owns the first prompt. Provider creation grants no
 task, token or claim authority, and the provider's ordinary launch restrictions
 and process-lifetime admission continue to apply.
 Provider-keyed sessions never use native recreation, including an ordinary
-send's automatic resume after an interrupted creation acknowledgement.
+legacy send's automatic resume after an interrupted creation acknowledgement.
 A failed load or missing original native ID remains a refusal, not a new
 conversation under the old bridge handle. Caller handoff changes only the
 caller session fragment: valid owner references are compared by their
@@ -354,6 +356,13 @@ fork callbacks or freeze the previously selected slot.
 Same-cell observations similarly retain the packaged validator code, but
 revalidate installation, namespace and governance receipts on every poll.
 Independently selected peer payload validators are not retained.
+This per-poll recomputation is deliberate: agent-dispatch's ordinary writer
+admission compares the advertised writer with the one it admitted, so a cached
+answer could certify a slot across a cutover or a governance revocation. To
+keep that contract without paying for it while idle, the serving watchdog uses
+`/health?probe=liveness`, which performs no writer observation. The remaining
+`/health` callers (CLI checks, protocol negotiation, forwarded-route probes and
+admission) still trigger a fresh observation on every request.
 The shared [peer launcher](../../../libs/peer-launch/README.md) now delegates
 both same-cell execution and child-free observation to that peer's shipped
 Python resolver. This intentionally adopts its selector semantics rather than
@@ -394,8 +403,12 @@ Worktree identity preflight reads the exact current tracking record with
 and cached full-list results. Only tracking identity, path and lifecycle state
 are used from this row; cached display/session enrichment grants no authority.
 The separate `head-session` read still verifies current native-head and
-handoff state. Missing, duplicate, mismatched or terminal records refuse, as
+handoff state. Missing, malformed, mismatched or terminal records refuse, as
 do unknown head authority and pending transitions.
+
+An unavailable owner executable raises the explicit `worktrees_unavailable`
+acquisition refusal. It neither proves that a native start never happened nor
+authorizes a fallback to inventory data or another allocation.
 
 For an admitted new delivery, the bridge records the complete request in its
 `prepared` journal stage before the worktree-owner preflight. A preflight

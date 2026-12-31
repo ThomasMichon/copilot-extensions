@@ -82,7 +82,7 @@ def _make_libs(root: Path) -> None:
 
 
 @pytest.mark.parametrize("have_uv", [True, False])
-def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Path):
+def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Path) -> None:
     bash = shutil.which("bash")
     if os.name == "nt" or not bash:
         pytest.skip("native POSIX bash is unavailable")
@@ -98,6 +98,9 @@ def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Pat
         assert "--uv uv -- --python" in marker.read_text()
 
     installs = _installed_paths(marker)
+    if have_uv:  # uv resolves the libs via [tool.uv.sources] in the package install
+        assert not installs
+        return
     assert len(installs) == 4
     for resolved in installs:
         assert os.path.realpath(resolved).startswith(os.path.realpath(str(plugin_dir / "libs")))
@@ -106,7 +109,7 @@ def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Pat
 @pytest.mark.parametrize("have_uv", [True, False])
 def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
     have_uv: bool, tmp_path: Path
-):
+) -> None:
     bash = shutil.which("bash")
     if os.name == "nt" or not bash:
         pytest.skip("native POSIX bash is unavailable")
@@ -124,6 +127,9 @@ def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
         assert "--uv uv -- --python" in marker.read_text()
 
     installs = _installed_paths(marker)
+    if have_uv:  # uv resolves the libs via [tool.uv.sources] in the package install
+        assert not installs
+        return
     assert len(installs) == 4
     for resolved in installs:
         assert os.path.realpath(resolved).startswith(os.path.realpath(str(canonical)))

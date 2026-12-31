@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import time
+from typing import Any
 
 import pytest
 from zdd.private_protocol import PrivateIPCError
@@ -15,7 +16,7 @@ from agent_bridge.runtime_restore import restore_runtime
 from test_runtime_restore import captured as captured
 
 
-def warm_roster(app):
+def warm_roster(app: Any) -> AgentRosterCache:
     resolver = app.state.resolver
     cache = AgentRosterCache(resolver)
     cache._discovery_ever_ok = True
@@ -24,7 +25,7 @@ def warm_roster(app):
     return cache
 
 
-def roster_capture(captured):
+def roster_capture(captured: Any) -> ServingRuntimeCapture:
     app, origins, _capture = captured
     warm_roster(app)
     capture = ServingRuntimeCapture(
@@ -33,38 +34,44 @@ def roster_capture(captured):
     return capture
 
 
-def test_roster_transfer_is_private_detached_and_never_discovers(captured, monkeypatch):
+def test_roster_transfer_is_private_detached_and_never_discovers(
+    captured: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app, _origins, _capture = captured
     capture = roster_capture(captured)
-    payload = capture.capture().private_payload()
+    payload: Any = capture.capture().private_payload()
     assert payload["runtime"]["coverage"] == "config-manager-resolver-relay-roster-v1"
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("restored roster rediscovered or started a provider")
 
     monkeypatch.setattr(type(app.state.resolver), "refresh_provider_resolvers", forbidden)
     monkeypatch.setattr(AgentRosterCache, "start", forbidden)
     restored = restore_runtime(payload)
-    assert restored.roster.resolver is restored.resolver
-    assert restored.roster.ready()
-    assert "private-fixture" not in repr(restored.roster)
-    snapshot = asyncio.run(restored.roster.get_snapshot())
+    roster = restored.roster
+    assert roster is not None
+    assert roster.resolver is restored.resolver
+    assert roster.ready()
+    assert "private-fixture" not in repr(roster)
+    snapshot = asyncio.run(roster.get_snapshot())
     assert snapshot.complete and snapshot.incomplete_namespaces == []
     assert snapshot.rows[0]["name"] == "actual"
     snapshot.rows.clear()
-    assert asyncio.run(restored.roster.get_snapshot()).rows
-    assert not asyncio.run(restored.roster.get_snapshot(force_refresh=True)).complete
+    assert asyncio.run(roster.get_snapshot()).rows
+    assert not asyncio.run(roster.get_snapshot(force_refresh=True)).complete
     app.state.agent_roster_cache._discovery_ok_at -= 1
-    assert restored.roster.private_payload() == payload["runtime"]["roster"]
+    assert roster.private_payload() == payload["runtime"]["roster"]
 
 
 @pytest.mark.parametrize("mutation", [
     "missing", "unscanned", "stopping", "cycle", "uninitialized", "different-provider",
     "missing-namespace", "future", "bad-type",
 ])
-def test_roster_capture_refuses_incomplete_native_observations(captured, mutation):
+def test_roster_capture_refuses_incomplete_native_observations(
+    captured: Any, mutation: str,
+) -> None:
     app, _origins, _capture = captured
-    cache = warm_roster(app)
+    cache: Any = warm_roster(app)
     namespace = CliNamespaceResolver("fixture", "fixture-tool")
     app.state.resolver._namespace_resolvers["fixture"] = namespace
     entry = _NamespaceEntry(namespace, _NamespaceState.OK, [], time.monotonic())
@@ -94,10 +101,12 @@ def test_roster_capture_refuses_incomplete_native_observations(captured, mutatio
 @pytest.mark.parametrize("mutation", [
     "extra", "missing", "coercion", "namespace", "future", "null", "boolean-schema",
 ])
-def test_roster_restore_rejects_unknown_or_incomplete_coverage(captured, mutation):
-    payload = roster_capture(captured).capture().private_payload()
+def test_roster_restore_rejects_unknown_or_incomplete_coverage(
+    captured: Any, mutation: str,
+) -> None:
+    payload: Any = roster_capture(captured).capture().private_payload()
     payload = copy.deepcopy(payload)
-    roster = payload["runtime"]["roster"]
+    roster: Any = payload["runtime"]["roster"]
     if mutation == "extra":
         roster["unknown"] = "private-fixture-sensitive"
     elif mutation == "missing":
@@ -117,7 +126,9 @@ def test_roster_restore_rejects_unknown_or_incomplete_coverage(captured, mutatio
     assert "private-fixture" not in str(caught.value)
 
 
-def test_roster_age_and_failed_namespaces_remain_visible(captured, monkeypatch):
+def test_roster_age_and_failed_namespaces_remain_visible(
+    captured: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app, _origins, _capture = captured
     cache = warm_roster(app)
     resolver = app.state.resolver
@@ -132,7 +143,7 @@ def test_roster_age_and_failed_namespaces_remain_visible(captured, monkeypatch):
     snapshot = asyncio.run(restored.get_snapshot())
     assert not snapshot.complete and snapshot.incomplete_namespaces == ["failed"]
     assert {row["name"] for row in snapshot.rows} == {"actual", "fresh:agent"}
-    monkeypatch.setattr("agent_bridge.roster_runtime.time.monotonic", lambda: now + 100)
+    monkeypatch.setattr("agent_bridge.roster_runtime.time.monotonic", lambda: now + 3600)
     assert not restored.ready()
     stale = asyncio.run(restored.get_snapshot())
     assert stale.incomplete_namespaces == ["failed", "fresh"]

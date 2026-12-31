@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import claim_history, pr_publication_state, pr_publish, tracking
+from . import claim_history, pr_publication_state, pr_publish, terminal_claim_reconcile, tracking
 from .providers.base import PullResult
 
 
@@ -31,30 +31,42 @@ def persist_observation(
                                   if claim.kind == "pr" and claim.ref == claim_ref), None)
             if pending_claim is not None:
                 tracking.add_resource_claim(fresh, pending_claim, save=False)
-        before = (current.state, current.closed_at, current.head_sha)
+        before = (current.state, current.closed_at, current.head_sha, current.provider_confirmed_terminal)
         claimed_ref = released_ref = None
         if provider_terminal:
             current.state = "merged" if active.state == "merged" else resolved
             current.closed_at = current.closed_at or tracking._now_iso()
+            current.provider_confirmed_terminal = True
             released_ref = pr_ops._release_pr_claim(fresh, current)
         elif state == "open":
             current.state = "open"
             current.closed_at = ""
+            current.provider_confirmed_terminal = False
             current.head_sha = current.head_sha or pull.head_sha
             claimed_ref = pr_ops._ensure_pr_claim(fresh, current)
             if resolved == "merged":
                 current.state = resolved
                 current.closed_at = tracking._now_iso()
-        if claimed_ref or released_ref or before != (current.state, current.closed_at, current.head_sha):
+        extra_released = terminal_claim_reconcile.release_cached_terminal_pr_claims(fresh)
+        if claimed_ref or released_ref or extra_released or before != (current.state, current.closed_at, current.head_sha, current.provider_confirmed_terminal):
             tracking.save_record(fresh)
         pr_publication_state.copy_pr(active, current)
         record.resources = fresh.resources
         for name in ("status", "completed_at", "status_note_at", "last_finalized_at"):
             setattr(record, name, getattr(fresh, name))
-    if released_ref or claimed_ref:
+    event_ref = released_ref or claimed_ref
+    if event_ref is not None:
         claim_history.record_pr_event(
-            released_ref or claimed_ref, worktree_id=record.worktree_id,
+            event_ref, worktree_id=record.worktree_id,
             machine=record.execution_machine,
             event="released" if released_ref else "claimed",
             note=resolved if released_ref else "", project=record.repo,
         )
+    for extra_ref in extra_released:
+        if extra_ref != released_ref:
+            claim_history.record_pr_event(
+                extra_ref, worktree_id=record.worktree_id,
+                machine=record.execution_machine,
+                event="released",
+                note="terminal-cached", project=record.repo,
+            )

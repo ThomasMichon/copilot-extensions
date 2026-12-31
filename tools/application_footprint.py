@@ -24,9 +24,15 @@ _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 def prepare_frozen(
     repository: Path, commit: str, main_head: str, dev_head: str, output: Path, *,
-    uv: str, deadline: float,
+    uv: str, deadline: float, components: tuple[str, ...] = ("worktree-manager",),
+    extras: dict[str, tuple[str, ...]] | None = None, published_applications: bool = False,
+    source_policy: str = "governed",
 ) -> dict[str, str]:
-    """Prepare an explicitly frozen WIP commit, never mutable working files."""
+    """Prepare an explicitly frozen WIP commit, never mutable working files.
+
+    ``source_policy`` selects the build toolchain's source (``resolve_toolchain_lock``);
+    ``seasoned-public`` is the public-runner policy and never falls back to a governed feed.
+    """
     import local_install_source as preparation
     import prepare_runtime_source as source
     import source_preparation_process as processes
@@ -61,25 +67,119 @@ def prepare_frozen(
     output = output.resolve()
     processes.procutil_module("_daemon_instance_owner").mkdir_private(output)
     built = output / "inputs"
-    projects = ("standalone:worktree-manager",)
-    record = preparation.compose(
-        repository, commit, main_head, built, projects=projects, deadline=deadline,
-    )
-    with preparation._built_projects(
-        built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
-    ) as (_record, toolchain):
-        snapshots = preparation._prepare_profiles(
-            built, record, output, ("worktree-manager",), {}, toolchain,
-            uv=uv, deadline=deadline,
+    published: dict[str, Any] = {"published_applications": True} if published_applications else {}
+    with processes.discard_on_failure(output, enabled=published_applications):
+        if (
+            not components or len(set(components)) != len(components)
+            or not all(_NAME.fullmatch(n) for n in components)
+        ):
+            raise ValueError("Invalid frozen application roster")
+        from standalone_python_artifacts import COMPONENTS
+        projects = tuple("standalone:" + n if n in COMPONENTS else n for n in components)
+        print(
+            f"[prepare] composing frozen source ({len(components)} application(s))",
+            file=sys.stderr, flush=True,
         )
-    if snapshots is None:
-        raise ValueError("frozen application preparation returned no snapshots")
-    completion = preparation._application_completion(snapshots, deadline=deadline)
-    source._remaining(deadline)
-    (output / "applications.json").write_text(
-        json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
-    )
+        record = preparation.compose(
+            repository, commit, main_head, built, projects=projects, deadline=deadline,
+            **published,
+        )
+        print(
+            f"[prepare] building frozen packages ({len(components)} application(s))",
+            file=sys.stderr, flush=True,
+        )
+        with preparation._built_projects(
+            built, record, projects=projects, source_policy=source_policy,
+            uv=uv, deadline=deadline, retain_toolchain=True,
+        ) as (_record, toolchain):
+            print(
+                f"[prepare] preparing frozen profiles ({len(components)} application(s))",
+                file=sys.stderr, flush=True,
+            )
+            snapshots = preparation._prepare_profiles(
+                built, record, output, components, extras or {}, toolchain,
+                uv=uv, deadline=deadline,
+            )
+        if snapshots is None:
+            raise ValueError("frozen application preparation returned no snapshots")
+        completion = preparation._application_completion(snapshots, deadline=deadline)
+        source._remaining(deadline)
+        (output / "applications.json").write_text(
+            json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
+        )
+        print(
+            f"[prepare] frozen preparation complete ({len(components)} application(s))",
+            file=sys.stderr, flush=True,
+        )
     return snapshots
+
+
+def prepare_manager_release(
+    repository: Path, commit: str, output: Path, *, artifact: dict[str, Any],
+    archives: dict[str, Path], digests: dict[str, str], target: dict[str, Any],
+    policy_id: str, acquisition_id: str, uv: Path, deadline: float,
+) -> Path:
+    """Export Manager from independently admitted release and native wheel inputs."""
+    import local_install_profile as profiles
+    import local_install_source as source
+    from artifact_bundle_validation import validate_manifest, validate_source_binding, validate_wheel_sources
+    from build_toolchain_lock import _query_marker_environment
+    from installer_wheel_inputs import inspect_archive
+    from installer_wheel_snapshot import retain_wheel_inputs
+    from packaging.version import Version
+    from promotion_python_artifacts import project_key
+
+    component = "worktree-manager"
+    key = "standalone:" + component
+    validate_manifest(artifact)
+    if project_key(artifact) != key or len(artifact["wheels"]) != 1:
+        raise ValueError("Manager requires its standalone release manifest")
+    row = artifact["wheels"][0]
+    filename = row["filename"]
+    if set(archives) != set(digests) or digests.get(filename) != row["sha256"]:
+        raise ValueError("admitted wheel inputs differ from the Manager artifact")
+    if not output.is_absolute() or not uv.is_absolute() or not uv.is_file():
+        raise ValueError("Manager preparation requires an absolute output and selected UV")
+    if target.get("environment") != _query_marker_environment(Path(sys.executable), deadline=deadline):
+        raise ValueError("Manager preparation requires its selected native interpreter")
+    with retain_wheel_inputs(
+        archives, digests, max_wheels=256, max_archive_bytes=128 << 20,
+        max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
+    ) as retained:
+        record = source.compose(
+            repository, commit, None, output, projects=(key,), closed_wheel_source=True,
+            deadline=deadline,
+        )
+        root = Path(source.native_retained_path(output)) / "source"
+        # Source identity emission adds deployment metadata outside the release payload.
+        validate_source_binding(artifact, root)
+        _, _, payloads, identities = source._source_projects(root, record, (key,))
+        payload, identity = payloads[key], identities[key]
+        archive = retained.archives[filename]
+        facts = inspect_archive(archive, limits=profiles.wheel_limits(), deadline=deadline)
+        if identity.package_version != artifact["version"] or Version(facts.version) != Version(identity.package_version):
+            raise ValueError("Manager release and source versions differ")
+        with zipfile.ZipFile(archive) as wheel:
+            validate_wheel_sources(
+                wheel, dict(facts.member_hashes), source_dir=payload, prefix=facts.prefix,
+                metadata=facts.metadata, component=component, candidate_root=root,
+            )
+        record["projects"][key] = {
+            "payload": payload.relative_to(root.parent).as_posix(), "source": identity.document(),
+            "artifact": artifact,
+        }
+        selected = profiles.source_inputs.ProjectSource(payload, identity, record, key)
+        profile = profiles.complete_profile(
+            selected, target, [facts.name + "==" + facts.version], retained,
+            policy_id=policy_id, acquisition_id=acquisition_id, deadline=deadline,
+        )
+        if {w["filename"] for w in profile.record()["wheels"]} != set(archives):
+            raise ValueError("Manager wheel inputs include unselected distributions")
+        snapshot = profiles._write_snapshot(
+            selected, root.parent, profile, retained, deadline=deadline, uv=str(uv),
+        )
+        retained.verify()
+        return export({component: snapshot}, output / "footprint", deadline=deadline)
 
 
 def _ordinary_tree(root: Path, *, deadline: float) -> None:
@@ -176,8 +276,14 @@ def _manager_setup(application: Path, inputs: Any, *, deadline: float) -> None:
 def export(
     snapshots: dict[str, Path], destination: Path, *,
     dependencies: dict[str, tuple[str, ...]] | None = None, deadline: float,
+    projects: dict[str, str] | None = None,
 ) -> Path:
-    """Copy the existing promotion/profile outputs; never build or install them."""
+    """Copy the existing promotion/profile outputs; never build or install them.
+
+    Snapshot keys are the export's own identities; ``projects`` maps a key to the
+    project key inside its snapshot when they differ (project keys are only
+    unique within one source repository).
+    """
     import local_install_profile as profiles
     import prepare_runtime_source as preparation
     import install_source as source_inputs
@@ -185,6 +291,9 @@ def export(
     from installer_wheel_snapshot import WheelInstallInputs
 
     dependencies = {} if dependencies is None else dependencies
+    projects = {} if projects is None else projects
+    if set(projects) - snapshots.keys() or any(not isinstance(key, str) or not key for key in projects.values()):
+        raise ValueError("footprint project keys must name selected snapshots")
     if (
         not snapshots or len(snapshots) > 64
         or any(not isinstance(name, str) or not _NAME.fullmatch(name) for name in snapshots)
@@ -209,13 +318,17 @@ def export(
             preparation._copy(source, output, deadline=deadline)
         shutil.copystat(origin, target)
         return target
+    import inspect
+    use_ro = "read_only" in inspect.signature(source_inputs.project_inputs).parameters
     with ExitStack() as retained:
         for component, snapshot in snapshots.items():
             preparation._remaining(deadline)
-            selected, inputs = retained.enter_context(source_inputs.project_inputs(
-                snapshot, component, deadline=deadline,
-            ))
-            profiles._verify_application(snapshot, component, selected.record, selected, inputs)
+            project = projects.get(component, component)
+            selected, inputs = retained.enter_context(
+                source_inputs.project_inputs(snapshot, project, deadline=deadline, read_only=True)
+                if use_ro else source_inputs.project_inputs(snapshot, project, deadline=deadline)
+            )
+            profiles._verify_application(snapshot, project, selected.record, selected, inputs)
             application = source_inputs._member(snapshot, selected.project["application"])
             declaration = source_inputs._read(application / "application.json")
             name = declaration["name"]
@@ -260,6 +373,58 @@ def export(
     return destination
 
 
+def export_prepared(
+    snapshots: dict[str, str], output: Path, *, published_applications: bool, deadline: float,
+) -> Path:
+    """Export beside the snapshots; a published-application failure discards the whole output."""
+    import source_preparation_process as processes
+
+    with processes.discard_on_failure(output, enabled=published_applications):
+        return export({name: Path(path) for name, path in snapshots.items()}, output / "footprint", deadline=deadline)
+
+
+def application_components(
+    repository: Path, commit: str, apps: tuple[str, ...], *, deadline: float,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Producer components to compose and to publish for ``apps`` at ``commit``.
+
+    Composition takes the first-party closure so dependencies resolve to first-party
+    projects; the footprint publishes the requested applications alone, since closure
+    members can share one install root, which the Manager refuses to plan together.
+    An acquired checkout's working files can lag the selected commit, so the roster
+    and each application's project metadata are read from the commit itself.
+    """
+    import tempfile
+
+    import application_roster
+    import prepare_runtime_source as source
+
+    if not apps or not all(_NAME.fullmatch(app) for app in apps):
+        raise ValueError("Invalid application roster")
+    listed = source._git(repository, "ls-tree", "-r", "--name-only", commit, deadline=deadline)
+    declarations = [
+        path for path in listed.splitlines()
+        if path.endswith("/application-source.json") and path.count("/") in (1, 2)
+    ]
+    with tempfile.TemporaryDirectory(prefix="application-roster-") as temporary:
+        tree = Path(temporary)
+        for declaration in declarations:
+            directory = declaration.rsplit("/", 1)[0]
+            for path in (declaration, f"{directory}/pyproject.toml"):
+                try:
+                    text = source._git(repository, "show", f"{commit}:{path}", deadline=deadline)
+                except source.SourcePreparationError:
+                    continue
+                target = tree / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+        sources = application_roster.discover(tree)
+        return (
+            application_roster.components(tree, apps),
+            tuple(dict.fromkeys(sources[app].component for app in apps)),
+        )
+
+
 def source_line(repository: Path, commit: str, *, deadline: float) -> tuple[str, str]:
     """Classify an exact object against the fetched release and development tips."""
     import prepare_runtime_source as source
@@ -286,8 +451,81 @@ def source_line(repository: Path, commit: str, *, deadline: float) -> tuple[str,
     return matches[0], tips["main"]
 
 
+def _parse_application_extras(
+    raw: str | None, allowed: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    if raw is None:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("Invalid --application-extras JSON") from error
+    if not isinstance(parsed, dict) or len(parsed) > 64:
+        raise ValueError("--application-extras must be a bounded JSON object")
+    extras: dict[str, tuple[str, ...]] = {}
+    selected = set(allowed)
+    for name, values in parsed.items():
+        if (
+            not isinstance(name, str) or _NAME.fullmatch(name) is None
+            or name not in selected
+            or not isinstance(values, list) or len(values) > 64
+            or any(not isinstance(value, str) or _NAME.fullmatch(value) is None for value in values)
+            or len(set(values)) != len(values)
+        ):
+            raise ValueError(f"Invalid --application-extras entry for {name!r}")
+        if values:
+            extras[name] = tuple(values)
+    return extras
+
+
+def _export_snapshots_main(argv: list[str]) -> int:
+    """Export already-prepared snapshots only; never prepare, build or install."""
+    parser = argparse.ArgumentParser(
+        description="Export prepared application snapshots as a footprint", allow_abbrev=False,
+    )
+    parser.add_argument("--export-snapshots", required=True,
+                        help="JSON object mapping component to prepared snapshot, in export order")
+    parser.add_argument("--dependencies", default="{}",
+                        help="JSON object mapping component to its IPC dependency components")
+    parser.add_argument("--projects", default="{}",
+                        help="JSON object mapping component to its project key inside the snapshot")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--timeout", type=float, default=600.0)
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
+        parser.error("--timeout must be finite seconds in (0, 7200]")
+    try:
+        snapshots = json.loads(args.export_snapshots)
+        edges = json.loads(args.dependencies)
+        projects = json.loads(args.projects)
+    except ValueError:
+        parser.error("--export-snapshots, --dependencies and --projects must be JSON objects")
+    if (
+        not isinstance(snapshots, dict) or not isinstance(edges, dict) or not isinstance(projects, dict)
+        or any(not isinstance(key, str) for key in projects.values())
+        or any(not isinstance(path, str) or not Path(path).is_absolute() for path in snapshots.values())
+        or any(not isinstance(values, list) for values in edges.values())
+    ):
+        parser.error("--export-snapshots needs absolute paths and --dependencies lists")
+    if not args.output.is_absolute():
+        parser.error("--output must be absolute")
+    deadline = time.monotonic() + args.timeout
+    with redirect_stdout(sys.stderr):
+        destination = export(
+            {name: Path(path) for name, path in snapshots.items()}, args.output,
+            dependencies={name: tuple(values) for name, values in edges.items()}, deadline=deadline,
+            projects=projects,
+        )
+    print(json.dumps({"footprint": str(destination)}, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Prepare the reference through the existing promotion owner, then export."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if any(item == "--export-snapshots" or item.startswith("--export-snapshots=") for item in arguments):
+        return _export_snapshots_main(arguments)
+    argv = arguments
     import local_install_source as preparation
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -300,6 +538,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-descriptor", help="Existing installation source descriptor as JSON")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=600.0)
+    parser.add_argument(
+        "--published-applications", action="store_true",
+        help="Take the application's source from its published apps/<app> and fail closed without it",
+    )
+    parser.add_argument(
+        "--application", action="append", default=[], metavar="NAME",
+        help="Prepare this application and its first-party closure (repeatable; default: Manager only)",
+    )
+    parser.add_argument(
+        "--application-extras",
+        help="Per-application extras as a JSON object mapping component name to extra names",
+    )
+    parser.add_argument(
+        "--reuse-root", type=Path,
+        help="Optional private preparation directory to scan for verified wheel/toolchain reuse",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
         parser.error("--timeout must be finite seconds in (0, 7200]")
@@ -319,21 +573,33 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--main-head differs from fetched Main in automatic mode")
         args.main_head = main_tip
     with redirect_stdout(sys.stderr):
+        components: tuple[str, ...] = ("worktree-manager",)
+        published = components
+        if args.application:
+            components, published = application_components(
+                args.source_checkout, args.source_commit, tuple(args.application), deadline=deadline,
+            )
+        extras = _parse_application_extras(args.application_extras, published)
         if args.branch == "wip":
             snapshots = prepare_frozen(
                 args.source_checkout, args.source_commit, args.main_head, args.dev_head, args.output,
-                uv=uv, deadline=deadline,
+                uv=uv, deadline=deadline, components=components,
+                extras=extras or None,
+                published_applications=args.published_applications,
             )
         else:
             snapshots = preparation.prepare_applications(
                 args.source_checkout, args.source_commit, args.main_head, args.output,
-                components=("worktree-manager",), branch=args.branch, uv=uv, deadline=deadline,
+                components=components, branch=args.branch, uv=uv, deadline=deadline,
+                extras=extras or None,
+                published_applications=args.published_applications,
+                reuse_root=args.reuse_root,
                 **({"source_descriptor": json.loads(args.source_descriptor)}
                    if args.source_descriptor is not None else {}),
             )
-        destination = export(
-            {name: Path(path) for name, path in snapshots.items()},
-            args.output / "footprint", deadline=deadline,
+        destination = export_prepared(
+            {name: path for name, path in snapshots.items() if name in published},
+            args.output, published_applications=args.published_applications, deadline=deadline,
         )
     print(json.dumps({"footprint": str(destination)}, sort_keys=True))
     return 0

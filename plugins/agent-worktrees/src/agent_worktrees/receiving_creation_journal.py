@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import Any
 
 from . import config as cfg, creation_requests, owned_worktree as allocation
 from . import resource_producer as producer, tracking
 from .receiving_allocation import ReceivingAllocation, parsed_receipt, record_identity
 
 
-def _same_facts(facts: dict, admission: ReceivingAllocation) -> bool:
+def _same_facts(facts: dict[str, Any], admission: ReceivingAllocation) -> bool:
     return producer.canonical_json(facts.get("receiving_allocation")) == producer.canonical_json(admission.to_fields())
 
 
@@ -39,7 +40,9 @@ def cancel(config: cfg.Config, admission: ReceivingAllocation) -> None:
                 )
             else:
                 connection.execute(
-                    "INSERT INTO creations VALUES (?, ?, ?, 'terminal', ?)",
+                    "INSERT INTO creations "
+                    "(key_digest, version, facts, status, worktree) "
+                    "VALUES (?, ?, ?, 'terminal', ?)",
                     (
                         digest, creation_requests.SCHEMA_VERSION,
                         producer.canonical_json({"receiving_allocation": admission.to_fields()}),
@@ -126,13 +129,15 @@ def note_link(record: tracking.WorktreeRecord, config: cfg.Config) -> None:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             row = creation_requests.inspect(config, admission.key)
+            receiving_allocation = record.receiving_allocation
             if (
                 row is None or row["status"] != "complete"
                 or not _same_facts(row["facts"], admission)
                 or not isinstance(row["worktree"], dict)
                 or row["worktree"].get("creation_nonce") != record.creation_nonce
-                or tracking.load_record(record.yaml_path).receiving_allocation != record.receiving_allocation
-                or record.receiving_allocation["phase"] != "linked"
+                or tracking.load_record(record.yaml_path).receiving_allocation != receiving_allocation
+                or not isinstance(receiving_allocation, dict)
+                or receiving_allocation.get("phase") != "linked"
             ):
                 raise ValueError("receiving acknowledgement is not the original saved child state")
             connection.execute(
@@ -146,7 +151,9 @@ def note_link(record: tracking.WorktreeRecord, config: cfg.Config) -> None:
         connection.close()
 
 
-def concluded_identity(row: dict, admission: ReceivingAllocation) -> tuple[allocation.AllocationIdentity, str] | None:
+def concluded_identity(
+    row: dict[str, Any], admission: ReceivingAllocation,
+) -> tuple[allocation.AllocationIdentity, str] | None:
     """Read only retained exact finality, never infer it from missing tracking files."""
     if row["status"] != "terminal" or not _same_facts(row["facts"], admission):
         return None

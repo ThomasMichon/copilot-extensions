@@ -3,53 +3,67 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from pathlib import Path
 import time
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agent_bridge import __main__ as cli
 from agent_bridge.app import create_app
 from agent_bridge.client import BridgeClient, BridgeClientError
 from agent_bridge.events import EventLog
-from agent_bridge.models import ServiceConfig, SessionStatus
+from agent_bridge.models import ServiceConfig
 from agent_bridge.protocol import (
     REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION,
     RESULT_SNAPSHOT_PROTOCOL_VERSION,
 )
-from agent_bridge.result_snapshot import _event_ref, _turn_ref
+from agent_bridge.result_tokens import _event_ref, _turn_ref
 from agent_bridge.routes import sessions as session_routes
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.session_streaming_cli import _cmd_result
 from agent_bridge.transport import SpawnTarget
 from agent_bridge.worktree_head import HeadInfo
 
 
+class _SessionWithEvents(Session):
+    event_log: EventLog
+
+
 @pytest.fixture(autouse=True)
-def _isolate_local_discovery(tmp_path, monkeypatch):
+def _isolate_local_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(
         "AGENT_WORKTREES_PROJECTS_YAML",
         str(tmp_path / "nonexistent-projects.yaml"),
     )
+    monkeypatch.setattr("agent_bridge.agent_registry.register_credential_sources", lambda _: None)
+    monkeypatch.setattr(
+        "agent_bridge.http_provider_sources.register_http_credential_sources", lambda _: None,
+    )
 
 
 @pytest.fixture
-def app(tmp_path):
+def app(tmp_path: Path) -> FastAPI:
     cfg = ServiceConfig(port=0, bind="127.0.0.1", db_path=str(tmp_path / "test.db"))
     return create_app(config=cfg, token="test-token")
 
 
 @pytest.fixture
-def client(app):
+def client(app: FastAPI) -> Iterator[TestClient]:
     with TestClient(app) as value:
         value.headers["Authorization"] = "Bearer test-token"
         yield value
 
 
-def _seed_session(app, sid: str = "sess-1") -> tuple[SessionManager, Session]:
+def _seed_session(app: FastAPI, sid: str = "sess-1") -> tuple[SessionManager, _SessionWithEvents]:
     mgr: SessionManager = app.state.session_manager
     target = SpawnTarget(type="local", cwd="/wt", worktree_id="wt-1")
-    session = Session(sid, "calm-lake", target, "test-agent")
+    session = _SessionWithEvents(sid, "calm-lake", target, "test-agent")
     session.status = SessionStatus.IDLE
     session.event_log = EventLog(db=mgr.db, session_id=sid, worktree_id="wt-1")
     mgr._sessions[sid] = session
@@ -78,7 +92,7 @@ def _complete_turn(
     session.turn_count = 1
 
 
-def _register_live(client, session_id: str = "live-1", worktree_id: str = "wt-live"):
+def _register_live(client: TestClient, session_id: str = "live-1", worktree_id: str = "wt-live") -> None:
     response = client.post(
         "/api/v1/live-sessions",
         json={
@@ -94,7 +108,7 @@ def _register_live(client, session_id: str = "live-1", worktree_id: str = "wt-li
     assert response.status_code == 200
 
 
-def _ingest_live(client, *events, session_id: str = "live-1"):
+def _ingest_live(client: TestClient, *events: dict[str, Any], session_id: str = "live-1") -> None:
     response = client.post(
         f"/api/v1/live-sessions/{session_id}/events",
         json={"events": list(events)},
@@ -102,7 +116,7 @@ def _ingest_live(client, *events, session_id: str = "live-1"):
     assert response.status_code == 200
 
 
-def test_owned_snapshot_recovers_latest_result_and_position(client, app) -> None:
+def test_owned_snapshot_recovers_latest_result_and_position(client: TestClient, app: FastAPI) -> None:
     mgr, session = _seed_session(app)
     _complete_turn(mgr, session, response="finished work")
     session.event_log.append("agent_message", {"text": "finished work"})
@@ -122,7 +136,7 @@ def test_owned_snapshot_recovers_latest_result_and_position(client, app) -> None
     ]
 
 
-def test_owned_snapshot_recovers_latest_result_after_log_reload(client, app) -> None:
+def test_owned_snapshot_recovers_latest_result_after_log_reload(client: TestClient, app: FastAPI) -> None:
     mgr, session = _seed_session(app)
     _complete_turn(mgr, session, response="persisted result")
     session.event_log.append("agent_message", {"text": "persisted result"})
@@ -140,7 +154,7 @@ def test_owned_snapshot_recovers_latest_result_after_log_reload(client, app) -> 
     assert body["incremental"]["position"]
 
 
-def test_snapshot_before_first_event_has_no_position(client, app) -> None:
+def test_snapshot_before_first_event_has_no_position(client: TestClient, app: FastAPI) -> None:
     _seed_session(app)
 
     body = client.get("/api/v1/sessions/sess-1/result").json()
@@ -149,7 +163,7 @@ def test_snapshot_before_first_event_has_no_position(client, app) -> None:
     assert body["incremental"]["position"] is None
 
 
-def test_positioned_snapshot_is_cursor_neutral(client, app) -> None:
+def test_positioned_snapshot_is_cursor_neutral(client: TestClient, app: FastAPI) -> None:
     mgr, session = _seed_session(app)
     session.event_log.append("agent_message", {"text": "one"})
     first = client.get("/api/v1/sessions/sess-1/result").json()
@@ -168,7 +182,7 @@ def test_positioned_snapshot_is_cursor_neutral(client, app) -> None:
 
 
 def test_positioned_snapshot_always_advances_with_small_text_budget(
-    client, app
+    client: TestClient, app: FastAPI
 ) -> None:
     mgr, session = _seed_session(app)
     _complete_turn(mgr, session, response="r" * 1000)
@@ -186,7 +200,7 @@ def test_positioned_snapshot_always_advances_with_small_text_budget(
     assert body["incremental"]["items"][0]["truncated"] is True
 
 
-def test_default_snapshot_keeps_latest_items(client, app) -> None:
+def test_default_snapshot_keeps_latest_items(client: TestClient, app: FastAPI) -> None:
     _, session = _seed_session(app)
     for number in range(5):
         session.event_log.append("agent_message", {"text": f"message-{number}"})
@@ -205,7 +219,7 @@ def test_default_snapshot_keeps_latest_items(client, app) -> None:
 
 
 def test_worktree_handle_resolves_authoritative_owned_session(
-    client, app, monkeypatch
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr, session = _seed_session(app)
     session.event_log.append("agent_message", {"text": "owned"})
@@ -225,7 +239,7 @@ def test_worktree_handle_resolves_authoritative_owned_session(
 
 
 def test_worktree_handle_falls_back_to_ground_layer_head(
-    client, app, monkeypatch
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr, session = _seed_session(app)
     session.acp_session_id = "acp-head"
@@ -249,7 +263,7 @@ def test_worktree_handle_falls_back_to_ground_layer_head(
 
 
 def test_active_owned_reservation_precedes_ground_layer_probe(
-    client, app, monkeypatch
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr, predecessor = _seed_session(app)
     successor = Session(
@@ -282,7 +296,7 @@ def test_active_owned_reservation_precedes_ground_layer_probe(
 
 
 def test_ambiguous_worktree_without_ground_head_fails_explicitly(
-    client, app, monkeypatch
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr, _predecessor = _seed_session(app)
     successor = Session(
@@ -318,7 +332,7 @@ def test_ambiguous_worktree_without_ground_head_fails_explicitly(
 
 
 def test_worktree_handle_does_not_fall_back_past_unknown_authoritative_head(
-    client, app, monkeypatch
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mgr, predecessor = _seed_session(app)
     predecessor.status = SessionStatus.STOPPED
@@ -354,7 +368,7 @@ def test_worktree_handle_does_not_fall_back_past_unknown_authoritative_head(
     probe.assert_not_called()
 
 
-def test_represented_only_worktree_reports_unavailable(client, app) -> None:
+def test_represented_only_worktree_reports_unavailable(client: TestClient, app: FastAPI) -> None:
     mgr: SessionManager = app.state.session_manager
     assert mgr.db.register_live_session(
         "represented-head",
@@ -374,7 +388,7 @@ def test_represented_only_worktree_reports_unavailable(client, app) -> None:
     assert "represented session" in response.json()["detail"]
 
 
-def test_predecessor_snapshot_names_successor(client, app) -> None:
+def test_predecessor_snapshot_names_successor(client: TestClient, app: FastAPI) -> None:
     mgr, _session = _seed_session(app)
     successor = Session(
         "sess-2",
@@ -399,7 +413,7 @@ def test_predecessor_snapshot_names_successor(client, app) -> None:
     assert body["identity"]["successor_id"] == "sess-2"
 
 
-def test_old_position_reports_discontinuity_after_rebuild(client, app) -> None:
+def test_old_position_reports_discontinuity_after_rebuild(client: TestClient, app: FastAPI) -> None:
     _, session = _seed_session(app)
     session.event_log.append("agent_message", {"text": "before"})
     old = client.get("/api/v1/sessions/sess-1/result").json()
@@ -416,7 +430,7 @@ def test_old_position_reports_discontinuity_after_rebuild(client, app) -> None:
     assert body["incremental"]["position"] != old["incremental"]["position"]
 
 
-def test_interrupted_empty_turn_is_partial_not_success(client, app) -> None:
+def test_interrupted_empty_turn_is_partial_not_success(client: TestClient, app: FastAPI) -> None:
     mgr, session = _seed_session(app)
     _complete_turn(mgr, session, response="partial answer", stop_reason="interrupted")
 
@@ -428,7 +442,7 @@ def test_interrupted_empty_turn_is_partial_not_success(client, app) -> None:
 
 
 @pytest.mark.parametrize("stop_reason", ["max_tokens", "max_turn_requests"])
-def test_limit_stop_reasons_are_partial(client, app, stop_reason) -> None:
+def test_limit_stop_reasons_are_partial(client: TestClient, app: FastAPI, stop_reason: str) -> None:
     mgr, session = _seed_session(app)
     _complete_turn(mgr, session, response="partial answer", stop_reason=stop_reason)
 
@@ -437,7 +451,7 @@ def test_limit_stop_reasons_are_partial(client, app, stop_reason) -> None:
     assert body["latest_result"]["availability"] == "partial"
 
 
-def test_all_projected_content_respects_text_budget(client, app) -> None:
+def test_all_projected_content_respects_text_budget(client: TestClient, app: FastAPI) -> None:
     mgr, session = _seed_session(app)
     _complete_turn(
         mgr,
@@ -472,7 +486,7 @@ def test_all_projected_content_respects_text_budget(client, app) -> None:
     assert body["incremental"]["items"][0]["truncated"] is True
 
 
-def test_pending_input_is_unknown_without_live_client(client, app) -> None:
+def test_pending_input_is_unknown_without_live_client(client: TestClient, app: FastAPI) -> None:
     mgr, session = _seed_session(app)
     _complete_turn(mgr, session, response="partial")
     session.client = None
@@ -483,7 +497,7 @@ def test_pending_input_is_unknown_without_live_client(client, app) -> None:
     assert body["state"]["pending_input"]["value"] is None
 
 
-def test_pending_input_is_bounded_when_live(client, app) -> None:
+def test_pending_input_is_bounded_when_live(client: TestClient, app: FastAPI) -> None:
     _, session = _seed_session(app)
     fake = MagicMock()
     fake.pending_ask_user.return_value = [
@@ -510,7 +524,7 @@ def test_pending_input_is_bounded_when_live(client, app) -> None:
     assert body["state"]["attention"]["value"] == "input_required"
 
 
-def test_detail_reference_expands_turn_and_event(client, app) -> None:
+def test_detail_reference_expands_turn_and_event(client: TestClient, app: FastAPI) -> None:
     mgr, session = _seed_session(app)
     _complete_turn(mgr, session, response="done")
     session.event_log.append("agent_message", {"text": "done"})
@@ -532,7 +546,7 @@ def test_detail_reference_expands_turn_and_event(client, app) -> None:
     assert event.json()["event"]["event"] == "agent_message"
 
 
-def test_detail_reference_does_not_expand_unprojected_thought(client, app) -> None:
+def test_detail_reference_does_not_expand_unprojected_thought(client: TestClient, app: FastAPI) -> None:
     _, session = _seed_session(app)
     event = session.event_log.append("agent_thought", {"text": "private reasoning"})
     ref = _event_ref(
@@ -550,7 +564,7 @@ def test_detail_reference_does_not_expand_unprojected_thought(client, app) -> No
     assert response.status_code == 404
 
 
-def test_result_position_is_flushed_to_durable_storage(client, app) -> None:
+def test_result_position_is_flushed_to_durable_storage(client: TestClient, app: FastAPI) -> None:
     mgr, session = _seed_session(app)
     session.event_log.append("agent_message", {"text": "durable"})
 
@@ -560,7 +574,7 @@ def test_result_position_is_flushed_to_durable_storage(client, app) -> None:
     assert mgr.db.get_max_event_id("sess-1") == 1
 
 
-def test_detail_reference_rejects_rebuilt_history(client, app) -> None:
+def test_detail_reference_rejects_rebuilt_history(client: TestClient, app: FastAPI) -> None:
     _, session = _seed_session(app)
     session.event_log.append("agent_message", {"text": "before"})
     snapshot = client.get("/api/v1/sessions/sess-1/result").json()
@@ -575,7 +589,7 @@ def test_detail_reference_rejects_rebuilt_history(client, app) -> None:
     assert response.status_code == 409
 
 
-def test_missing_detail_404_is_not_quoted(client, app) -> None:
+def test_missing_detail_404_is_not_quoted(client: TestClient, app: FastAPI) -> None:
     _seed_session(app)
 
     response = client.get(
@@ -589,7 +603,7 @@ def test_missing_detail_404_is_not_quoted(client, app) -> None:
 
 @pytest.mark.parametrize("ref", ["not-a-result-token", "abr1.%%%%"])
 def test_detail_reference_rejects_malformed_input_as_bad_request(
-    client, app, ref
+    client: TestClient, app: FastAPI, ref: str
 ) -> None:
     _seed_session(app)
 
@@ -602,7 +616,7 @@ def test_detail_reference_rejects_malformed_input_as_bad_request(
 
 
 def test_unknown_session_ref_does_not_probe_ground_layer(
-    client, app, monkeypatch
+    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probe = MagicMock()
     monkeypatch.setattr(session_routes, "resolve_head", probe)
@@ -613,7 +627,7 @@ def test_unknown_session_ref_does_not_probe_ground_layer(
     probe.assert_not_called()
 
 
-def test_client_gates_snapshot_against_older_daemon(monkeypatch) -> None:
+def test_client_gates_snapshot_against_older_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient("http://127.0.0.1:1", token="x")
     monkeypatch.setattr(
         client,
@@ -628,7 +642,7 @@ def test_client_gates_snapshot_against_older_daemon(monkeypatch) -> None:
     assert "require agent-bridge HTTP protocol" in exc.value.detail
 
 
-def test_represented_snapshot_reports_reduced_fidelity(client, app) -> None:
+def test_represented_snapshot_reports_reduced_fidelity(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -670,7 +684,7 @@ def test_represented_snapshot_reports_reduced_fidelity(client, app) -> None:
 
 
 def test_represented_position_reports_discontinuity_after_store_reset(
-    client, app
+    client: TestClient, app: FastAPI
 ) -> None:
     _register_live(client)
     _ingest_live(
@@ -699,7 +713,7 @@ def test_represented_position_reports_discontinuity_after_store_reset(
     assert "rebuilt or replaced" in body["incremental"]["reason"]
 
 
-def test_represented_pending_input_is_read_only(client, app) -> None:
+def test_represented_pending_input_is_read_only(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -722,7 +736,7 @@ def test_represented_pending_input_is_read_only(client, app) -> None:
     assert body["state"]["attention"]["value"] == "input_required"
 
 
-def test_represented_latest_result_respects_user_turn_boundary(client, app) -> None:
+def test_represented_latest_result_respects_user_turn_boundary(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -747,13 +761,15 @@ _NESTED_MARKERS = [
 ]
 
 
-def _nested(event_id: str, kind: str, marker: tuple[dict, dict], **data) -> dict:
+def _nested(
+    event_id: str, kind: str, marker: tuple[dict[str, Any], dict[str, Any]], **data: Any,
+) -> dict[str, Any]:
     envelope, extra = marker
     return {"id": event_id, "type": kind, **envelope, "data": {**data, **extra}}
 
 
 @pytest.mark.parametrize("marker", _NESTED_MARKERS)
-def test_represented_latest_result_excludes_nested_agent_output(client, app, marker) -> None:
+def test_represented_latest_result_excludes_nested_agent_output(client: TestClient, app: FastAPI, marker: tuple[dict[str, Any], dict[str, Any]]) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -769,7 +785,7 @@ def test_represented_latest_result_excludes_nested_agent_output(client, app, mar
 
 
 @pytest.mark.parametrize("marker", _NESTED_MARKERS)
-def test_nested_completion_does_not_set_parent_boundary(client, app, marker) -> None:
+def test_nested_completion_does_not_set_parent_boundary(client: TestClient, app: FastAPI, marker: tuple[dict[str, Any], dict[str, Any]]) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -795,7 +811,7 @@ def test_nested_completion_does_not_set_parent_boundary(client, app, marker) -> 
     ]
 
 
-def test_represented_detail_rejects_forged_nested_event_ref(client, app) -> None:
+def test_represented_detail_rejects_forged_nested_event_ref(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -822,7 +838,7 @@ def test_represented_detail_rejects_forged_nested_event_ref(client, app) -> None
     assert response.status_code == 404
 
 
-def test_represented_resolved_input_is_not_pending(client, app) -> None:
+def test_represented_resolved_input_is_not_pending(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -848,7 +864,7 @@ def test_represented_resolved_input_is_not_pending(client, app) -> None:
     assert body["state"]["attention"]["value"] is None
 
 
-def test_nested_tool_is_not_parent_active_work(client, app) -> None:
+def test_nested_tool_is_not_parent_active_work(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -868,7 +884,7 @@ def test_nested_tool_is_not_parent_active_work(client, app) -> None:
     assert body["state"]["active_work"]["value"] is None
 
 
-def test_represented_pending_tool_id_is_bounded(client, app) -> None:
+def test_represented_pending_tool_id_is_bounded(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -894,7 +910,7 @@ def test_represented_pending_tool_id_is_bounded(client, app) -> None:
     assert body["limits"]["used_text_chars"] <= 256
 
 
-def test_represented_snapshot_without_events_is_explicit(client, app) -> None:
+def test_represented_snapshot_without_events_is_explicit(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
 
     body = client.get("/api/v1/live-sessions/live-1/result").json()
@@ -904,8 +920,8 @@ def test_represented_snapshot_without_events_is_explicit(client, app) -> None:
     assert body["latest_result"]["availability"] == "not_yet_observed"
 
 
-def test_process_replacement_requires_a_new_session_id(
-    client, app
+def test_process_refresh_keeps_native_history_but_new_native_refuses_old_position(
+    client: TestClient, app: FastAPI
 ) -> None:
     _register_live(client)
     _ingest_live(
@@ -913,8 +929,7 @@ def test_process_replacement_requires_a_new_session_id(
         {"id": "1", "type": "assistant.message", "data": {"content": "before"}},
     )
     first = client.get("/api/v1/live-sessions/live-1/result").json()
-    # Another process while live-1's own still runs (an expired row is instead
-    # revived by its resumed conversation: test_live_session_reincarnation).
+    # Exact-native registration permits process-observation refresh, not history relabelling.
     response = client.post(
         "/api/v1/live-sessions",
         json={
@@ -927,8 +942,13 @@ def test_process_replacement_requires_a_new_session_id(
             "pid": 456,
         },
     )
-    assert response.status_code == 409
-    assert response.json()["detail"]["reason"] == "incarnation_mismatch"
+    assert response.status_code == 200
+    refreshed = client.get(
+        "/api/v1/live-sessions/live-1/result",
+        params={"position": first["incremental"]["position"]},
+    )
+    assert refreshed.status_code == 200
+    assert refreshed.json()["identity"]["snapshot_session_id"] == "live-1"
     _register_live(client, session_id="live-2", worktree_id="wt-live")
     _ingest_live(
         client,
@@ -946,7 +966,7 @@ def test_process_replacement_requires_a_new_session_id(
     assert stale.status_code == 400
 
 
-def test_new_process_incarnation_refreshes_worktree_ordering(client, app) -> None:
+def test_new_process_incarnation_refreshes_worktree_ordering(client: TestClient, app: FastAPI) -> None:
     db = app.state.db
     assert db.register_live_session(
         "reused",
@@ -995,7 +1015,7 @@ def test_new_process_incarnation_refreshes_worktree_ordering(client, app) -> Non
     ) == "replacement"
 
 
-def test_wedged_same_process_preserves_represented_history(client, app) -> None:
+def test_wedged_same_process_preserves_represented_history(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     _ingest_live(
         client,
@@ -1021,7 +1041,7 @@ def test_wedged_same_process_preserves_represented_history(client, app) -> None:
     assert [item["summary"] for item in body["incremental"]["items"]] == ["after"]
 
 
-def test_wedged_worktree_resolves_for_result_inspection(client, app) -> None:
+def test_wedged_worktree_resolves_for_result_inspection(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     app.state.db.execute_write(
         "UPDATE live_sessions SET status='wedged' WHERE session_id=?",
@@ -1034,7 +1054,7 @@ def test_wedged_worktree_resolves_for_result_inspection(client, app) -> None:
     assert response.json()["state"]["session_status"] == "wedged"
 
 
-def test_owned_reservation_wins_over_wedged_worktree_result(client, app) -> None:
+def test_owned_reservation_wins_over_wedged_worktree_result(client: TestClient, app: FastAPI) -> None:
     _register_live(client)
     app.state.db.execute_write(
         "UPDATE live_sessions SET status='wedged' WHERE session_id=?",
@@ -1070,7 +1090,7 @@ def test_owned_reservation_wins_over_wedged_worktree_result(client, app) -> None
     assert owned_result.json()["identity"]["snapshot_session_id"] == "owned-1"
 
 
-def test_failed_owned_reservation_yields_to_represented_result(client, app) -> None:
+def test_failed_owned_reservation_yields_to_represented_result(client: TestClient, app: FastAPI) -> None:
     mgr, owned = _seed_session(app)
     assert mgr.db.reserve_worktree_ownership(
         "wt-1", owned.session_id, now=time.time()
@@ -1090,7 +1110,7 @@ def test_failed_owned_reservation_yields_to_represented_result(client, app) -> N
     assert "represented session" in owned_result.json()["detail"]
 
 
-def test_wedged_representation_outranks_stopped_owned_history(client, app) -> None:
+def test_wedged_representation_outranks_stopped_owned_history(client: TestClient, app: FastAPI) -> None:
     mgr, owned = _seed_session(app)
     owned.status = SessionStatus.STOPPED
     mgr.db.update_session_status(
@@ -1112,7 +1132,7 @@ def test_wedged_representation_outranks_stopped_owned_history(client, app) -> No
 
 
 def test_client_gates_represented_snapshot_against_protocol_six(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = BridgeClient("http://127.0.0.1:1", token="x")
     monkeypatch.setattr(
@@ -1131,15 +1151,15 @@ def test_client_gates_represented_snapshot_against_protocol_six(
     )
 
 
-def test_cli_result_renders_snapshot(monkeypatch, capsys) -> None:
+def test_cli_result_renders_snapshot(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     class _FakeClient:
-        def daemon_supports(self, _version, **_kwargs):
+        def daemon_supports(self, _version: int, **_kwargs: Any) -> bool:
             return False
 
-        def resolve_live_result_target(self, _session_ref):
+        def resolve_live_result_target(self, _session_ref: str) -> dict[str, Any]:
             raise AssertionError("v6 owned result must not probe represented target")
 
-        def get_result_snapshot(self, *_args, **_kwargs):
+        def get_result_snapshot(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
             return {
                 "identity": {
                     "logical_delegate_id": "wt-1",
@@ -1186,7 +1206,7 @@ def test_cli_result_renders_snapshot(monkeypatch, capsys) -> None:
         json=False,
     )
 
-    cli._cmd_result(args)
+    _cmd_result(args)
 
     output = capsys.readouterr().out
     assert "wt-1  [idle]  fidelity=full" in output
@@ -1194,15 +1214,15 @@ def test_cli_result_renders_snapshot(monkeypatch, capsys) -> None:
     assert "Position:  abr1.position" in output
 
 
-def test_cli_result_uses_represented_surface(monkeypatch, capsys) -> None:
+def test_cli_result_uses_represented_surface(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     class _FakeClient:
-        def daemon_supports(self, _version):
+        def daemon_supports(self, _version: int) -> bool:
             return True
 
-        def resolve_live_result_target(self, _session_ref):
+        def resolve_live_result_target(self, _session_ref: str) -> dict[str, Any]:
             return {"session_id": "live-1"}
 
-        def get_live_result_snapshot(self, *_args, **_kwargs):
+        def get_live_result_snapshot(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
             return {
                 "identity": {
                     "logical_delegate_id": "wt-live",
@@ -1238,13 +1258,13 @@ def test_cli_result_uses_represented_surface(monkeypatch, capsys) -> None:
         json=False,
     )
 
-    cli._cmd_result(args)
+    _cmd_result(args)
 
     output = capsys.readouterr().out
     assert "wt-live  [live]  fidelity=reduced" in output
 
 
-def test_a_retired_id_rejects_a_reused_pid_with_another_start_time(client, app) -> None:
+def test_a_retired_id_rejects_a_reused_pid_with_another_start_time(client: TestClient, app: FastAPI) -> None:
     """Registering through an alias resolves to the live successor; a matching
     pid with a different known process start time is another process."""
     import time

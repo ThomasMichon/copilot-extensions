@@ -247,13 +247,14 @@ HOOK_SHIM_FILES = (
     "project-hooks.ps1", "project-hooks.sh",
     "register-session.ps1", "register-session.sh",
     "deregister-session.ps1", "deregister-session.sh",
-    "anchor-hygiene-check.ps1", "anchor-hygiene-check.sh",
+    "footprint-paths.ps1", "anchor-hygiene-check.ps1", "anchor-hygiene-check.sh",
     "provision-check.ps1", "provision-check.sh",
-    "statelessness_guard.py", "guarded_anchor_map.py", "cross_repo_guard.py", "anchor_shell_parser.py", "anchor_registry.py", "anchor_write_guard.py",
+    "statelessness_guard.py", "guarded_anchor_map.py", "cross_repo_guard.py", "posix_heredoc_parser.py", "anchor_shell_parser.py", "anchor_registry.py", "anchor_write_guard.py",
     "pr_supersede_guard.py",
     "registry_root.py",
     "hook_client.py", "managed_session.py", "tool_call_forms.py", "managed-session.ps1", "managed-session.sh", "execution_platform.py", "managed_project_identity.py", "remote_identity.py", "hook_pre_policy.py", "hook_policy_process.py",
     "pre-tool-hook.ps1", "hook-read-policy.json", "versioned_runtime_native.ps1",
+    "hook_resident_selection.py", "resident-handover.ps1", "resident-handover.sh",
 )
 
 

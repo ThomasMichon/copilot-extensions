@@ -21,7 +21,7 @@ confirmed resume selections, and the public caller-settings default.
 
 | Participant | Role in this effort | Reached via |
 |-------------|---------------------|-------------|
-| Native authority driver | Contract, implementation, contained validation and PR stewardship | Managed worktree `gleaming-resistor`, issue #5708 |
+| Native authority driver | Contract, implementation, contained validation and PR stewardship | Managed source worktree `lopsided-axle-1811`, issue #5708 |
 
 ## Coordination
 
@@ -37,6 +37,9 @@ confirmed resume selections, and the public caller-settings default.
   take another live driver's checkout.
 - **Deployment:** Source publication does not authorize installation, service
   restart, account/credential changes, or paid model probes.
+- **Current slice:** [Traced native contract](native-contract.md), documentation
+  only. Canonical Host/preference code now belongs to `libs/copilot-driver-core`;
+  Bridge compatibility facades are not a second implementation owner.
 
 ## Context
 
@@ -72,131 +75,71 @@ No live rollout or credential operation is included.
 
 - [x] Claim the remaining native slice under #5708 and land this plan before
   implementation (#7107).
-- [ ] Trace the existing native/SSH Host acquisition, execution-space selection,
-  process creation and preference application seams against current source.
-- [ ] Specify the smallest explicit native launch declaration, authority fields,
-  capability negotiation and compatibility refusal rules; independently review
-  the authority/lifecycle contract before source changes.
-- [ ] Confirm module boundaries with adjacent active owners. Consume their
-  authoritative execution identity rather than adding another standing selector.
+- [x] Trace the existing native/SSH Host acquisition, execution-space selection,
+  process creation and preference application seams against current source;
+  see the [source ownership table](native-contract.md#current-source-ownership-and-insertion-points).
+- [x] Independently review the [native declaration, authority, negotiation and refusal contract](native-contract.md) before source changes (#16459).
+- [ ] Confirm module boundaries with current receiving/lifecycle owners; consume authoritative identity, not another standing selector.
 
 ### Phase 2 - Shared validation and native adapters
 
-- [ ] Extend the existing receipt/Host path with shared validation and bounded
-  platform adapters. Preserve caller-settings and existing trusted-container
-  behavior without weakening their receipts.
-- [ ] Bind declared execution space/user, effective home/workspace, and final
-  owned child. Use native Windows token/process creation identity and supported
-  private handle/channel semantics; retain Linux/WSL process-start and namespace
-  checks. No basename, caller flag, guessed home, or fabricated instance proof.
-- [ ] Limit the first native Windows adapter to an explicitly declared,
-  identity-preserving direct launch under the Host's own user. Keep the Host
-  as the sole owner of the actual agent PID and stdio; no relay child, token
-  impersonation, logon ceremony, elevation, or POSIX-exec emulation.
-  Undeclared shell/batch and local cross-user launch shapes remain unsupported.
-- [ ] Keep per-launch consent/binding private, reject replay/substitution and
-  version skew, and refuse unsupported identity-changing wrappers explicitly.
-  Reuse existing cleanup, containment, stdio/PTY and windowless launch owners.
-- [ ] Preserve request/profile/provider precedence and confirmed resume/load
-  selections. Apply required choices only through advertised ACP options and
-  final readback; missing context remains unsupported.
-- [ ] Update the owning preference/lifecycle docs and add the required plugin
-  changefile with the implementation.
+- [ ] Extend the existing Core receipt/Host path with bounded native adapters; preserve caller-settings and strict container behavior.
+- [ ] Bind selected space/user, home/settings/workspace and final child using Windows token/creation or Linux process/namespace proof.
+- [ ] Support declared same-user direct Windows creation only; Host owns the real PID/stdio, with no relay, impersonation, elevation or exec emulation.
+- [ ] Reject undeclared shell/batch, cross-user and opaque identity-changing launchers; no basename, guessed home or fabricated instance authority.
+- [ ] Preserve private launch binding, replay/substitution/skew refusal and the existing cleanup, containment, stdio/PTY and windowless owners.
+- [ ] Preserve explicit/profile/provider and confirmed-resume precedence; require ACP offered values/readback and truthful unsupported context.
+- [ ] Update owning preference/lifecycle docs and add required implementation changefiles.
 
 ### Phase 3 - Validation, merge and release evidence
 
-- [ ] Execute focused contained native Windows and Linux/WSL process tests and
-  existing preference/resume compatibility contracts.
-- [ ] Obtain independent review of authority and lifecycle changes, then drive
-  exact-head Copilot review and required checks through normal merge.
-- [ ] Verify a covering promotion separately from dev merge. Record the
-  installed/runtime acceptance obligation with its authorized owner rather
-  than claiming that released source is a deployed receiving daemon.
-- [ ] Resolve or explicitly transfer all Plan and Validation Plan items, then
-  land the completion/archive delta and release this source worktree's effort.
+- [ ] Run contained native Windows/Linux process and preference/resume compatibility tests.
+- [ ] Obtain independent authority/lifecycle review, current-head Copilot verdict and required checks before normal merge.
+- [ ] Verify covering promotion separately; retain installed/runtime acceptance with its authorized owner.
+- [ ] Resolve or transfer every Plan/Validation item, land the completion/archive delta and release the source effort.
 
 ## Validation Plan
 
-- [ ] Real contained children with unequal caller/target settings prove final
-  user/home/workspace/process binding on both Windows and Linux/WSL.
-- [ ] Reject missing authority, malformed/oversized/replayed receipts, wrong
-  process start or selected space/user, substituted children, changed identity/
-  home, missing settings and unsupported launcher shapes before readiness.
-  No fallback to caller defaults.
-- [ ] Exercise native Windows handles/process semantics rather than mocking a
-  Linux FD contract. Failure/cancellation closes only the owned fixture tree;
-  no visible console or foreground takeover.
-- [ ] Prove Windows Host/child user-token and process creation binding for the
-  same-user direct shape; reject requested cross-user or shell/batch shapes
-  before effects. Prove WSL has a guest-local Host and selected native space,
-  never the Windows `wsl.exe` carrier or a fabricated container descriptor.
-- [ ] Preserve caller-mode, existing container authority, explicit selections,
-  intentional local providers, and confirmed resume/load behavior.
-- [ ] Fake ACP advertisement/set/readback covers supported model/effort/context,
-  unoffered or changed required choices, RPC failure and missing context.
-  No real credentials or external inference required.
-- [ ] Keep required CI smoke focused and change-scoped; use suitable existing
-  full/platform lanes for exhaustive subprocess combinations.
-- [ ] Audit public artifacts, docs and changefile; distinguish source test,
-  released code, installed runtime and authorized live acceptance evidence.
+- [ ] Real inert children with unequal caller/target settings prove final user/home/settings/workspace/process binding on both platforms.
+- [ ] Reject missing, malformed, oversized, replayed or mismatched authority and substituted/exited children before readiness; no caller fallback.
+- [ ] Prove actual Windows handles/token/creation identity and owned-tree failure/cancellation cleanup; no console/focus takeover.
+- [ ] Reject cross-user, shell/batch and identity/home/space changes before effects; WSL uses a guest-local Host, never its Windows carrier.
+- [ ] Preserve caller mode, strict container proof, explicit/local providers and confirmed resume/load.
+- [ ] Fake ACP offered choices/set/readback prove required intent, RPC failure/refusal and unsupported context without inference or credentials.
+- [ ] Keep required smoke path-gated; exhaustive subprocess proof belongs in existing full/platform lanes.
+- [ ] Audit public docs/changefiles and distinguish tested source, release, installation and live acceptance.
 
 ## Proposal
 
-_(Agent-recommended)_ Extend the current Host receipt boundary, with an explicit
-native capability and platform-specific process binding around shared
-preference validation. Reuse the existing authoritative execution-space and
-installation provenance inputs. Native Windows and Linux/WSL remain distinct
-authorities. Do not add a competing process owner, custom identity database,
-credential broker, generic attestation daemon, or equally privileged hostile
-peer defense unrelated to the demonstrated boundary.
-
-For native Windows, use the existing direct process creation owner, bind the
-returned real child process/token and creation identity before readiness, and
-read settings under that proven same-user execution context. Windows cannot
-replace a process image while retaining its PID: a POSIX-style witness process
-that spawns an unowned grandchild is not an implementation option. Existing
-Job/transport cleanup stays with the Host; this design does not remove it.
-
-For Linux/WSL, require a Host inside the selected execution space and reuse
-the Linux consent/process-start/namespace machinery. Add the native declaration
-and descriptor binding needed to select that path without container preparation
-or a synthetic Docker ID. A Windows-side `wsl.exe` carrier is not the guest
-process and remains an opaque cross-boundary launcher for this capability.
-
-Use strict authority-kind-specific closed schemas within the existing
-versioned receipt envelope where compatible. Preserve every existing
-`wrapper-v1` Linux check; do not widen it into an optional-field schema that
-accepts Windows or arbitrary platform claims. Negotiate the native capability
-explicitly before accepting its Host-bound proof.
+The [proposed contract](native-contract.md) owns the source trace, native
+declaration, strict schemas, platform creation, precedence and skew matrix.
+Reuse Core's existing Host/creation/attachment; add no process owner, identity
+database, credential broker or general attestation service.
 
 ## Journal
 
-### 2026-10-19 - Native proposal landed; implementation still open
+- [2026-12-15 - Dormant native direct-child binding and v3 receipt producer](journal/2026/12.15-native-direct-binding.md)
+- [2026-12-15 - Authority digest closure alignment and corpus recapture](journal/2026/12.15-authority-closure-alignment.md)
+- [2026-12-15 - Provider-first native receipt reader](journal/2026/12.15-native-receipt-reader.md)
 
-- Proposal #7107 merged as `ae5e09a6e`; the plan-review gate is satisfied,
-  not the native authority implementation or acceptance gate.
-  Adjacent CI-admission repair #7140 (`0d465b4b7`) also merged and does not
-  demonstrate preference inheritance.
-- Next: the Native authority driver must reconcile the existing qualification
-  and adjacent identity/locality owners, then trace current Host acquisition,
-  owned process creation and preference application before implementing the
-  reviewed native adapters. Preserve the same-user direct Windows boundary
-  and guest-local Linux/WSL authority; do not fabricate container proof.
-- Real contained unequal-settings/ACP acceptance, required source review,
-  covering release and separately authorized installed-runtime proof remain
-  unresolved. No configuration, credential operation, paid probe or rollout
-  is authorized by this documentation reconciliation.
+### 2026-12-15 - Current Host trace and concrete native contract
 
-### 2026-10-16 - Native continuation proposed
+- Resumed the reserved #5708 continuation in source-only worktree
+  `lopsided-axle-1811`; the prior source checkout is unavailable. The original
+  driver transferred its stale binding to this successor under the same effort,
+  not to another product or agent.
+- Traced both ordinary and registered Host startup, candidate resolution,
+  strict container proof, HELLO receipt admission and ACP application. Core now
+  owns the implementation; Bridge's old paths are compatibility imports.
+- Proposed the [native contract](native-contract.md): receiver-owned direct
+  declaration, optional executing-Core support, closed native receipt v3,
+  same-user Windows handle/token binding and guest-local Linux identity.
+  Existing container schemas, caller defaults and receiver/lifecycle gates stay.
+- Adjacent identity/locality/migration issues #7069/#6987/#7057 are closed;
+  #5839 retains allocation ownership. This documentation slice does not edit
+  their source or claim that all lifecycle/receiving owners have approved
+  implementation boundaries.
+- Concrete contract review remains a Phase 1 gate. No adapter, launch, settings,
+  registration, credentials, inference or rollout was executed by this slice.
 
-- Continued the remaining capability scope of #5708 after its opt-in foundation
-  and trusted-container slices merged.
-- The native authority gap is explicit in the current preference contract;
-  this plan does not relabel a settings candidate as execution proof.
-- Generic scope is separated from adopter configuration and deployment.
-  Implementation remains behind plan review and adjacent-owner coordination.
-- Independent contract review identified the lack of PID-preserving exec on
-  Windows. The selected minimal shape is a same-user direct Host-owned child,
-  not a witness relay or a privileged cross-user token launcher. WSL retains a
-  guest-local Host and Linux process proof, with explicit native descriptor
-  selection rather than container identity substitution. No code was changed.
+- [October proposal and source-landing journal](journal/2026/10.16-19-native-proposal.md)

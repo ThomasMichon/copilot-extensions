@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -46,7 +47,9 @@ def _target(home: Path) -> Path:
     )
 
 
-def test_combines_catalog_and_focus_guidance(monkeypatch, tmp_path):
+def test_combines_catalog_and_focus_guidance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         write_session_guidance_module,
         "_run_contributor",
@@ -68,7 +71,9 @@ def test_combines_catalog_and_focus_guidance(monkeypatch, tmp_path):
     )
 
 
-def test_no_content_writes_explicit_unavailable_status(monkeypatch, tmp_path):
+def test_no_content_writes_explicit_unavailable_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         write_session_guidance_module, "_run_contributor", lambda *a, **k: ""
     )
@@ -81,7 +86,9 @@ def test_no_content_writes_explicit_unavailable_status(monkeypatch, tmp_path):
     )
 
 
-def test_over_budget_content_writes_explicit_omitted_status(monkeypatch, tmp_path):
+def test_over_budget_content_writes_explicit_omitted_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         write_session_guidance_module,
         "_run_contributor",
@@ -96,7 +103,9 @@ def test_over_budget_content_writes_explicit_omitted_status(monkeypatch, tmp_pat
     assert "omitted because" in _target(tmp_path).read_text(encoding="utf-8")
 
 
-def test_replaces_stale_guidance_on_logical_failure(monkeypatch, tmp_path):
+def test_replaces_stale_guidance_on_logical_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         write_session_guidance_module, "_run_contributor", lambda *a, **k: ""
     )
@@ -115,7 +124,9 @@ def test_replaces_stale_guidance_on_logical_failure(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "session_id", ("", "../escape", "slash/value", "a" * 129)
 )
-def test_rejects_unsafe_session_ids(monkeypatch, tmp_path, session_id):
+def test_rejects_unsafe_session_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, session_id: str
+) -> None:
     monkeypatch.setattr(
         write_session_guidance_module,
         "_run_contributor",
@@ -128,7 +139,9 @@ def test_rejects_unsafe_session_ids(monkeypatch, tmp_path, session_id):
 
 
 @pytest.mark.parametrize("component", (".copilot", "session-state"))
-def test_rejects_state_root_escape(monkeypatch, tmp_path, component):
+def test_rejects_state_root_escape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, component: str
+) -> None:
     monkeypatch.setattr(
         write_session_guidance_module,
         "_run_contributor",
@@ -153,7 +166,9 @@ def test_rejects_state_root_escape(monkeypatch, tmp_path, component):
     assert not (outside / "session-1").exists()
 
 
-def test_rejects_session_root_escape(monkeypatch, tmp_path):
+def test_rejects_session_root_escape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         write_session_guidance_module,
         "_run_contributor",
@@ -174,7 +189,9 @@ def test_rejects_session_root_escape(monkeypatch, tmp_path):
     assert not (outside / "instructions").exists()
 
 
-def test_fails_open_on_resolve_runtime_error(monkeypatch, tmp_path):
+def test_fails_open_on_resolve_runtime_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         write_session_guidance_module,
         "_run_contributor",
@@ -182,7 +199,7 @@ def test_fails_open_on_resolve_runtime_error(monkeypatch, tmp_path):
     )
     original_resolve = Path.resolve
 
-    def resolve(path, *args, **kwargs):
+    def resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
         if path.name == "session-state":
             raise RuntimeError("symlink loop")
         return original_resolve(path, *args, **kwargs)
@@ -193,7 +210,7 @@ def test_fails_open_on_resolve_runtime_error(monkeypatch, tmp_path):
     )
 
 
-def test_reparse_detection_does_not_require_creating_a_link():
+def test_reparse_detection_does_not_require_creating_a_link() -> None:
     path = SimpleNamespace(
         lstat=lambda: SimpleNamespace(
             st_mode=write_session_guidance_module.stat.S_IFDIR,
@@ -205,7 +222,9 @@ def test_reparse_detection_does_not_require_creating_a_link():
     assert write_session_guidance_module._is_link_or_reparse(path)
 
 
-def test_main_always_emits_empty_object(monkeypatch, capsys):
+def test_main_always_emits_empty_object(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("not json"))
     assert write_session_guidance_module.main() == 0
     assert capsys.readouterr().out == "{}"
@@ -213,8 +232,8 @@ def test_main_always_emits_empty_object(monkeypatch, capsys):
 
 @pytest.mark.parametrize("suffix", (".ps1", ".sh"))
 def test_wrapper_end_to_end_writes_bounded_session_file(
-    tmp_path, suffix
-):
+    tmp_path: Path, suffix: str
+) -> None:
     if suffix == ".sh" and os.name == "nt":
         pytest.skip(
             "bash-on-Windows resolves to a non-functional WindowsApps stub; "
@@ -243,7 +262,7 @@ def test_wrapper_end_to_end_writes_bounded_session_file(
         "HOME": str(home),
         "USERPROFILE": str(home),
     }
-    for var in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+    for var in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "COPILOT_HOME"):
         env.pop(var, None)
     result = subprocess.run(
         command,

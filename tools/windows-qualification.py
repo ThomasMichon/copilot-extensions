@@ -19,7 +19,9 @@ if TYPE_CHECKING:
     from single_instance_lease import OperationLock
 
 from windows_qualification_contract import (
-    DESKTOP_FILES, DESKTOP_PACKET, NATIVE_PACKETS, PACKETS, SOURCE_FILES, SOURCE_PACKET, SUPPORT_PATH,
+    BRIDGE_ACK_FILES, BRIDGE_ACK_PACKET,
+    DESKTOP_FILES, DESKTOP_PACKET, DRIVER_SERVICE_FILES, DRIVER_SERVICE_PACKET,
+    NATIVE_PACKETS, PACKETS, SOURCE_FILES, SOURCE_PACKET, SUPPORT_PATH,
     TRANSPORT_MARKER, TRANSPORT_REF, VERSION, WORKFLOW,
     QualificationTransport, canonical, request, selection, sha, validate_result,
 )
@@ -131,6 +133,10 @@ class Client:
             native = NATIVE_PACKETS.get(selected["name"])
             if selected["name"] == DESKTOP_PACKET:
                 files = list(DESKTOP_FILES)
+            elif selected["name"] == BRIDGE_ACK_PACKET:
+                files = list(BRIDGE_ACK_FILES)
+            elif selected["name"] == DRIVER_SERVICE_PACKET:
+                files = list(DRIVER_SERVICE_FILES)
             elif selected["name"] == SOURCE_PACKET:
                 files = list(SOURCE_FILES)
             elif native and native[0] == "agent-worktrees":
@@ -139,6 +145,10 @@ class Client:
                     "plugins/agent-worktrees/tests/native/test_manager_application_launch.py",
                     "plugins/agent-worktrees/tests/native/test_headed_worktrees_copilot.py",
                 ]
+                if selected["name"] == "native-worktrees-dehydration-resume":
+                    files.append(
+                        "plugins/agent-worktrees/tests/native/test_dehydration_concurrent_resume_native.py"
+                    )
             elif native and native[0] == "agent-remote-driver":
                 files = [
                     f"plugins/agent-remote-driver/tests/native/{native[1]}.py",

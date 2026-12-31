@@ -102,14 +102,67 @@ def _cmd_claim_status(args: argparse.Namespace) -> int:
     quickly, not spend most of its budget trying to boot.
     """
     from .client import DispatchError
-    from .client_authority import require_explicit_claim_authority
+    from .client_authority import client_authority, require_explicit_claim_authority
 
     require_explicit_claim_authority(args)
+    waiter_generation = getattr(args, "waiter_generation", None)
+    restart_policy = bool(getattr(args, "native_restart_policy", False))
+    if waiter_generation is not None:
+        from . import waiter_claim_status
+        from .config import shared_url
+
+        if restart_policy or args.task_id.startswith("l1."):
+            print(
+                "agent-dispatch: --waiter-generation cannot combine with --native-restart-policy or relationship refs",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            task_id, generation = waiter_claim_status.validate_subject(args.task_id, waiter_generation)
+        except ValueError as exc:
+            print(f"agent-dispatch: {exc}", file=sys.stderr)
+            return 1
+        authority = client_authority(args)
+        if authority == "legacy":
+            print(
+                "agent-dispatch: --waiter-generation requires an explicit task authority (--local, --shared, or --url)",
+                file=sys.stderr,
+            )
+            return 1
+        if authority == "central" and not shared_url():
+            snap = waiter_claim_status.unconfigured_snapshot(task_id, generation, authority="central")
+            return _core()._emit({"exists": False, "waiter_claim_status": snap})
+        if authority == "local" and waiter_claim_status.local_authority_positively_unconfigured():
+            snap = waiter_claim_status.unconfigured_snapshot(task_id, generation, authority="local")
+            return _core()._emit({"exists": False, "waiter_claim_status": snap})
+        try:
+            with _core()._client(args, ensure=False, allow_ssh_failover=False) as c:
+                payload = c.waiter_claim_status(task_id, generation)
+        except DispatchError as exc:
+            print(
+                f"agent-dispatch: waiter claim status error HTTP {exc.status_code}: {exc.detail}",
+                file=sys.stderr,
+            )
+            return 1
+        except Exception as exc:
+            print(f"agent-dispatch: coordinator unreachable: {exc}", file=sys.stderr)
+            return 1
+        status_obj = payload.get("waiter_claim_status") if isinstance(payload, dict) else None
+        if not waiter_claim_status.valid_snapshot(status_obj, task_id=task_id, generation=generation):
+            print(
+                "agent-dispatch: coordinator does not confirm waiter generation claim status",
+                file=sys.stderr,
+            )
+            return 1
+        assert isinstance(status_obj, dict)
+        return _core()._emit({
+            "exists": bool(status_obj["task_exists"]),
+            "waiter_claim_status": {**status_obj, "authority": authority},
+        })
     if args.task_id.startswith("l1."):
         from .task_relationship_cli import claim_status
 
         return claim_status(args, core=_core())
-    restart_policy = bool(getattr(args, "native_restart_policy", False))
     if restart_policy and not any(
         getattr(args, flag, None) for flag in ("local", "shared", "url")
     ):
@@ -181,10 +234,15 @@ def _cmd_show(args: argparse.Namespace) -> int:
         if getattr(args, "history", False):
             task["attachments"] = c.attachments(args.task_id)
     from . import tracking
-
     from .client_authority import qualify_task
 
-    return _core()._emit(tracking.enrich_task(_core()._enrich(qualify_task(args, task))))
+    enriched = tracking.enrich_task(_core()._enrich(qualify_task(args, task)))
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is None:
+        return _core()._emit(enriched)
+    from .cli_convergence import emit_formatted
+
+    return emit_formatted(enriched, raw_fmt=raw_fmt, default_emit=_core()._emit)
 
 def _cmd_claimant(args: argparse.Namespace) -> int:
     """task -> claiming worktree: resolve which worktree owns a task.
@@ -279,6 +337,26 @@ def _cmd_start(args: argparse.Namespace) -> int:
         )
 
 def _cmd_suspend(args: argparse.Namespace) -> int:
+    if getattr(args, "for_update", False):
+        refresh_id = getattr(args, "refresh_id", None)
+        if not refresh_id or not str(refresh_id).strip():
+            print("agent-dispatch suspend --for-update requires --refresh-id <id>", file=sys.stderr)
+            return 2
+        if args.no_cooldown or args.cooldown_seconds is not None:
+            print("--for-update cannot be combined with --cooldown-seconds or --no-cooldown", file=sys.stderr)
+            return 2
+        worker_id = _core()._resolve_owner(args, verb="suspend")
+        if worker_id is None:
+            return 2
+        with _core()._client(args) as c:
+            return _core()._emit(
+                c.suspend_for_update(
+                    args.task_id,
+                    worker_id,
+                    refresh_id=str(refresh_id).strip(),
+                    reason=args.reason,
+                )
+            )
     worker_id = _core()._resolve_owner(args, verb="suspend")
     if worker_id is None:
         return 2
@@ -292,6 +370,23 @@ def _cmd_suspend(args: argparse.Namespace) -> int:
         kwargs["cooldown_seconds"] = args.cooldown_seconds
     with _core()._client(args) as c:
         return _core()._emit(c.suspend(args.task_id, worker_id, reason=args.reason, **kwargs))
+
+
+def _cmd_refresh(args: argparse.Namespace) -> int:
+    with _core()._client(args) as c:
+        if getattr(args, "status", False):
+            return _core()._emit(c.get_refresh(args.task_id))
+        sender = getattr(args, "sender", None) or _core()._hold_actor(args)
+        return _core()._emit(
+            c.request_refresh(
+                args.task_id,
+                reason=args.reason,
+                grace_seconds=args.grace_seconds,
+                request_id=args.request_id,
+                sender=sender,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        )
 
 def _cmd_resume(args: argparse.Namespace) -> int:
     worker_id = _core()._resolve_owner(args, verb="resume")

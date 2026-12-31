@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -16,7 +19,7 @@ from agent_pull_requests.__main__ import (
 )
 
 
-def test_build_parser_accepts_status_flags():
+def test_build_parser_accepts_status_flags() -> None:
     args = build_parser().parse_args(
         ["status", "--repo", "octo/example", "--number", "17", "--json"]
     )
@@ -27,7 +30,9 @@ def test_build_parser_accepts_status_flags():
     assert args.json is True
 
 
-def test_status_json_smoke(monkeypatch, capsys):
+def test_status_json_smoke(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         "agent_pull_requests.__main__._github_status",
         lambda repo, number: {
@@ -53,7 +58,9 @@ def test_status_json_smoke(monkeypatch, capsys):
     assert payload["reviewDecision"] == "APPROVED"
 
 
-def test_version_subcommand_exits_zero_and_prints_version(capsys):
+def test_version_subcommand_exits_zero_and_prints_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_pull_requests import __version__
 
     rc = main(["version"])
@@ -62,7 +69,9 @@ def test_version_subcommand_exits_zero_and_prints_version(capsys):
     assert capsys.readouterr().out.strip() == f"agent-pull-requests {__version__}"
 
 
-def test_planned_command_exits_cleanly(monkeypatch, capsys):
+def test_planned_command_exits_cleanly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         "agent_pull_requests.__main__._github_merge",
         lambda repo, number, method, auto, delete_branch: (_ for _ in ()).throw(
@@ -76,9 +85,23 @@ def test_planned_command_exits_cleanly(monkeypatch, capsys):
     assert "not mergeable" in capsys.readouterr().err
 
 
-def test_parse_json_tail_ignores_leading_warning():
+def test_parse_json_tail_refuses_ambient_auth_warning() -> None:
     stdout = (
         "could not mint a gh token for owner/repo; using ambient auth\n"
+        '{"data": {"repository": {"pullRequest": {"number": 17}}}}'
+    )
+
+    try:
+        _parse_json_tail(stdout)
+    except RuntimeError as exc:
+        assert "ambient" in str(exc).lower()
+    else:
+        raise AssertionError("expected RuntimeError on ambient auth warning")
+
+
+def test_parse_json_tail_ignores_non_ambient_leading_notice() -> None:
+    stdout = (
+        "notice: checking pull request metadata\n"
         '{"data": {"repository": {"pullRequest": {"number": 17}}}}'
     )
 
@@ -87,7 +110,7 @@ def test_parse_json_tail_ignores_leading_warning():
     assert payload["data"]["repository"]["pullRequest"]["number"] == 17
 
 
-def test_parse_json_tail_raises_on_no_json():
+def test_parse_json_tail_raises_on_no_json() -> None:
     try:
         _parse_json_tail("just a warning, no JSON anywhere")
     except RuntimeError as exc:
@@ -96,16 +119,21 @@ def test_parse_json_tail_raises_on_no_json():
         raise AssertionError("expected RuntimeError")
 
 
-def test_strip_leading_diagnostic_drops_ambient_auth_warning():
+def test_strip_leading_diagnostic_refuses_ambient_auth_warning() -> None:
     stdout = (
         "could not mint a gh token for owner/repo; using ambient auth\n"
         "https://github.com/octo/example/pull/42\n"
     )
 
-    assert _strip_leading_diagnostic(stdout) == "https://github.com/octo/example/pull/42"
+    try:
+        _strip_leading_diagnostic(stdout)
+    except RuntimeError as exc:
+        assert "ambient" in str(exc).lower()
+    else:
+        raise AssertionError("expected RuntimeError on ambient auth warning")
 
 
-def test_build_parser_accepts_create_flags():
+def test_build_parser_accepts_create_flags() -> None:
     args = build_parser().parse_args(
         [
             "create",
@@ -128,7 +156,9 @@ def test_build_parser_accepts_create_flags():
     assert args.draft is True
 
 
-def test_create_json_smoke(monkeypatch, capsys):
+def test_create_json_smoke(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         "agent_pull_requests.__main__._resolve_claimant_worktree_id",
         lambda: "caller-wt-1",
@@ -170,15 +200,19 @@ def test_create_json_smoke(monkeypatch, capsys):
     assert payload["claimed_by"] == "caller-wt-1"
 
 
-def test_create_refuses_when_cwd_has_no_claimant(monkeypatch, capsys):
+def test_create_refuses_when_cwd_has_no_claimant(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         "agent_pull_requests.__main__._resolve_claimant_worktree_id", lambda: None,
     )
     called = {"create": False}
-    monkeypatch.setattr(
-        "agent_pull_requests.__main__._github_create",
-        lambda *a, **k: called.__setitem__("create", True) or {},
-    )
+
+    def _record_create(*_a: Any, **_k: Any) -> dict[str, Any]:
+        called["create"] = True
+        return {}
+
+    monkeypatch.setattr("agent_pull_requests.__main__._github_create", _record_create)
 
     rc = main([
         "create", "--repo", "octo/example", "--head", "feature/x",
@@ -192,8 +226,8 @@ def test_create_refuses_when_cwd_has_no_claimant(monkeypatch, capsys):
 
 
 def test_create_surfaces_a_claim_journal_failure_as_a_warning_not_a_create_failure(
-    monkeypatch, capsys,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         "agent_pull_requests.__main__._resolve_claimant_worktree_id",
         lambda: "caller-wt-1",
@@ -225,7 +259,9 @@ def test_create_surfaces_a_claim_journal_failure_as_a_warning_not_a_create_failu
     assert "claim_warning" in payload
 
 
-def test_create_degrades_a_claim_journal_spawn_error_to_a_warning(monkeypatch, capsys):
+def test_create_degrades_a_claim_journal_spawn_error_to_a_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     """``_journal_pr_claim`` must never let a spawn failure (agent-worktrees
     missing on PATH, OSError) escape and crash the CLI after the PR already
     exists on the provider."""
@@ -234,7 +270,7 @@ def test_create_degrades_a_claim_journal_spawn_error_to_a_warning(monkeypatch, c
         lambda: "caller-wt-1",
     )
 
-    def _raising_run_agent_worktrees_raw(argv):
+    def _raising_run_agent_worktrees_raw(argv: list[str]) -> Any:
         raise RuntimeError("agent-worktrees command not found on PATH")
 
     monkeypatch.setattr(
@@ -262,11 +298,13 @@ def test_create_degrades_a_claim_journal_spawn_error_to_a_warning(monkeypatch, c
     assert "not found on PATH" in payload["claim_warning"]
 
 
-def test_create_refuses_when_claimant_resolution_itself_spawn_fails(monkeypatch, capsys):
+def test_create_refuses_when_claimant_resolution_itself_spawn_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     """``_resolve_claimant_worktree_id`` must catch OSError too (not just
     RuntimeError) -- a vanished/unexecutable resolved binary must degrade to
     the normal no-claimant refusal, never an unhandled crash."""
-    def _raising_run_agent_worktrees_raw(argv):
+    def _raising_run_agent_worktrees_raw(argv: list[str]) -> Any:
         raise OSError("executable disappeared")
 
     monkeypatch.setattr(
@@ -274,10 +312,12 @@ def test_create_refuses_when_claimant_resolution_itself_spawn_fails(monkeypatch,
         _raising_run_agent_worktrees_raw,
     )
     called = {"create": False}
-    monkeypatch.setattr(
-        "agent_pull_requests.__main__._github_create",
-        lambda *a, **k: called.__setitem__("create", True) or {},
-    )
+
+    def _record_create(*_a: Any, **_k: Any) -> dict[str, Any]:
+        called["create"] = True
+        return {}
+
+    monkeypatch.setattr("agent_pull_requests.__main__._github_create", _record_create)
 
     rc = main([
         "create", "--repo", "octo/example", "--head", "feature/x",
@@ -288,7 +328,7 @@ def test_create_refuses_when_claimant_resolution_itself_spawn_fails(monkeypatch,
     assert called["create"] is False
 
 
-def test_build_parser_merge_defaults_to_squash():
+def test_build_parser_merge_defaults_to_squash() -> None:
     args = build_parser().parse_args(["merge", "--repo", "octo/example", "--number", "5"])
 
     assert args.method == "squash"
@@ -296,7 +336,7 @@ def test_build_parser_merge_defaults_to_squash():
     assert args.delete_branch is False
 
 
-def test_build_parser_merge_accepts_rebase_and_auto():
+def test_build_parser_merge_accepts_rebase_and_auto() -> None:
     args = build_parser().parse_args(
         ["merge", "--repo", "octo/example", "--number", "5", "--rebase", "--auto", "--delete-branch"]
     )
@@ -306,7 +346,9 @@ def test_build_parser_merge_accepts_rebase_and_auto():
     assert args.delete_branch is True
 
 
-def test_merge_json_smoke(monkeypatch, capsys):
+def test_merge_json_smoke(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(
         "agent_pull_requests.__main__._github_merge",
         lambda repo, number, method, auto, delete_branch: {
@@ -326,7 +368,9 @@ def test_merge_json_smoke(monkeypatch, capsys):
     assert "merged" in payload["message"]
 
 
-def test_wait_returns_zero_on_merged(monkeypatch, capsys):
+def test_wait_returns_zero_on_merged(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr("agent_pull_requests.__main__.time.sleep", lambda _: None)
     monkeypatch.setattr(
         "agent_pull_requests.__main__._github_status",
@@ -351,7 +395,9 @@ def test_wait_returns_zero_on_merged(monkeypatch, capsys):
     assert payload["timedOut"] is False
 
 
-def test_wait_times_out_on_open_pr(monkeypatch, capsys):
+def test_wait_times_out_on_open_pr(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr("agent_pull_requests.__main__.time.sleep", lambda _: None)
     monkeypatch.setattr(
         "agent_pull_requests.__main__._github_status",

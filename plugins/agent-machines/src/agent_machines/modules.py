@@ -29,14 +29,15 @@ supports preview); otherwise it is skipped, never executed speculatively.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from agent_procutil import no_window_kwargs
 
@@ -126,21 +127,80 @@ def _tail(text: str, limit: int = 4000) -> str:
     return text if len(text) <= limit else text[-limit:]
 
 
-def _active_plugins():
+def _active_plugins(project_root: Path | None = None) -> dict[str, Any]:
+    """Return active plugins, honoring the package's own repository settings.
+
+    Copilot CLI enables a plugin for a repository through that repository's
+    ``.github/copilot/settings.json`` (or ``settings.local.json``) even when the
+    user-global settings leave it unset or ``false``. Resolve the package's
+    source repository first, so a repository-scoped enablement satisfies a
+    required plugin; registered-project resolution remains the fallback, except
+    for a plugin the repository explicitly turns off. Fails closed when the
+    repository-scoped activation report is indeterminate.
+    """
+    from dropin_registry import ScanAuthority
     from plugin_activation import resolve_active_plugins
 
-    return resolve_active_plugins().active
+    active: dict[str, Any] = {}
+    blocked: set[str] = set()
+    if project_root is not None:
+        from plugin_resolve import read_repo_settings
+
+        scoped = resolve_active_plugins(project_root=project_root)
+        if scoped.authority is ScanAuthority.INDETERMINATE:
+            raise RuntimeError(
+                f"repository plugin activation is indeterminate for {project_root}"
+            )
+        repo_settings = read_repo_settings(project_root)
+        for source, enabled in repo_settings.enabled.items():
+            if enabled is not False and source in scoped.active:
+                plugin = scoped.active[source]
+                scoped_root = (
+                    plugin.root_for_scope("project:current")
+                    if hasattr(plugin, "root_for_scope")
+                    else plugin.root
+                )
+                if scoped_root is not None:
+                    active[source] = (
+                        replace(plugin, root=scoped_root)
+                        if scoped_root != plugin.root
+                        else plugin
+                    )
+                else:
+                    blocked.add(source)
+            else:
+                blocked.add(source)
+    for source, plugin in resolve_active_plugins().active.items():
+        if source not in blocked:
+            active.setdefault(source, plugin)
+    return active
+
+
+def _call_active_plugins(project_root: Path | None) -> dict[str, Any]:
+    """Call ``_active_plugins`` while remaining compatible with zero-arg stubs."""
+    params = inspect.signature(_active_plugins).parameters
+    if any(
+        p.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        for p in params.values()
+    ):
+        return _active_plugins(project_root)
+    return _active_plugins()
 
 
 def _payload_invocation_command(
     invocation: dict[str, Any],
     plat: str,
+    project_root: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     source = str(invocation["plugin"])
     command_name = str(invocation["command"])
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", command_name) is None:
         raise RuntimeError(f"invalid payload command id: {command_name!r}")
-    active = _active_plugins().get(source)
+    active = _call_active_plugins(project_root).get(source)
     if active is None:
         raise RuntimeError(f"required active plugin is unavailable: {source}")
     payload = active.root.resolve()
@@ -217,6 +277,12 @@ def _payload_invocation_command(
     return command, env
 
 
+class _ModuleMetadata(TypedDict):
+    package: str
+    authority: int
+    authority_mode: str
+
+
 def run_module(
     pkg: RequirementPackage,
     module: dict[str, Any],
@@ -227,7 +293,7 @@ def run_module(
     """Execute one repo-local module (or skip it) and capture the outcome."""
     name = str(module.get("name"))
     authority = effective_authority(pkg, module)
-    metadata = {
+    metadata: _ModuleMetadata = {
         "package": pkg.name,
         "authority": authority,
         "authority_mode": AUTHORITY_MODE_OPAQUE_ADDITIVE,
@@ -247,7 +313,7 @@ def run_module(
     env = None
     if invocation is not None:
         try:
-            command, env = _payload_invocation_command(invocation, plat)
+            command, env = _payload_invocation_command(invocation, plat, repo_root)
         except RuntimeError as exc:
             return ModuleResult(
                 name,

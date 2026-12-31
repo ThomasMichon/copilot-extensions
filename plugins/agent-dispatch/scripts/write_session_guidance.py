@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 _SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
 _MAX_INPUT_BYTES = 64 * 1024
@@ -95,7 +96,8 @@ def _is_link_or_reparse(path: Path) -> bool:
     )
 
 
-def write_session_guidance(payload: dict, *, home: Path | None = None) -> bool:
+def write_session_guidance(payload: dict[str, Any], *, home: Path | None = None) -> bool:
+    explicit_home = home is not None
     home = home or Path.home()
     session_id = payload.get("sessionId")
     if (
@@ -131,8 +133,22 @@ def write_session_guidance(payload: dict, *, home: Path | None = None) -> bool:
 
     temporary: Path | None = None
     try:
-        copilot_root = home / ".copilot"
-        copilot_root.mkdir(exist_ok=True)
+        copilot_override = os.environ.get("COPILOT_HOME", "").strip() if not explicit_home else ""
+        if copilot_override:
+            if not os.path.isabs(copilot_override):
+                return False
+            copilot_root = Path(copilot_override)
+            cursor = copilot_root
+            while True:
+                if cursor.exists() and _is_link_or_reparse(cursor):
+                    return False
+                if cursor.parent == cursor:
+                    break
+                cursor = cursor.parent
+            copilot_root.mkdir(parents=True, exist_ok=True)
+        else:
+            copilot_root = home / ".copilot"
+            copilot_root.mkdir(exist_ok=True)
         if _is_link_or_reparse(copilot_root):
             return False
         unresolved_state_root = copilot_root / "session-state"

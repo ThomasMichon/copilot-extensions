@@ -44,9 +44,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Scheduled runs start from the default branch (main), whose promoted
+          # tree omits plugin tests; exercise the dev source tree instead.
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Run the pwsh mutex-race suite
         env:
@@ -61,9 +65,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Scheduled runs start from the default branch (main), whose promoted
+          # tree omits plugin tests; exercise the dev source tree instead.
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Run the pwsh mutex-race suite
         env:

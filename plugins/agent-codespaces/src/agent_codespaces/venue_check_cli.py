@@ -10,12 +10,16 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from typing import TYPE_CHECKING
 
 from . import venue_check
 from .codespace_config import CodespaceSource
 
+if TYPE_CHECKING:
+    from ssh_manager import ConnectionManager
 
-async def _connect_readonly(name: str):
+
+async def _connect_readonly(name: str) -> ConnectionManager:
     """Establish (or reuse) a plain SSH connection for a diagnostic probe.
 
     No relay, no port forwards, no exclusive worktree claim: `check`/`doctor`
@@ -53,7 +57,7 @@ async def cmd_check(args: argparse.Namespace) -> int:
 
 async def cmd_doctor_venue(args: argparse.Namespace) -> int:
     """``agent-codespaces doctor <name> [--fix]`` -- probe, optionally remediate."""
-    from .auth_preflight import github_credential_preflight
+    from .auth_preflight import emit_github_credential_doctor, github_credential_preflight
     from .gh_account import credential_account_for_codespace
 
     github_credential = await github_credential_preflight(
@@ -90,15 +94,7 @@ async def cmd_doctor_venue(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(venue_check.format_report(readiness, remediation=remediation))
-        if github_credential.ok:
-            print("[OK] github.com credential relay preflight can produce a credential.")
-        else:
-            print(
-                "[github-credential] relay credential issue:\n"
-                f"  - {github_credential.reason_code}: {github_credential.detail}\n"
-                f"    Remedy: {github_credential.remedy}",
-                file=sys.stderr,
-            )
+        emit_github_credential_doctor(github_credential)
         if readiness.gaps and not args.fix:
             print(
                 "\nRun with --fix to attempt the safely-idempotent "

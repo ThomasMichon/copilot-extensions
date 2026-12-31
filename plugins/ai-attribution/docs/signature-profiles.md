@@ -26,18 +26,29 @@ separate, so removing the last profile cannot replay its old presentation.
 Profiles are discovered in this order; later layers override equally specific
 slots:
 
-1. `<target-repo>/.github/ai-attribution.json`: repository presentation defaults.
+1. `<target-repo>/.copilot-extensions/ai-attribution/config.json`: repository
+   presentation defaults. When it is absent, the legacy
+   `<target-repo>/.github/ai-attribution.json` is read instead. A deprecation
+   notice naming the new path is written to standard error and added to the
+   session guidance file.
 2. `ai-attribution.json` in each `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` directory,
    in environment order: shared harness defaults followed by private overrides.
    The platform path separator and comma are accepted; target-contained
    instruction directories are skipped, as in legacy policy discovery.
-3. `$HOME/.copilot/ai-attribution.json`: personal override.
+3. `$COPILOT_HOME/ai-attribution.json` when the nonblank CLI-home override is
+   set; otherwise `$HOME/.copilot/ai-attribution.json`: personal override.
 4. `$XDG_CONFIG_HOME/ai-attribution/config.json`, or
    `%APPDATA%\ai-attribution\config.json` on Windows, otherwise
    `$HOME/.config/ai-attribution/config.json`: platform personal override.
 
 Duplicate paths retain their last occurrence so an earlier instruction-directory
 entry cannot demote a later personal override.
+
+`COPILOT_HOME` must name an absolute path, as for the session writer. It replaces
+the default CLI home; the legacy `.copilot` location is not an additional layer.
+Use a physical CLI-home path when the default location is a junction or symlink.
+An invalid override is an error, not permission to fall back or skip a profile.
+The platform personal override remains a separate, higher-priority layer.
 
 Paths are resolved without evaluating shell expressions. Symlink/reparse paths
 are rejected, including ancestors of missing files during native cache reuse.

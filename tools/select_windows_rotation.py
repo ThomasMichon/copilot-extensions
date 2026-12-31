@@ -56,7 +56,6 @@ TIER_A: tuple[str, ...] = (
 # by construction.
 TIER_B: tuple[str, ...] = (
     "ai-attribution",
-    "budget-guidance",
     "context-handoff",
     "copilot-extensions-maintainer",
     "customizing-copilot",

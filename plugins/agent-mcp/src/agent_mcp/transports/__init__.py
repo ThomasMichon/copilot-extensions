@@ -5,12 +5,15 @@ from __future__ import annotations
 
 from ..auth.base import AuthInjector
 from ..config import BridgeConfig
-from .base import Transport
+from .base import AdmissionTimeoutError, Transport
 from .cli import CliTransport
 from .http import HttpTransport
 from .stdio import StdioTransport
 
-__all__ = ["CliTransport", "HttpTransport", "StdioTransport", "Transport", "build_transport"]
+__all__ = [
+    "AdmissionTimeoutError", "CliTransport", "HttpTransport", "StdioTransport", "Transport",
+    "build_transport",
+]
 
 
 def build_transport(cfg: BridgeConfig, injector: AuthInjector) -> Transport:

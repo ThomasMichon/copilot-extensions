@@ -25,7 +25,7 @@ import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from agent_procutil import no_window_kwargs
 
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 # suppresses that allocation. No-op on POSIX, where the flag does not exist and
 # no console is spawned. Spread into every external-tool subprocess call as
 # ``**NO_WINDOW_KWARGS``.
-NO_WINDOW_KWARGS: dict = no_window_kwargs()
+NO_WINDOW_KWARGS: dict[str, Any] = no_window_kwargs()
 
 _IS_WINDOWS = platform.system() == "Windows"
 _WSL_PROBE_TIMEOUT = 15
@@ -112,7 +112,7 @@ def wsl_posix_path(path: Path) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    converted = proc.stdout.strip()
+    converted = str(proc.stdout).strip()
     if proc.returncode != 0 or not converted:
         return None
     return converted
@@ -159,7 +159,7 @@ def stage_wsl_secret_file(path: str) -> str | None:
         return None
     if mk.returncode != 0:
         return None
-    staged = mk.stdout.decode("utf-8", errors="replace").strip()
+    staged = bytes(mk.stdout).decode("utf-8", errors="replace").strip()
     if not staged:
         return None
     try:
@@ -278,7 +278,7 @@ class PushResult:
     #: holding a token shape), as sanitized relative names.
     withheld_files: tuple[str, ...] = ()
     #: Bounded, metadata-only protection summary (``None`` when protection is off).
-    protection_summary: dict | None = None
+    protection_summary: dict[str, Any] | None = None
 
 
 @dataclass
@@ -286,7 +286,7 @@ class SyncStatus:
     """Latest persisted result exposed by a sync target."""
 
     supported: bool
-    metadata: dict | None = None
+    metadata: dict[str, Any] | None = None
     error: str = ""
 
 
@@ -445,7 +445,7 @@ class Target(ABC):
     #: inspect what it already published for this machine.
     doctor_machine: str | None = None
 
-    def __init__(self, options: dict | None = None) -> None:
+    def __init__(self, options: dict[str, Any] | None = None) -> None:
         self.options = options or {}
 
     @abstractmethod
@@ -540,6 +540,18 @@ class Target(ABC):
     def sync_status(self, machine: str) -> SyncStatus:
         """Return the latest persisted sync result when the target exposes one."""
         return SyncStatus(supported=False)
+
+    def record_pass_outcome(
+        self,
+        machine: str,
+        pass_outcome: dict[str, Any],
+        accounting: dict[str, Any],
+        *,
+        session_deferrals: tuple[str, ...] | None = None,
+        prior_session_streak: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist separate transfer and usage-accounting pass outcomes (best-effort)."""
+        return dict(pass_outcome)
 
     def fleet_sync_status(self) -> FleetSyncStatus:
         """Return persisted sync results for every visible machine."""

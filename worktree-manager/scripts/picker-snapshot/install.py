@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import importlib.util
 import json
 import os
 import re
@@ -14,11 +15,23 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable, ContextManager, cast
 from urllib.parse import urlsplit
 
 MIN_AGE_SECONDS = 604800
-HEADLESS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+HEADLESS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 STRONG_ALGORITHMS = {"sha256", "sha384", "sha512"}
+
+
+def _private_staging_dir(parent: Path, *, prefix: str) -> ContextManager[Path]:
+    identity_path = Path(__file__).resolve().parent.parent / "versioned_runtime_identity.py"
+    spec = importlib.util.spec_from_file_location("_picker_snapshot_vrt_identity", identity_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load {identity_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return cast(ContextManager[Path], module.private_staging_dir(parent, prefix=prefix))
 
 
 class AdmissionError(RuntimeError):
@@ -31,7 +44,7 @@ def integrity_digests(value: object) -> dict[str, bytes]:
     if not isinstance(value, str):
         raise AdmissionError("unsupported registry integrity")
     sizes = {"sha1": 20, "sha256": 32, "sha384": 48, "sha512": 64}
-    digests = {}
+    digests: dict[str, bytes] = {}
     for token in value.split():
         algorithm, separator, encoded = token.split("?", 1)[0].partition("-")
         if not separator or algorithm not in sizes:
@@ -75,7 +88,7 @@ def npm_command() -> list[str]:
     return [node, str(cli)]
 
 
-def read_metadata(command: list[str], project: Path, name: str, version: str) -> dict:
+def read_metadata(command: list[str], project: Path, name: str, version: str) -> dict[str, Any]:
     try:
         result = subprocess.run(
             [*command, "view", f"{name}@{version}", "time", "dist", "--json", "--prefer-online"],
@@ -122,7 +135,7 @@ def read_metadata(command: list[str], project: Path, name: str, version: str) ->
         raise AdmissionError(f"configured-registry metadata unavailable: {name}") from exc
 
 
-def audit_lock(lock: dict, metadata, *, now: datetime | None = None,
+def audit_lock(lock: dict[str, Any], metadata: Callable[[str, str], dict[str, Any]], *, now: datetime | None = None,
                replace_default_registry: bool = False) -> int:
     now = datetime.now(timezone.utc) if now is None else now
     if now.tzinfo is None:
@@ -187,11 +200,10 @@ def main(argv: list[str] | None = None) -> int:
         }
         config_path = project / ".npmrc"
         config = config_path.read_bytes() if config_path.exists() else None
-        with tempfile.TemporaryDirectory(
+        with _private_staging_dir(
+            project.parent,
             prefix="seasoned-npm-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-"),
-            dir=project.parent,
-        ) as temporary:
-            snapshot = Path(temporary)
+        ) as snapshot:
             for name, body in originals.items():
                 (snapshot / name).write_bytes(body)
             if config is not None:

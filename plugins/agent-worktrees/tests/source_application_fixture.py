@@ -67,8 +67,8 @@ def trace_preparation(*, deadline: float) -> Iterator[None]:
             (provider, "_build_input_roots"), (provider, "_build_input_fingerprint"),
             (toolchain, "resolve_toolchain_lock"), (provider, "_prepare_profiles"),
             (promotion, "add_scratch_worktree"), (promotion, "consume_pending_changes"),
-            (promotion, "_seed_versions_from_main"), (promotion, "_sync_instruction_projections"),
-            (promotion, "build_promotion_tree"), (promotion, "remove_scratch_worktree"),
+            (promotion, "_seed_versions_from_main"), (promotion, "build_promotion_tree"),
+            (promotion, "remove_scratch_worktree"),
         ):
             stack.enter_context(patch.object(owner, name, timed(getattr(owner, name))))
         yield
@@ -78,9 +78,10 @@ def application_source(
     repository: Path, workspace: Path, home: Path, *, deadline: float,
 ) -> tuple[Path, str]:
     import prepare_runtime_source as preparation
+    import uv_editable_ref as editable_refs
 
     @contextmanager
-    def phase(label: str):
+    def phase(label: str) -> Iterator[None]:
         started = time.monotonic()
         print(
             f"Application source phase: {label} "
@@ -122,7 +123,7 @@ def application_source(
     git(*(("-c", "checkout.workers=2") if os.name == "nt" else ()),
         "checkout", "--quiet", "--detach", commit)
     with phase("verify ordinary committed source"):
-        if preparation.materializer.uer._find_symlink(checkout, skip_test_runs=False) is not None:
+        if editable_refs._find_symlink(checkout, skip_test_runs=False) is not None:
             raise AssertionError("application fixture source contains a symlink")
     with phase("isolate account profile"):
         isolate_source_account_profile(checkout, home)
@@ -133,9 +134,8 @@ def application_source(
                 "Account-isolated application fixture")
         except subprocess.TimeoutExpired as error:
             if error.stderr:
-                detail = error.stderr
-                if isinstance(detail, bytes):
-                    detail = detail.decode("utf-8", errors="replace")
+                raw = error.stderr
+                detail = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
                 print("Fixture Git commit timeout trace:\n" + detail[-16384:], flush=True)
             raise
     selected = git("rev-parse", "HEAD")

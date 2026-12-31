@@ -14,6 +14,7 @@ from zdd.private_protocol import PrivateIPCError, Refusal
 
 from .events import EventLog, SseEvent
 from process_telemetry.emission import LEGACY
+from .live_memory_bounds import MAX_REPRESENTED_EVENTS
 from .live_representation import LiveEventStore, MergedIds, _SEEN_ID_CAP
 from .resolver_runtime import _encode
 from .telemetry import SessionTraceReducer
@@ -112,7 +113,11 @@ def _log(record: _Log, *, telemetry_legacy: bool = True) -> EventLog:
         or any(not event.event or event.timestamp < 0 for event in record.events)
     ):
         raise PrivateIPCError(Refusal.AUTHORITY)
-    log = EventLog(session_id=record.session_id, telemetry_source="represented")
+    log = EventLog(
+        session_id=record.session_id,
+        telemetry_source="represented",
+        max_events=MAX_REPRESENTED_EVENTS,
+    )
     log.bind_consumer_telemetry(LEGACY if telemetry_legacy else None)
     log._telemetry._identity = dict(identity)
     for event in record.events:

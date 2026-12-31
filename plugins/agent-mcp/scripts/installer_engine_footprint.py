@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Callable
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,7 +32,7 @@ class Manifest:
     profile: dict[str, Any]
     effects: dict[str, Any]
     recognizers: dict[str, Any]
-    producers: dict[str, str]
+    producers: tuple[str, ...]
     serialization_version: int
     change: dict[str, Any] | None
 
@@ -166,11 +165,12 @@ def delta(previous: dict[str, Any] | None, current: dict[str, Any]) -> dict[str,
     }
 
 
-def _validate_snapshot(snapshot: Any) -> None:
+def _validate_snapshot(snapshot: Any, *, digests: bool = True) -> None:
     _items(snapshot)
     for path, digest in snapshot["producers"].items():
         _relative(path)
-        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        # Version 2/3 documents carried source digests; no reader compares them.
+        if digests and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             raise FootprintError("Invalid footprint producer digest")
     if not snapshot["producers"]:
         raise FootprintError("A footprint must name its actual producers")
@@ -257,13 +257,33 @@ def parse(record: Any, plugin: str) -> Manifest:
         _validate_snapshot(snapshot)
         change = record["change"]
         _validate_change(change, number)
+    elif version == 4:
+        _object(record, {"version", "schema", "plugin", "revision", "contract", "producers", "change"})
+        number = record["revision"]
+        if type(number) is not int or number < 1:
+            raise FootprintError("Invalid footprint contract revision")
+        contract = _object(record["contract"], {"profile", "effects", "recognizers"})
+        scopes = record["producers"]
+        if (not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes)
+                or scopes != sorted(set(scopes))):
+            raise FootprintError("Footprint producer scopes must be unique and sorted")
+        snapshot = {**contract, "producers": dict.fromkeys(scopes, None)}
+        _validate_snapshot(snapshot, digests=False)
+        change = record["change"]
+        _validate_change(change, number)
     else:
         raise FootprintError(f"Unsupported installed-footprint serialization version: {version}")
-    return Manifest(plugin, number, **snapshot, serialization_version=version, change=change)
+    return Manifest(
+        plugin, number, snapshot["profile"], snapshot["effects"], snapshot["recognizers"],
+        tuple(sorted(snapshot["producers"])), serialization_version=version, change=change,
+    )
 
 
 def _contract_items(manifest: Manifest) -> dict[str, Any]:
-    items = _items({key: getattr(manifest, key) for key in ("profile", "effects", "recognizers", "producers")})
+    items = _items({
+        **{key: getattr(manifest, key) for key in ("profile", "effects", "recognizers")},
+        "producers": dict.fromkeys(manifest.producers, None),
+    })
     for category in PROFILE_LISTS:
         for entry in manifest.profile[category]:
             items[f"{category}:{entry}"] = {"scope": category, "entry": entry}
@@ -275,7 +295,7 @@ def _contract_items(manifest: Manifest) -> dict[str, Any]:
             items[f"effects:{name}:entry:{entry}"] = {
                 key: effect[key] for key in ("kind", "scope", "disposition")
             } | {"entry": entry}
-    # Scope coverage changes matter; source hash refreshes do not.
+    # Producer scope coverage is contract; earlier source digests never were.
     for name in manifest.producers:
         items[f"producers:{name}"] = {"scope": name}
     return items
@@ -293,7 +313,7 @@ def contract_delta(previous: Manifest, current: Manifest) -> dict[str, list[str]
 def require_transition(previous: Any, current: Any, plugin: str) -> None:
     """Require intentional semantic changes against the real published baseline."""
     before, after = parse(previous, plugin), parse(current, plugin)
-    if after.serialization_version != 3:
+    if after.serialization_version != 4:
         raise FootprintError("Source declarations must use the current footprint serialization")
     assessment = contract_delta(before, after)
     if not any(assessment.values()):
@@ -346,52 +366,6 @@ def _manifest_text(path: Path) -> str:
 def load_manifest(path: Path, plugin: str) -> Manifest:
     """Read maintained source history independently of small installed markers."""
     return parse(decode(_manifest_text(path)), plugin)
-
-
-def producer_problems(manifest: Manifest, payload: Path) -> list[str]:
-    problems = []
-    for relative, expected in manifest.producers.items():
-        try:
-            if producer_digest(payload, relative) != expected:
-                problems.append(f"{relative}: producer changed without refreshing its source digest")
-        except (OSError, ValueError) as error:
-            problems.append(f"{relative}: producer cannot be verified ({error})")
-    return problems
-
-
-def producer_digest(payload: Path, relative: str) -> str:
-    """Cover new/removed producers too, without hashing this manifest into itself."""
-    path = payload.joinpath(*_relative(relative).split("/"))
-    _plain_path(path)
-    paths = sorted(path.rglob("*"), key=lambda item: item.as_posix()) if path.is_dir() else [path]
-    digest = hashlib.sha256()
-    for candidate in paths:
-        local = candidate.relative_to(payload)
-        if (any(part == "__pycache__" or part.endswith(".egg-info") for part in local.parts)
-                or candidate.name.endswith((".pyc", ".pyo"))
-                or local.as_posix() == "scripts/uninstall-profile.json"):
-            continue
-        # Inspect directories too: rglob does not traverse a redirected child,
-        # but silently ignoring that child would make completeness unprovable.
-        if candidate.is_dir():
-            _plain_path(candidate)
-            continue
-        _plain_file(candidate)
-        name = local.as_posix().encode("utf-8")
-        content = candidate.read_bytes().replace(b"\r\n", b"\n")
-        if (len(local.parts) == 3 and local.parts[0] == "src"
-                and candidate.name in {"__init__.py", "_build_info.py"}):
-            # Promotion owns these version literals, not the surrounding code.
-            content = re.sub(
-                rb'^(\s*(?:__version__|_FALLBACK_VERSION)\s*(?::\s*str\s*)?=\s*["\'])'
-                rb'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?(["\'])',
-                rb'\g<1><release-version>\g<2>', content, flags=re.MULTILINE,
-            )
-        digest.update(len(name).to_bytes(8, "big") + name)
-        digest.update(len(content).to_bytes(8, "big") + content)
-    if not paths or not path.exists():
-        raise FootprintError("Missing footprint producer")
-    return digest.hexdigest()
 
 
 def recognize(manifest: Manifest, root: Path, *, footprint_revision: int = 1) -> Recognition:

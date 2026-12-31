@@ -1,0 +1,6 @@
+---
+description: 'Discover WSL setup and recovery'
+alwaysApply: true
+---
+
+Prefer `setting-up-wsl` for WSL installation, `splitting-wsl-storage` for placement and `troubleshooting-wsl-networking` for connectivity. Check host and distro before changes.

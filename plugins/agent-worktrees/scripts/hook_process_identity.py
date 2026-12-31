@@ -6,8 +6,21 @@ establish ownership. This module must remain importable with isolated Python.
 
 from __future__ import annotations
 
-import platform
+import atexit
+import hashlib
+import os
+import signal
+import socket
+import sys
+import threading
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import FrameType
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from typing import Any
 
 
 def process_start_time(pid: int) -> str | None:
@@ -26,30 +39,168 @@ def process_start_time(pid: int) -> str | None:
     """
     if pid <= 0:
         return None
-    if platform.system() == "Windows":
+    # sys.platform avoids platform.system(), which queries WMI on Windows.
+    if sys.platform == "win32":
         return _start_time_windows(pid)
-    if platform.system() == "Darwin":
+    if sys.platform == "darwin":
         return _start_time_darwin(pid)
     return _start_time_posix(pid)
+
+
+def writer_lease_start(pid: int) -> str:
+    """Return the common decimal fence lease token (Darwin: epoch microseconds)."""
+    token = process_start_time(pid)
+    if not token:
+        return "-"
+    if sys.platform == "darwin":
+        seconds, microseconds = token.split(":")
+        return str(int(seconds) * 1_000_000 + int(microseconds))
+    return token
+
+
+def writer_lease_domain() -> str | None:
+    """Bind new lease evidence to the native boot and PID domain."""
+    seed: tuple[str, ...]
+    try:
+        if sys.platform.startswith("linux") and os.readlink("/proc/self") == str(os.getpid()):
+            seed = (Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip(),
+                    os.readlink("/proc/self/ns/pid"))
+        elif sys.platform == "darwin":
+            import ctypes
+
+            libc = ctypes.CDLL(None)
+            query = libc.sysctlbyname
+            query.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                              ctypes.c_void_p, ctypes.c_size_t]
+            query.restype = ctypes.c_int
+            value = ctypes.create_string_buffer(128)
+            size = ctypes.c_size_t(len(value))
+            if query(b"kern.bootsessionuuid", value, ctypes.byref(size), None, 0) != 0:
+                return None
+            seed = (value.value.decode("ascii"),)
+        else:
+            return None
+        if not all(seed):
+            return None
+        return hashlib.sha256("\0".join((sys.platform, socket.gethostname(), *seed)).encode()).hexdigest()
+    except (OSError, AttributeError, UnicodeError):
+        return None
+
+
+class _HookTermination:
+    def __init__(self) -> None:
+        self.depth = 0
+        self.received = False
+        self.unwinding = False
+        self.exiting = False
+        self.releases = ExitStack()
+        self.writer_settlements: list[Callable[[], None]] = []
+
+    def register_writer_settlement(self, settle: Callable[[], None]) -> None:
+        self.writer_settlements.append(settle)
+
+    def __call__(self, _signum: int, frame: FrameType | None) -> None:
+        self.received = True
+        # A signal at the wrapper's return/finally boundary must not abort
+        # cleanup before the first instruction can set the exit flag.
+        if frame is None or frame.f_code is not run_with_linux_writer_shutdown.__code__:
+            self.deliver()
+
+    def deliver(self) -> None:
+        if self.received and self.depth == 0 and not self.unwinding and not self.exiting:
+            self.unwinding = True
+            raise SystemExit(128 + signal.SIGTERM)
+
+    def restore_native_exit(self) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if self.received:
+            signal.raise_signal(signal.SIGTERM)
+
+    @contextmanager
+    def standalone_writer_guard(self) -> Iterator[None]:
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+            self.deliver()
+
+
+def _call_standalone_main(termination: _HookTermination, main: Callable[[], int]) -> int:
+    termination.deliver()
+    return main()
+
+
+def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
+    """Settle owned leases before interpreter shutdown can join worker threads."""
+    if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        return main()
+    termination = _HookTermination()
+    signal.signal(signal.SIGTERM, termination)
+    try:
+        return _call_standalone_main(termination, main)
+    finally:
+        termination.exiting = True
+        for settle in reversed(termination.writer_settlements):
+            settle()
+        try:
+            termination.releases.close()
+        finally:
+            termination.restore_native_exit()
+
+
+@contextmanager
+def writer_termination_guard() -> Iterator[Callable[[Callable[[], None]], None]]:
+    """Defer the CLI's SIGTERM until a newly published lease has exit custody."""
+    handler = _standalone_writer_handler()
+    if handler is None:
+        yield register_writer_release
+    else:
+        with handler.standalone_writer_guard():
+            yield register_writer_release
+
+
+def _standalone_writer_handler() -> Any:
+    if sys.platform != "linux" or threading.current_thread() is not threading.main_thread():
+        return None
+    handler = signal.getsignal(signal.SIGTERM)
+    # This file can be loaded under different names by standalone fallback paths.
+    return handler if callable(getattr(handler, "standalone_writer_guard", None)) else None
+
+
+def register_writer_release(release: Callable[[], None]) -> None:
+    """Keep normal interpreter exit from interrupting the existing owned release."""
+    handler = _standalone_writer_handler()
+    if handler is None:
+        atexit.register(release)
+        return
+
+    def settle() -> None:
+        release()
+
+    handler.releases.callback(settle)
 
 
 def _start_time_darwin(pid: int) -> str | None:
     import ctypes
 
     # Public proc_bsdinfo ABI from XNU bsd/sys/proc_info.h.
+    fields: list[tuple[str, Any]] = [
+        (name, ctypes.c_uint32) for name in (
+            "flags", "status", "exit_status", "pid", "parent_pid",
+            "uid", "gid", "real_uid", "real_gid", "saved_uid", "saved_gid", "reserved",
+        )
+    ]
+    fields += [
+        ("command", ctypes.c_char * 16), ("name", ctypes.c_char * 32),
+        ("files", ctypes.c_uint32), ("group", ctypes.c_uint32),
+        ("job_count", ctypes.c_uint32), ("tty_device", ctypes.c_uint32),
+        ("tty_group", ctypes.c_uint32), ("nice", ctypes.c_int32),
+        ("start_seconds", ctypes.c_uint64), ("start_microseconds", ctypes.c_uint64),
+    ]
+
     class BsdInfo(ctypes.Structure):
-        _fields_ = [
-            (name, ctypes.c_uint32) for name in (
-                "flags", "status", "exit_status", "pid", "parent_pid",
-                "uid", "gid", "real_uid", "real_gid", "saved_uid", "saved_gid", "reserved",
-            )
-        ] + [
-            ("command", ctypes.c_char * 16), ("name", ctypes.c_char * 32),
-            ("files", ctypes.c_uint32), ("group", ctypes.c_uint32),
-            ("job_count", ctypes.c_uint32), ("tty_device", ctypes.c_uint32),
-            ("tty_group", ctypes.c_uint32), ("nice", ctypes.c_int32),
-            ("start_seconds", ctypes.c_uint64), ("start_microseconds", ctypes.c_uint64),
-        ]
+        _fields_ = fields
 
     try:
         query = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
@@ -70,12 +221,14 @@ def process_is_alive(pid: int, birth: str) -> bool:
     """Require the original birth and native live state, not a retained dead PID."""
     if not isinstance(birth, str) or not birth:
         return False
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         return _start_time_windows(pid, require_live=True) == birth
     return process_start_time(pid) == birth
 
 
-def _windows_kernel():
+def _windows_kernel() -> Any:
+    if TYPE_CHECKING and sys.platform != "win32":  # narrows mypy only; never runs
+        raise AssertionError
     import ctypes
     from ctypes import wintypes
 
@@ -97,7 +250,9 @@ def _windows_kernel():
     return k32
 
 
-def _windows_handle_birth(k32, handle) -> str:
+def _windows_handle_birth(k32: Any, handle: Any) -> str:
+    if TYPE_CHECKING and sys.platform != "win32":  # narrows mypy only; never runs
+        raise AssertionError
     import ctypes
     from ctypes import wintypes
 
@@ -127,7 +282,7 @@ def _start_time_windows(pid: int, *, require_live: bool = False) -> str | None:
         k32.CloseHandle(handle)
 
 
-def open_windows_caller_lifetime():
+def open_windows_caller_lifetime() -> tuple[Callable[[], bool], Callable[[], None]]:
     """Pin the original caller across only the selected, known venv redirector.
 
     CPython's redirector waits for the real interpreter after its own caller
@@ -140,23 +295,25 @@ def open_windows_caller_lifetime():
     import sys
     from ctypes import wintypes
 
+    if TYPE_CHECKING and sys.platform != "win32":  # narrows mypy only; never runs
+        raise AssertionError
     k32 = _windows_kernel()
     k32.GetCurrentProcess.restype = wintypes.HANDLE
     k32.QueryFullProcessImageNameW.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
     ]
     k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    handles = []
+    handles: list[Any] = []
 
-    def close():
-        errors = []
+    def close() -> None:
+        errors: list[OSError] = []
         while handles:
             if not k32.CloseHandle(handles.pop()):
                 errors.append(ctypes.WinError(ctypes.get_last_error()))
         if errors:
             raise errors[0]
 
-    def pin(pid):
+    def pin(pid: int) -> Any:
         if pid <= 1 or pid == os.getpid():
             raise ProcessLookupError("original caller identity unavailable")
         handle = k32.OpenProcess(0x1000 | 0x100000, False, pid)
@@ -165,13 +322,13 @@ def open_windows_caller_lifetime():
         handles.append(handle)
         return handle
 
-    def image(handle):
+    def image(handle: Any) -> str:
         value, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
         if not k32.QueryFullProcessImageNameW(handle, 0, value, ctypes.byref(size)):
             raise ctypes.WinError(ctypes.get_last_error())
-        return value.value
+        return str(value.value)
 
-    def live():
+    def live() -> bool:
         return bool(handles) and all(k32.WaitForSingleObject(handle, 0) == 0x102 for handle in handles)
 
     try:
@@ -183,7 +340,8 @@ def open_windows_caller_lifetime():
             raise ProcessLookupError("original parent identity changed")
         selected = Path(sys.executable)
         if os.path.samefile(image(parent), selected) and not os.path.samefile(image(current), selected):
-            if not (selected.parent.parent / "pyvenv.cfg").is_file() or not os.path.samefile(image(current), sys._base_executable):
+            base = sys._base_executable  # type: ignore[attr-defined,unused-ignore]  # win32 stubs
+            if not (selected.parent.parent / "pyvenv.cfg").is_file() or not os.path.samefile(image(current), base):
                 raise ProcessLookupError("selected venv interpreter identity changed")
 
             class ProcessBasicInformation(ctypes.Structure):

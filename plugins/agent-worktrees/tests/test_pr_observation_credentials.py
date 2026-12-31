@@ -380,6 +380,30 @@ def test_unsupported_provider_and_explicit_token_conflicts_refuse_before_effects
                             prcfg=config.PRConfig(), credential_source=Source())
 
 
+@pytest.mark.parametrize("count", ["0", ""])
+def test_typed_gitea_curl_recovers_only_complete_counted_response(
+    monkeypatch: pytest.MonkeyPatch, count: str,
+) -> None:
+    from agent_worktrees.providers import gitea
+    endpoint = "https://forge.example"
+    source = Source(Binding(provider="gitea", api_base=endpoint))
+    selected = ObservationCredentials(
+        source, provider="gitea", api_base=endpoint, repository="owner/repository",
+    )
+    monkeypatch.setattr(gitea, "run_cli", lambda argv, **_: subprocess.CompletedProcess(
+        argv, 56, f"[]\n{count}\n200", "synthetic-private-transport",
+    ))
+    provider = gitea.GiteaProvider()
+    url = f"{endpoint}/api/v1/repos/owner/repository/pulls"
+    if count:
+        assert provider._curl("GET", url, selected) == (200, "[]")
+    else:
+        with pytest.raises(ObservationCredentialError) as error:
+            provider._curl("GET", url, selected)
+        assert error.value.error_kind == "transport_failure" and error.value.transient
+        assert "synthetic-private-transport" not in str(error.value)
+
+
 @pytest.mark.parametrize("kind,page_size", [("github", 100), ("gitea", 50)])
 def test_typed_snapshot_request_budget_bounds_nonterminating_review_pages(
     monkeypatch: pytest.MonkeyPatch, kind: str, page_size: int,

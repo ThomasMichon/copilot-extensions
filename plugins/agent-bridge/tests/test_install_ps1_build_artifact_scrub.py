@@ -49,7 +49,7 @@ def _extract_function(source: Path, name: str) -> str:
     raise AssertionError(f"unbalanced braces extracting {name!r}")
 
 
-def _run_harness(plugin_dir: Path, stub_body: str, extra_script: str) -> subprocess.CompletedProcess:
+def _run_harness(plugin_dir: Path, stub_body: str, extra_script: str) -> subprocess.CompletedProcess[str]:
     fake_bin = plugin_dir / "bin"
     fake_bin.mkdir()
     # The policy subprocess needs a physical UV, not a PowerShell function.
@@ -74,7 +74,7 @@ def _run_harness(plugin_dir: Path, stub_body: str, extra_script: str) -> subproc
         "cutoff = datetime.datetime.fromisoformat(arguments[arguments.index('--exclude-newer') + 1].replace('Z', '+00:00'))\n"
         "assert cutoff <= datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)\n"
         f"result = subprocess.run([{_PWSH!r}, '-NoProfile', '-NonInteractive', '-File', {str(behavior)!r}], "
-        "capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)\n"
+        "capture_output=True, text=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if sys.platform == 'win32' else 0)\n"
         "sys.stdout.write(result.stdout)\n"
         "sys.stderr.write(result.stderr)\n"
         "sys.exit(result.returncode)\n",
@@ -118,7 +118,7 @@ def _run_harness(plugin_dir: Path, stub_body: str, extra_script: str) -> subproc
         encoding="utf-8",
     )
     return subprocess.run(
-        [_PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+        [str(_PWSH), "-NoProfile", "-NonInteractive", "-File", str(harness)],
         capture_output=True,
         text=True,
         env={**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
@@ -317,11 +317,7 @@ function uv {{
 }}
 """
     extra = """
-$result = Invoke-UvPipInstallResilient @(
-    '--reinstall-package', 'agent-bridge',
-    '--reinstall-package', 'agent-procutil',
-    '--reinstall-package', 'agent-dropin-registry'
-)
+$result = Invoke-UvPipInstallResilient @('some-package')
 Write-Output "EXITCODE=$($result.ExitCode)"
 """
     result = _run_harness(plugin_dir, stub, extra)

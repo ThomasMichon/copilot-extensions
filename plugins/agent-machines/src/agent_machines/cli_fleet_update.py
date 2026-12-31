@@ -1,5 +1,5 @@
 """``agent-machines fleet-update`` CLI verbs, split out of ``__main__.py``
-(module-size cap) -- registers the ``fleet-update run|install|status|
+(module-size cap) -- registers the ``fleet-update run|install|status|inventory|
 uninstall`` subcommands and their resolve/dispatch logic.
 
 Deliberately self-contained (does not import ``__main__.py``, avoiding a
@@ -27,6 +27,8 @@ from . import resources as _resources
 from . import validator as _validator
 from .manifest import RequirementPackage
 from .fleet_update_tasks import ScheduledTaskReconcileResult
+from .automatic_update_ownership import read_update_ownership
+from .legacy_update_inventory import inventory_legacy_updates
 
 
 def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIdentity:
@@ -47,7 +49,7 @@ def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIden
         topology_repos.extend(candidate.path for candidate in _discover.candidate_repos())
         try:
             topology_repos.append(_layout.resolve_cwd_repo()[2])
-        except _layout.NotGitRepositoryError:
+        except (_layout.NotGitRepositoryError, _layout.GitProbeError):
             pass
     return _identity.resolve_machine(
         getattr(args, "machine", None),
@@ -176,6 +178,45 @@ def cmd_install(args: argparse.Namespace) -> int:
     return 0 if all(result.ok or result.status == "skipped" for result in results) else 2
 
 
+def cmd_inventory(args: argparse.Namespace) -> int:
+    """Inspect legacy update paths independently of requirement-package readiness."""
+    ownership = read_update_ownership()
+    external_handoff = args.external_handoff
+    artifacts = (
+        inventory_legacy_updates(external_handoff=True) if external_handoff
+        else inventory_legacy_updates()
+    )
+    ok = ownership.state != "refused" and all(
+        item.inspection_complete and item.present is not None and item.in_flight is not None
+        for item in artifacts
+    )
+    payload = {
+        "schema": "copilot-extensions.legacy-update-inventory",
+        "version": 1,
+        "automatic_update_capabilities": [
+            "self-sweep-automatic-ownership/v1",
+            "runtime-repair-automatic-ownership/v1",
+            "fleet-registration-automatic-ownership/v1",
+        ],
+        "ok": ok,
+        "ownership": {
+            "state": ownership.state, "detail": ownership.detail, "path": str(ownership.path),
+        },
+        "legacy_artifacts": [item.to_dict() for item in artifacts],
+        "adoption_ready": ok and not any(item.blocks_adoption for item in artifacts),
+    }
+    if external_handoff:
+        payload["purpose"] = "external-handoff"
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(ownership.detail)
+        for item in artifacts:
+            print(f"{item.identity}: {item.detail}")
+        print(f"adoption-ready={'yes' if payload['adoption_ready'] else 'no'}")
+    return 0 if ok else 2
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     resolved_state = _resolve_fleet_update_resources(args)
     if resolved_state is None:
@@ -259,6 +300,14 @@ def register_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     fleet_update_run.add_argument("--machine", help="override the target machine name")
     fleet_update_run.add_argument("--json", action="store_true", help="emit JSON")
     fleet_update_run.set_defaults(func=cmd_run)
+    inventory = fleet_update_sub.add_parser(
+        "inventory",
+        help="Observe legacy update triggers and in-flight evidence without package validation.",
+    )
+    inventory.add_argument("--json", action="store_true", help="emit JSON")
+    inventory.add_argument("--external-handoff", action="store_true",
+                           help="verify an idle guarded self-sweep for external ownership")
+    inventory.set_defaults(func=cmd_inventory)
     for subcommand, func, help_text in (
         ("install", cmd_install, "Register opted-in fleet-update Scheduled Tasks."),
         ("status", cmd_status, "Inspect fleet-update opt-in and Scheduled Task state."),

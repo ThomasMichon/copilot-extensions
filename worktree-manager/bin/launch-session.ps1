@@ -20,6 +20,91 @@ $script:LaunchProject = $null
 $ErrorActionPreference = 'Stop'
 
 # ---------------------------------------------------------------------------
+# Terminal-agnostic remote SSH attachment wrapper (zero Python held open).
+# Registers a live attachment lease in local status-monitor before running ssh,
+# and releases it unconditionally in finally so exit/detach leaves no ghost tab.
+# ---------------------------------------------------------------------------
+$script:RemoteAttachExitCode = 0
+
+function Invoke-RemoteAttachWithLease {
+    param(
+        [string]$WorktreeId = '',
+        [string]$OriginEnvId = '',
+        [string]$Machine = '',
+        [string]$EnvLabel = '',
+        [string]$TabTitle = '',
+        [Parameter(Mandatory)][string[]]$CommandArgv
+    )
+    $attId = ''
+    $awBin = $null
+    if (-not [string]::IsNullOrWhiteSpace($WorktreeId)) {
+        $awCmd = Get-Command 'agent-worktrees' -ErrorAction SilentlyContinue
+        if ($awCmd) {
+            $awBin = $awCmd.Source
+            $candidateId = 'att-' + ([guid]::NewGuid().ToString('N').Substring(0, 16))
+            $regArgs = @(
+                'terminal', '--timeout', '1.5', 'attach-register',
+                '--worktree-id', $WorktreeId,
+                '--wrapper-pid', "$PID",
+                '--attachment-id', $candidateId,
+                '--json'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($OriginEnvId)) { $regArgs += @('--origin-env-id', $OriginEnvId) }
+            if (-not [string]::IsNullOrWhiteSpace($Machine)) { $regArgs += @('--machine', $Machine) }
+            if (-not [string]::IsNullOrWhiteSpace($EnvLabel)) { $regArgs += @('--env', $EnvLabel) }
+            if (-not [string]::IsNullOrWhiteSpace($TabTitle)) { $regArgs += @('--tab-title', $TabTitle) }
+            $attId = $candidateId
+            try {
+                & $awBin @regArgs *> $null
+            } catch {}
+        }
+    }
+    $sshExit = 0
+    try {
+        $exe = $CommandArgv[0]
+        $rest = if ($CommandArgv.Length -gt 1) { @($CommandArgv[1..($CommandArgv.Length - 1)]) } else { @() }
+        & $exe @rest
+        $sshExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+    } finally {
+        if ($attId -and $awBin) {
+            try {
+                & $awBin terminal --timeout 1.5 attach-release --attachment-id $attId --json *> $null
+            } catch {}
+        }
+    }
+    $script:RemoteAttachExitCode = $sshExit
+}
+
+if ($CopilotArgs.Length -ge 1 -and $CopilotArgs[0] -ceq '--remote-attach') {
+    $raWt = ''; $raOrigin = ''; $raMachine = ''; $raEnv = ''; $raTitle = ''
+    $raCmd = @()
+    $idx = 1
+    while ($idx -lt $CopilotArgs.Length) {
+        $tok = [string]$CopilotArgs[$idx]
+        if ($tok -ceq '--') {
+            if ($idx + 1 -lt $CopilotArgs.Length) {
+                $raCmd = @($CopilotArgs[($idx + 1)..($CopilotArgs.Length - 1)])
+            }
+            break
+        }
+        switch -CaseSensitive ($tok) {
+            '--worktree-id'   { $idx++; if ($idx -lt $CopilotArgs.Length) { $raWt = [string]$CopilotArgs[$idx] } }
+            '--origin-env-id' { $idx++; if ($idx -lt $CopilotArgs.Length) { $raOrigin = [string]$CopilotArgs[$idx] } }
+            '--machine'       { $idx++; if ($idx -lt $CopilotArgs.Length) { $raMachine = [string]$CopilotArgs[$idx] } }
+            '--env'           { $idx++; if ($idx -lt $CopilotArgs.Length) { $raEnv = [string]$CopilotArgs[$idx] } }
+            '--tab-title'     { $idx++; if ($idx -lt $CopilotArgs.Length) { $raTitle = [string]$CopilotArgs[$idx] } }
+        }
+        $idx++
+    }
+    if ($raCmd.Length -eq 0) {
+        [Console]::Error.WriteLine('error: --remote-attach requires a command after --')
+        exit 2
+    }
+    Invoke-RemoteAttachWithLease -WorktreeId $raWt -OriginEnvId $raOrigin -Machine $raMachine -EnvLabel $raEnv -TabTitle $raTitle -CommandArgv $raCmd
+    exit $script:RemoteAttachExitCode
+}
+
+# ---------------------------------------------------------------------------
 # Setup log — per-launch log file with PID disambiguation
 # ---------------------------------------------------------------------------
 $script:SetupLogDir = Join-Path $env:TEMP 'worktree-setup-logs'
@@ -39,6 +124,91 @@ $script:PendingLaunchEvents = [Collections.Generic.List[string]]::new()
 $script:LaunchId = ([guid]::NewGuid().ToString('N').Substring(0, 12))
 $env:WORKTREE_LAUNCH_ID = $script:LaunchId
 $script:LaunchTimer = [Diagnostics.Stopwatch]::StartNew()
+$script:RetainedTraceEvents = [Collections.Generic.List[hashtable]]::new()
+$script:RetainedTraceSequence = 0L
+$script:RetainedTraceLinks = @{ launch_id = $script:LaunchId }
+$script:RetainedTraceWriter = $null
+$script:RetainedTracePermissions = $null
+$script:RetainedTraceWarned = $false
+$script:RetainedTraceFinished = $false
+
+function Write-RetainedLaunchTrace {
+    param(
+        [string]$Code, [Nullable[long]]$ExitCode = $null,
+        [string]$CorrelationId = $script:LaunchId, [string]$ParentId,
+        [long]$Sequence = -1, [double]$ElapsedMs = $script:LaunchTimer.Elapsed.TotalMilliseconds
+    )
+    $savedResult = $global:LASTEXITCODE
+    try {
+        if ($CorrelationId -ceq $script:LaunchId -and $Code -cin @('launcher-returned', 'launcher-unknown')) {
+            if ($script:RetainedTraceFinished) { return }
+            $script:RetainedTraceFinished = $true
+        }
+        if ($Sequence -lt 0) {
+            $Sequence = $script:RetainedTraceSequence
+            $script:RetainedTraceSequence++
+        }
+        $eventRecord = @{
+            Command = 'worktree-launch'; Source = 'worktree-manager'
+            CorrelationId = $CorrelationId; ParentId = $ParentId; Sequence = $Sequence
+            Code = $Code; ExitCode = $ExitCode; ElapsedMs = $ElapsedMs
+            ObservedAt = [DateTime]::UtcNow
+        }
+        if (-not $script:LaunchAdmitted) {
+            if ($script:RetainedTraceEvents.Count -lt 128) { $script:RetainedTraceEvents.Add($eventRecord) }
+            return
+        }
+        if (-not $script:RetainedTraceWriter) { return }
+        $eventRecord.Links = $script:RetainedTraceLinks
+        $eventRecord.PermissionsPath = $script:RetainedTracePermissions
+        if (-not (& $script:RetainedTraceWriter @eventRecord) -and -not $script:RetainedTraceWarned) {
+            $script:RetainedTraceWarned = $true
+            Write-SetupLog 'Retained command trace unavailable; inspect command-error discovery' 'WARN'
+        }
+    } catch {
+        if ($script:LaunchAdmitted -and -not $script:RetainedTraceWarned) {
+            $script:RetainedTraceWarned = $true
+            Write-SetupLog 'Retained command trace unavailable; inspect command-error discovery' 'WARN'
+        }
+    } finally { $global:LASTEXITCODE = $savedResult }
+}
+
+function Initialize-RetainedLaunchTrace {
+    param([object]$Support)
+    $savedResult = $global:LASTEXITCODE
+    try {
+        if (-not $script:LaunchAdmitted) { return }
+        if (-not $Support -or $Support.version -ne 1 -or $Support.available -ne $true) {
+            throw 'Selected runtime does not expose native support.'
+        }
+        foreach ($path in @($Support.powershell, $Support.permissions)) {
+            if (-not [IO.Path]::IsPathRooted($path) -or -not [IO.File]::Exists($path)) {
+                throw 'Selected native support unavailable.'
+            }
+        }
+        . ([string]$Support.powershell)
+        Set-Item Function:script:Write-CECommandEvidenceRecord `
+            -Value (Get-Command Write-CECommandEvidenceRecord -CommandType Function -ErrorAction Stop).ScriptBlock
+        $writer = Get-Command Write-CommandTraceEvidence -CommandType Function -ErrorAction Stop
+        foreach ($parameter in @('ParentId', 'Links', 'Sequence', 'ObservedAt', 'PermissionsPath')) {
+            if (-not $writer.Parameters.ContainsKey($parameter)) { throw 'Unsupported native evidence provider.' }
+        }
+        $script:RetainedTraceWriter = $writer
+        $script:RetainedTracePermissions = [string]$Support.permissions
+        foreach ($eventRecord in $script:RetainedTraceEvents) {
+            $eventRecord.Links = $script:RetainedTraceLinks
+            $eventRecord.PermissionsPath = $script:RetainedTracePermissions
+            if (-not (& $writer @eventRecord)) { throw 'Native evidence unavailable.' }
+        }
+    } catch {
+        $script:RetainedTraceWriter = $null
+        $script:RetainedTraceWarned = $true
+        Write-SetupLog 'Retained command trace unavailable from selected runtime; inspect command-error discovery' 'WARN'
+    } finally {
+        $script:RetainedTraceEvents.Clear()
+        $global:LASTEXITCODE = $savedResult
+    }
+}
 
 function Format-SetupLine {
     param(
@@ -153,6 +323,7 @@ function Write-PlanDiagnostics {
 }
 
 function Initialize-LaunchDiagnostics {
+    param([object]$TraceSupport)
     if ($script:LaunchAdmitted) { return }
     $script:LaunchAdmitted = $true
     $env:WORKTREE_SETUP_LOG = $script:SetupLog
@@ -175,17 +346,27 @@ function Initialize-LaunchDiagnostics {
     $script:PendingSetupLogs.Clear()
     foreach ($eventName in $script:PendingLaunchEvents) { Write-LaunchTrace $eventName }
     $script:PendingLaunchEvents.Clear()
+    Initialize-RetainedLaunchTrace $TraceSupport
+    Write-RetainedLaunchTrace 'target-admitted'
 }
 
+$script:AdmittedLaunchTargets = @{}
 function Assert-LaunchTarget {
     param([string]$Path, [string]$Operation = 'launch')
     if (-not $Path -or -not [IO.Path]::IsPathRooted($Path)) {
         [Console]::Error.WriteLine('ERROR: Launch admission requires an absolute execution workspace.')
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
+    }
+    $targetKey = "$Operation|$Path"
+    if ($script:AdmittedLaunchTargets.ContainsKey($targetKey)) {
+        $script:LaunchPolicyPath = $Path
+        return
     }
     $answer = @(& $VenvPython -m agent_worktrees agent-policy check --path $Path --operation $Operation --json)
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine(($answer -join "`n"))
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
     ($answer -join "`n") | & $VenvPython -c @'
@@ -202,8 +383,10 @@ except ValueError as exc:
 '@ $Path
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine('ERROR: Repository hosting owner returned unusable admission.')
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
+    $script:AdmittedLaunchTargets[$targetKey] = $true
     $script:LaunchPolicyPath = $Path
 }
 
@@ -235,6 +418,7 @@ function Assert-RefreshTarget {
 # ---------------------------------------------------------------------------
 $script:LaunchWorktreeId = $null
 trap {
+    Write-RetainedLaunchTrace 'launcher-unknown' -ExitCode 70
     $errorMessage = $_.Exception.Message
     $errorLine = if ($_.InvocationInfo) {
         " at $($_.InvocationInfo.ScriptName):$($_.InvocationInfo.ScriptLineNumber)"
@@ -320,6 +504,7 @@ while ($index -lt $CopilotArgs.Count) {
 $CopilotArgs = $FilteredArgs
 Write-SetupLog 'launch-session.ps1 starting'
 Write-LaunchTrace 'launcher_start'
+Write-RetainedLaunchTrace 'launcher-start'
 if ($CopilotPassthrough.Count -gt 0) {
     Write-SetupLog "Copilot passthrough: $($CopilotPassthrough.Count) argument(s)"
 }
@@ -358,7 +543,8 @@ function Invoke-RecoveryLaunch {
         $candidates += $env:AGENT_WORKTREES_LAUNCH_RECOVERY_ANCHOR
     }
     if ($script:LaunchProject -and -not $env:COPILOT_EXTENSIONS_CONTEXT) {
-        $cfgPath = Join-Path $env:USERPROFILE ".$($script:LaunchProject)\config.yaml"
+        $cfgHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }
+        $cfgPath = Join-Path $cfgHome ".$($script:LaunchProject)\config.yaml"
         if (Test-Path $cfgPath) {
             $anchorLine = Select-String -Path $cfgPath -Pattern '^\s+anchor:\s+(.+)$' | Select-Object -First 1
             if ($anchorLine) {
@@ -403,6 +589,31 @@ function Invoke-RecoveryLaunch {
 # point (a junction is blocked under RedirectionGuard / WinError 448, dotfiles
 # #637, and prone to drift; a marker file never is). Fallback: the newest
 # installed slot only -- the `.venv` link is retired (#1106).
+function Read-FootprintSelectorStrict {
+    param([string]$Path)
+    if (-not [IO.File]::Exists($Path)) { return 'legacy' }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 64) { return '' }
+        $raw = [IO.File]::ReadAllText($Path)
+    } catch { return '' }
+    foreach ($word in @('new', 'legacy')) {
+        if ($raw -ceq $word -or $raw -ceq "$word`n" -or $raw -ceq "$word`r`n") { return $word }
+    }
+    return ''
+}
+
+$_awIsNonWin = ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows)
+$script:AgentHome = if ($env:AGENT_HOME -and (
+    ($_awIsNonWin -and $env:AGENT_HOME.StartsWith('/')) -or
+    (-not $_awIsNonWin -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))')
+)) {
+    $env:AGENT_HOME
+} elseif ($env:USERPROFILE) {
+    $env:USERPROFILE
+} else {
+    $env:HOME
+}
 if ($env:COPILOT_EXTENSIONS_CONTEXT) {
     $RuntimeDir = $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
     try {
@@ -426,22 +637,225 @@ if ($env:COPILOT_EXTENSIONS_CONTEXT) {
     # already honors (see below); defaulting here too keeps this pre-check
     # (which locates resolve-runtime.ps1 itself) consistent with it, rather
     # than hardcoding the legacy path regardless of an active override.
-    $RuntimeDir = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Join-Path $env:USERPROFILE '.agent-worktrees' }
+    $RuntimeDir = if ($env:AGENT_RT_ROOT) {
+        $env:AGENT_RT_ROOT
+    } else {
+        $_fpSel = Join-Path (Join-Path $script:AgentHome '.copilot-extensions') 'install-footprint'
+        if ((Read-FootprintSelectorStrict $_fpSel) -ceq 'new') {
+            Join-Path $script:AgentHome '.copilot-extensions\apps\agent-worktrees'
+        } else {
+            Join-Path $script:AgentHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+        }
+    }
 }
-$AwPy = $null
+function Read-RuntimeSelector {
+    param([string]$SelectorPath)
+    if (-not [IO.File]::Exists($SelectorPath)) { return '' }
+    $stream = $null
+    $reader = $null
+    try {
+        $share = [IO.FileShare]([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        $stream = [IO.File]::Open($SelectorPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+        return $reader.ReadToEnd().Trim()
+    } catch {
+        return ''
+    } finally {
+        if ($reader) { $reader.Dispose() } elseif ($stream) { $stream.Dispose() }
+    }
+}
+
+function Test-SameRuntimePath {
+    param([string]$Left, [string]$Right)
+    try {
+        $a = [IO.Path]::GetFullPath($Left).TrimEnd('\', '/')
+        $b = [IO.Path]::GetFullPath($Right).TrimEnd('\', '/')
+    } catch { return $false }
+    $mode = [StringComparison]::OrdinalIgnoreCase
+    if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $mode = [StringComparison]::Ordinal }
+    return [string]::Equals($a, $b, $mode)
+}
+
+function Get-ActiveMigrationFenceId {
+    param([string]$Path)
+    $parts = $null
+    for ($i = 0; $i -lt 50 -and $null -eq $parts; $i++) {
+        try {
+            $attrs = [IO.File]::GetAttributes($Path)
+            if (($attrs -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -or
+                [IO.FileInfo]::new($Path).Length -gt 4096) { return '?' }
+            $stream = [IO.File]::OpenRead($Path)
+            try { $bytes = [IO.BinaryReader]::new($stream).ReadBytes(4097) } finally { $stream.Dispose() }
+            if ($bytes.Length -gt 4096) { return '?' }
+            foreach ($byte in $bytes) {
+                if ($byte -notin @(9, 10, 13) -and ($byte -lt 32 -or $byte -gt 126)) { return '?' }
+            }
+            $parts = [Text.Encoding]::ASCII.GetString($bytes).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            return ''
+        } catch {
+            Start-Sleep -Milliseconds 10
+        }
+    }
+    $fencePid = 0
+    $fenceExpiry = 0L
+    if ($null -eq $parts -or $parts.Count -ne 3 -or
+        $parts[0] -cnotmatch '^[0-9]+$' -or -not [int]::TryParse($parts[0], [ref]$fencePid) -or $fencePid -le 0 -or
+        $parts[1] -cnotmatch '^[0-9]+$' -or -not [long]::TryParse($parts[1], [ref]$fenceExpiry)) { return '?' }
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $fenceExpiry) { return '' }
+    if ($env:COPILOT_FOOTPRINT_FENCE_OWNER -ceq $parts[2]) { return '' }
+    if (-not (Get-Process -Id $fencePid -ErrorAction SilentlyContinue)) { return '' }
+    return $parts[2]
+}
+
+function Resolve-FallbackRuntimeRoot {
+    param([string]$RootDir)
+    $profileHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+    if ($env:AGENT_RT_FOLLOW -eq '0' -or -not $profileHome) { return $RootDir }
+    $suite = Join-Path $profileHome '.copilot-extensions'
+    $followDir = Join-Path $suite 'footprint-migration'
+    $legacyRoot = Join-Path $profileHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+    $appRoot = [IO.Path]::Combine($suite, 'apps', 'agent-worktrees')
+    $isLegacy = Test-SameRuntimePath $RootDir $legacyRoot
+    $isApp = (-not $isLegacy) -and (Test-SameRuntimePath $RootDir $appRoot)
+    if (-not ($isLegacy -or $isApp) -or -not [IO.Directory]::Exists($followDir)) {
+        return $RootDir
+    }
+    $fencePath = Join-Path $followDir 'fence'
+    $fenceId = Get-ActiveMigrationFenceId $fencePath
+    if ($fenceId) {
+        $started = '-'
+        try {
+            if ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows) {
+                $started = [string][Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc()
+            }
+        } catch {}
+        $waiter = Join-Path $followDir "fence-waiters\$PID"
+        try {
+            [IO.Directory]::CreateDirectory((Split-Path -Parent $waiter)) | Out-Null
+            [IO.File]::WriteAllText($waiter, "$fenceId $started`n")
+        } catch {}
+        $fenceWait = 60
+        if ($env:AGENT_RT_FENCE_WAIT -cmatch '^\d{1,2}$' -and [int]$env:AGENT_RT_FENCE_WAIT -lt 60) {
+            $fenceWait = [int]$env:AGENT_RT_FENCE_WAIT
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds($fenceWait)
+        try {
+            while ($fenceId -and [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 250
+                $fenceId = Get-ActiveMigrationFenceId $fencePath
+            }
+        } finally {
+            try { [IO.File]::Delete($waiter) } catch {}
+        }
+        if ($fenceId) {
+            if ($fenceId -ceq '?') {
+                [Console]::Error.WriteLine("footprint migration write fence is unreadable or invalid; inspect with 'worktree-manager footprint migrate --status'")
+            } else {
+                [Console]::Error.WriteLine("footprint migration $fenceId is copying state; retry shortly")
+            }
+            return $null
+        }
+    }
+    $selected = Read-FootprintSelectorStrict (Join-Path $suite 'install-footprint')
+    $reconciliationHeld = $true
+    try {
+        $null = [IO.File]::GetAttributes((Join-Path $followDir 'reconciliation-hold'))
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        $reconciliationHeld = $false
+    } catch {}
+    if ($reconciliationHeld) {
+        [Console]::Error.WriteLine("footprint migration reconciliation holds writers until the pending exchange is settled")
+        return $null
+    }
+    $recoveryPath = Join-Path $followDir 'recovery'
+    if (-not $selected -and [IO.File]::Exists($recoveryPath)) {
+        $recoveryId = '?'
+        try { $recoveryId = ([IO.File]::ReadAllText($recoveryPath)).Trim() } catch {}
+        if (-not $recoveryId) { $recoveryId = '?' }
+        [Console]::Error.WriteLine("footprint migration $recoveryId left the install-footprint selector unreadable; repair it before retrying")
+        return $null
+    }
+    if ($selected) {
+        try {
+            $record = [IO.File]::ReadAllText((Join-Path $followDir 'selected.json')) | ConvertFrom-Json -ErrorAction Stop
+            if ($record -is [pscustomobject] -and [string]$record.schema -ceq 'copilot-extensions.footprint-follow') {
+                if ($selected -ceq 'new' -and $isLegacy) { return $appRoot }
+                if ($selected -ceq 'legacy' -and $isApp) { return $legacyRoot }
+            }
+        } catch {}
+    }
+    return $RootDir
+}
+
+function Test-RuntimeSlotComplete {
+    param([string]$SlotDir, [string]$Version)
+    if (-not $Version -or $Version -cnotmatch '^[0-9][0-9A-Za-z._+-]*$') { return $false }
+    $slotItem = Get-Item -LiteralPath $SlotDir -Force -ErrorAction SilentlyContinue
+    if (-not $slotItem -or -not $slotItem.PSIsContainer -or ($slotItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        return $false
+    }
+    $nested = Get-Item -LiteralPath (Join-Path $SlotDir '.venv') -Force -ErrorAction SilentlyContinue
+    if ($nested -and ($nested.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        return $false
+    }
+    try {
+        $raw = [IO.File]::ReadAllText((Join-Path $SlotDir '.install-complete.json'))
+        if ($raw -cnotmatch '^\{"version": "[^"\\]+", "completed_at": "[^"\\]+", "pid": (0|[1-9][0-9]*)(, "payload_hash": "[^"\\]+")?\}$') {
+            return $false
+        }
+        $marker = $raw | ConvertFrom-Json -ErrorAction Stop
+        return ($marker -is [pscustomobject]) -and ([string]$marker.version -ceq $Version)
+    } catch {
+        return $false
+    }
+}
+
+function Resolve-SlotPython {
+    param([string]$RootDir = $RuntimeDir)
+    $effectiveRoot = Resolve-FallbackRuntimeRoot $RootDir
+    if (-not $effectiveRoot) { return $null }
+    foreach ($selectorName in @('current-version', 'last-known-good')) {
+        $ver = Read-RuntimeSelector (Join-Path $effectiveRoot $selectorName)
+        if (-not $ver) { continue }
+        $slot = Join-Path (Join-Path $effectiveRoot 'versions') $ver
+        if (-not (Test-RuntimeSlotComplete $slot $ver)) { continue }
+        foreach ($envDir in @((Join-Path $slot '.venv'), $slot)) {
+            foreach ($sub in @('Scripts\python.exe', 'bin\python')) {
+                $candidate = Join-Path $envDir $sub
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
+        }
+    }
+    return $null
+}
+
 $runtimeResolver = Join-Path $RuntimeDir 'bin\resolve-runtime.ps1'
-if (Test-Path -LiteralPath $runtimeResolver -PathType Leaf) {
-    . $runtimeResolver
-}
 
 function Resolve-RuntimePython {
     $AwPy = $null
-    if (-not (Test-Path -LiteralPath $runtimeResolver -PathType Leaf)) {
+    $AgentRtPy = $null
+    $AwFenced = $null
+    if (Test-Path -LiteralPath $runtimeResolver -PathType Leaf) {
+        $priorRtRoot = $env:AGENT_RT_ROOT
+        $env:AGENT_RT_ROOT = $RuntimeDir
+        try {
+            . $runtimeResolver
+        } finally {
+            if ($null -eq $priorRtRoot) {
+                Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue
+            } else {
+                $env:AGENT_RT_ROOT = $priorRtRoot
+            }
+        }
+        if ($AwPy) { return $AwPy }
+        if ($AgentRtPy) { return $AgentRtPy }
         return $null
     }
-    . $runtimeResolver
-    return $AwPy
+    return (Resolve-SlotPython $RuntimeDir)
 }
+
+$AwPy = Resolve-RuntimePython
 
 function Invoke-RuntimePreflight {
     # Runs a best-effort `agent_worktrees` preflight subcommand (knowledge
@@ -535,6 +949,12 @@ function Write-ActivityLog {
         [string]$WorktreeId,
         [string[]]$Fields
     )
+    $traceCode = switch -CaseSensitive ($EventName) {
+        'launcher_started' { 'handoff-ready' }
+        'mux_attached' { 'mux-session-ready' }
+        'mux_detached' { 'mux-detached' }
+    }
+    if ($traceCode) { Write-RetainedLaunchTrace $traceCode }
     if (-not $script:LaunchAdmitted -or [string]::IsNullOrWhiteSpace($WorktreeId)) { return }
     # Re-resolve before use: this can fire long after the interactive Copilot
     # session ends (post psmux-attach), and the runtime may have been
@@ -663,6 +1083,9 @@ function Invoke-SetupCommand {
     $actionTimer = [Diagnostics.Stopwatch]::StartNew()
     $actionExitCode = $null
     $actionSpawnError = $null
+    $setupTraceId = [Guid]::NewGuid().ToString('N')
+    Write-RetainedLaunchTrace 'setup-start' -CorrelationId $setupTraceId `
+        -ParentId $script:LaunchId -Sequence 0 -ElapsedMs 0
     Write-SetupStatus "$Label starting" -Seconds 0 -Scope $Scope -State starting
     $actionErrorPreference = $ErrorActionPreference
     $actionNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
@@ -685,6 +1108,8 @@ function Invoke-SetupCommand {
     }
     $duration = $actionTimer.Elapsed.TotalSeconds
     if ($actionSpawnError) {
+        Write-RetainedLaunchTrace 'setup-spawn-failed' -ExitCode 1 -CorrelationId $setupTraceId `
+            -ParentId $script:LaunchId -Sequence 1 -ElapsedMs $actionTimer.Elapsed.TotalMilliseconds
         Write-SetupStatus "$Label spawn failed; continuing" 'WARN' -Seconds $duration -Scope $Scope -State failed -Completed
         Write-SetupLog "$Label error: $actionSpawnError" 'WARN'
         return 1
@@ -693,6 +1118,8 @@ function Invoke-SetupCommand {
     } else {
         Write-SetupStatus "$Label done (exit 0)" -Seconds $duration -Scope $Scope -State done -Completed
     }
+    Write-RetainedLaunchTrace 'setup-returned' -ExitCode $actionExitCode -CorrelationId $setupTraceId `
+        -ParentId $script:LaunchId -Sequence 1 -ElapsedMs $actionTimer.Elapsed.TotalMilliseconds
     return $actionExitCode
 }
 
@@ -772,6 +1199,7 @@ if ($script:LaunchProject) {
 $resolveArgs += @('resolve') + $CopilotArgs
 Write-SetupLog "Calling agent_worktrees resolve"
 Write-LaunchTrace 'resolve_start'
+Write-RetainedLaunchTrace 'resolve-start'
 
 $savedStartupFinalize = $env:AGENT_WORKTREES_FINALIZE_STARTUP_MANIFEST
 try {
@@ -795,6 +1223,7 @@ if (-not $jsonOutput) {
 # ── Parse the JSON plan ──────────────────────────────────────────────────
 
 $plan = ($jsonOutput -join "`n") | ConvertFrom-Json -ErrorAction Stop
+Write-RetainedLaunchTrace 'resolve-returned'
 
 # Non-interactive resolves (`resolve --json --worktree-id` / `--json --new`,
 # used by agent-bridge ACP launches) emit the bridge's nested plan shape:
@@ -840,7 +1269,16 @@ if ($plan.action -eq 'exec') {
     if ($plan.project) { $script:LaunchProject = [string]$plan.project }
     $policyPath = if ($plan.status_path) { [string]$plan.status_path } else { [string]$plan.work_dir }
     Assert-LaunchTarget -Path $policyPath
-    Initialize-LaunchDiagnostics
+    foreach ($pair in @(
+        @('worktree_id', $plan.worktree_id),
+        @('attempt_id', $plan.launch_attempt_id),
+        @('resolution_id', $plan.launch_attempt_receipt.operation_id)
+    )) {
+        if ($pair[1] -and [string]$pair[1] -cmatch '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\z') {
+            $script:RetainedTraceLinks[$pair[0]] = [string]$pair[1]
+        }
+    }
+    Initialize-LaunchDiagnostics -TraceSupport $plan.command_trace_support
 }
 
 # Feed the crash-detector trap a stable, cheap worktree-id reference so it
@@ -861,12 +1299,14 @@ if ($plan.worktree_id) { $script:LaunchWorktreeId = [string]$plan.worktree_id }
 # behavior, never blocks or fails the launch.
 if ($plan.action -eq 'exec' -and $script:LaunchWorktreeId -and $VenvPython -and (Test-Path -LiteralPath $VenvPython)) {
     try {
-        & $VenvPython -m agent_worktrees register-launch `
-            --worktree-id $script:LaunchWorktreeId --pid $PID `
-            --launch-id $script:LaunchId *>$null
-        if ($LASTEXITCODE -ne 0) {
-            Write-SetupLog "register-launch exited $LASTEXITCODE -- continuing unprotected" 'WARN'
-        }
+        # Fire off the critical path so version-cutover registration never delays mux creation.
+        $regArgs = @(
+            '--headless', "`"$VenvPython`"", '-m', 'agent_worktrees', 'register-launch',
+            '--worktree-id', $script:LaunchWorktreeId, '--pid', [string]$PID,
+            '--launch-id', $script:LaunchId
+        )
+        Start-Process -FilePath 'conhost.exe' -ArgumentList $regArgs `
+            -WindowStyle Hidden -ErrorAction Stop | Out-Null
     } catch {
         Write-SetupLog "register-launch failed: $($_.Exception.Message)" 'WARN'
     }
@@ -889,15 +1329,35 @@ if ($plan.action -eq 'none') {
     exit ([int]($plan.exit_code))
 }
 
+# Stamp the console/tab title when running directly in a top-level terminal tab
+# (never inside an existing tmux/psmux pane) so the worktree stays identifiable
+# if Copilot displays a form over the CWD line or the mux status bar is absent.
+$earlySessionOptions = Join-Path $PSScriptRoot 'session-options.ps1'
+if (-not (Get-Command Set-AwConsoleWindowTitle -ErrorAction SilentlyContinue) -and (Test-Path $earlySessionOptions)) {
+    try { . $earlySessionOptions } catch {}
+}
+if (Get-Command Set-AwConsoleWindowTitle -ErrorAction SilentlyContinue) {
+    $null = Set-AwConsoleWindowTitle `
+        -Action ([string]$plan.action) `
+        -TabTitle ([string]$plan.tab_title) `
+        -Project ([string]$script:LaunchProject) `
+        -WorktreeId ([string]$plan.worktree_id)
+}
+
 # ── Remote machine handoff via SSH ───────────────────────────────────────
 if ($plan.action -eq 'remote') {
     $sshAlias = $plan.ssh_alias
     $remoteCmd = $plan.remote_command
     Write-SetupLog "Handing off to remote machine: $($plan.display_name) via $sshAlias"
     Write-Host "Connecting to $($plan.display_name)..." -ForegroundColor Cyan
-    # exec ssh with TTY allocation; the remote binstub takes over
-    & ssh -t $sshAlias $remoteCmd
-    exit $LASTEXITCODE
+    Invoke-RemoteAttachWithLease `
+        -WorktreeId ([string]($plan.worktree_id)) `
+        -OriginEnvId ([string]($plan.origin_env_id)) `
+        -Machine ([string]($plan.target_machine)) `
+        -EnvLabel ([string]($plan.target_env)) `
+        -TabTitle ([string]($plan.tab_title)) `
+        -CommandArgv @('ssh', '-t', $sshAlias, $remoteCmd)
+    exit $script:RemoteAttachExitCode
 }
 
 # ── Picker refresh: apply the staged update, then relaunch (#1430) ───────
@@ -907,7 +1367,7 @@ if ($plan.action -eq 'remote') {
 # picker on the new version.
 if ($plan.action -eq 'refresh') {
     Assert-RefreshTarget
-    Initialize-LaunchDiagnostics
+    Initialize-LaunchDiagnostics -TraceSupport $plan.command_trace_support
     $script:StageJob = Start-UpdateStage
     Write-SetupLog 'Picker refresh -- running full update and relaunching'
     # The explicit "Update available" -> enter gesture runs the SAME
@@ -949,7 +1409,10 @@ if ($plan.action -eq 'refresh') {
     if ($CopilotPassthrough.Count -gt 0) {
         $relaunchArgs += @('--') + $CopilotPassthrough
     }
+    Write-RetainedLaunchTrace 'refresh-start'
     & $VenvPython @relaunchArgs
+    Write-RetainedLaunchTrace 'refresh-returned' -ExitCode $LASTEXITCODE
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $LASTEXITCODE
     exit $LASTEXITCODE
 }
 
@@ -1083,6 +1546,8 @@ function Assert-AwColdResume {
     }
     Write-SetupLog $message 'ERROR'
     [Console]::Error.WriteLine("ERROR: $message")
+    Write-RetainedLaunchTrace 'cold-resume-refused' -ExitCode 3
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
     exit 3
 }
 
@@ -1105,6 +1570,8 @@ if (-not $refreshedVenvPython) {
     )
     Write-SetupLog $runtimeMessage 'ERROR'
     [Console]::Error.WriteLine("ERROR: $runtimeMessage")
+    Write-RetainedLaunchTrace 'runtime-unavailable' -ExitCode 1
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 1
     exit 1
 }
 $VenvPython = $refreshedVenvPython
@@ -1230,6 +1697,8 @@ if (
         [Console]::Error.WriteLine(
             "ERROR: Execution-leg get failed: $backendStatusText"
         )
+        Write-RetainedLaunchTrace 'execution-leg-failed' -ExitCode $backendStatusExit
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $backendStatusExit
         exit $backendStatusExit
     }
     try {
@@ -1240,6 +1709,8 @@ if (
             "Execution-leg get returned invalid JSON: $backendStatusText"
         ) 'ERROR'
         [Console]::Error.WriteLine('ERROR: Execution-leg get returned invalid JSON.')
+        Write-RetainedLaunchTrace 'execution-leg-failed' -ExitCode 3
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
     if (
@@ -1262,6 +1733,8 @@ if (
             )
             Write-SetupLog $message 'ERROR'
             [Console]::Error.WriteLine("ERROR: $message")
+            Write-RetainedLaunchTrace 'execution-leg-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
         $token = & gh auth token --user $authAccount 2>$null
@@ -1269,6 +1742,8 @@ if (
             $message = "Could not mint the AHP client token for account ${authAccount}."
             Write-SetupLog $message 'ERROR'
             [Console]::Error.WriteLine("ERROR: $message")
+            Write-RetainedLaunchTrace 'execution-leg-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
         $features = @(
@@ -1370,6 +1845,16 @@ function Write-AwMuxFailure {
         [int]$ExitCode = 1,
         [string[]]$Fields = @()
     )
+    $traceCode = switch -CaseSensitive ($Reason) {
+        'not_found' { 'mux-not-found' }
+        'launch_probe_failed' { 'mux-probe-failed' }
+        'create_failed' { 'mux-create-failed' }
+        'attach_failed' { 'mux-attach-failed' }
+        'pane_args_handoff_failed' { 'pane-args-failed' }
+        'ahp_token_handoff_failed' { 'pane-token-failed' }
+        default { 'mux-failed' }
+    }
+    Write-RetainedLaunchTrace $traceCode -ExitCode $ExitCode
     Write-ActivityLog -Event 'mux_failed' -WorktreeId $plan.worktree_id -Fields (@(
         'mux=psmux',
         "reason=$Reason",
@@ -1506,6 +1991,7 @@ if (-not $noMux -and -not $psmuxCmd) {
     Write-SetupLog $message 'ERROR'
     Write-AwMuxFailure -Reason 'not_found'
     Write-Error $message -ErrorAction Continue
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 1
     exit 1
 }
 
@@ -1632,6 +2118,7 @@ if (-not $noMux) {
         Write-SetupLog $message 'ERROR'
         Write-AwMuxFailure -Reason 'launch_probe_failed' -ExitCode $probeExit
         Write-Error $message -ErrorAction Continue
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $probeExit
         exit $probeExit
     }
 }
@@ -1909,6 +2396,22 @@ function Enter-AwMuxCreation {
     }
 }
 function Resolve-AwMuxCore {
+    if ($env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY) {
+        $hostModule = 'agent_worktrees.windows_worktree_mux'
+        $hostReply = Invoke-AwMuxCoreProcess -Python $VenvPython -Arguments @(
+            '-I', '-X', 'utf8', '-m', $hostModule, '--describe-contract'
+        )
+        if ($hostReply.code -ne 0) {
+            throw 'Windows SSH cold launch requires a Worktrees runtime with host-side mux creation.'
+        }
+        $hostContract = ConvertFrom-Json -InputObject $hostReply.output -ErrorAction Stop
+        if (
+            $hostContract.contract -ne 'copilot-driver.mux-creation' -or
+            $hostContract.version -ne 1 -or
+            'windows-worktree-mux-create-v1' -notin $hostContract.operations
+        ) { throw 'Windows SSH cold launch requires host-side mux creation.' }
+        return @{ python = $VenvPython; entrypoint = @('-m', $hostModule) }
+    }
     $reply = Invoke-AwMuxCoreProcess -Python $VenvPython -Arguments @(
         '-I', '-X', 'utf8', '-m', 'agent_remote_driver.mux_creation', '--describe-contract'
     )
@@ -1953,9 +2456,8 @@ function Invoke-AwMuxCoreCreation {
         version = 1; binary = $script:AwPsmuxBin
         session = $Session; argv = @($CommandArgs)
     }
-    $reply = Invoke-AwMuxCoreProcess -Python $Core.python -Arguments @(
-        '-I', '-X', 'utf8', [string]$Core.entrypoint, '--create'
-    ) -InputText $request
+    $coreArgs = @('-I', '-X', 'utf8') + @($Core.entrypoint) + @('--create')
+    $reply = Invoke-AwMuxCoreProcess -Python $Core.python -Arguments $coreArgs -InputText $request
     $result = ConvertFrom-Json -InputObject $reply.output -ErrorAction Stop
     if (
         $result.contract -ne 'copilot-driver.mux-creation' -or $result.version -ne 1 -or
@@ -1978,11 +2480,15 @@ function Join-AwExistingPsmuxSession {
     Set-AwPsmuxServerPrioritySafe $sessName
     Invoke-AwMuxCompanionBindSafe $sessName
     Invoke-ManagedMuxRegister $sessName $muxStatusPath
-    if ($nested) { exit 0 }
+    if ($nested) {
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 0
+        exit 0
+    }
     Reset-SshConptyViewport
     Set-PsmuxLastSession $sessName
     $attachExit = 1
     $attachError = ''
+    Write-RetainedLaunchTrace 'mux-attach-start'
     try {
         Invoke-AwPsmuxAttach $sessName
         $attachExit = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
@@ -1991,12 +2497,17 @@ function Join-AwExistingPsmuxSession {
     } catch {
         $attachError = $_.Exception.Message.Split([Environment]::NewLine)[0].Trim()
     }
-    if ($attachExit -eq 0) { exit 0 }
+    Write-RetainedLaunchTrace 'mux-attach-returned' -ExitCode $attachExit
+    if ($attachExit -eq 0) {
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 0
+        exit 0
+    }
     $detail = if ($attachError) { ": $attachError" } else { '' }
     $message = "Failed to attach to existing psmux session '$sessName' (exit code $attachExit)$detail."
     Write-SetupLog $message 'ERROR'
     Write-AwMuxFailure -Reason 'attach_failed' -ExitCode $attachExit
     Write-Error $message -ErrorAction Continue
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $attachExit
     exit $attachExit
 }
 if (-not $noMux) {
@@ -2112,6 +2623,8 @@ if (-not $noMux) {
         } catch {
             Write-SetupLog 'Could not prepare installation-independent pane assets.' 'ERROR'
             Write-Error $_ -ErrorAction Continue
+            Write-RetainedLaunchTrace 'pane-assets-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
     }
@@ -2120,6 +2633,8 @@ if (-not $noMux) {
         -not (Test-Path -LiteralPath $paneLaunch -PathType Leaf)
     ) {
         Write-Error 'File-based pane launcher is missing; update Worktree Manager.' -ErrorAction Continue
+        Write-RetainedLaunchTrace 'pane-assets-failed' -ExitCode 3
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
     $ahpTokenFile = $null
@@ -2128,6 +2643,8 @@ if (-not $noMux) {
             $message = 'AHP psmux launch requires the agent-worktrees pane wrapper.'
             Write-SetupLog $message 'ERROR'
             Write-Error $message -ErrorAction Continue
+            Write-RetainedLaunchTrace 'pane-assets-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
         $ahpTokenFile = Join-Path $env:TEMP (
@@ -2144,6 +2661,8 @@ if (-not $noMux) {
             Write-SetupLog 'Could not create the protected AHP token handoff.' 'ERROR'
             Write-Error 'Could not create the protected AHP token handoff.' `
                 -ErrorAction Continue
+            Write-RetainedLaunchTrace 'pane-token-prepare-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
     }
@@ -2199,6 +2718,7 @@ if (-not $noMux) {
             $paneArgsFile = $null
             $paneReceiptFile = $null
             $startupArgsFile = $null
+            Write-RetainedLaunchTrace 'mux-create-start'
             try {
                 if (Test-Path -LiteralPath $paneWrapper) {
                     # Each retry owns a fresh handoff; the pane consumes it once.
@@ -2313,6 +2833,11 @@ if (-not $noMux) {
                 $newSessionError = $_.Exception.Message.Split([Environment]::NewLine)[0].Trim()
             }
             $creationUncertain = $newSessionExit -ne 0 -and $muxPublished
+            if ($creationUncertain) {
+                Write-RetainedLaunchTrace 'mux-create-unconfirmed' -ExitCode $newSessionExit
+            } else {
+                Write-RetainedLaunchTrace 'mux-create-returned' -ExitCode $newSessionExit
+            }
             if ($newSessionExit -eq 0) { break }
             if ($creationUncertain) { break }
 
@@ -2383,6 +2908,11 @@ if (-not $noMux) {
             "recoverable=$((-not $creationUncertain).ToString().ToLowerInvariant())"
         )
         Write-Error $message -ErrorAction Continue
+        if ($creationUncertain) {
+            Write-RetainedLaunchTrace 'launcher-unknown' -ExitCode $newSessionExit
+        } else {
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $newSessionExit
+        }
         exit $newSessionExit
     } else {
         if ($paneArgsFile) {
@@ -2420,8 +2950,10 @@ if (-not $noMux) {
                     }
                 }
                 Write-Error $message -ErrorAction Continue
+                Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
                 exit 3
             }
+            Write-RetainedLaunchTrace 'pane-args-consumed'
             Remove-AwPaneArgsFile $paneReceiptFile
         }
         if ($ahpTokenFile) {
@@ -2441,6 +2973,7 @@ if (-not $noMux) {
                 Write-Error (
                     'AHP client did not consume its protected token handoff.'
                 ) -ErrorAction Continue
+                Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
                 exit 3
             }
         }
@@ -2466,12 +2999,14 @@ if (-not $noMux) {
         }
         if ($nested) {
             Write-Host "Session created: $sessName (open a new terminal to join)"
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 0
             exit 0
         }
         Reset-SshConptyViewport
         Set-PsmuxLastSession $sessName
         $attachExit = 1
         $attachError = ''
+        Write-RetainedLaunchTrace 'mux-attach-start'
         try {
             Invoke-AwPsmuxAttach $sessName
             $attachExit = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
@@ -2484,12 +3019,14 @@ if (-not $noMux) {
         } catch {
             $attachError = $_.Exception.Message.Split([Environment]::NewLine)[0].Trim()
         }
+        Write-RetainedLaunchTrace 'mux-attach-returned' -ExitCode $attachExit
         if ($attachExit -ne 0) {
             $detail = if ($attachError) { ": $attachError" } else { '' }
             $message = "Failed to attach to new psmux session '$sessName' (exit code $attachExit)$detail."
             Write-SetupLog $message 'ERROR'
             Write-AwMuxFailure -Reason 'attach_failed' -ExitCode $attachExit
             Write-Error $message -ErrorAction Continue
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $attachExit
             exit $attachExit
         }
 
@@ -2528,6 +3065,7 @@ if (-not $noMux) {
             Write-SetupLog "psmux session still alive (detached)"
         }
 
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 0
         exit 0
     }
 }
@@ -2541,6 +3079,7 @@ if (-not $noMux) {
     Write-SetupLog $message 'ERROR'
     Write-AwMuxFailure -Reason 'unexpected_fallthrough'
     Write-Error $message -ErrorAction Continue
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 1
     exit 1
 }
 
@@ -2580,11 +3119,14 @@ try {
         . (Join-Path $PSScriptRoot 'pane-args.ps1')
         $directStartupManifest = $null
         $directCommand = New-AwPaneStartupCommand $cmd ([ref]$directStartupManifest) ([string]$plan.record_path)
+        Write-RetainedLaunchTrace 'direct-start'
         & $directCommand[0] $directCommand[1..($directCommand.Count - 1)]
         $copilotExit = $LASTEXITCODE
+        Write-RetainedLaunchTrace 'direct-returned' -ExitCode $copilotExit
     } catch [System.Management.Automation.PipelineStoppedException] {
         $copilotExit = 130  # 128 + SIGINT(2)
         Write-SetupLog "Session interrupted (Ctrl+C)"
+        Write-RetainedLaunchTrace 'direct-returned' -ExitCode $copilotExit
     }
 } finally {
     if ($directStartupManifest) { Remove-AwPaneArgsFile $directStartupManifest }
@@ -2605,4 +3147,5 @@ try {
     }
 }
 
+Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $copilotExit
 exit $copilotExit

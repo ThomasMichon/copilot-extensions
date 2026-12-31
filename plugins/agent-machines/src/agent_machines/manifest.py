@@ -29,7 +29,7 @@ from typing import Any
 import yaml
 
 from .authority import AUTHORITY_MAX, AUTHORITY_MIN
-from . import package_versions
+from . import package_source, package_versions
 
 #: Current requirement-package schema version. Bumped only by a deliberate,
 #: fixture-guarded migration (see docs/patterns/config-schema-migration.md).
@@ -51,8 +51,10 @@ DISPOSITIONS = (
 PLUGIN_ACTIVATION_GROUP = "copilot.settings.plugin-activation"
 PAYLOAD_COMMAND_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-#: The stack-critical plugins/marketplaces the bootstrap-floor assertion protects
-#: (a package may add to, but never remove from, the union of these).
+#: The stack-critical plugins/marketplaces the bootstrap-floor assertion checks.
+#: Packages may not drop the critical marketplace from a managed union. Turning
+#: a critical plugin off in user-global settings is only advisory, because
+#: repositories enable plugins per project and removal never uninstalls them.
 BOOTSTRAP_CRITICAL_PLUGINS = ("agent-worktrees", "agent-machines")
 BOOTSTRAP_CRITICAL_MARKETPLACES = ("copilot-extensions",)
 
@@ -71,6 +73,7 @@ BOOTSTRAP_CRITICAL_MARKETPLACES = ("copilot-extensions",)
 KNOWN_RESOURCE_TYPES = (
     "package", "file", "registry", "feature", "power-setting", "self-update",
     "fleet-update", "copilot-cli-update", "gh-account", "git-config", "health-job",
+    "windows-task-policy",
 )
 
 #: Minimal required identity fields per resource type (checked at load).
@@ -86,12 +89,13 @@ REQUIRED_FIELDS = {
     "copilot-cli-update": (),
     "gh-account": ("host", "login", "credential_source"),
     "git-config": ("entries",),
+    "windows-task-policy": ("logon_type",),
 }
 
 #: Accepted values for a resource's ``state`` / ``strategy`` selectors.
 RESOURCE_STATES = ("present", "absent")
 RESOURCE_STRATEGIES = ("enforce", "ensure-present", "managed-block")
-SELF_UPDATE_TIERS = ("watchdog", "sweep")
+SELF_UPDATE_TIERS = ("watchdog", "sweep", "ssh")
 FLEET_UPDATE_TIERS = ("sweep",)
 
 #: Registry value types accepted by the ``registry`` resource (friendly names
@@ -197,8 +201,6 @@ class RequirementPackage:
                 return parent.parent.parent
             if parent.name == _legacy:
                 return parent.parent
-            if parent.name == "machine-state" and parent.parent.name == ".github":
-                return parent.parent.parent
         return None
 
     def repo_anchor(self) -> Path | None:
@@ -308,7 +310,7 @@ def _validate_manage(
             and set(keys) == {"enabledPlugins"}
             and isinstance(keys.get("enabledPlugins"), list)
         )
-        if not valid_keys:
+        if not valid_keys or not isinstance(keys, dict):
             raise ManifestError(
                 f"{path}: ensure-absent is supported only at "
                 f"manage.{PLUGIN_ACTIVATION_GROUP} with exactly "
@@ -454,6 +456,7 @@ def load_package(
                 )
         try:
             package_versions.validate(res, schema)
+            package_source.validate(res)
         except ValueError as exc:
             raise ManifestError(f"{path}: {exc}") from exc
         if rtype == "git-config":
@@ -583,12 +586,12 @@ def load_package(
                     )
                 normalized = normalize_power_setting_value(value)
                 setting = canonical_power_token(res["setting"])
-                allowed = POWER_SETTING_ALLOWED_VALUES.get(setting)
-                if allowed is not None and normalized not in allowed:
+                allowed_values = POWER_SETTING_ALLOWED_VALUES.get(setting)
+                if allowed_values is not None and normalized not in allowed_values:
                     raise ManifestError(
                         f"{path}: power-setting {power_source!r} value {value!r} "
                         f"is not supported by setting {res['setting']!r}; "
-                        f"allowed indexes are {sorted(allowed)}"
+                        f"allowed indexes are {sorted(allowed_values)}"
                     )
         if rtype == "self-update":
             tier = res.get("tier")
@@ -620,6 +623,20 @@ def load_package(
                 raise ManifestError(
                     f"{path}: copilot-cli-update 'pinned_version' must be a string "
                     "when declared"
+                )
+        if rtype == "windows-task-policy":
+            logon_type = res.get("logon_type")
+            if not isinstance(logon_type, str) or logon_type.strip().lower() not in (
+                "interactive",
+                "s4u",
+            ):
+                raise ManifestError(
+                    f"{path}: windows-task-policy 'logon_type' must be 'interactive' or 's4u'"
+                )
+            audit_tasks = res.get("audit_tasks")
+            if audit_tasks is not None and type(audit_tasks) is not bool:
+                raise ManifestError(
+                    f"{path}: windows-task-policy 'audit_tasks' must be a boolean when declared"
                 )
         process_guard = res.get("process_guard")
         if process_guard is not None:

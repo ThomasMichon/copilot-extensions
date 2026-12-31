@@ -5,17 +5,19 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from zdd import routing
 
 from . import locks
-from .handoff_prompt_receipt_control import unique_object
+from .json_contract import unique_object
 
 if TYPE_CHECKING:
     from .status_monitor_cutover import ControlClient
+    from .status_monitor_health import HealthSurface
 
 ACTION = "guarded-undrain"
 CAPABILITY = "guarded-undrain/v1"
@@ -26,15 +28,15 @@ class RecoveryUnavailable(ValueError):
     """The retained predecessor cannot be safely resumed by this operation."""
 
 
-def refused(reason: str) -> dict:
+def refused(reason: str) -> dict[str, Any]:
     return {"contractVersion": 1, "status": "refused", "reason": reason}
 
 
-def encode_result(result: dict) -> bytes:
+def encode_result(result: dict[str, Any]) -> bytes:
     return json.dumps({"version": 1, "result": result}, separators=(",", ":")).encode("utf-8") + b"\n"
 
 
-def _frame(raw: bytes) -> dict:
+def _frame(raw: bytes) -> dict[str, Any]:
     if len(raw) >= FRAME_BYTES or not raw.endswith(b"\n"):
         raise RecoveryUnavailable("invalid-frame")
     try:
@@ -46,7 +48,7 @@ def _frame(raw: bytes) -> dict:
     return value
 
 
-def decode_request(raw: bytes) -> dict:
+def decode_request(raw: bytes) -> dict[str, Any]:
     value = _frame(raw)
     if (
         set(value) != {"version", "token", "action", "payload"}
@@ -57,7 +59,7 @@ def decode_request(raw: bytes) -> dict:
     return value
 
 
-def decode_response(raw: bytes) -> dict:
+def decode_response(raw: bytes) -> dict[str, Any]:
     value = _frame(raw)
     if set(value) != {"version", "result"} or not isinstance(value["result"], dict):
         raise RecoveryUnavailable("invalid-response")
@@ -70,7 +72,7 @@ class ReceiverIdentity:
     process_start_time: str
     runtime_generation: str
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "pid": self.pid, "processStartTime": self.process_start_time,
             "runtimeGeneration": self.runtime_generation,
@@ -118,9 +120,9 @@ def same_receiver(route: routing.Endpoint, receiver: ReceiverIdentity) -> bool:
 
 
 def handle(
-    payload: dict, *, directory: Path, generation: str, port: int,
-    reopen, close_on_failure, lock_timeout: float,
-) -> dict:
+    payload: dict[str, Any], *, directory: Path, generation: str, port: int,
+    reopen: Callable[[], Any], close_on_failure: Callable[[], Any], lock_timeout: float,
+) -> dict[str, Any]:
     try:
         if set(payload) != {"contractVersion", "expectedReceiver", "expectedRoute"} or (
             type(payload.get("contractVersion")) is not int or payload["contractVersion"] != 1
@@ -163,12 +165,12 @@ class GuardedPredecessor:
     receiver: ReceiverIdentity
     token: str = field(repr=False)
 
-    def refuse_old(self, _active: dict | None = None) -> str | None:
+    def refuse_old(self, _active: dict[str, Any] | None = None) -> str | None:
         if locks.process_start_time(self.receiver.pid) != self.receiver.process_start_time:
             return "predecessor-identity-changed"
         return None
 
-    def refuse_restoration(self, _active: dict | None = None) -> str | None:
+    def refuse_restoration(self, _active: dict[str, Any] | None = None) -> str | None:
         from zdd import process_exit
 
         try:
@@ -185,7 +187,7 @@ class GuardedPredecessor:
         if base_url != self.route.base_url or self.refuse_old() is not None:
             raise RecoveryUnavailable("predecessor-identity-changed")
 
-    def operation(self, directory: Path, base_url: str) -> dict:
+    def operation(self, directory: Path, base_url: str) -> dict[str, Any]:
         self.require_target(base_url)
         restored = active_endpoint(directory)
         if (
@@ -199,7 +201,7 @@ class GuardedPredecessor:
             "expectedRoute": restored.to_dict(),
         }
 
-    def undrain(self, client: ControlClient) -> dict:
+    def undrain(self, client: ControlClient) -> dict[str, Any]:
         if client.config_dir is None:
             raise RecoveryUnavailable("missing-route-context")
         payload = self.operation(client.config_dir, client.base_url)
@@ -216,7 +218,9 @@ class GuardedPredecessor:
             raise RecoveryUnavailable("undrain-unconfirmed")
         return {**result, "draining": False}
 
-    def predecessor_healthy(self, host: str, port: int, make_client) -> bool:
+    def predecessor_healthy(
+        self, host: str, port: int, make_client: Callable[[str], Any],
+    ) -> bool:
         if host != self.route.client_host or port != self.route.port or self.refuse_old() is not None:
             return False
         try:
@@ -236,6 +240,12 @@ class GuardedPredecessor:
         )
 
 
+def _route_identity(route: routing.Endpoint) -> tuple[int, str]:
+    if route.pid is None or not isinstance(route.process_start_time, str) or not route.process_start_time:
+        raise RecoveryUnavailable("invalid-route")
+    return route.pid, route.process_start_time
+
+
 def observe(directory: Path, token_path: Path) -> GuardedPredecessor:
     """Retain route custody independently of the outgoing wire contract."""
     try:
@@ -245,19 +255,21 @@ def observe(directory: Path, token_path: Path) -> GuardedPredecessor:
     if not token:
         raise RecoveryUnavailable("existing-token-unavailable")
     route = active_endpoint(directory)
+    pid, start_time = _route_identity(route)
     return GuardedPredecessor(
-        route, ReceiverIdentity(route.pid, route.process_start_time, ""), token,
+        route, ReceiverIdentity(pid, start_time, ""), token,
     )
 
 
 def negotiate(
-    directory: Path, token_path: Path, client_type, *, timeout: float,
+    directory: Path, token_path: Path, client_type: Callable[..., Any], *, timeout: float,
     observed: GuardedPredecessor | None = None,
 ) -> GuardedPredecessor:
     observed = observed or observe(directory, token_path)
     route, token = observed.route, observed.token
-    start = locks.process_start_time(route.pid)
-    if start != route.process_start_time:
+    pid, expected_start = _route_identity(route)
+    start = locks.process_start_time(pid)
+    if start != expected_start:
         raise RecoveryUnavailable("predecessor-identity-changed")
     health = client_type(route.base_url, token=token, config_dir=directory, timeout=timeout).health()
     receiver = ReceiverIdentity.parse({
@@ -270,7 +282,7 @@ def negotiate(
         or CAPABILITY not in health["capabilities"]
         or health.get("status") not in {"ready", "draining", "unavailable"}
         or (isinstance(roster, dict) and roster.get("status") in {"shutdown", "closed"})
-        or locks.process_start_time(route.pid) != start or active_endpoint(directory) != route
+        or locks.process_start_time(pid) != start or active_endpoint(directory) != route
     ):
         raise RecoveryUnavailable("guarded-recovery-unsupported-or-owner-changed")
     return GuardedPredecessor(route, receiver, token)
@@ -278,11 +290,12 @@ def negotiate(
 
 def retire_failed_predecessor(
     directory: Path, predecessor: GuardedPredecessor, successor: routing.Endpoint | None,
-) -> dict:
+) -> dict[str, Any]:
     """Attempt native retirement without making outgoing recovery a startup gate."""
     from zdd import diagnostics
 
     route = predecessor.route
+    pid, expected_start = _route_identity(route)
     with routing.routing_lock(directory, deadline=time.monotonic() + 5.0):
         table = routing.read_table(directory, strict=True) or {}
         expected = successor or route
@@ -290,17 +303,17 @@ def retire_failed_predecessor(
             successor is not None and table.get("previous") != route.to_dict()
         ):
             return {"exit_confirmed": False, "reason": "predecessor-route-changed"}
-        if route.pid == os.getpid() or (successor is not None and route.pid == successor.pid):
+        if pid == os.getpid() or (successor is not None and pid == successor.pid):
             return {"exit_confirmed": False, "reason": "predecessor-is-current-process"}
-        start = locks.process_start_time(route.pid)
-        if not diagnostics._pid_alive(route.pid):
-            outcome = {"exit_confirmed": True, "reason": "predecessor-already-exited"}
-        elif start != route.process_start_time:
+        start = locks.process_start_time(pid)
+        if not diagnostics._pid_alive(pid):
+            outcome: dict[str, Any] = {"exit_confirmed": True, "reason": "predecessor-already-exited"}
+        elif start != expected_start:
             outcome = {"exit_confirmed": False, "reason": "predecessor-identity-changed"}
         else:
             try:
                 outcome = diagnostics.terminate_pid_if_identity(
-                    route.pid, route.process_start_time, exit_timeout=10.0,
+                    pid, expected_start, exit_timeout=10.0,
                 )
                 outcome.setdefault("exit_confirmed", False)
             except (OSError, ValueError) as exc:
@@ -314,14 +327,14 @@ def retire_failed_predecessor(
 
 
 def monitor_health(
-    worktrees_runtime, receipts, repositories_runtime, *, allocations,
-    shutdown: bool, draining: bool, published: bool,
-) -> dict:
+    worktrees_runtime: HealthSurface, repositories_runtime: HealthSurface, *,
+    allocations: HealthSurface, shutdown: bool, draining: bool, published: bool,
+) -> dict[str, Any]:
     """Add the receiver capability to the monitor's canonical domain health."""
     from .status_monitor_health import response
 
     health = response(
-        worktrees=worktrees_runtime, receipts=receipts, repositories=repositories_runtime,
+        worktrees=worktrees_runtime, repositories=repositories_runtime,
         allocations=allocations, shutdown=shutdown, admission_closed=draining, published=published,
     )
     health["capabilities"].append(CAPABILITY)
@@ -344,18 +357,19 @@ def routed_owner_present(directory: Path) -> bool:
         if raw is None:
             continue
         candidate = endpoint(raw)
-        start = locks.process_start_time(candidate.pid)
+        pid, expected_start = _route_identity(candidate)
+        start = locks.process_start_time(pid)
         if start is None:
-            if diagnostics._pid_alive(candidate.pid):
+            if diagnostics._pid_alive(pid):
                 raise RecoveryUnavailable("routed-owner-identity-unavailable")
             continue
-        if start != candidate.process_start_time:
+        if start != expected_start:
             raise RecoveryUnavailable("routed-owner-identity-changed")
         found = True
     return found
 
 
-def serving_ready(health: dict) -> bool:
+def serving_ready(health: dict[str, Any]) -> bool:
     roster, repositories = health.get("worktrees"), health.get("repositories")
     return (
         health.get("status") == "ready" and health.get("published") is True
@@ -365,7 +379,8 @@ def serving_ready(health: dict) -> bool:
 
 
 def successor_healthy(
-    host: str, port: int, make_client, *, expected: routing.Endpoint | None = None,
+    host: str, port: int, make_client: Callable[[str], Any], *,
+    expected: routing.Endpoint | None = None,
 ) -> bool:
     try:
         health = make_client(f"http://{routing.format_authority(host, port)}").health()

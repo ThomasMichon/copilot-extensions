@@ -1,0 +1,6 @@
+---
+description: 'Diagnose suite use without assuming maintenance authority'
+alwaysApply: true
+---
+
+[owner: copilot-extensions-harness] Prefer the owning CLI (`<command> --help`, `<command> <verb> --help`). In `ThomasMichon/copilot-extensions`, see `docs/reference-index.md` and `visions/README.md`. For setup, maintenance, recovery, or specialist runbooks absent from `<available_skills>`, grep `references/runbook-index.md` in `copilot-extensions-harness` (or `plugins/*/runbooks/`). Use `checking-copilot-extensions-release` for versions and `diagnosing-copilot-extensions` for failures. Never patch installed logic; keep diagnosis, canonical local repair, reporting, and source work separate. Freeze suite source during unrelated work (no incidental edits/issues/PRs); follow `CONTRIBUTING.md` for assigned source work.

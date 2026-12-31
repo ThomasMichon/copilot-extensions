@@ -227,14 +227,15 @@ agent-bridge status                 # prints the live loopback URL (dynamic port
 ## 5. Test It
 
 ```bash
-# List available machines
-agent-bridge machines
+# List active conversations across projects (CLI and ACP)
+agent-bridge list --active --all-projects --json
 
-# List available agents
+# List available machines and topology agents
+agent-bridge machines
 agent-bridge agents
 
-# Send a prompt to an agent
-agent-bridge send my-agent "Hello, are you there?"
+# Send a prompt to a topology agent profile (explicit legacy profile selector)
+agent-bridge send my-agent "Hello, are you there?" --legacy-selector
 ```
 
 ## Updating
@@ -252,8 +253,17 @@ install.sh update     # Linux/WSL
 
 The `update` action builds the new versioned slot, verifies imports, updates the
 binstub/service manifest, and if a daemon is already live performs the
-installer-driven graceful cutover (falling back to drain/stop/start only on
-failure).
+installer-driven cutover through the ordinary lifecycle owner, without an
+implicit shell `--force` or strict-predecessor flag. Incoming startup retains
+that owner's recovery path rather than requiring a healthy old daemon.
+A read-only serving probe must then confirm the current ready local runtime,
+including its expected HTTP protocol version (an older predecessor may still
+cut over across protocol skew). Failed or unconfirmed activation returns failure
+without a drain/stop/start fallback, garbage collection or `Update complete`.
+Runtime selection may already have changed; failure does not imply rollback
+of the installed slot. Cold-start and non-cutover classic update paths also
+confirm local serving activation when they start the daemon, skipping the probe
+only when a forwarded route or another daemon took over.
 
 For an explicitly authorized recovery that must not stop active work, use
 `install.sh update --require-graceful-cutover` or

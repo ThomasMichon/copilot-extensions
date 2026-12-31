@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from .loop_commands import _resolve_cli_module
 
 
-def _core():
+def _core() -> Any:
     return _resolve_cli_module()
 
 
-def register_task_lifecycle_commands(sub) -> None:
+def register_task_lifecycle_commands(sub: Any) -> None:
+    import argparse
+    from .cli_help_examples import CLAIM_HELP_EPILOG, COMPLETE_HELP_EPILOG, SUSPEND_HELP_EPILOG
+
     p = sub.add_parser(
-        "claim", help="atomically lease one eligible task (identity auto-resolved from CWD)"
+        "claim",
+        help="atomically lease one eligible task (identity auto-resolved from CWD)",
+        epilog=CLAIM_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
         "task_id",
@@ -79,6 +87,10 @@ def register_task_lifecycle_commands(sub) -> None:
         "--native-restart-policy", action="store_true",
         help="read current task policy without autostart or transport failover; never launch authority",
     )
+    p.add_argument(
+        "--waiter-generation", type=int, default=None,
+        help="read versioned detached waiter-generation claim status without autostart or failover",
+    )
     p.set_defaults(func=_core()._cmd_claim_status)
 
     p = sub.add_parser(
@@ -123,6 +135,8 @@ def register_task_lifecycle_commands(sub) -> None:
     p = sub.add_parser(
         "suspend",
         help="park a started task as dormant while retaining its owner",
+        epilog=SUSPEND_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("task_id")
     p.add_argument(
@@ -152,9 +166,56 @@ def register_task_lifecycle_commands(sub) -> None:
             "has arranged its own, more specific wait"
         ),
     )
+    p.add_argument(
+        "--for-update",
+        action="store_true",
+        help=(
+            "acknowledge an active cooperative refresh request and park on the "
+            "'update' monitor via the capability-gated suspend-for-update route"
+        ),
+    )
+    p.add_argument(
+        "--refresh-id",
+        default=None,
+        help="exact active refresh request ID required by --for-update",
+    )
     p.add_argument("--machine", help="override the resolved machine identity")
     p.add_argument("--worktree", help="override the resolved worktree identity")
     p.set_defaults(func=_core()._cmd_suspend)
+
+    p = sub.add_parser(
+        "refresh",
+        help="request or inspect a Pass-1 cooperative runtime & guidance refresh for a V2 task",
+    )
+    p.add_argument("task_id")
+    p.add_argument(
+        "--reason",
+        default="runtime/guidance refresh",
+        help="reason included in the cooperative refresh nudge and audit trail",
+    )
+    p.add_argument(
+        "--grace-seconds",
+        type=float,
+        default=300.0,
+        help="cooperative acknowledgment grace window (starts after confirmed nudge delivery)",
+    )
+    p.add_argument(
+        "--request-id",
+        default=None,
+        help="explicit idempotency request ID for safe retries",
+    )
+    p.add_argument("--sender", default=None, help="override recorded requester identity")
+    p.add_argument(
+        "--status",
+        action="store_true",
+        help="read current refresh request state instead of creating a new request",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate refresh eligibility and preview the request without mutating state",
+    )
+    p.set_defaults(func=_core()._cmd_refresh)
 
     p = sub.add_parser(
         "resume",
@@ -223,6 +284,8 @@ def register_task_lifecycle_commands(sub) -> None:
     p = sub.add_parser(
         "complete",
         help="mark a started or suspended task completed under its owner",
+        epilog=COMPLETE_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("task_id")
     p.add_argument(

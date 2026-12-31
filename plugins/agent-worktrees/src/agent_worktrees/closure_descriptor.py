@@ -12,9 +12,10 @@ existing ``prune.X`` call site keeps working unchanged.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import git_ops, tracking
+from .downstream_obligations import QUALIFIED_STYLES, DownstreamProjection, managed_pr_landed
 
 if TYPE_CHECKING:
     from .prune import CleanupDisposition
@@ -143,25 +144,33 @@ class ClosureDescriptor:
 
     version: int
     computed_at: str
-    facts: dict
+    facts: dict[str, dict[str, Any]]
     base_state: str
     label: str
     style: str
     compact: str
-    git: dict
-    claims: dict
-    follow_ups: dict
-    blockers: list[dict]
+    git: dict[str, Any]
+    claims: dict[str, Any]
+    follow_ups: dict[str, Any]
+    blockers: list[dict[str, Any]]
     final: bool
     action_disposition: str
     action_bucket: str
-    display: dict | None = None
+    display: dict[str, Any] | None = None
+    downstream_obligations: DownstreamProjection | None = None
 
     @property
     def display_compact(self) -> str:
-        return self.display["compact"] if self.display else self.compact
+        return str(self.presentation["compact"])
 
-    def to_dict(self) -> dict:
+    @property
+    def presentation(self) -> dict[str, Any]:
+        """Return the additive aggregate display, or the legacy display."""
+        display = self.display or {"label": self.label, "style": self.style, "compact": self.compact}
+        aggregate = display.get("aggregate")
+        return aggregate if isinstance(aggregate, dict) else display
+
+    def to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
             "computed_at": self.computed_at,
@@ -183,6 +192,8 @@ class ClosureDescriptor:
                 "label": self.label, "style": self.style,
                 "compact": self.compact, "finalized": False,
             },
+            **({"downstream_obligations": self.downstream_obligations}
+               if self.downstream_obligations is not None else {}),
         }
 
 
@@ -199,7 +210,9 @@ def assemble_closure_descriptor(
     repo_fetch_fresh: bool = False,
     cross_machine_claims: int = 0,
     finalized_checkout_current: bool = False,
+    settled_sessions: int | None = None,
     now: str | None = None,
+    downstream: DownstreamProjection | None = None,
 ) -> ClosureDescriptor:
     """Assemble the canonical closure descriptor from already-computed facts.
 
@@ -277,11 +290,21 @@ def assemble_closure_descriptor(
     `cleanup_disposition` itself, which defers GONE to its caller).
     """
     S = git_ops.WorktreeState
-    upstream_complete = (
-        disposition.bucket == "clean" or info.state == S.COMPLETED
+    own_open_pr = (
+        info.state not in (S.GONE, S.DEHYDRATED, S.UNKNOWN)
+        and not info.branch_drift
+        and any(pr.state in ("open", "active") and pr.number for pr in rec.prs)
+    )
+    # The managed publication branch can land while the local branch has no
+    # unique commits of its own.
+    upstream_complete = info.state == S.COMPLETED or (
+        info.state in (S.UNUSED, S.CONVO) and info.dirty == 0
+        and not info.branch_drift and (
+            disposition.bucket == "clean" or managed_pr_landed(rec, info.state)
+        )
     )
 
-    blockers: list[dict] = []
+    blockers: list[dict[str, Any]] = []
     if rec.status == "finalizing":
         blockers.append({"code": "finalizing", "count": 1})
     bucket_code = _BUCKET_TO_BLOCKER.get(disposition.bucket)
@@ -300,7 +323,7 @@ def assemble_closure_descriptor(
     fresh_and_complete = evidence_mode == "refreshed" and evidence_complete
     upstream_confirmed = fresh_and_complete or repo_fetch_fresh
 
-    facts = {
+    facts: dict[str, dict[str, Any]] = {
         "checkpoint_activity": {
             "confirmed": True,
             "turns_since_checkpoint": turn_count,
@@ -335,16 +358,21 @@ def assemble_closure_descriptor(
         and not blockers
         and disposition.cleanable
         and info.state != S.ACTIVE
+        and not own_open_pr
     )
 
     base_label = _BASE_STATE_LABELS.get(info.state, "UNKNOWN")
-    if info.state == S.COMPLETED:
+    if own_open_pr:
+        label = "PR"
+    elif upstream_complete:
         label = "FINAL" if final else "MERGED"
     else:
         label = base_label
 
     if final:
         style = "final"
+    elif label == "PR":
+        style = "pr"
     elif info.state == S.ACTIVE:
         style = "active"
     elif label == "MERGED":
@@ -376,6 +404,16 @@ def assemble_closure_descriptor(
         compact_parts.append("OC*")
     compact = " ".join(compact_parts)
 
+    aggregate = None
+    if label == "MERGED" and downstream is not None and downstream["label"] is not None:
+        qualified = downstream["label"]
+        uncertainty = " DS?" if downstream["unknown"] and qualified != "MERGED*" else ""
+        aggregate = {
+            "label": qualified,
+            "style": downstream["style"],
+            "compact": qualified + uncertainty + compact[len(label):],
+        }
+
     action_disposition = _BUCKET_TO_ACTION_DISPOSITION.get(
         disposition.bucket, "blocked")
     if action_disposition == "safe" and not (
@@ -390,9 +428,13 @@ def assemble_closure_descriptor(
 
     # Finalize already validated this lifecycle transition. Its durable display
     # survives fetch-free polling; it never authorizes cached removal.
-    settled_sessions = sum(
-        1 for claim in rec.resources
-        if claim.kind == "session" and claim.is_live and claim.is_at_rest
+    effective_settled_sessions = (
+        settled_sessions
+        if settled_sessions is not None
+        else sum(
+            1 for claim in rec.resources
+            if claim.kind == "session" and claim.is_live and claim.is_at_rest
+        )
     )
     finalized_display = (
         rec.status == "finalized"
@@ -400,18 +442,20 @@ def assemble_closure_descriptor(
         and evidence_complete
         and info.state in (S.COMPLETED, S.ACTIVE)
         and info.dirty == 0
-        and held_claims == settled_sessions
+        and held_claims == effective_settled_sessions
         and open_follow_ups == 0
         and not rec.active_effort
         and not rec.has_live_pr()
         and not rec.pending_handoffs
+        and aggregate is None
     )
     display = {
         "label": "FINAL" if finalized_display else label,
         "style": "final" if finalized_display else style,
         "compact": "FINAL" if finalized_display else compact,
         "finalized": finalized_display,
-        "settled_sessions": settled_sessions if finalized_display else 0,
+        "settled_sessions": effective_settled_sessions if finalized_display else 0,
+        **({"aggregate": aggregate} if aggregate is not None else {}),
     }
 
     return ClosureDescriptor(
@@ -436,10 +480,11 @@ def assemble_closure_descriptor(
         action_disposition=action_disposition,
         action_bucket=disposition.bucket,
         display=display,
+        downstream_obligations=downstream,
     )
 
 
-def interpret_descriptor_payload(payload: dict | None) -> dict:
+def interpret_descriptor_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
     """Mixed-version fleet safety (Phase 5): interpret a raw closure-descriptor
     payload from a remote/cached source without trusting fields it may not
     understand. An absent/malformed/version-mismatched payload is NEVER
@@ -474,13 +519,14 @@ def interpret_descriptor_payload(payload: dict | None) -> dict:
     follow_ups = payload.get("follow_ups")
     # A missing/wrong-shaped required nested field is a malformed/truncated
     # payload -- a genuine descriptor always emits all four sections.
-    for field_name, field_value in (
-        ("closure", closure), ("action", action),
-        ("claims", claims), ("follow_ups", follow_ups),
-    ):
-        if not isinstance(field_value, dict):
-            return _unsupported_descriptor(
-                f"unsupported-descriptor:{field_name}-missing-or-not-a-mapping")
+    if not isinstance(closure, dict):
+        return _unsupported_descriptor("unsupported-descriptor:closure-missing-or-not-a-mapping")
+    if not isinstance(action, dict):
+        return _unsupported_descriptor("unsupported-descriptor:action-missing-or-not-a-mapping")
+    if not isinstance(claims, dict):
+        return _unsupported_descriptor("unsupported-descriptor:claims-missing-or-not-a-mapping")
+    if not isinstance(follow_ups, dict):
+        return _unsupported_descriptor("unsupported-descriptor:follow_ups-missing-or-not-a-mapping")
     label = payload.get("label")
     style = payload.get("style")
     final_value = closure.get("final")
@@ -542,6 +588,17 @@ def interpret_descriptor_payload(payload: dict | None) -> dict:
         )):
             return _unsupported_descriptor("unsupported-descriptor:display-mismatch")
         label, style, compact = display["label"], display["style"], display["compact"]
+        aggregate = display.get("aggregate")
+        if label == "MERGED" and isinstance(aggregate, dict):
+            qualified = aggregate.get("label")
+            qualified_compact = aggregate.get("compact")
+            if (
+                isinstance(qualified, str) and qualified in QUALIFIED_STYLES
+                and aggregate.get("style") == QUALIFIED_STYLES[qualified]
+                and isinstance(qualified_compact, str)
+                and qualified_compact.split(" ", 1)[0] == qualified
+            ):
+                label, style, compact = qualified, QUALIFIED_STYLES[qualified], qualified_compact
     return {
         "supported": True,
         "final": final_value,
@@ -556,7 +613,7 @@ def interpret_descriptor_payload(payload: dict | None) -> dict:
     }
 
 
-def _unsupported_descriptor(reason: str) -> dict:
+def _unsupported_descriptor(reason: str) -> dict[str, Any]:
     """The shared degrade-to-neutral result for any ``interpret_descriptor_
     payload`` rejection path -- every field renders as if there were no
     descriptor at all, never partially trusting a malformed payload."""
@@ -568,7 +625,7 @@ def _unsupported_descriptor(reason: str) -> dict:
     }
 
 
-def _non_negative_int(value) -> int | None:
+def _non_negative_int(value: object) -> int | None:
     """Validate a claim/follow-up count from an untrusted descriptor payload
     as a non-negative int, returning ``None`` for anything else (a string, a
     list, ``None``, a bool, or a negative number) rather than silently

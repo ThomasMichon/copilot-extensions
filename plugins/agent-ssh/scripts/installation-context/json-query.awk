@@ -1,6 +1,7 @@
 # Minimal JSON scalar/query reader for the installation-context bootstrap.
 #
-# Query paths are separated by ASCII FS (034). Modes: get, hex, type, len, keys, directory.
+# Query paths use ASCII FS (034).
+# Modes: get, string, deployment-string, hex, type, len, keys, directory.
 
 function fail(message) {
     parse_failed = 1
@@ -39,7 +40,11 @@ function continuation(position_value, value) {
 
 function validate_utf8(index_value, first, second, third, fourth) {
     if (length(document) >= 3 && byte_value(substr(document, 1, 1)) == 239 && byte_value(substr(document, 2, 1)) == 187 && byte_value(substr(document, 3, 1)) == 191) {
-        fail("UTF-8 BOM is not allowed")
+        if (mode == "deployment-string") {
+            document = substr(document, 4)
+        } else {
+            fail("UTF-8 BOM is not allowed")
+        }
     }
     index_value = 1
     while (index_value <= length(document)) {
@@ -76,6 +81,9 @@ function hex_number(text, result, index_value) {
 }
 
 function utf8(codepoint) {
+    if (codepoint == 0) {
+        return nul_marker
+    }
     if (codepoint <= 127) {
         return sprintf("%c", codepoint)
     }
@@ -128,7 +136,7 @@ function parse_string(quote, result, character, escape, hex, codepoint, low_hex,
             result = result "\t"
         } else if (escape == "u") {
             hex = substr(document, position, 4)
-            if (length(hex) != 4 || hex !~ /^[0-9A-Fa-f]{4}$/) {
+            if (length(hex) != 4 || hex ~ /[^0-9A-Fa-f]/) {
                 fail("invalid unicode escape")
             }
             position += 4
@@ -139,7 +147,7 @@ function parse_string(quote, result, character, escape, hex, codepoint, low_hex,
                 }
                 position += 2
                 low_hex = substr(document, position, 4)
-                if (length(low_hex) != 4 || low_hex !~ /^[0-9A-Fa-f]{4}$/) {
+                if (length(low_hex) != 4 || low_hex ~ /[^0-9A-Fa-f]/) {
                     fail("invalid low surrogate")
                 }
                 position += 4
@@ -198,6 +206,9 @@ function parse_object(path, key, child, count_value, key_index, prior_key) {
     while (1) {
         parse_string()
         key = parsed_string
+        if (index(key, nul_marker) != 0) {
+            fail("JSON object keys containing NUL are unsupported")
+        }
         if (index(key, separator) != 0) {
             fail("object key contains the reserved query separator")
         }
@@ -347,6 +358,9 @@ function directory_string(path, fallback, text, index_value, components, count_v
         fail("Source field '" components[count_value] "' must be a string.")
     }
     text = value_scalar[path]
+    if (index(text, nul_marker) != 0) {
+        fail("JSON strings containing NUL are unsupported.")
+    }
     for (index_value = 1; index_value <= length(text); index_value++) {
         if (byte_value(substr(text, index_value, 1)) == 0) {
             fail("JSON strings containing NUL are unsupported.")
@@ -358,6 +372,11 @@ function directory_string(path, fallback, text, index_value, components, count_v
 function hex_text(text, index_value, result) {
     result = ""
     for (index_value = 1; index_value <= length(text); index_value++) {
+        if (substr(text, index_value, length(nul_marker)) == nul_marker) {
+            result = result "00"
+            index_value += length(nul_marker) - 1
+            continue
+        }
         result = result sprintf("%02x", byte_value(substr(text, index_value, 1)))
     }
     return result
@@ -391,6 +410,9 @@ BEGIN {
         byte_values[sprintf("%c", byte_index)] = byte_index
     }
     separator = sprintf("%c", 28)
+    # An unpaired-surrogate UTF-8 sequence cannot occur in admitted JSON.
+    # Keep decoded NUL distinct even when an awk drops sprintf("%c", 0).
+    nul_marker = sprintf("%c%c%c", 237, 160, 128)
     position = 1
 }
 
@@ -418,7 +440,12 @@ END {
         }
         exit 3
     }
-    if (mode == "type") {
+    if (mode == "string" || mode == "deployment-string") {
+        if (value_type[query_path] != "string") {
+            fail("expected string")
+        }
+        printf "%s", directory_string(query_path, "")
+    } else if (mode == "type") {
         print value_type[query_path]
     } else if (mode == "len") {
         if (value_type[query_path] != "array" && value_type[query_path] != "object") {
@@ -437,11 +464,12 @@ END {
             exit 4
         }
         if (mode == "get") {
+            if (index(value_scalar[query_path], nul_marker) != 0) {
+                fail("JSON strings containing NUL are unsupported.")
+            }
             printf "%s", value_scalar[query_path]
         } else {
-            for (index_value = 1; index_value <= length(value_scalar[query_path]); index_value++) {
-                printf "%02x", byte_value(substr(value_scalar[query_path], index_value, 1))
-            }
+            printf "%s", hex_text(value_scalar[query_path])
         }
     } else {
         fail("unknown mode '" mode "'")

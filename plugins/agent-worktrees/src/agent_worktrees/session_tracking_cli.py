@@ -7,32 +7,33 @@ import dataclasses
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg, output, sessions, tracking, worktree_identity, retained_record_writer
 
 
-def _core():
+def _core() -> Any:
     """Lazily resolve ``agent_worktrees.__main__`` -- see ``pr_cli._core``."""
     from . import __main__ as core
 
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: Any) -> Any:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
         return candidate
     return local
 
 
-def add_head_parser(sub) -> None:
+def add_head_parser(sub: Any) -> None:
     sp = sub.add_parser("head-session", help="Show a worktree's asserted head (current) session + state (JSON)")
     sp.add_argument("--worktree", "--worktree-id", dest="worktree_id", required=True,
                     help="Worktree ID (full or 4-char suffix)")
     sp.add_argument("--json", action="store_true", help="Emit JSON (default; accepted for caller compatibility)")
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     """Register parser wiring for cross-project session-tracking commands."""
     from . import terminal_conclusion
 
@@ -181,7 +182,7 @@ def add_parsers(sub) -> None:
     )
     sp.add_argument(
         "--policy",
-        choices=terminal_conclusion.CONCLUSION_POLICIES,
+        choices=getattr(terminal_conclusion, "CONCLUSION_POLICIES"),
         required=True,
         help="Explicit discard policy authorizing generated checkout reconciliation",
     )
@@ -241,17 +242,9 @@ def add_parsers(sub) -> None:
         help="Emit JSON (default; accepted for caller compatibility)",
     )
 
-    # session-transcript -- emit a session's renderable events as JSON
-    sp = sub.add_parser(
-        "session-transcript",
-        help="Emit a Copilot session's renderable transcript events (JSON)",
-    )
-    sp.add_argument("session_id", help="Copilot session ID")
-    sp.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit JSON (default; accepted for caller compatibility)",
-    )
+    from . import session_tail
+
+    session_tail.add_transcript_parser(sub)
 
     # recent-messages -- a worktree's latest session's last N conversation turns
     sp = sub.add_parser(
@@ -289,7 +282,7 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
     worktree's resolved interface and origin. Always emits the versioned JSON
     envelope (machine-facing -- consumed by agent-bridge).
     """
-    from . import profile_assignment
+    from . import bridge_turn_evidence, profile_assignment
 
     wt_id = getattr(args, "worktree_id", None)
     all_projects = bool(getattr(args, "all_projects", False))
@@ -307,10 +300,11 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
         if not records:
             return output._json_error(f"No worktree found: {wt_id}")
 
-    by_session: dict[str, dict] = {}
+    by_session: dict[str, dict[str, Any]] = {}
+    turn_keys: dict[str, bridge_turn_evidence.Identity | None] = {}
     head_session: str | None = None
     head_revision = 0
-    handoffs: list[dict] = []
+    handoffs: list[dict[str, Any]] = []
     controller_revision = 0
     controllers: list[dict[str, object]] = []
     controller_findings: list[dict[str, object]] = []
@@ -327,9 +321,15 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
             if assignment is not None:
                 row["profile_assignment"] = profile_assignment.metadata(assignment)
             existing = by_session.get(session_id)
+            key = bridge_turn_evidence.owner_identity(
+                rec.machine_fields, rec.repo, rec.worktree_id, session_id,
+            )
             if existing is None:
                 by_session[session_id] = row
+                turn_keys[session_id] = key
                 continue
+            if turn_keys[session_id] != key:
+                turn_keys[session_id] = None
             if (
                 existing.get("interface") != row["interface"]
                 or existing.get("origin") != row["origin"]
@@ -362,6 +362,9 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
 
     from .handoff_head_observation import declaration
 
+    bridge_turn_evidence.annotate(
+        [(row, turn_keys[sid]) for sid, row in by_session.items()], preserve_legacy_shape=True,
+    )
     output._json_output(
         {
             "sessions": list(by_session.values()),
@@ -607,7 +610,7 @@ def cmd_worktree_status_bundle(args: argparse.Namespace) -> int:
     # escape the selected project's tracking directory either.
     fallback = worktree_status_daemon.validated_refresh(core._worktree_status_compute)
 
-    def _fallback() -> dict:
+    def _fallback() -> dict[str, Any]:
         return fallback(project, worktree_id)
 
     from . import status_monitor_runtime
@@ -640,7 +643,7 @@ def cmd_worktree_status_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
-def _dispatch_session_lifecycle(verb: str, verb_args: dict):
+def _dispatch_session_lifecycle(verb: str, verb_args: dict[str, Any]) -> Any:
     """Dispatch one of the session-lifecycle verbs (``session_conclude``/
     ``session_link_succession``, see ``tracking_session_lifecycle_write.py``)
     through the daemon's write path when reachable, falling back to the
@@ -860,44 +863,14 @@ def cmd_conclude_disposable(args: argparse.Namespace) -> int:
                 return 0
             raise
         if getattr(args, "remove", False) and result.get("managed_gc_eligible"):
-            report = _core_helper("sweep_managed_worktrees", reap_cli.sweep_managed_worktrees)(
-                min_idle_secs=0,
-                config=config,
-                tracking_path=yaml_path.parent,
-                worktree_ids={record.worktree_id},
-            )
-            removed = next(
-                (entry for entry in report["removed"] if entry.get("id") == record.worktree_id),
-                None,
-            )
-            if removed is None:
-                if not yaml_path.exists():
-                    result.update(
-                        action="already-removed",
-                        reason="managed-gc-already-removed",
-                        managed_gc_eligible=False,
-                    )
-                    output._json_output(result)
-                    return 0
-                skipped = next(
-                    (
-                        entry
-                        for entry in report["skipped"]
-                        if entry.get("id") == record.worktree_id
-                    ),
-                    None,
-                )
-                reason = (
-                    skipped.get("reason")
-                    if isinstance(skipped, dict)
-                    else "worktree was not selected"
-                )
-                raise RuntimeError(f"managed teardown skipped: {reason}")
-            result.update(
-                action="removed",
-                reason="managed-gc-removed",
-                managed_gc_eligible=False,
-                removal=removed,
+            from . import _terminal_pair_teardown
+
+            result = _terminal_pair_teardown.teardown_disposable_worktree(
+                yaml_path,
+                record,
+                config,
+                result,
+                sweep_fn=_core_helper("sweep_managed_worktrees", reap_cli.sweep_managed_worktrees),
             )
     except Exception as exc:
         return output._json_error(str(exc))
@@ -955,17 +928,10 @@ def cmd_link_succession(args: argparse.Namespace) -> int:
 
 
 def cmd_session_transcript(args: argparse.Namespace) -> int:
-    """Emit a single session's renderable transcript events as JSON.
+    """Emit a single session's renderable transcript events as JSON."""
+    from . import session_tail
 
-    Reads the session's ``events.jsonl`` from local session-state and
-    returns the renderable event subset.  An absent/empty session yields
-    an empty ``events`` list (not an error) so callers can treat "no
-    transcript" uniformly.
-    """
-    session_id = args.session_id
-    events = sessions.read_session_transcript(session_id)
-    output._json_output({"session_id": session_id, "events": events})
-    return 0
+    return session_tail.run_session_transcript(args)
 
 
 def cmd_session_tail(args: argparse.Namespace) -> int:

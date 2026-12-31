@@ -136,12 +136,13 @@ finally:
         "argv": [str(installed_chat.interpreter), "-I", "-m", "agent_chat_service.cli"],
         "shell": "direct", "availability": "ready",
     }
-    assert len(catalog["resource_sha256s"]) == 32
+    assert len(catalog["resource_sha256s"]) == 34
     assert "hosting.py" in catalog["resource_sha256s"]
     assert "workspace.py" in catalog["resource_sha256s"]
     assert "collaboration.py" in catalog["resource_sha256s"]
     assert "installer_source_wheel_cache.py" in catalog["resource_sha256s"]
     assert "installer_source_build.py" in catalog["resource_sha256s"]
+    assert "installer_engine_short_slot.py" in catalog["resource_sha256s"]
     offline = """
 from contextlib import redirect_stdout
 import io,json
@@ -188,6 +189,7 @@ def test_wheel_and_independent_sdist_deliver_exact_canonical_construction(
         **{
             name: installer / name for name in (
                 "installer_engine.py", "installer_engine_health.py", "installer_engine_process.py",
+                "installer_engine_short_slot.py",
                 "installer_dependency_policy.py", "installer_dependency_config.py", "installer_retained_content.py",
                 "installer_wheel_inputs.py", "installer_wheel_snapshot.py",
                 "runtime_launcher.py",
@@ -209,7 +211,11 @@ def test_wheel_and_independent_sdist_deliver_exact_canonical_construction(
         )
     installed_chat.run([
         str(installed_chat.interpreter), "-I", "-B", "-c",
-        "import pathlib; from agent_chat_service import catalog; "
+        "import pathlib, sys; from agent_chat_service import catalog, construction; "
+        "exec(\"with construction._construction(installer=True) as held:\\n"
+        " helper=sys.modules[held.engine.CandidatePaths.__module__]\\n"
+        " assert pathlib.Path(helper.__file__).samefile("
+        "pathlib.Path(catalog.__file__).with_name('installer_engine_short_slot.py'))\"); "
         "actual={path.name for path in pathlib.Path(catalog.__file__).parent.glob('*.py')}; "
         "assert actual==set(catalog.PACKAGE_FILES), "
         "('unexpected',sorted(actual-set(catalog.PACKAGE_FILES)),"

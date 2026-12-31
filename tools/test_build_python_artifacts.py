@@ -1657,21 +1657,27 @@ def _assume_governed_feed_configured(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.mark.parametrize("managed_windows", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows uv layout")),
+])
 def test_resolve_toolchain_lock_creates_venv_and_installs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_windows: bool,
 ) -> None:
     _assume_governed_feed_configured(monkeypatch)
     venv_dir = tmp_path / "toolchain-venv"
     venv_python = bpa._venv_python_path(venv_dir)
     calls: list[list[str]] = []
+    python = (
+        str(tmp_path / "cpython-3.11.18-windows-x86_64-none" / "python.exe") if managed_windows else None
+    )
+    stdlib_prefix = [python, "-I", "-m", "venv", "--without-pip"]
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:  # noqa: ARG001
         calls.append(cmd)
-        if cmd[:2] == ["uv", "venv"]:
-            # cmd[3] is the STAGING dir -- resolve_toolchain_lock builds
-            # there first and only renames into venv_dir after both steps
-            # succeed.
-            staging_python = bpa._venv_python_path(Path(cmd[3]))
+        if cmd[:2] == ["uv", "venv"] or cmd[:5] == stdlib_prefix:
+            # The constructor writes to staging; publication follows validation.
+            staging_python = bpa._venv_python_path(Path(cmd[-1] if cmd[:5] == stdlib_prefix else cmd[3]))
             staging_python.parent.mkdir(parents=True, exist_ok=True)
             staging_python.write_text("", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -1685,11 +1691,16 @@ def test_resolve_toolchain_lock_creates_venv_and_installs(
         )
 
     monkeypatch.setattr(bpa.subprocess, "run", fake_run)
-    lock = bpa.resolve_toolchain_lock(venv_dir)
+    lock = bpa.resolve_toolchain_lock(venv_dir, python=python)
 
     assert lock.packages == {"setuptools": "84.1.0", "wheel": "0.44.0", "packaging": "24.0"}
     assert lock.venv_python == venv_python
-    assert any(cmd[:2] == ["uv", "venv"] for cmd in calls)
+    assert any(cmd[:2] == ["uv", "venv"] for cmd in calls) is not managed_windows
+    if managed_windows:
+        constructor = next(cmd for cmd in calls if cmd[:5] == stdlib_prefix)
+        staging_python = bpa._venv_python_path(Path(constructor[-1]))
+        install = next(cmd for cmd in calls if cmd[:3] == ["uv", "pip", "install"])
+        assert install[install.index("--python") + 1] == str(staging_python)
     assert any(cmd[:3] == ["uv", "pip", "install"] for cmd in calls)
 
 

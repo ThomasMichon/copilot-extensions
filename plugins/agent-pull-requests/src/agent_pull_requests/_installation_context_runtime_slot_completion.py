@@ -5,11 +5,14 @@ from __future__ import annotations
 def _runtime_slot_completion_paths(
     validated: Mapping[str, Any],
     runtime_version: str,
+    *,
+    allow_short: bool = False,
 ) -> tuple[Path, Path, Path, Path]:
     _, slot_root, ownership_path = _runtime_slot_paths(
         validated,
         runtime_version,
         require_existing=True,
+        allow_short=allow_short,
     )
     build_path = slot_root / BUILD_COMPLETION_FILE
     completion_path = slot_root / RUNTIME_SLOT_COMPLETION_FILE
@@ -153,9 +156,11 @@ def _validated_runtime_slot_completion(
     snapshot: Mapping[str, Any],
     ownership: Mapping[str, Any],
     runtime_version: str,
+    *,
+    allow_short: bool = False,
 ) -> dict[str, Any]:
     slot_root, ownership_path, build_path, completion_path = (
-        _runtime_slot_completion_paths(validated, runtime_version)
+        _runtime_slot_completion_paths(validated, runtime_version, allow_short=allow_short)
     )
     snapshot_content_sha256 = _snapshot_content_sha256(
         Path(_string_property(snapshot, "snapshotRoot"))
@@ -317,7 +322,33 @@ def validate_runtime_slot_completion(
     environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate immutable runtime build completion without activating the slot."""
+    return _validate_runtime_slot_completion(
+        context=context,
+        expected_marketplace_id=expected_marketplace_id,
+        expected_plugin_id=expected_plugin_id,
+        expected_payload_root=expected_payload_root,
+        expected_payload_version=expected_payload_version,
+        snapshot_id=snapshot_id,
+        runtime_version=runtime_version,
+        durable_home=durable_home,
+        environment=environment,
+        allow_short=True,
+    )
 
+
+def _validate_runtime_slot_completion(
+    *,
+    context: str | os.PathLike[str],
+    expected_marketplace_id: str,
+    expected_plugin_id: str,
+    expected_payload_root: str | os.PathLike[str],
+    expected_payload_version: str,
+    snapshot_id: str,
+    runtime_version: str,
+    durable_home: str | os.PathLike[str] | None,
+    environment: Mapping[str, str] | None,
+    allow_short: bool,
+) -> dict[str, Any]:
     _validate_marketplace_id(expected_marketplace_id)
     _assert_plugin_id(expected_plugin_id)
     _assert_snapshot_id(snapshot_id)
@@ -330,9 +361,11 @@ def validate_runtime_slot_completion(
     if durable_home is not None and not _path_is_fully_qualified(durable_home):
         _fail("--durable-home must be absolute.")
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     context_path = Path(context)
     if not _path_is_fully_qualified(context_path):
@@ -359,12 +392,14 @@ def validate_runtime_slot_completion(
         validated,
         snapshot,
         runtime_version,
+        allow_short=allow_short,
     )
     return _validated_runtime_slot_completion(
         validated,
         snapshot,
         ownership,
         runtime_version,
+        allow_short=allow_short,
     )
 
 
@@ -395,9 +430,11 @@ def complete_runtime_slot(
     if durable_home is not None and not _path_is_fully_qualified(durable_home):
         _fail("--durable-home must be absolute.")
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     context_path = Path(context)
     if not _path_is_fully_qualified(context_path):
@@ -601,9 +638,11 @@ def cutover_runtime_slot(
     if durable_home is not None and not _path_is_fully_qualified(durable_home):
         _fail("--durable-home must be absolute.")
     durable = canonical_path(
-        durable_home
-        or Path(caller_environment.get("HOME") or Path.home())
-        / ".copilot-extensions"
+        _default_durable_home(
+            durable_home,
+            Path(caller_environment.get("HOME") or Path.home()),
+            caller_environment,
+        )
     )
     context_path = Path(context)
     if not _path_is_fully_qualified(context_path):
@@ -707,7 +746,8 @@ def cutover_runtime_slot(
                 "operative": False,
             }
 
-        completion = validate_runtime_slot_completion(
+        # Legacy shell readers still resolve the selectors by version basename.
+        completion = _validate_runtime_slot_completion(
             context=install_path,
             expected_marketplace_id=expected_marketplace_id,
             expected_plugin_id=expected_plugin_id,
@@ -717,6 +757,7 @@ def cutover_runtime_slot(
             runtime_version=runtime_version,
             durable_home=durable,
             environment={},
+            allow_short=False,
         )
         confirmed_current_version = _read_runtime_marker(
             current_path,

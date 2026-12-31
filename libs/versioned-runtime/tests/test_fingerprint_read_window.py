@@ -7,6 +7,7 @@ import hashlib
 from pathlib import Path
 import sys
 import threading
+from typing import Any
 
 import pytest
 
@@ -209,3 +210,184 @@ def test_fingerprint_error_settles_outstanding_readers(
     assert reads.peak == 4
     assert reads.active == 0
     assert reads.completed == set(reads.paths[:4])
+
+
+def test_parallel_reads_opt_in_prefetches_concurrently_while_calling_on_file_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads = _GatedReads(tmp_path, monkeypatch)
+    owner_tid: list[int] = []
+    observed: list[tuple[str, bytes]] = []
+
+    def _on_file(path: Path, data: bytes) -> None:
+        assert threading.get_ident() == owner_tid[0]
+        observed.append((path.name, data))
+
+    def _run() -> str:
+        owner_tid.append(threading.get_ident())
+        return fingerprint.fingerprint_entries(
+            {path: "file" for path in reads.paths},
+            label=lambda path: path.name,
+            root_label=lambda path: path.as_posix(),
+            roots={path.parent for path in reads.paths},
+            normalize_link=lambda target: target,
+            path_type=Path,
+            file_hashes=None,
+            on_file=_on_file,
+            parallel_reads=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        result = callers.submit(_run)
+        try:
+            assert reads.initial_started.wait(5), "parallel_reads=True did not prefetch four readers"
+        finally:
+            reads.release_all()
+        assert result.result(timeout=10) == _expected_digest(reads.contents)
+    assert reads.peak == 4
+    assert observed == [(name, reads.contents[name]) for name in sorted(reads.contents)]
+
+
+def test_bounded_signature_sweeps_concurrency_owner_callbacks_and_freeze_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise real bounded_content_map through snapshot_regular_file_sigs, verify_closed_sources, and freeze_inputs."""
+    import importlib
+
+    engine_dir = str(Path(__file__).resolve().parents[2] / "installer-engine")
+    monkeypatch.syspath_prepend(engine_dir)
+    engine = importlib.import_module("installer_engine")
+    snapshot_mod = importlib.import_module("installer_wheel_snapshot")
+    from installer_wheel_inputs import WheelDeadlineError
+
+    plugin = tmp_path / "source" / "demo-plugin"
+    pkg_dir = plugin / "src" / "demo_plugin"
+    pkg_dir.mkdir(parents=True)
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "demo-plugin"\nversion = "1.0.0"\ndependencies = []\n',
+        encoding="utf-8",
+    )
+    files = [plugin / "pyproject.toml"]
+    for i in range(6):
+        f = pkg_dir / f"mod_{i}.py"
+        f.write_text(f"VAL = {i}\n", encoding="utf-8")
+        files.append(f)
+    file_tuple = tuple(files)
+
+    # 1. Verify bounded concurrency (peak == 4) and owner-thread on_progress for both
+    #    snapshot_regular_file_sigs and verify_closed_sources using the real bounded mapper.
+    real_sig = snapshot_mod._file_sig
+    owner = threading.get_ident()
+    for phase in ("snapshot", "verify"):
+        active = 0
+        peak = 0
+        state_lock = threading.Lock()
+        four_started = threading.Event()
+        release = threading.Event()
+        progress_threads: list[int] = []
+
+        def _gated_sig(src: Path, native: Callable[[Path], str]) -> Any:
+            nonlocal active, peak
+            with state_lock:
+                active += 1
+                peak = max(peak, active)
+                if active >= 4:
+                    four_started.set()
+            try:
+                assert release.wait(timeout=5.0)
+                return real_sig(src, native)
+            finally:
+                with state_lock:
+                    active -= 1
+
+        def _on_progress() -> None:
+            progress_threads.append(threading.get_ident())
+
+        before_sigs = (
+            {f: real_sig(f, engine._native_retained_path) for f in file_tuple}
+            if phase == "verify" else {}
+        )
+        offsets = {f: (0, f.stat().st_size) for f in file_tuple}
+        monkeypatch.setattr(snapshot_mod, "_file_sig", _gated_sig)
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            def _run() -> Any:
+                nonlocal owner
+                owner = threading.get_ident()
+                if phase == "snapshot":
+                    return snapshot_mod.snapshot_regular_file_sigs(
+                        file_tuple,
+                        native_path=engine._native_retained_path,
+                        check_time=lambda: None,
+                        on_progress=_on_progress,
+                        content_map=engine._DEFAULT_BOUNDED_CONTENT_MAP,
+                    )
+                return snapshot_mod.verify_closed_sources(
+                    file_tuple,
+                    before_sigs,
+                    offsets,
+                    np=engine._native_retained_path,
+                    check_time=lambda: None,
+                    on_progress=_on_progress,
+                    content_map=engine._DEFAULT_BOUNDED_CONTENT_MAP,
+                )
+
+            fut = caller.submit(_run)
+            try:
+                assert four_started.wait(timeout=5.0), f"{phase} did not reach 4 concurrent probes"
+            finally:
+                release.set()
+            res = fut.result(timeout=10.0)
+        monkeypatch.setattr(snapshot_mod, "_file_sig", real_sig)
+        assert peak == 4
+        assert len(progress_threads) == len(file_tuple)
+        assert all(tid == owner for tid in progress_threads)
+        if phase == "snapshot":
+            assert set(res) == set(file_tuple)
+
+    # 2. Mutation failure through real freeze_inputs + real bounded signature mapper must fail closed
+    #    and remove the partial destination directory.
+    target = pkg_dir / "mod_0.py"
+    mutated = {"done": False}
+    orig_ver = engine._ver_c
+
+    def _mutate_before_verify(*args: Any, **kwargs: Any) -> bool:
+        if not mutated["done"]:
+            mutated["done"] = True
+            target.write_text("VAL = 999999\n", encoding="utf-8")
+        return bool(orig_ver(*args, **kwargs))
+
+    monkeypatch.setattr(engine, "_ver_c", _mutate_before_verify)
+    dest_mut = tmp_path / "frozen-mut"
+    with pytest.raises(RuntimeError, match="Runtime input content changed while freezing inputs"):
+        engine.freeze_inputs(plugin, dest_mut, closed_wheel_source=True)
+    assert not dest_mut.exists()
+    monkeypatch.setattr(engine, "_ver_c", orig_ver)
+
+    # 3. Mid-sweep deadline expiry during bounded signature sweep must fail closed with
+    #    WheelDeadlineError and leave no destination directory behind.
+    calls_seen = {"n": 0}
+    orig_sig_c = engine._sig_c
+
+    def _expiring_sig_c(
+        fpaths: tuple[Path, ...], *, native_path: Callable[[Path], str],
+        check_time: Callable[[], None], on_progress: Callable[[], None] | None = None,
+        content_map: Callable[..., list[Any]] | None = None,
+    ) -> Any:
+        def _mid_expire() -> None:
+            calls_seen["n"] += 1
+            if calls_seen["n"] >= 3:
+                raise WheelDeadlineError("mid-sweep deadline expired")
+            check_time()
+        return orig_sig_c(
+            fpaths, native_path=native_path, check_time=_mid_expire,
+            on_progress=on_progress, content_map=content_map,
+        )
+
+    monkeypatch.setattr(engine, "_sig_c", _expiring_sig_c)
+    dest_exp = tmp_path / "frozen-exp"
+    with pytest.raises(WheelDeadlineError, match="mid-sweep deadline expired"):
+        engine.freeze_inputs(plugin, dest_exp, closed_wheel_source=True)
+    assert not dest_exp.exists()
+    monkeypatch.setattr(engine, "_sig_c", orig_sig_c)
+
+

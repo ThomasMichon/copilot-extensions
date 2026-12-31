@@ -18,6 +18,9 @@ def test_engine_inventory_advertises_its_context_receiver(monkeypatch: pytest.Mo
     assert installation_updates.inventory()["toolchain_request_context"] == {
         "schema": "copilot-extensions.toolchain-request-context", "version": 1,
     }
+    assert installation_updates.inventory()["promoted_footprint_request_context"] == {
+        "schema": "copilot-extensions.promoted-footprint-request-context", "version": 1,
+    }
 
 
 def test_engine_retains_versioned_toolchain_context(

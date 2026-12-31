@@ -28,6 +28,7 @@ import httpx
 
 from . import __version__
 from .client import DispatchClient, DispatchError
+from .client_control import control_token_source
 from .config import Config as Config  # noqa: F401 -- compatibility export for callers/tests
 from .config import producer_capability as producer_capability_value  # noqa: F401 -- compatibility export
 from .config import (
@@ -36,6 +37,7 @@ from .config import (
     client_url,
     failover_machine,
     has_live_local_coordinator,
+    primary_responsive,
     shared_control_token,
     shared_token,
     shared_url,
@@ -101,6 +103,7 @@ from .supervisor_registration import registration_scope as _registration_scope  
 from .supervisor_status_io import runtime_status_path as _supervisor_runtime_status_path  # noqa: F401 -- compatibility export
 from .coordinator_cli import (  # noqa: F401 -- re-exported for existing call sites/tests
     _add_cutover_flags,
+    _cmd_control_readiness,
     _cmd_cutover,
     _cmd_federation_run,
     _cmd_federation_status,
@@ -147,6 +150,7 @@ from .task_query_cli import (  # noqa: F401 -- re-exported for existing call sit
     _cmd_find,
     _cmd_inbox,
     _cmd_list,
+    register_doctor_command,
     register_list_command,
     _cmd_lookup,
     _cmd_mcp,
@@ -191,6 +195,7 @@ from .task_lifecycle_cli import (  # noqa: F401 -- re-exported for existing call
     _cmd_pause,
     _cmd_progress,
     _cmd_reattach,
+    _cmd_refresh,
     _cmd_release,
     _cmd_reopen,
     _cmd_resume,
@@ -263,10 +268,11 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
         raise DispatchError(409, "read-only policy requires an explicit task authority")
     url = getattr(args, "url", None)
     token = getattr(args, "token", None)
+    discovery = {"token": token} if token else {}
     if url:
         return url, (token or client_token())
     if authority == "local":
-        return client_url(local=True), (token or client_token())
+        return client_url(local=True, **discovery), (token or client_token())
     if authority == "central":
         surl = shared_url()
         if not surl:
@@ -286,9 +292,9 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
     # probe (and only fall back) when a shared URL is configured, so the common
     # single-machine case pays nothing and behaves exactly as before.
     surl = shared_url()
-    if surl and not has_live_local_coordinator():
+    if surl and not primary_responsive(lambda: has_live_local_coordinator(**discovery)):
         return surl, (token or shared_token())
-    return client_url(), (token or client_token())
+    return client_url(**discovery), (token or client_token())
 
 
 def _should_ssh_failover(args: argparse.Namespace) -> str | None:
@@ -311,7 +317,8 @@ def _should_ssh_failover(args: argparse.Namespace) -> str | None:
 
     if not remote_dispatch.is_peer_machine(machine):
         return None
-    if has_live_local_coordinator():
+    token = getattr(args, "token", None)
+    if primary_responsive(lambda: has_live_local_coordinator(**({"token": token} if token else {}))):
         return None
     return machine
 
@@ -320,13 +327,21 @@ def _client(
     args: argparse.Namespace, *, ensure: bool = True,
     allow_ssh_failover: bool = True, read_only: bool = False,
 ) -> DispatchClient:
+    from .client_authority import client_authority
+    from .client_control import local_control_transport_for_args
     from .task_worker_cli import task_worker
 
     worker = task_worker(args)
     if worker is not None:
         return worker.client()
+    authority = client_authority(args)
+    use_ipc = (not read_only) and authority in {"local", "legacy"}
+    if use_ipc and (lt := local_control_transport_for_args(args, use_shared_control=False)):
+        return DispatchClient(lt.base_url, token=None, control_token=None, transport=lt)
     if ensure and not read_only:
         _ensure_local_coordinator(args)
+        if use_ipc and (lt := local_control_transport_for_args(args, use_shared_control=False)):
+            return DispatchClient(lt.base_url, transport=lt)
     # SSH-transport failover: local coordinator down + a peer configured -> open
     # an SSH port-forward to the peer's loopback coordinator (per-machine key =
     # identity, tokenless) and run this command against it, keeping local context.
@@ -346,24 +361,19 @@ def _client(
         return DispatchClient(
             tunnel.base_url,
             token=None,
-            control_token=(getattr(args, "control_token", None) or client_control_token()),
+            control_token=control_token_source(args, client_control_token),
             tunnel=tunnel,
         )
     url, token = (
         _resolve_client_target(args, read_only=True) if read_only else _resolve_client_target(args)
     )
-    from .client_authority import client_authority
-
-    authority = client_authority(args)
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
         authority == "legacy" and shared_url() is not None and url == shared_url()
     )
-    if read_only:
-        control = None
-    elif use_shared_control:
-        control = getattr(args, "control_token", None) or shared_control_token()
-    else:
-        control = getattr(args, "control_token", None) or client_control_token()
+    control = None if read_only else control_token_source(
+        args, shared_control_token if use_shared_control else client_control_token,
+        shared=use_shared_control,
+    )
     return DispatchClient(url, token=token, control_token=control)
 
 
@@ -422,7 +432,7 @@ def _spawn_coordinator_process() -> None:
     )
 
 
-def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) -> bool:
+def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True, token: str | None = None) -> bool:
     """Start a local coordinator if none answers, then wait until it does.
 
     Serialized across concurrent CLI processes via an exclusive lock file so a
@@ -432,7 +442,13 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
     """
     from . import config
 
-    if config.has_live_local_coordinator():
+    def ready() -> bool | None:
+        try:
+            return config.has_live_local_coordinator(token=token) if token else config.has_live_local_coordinator()
+        except config.CoordinatorStarting:
+            return None
+
+    if ready():
         return True
     if os.name == "nt":
         from .action_controls import action_decision
@@ -469,7 +485,7 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
         except OSError:
             starter = False
     try:
-        if starter and not config.has_live_local_coordinator():
+        if starter and ready() is False:
             print(
                 "agent-dispatch: no local coordinator answering; starting one...",
                 file=sys.stderr,
@@ -477,10 +493,10 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
             _spawn_coordinator_process()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if config.has_live_local_coordinator():
+            if ready():
                 return True
             time.sleep(0.4)
-        return config.has_live_local_coordinator()
+        return ready() is True
     finally:
         if starter:
             try:
@@ -515,10 +531,12 @@ def _ensure_local_coordinator(args: argparse.Namespace, *, automatic: bool = Tru
     except Exception:
         pass
     try:
+        token = getattr(args, "token", None)
+        discovery = {"token": token} if token else {}
         if automatic:
-            _lazy_start_coordinator()
+            _lazy_start_coordinator(**discovery)
         else:
-            _lazy_start_coordinator(automatic=False)
+            _lazy_start_coordinator(automatic=False, **discovery)
     except Exception:
         pass
 
@@ -544,11 +562,15 @@ def _cmd_stop_coordinator(args: argparse.Namespace) -> int:
     error (a best-effort teardown aid for the installer, never a hard
     requirement). Not part of the public CLI surface.
     """
-    from .config import has_live_local_coordinator
+    from .config import _windows_application_discovery, has_live_local_coordinator
 
-    if not has_live_local_coordinator():
-        return 0
     try:
+        live = (
+            has_live_local_coordinator(client_observation=False)
+            if _windows_application_discovery() else has_live_local_coordinator()
+        )
+        if not live:
+            return 0
         from .client_authority import local_service_args
 
         with _client(local_service_args(args), ensure=False) as c:
@@ -642,9 +664,8 @@ def _enrich(result: Any, *, resolve_repo_names: bool = True) -> Any:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = _DashDashParser(
-        prog="agent-dispatch", description="Agent task queue + coordinator", allow_abbrev=False,
-    )
+    from .cli_help_examples import SHOW_HELP_EPILOG, TOP_LEVEL_HELP_DESCRIPTION
+    parser = _DashDashParser(prog="agent-dispatch", description=TOP_LEVEL_HELP_DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     from .task_worker_cli import register_task_worker_flags
 
     register_task_worker_flags(parser)
@@ -653,14 +674,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--url", help="coordinator base URL (default: AGENT_DISPATCH_URL or config)"
     )
     parser.add_argument("--token", help="bearer token (default: AGENT_DISPATCH_TOKEN)")
-    parser.add_argument(
-        "--control-token",
-        help=(
-            "separate managed-producer control bearer (default: "
-            "AGENT_DISPATCH_CONTROL_TOKEN, or AGENT_DISPATCH_CONTROL_TOKEN_COMMAND "
-            "to fetch it on demand)"
-        ),
-    )
+    from .client_control import register_control_token_flags
+    register_control_token_flags(parser)
     parser.add_argument(
         "--shared",
         action="store_true",
@@ -686,58 +701,22 @@ def build_parser() -> argparse.ArgumentParser:
     from .handoff_claim_cli import register_commands as register_handoff_claim_commands
     register_handoff_claim_commands(sub)
     from .standing_cli import register_standing_commands
+    from .standing_next_cli import register_next
+    from .pool_advisory_cli import register_pool_advisory
+
     register_standing_commands(sub)
+    register_next(sub)
+    register_pool_advisory(sub)
     register_steering_commands(sub)
     register_attention_commands(sub)
     from .category_cli import register_category_commands
     register_category_commands(sub, client_factory=_client, scope_repo=_scope_repo)
 
-    register_list_command(sub, handler=_cmd_list)
+    from .cli_convergence import add_format_flag, register_bind_command
 
-    p = sub.add_parser(
-        "doctor",
-        help="diagnose held/suspended/queued-with-a-reservation tasks: "
-        "distinguish a confirmed-orphaned task (its worktree provably gone), "
-        "a queued task still carrying a failed prior spawn attempt "
-        "(#5209), from ordinary in-flight work or merely ambiguous "
-        "liveness, and (with --repair) unbind + re-queue only the "
-        "confirmed-orphaned ones",
-    )
-    p.add_argument(
-        "--task",
-        help="diagnose exactly this one task id (any status), instead of "
-        "sweeping --repo/--label",
-    )
-    p.add_argument(
-        "--repo", help="lane to examine (local name or remote URL); default: calling repo"
-    )
-    p.add_argument("--label", help="only examine tasks carrying this label")
-    p.add_argument("--limit", type=int, default=200)
-    p.add_argument(
-        "--check-live-sessions",
-        action="store_true",
-        help="walk each task's full reservation history and probe every "
-        "attempt's embody-session liveness by session id -- reports "
-        "'earlier_attempt_live' when an earlier attempt is live but shadowed "
-        "by a later dead/unknown one. Opt-in (probes the bridge per attempt).",
-    )
-    p.add_argument(
-        "--stale-lease-seconds",
-        type=float,
-        default=3600.0,
-        help="how long a 'started' task's lease may sit expired with no "
-        "reported activity before flagging it stale_lease (advisory only, "
-        "never auto-repaired; default: 3600 == agent_dispatch.doctor."
-        "DEFAULT_STALE_LEASE_GRACE_SECONDS)",
-    )
-    p.add_argument(
-        "--repair",
-        action="store_true",
-        help="unbind + re-queue every task diagnosed orphaned_worktree_gone "
-        "(fails its stale reservation, then releases/yields the task back "
-        "to queued); every other diagnosis is left untouched",
-    )
-    p.set_defaults(func=_cmd_doctor)
+    register_list_command(sub, handler=_cmd_list)
+    register_doctor_command(sub, handler=_cmd_doctor)
+    register_bind_command(sub)
 
     p = sub.add_parser(
         "inbox",
@@ -787,6 +766,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--label")
     p.add_argument("--limit", type=int, default=200)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_inbox)
 
     p = sub.add_parser("lookup", help="exact repo-scoped live task lookup by dedup key")
@@ -801,6 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo", help="lane to search (local name or remote URL); default: calling repo"
     )
     p.add_argument("--limit", type=int, default=50)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_find)
 
     p = sub.add_parser(
@@ -814,9 +795,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--repo", help="lane to sweep (local name or remote URL); default: calling repo"
     )
     p.add_argument("--limit", type=int, default=500)
+    add_format_flag(p)
     p.set_defaults(func=_cmd_sweep)
 
-    p = sub.add_parser("show", help="show one task")
+    p = sub.add_parser("show", help="show one task", epilog=SHOW_HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("task_id")
     p.add_argument(
         "--history",
@@ -824,6 +806,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="also include the task's durable attachment history "
         "(every session that has ever attached, newest first)",
     )
+    add_format_flag(p)
     p.set_defaults(func=_cmd_show)
 
     p = sub.add_parser(
@@ -968,11 +951,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=source_start)
 
+    from .cli_convergence import augment_lifecycle_and_events_parsers
+
+    augment_lifecycle_and_events_parsers(sub, core=sys.modules[__name__])
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
+    from .early_cli import dispatch
+
+    tokens = sys.argv[1:] if argv is None else argv
+    if tokens[:1] == ["__source-systemd-supervisor"] and (result := dispatch(tokens)) is not None:
+        return result
+
+    argv = rewrite_legacy_argv(argv)
     args = build_parser().parse_args(argv)
+    dry_rc = maybe_handle_dry_run(args, sys.modules[__name__])
+    if dry_rc is not None:
+        return dry_rc
     try:
         from .task_worker_cli import run_task_worker, task_worker
 

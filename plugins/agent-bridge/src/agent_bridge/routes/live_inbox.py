@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
+import asyncio
 import ipaddress
 import time
 
@@ -147,11 +148,10 @@ def enqueue_message(
     request: Request, db: Database, session_id: str, body: SendMessageRequest, *,
     kind: str, expected_session_id: str | None, now: float,
 ) -> tuple[int | None, str | None]:
-    """Associate ordinary admitted sends only with their currently enrolled inbox.
+    """Persist ordinary input before a consumer selects its delivery owner.
 
-    Observing unavailable owners is not a legacy fallback. The DB serializes
-    the actual enrollment decision and surfaces this refusal for retained work.
-    Identical keyed recovery needs neither a new enrollment nor an open epoch.
+    Controls and typed startup keep their separate effect-admission contract.
+    Identical keyed recovery retains its original input and receipt.
     """
     if db.read_only:
         raise HTTPException(status_code=503, detail="retained inbox database is read-only")
@@ -160,15 +160,19 @@ def enqueue_message(
         "WHERE session_id=? AND installation=? AND current=1",
         (session_id, compatible_inbox.BINDING),
     ))
-    if compatible and _serving_database(request) is not db:
+    ordinary = not kind.casefold().startswith(("control:", "startup:"))
+    if not ordinary and compatible and _serving_database(request) is not db:
         raise HTTPException(status_code=503, detail="inbox frontend database owner changed")
     admission = None
     refusal = None
     try:
-        current_db = _serving_database(request)
+        if ordinary:
+            current_db = db
+        else:
+            current_db = _serving_database(request)
         if current_db is not db:
             raise RuntimeCustodyError("Inbox frontend database owner changed")
-        if not compatible:
+        if not ordinary and not compatible:
             _, governance, runtime = _current_owners(request)
             admission = runtime.producer_admission(db, governance)
     except HTTPException as exc:
@@ -176,15 +180,52 @@ def enqueue_message(
         refusal = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
     except RuntimeCustodyError as exc:
         refusal = str(exc)
-    with _refusals():
-        result = db.enqueue_live_message_if_fresh(
-            session_id, sender=body.sender, body=body.body, now=now,
-            reply_to=body.reply_to, kind=kind, delivery=body.delivery,
-            expected_session_id=expected_session_id, idempotency_key=body.idempotency_key,
-            report_duplicate=True, runtime_admission=admission,
-            enrolled_inbox=True, inbox_refusal=refusal,
-            exact_session=body.exact_session,
-            message_version=body.message_version, message_requires=tuple(body.message_requires),
+    from ..live_exact_end_state import (
+        live_inbox_custody_guard,
+        live_registration_guard,
+        raise_if_live_end_fenced,
+    )
+
+    result: tuple[int | None, str | None] | None = None
+    try:
+        for _ in range(3):
+            live_row = db.get_live_session(session_id)
+            target_sid = str(live_row["session_id"]) if live_row is not None else session_id
+            target_wt = (
+                str(live_row["worktree_id"])
+                if live_row is not None and isinstance(live_row.get("worktree_id"), str) and live_row.get("worktree_id")
+                else None
+            )
+            with live_inbox_custody_guard(target_sid, timeout=5.0):
+                with live_registration_guard(target_sid, target_wt, timeout=5.0):
+                    recheck = db.get_live_session(session_id)
+                    recheck_sid = str(recheck["session_id"]) if recheck is not None else session_id
+                    if recheck_sid != target_sid:
+                        # Same-process rollover changed canonical target between lookup and lock:
+                        # retry under the new canonical session's custody + registration guards.
+                        continue
+                    raise_if_live_end_fenced(session_id=target_sid, worktree_id=target_wt)
+                    with _refusals():
+                        result = db.enqueue_live_message_if_fresh(
+                            session_id,
+                            sender=body.sender, body=body.body, now=now,
+                            reply_to=body.reply_to, kind=kind, delivery=body.delivery,
+                            expected_session_id=expected_session_id, idempotency_key=body.idempotency_key,
+                            report_duplicate=True, runtime_admission=admission,
+                            enrolled_inbox=True, inbox_refusal=refusal,
+                            exact_session=body.exact_session,
+                            message_version=body.message_version, message_requires=tuple(body.message_requires),
+                        )
+                    break
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "inbox_busy", "message": "Inbox custody guard is busy; retry shortly"},
+        ) from exc
+    if result is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "session_rollover_conflict", "message": "Session rolled over repeatedly during enqueue"},
         )
     message_id, reason = result
     if message_id is not None and reason is None:
@@ -243,55 +284,97 @@ def enroll(
 
 
 @router.post("/poll", response_model=InboxPollResult)
-def poll(session_id: str, body: InboxPollRequest, request: Request) -> InboxPollResult:
+async def poll(session_id: str, body: InboxPollRequest, request: Request) -> InboxPollResult:
     from .live_startup_controls import startup_readiness
+    from ..live_exact_end_state import live_end_fence_active, live_inbox_custody_guard
     from ..message_contracts import project_offer
 
-    if _native_receiving(request, body):
-        db = _serving_database(request)
-        with _refusals():
-            _compatible_binding(body)
-            rows = compatible_inbox.poll(
-                db, _consumer(session_id, body), now=time.time(), limit=body.limit,
-                native_only=body.receiving_api is None,
+    def _run_poll() -> tuple[InboxPollResult, bool]:
+        with live_inbox_custody_guard(session_id):
+            if live_end_fence_active(session_id):
+                return (
+                    InboxPollResult(binding=body.binding, consumer=body.consumer, messages=[]),
+                    False,
+                )
+            if _native_receiving(request, body):
+                db = _serving_database(request)
+                with _refusals():
+                    _compatible_binding(body)
+                    rows = compatible_inbox.poll(
+                        db, _consumer(session_id, body), now=time.time(), limit=body.limit,
+                        native_only=body.receiving_api is None, reattempt=body.reattempt,
+                    )
+            else:
+                db, governance, runtime = _current_owners(request)
+                with _refusals():
+                    rows = runtime.poll(
+                        db, governance, _consumer(session_id, body), body.binding.observation(),
+                        now=time.time(), limit=body.limit,
+                    )
+            readiness_pending = (
+                compatible_inbox.session_has_pending_readiness_controls(db, session_id)
+                if body.wait_ms is not None
+                else False
             )
-    else:
-        db, governance, runtime = _current_owners(request)
-        with _refusals():
-            rows = runtime.poll(
-                db, governance, _consumer(session_id, body), body.binding.observation(),
-                now=time.time(), limit=body.limit,
+            result = InboxPollResult(
+                binding=body.binding, consumer=body.consumer,
+                messages=[RetainedInboxMessage.model_validate(project_offer({
+                    **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
+                })) for row in rows],
+                readiness_controls_pending=readiness_pending if body.wait_ms is not None else None,
             )
-    return InboxPollResult(
-        binding=body.binding, consumer=body.consumer,
-        messages=[RetainedInboxMessage.model_validate(project_offer({
-            **row, "plugin_readiness": startup_readiness(db, session_id, str(row["kind"])),
-        })) for row in rows],
-    )
+            return result, readiness_pending
+
+    db_hint = getattr(request.app.state, "db", None)
+    wakeup = getattr(db_hint, "live_inbox_wakeup", None)
+    wake_seq = wakeup.snapshot(session_id) if wakeup is not None else -1
+    result, readiness_pending = await asyncio.to_thread(_run_poll)
+    if (
+        not result.messages
+        and not readiness_pending
+        and body.wait_ms
+        and wakeup is not None
+        and not getattr(request.app.state, "shutting_down", False)
+        and not live_end_fence_active(session_id)
+    ):
+        await wakeup.wait(session_id, since=wake_seq, timeout=body.wait_ms / 1000.0)
+        mgr = getattr(request.app.state, "session_manager", None)
+        if (
+            not getattr(request.app.state, "shutting_down", False)
+            and getattr(request.app.state, "ready", False)
+            and not (mgr is not None and mgr.is_draining)
+        ):
+            result, _ = await asyncio.to_thread(_run_poll)
+    return result
 
 
 @router.post("/begin", response_model=InboxBeginResult)
 def begin(session_id: str, body: InboxHandoffRequest, request: Request) -> InboxBeginResult:
-    if _native_receiving(request, body):
-        db = _serving_database(request)
+    from ..live_exact_end_state import live_end_fence_active, live_inbox_custody_guard
+
+    with live_inbox_custody_guard(session_id):
+        if live_end_fence_active(session_id):
+            return InboxBeginResult(begin=False)
+        if _native_receiving(request, body):
+            db = _serving_database(request)
+            with _refusals():
+                _compatible_binding(body)
+                granted = compatible_inbox.begin(
+                    db, _consumer(session_id, body), body.message_id, body.handoff_id, now=time.time(),
+                    native_only=body.receiving_api is None, attempt=body.attempt,
+                )
+            if granted:
+                delivery_telemetry.committed(db, session_id, body.message_id, "handoff_started")
+            return InboxBeginResult(begin=granted)
+        db, governance, runtime = _current_owners(request)
         with _refusals():
-            _compatible_binding(body)
-            granted = compatible_inbox.begin(
-                db, _consumer(session_id, body), body.message_id, body.handoff_id, now=time.time(),
-                native_only=body.receiving_api is None,
+            granted = runtime.begin(
+                db, governance, _consumer(session_id, body), body.binding.observation(),
+                body.message_id, body.handoff_id, now=time.time(),
             )
         if granted:
             delivery_telemetry.committed(db, session_id, body.message_id, "handoff_started")
         return InboxBeginResult(begin=granted)
-    db, governance, runtime = _current_owners(request)
-    with _refusals():
-        granted = runtime.begin(
-            db, governance, _consumer(session_id, body), body.binding.observation(),
-            body.message_id, body.handoff_id, now=time.time(),
-        )
-    if granted:
-        delivery_telemetry.committed(db, session_id, body.message_id, "handoff_started")
-    return InboxBeginResult(begin=granted)
 
 
 @router.post("/disposition")
@@ -299,31 +382,45 @@ def disposition(
     session_id: str, body: InboxDispositionRequest, request: Request,
 ) -> dict[str, object]:
     """Record the current receiver's disposition on the original message."""
+    from ..live_exact_end_state import live_inbox_custody_guard, raise_if_live_end_fenced
     from ..message_contracts import dispose
 
-    with _refusals():
-        consumer = _consumer(session_id, body)
-        now = time.time()
-        if _native_receiving(request, body):
-            db = _serving_database(request)
-            _compatible_binding(body)
+    guard_cm = live_inbox_custody_guard(session_id) if body.state == "started" else nullcontext()
+    with guard_cm:
+        if body.state == "started":
+            raise_if_live_end_fenced(session_id=session_id)
+        with _refusals():
+            consumer = _consumer(session_id, body)
+            now = time.time()
+            if _native_receiving(request, body):
+                db = _serving_database(request)
+                _compatible_binding(body)
+                with db._runtime_transaction(write=True) as conn:
+                    compatible_inbox.require_live(
+                        conn, session_id, now, native_only=body.receiving_api is None,
+                    )
+                    compatible_inbox.require_current(conn, consumer)
+                    if body.state == "started":
+                        original = conn.execute(
+                            "SELECT * FROM live_messages WHERE id=? AND session_id=?",
+                            (body.message_id, session_id),
+                        ).fetchone()
+                        if original is None:
+                            raise RuntimeCustodyError("Original message is unavailable")
+                        if original["kind"] in ("control:set-mode", "control:set-mode-ready"):
+                            compatible_inbox.require_control_admission(db, conn, original)
+                    return dispose(
+                        conn, consumer, body.message_id, body.state, body.code, body.reason, now=now,
+                    )
+            db, governance, runtime = _current_owners(request)
+            installation, admission = runtime._context(db, governance, binding=body.binding.observation())
             with db._runtime_transaction(write=True) as conn:
-                compatible_inbox.require_live(
-                    conn, session_id, now, native_only=body.receiving_api is None,
-                )
-                compatible_inbox.require_current(conn, consumer)
+                identity = db._runtime_installation(installation)
+                db._inbox_admission(conn, identity, admission)
+                db._current_inbox_consumer(conn, consumer, now, identity, admission.epoch)
                 return dispose(
                     conn, consumer, body.message_id, body.state, body.code, body.reason, now=now,
                 )
-        db, governance, runtime = _current_owners(request)
-        installation, admission = runtime._context(db, governance, binding=body.binding.observation())
-        with db._runtime_transaction(write=True) as conn:
-            identity = db._runtime_installation(installation)
-            db._inbox_admission(conn, identity, admission)
-            db._current_inbox_consumer(conn, consumer, now, identity, admission.epoch)
-            return dispose(
-                conn, consumer, body.message_id, body.state, body.code, body.reason, now=now,
-            )
 
 
 @router.post("/outcome", response_model=InboxOutcomeResult)

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 import yaml
 from agent_procutil.owned_process import run_caller_owned
 from configuration_context import context_from_owner, delivered_context, read_owner_context, ready_owner_prefix
+from configuration_context.footprint import same_owner
 from configuration_context.runtime import deployed_runtime_python
 from configuration_layers import ConfigurationError, Layer, compose, read_source
 
@@ -55,9 +56,8 @@ def owner_report(root: Path) -> tuple[dict[str, object], Path] | None:
             raise ConfigurationError("SSH configuration belongs to another installation cell")
         if own is None:
             fresh = _legacy_report(root)
-            if fresh is None or any(
-                context_from_owner(fresh[0])[key] != context_from_owner(report)[key]
-                for key in ("repository_id", "installation_cell")
+            if fresh is None or not same_owner(
+                context_from_owner(fresh[0]), context_from_owner(report),
             ):
                 raise ConfigurationError("delivered configuration has no matching qualified owner")
             return fresh

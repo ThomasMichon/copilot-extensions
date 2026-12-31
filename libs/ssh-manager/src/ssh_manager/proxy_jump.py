@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import getpass
 import re
 from collections.abc import Mapping, Sequence
@@ -60,6 +59,15 @@ def _parse_jump(value: str) -> tuple[str, str | None, int | None]:
     return host, user, port
 
 
+def _token_label(token: str | None) -> str:
+    """Name an unsupported token without echoing anything but its letter."""
+    if token is None:
+        return "(trailing '%')"
+    if token.isascii() and token.isprintable() and not token.isspace():
+        return f"'%{token}'"
+    return "(character after '%' not shown)"
+
+
 def expand_proxy_tokens(value: str, config: SSHConfig) -> str:
     tokens = {
         "%": "%",
@@ -72,7 +80,7 @@ def expand_proxy_tokens(value: str, config: SSHConfig) -> str:
     def expand(match: re.Match[str]) -> str:
         token = match.group(1)
         if token not in tokens:
-            raise ValueError(f"Unsupported SSH proxy token %{token or ''}")
+            raise ValueError(f"Unsupported SSH proxy token {_token_label(token)}")
         return tokens[token]
 
     return re.sub(r"%(.)|%$", expand, value)
@@ -266,6 +274,7 @@ def prepare_jump_arguments(
 async def prepare_windows_launch(
     args: Sequence[str], config: SSHConfig, executable: str,
     *, cwd: str | None = None, environment: Mapping[str, str] | None = None,
+    low_integrity: bool = False,
 ) -> tuple[tuple[str, ...], SSHConfig]:
     prepared, selected = prepare_jump_arguments(args, config, apply_overrides=False)
     programmatic = selected if selected.config_file == config.config_file else None
@@ -273,12 +282,20 @@ async def prepare_windows_launch(
     if selected.config_file:
         resolution_args = ("-F", selected.config_file, *resolution_args)
         prepared = (prepared[0], "-F", selected.config_file, *prepared[1:])
-    source = SSHProfileSource(
-        config.host_alias, config_file=selected.config_file,
-        resolve_timeout=15, ssh_executable=executable, resolve_cwd=cwd,
-        process_env=environment, resolve_args=resolution_args,
-    )
-    selected = await asyncio.to_thread(source.get_ssh_config)
+    if low_integrity:
+        source = SSHProfileSource(
+            config.host_alias, config_file=selected.config_file,
+            resolve_timeout=15, ssh_executable=executable, resolve_cwd=cwd,
+            process_env=environment, resolve_args=resolution_args,
+            low_integrity=True,
+        )
+    else:
+        source = SSHProfileSource(
+            config.host_alias, config_file=selected.config_file,
+            resolve_timeout=15, ssh_executable=executable, resolve_cwd=cwd,
+            process_env=environment, resolve_args=resolution_args,
+        )
+    selected = await source.get_ssh_config_async()
     if programmatic is not None:
         explicit_keys = {key.casefold() for key in programmatic.extra_options}
         selected = replace(
@@ -306,6 +323,7 @@ async def resolve_jump_route(
     config: SSHConfig, executable: str,
     *, cwd: str | None = None, environment: Mapping[str, str] | None = None,
     seen: tuple[tuple[str, str, int], ...] = (),
+    low_integrity: bool = False,
 ) -> JumpRoute | None:
     """Freeze each hop's profile and reject loops before creating a broker."""
     endpoint = _endpoint(config)
@@ -326,17 +344,30 @@ async def resolve_jump_route(
         raise ValueError("Invalid or over-budget SSH jump chain")
     jumps = [_expand_jump(item, config) for item in jumps]
     host, user, port = _parse_jump(jumps[-1])
-    source = SSHProfileSource(
-        host, user=user, port=port, config_file=config.config_file,
-        resolve_timeout=15, ssh_executable=executable, resolve_cwd=cwd,
-        process_env=environment,
-    )
-    child = await asyncio.to_thread(source.get_ssh_config)
+    if low_integrity:
+        source = SSHProfileSource(
+            host, user=user, port=port, config_file=config.config_file,
+            resolve_timeout=15, ssh_executable=executable, resolve_cwd=cwd,
+            process_env=environment, low_integrity=True,
+        )
+    else:
+        source = SSHProfileSource(
+            host, user=user, port=port, config_file=config.config_file,
+            resolve_timeout=15, ssh_executable=executable, resolve_cwd=cwd,
+            process_env=environment,
+        )
+    child = await source.get_ssh_config_async()
     if len(jumps) > 1:
         child = _override_jump(child, ",".join(jumps[:-1]))
-    upstream = await resolve_jump_route(
-        child, executable, cwd=cwd, environment=environment, seen=(*seen, identity),
-    )
+    if low_integrity:
+        upstream = await resolve_jump_route(
+            child, executable, cwd=cwd, environment=environment, seen=(*seen, identity),
+            low_integrity=True,
+        )
+    else:
+        upstream = await resolve_jump_route(
+            child, executable, cwd=cwd, environment=environment, seen=(*seen, identity),
+        )
     target_host, _, target_port = endpoint
     if ":" in target_host and not target_host.startswith("["):
         target_host = "[" + target_host + "]"

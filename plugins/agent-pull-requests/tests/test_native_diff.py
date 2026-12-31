@@ -1,16 +1,21 @@
 """Native diff reads retain evidence and never select a legacy forge fallback."""
 
+from __future__ import annotations
+
 import json
 import os
 import subprocess
 import sys
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from agent_pull_requests import __main__ as cli, native_diff as native
+from agent_pull_requests import __main__ as cli
+from agent_pull_requests import native_diff as native
 
 
-def report(**changes):
+def report(**changes: Any) -> dict[str, Any]:
     return {
         "schema": "agent-worktrees.pr-diff-read", "version": 1,
         "repo": "example/repository", "pr": 7, "provider": "gitea",
@@ -20,13 +25,13 @@ def report(**changes):
     }
 
 
-def arguments(command, *extra):
+def arguments(command: str, *extra: str) -> list[str]:
     return ["diff", "--repo", "example/repository", "--number", "7",
             "--worktrees-command", command, "--json", *extra]
 
 
 @pytest.fixture
-def command(tmp_path, monkeypatch):
+def command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
     path = tmp_path / "selected-worktrees"
     path.touch()
@@ -35,10 +40,12 @@ def command(tmp_path, monkeypatch):
     return str(path)
 
 
-def stub(monkeypatch, value, *, code=0, stderr=""):
-    calls = []
+def stub(
+    monkeypatch: pytest.MonkeyPatch, value: Any, *, code: int = 0, stderr: str = "",
+) -> list[tuple[list[str], dict[str, Any]]]:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((argv, kwargs))
         if isinstance(value, Exception):
             raise value
@@ -57,8 +64,13 @@ def stub(monkeypatch, value, *, code=0, stderr=""):
 ])
 @pytest.mark.parametrize("json_mode", [False, True])
 def test_complete_report_and_text_survive_independent_outcome(
-    command, monkeypatch, capsys, changes, exit_code, json_mode,
-):
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    changes: dict[str, Any],
+    exit_code: int,
+    json_mode: bool,
+) -> None:
     body = report(**changes)
     calls = stub(monkeypatch, body)
     args = arguments(command)
@@ -72,7 +84,9 @@ def test_complete_report_and_text_survive_independent_outcome(
                       {"timeout": 60.0})]
 
 
-def test_nonzero_owner_preserves_valid_report_but_cannot_claim_success(command, monkeypatch, capsys):
+def test_nonzero_owner_preserves_valid_report_but_cannot_claim_success(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     calls = stub(monkeypatch, report(), code=2, stderr="owner acquisition failed")
     assert cli.main(arguments(command)) == 1
     captured = capsys.readouterr()
@@ -86,7 +100,12 @@ def test_nonzero_owner_preserves_valid_report_but_cannot_claim_success(command, 
     {"supported": 1}, {"complete": "unknown"}, {"error": None}, {"diff": None},
     {"future": float("nan")},
 ])
-def test_bad_reports_retain_requested_identity_without_retry(command, monkeypatch, capsys, damage):
+def test_bad_reports_retain_requested_identity_without_retry(
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    damage: dict[str, Any],
+) -> None:
     calls = stub(monkeypatch, report(**damage))
     assert cli.main(arguments(command)) == 1
     body = json.loads(capsys.readouterr().out)
@@ -99,7 +118,9 @@ def test_bad_reports_retain_requested_identity_without_retry(command, monkeypatc
     OSError("selected runtime unavailable"), subprocess.TimeoutExpired(["owner"], 60),
     RuntimeError("native command output exceeds its byte budget"),
 ])
-def test_lost_evidence_never_becomes_empty_supported_diff(command, monkeypatch, capsys, value):
+def test_lost_evidence_never_becomes_empty_supported_diff(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: Any,
+) -> None:
     calls = stub(monkeypatch, value, stderr="selected owner refused")
     assert cli.main(arguments(command)) == 1
     body = json.loads(capsys.readouterr().out)
@@ -107,7 +128,9 @@ def test_lost_evidence_never_becomes_empty_supported_diff(command, monkeypatch, 
     assert len(calls) == 1
 
 
-def test_plain_refusal_retains_stderr_diagnostic(command, monkeypatch, capsys):
+def test_plain_refusal_retains_stderr_diagnostic(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     stub(monkeypatch, "", code=2, stderr="diff unavailable in prior runtime")
     args = arguments(command)
     args.remove("--json")
@@ -116,9 +139,9 @@ def test_plain_refusal_retains_stderr_diagnostic(command, monkeypatch, capsys):
     assert not captured.out and "diff unavailable in prior runtime" in captured.err
 
 
-def test_oversized_text_refuses_before_utf8_allocation():
+def test_oversized_text_refuses_before_utf8_allocation() -> None:
     class OversizedText(str):
-        def encode(self, *args, **kwargs):
+        def encode(self, *args: Any, **kwargs: Any) -> bytes:
             pytest.fail("oversized text was encoded before refusal")
 
     with pytest.raises(ValueError, match="size budget"):
@@ -133,7 +156,9 @@ def test_oversized_text_refuses_before_utf8_allocation():
     ["--repo=-leading/repo"], ["--repo=--config=path/file"],
 ])
 @pytest.mark.parametrize("managed", [False, True])
-def test_parser_refuses_before_direct_or_managed_selection(command, monkeypatch, extra, managed):
+def test_parser_refuses_before_direct_or_managed_selection(
+    command: str, monkeypatch: pytest.MonkeyPatch, extra: list[str], managed: bool,
+) -> None:
     from agent_pull_requests.watch_invocation import WatchInvocation
 
     if managed:
@@ -145,16 +170,36 @@ def test_parser_refuses_before_direct_or_managed_selection(command, monkeypatch,
     assert exc.value.code == 2 and not calls
 
 
-def test_native_selection_is_required(command, monkeypatch):
+def test_native_selection_is_required(
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Without --worktrees-command, diff executes standalone via PRProtocolDriver (never worktrees)."""
+    from agent_pull_requests import standalone_cli
+
     calls = stub(monkeypatch, report())
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(tmp_path / "state"))
+
+    class _FakeDriver:
+        def get_diff(
+            self, repo: str, number: int, *, config: Any, token: Any = None,
+        ) -> dict[str, Any]:
+            return {"repo": repo, "number": number, "provider": config.protocol, "supported": True, "diff": "+ok\n"}
+
+    monkeypatch.setattr(standalone_cli, "get_protocol_driver", lambda _p: _FakeDriver())
     args = arguments(command)
     del args[args.index("--worktrees-command"):args.index("--worktrees-command") + 2]
-    with pytest.raises(SystemExit) as exc:
-        cli.main(args)
-    assert exc.value.code == 2 and not calls
+    assert cli.main(args) == 0
+    assert not calls
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["diff"] == "+ok\n"
 
 
-def test_managed_peer_ignores_legacy_selector_hint(command, monkeypatch, capsys):
+def test_managed_peer_ignores_legacy_selector_hint(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_pull_requests.watch_invocation import WatchInvocation
 
     monkeypatch.setattr(WatchInvocation, "capture", lambda **k: object())
@@ -167,7 +212,9 @@ def test_managed_peer_ignores_legacy_selector_hint(command, monkeypatch, capsys)
 
 
 @pytest.mark.parametrize("peer", ["baseline", "prior", "rollback"])
-def test_selected_process_and_supported_rollback(tmp_path, monkeypatch, capsys, peer):
+def test_selected_process_and_supported_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], peer: str,
+) -> None:
     monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
     expected = ["pr-watch", "diff", "example/repository", "7", "--json"]
     script = (

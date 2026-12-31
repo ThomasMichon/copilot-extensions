@@ -2,7 +2,19 @@
 # Report-only compatibility contract: provision-status-v1
 # Report retained failures without resolving, previewing or constructing runtimes.
 set -uo pipefail
-status="$HOME/.agent-worktrees/logs/provision-status.json"
+_aw_root="${AGENT_WORKTREES_ROOT:-}"
+if [[ -z "$_aw_root" ]]; then
+    _aw_sel="$HOME/.copilot-extensions/install-footprint"
+    _aw_root="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
+    if [[ -f "$_aw_sel" && ! -L "$_aw_sel" ]]; then
+        if printf 'new' | cmp -s - "$_aw_sel" 2>/dev/null \
+            || printf 'new\n' | cmp -s - "$_aw_sel" 2>/dev/null \
+            || printf 'new\r\n' | cmp -s - "$_aw_sel" 2>/dev/null; then
+            _aw_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+        fi
+    fi
+fi
+status="$_aw_root/logs/provision-status.json"
 if [[ ! -e "$status" && ! -L "$status" ]]; then exit 0; fi
 python="$(command -v python3 || command -v python || true)"
 if [[ -z "$python" ]]; then

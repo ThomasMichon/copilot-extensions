@@ -22,10 +22,18 @@ def add_parser(subparsers: Any, repo_type: Any, handler: Any) -> None:
         "complete", allow_abbrev=False,
         help="reconcile this managed local source through its existing Worktrees owner, not finalize",
     )
-    parser.add_argument("--repo", required=True, type=repo_type)
-    parser.add_argument("--expected-branch", required=True)
-    parser.add_argument("--expected-head", required=True)
-    parser.add_argument("--worktrees-command", required=True, type=validate_selector)
+    parser.add_argument("--repo", default=None, type=repo_type)
+    parser.add_argument("--expected-branch", default=None)
+    parser.add_argument("--expected-head", default=None)
+    parser.add_argument("--worktrees-command", default=None, type=validate_selector)
+    parser.add_argument(
+        "--claimant-dir",
+        default=None,
+        help="absolute path to the tracked claimant worktree when running from an arbitrary directory",
+    )
+    from .worktree_author_parsers import add_binding_arguments
+
+    add_binding_arguments(parser)
     parser.add_argument("--dry-run", action="store_true", help="preview source reconciliation; may fetch upstream")
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(handler=handler)
@@ -90,12 +98,22 @@ def run(args: Any, prefix_factory: Callable[[], list[str]] | None = None) -> int
     dispatched, payload, diagnostic = False, None, ""
     try:
         if (
-            not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args.expected_head)
-            or not args.expected_branch or args.expected_branch.startswith(("-", "refs/"))
+            not isinstance(args.repo, str) or not args.repo
+            or not isinstance(args.expected_branch, str) or not args.expected_branch
+            or not isinstance(args.expected_head, str) or not args.expected_head
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args.expected_head)
+            or args.expected_branch.startswith(("-", "refs/"))
             or any(c in args.expected_branch for c in "\0\r\n")
         ):
-            raise ValueError("Completion requires the exact local branch and a full lowercase Git object ID")
-        prefix = prefix_factory() if prefix_factory is not None else [command_path(args.worktrees_command)]
+            raise ValueError(
+                "Completion requires --repo, the exact local --expected-branch, and a full "
+                "lowercase Git --expected-head (or omit all three for active-worktree completion)"
+            )
+        run_kwargs = native_author.claimant_run_kwargs(args)
+        from .worktree_author import resolve_worktrees_prefix
+        prefix = resolve_worktrees_prefix(
+            args, prefix_factory=prefix_factory, command_path_fn=command_path,
+        )
         native_author.capability(args, prefix, "local-source-complete")
         argv = [
             *prefix, "pr-complete", f"--repo={args.repo}",
@@ -104,7 +122,7 @@ def run(args: Any, prefix_factory: Callable[[], list[str]] | None = None) -> int
         if args.dry_run:
             argv.append("--dry-run")
         dispatched = True
-        response = run_command(argv, timeout=90.0)
+        response = run_command(argv, timeout=90.0, **run_kwargs)
         candidate = json.loads(response.stdout)
         if not _valid(candidate, args):
             raise ValueError(RECOVERY)

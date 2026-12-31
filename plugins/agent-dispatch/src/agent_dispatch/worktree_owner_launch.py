@@ -8,14 +8,14 @@ import sys
 from pathlib import Path
 
 from . import peer_launch
-from .install_paths import install_dir, uses_legacy_install_dir
+from .install_paths import install_dir, native_sibling_install_dir
 from .procutil import no_window_kwargs, resolve_runtime_python
 
 
 def _legacy_owner(own_root: Path) -> Path:
-    if not uses_legacy_install_dir(own_root):
+    root = native_sibling_install_dir("agent-worktrees", own_root)
+    if root is None:
         raise ValueError("non-legacy Dispatch requires an installation context")
-    root = Path.home() / ".agent-worktrees"  # marketplace-isolation: allow legacy-compatibility
     tombstone = root / ".installation-ownership.json"
     if tombstone.exists() or tombstone.is_symlink():
         raise ValueError("legacy Worktrees owner has installation-cell ownership")

@@ -7,10 +7,12 @@ import math
 import os
 import re
 import stat
+import sys
 import time
 import uuid
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import Any, BinaryIO
 
 from single_instance_lease.operation import OperationLock
 
@@ -28,7 +30,11 @@ class FoundationStateError(RuntimeError):
     """Missing ownership, corrupt progress or unproved native settlement."""
 
 
-class _SnapshotReplaced(FoundationStateError):
+class FoundationReadError(FoundationStateError):
+    """Transient I/O or concurrent-replacement error while observing foundation state."""
+
+
+class _SnapshotReplaced(FoundationReadError):
     """An ordinary progress file changed between its path and descriptor probes."""
 
 
@@ -36,7 +42,7 @@ class _SnapshotReplaced(FoundationStateError):
 class FoundationOperation:
     operation_id: str
     source_hash: str
-    boot_id: str
+    boot_id: str | None
     state: str
     started_at: float
     finished_at: float | None = None
@@ -44,10 +50,16 @@ class FoundationOperation:
     error: str | None = None
     settled_boot_id: str | None = None
     settled_at: float | None = None
+    recovery_authority: str | None = None
+    released_at: float | None = None
 
     @property
     def fenced(self) -> bool:
-        return self.state in {"running", "interrupted"} and self.settled_at is None
+        return (
+            self.state in {"running", "interrupted"}
+            and self.settled_at is None
+            and self.released_at is None
+        )
 
 
 def _root(root: Path) -> Path:
@@ -58,28 +70,41 @@ def _root(root: Path) -> Path:
 
 
 def _validate(value: object) -> FoundationOperation:
-    fields = set(FoundationOperation.__dataclass_fields__)
+    all_fields = set(FoundationOperation.__dataclass_fields__)
+    release_fields = {"recovery_authority", "released_at"}
+    core_fields = all_fields - release_fields
     if (
-        not isinstance(value, dict) or set(value) != fields | {"schema", "version"}
+        not isinstance(value, dict)
+        or set(value) not in (core_fields | {"schema", "version"}, all_fields | {"schema", "version"})
         or value.get("schema") != SCHEMA or type(value.get("version")) is not int
         or value["version"] != VERSION
     ):
         raise FoundationStateError("unsupported foundation operation schema")
-    data = {key: value[key] for key in fields}
-    for key, pattern in (("operation_id", r"[0-9a-f]{32}"), ("source_hash", r"[0-9a-f]{64}")):
-        if not isinstance(data[key], str) or not re.fullmatch(pattern, data[key]):
-            raise FoundationStateError("malformed foundation operation identity")
-    if not boot.valid_boot_identity(data["boot_id"]):
+    data: dict[str, Any] = {key: value.get(key) for key in all_fields}
+    op_id, src_hash = data["operation_id"], data["source_hash"]
+    if (
+        not isinstance(op_id, str) or not re.fullmatch(r"[0-9a-f]{32}", op_id)
+        or not isinstance(src_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", src_hash)
+    ):
+        raise FoundationStateError("malformed foundation operation identity")
+    authority, released = data["recovery_authority"], data["released_at"]
+    if (authority is None) != (released is None):
+        raise FoundationStateError("malformed foundation recovery-authorization evidence")
+    boot_id = data["boot_id"]
+    if authority is None:
+        if not isinstance(boot_id, str) or not boot.valid_boot_identity(boot_id):
+            raise FoundationStateError("malformed foundation admission boot identity")
+    elif boot_id is not None and (not isinstance(boot_id, str) or not boot.valid_boot_identity(boot_id)):
         raise FoundationStateError("malformed foundation admission boot identity")
     state = data["state"]
     if not isinstance(state, str) or state not in {"running", "completed", "failed", "interrupted"}:
         raise FoundationStateError("malformed foundation operation state")
-    for key in ("started_at", "finished_at", "settled_at"):
+    for key in ("started_at", "finished_at", "settled_at", "released_at"):
         number = data[key]
         if number is None and key != "started_at":
             continue
         try:
-            valid = type(number) in (int, float) and math.isfinite(number) and number >= 0
+            valid = isinstance(number, (int, float)) and type(number) is not bool and math.isfinite(number) and number >= 0
         except OverflowError:
             valid = False
         if not valid:
@@ -101,13 +126,35 @@ def _validate(value: object) -> FoundationOperation:
     settled, settled_at = data["settled_boot_id"], data["settled_at"]
     if (settled is None) != (settled_at is None) or (
         settled is not None and (
-            state != "interrupted" or not boot.valid_boot_identity(settled)
-            or settled == data["boot_id"]
-            or settled.split(":", 1)[0] != data["boot_id"].split(":", 1)[0]
+            state != "interrupted" or not isinstance(settled, str) or not boot.valid_boot_identity(settled)
+            or boot_id is None
+            or settled == boot_id
+            or settled.split(":", 1)[0] != boot_id.split(":", 1)[0]
         )
     ):
         raise FoundationStateError("malformed foundation positive-settlement evidence")
-    return FoundationOperation(**data)
+    if authority is not None and (
+        authority != "operator_repair"
+        or settled is not None
+        or state != "interrupted"
+        or data["finished_at"] is None
+        or not error
+    ):
+        raise FoundationStateError("malformed foundation recovery-authorization evidence")
+    return FoundationOperation(
+        operation_id=op_id,
+        source_hash=src_hash,
+        boot_id=boot_id,
+        state=state,
+        started_at=float(data["started_at"]),
+        finished_at=None if data["finished_at"] is None else float(data["finished_at"]),
+        exit_code=code,
+        error=error,
+        settled_boot_id=settled,
+        settled_at=None if settled_at is None else float(settled_at),
+        recovery_authority=authority,
+        released_at=None if released is None else float(released),
+    )
 
 
 def _plain(info: os.stat_result) -> bool:
@@ -123,8 +170,8 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return value
 
 
-def _open_read(path: Path):
-    if os.name != "nt":
+def _open_read(path: Path) -> BinaryIO:
+    if sys.platform != "win32":
         return os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb")
     import ctypes
     import msvcrt
@@ -163,7 +210,7 @@ def read(root: Path) -> FoundationOperation | None:
         except _SnapshotReplaced as error:
             attempts += 1
             if attempts == 3:
-                raise FoundationStateError(
+                raise FoundationReadError(
                     "foundation operation changed during repeated observation",
                 ) from error
 
@@ -178,10 +225,10 @@ def _read_snapshot(root: Path) -> FoundationOperation | None:
         except FileNotFoundError:
             return None
         except OSError as error:
-            raise FoundationStateError(f"foundation artifacts unavailable: {type(error).__name__}") from error
+            raise FoundationReadError(f"foundation artifacts unavailable: {type(error).__name__}") from error
         raise FoundationStateError("foundation progress missing for existing artifacts")
     except OSError as error:
-        raise FoundationStateError(f"foundation state unavailable: {type(error).__name__}") from error
+        raise FoundationReadError(f"foundation state unavailable: {type(error).__name__}") from error
     try:
         if not _plain(before) or before.st_size > MAX_BYTES:
             raise FoundationStateError("foundation operation must be a bounded plain file")
@@ -192,10 +239,13 @@ def _read_snapshot(root: Path) -> FoundationOperation | None:
             if not os.path.samestat(before, opened):
                 raise _SnapshotReplaced("foundation operation changed during observation")
             raw = stream.read(MAX_BYTES + 1)
+    except OSError as error:
+        raise FoundationReadError(f"foundation state unavailable: {type(error).__name__}") from error
+    try:
         if len(raw) > MAX_BYTES:
             raise FoundationStateError("foundation operation exceeds its size bound")
         return _validate(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object))
-    except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as error:
+    except (UnicodeError, ValueError, TypeError, RecursionError) as error:
         raise FoundationStateError(f"foundation state unavailable: {type(error).__name__}") from error
 
 
@@ -212,6 +262,8 @@ def _owned(root: Path, custody: OperationLock | BorrowedCustody) -> Path:
 
 
 def _move_windows(temporary: Path, path: Path) -> None:
+    if sys.platform != "win32":
+        raise FoundationStateError("Windows move helper called on non-Windows platform")
     import ctypes
     from ctypes import wintypes
 
@@ -223,7 +275,7 @@ def _move_windows(temporary: Path, path: Path) -> None:
 
 
 def _publish(temporary: Path, path: Path) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         deadline = time.monotonic() + 2
         while True:
             try:
@@ -231,7 +283,7 @@ def _publish(temporary: Path, path: Path) -> None:
                 break
             except OSError as error:
                 # MoveFileEx can refuse even a delete-sharing reader until it closes.
-                if error.winerror not in {5, 32, 33} or time.monotonic() >= deadline:
+                if getattr(error, "winerror", None) not in {5, 32, 33} or time.monotonic() >= deadline:
                     raise
                 time.sleep(.01)
         return
@@ -248,6 +300,9 @@ def _write(
 ) -> FoundationOperation:
     root = _owned(root, custody)
     document = {"schema": SCHEMA, "version": VERSION, **asdict(value)}
+    if document["recovery_authority"] is None and document["released_at"] is None:
+        document.pop("recovery_authority")
+        document.pop("released_at")
     value = _validate(document)
     path = root / FILENAME
     temporary = root / f".foundation-operation-{uuid.uuid4().hex}.tmp"
@@ -294,7 +349,7 @@ def _admit_queue(root: Path, custody: OperationLock | BorrowedCustody) -> None:
             request = core._request(row, root)
             if not request.unresolved:
                 continue
-            if enclosing and request == current.request and request.state == "running":
+            if enclosing and current is not None and request == current.request and request.state == "running":
                 current.assert_owned()
                 continue
             raise FoundationStateError("foundation fenced by unsettled queue transaction")
@@ -346,6 +401,17 @@ def reconcile_lost(root: Path, custody: OperationLock) -> FoundationOperation | 
     return operation
 
 
+def _different_boot(operation: FoundationOperation, current: str | None) -> str | None:
+    if (
+        not boot.valid_boot_identity(current) or operation.boot_id is None
+        or current == operation.boot_id
+        or current is None
+        or current.split(":", 1)[0] != operation.boot_id.split(":", 1)[0]
+    ):
+        return None
+    return current
+
+
 def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOperation | None:
     """Explicitly settle an old-boot fence, retaining the interrupted outcome."""
     root = _owned(root, custody)
@@ -353,17 +419,72 @@ def recover_after_restart(root: Path, custody: OperationLock) -> FoundationOpera
     if operation is None or not operation.fenced:
         return operation
     try:
-        current = boot.kernel_boot_identity()
+        probed = boot.kernel_boot_identity()
     except Exception as error:
         raise FoundationStateError(f"foundation boot evidence unavailable: {type(error).__name__}") from error
-    if (
-        not boot.valid_boot_identity(current) or current == operation.boot_id
-        or current.split(":", 1)[0] != operation.boot_id.split(":", 1)[0]
-    ):
+    current = _different_boot(operation, probed)
+    if current is None:
         raise FoundationStateError("foundation recovery requires a different native kernel boot")
     if read(root) != operation:
         raise FoundationStateError("foundation recovery state changed during observation")
     return _write(root, replace(
         operation, state="interrupted", finished_at=operation.finished_at or time.time(),
         error=operation.error or "owner_lost_custody", settled_boot_id=current, settled_at=time.time(),
+    ), custody)
+
+
+def release_for_manual_continuation(
+    root: Path, custody: OperationLock, *, reason: str = "manual_continuation_unconfirmed",
+) -> FoundationOperation | None:
+    """Release an unsettled foundation fence under custody without claiming settlement."""
+    root = _owned(root, custody)
+    operation = read(root)
+    if operation is None or not operation.fenced:
+        return operation
+    try:
+        probed: str | None = boot.kernel_boot_identity()
+    except Exception:
+        probed = None
+    current = _different_boot(operation, probed)
+    if read(root) != operation:
+        raise FoundationStateError("foundation state changed during manual continuation")
+    now = time.time()
+    if current is not None:
+        return _write(root, replace(
+            operation, state="interrupted", finished_at=operation.finished_at or now,
+            error=operation.error or "owner_lost_custody", settled_boot_id=current, settled_at=now,
+        ), custody)
+    return _write(root, replace(
+        operation, state="interrupted", finished_at=operation.finished_at or now,
+        exit_code=None, error=operation.error or reason,
+        settled_boot_id=None, settled_at=None,
+        recovery_authority="operator_repair", released_at=now,
+    ), custody)
+
+
+def write_retained_uncertain_marker(
+    root: Path, custody: OperationLock, *, reason: str = "retained_uncertain_foundation",
+) -> FoundationOperation:
+    """Record an explicitly uncertain, non-fenced boundary when existing artifacts remain."""
+    root = _owned(root, custody)
+    try:
+        current: str | None = boot.kernel_boot_identity()
+        if not boot.valid_boot_identity(current):
+            current = None
+    except Exception:
+        current = None
+    now = time.time()
+    return _write(root, FoundationOperation(
+        operation_id=uuid.uuid4().hex,
+        source_hash="0" * 64,
+        boot_id=current,
+        state="interrupted",
+        started_at=now,
+        finished_at=now,
+        exit_code=None,
+        error=reason,
+        settled_boot_id=None,
+        settled_at=None,
+        recovery_authority="operator_repair",
+        released_at=now,
     ), custody)

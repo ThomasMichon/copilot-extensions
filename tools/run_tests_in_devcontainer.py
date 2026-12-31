@@ -2,7 +2,7 @@
 """Run a plugin's pytest suite inside the test-isolation devcontainer.
 
 Phase 1 of the ``devcontainer-test-isolation`` effort
-(``efforts/active/devcontainer-test-isolation/README.md``): invokes the
+(``efforts/2026/12/13 devcontainer-test-isolation/README.md``): invokes the
 ``.devcontainer/test-isolation/devcontainer.json`` spec and runs
 ``tools/run-plugin-tests.py`` *inside* it, a real OS-level filesystem/
 privilege boundary atop that runner's process-level containment. Phase 2
@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import json
 import os
 import shutil
 import signal
@@ -46,10 +45,15 @@ import sys
 import tarfile
 import tempfile
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 import _devcontainer_host_admission as _admission
 import _devcontainer_network_scope as _net_scope
 import _devcontainer_selection as _selection
+import _devcontainer_setup as _setup
+
+if sys.platform == "win32":
+    raise SystemExit("The test-isolation wrapper requires POSIX signal support; run it on Linux.")
 
 REPO = Path(__file__).resolve().parents[1]
 # A NAMED alternate config (``.devcontainer/<name>/devcontainer.json``),
@@ -221,29 +225,7 @@ def _create_bounded_volume(volume_name: str) -> None:
 
 def _bring_up(instance_label: str, config_path: Path) -> str:
     """Run ``devcontainer up`` and return the resulting container id."""
-    exe = _devcontainer_exe()
-    args = [
-        exe, "up",
-        "--workspace-folder", str(REPO),
-        "--config", str(config_path),
-        "--id-label", f"devcontainer-test-isolation.instance={instance_label}",
-    ]
-    res = subprocess.run(args, capture_output=True, text=True, timeout=1800)
-    if res.returncode != 0:
-        raise SystemExit(f"devcontainer up failed: {res.stderr.strip() or res.stdout.strip()}")
-    container_id = None
-    for line in res.stdout.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        container_id = obj.get("containerId") or container_id
-    if not container_id:
-        raise SystemExit("could not determine containerId from `devcontainer up` output")
-    return container_id
+    return _setup.bring_up(_devcontainer_exe(), REPO, instance_label, config_path)
 
 
 def _tracked_paths(*, include_untracked: bool) -> list[str]:
@@ -385,7 +367,9 @@ def _reject_resource_overrides_exceeding_container_ceilings(passthrough: list[st
     REDUCED ceiling, and memory+temp COMBINED against a reduced memory
     ceiling: `/tmp` is memory-backed tmpfs sharing the SAME cgroup, so
     two individually-safe values can together still exceed it."""
-    requested = {"--max-memory-mb": None, "--max-processes": None, "--max-temp-mb": None}
+    requested: dict[str, int | None] = {
+        "--max-memory-mb": None, "--max-processes": None, "--max-temp-mb": None,
+    }
     for i, arg in enumerate(passthrough):
         name, eq, value_str = arg.partition("=")
         canonical = _canonicalize_flag(name)
@@ -542,7 +526,9 @@ _MINIMAL_GIT_CONFIG = (
 )
 
 
-def _materialized_git_dir(stack: contextlib.ExitStack, passthrough: list[str]) -> Path:
+def _materialized_git_dir(
+    stack: contextlib.ExitStack, passthrough: list[str], *, paths: list[str] | None = None,
+) -> Path:
     """Return a path to a self-contained ``.git`` directory to copy into
     the container, containing ONLY the object closure of ``HEAD`` and the
     ``--changed`` diff base -- never the full repository history (every
@@ -606,6 +592,9 @@ def _materialized_git_dir(stack: contextlib.ExitStack, passthrough: list[str]) -
         if base_resolves and _changed_mode_active(passthrough)
         else ["HEAD"]
     )
+    pinned_main = _git_rev_parse("refs/remotes/origin/main")
+    if pinned_main is not None:
+        bundle_refs.append(pinned_main)
 
     bundle_res = subprocess.run(
         ["git", "-C", str(REPO), "bundle", "create", str(bundle_file), *bundle_refs],
@@ -631,6 +620,10 @@ def _materialized_git_dir(stack: contextlib.ExitStack, passthrough: list[str]) -
 
     (merged / "config").write_text(_MINIMAL_GIT_CONFIG)
     shutil.rmtree(merged / "hooks", ignore_errors=True)
+    if pinned_main is not None:
+        from devcontainer_source_identity import pin_source_inputs
+        source_paths = _tracked_paths(include_untracked=False) if paths is None else paths
+        pin_source_inputs(merged, REPO, pinned_main, source_paths, _scrubbed_git_env())
     return merged
 
 
@@ -656,8 +649,9 @@ def _write_tar_of_repo(dest: Path, passthrough: list[str], *, include_untracked:
     _warn_about_hidden_tracked_file_flags()
     real_repo = Path(os.path.realpath(REPO))
     with tarfile.open(dest, mode="w") as tar, contextlib.ExitStack() as stack:
-        tar.add(_materialized_git_dir(stack, passthrough), arcname=".git")
-        for rel_path in _tracked_paths(include_untracked=include_untracked):
+        source_paths = _tracked_paths(include_untracked=include_untracked)
+        tar.add(_materialized_git_dir(stack, passthrough, paths=source_paths), arcname=".git")
+        for rel_path in source_paths:
             abs_path = REPO / rel_path
             if not os.path.lexists(abs_path):
                 continue
@@ -832,7 +826,7 @@ _CLEANUP_DEFERRED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 @contextlib.contextmanager
-def _cleanup_signals_deferred():
+def _cleanup_signals_deferred() -> Iterator[None]:
     """Defer every `_CLEANUP_DEFERRED_SIGNALS` signal for a cleanup step
     (``_tear_down``/``_cleanup_orphan``): RECORD receipt instead of acting
     immediately, restore the previous handlers once cleanup finishes, then

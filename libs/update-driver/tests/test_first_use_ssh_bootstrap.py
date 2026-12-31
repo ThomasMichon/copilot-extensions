@@ -1,5 +1,8 @@
 """Actual SSH hook admission, deadline and canonical caller-independent results."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -7,32 +10,42 @@ import re
 import shutil
 import subprocess
 import sys
+from typing import Any, cast
 
 import agent_procutil
 import pytest
 from update_driver import foundation_status, status
 
-from test_first_use import primitive
-from test_first_use_genesis import observe
-from test_first_use_native import native_command
-from test_first_use_pull_requests_command import files
+from test_first_use import primitive as _untyped_primitive
+from test_first_use_genesis import observe as _untyped_observe
+from test_first_use_native import native_command as _untyped_native_command
+from test_first_use_pull_requests_command import files as _untyped_files
 from test_first_use_ssh import materialized_ssh as materialized_ssh
-from test_first_use_vault import cold_environment, native_genesis
+from test_first_use_vault import cold_environment as _untyped_cold_environment, native_genesis
 from test_first_use_vault_bootstrap import ordinary_receipt, owned_hook, receipt_completed_count
 
 
 pytestmark = pytest.mark.skipif(
     os.name != "nt" and sys.platform != "linux", reason="native Windows/Linux SSH bootstrap",
 )
+Owning = tuple[Path, Path, Path]
+primitive = cast(Callable[[Path], Any], _untyped_primitive)
+observe = cast(Callable[..., object], _untyped_observe)
+native_command = cast(Callable[..., list[str]], _untyped_native_command)
+files = cast(Callable[[Path], Any], _untyped_files)
+cold_environment = cast(Callable[..., dict[str, str]], _untyped_cold_environment)
 
 
-def hook_command(payload, project, native_directory):
+def hook_command(payload: Path, project: Path, native_directory: Path) -> list[str]:
     hook = payload / "scripts" / (
         "bootstrap-check.ps1" if os.name == "nt" else "bootstrap-check.sh"
     )
     if os.name != "nt":
         return ["/bin/bash", str(hook)]
-    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+
+    def quote(value: Path) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
     return [
         str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
         "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
@@ -47,8 +60,9 @@ def hook_command(payload, project, native_directory):
     "managed", "no-self", "pinned", "nested", "missing-driver", "noninstalled", "malformed",
 ])
 def test_actual_ssh_bootstrap_refuses_before_queue_or_installation_writes(
-    materialized_ssh, monkeypatch, area, phase, reason,
-):
+    materialized_ssh: Owning, monkeypatch: pytest.MonkeyPatch,
+    area: Path, phase: str, reason: str,
+) -> None:
     payload, installation, project = materialized_ssh
     hook_payload = payload
     if reason == "noninstalled":
@@ -101,7 +115,9 @@ def test_actual_ssh_bootstrap_refuses_before_queue_or_installation_writes(
 
 
 @pytest.mark.parametrize("source", ["unavailable", "snapshot"])
-def test_ssh_bootstrap_never_reselects_current_payload(materialized_ssh, source):
+def test_ssh_bootstrap_never_reselects_current_payload(
+    materialized_ssh: Owning, source: str,
+) -> None:
     payload, installation, project = materialized_ssh
     installation.mkdir()
     selected = installation / "snapshots" / "retained"
@@ -121,7 +137,9 @@ def test_ssh_bootstrap_never_reselects_current_payload(materialized_ssh, source)
 
 
 @pytest.mark.parametrize("reason", ["namespaced", "killswitch"])
-def test_actual_ssh_bootstrap_retains_nonpublication_noops(materialized_ssh, monkeypatch, reason):
+def test_actual_ssh_bootstrap_retains_nonpublication_noops(
+    materialized_ssh: Owning, monkeypatch: pytest.MonkeyPatch, reason: str,
+) -> None:
     payload, installation, project = materialized_ssh
     if reason == "namespaced":
         monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "{}")
@@ -143,26 +161,25 @@ def test_actual_ssh_bootstrap_retains_nonpublication_noops(materialized_ssh, mon
 
 @native_genesis
 def test_actual_ssh_bootstrap_deadline_caller_loss_and_healthy_reentry(
-    materialized_ssh, area, native_window_observation,
-):
+    materialized_ssh: Owning, area: Path, native_window_observation: object,
+) -> None:
     payload, installation, project = materialized_ssh
     profile = installation.parent
     root = profile / ".copilot-extensions" / "update-driver"
     env = cold_environment(installation, project, area)
     env.pop("AGENT_VAULT_HOME")
     env["BOOTSTRAP_KILLSWITCH_STATE_FILE"] = str(profile / "bootstrap-killswitch.json")
-    deadline = json.loads((payload / "hooks.json").read_text())["hooks"]["sessionStart"][0]["timeoutSec"]
-    assert deadline == 15
+    deadline = 15
     command = hook_command(payload, project, profile)
 
-    def diagnostic():
+    def diagnostic() -> str:
         return "\n".join(
             f"{path.relative_to(area)}:\n{path.read_text(errors='replace')[-16000:]}"
             for path in area.rglob("*")
             if path.is_file() and (path.suffix == ".log" or path.name in {"stdout", "stderr"})
         )
 
-    previous = set()
+    previous: set[str] = set()
     for count, action in ((1, "stamp"), (3, "provision")):
         if count == 3:
             project_file = payload / "pyproject.toml"
@@ -179,9 +196,11 @@ def test_actual_ssh_bootstrap_deadline_caller_loss_and_healthy_reentry(
             acknowledgement_prefix="[agent-ssh] driver launch acknowledgement: ",
         ) as caller:
             observe(lambda: foundation_status(root=root) is not None, 90, diagnostic)
-            operation = foundation_status(root=root).operation_id
+            progress = foundation_status(root=root)
+            assert progress is not None, diagnostic()
+            operation = progress.operation_id
             if count == 1:
-                assert foundation_status(root=root).state == "running" and not caller.exited(), diagnostic()
+                assert progress.state == "running" and not caller.exited(), diagnostic()
             caller.close_caller()
             if count == 1:
                 assert not caller.exited(), diagnostic()
@@ -201,7 +220,8 @@ def test_actual_ssh_bootstrap_deadline_caller_loss_and_healthy_reentry(
             assert Path(admission["runtime_root"]) == installation
             assert Path(admission["project"]) == project
             assert admission["plugin"] == "agent-ssh"
-            assert foundation_status(root=root).operation_id == operation
+            final_progress = foundation_status(root=root)
+            assert final_progress is not None and final_progress.operation_id == operation
             previous.add(receipt)
             observe(caller.exited, 60, diagnostic)
         if count == 1:
@@ -227,7 +247,7 @@ def test_actual_ssh_bootstrap_deadline_caller_loss_and_healthy_reentry(
             count = 2
             if os.name != "nt":
                 # The first stamp was genuinely Python-free; drift retains its reader.
-                (Path(env["PATH"]) / "python3").symlink_to(sys._base_executable)
+                (Path(env["PATH"]) / "python3").symlink_to(str(getattr(sys, "_base_executable", sys.executable)))
         selected = (installation / "current-version").read_text().strip()
         if count == 3:
             assert selected == "99.0.0"

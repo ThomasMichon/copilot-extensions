@@ -6,13 +6,13 @@ import asyncio
 from dataclasses import replace
 import json
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .acquisition_contract import AcquisitionRefused
 from .acquisition_custody import decode
 from .acquisition_executor import executor
 from .acquisition_store import AcquisitionStore
-from .creation_custody import CreationJournal
+from .creation_custody import CreationJournal, CreationRequest
 from .local_host_transport import LocalHostTransport
 from .local_launch_owner import require_local
 from .runtime_custody import RuntimeCustodyError
@@ -32,7 +32,7 @@ _OPTIONS = {
 async def start(
     frontend: CreationFrontend, target: SpawnTarget, *, key: str,
     prompt: str | None, **options: Any,
-) -> tuple[Session, dict]:
+) -> tuple[Session, dict[str, Any]]:
     from . import workspace_creation as workspace
     from .creation_allocation import creation_request
     from .hosting_policy import require_target_hosting
@@ -53,7 +53,9 @@ async def start(
             if prior["runtime_custody_json"] != frontend.admission.document():
                 raise RuntimeCustodyError("Original creation cannot replace its frontend admission")
             if prior["state"] == "complete":
-                journal.complete_launch(request, journal.read_launch(request)["handoff"]["id"])
+                # The read admitted this replay; continue with the row's retained original identity.
+                prior_request = CreationRequest("workspace", prior["key_digest"], prior["creation_facts_json"])
+                journal.complete_launch(prior_request, journal.read_launch(prior_request)["handoff"]["id"])
                 session = manager.get_session(prior["session_id"])
                 saved = decode(prior["worktree_json"])
                 if (
@@ -75,13 +77,14 @@ async def start(
     target = SpawnTarget.from_json(json.dumps(facts["target"]))
     options, prompt = facts["options"], facts["prompt"]
     target.env = {**target.env, **(options.get("env_overrides") or {})}
+    project = cast(str, target.project)  # creation_request() requires a project
     saved = decode(row["worktree_json"])
     worktree_id, delivery_id = saved["id"], f"creation:{request.key_digest}"
     with executor(db, f"creation:{request.key_digest}"):
         async with workspace._fresh_start_locks.setdefault(worktree_id, asyncio.Lock()):
             with executor(db, worktree_id):
                 frontend.require_current()
-                current, head = await workspace._workspace(target.project, worktree_id, expected=saved)
+                current, head = await workspace._workspace(project, worktree_id, expected=saved)
                 if not workspace._sessionless(manager, current, head, worktree_id):
                     raise AcquisitionRefused("creation_history_occupied", "workspace is not positively sessionless")
                 target = replace(target, worktree_id=worktree_id, cwd=saved["path"], explicit_cwd=True)
@@ -93,7 +96,7 @@ async def start(
 
                 async def before_launch() -> None:
                     frontend.require_current()
-                    current, head = await workspace._workspace(target.project, worktree_id, expected=saved)
+                    current, head = await workspace._workspace(project, worktree_id, expected=saved)
                     frontend.require_current()
                     if not workspace._sessionless(manager, current, head, worktree_id):
                         raise AcquisitionRefused("live_holder", "workspace changed during original preparation")
@@ -107,7 +110,7 @@ async def start(
                 owner.require_ready()
                 if not db.reserve_worktree_ownership(worktree_id, session.session_id, now=time.time()):
                     raise AcquisitionRefused("live_holder", "workspace ownership fence refused original creation")
-                current, head = await workspace._workspace(target.project, worktree_id, expected=saved)
+                current, head = await workspace._workspace(project, worktree_id, expected=saved)
                 owner.require_ready()
                 if head is not None or current.get("session_count") != 0:
                     raise AcquisitionRefused("live_holder", "workspace changed before original binding")
@@ -115,36 +118,36 @@ async def start(
                 def before_bind() -> None:
                     owner.require_ready()
                     if not journal.begin_binding(
-                        request, frontend.installation, frontend.admission, owner.handoff_id, now=time.time(),
+                        owner.request, frontend.installation, frontend.admission, owner.handoff_id, now=time.time(),
                     ):
                         raise RuntimeCustodyError("Original creation binding remains held; do not replay")
                     owner.require_ready()
 
                 await workspace.worktree_command(
-                    ["bind-session", "--session-id", session.acp_session_id, "--worktree-id", worktree_id,
+                    ["bind-session", "--session-id", cast(str, session.acp_session_id), "--worktree-id", worktree_id,
                      "--worktree-dir", saved["path"]], target.project, before_spawn=before_bind,
                 )
-                _, head = await workspace._workspace(target.project, worktree_id, expected=saved)
+                _, head = await workspace._workspace(project, worktree_id, expected=saved)
                 if head != session.acp_session_id:
                     raise RuntimeCustodyError("Original creation binding did not prove its native head")
-                journal.report_binding(request, owner.handoff_id, now=time.time())
+                journal.report_binding(owner.request, owner.handoff_id, now=time.time())
                 owner.require_ready()
                 LocalHostTransport.capture(owner, session)
                 turn_index = None
                 if prompt:
                     async with session._turn_start_lock:
-                        _, head = await workspace._workspace(target.project, worktree_id, expected=saved)
+                        _, head = await workspace._workspace(project, worktree_id, expected=saved)
                         owner.require_ready()
                         if head != session.acp_session_id or session.turn_count != 0:
                             raise RuntimeCustodyError("Original creation first prompt lost its native head or turn")
                         journal.begin_delivery(
-                            request, frontend.installation, frontend.admission, owner.handoff_id,
+                            owner.request, frontend.installation, frontend.admission, owner.handoff_id,
                             turn_index=session.turn_count,
                         )
                         turn_index = await manager._submit_prompt_locked(
                             session.session_id, prompt, no_resume=True, delivery_id=delivery_id,
                         )
-                journal.complete_launch(request, owner.handoff_id)
+                journal.complete_launch(owner.request, owner.handoff_id)
                 store.release_workspace_gate(worktree_id, delivery_id)
                 return session, {
                     "version": 1, "status": "complete", "worktree": saved,

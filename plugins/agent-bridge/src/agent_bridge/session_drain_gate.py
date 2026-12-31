@@ -76,6 +76,13 @@ class _SessionDrainGateMixin:
         if value == self._draining:
             return
         self._draining = value
+        db = getattr(self, "_db", None) or getattr(self, "db", None)
+        wakeup = getattr(db, "live_inbox_wakeup", None)
+        if wakeup is not None:
+            if value:
+                wakeup.notify_all()
+            else:
+                wakeup.reopen()
         if value:
             self._draining_since = time.time()
             self._drain_reason = reason

@@ -127,22 +127,32 @@ def _validate_summary(summary: dict[str, Any]) -> ComposerSummary:
 
 def _resolve_command(preferred: str | None = None) -> list[str]:
     if preferred:
+        target = preferred
         if (
             os.name == "nt"
-            and os.path.splitext(preferred)[1].casefold() == ".ps1"
+            and not os.path.isabs(target)
+            and "/" not in target
+            and "\\" not in target
+        ):
+            resolved = shutil.which(target)  # marketplace-isolation: allow legacy-compatibility-delegate
+            if resolved:
+                target = resolved
+        if (
+            os.name == "nt"
+            and os.path.splitext(target)[1].casefold() == ".ps1"
         ):
             host = shutil.which("pwsh.exe") or shutil.which("powershell.exe")
             if not host:
                 raise KnowledgePluginError(
-                    f"resolved command {preferred!r} is a PowerShell script "
+                    f"resolved command {target!r} is a PowerShell script "
                     "but neither pwsh.exe nor powershell.exe was found on "
                     "PATH to host it"
                 )
             return [
                 host, "-NoProfile", "-NoLogo",
-                "-ExecutionPolicy", "Bypass", "-File", preferred,
+                "-ExecutionPolicy", "Bypass", "-File", target,
             ]
-        return [preferred]
+        return [target]
     # Legacy compatibility fallback: only reached when no caller (bind_knowledge.py's
     # --agent-worktrees-path, or this script's own --agent-worktrees-path) supplied
     # the session-catalog-resolved command.

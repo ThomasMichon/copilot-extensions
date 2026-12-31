@@ -3,20 +3,44 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-import re
-import time
+from enum import Enum
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import aiohttp
 
 from .komodo_evidence import native_fingerprint
 from .komodo_roles import KomodoRoleProvider
+from .komodo_workload_specs import (
+    CompanionServiceSpec,
+    ConfigMountSpec,
+    VolumeMountSpec,
+    assert_container_unchanged,
+    build_stack_compose,
+    expected_volume_map,
+    extract_incumbent_companion_config,
+    parse_stack_services,
+    service_config_revision,
+    validate_companion_dag,
+    validate_incumbent_compose,
+    validate_service_mounts,
+    validate_shared_config_mounts,
+    verify_stack_service_container,
+)
 from .node_journal import NodeJournal
 from .operations import OperationIntent, TargetReceipt
 from .planning import PlanError, canonical, decode, digest, identifier, integer
+from .podman_verifier import (
+    normalize_image_digest,
+    verify_podman_engine_observation,
+    verify_podman_volume_identity,
+    verify_rootless_podman_socket,
+)
 from .role_bindings import ProviderInstance, RoleBinding
 from .runtime_admission import AdmissionAuthority, Permit
 
@@ -25,9 +49,14 @@ MAX_RESPONSE = 256 * 1024
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
 _IMAGE = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}\Z")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_RUNTIME_ENGINES = frozenset({"docker", "podman"})
 
 
-def object_id(value: dict) -> str:
+def _podman_volume_identity(value: object) -> dict[str, Any]:
+    return verify_podman_volume_identity(value, require_rootless_storage=True)
+
+
+def object_id(value: object) -> str:
     """Full Komodo resources use BSON JSON, unlike resource list items."""
     if not isinstance(value, dict):
         raise PlanError("Komodo original resource identity is unavailable")
@@ -36,10 +65,10 @@ def object_id(value: dict) -> str:
             or type(raw.get("$oid")) is not str
             or not re.fullmatch(r"[0-9a-f]{24}", raw["$oid"])):
         raise PlanError("Komodo original resource identity is unavailable")
-    return raw["$oid"]
+    return str(raw["$oid"])
 
 
-def server_identity(value: dict) -> dict:
+def server_identity(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise PlanError("Komodo selected Server identity is unavailable")
     config, info = value.get("config"), value.get("info")
@@ -51,7 +80,7 @@ def server_identity(value: dict) -> dict:
             "config": config, "public_key": info["public_key"]}
 
 
-def volume_identity(value: dict) -> dict:
+def volume_identity(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise PlanError("Komodo existing persistent volume identity is unavailable")
     if (value.get("Driver") != "local" or value.get("Scope") != "local"
@@ -88,8 +117,14 @@ class KomodoWorkloadSelection:
     previous_container: str | None = None
     trusted_systemd: bool = False
     seconds: int = 30
+    runtime_engine: str = "docker"
+    podman_socket: str | None = None
+    engine_observation: bytes | None = None
+    extra_volumes: tuple[VolumeMountSpec, ...] = ()
+    config_mounts: tuple[ConfigMountSpec, ...] = ()
+    companion_services: tuple[CompanionServiceSpec, ...] = ()
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if (type(self.instance) is not ProviderInstance or type(self.binding) is not RoleBinding
                 or self.instance.implementation != "komodo"
                 or self.binding.provider != self.instance.name
@@ -98,13 +133,29 @@ class KomodoWorkloadSelection:
             raise PlanError("Komodo workload requires one exact independently admitted role")
         if set(self.binding.requires) - set(KomodoRoleProvider.contract.capabilities):
             raise PlanError("Komodo workload has unsupported provider requirements")
+        if self.runtime_engine not in _RUNTIME_ENGINES:
+            raise PlanError("Komodo workload runtime_engine must be 'docker' or 'podman'")
+        if self.runtime_engine == "podman":
+            if self.podman_socket is None:
+                raise PlanError("Komodo Podman workload requires explicit rootless podman_socket evidence")
+            verify_rootless_podman_socket(self.podman_socket)
+            if self.engine_observation is None:
+                raise PlanError("Komodo Podman workload requires canonical engine_observation evidence")
+        elif self.podman_socket is not None or self.engine_observation is not None:
+            raise PlanError("Komodo Docker workload cannot supply Podman socket or engine observation")
         for value in (self.fleet, self.installation, self.policy_revision,
                       self.controller, self.custody_ref):
             identifier(value, "Komodo workload owner reference")
         for value in (self.binding.role, self.binding.resource):
             if not _NAME.fullmatch(value):
                 raise PlanError("Komodo workload requires an exact Compose name")
-        if ((_IMAGE.fullmatch(self.image) is None and _DIGEST.fullmatch(self.image) is None)
+        if self.runtime_engine == "podman":
+            canonical_image_id = normalize_image_digest(self.image_id, label="Komodo workload image_id")
+            if (_IMAGE.fullmatch(self.image) is None and _DIGEST.fullmatch(self.image) is None):
+                raise PlanError("Komodo workload requires immutable image identities")
+            if _DIGEST.fullmatch(self.image) and self.image != canonical_image_id:
+                raise PlanError("Komodo workload requires immutable image identities")
+        elif ((_IMAGE.fullmatch(self.image) is None and _DIGEST.fullmatch(self.image) is None)
                 or _DIGEST.fullmatch(self.image_id) is None
                 or _DIGEST.fullmatch(self.image) and self.image != self.image_id):
             raise PlanError("Komodo workload requires immutable image identities")
@@ -122,12 +173,46 @@ class KomodoWorkloadSelection:
                 or (endpoint.scheme == "http" and endpoint.hostname not in ("127.0.0.1", "::1"))):
             raise PlanError("Komodo requires selected TLS or authenticated loopback publication")
         server = self._record(self.server)
-        server_identity(server)
-        volumes = [volume_identity(self._record(raw)) for raw in
+        srv_ident = server_identity(server)
+        if self.runtime_engine == "podman":
+            assert self.podman_socket is not None
+            verify_podman_engine_observation(
+                self.engine_observation,
+                expected_socket=self.podman_socket,
+                expected_server_public_key=str(srv_ident["public_key"]),
+            )
+        vol_check = _podman_volume_identity if self.runtime_engine == "podman" else volume_identity
+        volumes = [vol_check(self._record(raw)) for raw in
                    (self.home_volume, self.workspace_volume)]
         if (volumes[0]["Name"] == volumes[1]["Name"]
                 or any(not _NAME.fullmatch(item["Name"]) for item in volumes)):
             raise PlanError("Komodo workload persistent volumes must be distinct exact names")
+        reserved_targets: tuple[str, ...] = ("/home/vscode", "/workspaces")
+        if self.trusted_systemd:
+            reserved_targets = (*reserved_targets, "/run", "/run/lock")
+        validate_service_mounts(reserved_targets, self.extra_volumes, self.config_mounts)
+        base_volume_names = {volumes[0]["Name"], volumes[1]["Name"]}
+        seen_records: dict[str, bytes] = {
+            volumes[0]["Name"]: self.home_volume,
+            volumes[1]["Name"]: self.workspace_volume,
+        }
+        for vol in self.extra_volumes:
+            if vol.name in base_volume_names:
+                raise PlanError("Komodo workload extra volume names must be distinct from base volumes")
+            vol_check(self._record(vol.volume_record))
+            seen_records[vol.name] = vol.volume_record
+        validate_companion_dag(self.binding.role, self.companion_services)
+        validate_shared_config_mounts({
+            self.binding.role: self.config_mounts,
+            **{comp.name: comp.config_mounts for comp in self.companion_services},
+        })
+        for comp in self.companion_services:
+            for vol in comp.volumes:
+                vol_check(self._record(vol.volume_record))
+                prior_record = seen_records.get(vol.name)
+                if prior_record is not None and prior_record != vol.volume_record:
+                    raise PlanError("Komodo workload shared volume records disagree")
+                seen_records[vol.name] = vol.volume_record
         if self.stack_id is None:
             if self.previous_config is not None or self.previous_container is not None:
                 raise PlanError("Komodo new Stack cannot claim incumbent custody")
@@ -136,19 +221,16 @@ class KomodoWorkloadSelection:
             if self.previous_config is None or self.previous_container is None:
                 raise PlanError("Komodo incumbent requires independently authenticated custody")
             previous = self._record(self.previous_config)
-            compose = decode(previous.get("file_contents", "").encode())
-            expected = self.compose()
-            old_image = compose.get("services", {}).get(self.binding.role, {}).get("image")
-            if (not isinstance(old_image, str)
-                    or not (_IMAGE.fullmatch(old_image) or _DIGEST.fullmatch(old_image))):
-                raise PlanError("Komodo incumbent image is not immutable")
-            expected["services"][self.binding.role]["image"] = old_image
-            if (compose != expected or previous != self.config(contents=previous["file_contents"])
+            file_contents = previous.get("file_contents")
+            if not isinstance(file_contents, str):
+                raise PlanError("Komodo incumbent configuration or storage differs from selection")
+            validate_incumbent_compose(decode(file_contents.encode()), self.compose())
+            if (previous != self.config(contents=file_contents)
                     or not re.fullmatch(r"mounts-v2:[0-9a-f]{64}", self.previous_container)):
                 raise PlanError("Komodo incumbent configuration or storage differs from selection")
 
     @staticmethod
-    def _record(raw: bytes) -> dict:
+    def _record(raw: bytes) -> dict[str, Any]:
         if type(raw) is not bytes:
             raise PlanError("Komodo selection requires immutable canonical owner records")
         value = decode(raw)
@@ -161,30 +243,25 @@ class KomodoWorkloadSelection:
         return digest({"controller": self.controller, "server": object_id(self._record(self.server)),
                        "project": self.binding.resource})
 
-    def compose(self) -> dict:
-        home, workspace = (self._record(raw)["Name"] for raw in
+    def compose(self) -> dict[str, Any]:
+        home, workspace = (str(self._record(raw)["Name"]) for raw in
                            (self.home_volume, self.workspace_volume))
-        service = {
-            "image": self.image, "pull_policy": "never", "restart": "unless-stopped",
-            "cpus": self.cpu_millis / 1000, "mem_limit": self.memory_bytes,
-            "memswap_limit": self.memory_bytes,
-            "volumes": [
-                {"type": "volume", "source": "home", "target": "/home/vscode"},
-                {"type": "volume", "source": "workspace", "target": "/workspaces"},
-            ],
-            "labels": {"fleet-manager.owner": self.resource},
-        }
-        if self.trusted_systemd:
-            service.update(cap_add=["SYS_ADMIN"], tty=True,
-                           environment={"container": "docker"},
-                           tmpfs=["/run:rw,exec,nosuid,size=256m",
-                                  "/run/lock:rw,exec,nosuid,size=64m"])
-        return {"services": {self.binding.role: service},
-                "volumes": {"home": {"external": True, "name": home},
-                            "workspace": {"external": True, "name": workspace}}}
+        return build_stack_compose(
+            primary_role=self.binding.role,
+            primary_image=self.image,
+            primary_cpu_millis=self.cpu_millis,
+            primary_memory_bytes=self.memory_bytes,
+            resource=self.resource,
+            home_volume_name=home,
+            workspace_volume_name=workspace,
+            trusted_systemd=self.trusted_systemd,
+            extra_volumes=self.extra_volumes,
+            config_mounts=self.config_mounts,
+            companion_services=self.companion_services,
+        )
 
-    def config(self, *, contents: str | None = None) -> dict:
-        config = dict.fromkeys((
+    def config(self, *, contents: str | None = None) -> dict[str, Any]:
+        config: dict[str, Any] = dict.fromkeys((
             "swarm_id", "linked_repo", "repo", "commit", "clone_path", "git_account",
             "webhook_secret", "run_directory", "registry_provider", "registry_account",
             "compose_cmd_wrapper", "environment",
@@ -210,19 +287,40 @@ class KomodoWorkloadSelection:
 
     @property
     def deployment_digest(self) -> str:
-        return digest({
+        vol_check = _podman_volume_identity if self.runtime_engine == "podman" else volume_identity
+        payload: dict[str, Any] = {
             "contract": CONTRACT, "instance": self.instance.as_dict(),
             "binding": self.binding.as_dict(), "fleet": self.fleet,
             "installation": self.installation, "generation": self.generation,
             "policy_revision": self.policy_revision,
             "endpoint": self.endpoint, "controller": self.controller,
             "server": server_identity(self._record(self.server)), "custody": self.custody_ref,
-            "volumes": [volume_identity(self._record(raw)) for raw in
+            "volumes": [vol_check(self._record(raw)) for raw in
                         (self.home_volume, self.workspace_volume)],
             "config": self.config(), "image_id": self.image_id, "stack_id": self.stack_id,
             "previous_config": None if self.previous_config is None else decode(self.previous_config),
             "previous_container": self.previous_container, "seconds": self.seconds,
-        })
+        }
+        if (self.runtime_engine != "docker" or self.extra_volumes
+                or self.config_mounts or self.companion_services):
+            extra_identities: list[dict[str, Any]] = []
+            seen_extra: set[str] = set()
+            for vol in (*self.extra_volumes, *(v for c in self.companion_services for v in c.volumes)):
+                if vol.name not in seen_extra:
+                    extra_identities.append(vol_check(self._record(vol.volume_record)))
+                    seen_extra.add(vol.name)
+            payload.update(
+                runtime_engine=self.runtime_engine,
+                podman_socket=self.podman_socket,
+                engine_observation_sha256=(
+                    None if self.engine_observation is None else digest(decode(self.engine_observation))
+                ),
+                extra_volumes=[vol.as_dict() for vol in self.extra_volumes],
+                extra_volume_identities=extra_identities,
+                config_mounts=[cm.as_dict() for cm in self.config_mounts],
+                companion_services=[comp.as_dict() for comp in self.companion_services],
+            )
+        return digest(payload)
 
 
 @dataclass(frozen=True)
@@ -234,7 +332,7 @@ class KomodoProjectCensus:
     observed_at: int
     valid_until: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if (type(self.server_fingerprint) is not str
                 or not re.fullmatch(r"[0-9a-f]{64}", self.server_fingerprint)
                 or type(self.projects) is not tuple or len(self.projects) > 256
@@ -253,10 +351,10 @@ class KomodoWorkloadOwner:
 
     def __init__(self, *, current: Callable[[], KomodoWorkloadSelection],
                  credentials: Callable[[], tuple[str, str] | str],
-                 custody: Callable[[KomodoWorkloadSelection], AbstractContextManager],
+                 custody: Callable[[KomodoWorkloadSelection], AbstractContextManager[Callable[[], Any]]],
                  journal: NodeJournal, admission: AdmissionAuthority,
                  authority: str, clock: Callable[[], int],
-                 current_projects: Callable[[KomodoWorkloadSelection], KomodoProjectCensus] | None = None):
+                 current_projects: Callable[[KomodoWorkloadSelection], KomodoProjectCensus] | None = None) -> None:
         if not all(map(callable, (current, credentials, custody, clock))):
             raise PlanError("Komodo workload requires existing code-registered owners")
         if current_projects is not None and not callable(current_projects):
@@ -265,11 +363,11 @@ class KomodoWorkloadOwner:
         self.journal, self.admission, self.authority, self.clock = journal, admission, authority, clock
         self.current_projects = current_projects
 
-    def _selected(self, request: OperationIntent, expected: str | None = None):
+    def _selected(self, request: OperationIntent, expected: str | None = None) -> KomodoWorkloadSelection:
         selected = self.current()
         if type(selected) is not KomodoWorkloadSelection:
             raise PlanError("Komodo workload selection is unavailable")
-        value = request.to_dict()
+        value: dict[str, Any] = cast(Any, request).to_dict()
         content = selected.deployment_digest
         if (self.clock() >= selected.valid_until or value["command"] != "manager.converge"
                 or value["authority"] != self.authority or value["target"] != selected.binding.target
@@ -295,6 +393,9 @@ class KomodoWorkloadOwner:
             self.admission.discard(permits[0])
 
     async def _converge(self, request: OperationIntent, permits: list[Permit]) -> TargetReceipt:
+        journal = cast(Any, self.journal)
+        req_any = cast(Any, request)
+        receipt_cls = cast(Any, TargetReceipt)
         permit = permits[0]
         selected = self._selected(request)
         content = selected.deployment_digest
@@ -303,7 +404,7 @@ class KomodoWorkloadOwner:
             if not callable(custody_check):
                 raise PlanError("Komodo workload requires an active exact-resource custody checkpoint")
 
-            def checkpoint():
+            def checkpoint() -> None:
                 nonlocal permit
                 self._selected(request, content)
                 if custody_check() is not None:
@@ -315,14 +416,14 @@ class KomodoWorkloadOwner:
                 if time.monotonic() >= deadline:
                     raise PlanError("Komodo workload response deadline expired")
 
-            def project_absent():
+            def project_absent() -> None:
                 checkpoint()
                 if self.current_projects is None:
                     raise PlanError("Komodo creation requires current authenticated native project absence")
                 census = self.current_projects(selected)
                 now = self.clock()
                 if (type(census) is not KomodoProjectCensus
-                        or census.server_fingerprint != digest(server_identity(decode(selected.server)))
+                        or census.server_fingerprint != digest(server_identity(selected._record(selected.server)))
                         or not census.observed_at <= now < census.valid_until
                         or selected.binding.resource in census.projects):
                     raise PlanError("Komodo current authenticated project absence is unproved")
@@ -332,7 +433,7 @@ class KomodoWorkloadOwner:
                 trust_env=False, cookie_jar=aiohttp.DummyCookieJar(),
                 connector=aiohttp.TCPConnector(limit=1),
             ) as client:
-                async def call(path, payload):
+                async def call(path: str, payload: dict[str, Any]) -> Any:
                     checkpoint()
                     supplied = self.credentials()
                     if type(supplied) is str:
@@ -359,7 +460,7 @@ class KomodoWorkloadOwner:
                                 if len(data) > MAX_RESPONSE:
                                     raise PlanError("Komodo workload response exceeds byte bound")
                             result = decode(bytes(data))
-                            expected_type = list if path in (
+                            expected_type: type[Any] = list if path in (
                                 "/read/ListStacks", "/read/ListComposeProjects", "/read/ListStackServices",
                             ) else dict
                             if type(result) is not expected_type:
@@ -371,32 +472,94 @@ class KomodoWorkloadOwner:
                     checkpoint()
                     return result
 
-                async def prerequisites():
+                async def prerequisites() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
                     if await call("/read/GetVersion", {}) != {"version": "2.3.4"}:
                         raise PlanError("Komodo workload requires the qualified 2.3.4 API")
-                    server = await call("/read/GetServer", {"server": server_id})
-                    if server_identity(server) != server_identity(decode(selected.server)):
+                    server: dict[str, Any] = await call("/read/GetServer", {"server": server_id})
+                    if server_identity(server) != server_identity(selected._record(selected.server)):
                         raise PlanError("Komodo selected physical Server changed")
-                    periphery = await call("/read/GetPeripheryInformation", {"server": server_id})
+                    periphery: dict[str, Any] = await call(
+                        "/read/GetPeripheryInformation", {"server": server_id}
+                    )
                     if (periphery.get("version") != "2.3.4"
                             or periphery.get("docker_connected") is not True
                             or periphery.get("public_key") != server["info"]["public_key"]):
                         raise PlanError("Komodo current Periphery identity differs from selection")
-                    for raw in (selected.home_volume, selected.workspace_volume):
-                        volume = decode(raw)
+                    if selected.runtime_engine == "podman":
+                        assert selected.podman_socket is not None
+                        verify_podman_engine_observation(
+                            selected.engine_observation,
+                            expected_socket=selected.podman_socket,
+                            expected_server_public_key=str(periphery["public_key"]),
+                        )
+                    vol_check = (
+                        _podman_volume_identity
+                        if selected.runtime_engine == "podman"
+                        else volume_identity
+                    )
+                    volume_records: list[bytes] = [selected.home_volume, selected.workspace_volume]
+                    seen_vol_names = {
+                        str(selected._record(selected.home_volume)["Name"]),
+                        str(selected._record(selected.workspace_volume)["Name"]),
+                    }
+                    for vol in (*selected.extra_volumes,
+                                *(v for c in selected.companion_services for v in c.volumes)):
+                        if vol.name not in seen_vol_names:
+                            volume_records.append(vol.volume_record)
+                            seen_vol_names.add(vol.name)
+                    for raw in volume_records:
+                        volume = selected._record(raw)
                         actual = await call("/read/InspectVolume",
                                             {"server": server_id, "volume": volume["Name"]})
-                        if volume_identity(actual) != volume_identity(volume):
+                        if vol_check(actual) != vol_check(volume):
                             raise PlanError("Komodo original persistent volume changed")
-                    image = await call("/read/InspectImage", {"server": server_id, "image": selected.image})
-                    if (image.get("Id") != selected.image_id
-                            or selected.image != selected.image_id
-                            and selected.image not in image.get("RepoDigests", [])):
-                        raise PlanError("Komodo selected image is unavailable on the exact Server")
-                    return image
 
-                async def stack_read(stack_id):
-                    stack = await call("/read/GetStack", {"stack": stack_id})
+                    async def check_image(img_ref: str, img_id: str) -> dict[str, Any]:
+                        inspected = cast(
+                            dict[str, Any],
+                            await call("/read/InspectImage", {"server": server_id, "image": img_ref}),
+                        )
+                        if selected.runtime_engine == "podman":
+                            expected_id = normalize_image_digest(img_id)
+                            observed_id = normalize_image_digest(inspected.get("Id"))
+                            if (observed_id != expected_id
+                                    or img_ref != expected_id
+                                    and img_ref not in inspected.get("RepoDigests", [])):
+                                raise PlanError("Komodo selected image is unavailable on the exact Server")
+                        elif (inspected.get("Id") != img_id
+                                or img_ref != img_id
+                                and img_ref not in inspected.get("RepoDigests", [])):
+                            raise PlanError("Komodo selected image is unavailable on the exact Server")
+                        return inspected
+
+                    images: dict[str, dict[str, Any]] = {
+                        selected.binding.role: await check_image(selected.image, selected.image_id),
+                    }
+                    for comp in selected.companion_services:
+                        images[comp.name] = await check_image(comp.image, comp.image_id)
+                    return images, periphery
+
+                async def inspect_incumbent_image(img_ref: str) -> tuple[dict[str, Any], str]:
+                    inspected = cast(
+                        dict[str, Any],
+                        await call("/read/InspectImage", {"server": server_id, "image": img_ref}),
+                    )
+                    repo_digests = inspected.get("RepoDigests")
+                    digest_list = repo_digests if isinstance(repo_digests, list) else []
+                    if selected.runtime_engine == "podman":
+                        observed_id = normalize_image_digest(inspected.get("Id"))
+                        if img_ref != observed_id and img_ref not in digest_list:
+                            raise PlanError("Komodo incumbent companion image is unavailable on the exact Server")
+                        return inspected, observed_id
+                    observed_id_raw = inspected.get("Id")
+                    if (type(observed_id_raw) is not str
+                            or _DIGEST.fullmatch(observed_id_raw) is None
+                            or img_ref != observed_id_raw and img_ref not in digest_list):
+                        raise PlanError("Komodo incumbent companion image is unavailable on the exact Server")
+                    return inspected, observed_id_raw
+
+                async def stack_read(stack_id: str) -> dict[str, Any]:
+                    stack = cast(dict[str, Any], await call("/read/GetStack", {"stack": stack_id}))
                     if (object_id(stack) != stack_id or stack.get("name") != selected.binding.resource
                             or stack.get("template") is not False
                             or stack.get("config", {}).get("server_id") != server_id
@@ -413,41 +576,77 @@ class KomodoWorkloadOwner:
                         raise PlanError("Komodo original Stack still has unfinished backend work")
                     return stack
 
-                async def readback(stack_id, *, expected_native=None):
+                async def readback(
+                    stack_id: str, *, expected_native: str | None = None,
+                ) -> dict[str, Any]:
                     stack = await stack_read(stack_id)
                     if stack["config"] != selected.config():
                         raise PlanError("Komodo Stack configuration differs from admitted content")
                     services = await call("/read/ListStackServices", {"stack": stack_id})
-                    if (not isinstance(services, list) or len(services) != 1
-                            or services[0].get("stack_id") != stack_id
-                            or services[0].get("service") != selected.binding.role):
-                        raise PlanError("Komodo Stack service set differs from admitted workload")
-                    container = await call("/read/InspectStackContainer",
-                                           {"stack": stack_id, "service": selected.binding.role})
+                    expected_services = {
+                        selected.binding.role,
+                        *(comp.name for comp in selected.companion_services),
+                    }
+                    parse_stack_services(
+                        services,
+                        stack_id=stack_id,
+                        expected_services=expected_services,
+                        require_all_present=True,
+                    )
+                    container = cast(
+                        dict[str, Any],
+                        await call("/read/InspectStackContainer",
+                                   {"stack": stack_id, "service": selected.binding.role}),
+                    )
                     if expected_native is not None and native_fingerprint(container) != expected_native:
                         raise PlanError("Komodo original no-deploy container was replaced or changed")
-                    image = await prerequisites()
-                    _verify_container(container, selected, image=image)
+                    companion_containers: dict[str, dict[str, Any]] = {
+                        comp.name: cast(
+                            dict[str, Any],
+                            await call("/read/InspectStackContainer",
+                                       {"stack": stack_id, "service": comp.name}),
+                        )
+                        for comp in selected.companion_services
+                    }
+                    images, periphery = await prerequisites()
+                    _verify_container(
+                        container, selected, image=images[selected.binding.role],
+                        periphery=periphery,
+                    )
+                    for comp in selected.companion_services:
+                        _verify_companion_container(
+                            companion_containers[comp.name], selected, comp,
+                            image=images[comp.name], periphery=periphery,
+                        )
                     if (await stack_read(stack_id))["config"] != selected.config():
                         raise PlanError("Komodo Stack changed during current readback")
-                    after = await call("/read/InspectStackContainer",
-                                       {"stack": stack_id, "service": selected.binding.role})
-                    if (native_fingerprint(after) != native_fingerprint(container)
-                            or any(after.get("State", {}).get(key) != container["State"].get(key)
-                                   for key in ("Running", "Status", "Paused", "Restarting",
-                                               "Dead", "Pid", "StartedAt"))):
-                        raise PlanError("Komodo current container changed during readback")
+                    after = cast(
+                        dict[str, Any],
+                        await call("/read/InspectStackContainer",
+                                   {"stack": stack_id, "service": selected.binding.role}),
+                    )
+                    assert_container_unchanged(container, after, fingerprint=native_fingerprint)
+                    for comp in selected.companion_services:
+                        comp_after = cast(
+                            dict[str, Any],
+                            await call("/read/InspectStackContainer",
+                                       {"stack": stack_id, "service": comp.name}),
+                        )
+                        assert_container_unchanged(
+                            companion_containers[comp.name], comp_after,
+                            fingerprint=native_fingerprint,
+                        )
                     return {"deployment": content, "stack": stack_id, "container": container["Id"],
                             "config": digest(stack["config"]), "image": selected.image_id}
 
-                server_id = object_id(decode(selected.server))
+                server_id = object_id(selected._record(selected.server))
                 checkpoint()
-                held = self.journal.inspect_named_external(resource=selected.resource)
+                held = journal.inspect_named_external(resource=selected.resource)
                 if (held is not None and held.to_dict()["request_digest"] != request.request_digest
                         and held.to_dict()["status"] in ("accepted", "unknown")):
                     raise PlanError("Komodo physical workload has an unsettled original operation")
-                image = await prerequisites()
-                prior = self.journal.inspect(request)
+                images, periphery = await prerequisites()
+                prior = journal.inspect(request)
                 needs_deploy = True
                 if prior is None or prior.to_dict()["status"] == "accepted":
                     if selected.stack_id is None:
@@ -458,88 +657,165 @@ class KomodoWorkloadOwner:
                             raise PlanError("Komodo matching names do not establish Stack or project custody")
                     else:
                         stack = await stack_read(selected.stack_id)
-                        if stack["config"] != decode(selected.previous_config):
+                        if (selected.previous_config is None
+                                or stack["config"] != decode(selected.previous_config)):
                             raise PlanError("Komodo independently admitted incumbent configuration changed")
-                        before = await call("/read/InspectStackContainer", {
-                            "stack": selected.stack_id, "service": selected.binding.role})
+                        before = cast(
+                            dict[str, Any],
+                            await call("/read/InspectStackContainer", {
+                                "stack": selected.stack_id, "service": selected.binding.role}),
+                        )
                         if native_fingerprint(before) != selected.previous_container:
                             raise PlanError("Komodo independently admitted incumbent container changed")
                         if stack["config"] == selected.config():
-                            _verify_container(before, selected, image=image, ready=False)
+                            _verify_container(
+                                before, selected, image=images[selected.binding.role],
+                                periphery=periphery, ready=False,
+                            )
                             needs_deploy = before["State"]["Running"] is not True
+                        if selected.companion_services or stack["config"] != selected.config():
+                            services = await call("/read/ListStackServices", {"stack": selected.stack_id})
+                            expected_services = {
+                                selected.binding.role,
+                                *(comp.name for comp in selected.companion_services),
+                            }
+                            service_containers = parse_stack_services(
+                                services,
+                                stack_id=selected.stack_id,
+                                expected_services=expected_services,
+                                require_all_present=False,
+                            )
+                            if service_containers.get(selected.binding.role) is False:
+                                raise PlanError("Komodo Stack service set differs from admitted workload")
+                            if selected.companion_services:
+                                prev_compose = decode(stack["config"]["file_contents"].encode())
+                                prev_services = (
+                                    prev_compose.get("services")
+                                    if isinstance(prev_compose, dict)
+                                    else None
+                                )
+                                if not isinstance(prev_services, dict):
+                                    raise PlanError("Komodo incumbent configuration is unavailable")
+                                for comp in selected.companion_services:
+                                    if not service_containers.get(comp.name, False):
+                                        needs_deploy = True
+                                        continue
+                                    prev_image, prev_config_revision = extract_incumbent_companion_config(
+                                        prev_services, comp.name,
+                                    )
+                                    comp_before = cast(
+                                        dict[str, Any],
+                                        await call("/read/InspectStackContainer", {
+                                            "stack": selected.stack_id, "service": comp.name}),
+                                    )
+                                    if prev_image == comp.image:
+                                        comp_image = images[comp.name]
+                                        comp_image_id = comp.image_id
+                                    else:
+                                        comp_image, comp_image_id = await inspect_incumbent_image(prev_image)
+                                    _verify_companion_container(
+                                        comp_before,
+                                        selected,
+                                        comp,
+                                        image=comp_image,
+                                        expected_image=prev_image,
+                                        expected_image_id=comp_image_id,
+                                        expected_config_revision=prev_config_revision,
+                                        periphery=periphery,
+                                        ready=False,
+                                    )
+                                    if comp_before["State"].get("Running") is not True:
+                                        needs_deploy = True
                     checkpoint()
-                receipt = self.journal.accept_named_external(request, resource=selected.resource)
-                facts = self.journal.external_evidence(request)
-                status = receipt.to_dict()["status"]
+                receipt = cast(
+                    TargetReceipt,
+                    journal.accept_named_external(request, resource=selected.resource),
+                )
+                facts: dict[str, Any] = journal.external_evidence(request)
+                status = cast(Any, receipt).to_dict()["status"]
                 if status in ("succeeded", "failed"):
                     outcome = facts.get("outcome")
-                    if outcome is None or digest(outcome) != receipt.to_dict()["result_ref"]:
+                    if outcome is None or digest(outcome) != cast(Any, receipt).to_dict()["result_ref"]:
                         raise PlanError("Komodo original terminal evidence is unavailable")
                     if status == "succeeded" and await readback(outcome["stack"]) != outcome:
                         raise PlanError("Komodo current workload differs from its original outcome")
                     checkpoint()
                     return receipt
                 if status == "accepted":
-                    self.journal.retain_external_evidence(
+                    journal.retain_external_evidence(
                         request, name="selection", evidence={"deployment": content})
-                    self.journal.retain_external_evidence(
+                    journal.retain_external_evidence(
                         request, name="decision", evidence={
                             "mode": "mutation" if needs_deploy else "read-only",
                             "stack": selected.stack_id})
-                    if not self.journal.begin_external(request):
+                    if not journal.begin_external(request):
                         raise PlanError("Komodo original workload attempt already began")
                     stack_id = selected.stack_id
                     if stack_id is None:
                         project_absent()
-                        created = await call("/write/CreateStack", {
-                            "name": selected.binding.resource, "config": selected.config()})
+                        created = cast(
+                            dict[str, Any],
+                            await call("/write/CreateStack", {
+                                "name": selected.binding.resource, "config": selected.config()}),
+                        )
                         stack_id = object_id(created)
                         if (created.get("name") != selected.binding.resource
                                 or created.get("template") is not False
                                 or created.get("config") != selected.config()):
                             raise PlanError("Komodo Stack creation response differs from selected content")
-                    elif decode(selected.previous_config) != selected.config():
-                        updated = await call("/write/UpdateStack",
-                                             {"id": stack_id, "config": selected.config()})
+                    elif selected.previous_config is not None and decode(selected.previous_config) != selected.config():
+                        updated = cast(
+                            dict[str, Any],
+                            await call("/write/UpdateStack",
+                                       {"id": stack_id, "config": selected.config()}),
+                        )
                         if (object_id(updated) != stack_id
                                 or updated.get("name") != selected.binding.resource
                                 or updated.get("template") is not False
                                 or updated.get("config") != selected.config()):
                             raise PlanError("Komodo Stack update response differs from selected content")
-                    self.journal.retain_external_evidence(request, name="stack", evidence={"id": stack_id})
+                    journal.retain_external_evidence(request, name="stack", evidence={"id": stack_id})
                     if (await stack_read(stack_id))["config"] != selected.config():
                         raise PlanError("Komodo write did not retain the exact selected configuration")
                     if needs_deploy:
                         await prerequisites()
                         if selected.stack_id is None:
                             project_absent()
-                        deployment = await call("/execute/DeployStack", {
-                            "stack": stack_id, "services": [], "stop_time": None})
+                        deployment = cast(
+                            dict[str, Any],
+                            await call("/execute/DeployStack", {
+                                "stack": stack_id, "services": [], "stop_time": None}),
+                        )
                         _verify_update(deployment, stack_id)
-                        self.journal.retain_external_evidence(
+                        journal.retain_external_evidence(
                             request, name="deployment", evidence={"id": object_id(deployment), "stack": stack_id})
                     else:
                         outcome = await readback(stack_id, expected_native=selected.previous_container)
-                        self.journal.retain_external_evidence(request, name="outcome", evidence=outcome)
-                    facts = self.journal.external_evidence(request)
+                        journal.retain_external_evidence(request, name="outcome", evidence=outcome)
+                    facts = journal.external_evidence(request)
                 if facts.get("selection") != {"deployment": content}:
                     raise PlanError("Komodo original workload selection evidence changed")
                 if "outcome" not in facts:
-                    deployment = facts.get("deployment")
-                    if deployment is None:
+                    deployment_fact = facts.get("deployment")
+                    if deployment_fact is None:
                         if facts.get("decision") != {"mode": "read-only", "stack": selected.stack_id}:
-                            return self.journal.inspect(request)
+                            return cast(TargetReceipt, journal.inspect(request))
+                        if selected.stack_id is None:
+                            raise PlanError("Komodo read-only recovery requires incumbent stack identity")
                         outcome = await readback(
                             selected.stack_id, expected_native=selected.previous_container)
-                        self.journal.retain_external_evidence(request, name="outcome", evidence=outcome)
-                        facts = self.journal.external_evidence(request)
+                        journal.retain_external_evidence(request, name="outcome", evidence=outcome)
+                        facts = journal.external_evidence(request)
                 if "outcome" not in facts:
-                    deployment = facts["deployment"]
-                    stack_id = deployment["stack"]
+                    deployment_fact = facts["deployment"]
+                    stack_id = deployment_fact["stack"]
                     while True:
-                        update = await call("/read/GetUpdate", {"id": deployment["id"]})
+                        update = cast(
+                            dict[str, Any],
+                            await call("/read/GetUpdate", {"id": deployment_fact["id"]}),
+                        )
                         _verify_update(update, stack_id)
-                        if object_id(update) != deployment["id"]:
+                        if object_id(update) != deployment_fact["id"]:
                             raise PlanError("Komodo original deployment update identity changed")
                         if update["status"] == "Complete":
                             break
@@ -549,35 +825,40 @@ class KomodoWorkloadOwner:
                         await stack_read(stack_id)
                         await prerequisites()
                         outcome = {"deployment": content, "stack": stack_id,
-                                   "failed_update": deployment["id"]}
+                                   "failed_update": deployment_fact["id"]}
                         terminal = "failed"
                     else:
                         outcome = await readback(stack_id)
                         terminal = "succeeded"
-                    self.journal.retain_external_evidence(request, name="outcome", evidence=outcome)
+                    journal.retain_external_evidence(request, name="outcome", evidence=outcome)
                 else:
                     outcome = facts["outcome"]
                     terminal = "failed" if "failed_update" in outcome else "succeeded"
                     if terminal == "succeeded" and await readback(outcome["stack"]) != outcome:
                         raise PlanError("Komodo retained outcome lacks current authenticated readback")
                     if terminal == "failed":
-                        update = await call("/read/GetUpdate", {"id": outcome["failed_update"]})
+                        update = cast(
+                            dict[str, Any],
+                            await call("/read/GetUpdate", {"id": outcome["failed_update"]}),
+                        )
                         _verify_update(update, outcome["stack"])
                         if (object_id(update) != outcome["failed_update"]
                                 or update["status"] != "Complete" or update["success"] is not False
                                 or (await stack_read(outcome["stack"]))["config"] != selected.config()):
                             raise PlanError("Komodo original failed outcome remains unconfirmed")
                 checkpoint()
-                value = request.to_dict()
+                value = req_any.to_dict()
                 del value["parameters"]
                 value.update(schema="fleet-manager.target-receipt", status=terminal,
-                             sequence=self.journal.inspect(request).to_dict()["sequence"] + 1,
+                             sequence=journal.inspect(request).to_dict()["sequence"] + 1,
                              request_digest=request.request_digest, result_ref=digest(outcome))
-                return self.journal.reconcile(
-                    request, TargetReceipt.from_dict(value), checkpoint=checkpoint)
+                return cast(
+                    TargetReceipt,
+                    journal.reconcile(request, receipt_cls.from_dict(value), checkpoint=checkpoint),
+                )
 
 
-def _verify_update(value: dict, stack: str) -> None:
+def _verify_update(value: dict[str, Any], stack: str) -> None:
     object_id(value)
     if (value.get("operation") != "DeployStack"
             or value.get("target") != {"type": "Stack", "id": stack}
@@ -589,91 +870,98 @@ def _verify_update(value: dict, stack: str) -> None:
         raise PlanError("Komodo deployment response is not the original Stack operation")
 
 
-def _verify_container(value: dict, selected: KomodoWorkloadSelection, *,
-                      image: dict, ready: bool = True) -> None:
-    if (not isinstance(value, dict) or any(
-        not isinstance(value.get(key), dict) for key in ("State", "Config", "HostConfig")
-    )):
-        raise PlanError("Komodo current container inspection is incomplete")
-    state, config, host = (value.get(key) or {} for key in ("State", "Config", "HostConfig"))
-    labels = config.get("Labels") or {}
-    allowed_caps = (["SYS_ADMIN"], ["CAP_SYS_ADMIN"]) if selected.trusted_systemd else (None, [])
-    if (not value.get("Id") or value.get("Image") != selected.image_id
-            or config.get("Image") != selected.image
-            or ready and (state.get("Running") is not True or state.get("Status") != "running")
-            or ready and (type(state.get("Pid")) is not int or state["Pid"] <= 0
-                          or not state.get("StartedAt"))
-            or any(state.get(key) is not False for key in ("Paused", "Restarting", "Dead"))
-            or labels.get("fleet-manager.owner") != selected.resource
-            or labels.get("com.docker.compose.project") != selected.binding.resource
-            or labels.get("com.docker.compose.service") != selected.binding.role
-            or host.get("Privileged") is not False
-            or host.get("RestartPolicy") != {"Name": "unless-stopped", "MaximumRetryCount": 0}
-            or host.get("Memory") != selected.memory_bytes
-            or host.get("MemorySwap") != selected.memory_bytes
-            or host.get("CapAdd") not in allowed_caps
-            or host.get("PidMode", "") != "" or host.get("PortBindings") not in (None, {})
-            or host.get("NetworkMode") != selected.binding.resource + "_default"
-            or host.get("NanoCpus") != selected.cpu_millis * 1000000):
-        raise PlanError("Komodo current container does not satisfy the selected workload")
-    image_config = image.get("Config")
-    if not isinstance(image_config, dict):
-        raise PlanError("Komodo selected image configuration is unavailable")
+class _Unset(Enum):
+    TOKEN = 0
 
-    def environment(items):
-        result = {}
-        if not isinstance(items, list):
-            raise PlanError("Komodo current image environment is unavailable")
-        for item in items:
-            if not isinstance(item, str):
-                raise PlanError("Komodo current image environment is unavailable")
-            key, separator, value = item.partition("=")
-            if not separator or key in result:
-                raise PlanError("Komodo current image environment is ambiguous")
-            result[key] = value
-        return result
 
-    expected_environment = environment(image_config.get("Env") or [])
-    if selected.trusted_systemd:
-        expected_environment["container"] = "docker"
-    if (environment(config.get("Env") or []) != expected_environment
-            or any((config.get(key) or []) != (image_config.get(key) or [])
-                   for key in ("Cmd", "Entrypoint"))
-            or config.get("User", "") != image_config.get("User", "")
-            or config.get("Tty") is not selected.trusted_systemd):
-        raise PlanError("Komodo current container command or image configuration changed")
-    tmpfs = host.get("Tmpfs") or {}
-    if not selected.trusted_systemd:
-        if tmpfs:
-            raise PlanError("Komodo current workload has unselected volatile storage")
-    else:
-        if set(tmpfs) != {"/run", "/run/lock"}:
-            raise PlanError("Komodo trusted systemd volatile storage is incomplete")
-        for path, size in (("/run", 268435456), ("/run/lock", 67108864)):
-            options = set(tmpfs[path].split(","))
-            sizes = {f"size={size}", f"size={size // 1048576}m"}
-            if (len(options & sizes) != 1 or not {"exec", "nosuid"} <= options
-                    or options - sizes - {"rw", "exec", "nosuid"}):
-                raise PlanError("Komodo trusted systemd volatile storage differs from selection")
-    expected = {target: decode(raw)["Name"] for target, raw in (
-        ("/home/vscode", selected.home_volume), ("/workspaces", selected.workspace_volume))}
-    found = {}
-    seen = set()
-    for mount in value.get("Mounts", []):
-        destination = mount.get("Destination")
-        if destination in seen:
-            raise PlanError("Komodo current workload mounts are ambiguous")
-        seen.add(destination)
-        if mount.get("Type") == "tmpfs" and selected.trusted_systemd:
-            if mount.get("Destination") in ("/run", "/run/lock"):
-                continue
-        target = mount.get("Destination")
-        if (target in found or target not in expected or mount.get("Type") != "volume"
-                or mount.get("Name") != expected[target] or mount.get("RW") is not True
-                or mount.get("Source") != decode(
-                    selected.home_volume if target == "/home/vscode" else selected.workspace_volume
-                )["Mountpoint"]):
-            raise PlanError("Komodo current workload storage differs from original volumes")
-        found[target] = mount["Name"]
-    if found != expected:
-        raise PlanError("Komodo current workload persistent storage is incomplete")
+_UNSET = _Unset.TOKEN
+
+
+def _verify_companion_container(
+    value: dict[str, Any],
+    selected: KomodoWorkloadSelection,
+    companion: CompanionServiceSpec,
+    *,
+    image: dict[str, Any],
+    periphery: dict[str, Any] | None = None,
+    ready: bool = True,
+    expected_image: str | None = None,
+    expected_image_id: str | None = None,
+    expected_config_revision: str | None | _Unset = _UNSET,
+) -> None:
+    resolved_config_revision: str | None = (
+        service_config_revision(companion.config_mounts)
+        if isinstance(expected_config_revision, _Unset)
+        else expected_config_revision
+    )
+    verify_stack_service_container(
+        value,
+        runtime_engine=selected.runtime_engine,
+        podman_socket=selected.podman_socket,
+        service=companion.name,
+        image=image,
+        expected_image=companion.image if expected_image is None else expected_image,
+        expected_image_id=companion.image_id if expected_image_id is None else expected_image_id,
+        expected_cpu_millis=companion.cpu_millis,
+        expected_memory_bytes=companion.memory_bytes,
+        expected_owner=selected.resource,
+        expected_project=selected.binding.resource,
+        expected_volumes=expected_volume_map((), companion.volumes),
+        expected_config_mounts={
+            cm.target_path: (cm.source_path, cm.selinux_mode) for cm in companion.config_mounts
+        },
+        expected_config_revision=resolved_config_revision,
+        expected_extra_env=dict(companion.environment) if companion.environment else None,
+        periphery=periphery,
+        trusted_systemd=False,
+        ready=ready,
+    )
+
+
+def _verify_container(
+    value: dict[str, Any],
+    selected: KomodoWorkloadSelection,
+    *,
+    image: dict[str, Any],
+    periphery: dict[str, Any] | None = None,
+    ready: bool = True,
+) -> None:
+    verify_stack_service_container(
+        value,
+        runtime_engine=selected.runtime_engine,
+        podman_socket=selected.podman_socket,
+        service=selected.binding.role,
+        image=image,
+        expected_image=selected.image,
+        expected_image_id=selected.image_id,
+        expected_cpu_millis=selected.cpu_millis,
+        expected_memory_bytes=selected.memory_bytes,
+        expected_owner=selected.resource,
+        expected_project=selected.binding.resource,
+        expected_volumes=expected_volume_map(
+            (("/home/vscode", selected.home_volume), ("/workspaces", selected.workspace_volume)),
+            selected.extra_volumes,
+        ),
+        expected_config_mounts={
+            cm.target_path: (cm.source_path, cm.selinux_mode) for cm in selected.config_mounts
+        },
+        expected_config_revision=service_config_revision(selected.config_mounts),
+        periphery=periphery,
+        trusted_systemd=selected.trusted_systemd,
+        ready=ready,
+    )
+
+
+__all__ = [
+    "CONTRACT",
+    "MAX_RESPONSE",
+    "CompanionServiceSpec",
+    "ConfigMountSpec",
+    "KomodoProjectCensus",
+    "KomodoWorkloadOwner",
+    "KomodoWorkloadSelection",
+    "VolumeMountSpec",
+    "object_id",
+    "server_identity",
+    "volume_identity",
+]

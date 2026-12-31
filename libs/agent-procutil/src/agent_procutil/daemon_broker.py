@@ -62,6 +62,13 @@ WMI_POLICY_HINT = (
     "Defender ASR rule 'Block process creations originating from PSExec and "
     "WMI commands'"
 )
+_WINDOWS_CWD_LIMIT = 258
+
+
+class _WmiActivationError(OSError):
+    def __init__(self, detail: str, *, access_denied: bool = False) -> None:
+        super().__init__(detail)
+        self.access_denied = access_denied
 
 
 def _kernel32() -> Any:
@@ -294,8 +301,17 @@ def _accept_bootstrap(
             drop(connection)
         selector.close()
 
-def _outside_caller_job(process: WindowsDaemonProcess) -> bool:
-    """Observe immediate membership only; this is not durable lifetime proof."""
+def _outside_caller_job(
+    process: WindowsDaemonProcess, bootstrap: WindowsDaemonProcess | None = None,
+) -> bool:
+    """Observe immediate membership only; this is not durable lifetime proof.
+
+    A caller that was itself launched through WMI (a scheduled task or SSH
+    session queueing a durable update) can share the provider's ambient Job.
+    When the WMI-created ``bootstrap`` is also a member, that Job was assigned
+    by the provider rather than by the caller, so it is not a caller cleanup
+    boundary. Tracked launcher-owned scopes are still verified separately.
+    """
     from ctypes import wintypes
     from ._windows_caller_owned import _job_pids
 
@@ -311,7 +327,9 @@ def _outside_caller_job(process: WindowsDaemonProcess) -> bool:
     members = job_pids(None, kernel=kernel)
     if os.getpid() not in members:
         raise OSError("caller Job membership did not identify the caller")
-    # The process's native handle pins this PID throughout adoption.
+    # Native handles pin these PIDs throughout adoption.
+    if bootstrap is not None and bootstrap.pid in members:
+        return True
     return process.pid not in members
 
 
@@ -346,6 +364,12 @@ def _resume(process: WindowsDaemonProcess) -> None:
 def _activate(command: list[str], env: dict[str, str], cwd: str, deadline: float) -> int:
     from . import detached_kwargs, no_window_kwargs
 
+    cwd_length = len(cwd.encode("utf-16-le", errors="surrogatepass")) // 2
+    if cwd_length > _WINDOWS_CWD_LIMIT:
+        raise _WmiActivationError(
+            f"working directory exceeds the Windows launch limit ({cwd_length} > {_WINDOWS_CWD_LIMIT} UTF-16 units); "
+            "use a shorter installation root"
+        )
     powershell = Path(os.environ["SystemRoot"]) / (
         r"System32\WindowsPowerShell\v1.0\powershell.exe"
     )
@@ -359,14 +383,17 @@ def _activate(command: list[str], env: dict[str, str], cwd: str, deadline: float
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _WMI_CREATE],
         input=json.dumps(payload, ensure_ascii=True),
         encoding="utf-8", capture_output=True, timeout=_remaining(deadline),
-        check=False, **no_window_kwargs(),
+        check=False, cwd=powershell.parent, **no_window_kwargs(),
     )
     if result.returncode != 0:
         # Only the fixed-format status line is reported: never echo output
         # that could carry environment or command details.
         status = str(result.stdout or "").strip().splitlines()[-1:] or ["no-status"]
         detail = status[0] if status[0].replace("=", "").replace("_", "").isalnum() else "unknown"
-        raise OSError(f"daemon broker activation failed (Win32_Process.Create {detail[:64]})")
+        raise _WmiActivationError(
+            f"daemon broker activation failed (Win32_Process.Create {detail[:64]})",
+            access_denied=detail in ("returnvalue=2", "returnvalue=3"),
+        )
     try:
         pid = int(result.stdout.strip())
     except ValueError:
@@ -531,7 +558,7 @@ def spawn_brokered_daemon(
                 stage = "child-adoption"
                 with _job_scopes.query_scopes(scopes) as verify:
                     verify(child._handle)
-                    if not _outside_caller_job(child):
+                    if not _outside_caller_job(child, bootstrap):
                         raise OSError("daemon broker child retained the caller's Job")
                 if instance_receipt is not None:
                     from ._daemon_instance_store import bind_process
@@ -571,9 +598,15 @@ def spawn_brokered_daemon(
         problems.extend("child-" + problem for problem in cleanup)
     if problems:
         if activation_detail:
+            policy_hint = (
+                f"; {WMI_POLICY_HINT}"
+                if isinstance(cause, _WmiActivationError) and cause.access_denied
+                or isinstance(cause, OSError) and getattr(cause, "winerror", None) in (5, 1314)
+                else ""
+            )
             message = (
                 "spawn_daemon: Windows durable launch via WMI Win32_Process.Create "
-                f"failed: {activation_detail}; {WMI_POLICY_HINT}; daemon not started"
+                f"failed: {activation_detail}{policy_hint}; daemon not started"
             )
         else:
             message = (
@@ -597,6 +630,41 @@ def spawn_brokered_daemon(
     return child
 
 
+def _open_windows_append_log(path: str) -> Any:
+    """Open a daemon capture log with kernel-atomic FILE_APPEND_DATA on Windows."""
+    if sys.platform != "win32":
+        return open(path, "ab")
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = _kernel32()
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+
+    def opener(target: str, _flags: int) -> int:
+        invalid = ctypes.c_void_p(-1).value
+        deadline = time.monotonic() + 2.0
+        while True:
+            handle = kernel.CreateFileW(target, 0x0004 | 0x00100000, 7, None, 4, 0x00000080, None)
+            if handle is not None and handle != invalid:
+                break
+            err = _windows_ctypes.get_last_error()
+            if err != 32 or time.monotonic() >= deadline:
+                raise _windows_ctypes.WinError(err)
+            time.sleep(0.01)
+        try:
+            open_handle: Callable[[int, int], int] = getattr(msvcrt, "open_osfhandle")
+            return open_handle(int(handle), os.O_WRONLY | getattr(os, "O_BINARY", 0) | os.O_APPEND)
+        except BaseException:
+            kernel.CloseHandle(handle)
+            raise
+
+    return open(path, "ab", opener=opener)
+
+
 def _bootstrap() -> int:
     deadline = time.monotonic() + _TIMEOUT
     cookie = os.environ.pop(_BOOT_COOKIE)
@@ -609,9 +677,12 @@ def _bootstrap() -> int:
             spec = _receive(conn, deadline)
             deadline = min(deadline, float(spec["deadline"]))
             stdio = spec.get("stdio_handles")
-            with open(spec["log_path"], "ab") as output:
+            open_log: Callable[[str], Any] = (
+                _open_windows_append_log if stdio is None else lambda p: open(p, "ab")
+            )
+            with open_log(spec["log_path"]) as output:
                 error_path = spec["stderr_log_path"]
-                error = open(error_path, "ab") if error_path else None
+                error = open_log(error_path) if error_path else None
                 streams: dict[str, Any] = {
                     "stdin": subprocess.DEVNULL, "stdout": output,
                     "stderr": error if error else subprocess.STDOUT,

@@ -1,6 +1,7 @@
 """Opt-in ordinary Windows installation and literal-command generation witness."""
 
 import asyncio
+from collections.abc import Callable, Iterator
 import contextlib
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import shutil
 import socket
 import sys
 import time
+from typing import Any, cast
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -24,12 +26,13 @@ DIAGNOSTIC = "COPILOT_EXTENSIONS_MCP_INCOMING_DIAGNOSTICS"
 _diagnostics_spec = importlib.util.spec_from_file_location(
     "mcp_incoming_fixture_diagnostics", Path(__file__).with_name("incoming_diagnostics.py"),
 )
+assert _diagnostics_spec is not None and _diagnostics_spec.loader is not None
 _diagnostics = importlib.util.module_from_spec(_diagnostics_spec)
 _diagnostics_spec.loader.exec_module(_diagnostics)
 
 
 @pytest.fixture
-def dead_endpoint_port():
+def dead_endpoint_port() -> Iterator[int]:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
         reservation.bind(("127.0.0.1", 0))
         yield reservation.getsockname()[1]
@@ -67,7 +70,7 @@ raise SystemExit(main(args))
 """
 
 
-def payload_copy(root, generation, *, diagnostics=None):
+def payload_copy(root: Path, generation: str, *, diagnostics: Path | None = None) -> tuple[Path, Path]:
     source = REPOSITORY / "plugins" / "agent-mcp"
     payload = root / "plugins" / "agent-mcp"
     ignore = shutil.ignore_patterns("tests", "__pycache__", ".venv", "*.egg-info", "build", "dist")
@@ -103,25 +106,20 @@ def payload_copy(root, generation, *, diagnostics=None):
     )
     if diagnostics is not None:
         _diagnostics.instrument_payload(payload, diagnostics, generation)
-    # This refreshes actual producer bytes, not an installed-slot receipt.
+    # Producer edits leave the footprint declaration unchanged and valid.
     spec = importlib.util.spec_from_file_location(
         f"fixture_footprint_{generation}", REPOSITORY / "libs/installer-engine/installer_engine_footprint.py",
     )
+    assert spec is not None and spec.loader is not None
     owner = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = owner
     spec.loader.exec_module(owner)
-    declaration = payload / "scripts" / "uninstall-profile.json"
-    previous = owner.decode(owner._manifest_text(declaration))
-    current = json.loads(json.dumps(previous))
-    current["producers"] = {
-        scope: owner.producer_digest(payload, scope) for scope in previous["producers"]
-    }
-    owner.require_transition(previous, current, "agent-mcp")
-    declaration.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+    owner.load_manifest(payload / "scripts" / "uninstall-profile.json", "agent-mcp")
     return payload, tripwire
 
 
-async def receive(process):
+async def receive(process: asyncio.subprocess.Process) -> Any:
+    assert process.stdout is not None and process.stderr is not None
     line = await asyncio.wait_for(process.stdout.readline(), 8)
     if not line:
         diagnostic = await asyncio.wait_for(process.stderr.read(), 2)
@@ -129,7 +127,10 @@ async def receive(process):
     return json.loads(line)
 
 
-async def send(process, mid, method, params=None):
+async def send(
+    process: asyncio.subprocess.Process, mid: int, method: str, params: dict[str, Any] | None = None,
+) -> Any:
+    assert process.stdin is not None
     process.stdin.write((json.dumps({
         "jsonrpc": "2.0", "id": mid, "method": method, "params": params or {},
     }) + "\n").encode())
@@ -137,13 +138,13 @@ async def send(process, mid, method, params=None):
     return await receive(process)
 
 
-def active_data_socket(data, control_home=None):
+def active_data_socket(data: Path, control_home: Path | None = None) -> tuple[Path, dict[str, Any]]:
     from zdd import routing
 
     home = control_home or data / "current"
     active = routing.read_active_endpoint(home, verify_listener=False)
     assert active is not None
-    token = serve._control_token_path(home, active.pid).read_text(encoding="utf-8")
+    token = serve._control_token_path(home, cast(int, active.pid)).read_text(encoding="utf-8")
     reply = cutover.control_request(active.client_host, active.port, token, {"op": "ping"})
     assert reply["ready"] and reply["pid"] == active.pid
     return Path(reply["data_socket"]), reply
@@ -153,9 +154,10 @@ def active_data_socket(data, control_home=None):
 @pytest.mark.skipif(os.environ.get(QUALIFICATION) != "1", reason="explicit full-install qualification")
 @pytest.mark.timeout(180)
 async def test_ordinary_install_recovers_dead_handle_without_active_route(
-    tmp_path_factory, dead_endpoint_port,
-):
-    from plugin_test_environment import isolated_environment
+    tmp_path_factory: pytest.TempPathFactory, dead_endpoint_port: int,
+) -> None:
+    # Path-injected by the plugin test runner; the checker has no import root for it.
+    isolated_environment = importlib.import_module("plugin_test_environment").isolated_environment
 
     private = tmp_path_factory.mktemp("dead")
     environment = isolated_environment(os.environ, private / "profile")
@@ -186,8 +188,8 @@ async def test_ordinary_install_recovers_dead_handle_without_active_route(
     })
     shell = shutil.which("pwsh")
     assert shell
-    children = []
-    handle = None
+    children: list[asyncio.subprocess.Process] = []
+    handle: Path | None = None
     with daemon_test_lifecycle(
         owner="ordinary-dead-handle-install", registry_root=private / "instances",
     ) as lifecycle:
@@ -240,9 +242,11 @@ async def test_ordinary_install_recovers_dead_handle_without_active_route(
 @pytest.mark.parametrize("configured", [False, True], ids=["explicit-only", "installer-discovered"])
 @pytest.mark.timeout(240)
 async def test_ordinary_install_publishes_without_predecessor_extinction(
-    tmp_path_factory, record_testsuite_property, configured, dead_endpoint_port,
-):
-    from plugin_test_environment import isolated_environment
+    tmp_path_factory: pytest.TempPathFactory, record_testsuite_property: Callable[[str, object], None],
+    configured: bool, dead_endpoint_port: int,
+) -> None:
+    # Path-injected by the plugin test runner; the checker has no import root for it.
+    isolated_environment = importlib.import_module("plugin_test_environment").isolated_environment
 
     private = tmp_path_factory.mktemp("in")
     environment = isolated_environment(os.environ, private / "profile")
@@ -295,9 +299,14 @@ async def test_ordinary_install_publishes_without_predecessor_extinction(
         inactive_bytes = json.dumps({"port": dead_endpoint_port, "token": "dead-fixture"}).encode()
         inactive_endpoint.write_bytes(inactive_bytes)
         environment["AGENT_MCP_SERVE_SOCKET"] = str(inactive)
+    clients: list[asyncio.subprocess.Process]
+    handles: list[Path]
+    children: list[asyncio.subprocess.Process]
+    tripwires: list[Path]
+    readers: list[asyncio.Task[None]]
     clients, handles, children, tripwires, readers = [], [], [], [], []
 
-    async def install(payload, *, installation=None, expected_refusal=False):
+    async def install(payload: Path, *, installation: Path | None = None, expected_refusal: bool = False) -> None:
         installation = installation or root
         install_environment = dict(environment, AGENT_MCP_INSTALL_DIR=str(installation))
         process = await asyncio.create_subprocess_exec(
@@ -308,11 +317,12 @@ async def test_ordinary_install_publishes_without_predecessor_extinction(
         children.append(process)
         output = [bytearray(), bytearray()]
 
-        async def collect(stream, destination):
+        async def collect(stream: asyncio.StreamReader, destination: bytearray) -> None:
             while chunk := await stream.read(4096):
                 if len(destination) < 1 << 20:
                     destination.extend(chunk)
 
+        assert process.stdout is not None and process.stderr is not None
         streams = [
             asyncio.create_task(collect(process.stdout, output[0])),
             asyncio.create_task(collect(process.stderr, output[1])),
@@ -334,7 +344,10 @@ async def test_ordinary_install_publishes_without_predecessor_extinction(
         else:
             assert process.returncode == 0, diagnostic.decode(errors="replace")[-6000:]
 
-    async def literal(command="agent-mcp bridge --config bridge.json", credential="account-b", native_shell=False):
+    async def literal(
+        command: str = "agent-mcp bridge --config bridge.json", credential: str = "account-b",
+        native_shell: bool = False,
+    ) -> asyncio.subprocess.Process:
         assert (bin_dir / "agent-mcp.cmd").is_file()
         arguments = [os.environ["ComSpec"], "/d", "/s", "/c", command]
         if native_shell:
@@ -394,6 +407,7 @@ async def test_ordinary_install_publishes_without_predecessor_extinction(
             assert serve._read_endpoint(data / "requested.sock") == serve._read_endpoint(exact_handle)
             assert routing.read_active_endpoint(data / "current", verify_listener=False) is None
             assert not serve._endpoint_path(configured_elsewhere).exists()
+            assert exact.stdin is not None
             exact.stdin.close()
             await asyncio.wait_for(exact.wait(), 8)
             environment.pop("AGENT_MCP_SERVE_SOCKET")
@@ -404,7 +418,7 @@ async def test_ordinary_install_publishes_without_predecessor_extinction(
             original_pid = initialized["result"]["pid"]
             old_handle, _ = active_data_socket(data)
             handles.append(old_handle)
-            assert (await request_via_socket(old_handle, {"op": "ping"}))["attached"] == 1
+            assert cast("dict[str, Any]", await request_via_socket(old_handle, {"op": "ping"}))["attached"] == 1
             for _ in range(2):
                 compatible = await literal("agent-mcp call bridge.json identity")
                 output, error = await asyncio.wait_for(compatible.communicate(), 8)
@@ -415,7 +429,7 @@ async def test_ordinary_install_publishes_without_predecessor_extinction(
             ]
             assert len(compatible_calls) == 2
             assert compatible_calls[0]["pid"] == compatible_calls[1]["pid"]
-            assert (await request_via_socket(old_handle, {"op": "ping"}))["sessions"] == 1
+            assert cast("dict[str, Any]", await request_via_socket(old_handle, {"op": "ping"}))["sessions"] == 1
             if configured:
                 other_root = private / "other-installation"
                 before_route = routing.read_table(data / "current", strict=True)
@@ -425,7 +439,7 @@ async def test_ordinary_install_publishes_without_predecessor_extinction(
                 assert routing.read_table(data / "current", strict=True) == before_route
                 assert cutover.source_handle_state(data / "current" / "serve.sock") == before_handle
                 assert (await send(held, 2, "fixture/state"))["result"]["pid"] == original_pid
-            stale = []
+            stale: list[asyncio.subprocess.Process] = []
             release = private / "release"
             old_python = root / "versions" / old_generation / ".venv" / "Scripts" / "python.exe"
             for mode in ("warm", "fallback", "direct"):
@@ -472,14 +486,14 @@ async def test_ordinary_install_publishes_without_predecessor_extinction(
                 json.loads(line) for line in Path(environment["FIXTURE_MUTATIONS"]).read_text().splitlines()
             ][-2:]
             assert same_context_calls[0]["pid"] == same_context_calls[1]["pid"]
-            assert (await request_via_socket(new_handle, {"op": "ping"}))["sessions"] == 1
+            assert cast("dict[str, Any]", await request_via_socket(new_handle, {"op": "ping"}))["sessions"] == 1
             started = time.monotonic()
             fresh = await literal()
             current = await send(fresh, 1, "initialize")
             record_testsuite_property("native_fresh_bridge_seconds", time.monotonic() - started)
             assert current["result"]["pipeline_code"] == "new"
             assert current["result"]["identity"] == "account-b"
-            assert (await request_via_socket(new_handle, {"op": "ping"}))["attached"] == 0
+            assert cast("dict[str, Any]", await request_via_socket(new_handle, {"op": "ping"}))["attached"] == 0
             called = await literal("agent-mcp call bridge.json identity")
             output, error = await asyncio.wait_for(called.communicate(), 8)
             assert called.returncode == 0, error.decode(errors="replace")

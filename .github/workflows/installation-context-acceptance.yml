@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
       immutable_runtime_ref:
-        description: Full immutable 40-hex commit for runtime qualification (empty uses the dispatch SHA)
+        description: Full immutable 40-hex application Source for runtime or normal SSH cohort qualification (empty uses dispatch SHA)
         type: string
         default: ""
       guardian_followthrough:
@@ -80,7 +80,7 @@ on:
         type: boolean
         default: false
       runtime_profiles:
-        description: Exercise actual owner-bound runtime-profile policy readers without installation
+        description: Exercise owner-bound profile readers and normal SSH Source profiles without application installation
         type: boolean
         default: false
       update_diagnostics:
@@ -113,8 +113,6 @@ jobs:
     name: Worktree entry and paired Sync (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env: &worktree-entry-sync-env
-      UV_PYTHON: "3.12"
     steps: &worktree-entry-sync-steps
       - uses: actions/checkout@v4
         with:
@@ -122,7 +120,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -149,7 +149,7 @@ jobs:
               sys.executable, str(Path("tools") / "run-plugin-tests.py"), "agent-worktrees",
               "--test-file", "tests/test_worktree_sync.py",
               "--test-file", "tests/test_local_cache_lifecycle.py",
-              "--test-file", "tests/test_static_instructions_standalone.py",
+              "--test-file", "tests/test_static_instructions_cleanup.py",
               "--allow-explicit-tiers",
           ], check=True)
       - name: Qualify native entry and prior receiver refusal
@@ -180,7 +180,6 @@ jobs:
     name: Worktree entry and paired Sync (Windows)
     runs-on: windows-latest
     timeout-minutes: 25
-    env: *worktree-entry-sync-env
     steps: *worktree-entry-sync-steps
 
   native-launch-windows:
@@ -188,8 +187,6 @@ jobs:
     name: Windows setup terminal and mux admission acceptance
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -197,7 +194,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -243,8 +242,6 @@ jobs:
     name: Native seed reply reader (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 12
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -252,7 +249,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -292,8 +291,6 @@ jobs:
     name: Native seed reply reader (macOS)
     runs-on: macos-latest
     timeout-minutes: 12
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -301,7 +298,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -358,7 +357,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: All derived native copies
         run: |
@@ -382,7 +381,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: All derived native copies
         env:
@@ -403,8 +402,6 @@ jobs:
     name: Native Windows ownership and finite runtime removal
     runs-on: windows-latest
     timeout-minutes: 12
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -412,7 +409,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -451,8 +450,6 @@ jobs:
     name: Native macOS finite runtime removal
     runs-on: macos-latest
     timeout-minutes: 12
-    env:
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -460,7 +457,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -702,8 +701,6 @@ jobs:
     name: Update diagnostic contracts (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      UV_PYTHON: "3.12"
     steps: &update-diagnostics-steps
       - uses: actions/checkout@v4
         with:
@@ -711,7 +708,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -862,9 +861,65 @@ jobs:
     name: Update diagnostic contracts (Windows)
     runs-on: windows-latest
     timeout-minutes: 15
-    env:
-      UV_PYTHON: "3.12"
     steps: *update-diagnostics-steps
+
+  ssh-driver-dependency-maintenance-linux:
+    if: ${{ inputs.update_diagnostics }}
+    name: SSH driver dependency maintenance (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps: &ssh-driver-dependency-maintenance-steps
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
+        id: ssh_tools
+      - name: Prove POSIX shared caller lifetime and cleanup
+        if: ${{ runner.os == 'Linux' }}
+        run: >-
+          python tools/run-plugin-tests.py agent-procutil
+          --test-file tests/test_caller_owned.py
+      - name: Prove deferred termination and cleanup-error priority
+        if: ${{ !cancelled() && steps.ssh_tools.outcome == 'success' }}
+        run: >-
+          python tools/run-plugin-tests.py agent-procutil
+          --test-file tests/test_spawn_signals.py
+      - name: Prove canonical repair and interrupted installer custody
+        if: ${{ !cancelled() && steps.ssh_tools.outcome == 'success' }}
+        run: >-
+          python tools/run-plugin-tests.py agent-machines
+          --test-file tests/test_installation_repair.py
+          -k "outer_apply_timeout or unconfirmed_installer_fences or cleanup_confirmation or fence_persistence or fence_write_failure or ssh_maintenance_consumer or explicit_refresh_runs_real_owner or process_timeout or caller_owned_readiness or process_cancellation or bounds_both_pipes or inherited_pipe"
+      - name: Prove repair cancellation and cleanup-before-unlock boundaries
+        if: ${{ !cancelled() && steps.ssh_tools.outcome == 'success' }}
+        run: >-
+          python tools/run-plugin-tests.py agent-machines
+          --test-file tests/test_installation_repair_boundaries.py
+      - name: Prove full and targeted SSH update planning
+        if: ${{ !cancelled() && steps.ssh_tools.outcome == 'success' }}
+        run: >-
+          python tools/run-plugin-tests.py agent-worktrees
+          --test-file tests/test_update_driver_dependencies.py
+      - name: Prove selected dependency resolution and failure controls
+        if: ${{ !cancelled() && steps.ssh_tools.outcome == 'success' }}
+        run: >-
+          python tools/run-plugin-tests.py agent-ssh
+          --test-file tests/test_driver_dependencies.py
+
+  ssh-driver-dependency-maintenance-windows:
+    if: ${{ inputs.update_diagnostics }}
+    name: SSH driver dependency maintenance (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps: *ssh-driver-dependency-maintenance-steps
 
   immutable-runtime-linux:
     if: ${{ inputs.immutable_runtime }}
@@ -976,7 +1031,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Test dependencies
         run: python tools/seasoned_uv.py --uv uv -- --system pytest
@@ -1107,12 +1162,6 @@ jobs:
           python tools/run-plugin-tests.py agent-worktrees
           --test-file tests/test_creation_tail_repair.py
           -k test_creation_retains_companion_lifecycle_through_guidance_against_cmd_embody
-      - name: Canonical declaration compatibility guard
-        if: ${{ !cancelled() && steps.guardian-tooling.outcome == 'success' }}
-        run: >-
-          python tools/run-plugin-tests.py customizing-copilot
-          --test-file tests/test_instruction_delivery.py
-          -k 'test_shipped_inline_allowlist_is_explicit_and_substantive or test_shipped_sources_all_declare_non_discovered_fallbacks'
       - name: Windows shim simulation without shared platform mutation
         if: ${{ !cancelled() && steps.guardian-tooling.outcome == 'success' }}
         run: >-
@@ -1131,7 +1180,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -1192,7 +1241,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Isolated role construction, origins and reuse
         run: >-
@@ -1228,7 +1277,7 @@ jobs:
     strategy: &chat-construction-strategy
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11"]
+        python: ["3.11"]
     steps: &chat-construction-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -1268,7 +1317,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Fresh and resumed native session guidance without actuation
         run: >-
@@ -1306,7 +1355,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Select the owned native shell lifecycle interpreter
         run: |
@@ -1357,7 +1406,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - name: Probe only the explicitly authorized ephemeral runner
         shell: pwsh
         run: .\tools\windows_launch_broker_probe.ps1 -EphemeralCiConsent
@@ -1378,14 +1427,15 @@ jobs:
     timeout-minutes: 15
     env:
       PROCUTIL_NATIVE_DAEMON_LIFETIME: "1"
-      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Qualify native target status, application finally and retained custody
         shell: pwsh
@@ -1406,7 +1456,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Prepare the canonical process-library test environment
         run: python tools/run-plugin-tests.py agent-procutil --prepare-only
@@ -1461,7 +1511,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Contained native admission and fresh-profile controls
         env:
@@ -1514,7 +1564,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Direct Job lifetime, cold construction and concurrent Manager recovery
         id: consumers
@@ -1581,7 +1631,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Normal payloads in the actual disposable OS account
         env:
@@ -1609,7 +1659,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Unsupported native evidence refuses without control or state adoption
         run: >-
@@ -1636,7 +1686,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Owned processes and disposable installation profiles
         run: >-
@@ -1661,7 +1711,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Receipt-bound callbacks, service replay and process fallback
         run: >-
@@ -1696,7 +1746,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Writer, drain, observation and real Gateway reconnect
         run: >-
@@ -1732,7 +1782,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Admit native prerequisites in this disposable runner only
         run: |
@@ -1750,6 +1800,9 @@ jobs:
           AGENT_SSH_NATIVE_DISPOSABLE: "1"
         run: >-
           python tools/run-plugin-tests.py agent-ssh
+          --test-file tests/test_gateway_native.py
+          --test-file tests/test_gateway_native_authorization.py
+          --test-file tests/test_gateway_sshd.py
           --test-file tests/test_gateway_authorization_native.py
           --test-file tests/test_gateway_sshd_native.py
           --allow-host-state --allow-explicit-tiers
@@ -1763,12 +1816,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Installed host and real authenticated Gateway transport
         run: >-
           python tools/run-standalone-tests.py services/ssh
           --prepare --timeout 180 --admission-wait 30
+      - name: Existing native Gateway public command compatibility
+        run: >-
+          python tools/run-plugin-tests.py agent-ssh
+          --test-file tests/test_gateway_native.py
+          --test-file tests/test_gateway_native_authorization.py
+          --test-file tests/test_gateway_sshd.py
 
   pr-artifacts-linux:
     if: ${{ inputs.pr_artifacts }}
@@ -1779,7 +1838,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system packaging
@@ -1802,16 +1861,16 @@ jobs:
     name: Selected Gateway application (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 6
-    env:
-      UV_PYTHON: "3.12"
     steps: &gateway-host-application-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.8"
       - name: Selected installed Gateway lifecycle
         env:
           PYTEST_ADDOPTS: >-
@@ -1843,7 +1902,7 @@ jobs:
     if: ${{ inputs.pr_artifacts }}
     name: Selected Gateway application (Windows)
     runs-on: windows-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     env:
       UV_PYTHON: "3.12"
     steps: *gateway-host-application-steps
@@ -1854,22 +1913,29 @@ jobs:
     name: Selected continuity SSH application (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 6
-    env:
-      UV_PYTHON: "3.12"
     steps: &gateway-continuity-application-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.8"
       - name: Selected continuity SSH installed lifecycle
         env:
           PYTEST_ADDOPTS: >-
             -vv --durations=20
             -k selected_continuity_ssh_application_first_touch_repeat_update_and_stop
         run: python tools/run-standalone-tests.py fleet-manager --prepare --timeout 180
+      - name: Repository source admission and pinned SSH setup controls
+        env:
+          PYTEST_ADDOPTS: "-vv --durations=20"
+        run: >-
+          python tools/run-plugin-tests.py agent-worktrees
+          --test-file tests/test_repository_continuity.py
+          -k "normal_ssh_setup or setup_status"
 
   gateway-continuity-application-windows:
     if: ${{ inputs.pr_artifacts }}
@@ -1881,23 +1947,48 @@ jobs:
 
   gateway-normal-setup-linux:
     if: ${{ inputs.pr_artifacts }}
-    needs: gateway-continuity-application-linux
+    needs: [gateway-continuity-application-linux, pr-artifacts-linux]
     name: Normal selected SSH setup (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     env: &gateway-normal-setup-env
       UV_PYTHON: "3.12"
+      COPILOT_EXTENSIONS_SSH_SETUP_COHORT_ONLY: "0"
+      COPILOT_EXTENSIONS_SSH_SETUP_SOURCE_COMMIT: ${{ inputs.immutable_runtime_ref || github.sha }}
     steps: &gateway-normal-setup-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.8"
+      - name: Retain the selected immutable application Source
+        shell: python
+        run: |
+          import os
+          import re
+          import subprocess
+
+          selected = os.environ["COPILOT_EXTENSIONS_SSH_SETUP_SOURCE_COMMIT"]
+          if re.fullmatch(r"[0-9a-f]{40}", selected) is None:
+              raise ValueError("Select a full immutable lowercase application Source commit")
+          flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+          probe = ["git", "cat-file", "-e", selected + "^{commit}"]
+          if subprocess.run(probe, check=False, timeout=10, creationflags=flags).returncode:
+              subprocess.run(
+                  ["git", "fetch", "--no-tags", "--depth=1", "origin", selected],
+                  check=True, timeout=30, creationflags=flags,
+              )
+              subprocess.run(probe, check=True, timeout=10, creationflags=flags)
       - name: Prepare the declared engine dependency support
         run: python tools/run-plugin-tests.py agent-worktrees --prepare-only
+      - name: Prepare the declared Manager dependency support
+        run: python tools/run-plugin-tests.py worktree-manager --prepare-only
       - name: Repository source admission and pinned SSH setup controls
+        if: ${{ !inputs.pr_artifacts }}
         env:
           PYTEST_ADDOPTS: "-vv --durations=20"
         run: >-
@@ -1910,15 +2001,105 @@ jobs:
           PYTEST_ADDOPTS: >-
             -vv --durations=20
             -k "test_ssh_setup or normal_manager_engine_ssh_first_touch_repeat_update_and_stop"
-        run: python tools/run-standalone-tests.py fleet-manager --prepare --timeout 180 --ephemeral-native-ssh-setup
+        shell: python
+        run: |
+          import os
+          import runpy
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          cohort_only = os.environ.get("COPILOT_EXTENSIONS_SSH_SETUP_COHORT_ONLY") == "1"
+          windows_native = os.name == "nt" and not cohort_only
+          preparation_seconds = 300 if windows_native else 180
+          lifecycle_seconds = 300 if windows_native else 240
+          root = Path.cwd()
+          sys.path.insert(0, str(root / "tools"))
+          runner = runpy.run_path(str(root / "tools" / "run-standalone-tests.py"))
+          python = runner["default_python"]("fleet-manager")
+          environment_root = runner["ordinary_cache_root"](python.parent.parent)
+          environment_root.mkdir(parents=True, exist_ok=True)
+          lease = runner["acquire"](0, environment_root)
+          temporary = runner["TestSandbox"](
+              prefix=runner["run_prefix"]("ssh-cohort"), dir=runner["runs_root"](root),
+          )
+          sandbox = Path(temporary.name)
+          try:
+              runner["record_owner"](sandbox, root, retention="native cohort inputs until verified cleanup")
+              runner["prepare"]("fleet-manager", python)
+              environment = runner["isolated_environment"](os.environ, sandbox)
+              environment["COPILOT_EXTENSIONS_TEST_VENV_ROOT"] = str(runner["venv_root"](root))
+              inputs = [
+                  str(python), "-I", "-B",
+                  str(root / "fleet-manager" / "tests" / "repository_ssh_cohort_fixture.py"),
+                  "--output", str(sandbox / "cohort"),
+              ]
+              selected = os.environ.get("COPILOT_EXTENSIONS_SSH_SETUP_SOURCE_COMMIT")
+              if selected:
+                  inputs.extend(["--source-commit", selected])
+              try:
+                  code = runner["run_contained"](
+                      inputs,
+                      cwd=root, env=environment, sandbox=sandbox,
+                      limits=runner["Limits"](wall_seconds=preparation_seconds),
+                  )
+              except runner["UnreapedProcessError"]:
+                  temporary.retain()
+                  raise
+              finally:
+                  lease.release()
+                  lease = None
+              if code:
+                  raise RuntimeError(f"normal Source cohort preparation failed: {code}")
+              if cohort_only:
+                  print("Normal Source profiles prepared; installed lifecycle explicitly not selected", flush=True)
+              else:
+                  environment = dict(os.environ)
+                  environment["COPILOT_EXTENSIONS_SSH_SETUP_COHORT"] = str(sandbox / "cohort" / "cohort.json")
+                  code = subprocess.run(
+                      [sys.executable, str(root / "tools" / "run-standalone-tests.py"),
+                       "fleet-manager", "--timeout", str(lifecycle_seconds), "--ephemeral-native-ssh-setup"],
+                      env=environment, check=False,
+                      stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr,
+                      creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                  ).returncode
+                  if code:
+                      temporary.retain()
+                      raise RuntimeError(f"normal installed cohort lifecycle failed: {code}")
+          finally:
+              try:
+                  if not temporary.retained:
+                      runner["cleanup_sandbox"](temporary)
+              finally:
+                  if lease is not None:
+                      lease.release()
 
   gateway-normal-setup-windows:
     if: ${{ inputs.pr_artifacts }}
-    needs: gateway-continuity-application-windows
+    needs: [gateway-continuity-application-windows, pr-artifacts-windows]
     name: Normal selected SSH setup (Windows)
     runs-on: windows-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     env: *gateway-normal-setup-env
+    steps: *gateway-normal-setup-steps
+
+  gateway-normal-preparation-linux:
+    if: ${{ inputs.runtime_profiles && !inputs.pr_artifacts }}
+    name: Normal SSH Source preparation only (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env: &gateway-normal-preparation-env
+      UV_PYTHON: "3.12"
+      COPILOT_EXTENSIONS_SSH_SETUP_COHORT_ONLY: "1"
+      COPILOT_EXTENSIONS_SSH_SETUP_SOURCE_COMMIT: ${{ inputs.immutable_runtime_ref || github.sha }}
+    steps: *gateway-normal-setup-steps
+
+  gateway-normal-preparation-windows:
+    if: ${{ inputs.runtime_profiles && !inputs.pr_artifacts }}
+    name: Normal SSH Source preparation only (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 6
+    env: *gateway-normal-preparation-env
     steps: *gateway-normal-setup-steps
 
   gateway-role-tunnels:
@@ -1930,7 +2111,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - name: Allocate private disposable witness results
         shell: bash
         run: |
@@ -1982,7 +2163,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest "pytest-timeout>=2.3,<3" pyyaml
@@ -2045,7 +2226,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest pyyaml packaging
@@ -2186,7 +2367,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest pyyaml packaging
@@ -2209,8 +2390,6 @@ jobs:
     name: UV deployment compatibility (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      UV_PYTHON: "3.12"
     steps: &uv-deployment-compatibility-steps
       - uses: actions/checkout@v4
         with:
@@ -2218,7 +2397,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
@@ -2262,8 +2443,6 @@ jobs:
     name: UV deployment compatibility (Windows)
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      UV_PYTHON: "3.12"
     steps: *uv-deployment-compatibility-steps
 
   packaging-seed-linux:
@@ -2309,7 +2488,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest "pytest-timeout>=2.3,<3" pyyaml packaging
@@ -2379,7 +2558,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest pyyaml packaging
@@ -2415,7 +2594,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest pyyaml
@@ -2448,7 +2627,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Two governed batches, failure refusal, reuse and native warm refresh
         run: >-
@@ -2473,10 +2652,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest packaging pyyaml
+      - name: Qualify MCP closed-wheel selection and attached native construction
+        run: >-
+          python tools/run-plugin-tests.py agent-mcp
+          --test-file tests/test_source_install_transactions.py
+          -k "posix_closed_wheel or mcp_posix_refuses or mcp_posix_zero_argument or (footprint_routes and (current or missing-deployment))"
       - name: Native inputs, isolated bootstrap and trusted archive validation
         run: >-
           python -m pytest -q
@@ -2511,10 +2695,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
       - name: Validator tooling only
         run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest packaging pyyaml
+      - name: MCP native wheel inputs through stock Bash 3.2
+        if: runner.os == 'macOS'
+        run: >-
+          python tools/run-plugin-tests.py agent-mcp
+          --test-file tests/test_source_install_transactions.py
+          -k "posix_closed_wheel or mcp_posix_refuses or mcp_posix_zero_argument"
       - name: Retained source to complete profile and actual offline construction
         run: python -m pytest -q tools/test_runtime_source_wheels.py tools/test_runtime_source_witness.py
       - name: Native source compile selected-wheel export

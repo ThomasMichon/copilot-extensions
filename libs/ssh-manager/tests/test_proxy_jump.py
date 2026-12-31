@@ -2,30 +2,35 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from ssh_manager import proxy, proxy_jump
-from ssh_manager.config_sources import SSHConfig
+from ssh_manager.config_sources import SSHConfig, ssh_option
 from ssh_manager.forward import build_forward_ssh_args
 from ssh_manager.process import run_process_cleanup
 
 
-def _profile(host: str, jump: str | None = None, **kwargs: object) -> SSHConfig:
+def _profile(host: str, jump: str | None = None, **kwargs: Any) -> SSHConfig:
     values = [("hostname", host), ("user", "probe"), ("port", "22")]
     if jump is not None:
         values.append(("proxyjump", jump))
     return SSHConfig(host, effective_config=tuple(values), **kwargs)
 
 
-def _profiles(monkeypatch, profiles: dict[str, SSHConfig]) -> list[tuple]:
-    calls = []
+def _profiles(monkeypatch: pytest.MonkeyPatch, profiles: dict[str, SSHConfig]) -> list[tuple[Any, ...]]:
+    calls: list[Any] = []
 
-    def source(host, **kwargs):
+    def source(host: Any, **kwargs: Any) -> Any:
         calls.append((host, kwargs))
-        return SimpleNamespace(get_ssh_config=lambda: profiles[host])
+        return SimpleNamespace(
+            get_ssh_config=lambda: profiles[host],
+            get_ssh_config_async=AsyncMock(return_value=profiles[host]),
+        )
 
     monkeypatch.setattr(proxy_jump, "SSHProfileSource", source)
     return calls
@@ -42,7 +47,7 @@ def _profiles(monkeypatch, profiles: dict[str, SSHConfig]) -> list[tuple]:
         ("[2001:db8::1]:2200", ("2001:db8::1", None, 2200)),
     ],
 )
-def test_jump_specification(value, expected):
+def test_jump_specification(value: Any, expected: Any) -> None:
     assert proxy_jump._parse_jump(value) == expected
 
 
@@ -52,12 +57,12 @@ def test_jump_specification(value, expected):
      "jump:0", "jump:65536", "jump:not-a-port", "https://jump",
      " jump", "jump\nhost", "ssh://alice%00@jump", "ssh://%2djump", "@jump"],
 )
-def test_invalid_jump_specification_refuses(value):
+def test_invalid_jump_specification_refuses(value: Any) -> None:
     with pytest.raises(ValueError):
         proxy_jump._parse_jump(value)
 
 
-async def test_jump_uses_selected_client_and_independent_profile(monkeypatch):
+async def test_jump_uses_selected_client_and_independent_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     child = _profile(
         "gateway.example", proxy_command="native-proxy --stdio", config_file="ssh.config",
     )
@@ -81,7 +86,7 @@ async def test_jump_uses_selected_client_and_independent_profile(monkeypatch):
     })]
 
 
-async def test_multiple_hops_are_planned_in_reverse_transport_order(monkeypatch):
+async def test_multiple_hops_are_planned_in_reverse_transport_order(monkeypatch: pytest.MonkeyPatch) -> None:
     first = _profile("first.example")
     last = _profile("last.example", proxy_command="must-not-override-explicit-jump")
     _profiles(monkeypatch, {"first.example": first, "last.example": last})
@@ -96,7 +101,7 @@ async def test_multiple_hops_are_planned_in_reverse_transport_order(monkeypatch)
     assert last.proxy_command == "must-not-override-explicit-jump"
 
 
-async def test_profile_derived_nested_jump_is_owned(monkeypatch):
+async def test_profile_derived_nested_jump_is_owned(monkeypatch: pytest.MonkeyPatch) -> None:
     _profiles(monkeypatch, {
         "outer": _profile("outer", "inner"),
         "inner": _profile("inner"),
@@ -112,8 +117,8 @@ async def test_profile_derived_nested_jump_is_owned(monkeypatch):
     ("jump-%%n", "jump-%n", None),
 ])
 async def test_jump_tokens_expand_against_destination_identity(
-    monkeypatch, specification, host, user,
-):
+    monkeypatch: pytest.MonkeyPatch, specification: Any, host: Any, user: Any,
+) -> None:
     calls = _profiles(monkeypatch, {host: _profile(host)})
     route = await proxy_jump.resolve_jump_route(
         _profile("target", specification, hostname="endpoint.example", user="alice", port=2200),
@@ -124,7 +129,7 @@ async def test_jump_tokens_expand_against_destination_identity(
     assert route.argv[-2] == "endpoint.example:2200"
 
 
-async def test_jump_chain_tokens_expand_before_passing_earlier_hops(monkeypatch):
+async def test_jump_chain_tokens_expand_before_passing_earlier_hops(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _profiles(monkeypatch, {
         "last-endpoint.example": _profile("last-endpoint.example"),
         "first-endpoint.example": _profile("first-endpoint.example"),
@@ -139,7 +144,7 @@ async def test_jump_chain_tokens_expand_before_passing_earlier_hops(monkeypatch)
 
 
 @pytest.mark.parametrize("value", ["jump-%Z", "jump-%"])
-async def test_unsupported_jump_tokens_refuse_before_metadata_lookup(monkeypatch, value):
+async def test_unsupported_jump_tokens_refuse_before_metadata_lookup(monkeypatch: pytest.MonkeyPatch, value: Any) -> None:
     calls = _profiles(monkeypatch, {})
     with pytest.raises(ValueError, match="Unsupported SSH proxy token"):
         await proxy_jump.resolve_jump_route(_profile("target", value), "ssh")
@@ -149,12 +154,12 @@ async def test_unsupported_jump_tokens_refuse_before_metadata_lookup(monkeypatch
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("command", ["owned-proxy %Z", "owned-proxy %"])
 async def test_invalid_terminal_proxy_tokens_refuse_before_transport(
-    monkeypatch, nested, command,
-):
+    monkeypatch: pytest.MonkeyPatch, nested: Any, command: Any,
+) -> None:
     root = _profile("target", "jump" if nested else None,
                     proxy_command=None if nested else command)
     _profiles(monkeypatch, {"target": root, "jump": _profile("jump", proxy_command=command)})
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     with pytest.raises(ValueError, match="Unsupported SSH proxy token"):
@@ -162,7 +167,7 @@ async def test_invalid_terminal_proxy_tokens_refuse_before_transport(
     prepared.assert_not_awaited()
 
 
-async def test_distinct_aliases_sharing_an_endpoint_are_not_a_cycle(monkeypatch):
+async def test_distinct_aliases_sharing_an_endpoint_are_not_a_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
     endpoint = "192.0.2.1"
     _profiles(monkeypatch, {
         "inner": _profile("inner", "outer", hostname=endpoint),
@@ -178,7 +183,7 @@ async def test_distinct_aliases_sharing_an_endpoint_are_not_a_cycle(monkeypatch)
     assert route.upstream.upstream is None
 
 
-async def test_repeated_alias_is_cyclic_even_when_resolved_endpoints_change(monkeypatch):
+async def test_repeated_alias_is_cyclic_even_when_resolved_endpoints_change(monkeypatch: pytest.MonkeyPatch) -> None:
     _profiles(monkeypatch, {
         "Inner": _profile("Inner", "outer", hostname="192.0.2.1"),
         "outer": _profile("outer", "inner", hostname="192.0.2.2"),
@@ -188,13 +193,13 @@ async def test_repeated_alias_is_cyclic_even_when_resolved_endpoints_change(monk
         await proxy_jump.resolve_jump_route(_profile("target", "Inner"), "ssh")
 
 
-async def test_ipv6_forward_endpoint_retains_its_brackets(monkeypatch):
+async def test_ipv6_forward_endpoint_retains_its_brackets(monkeypatch: pytest.MonkeyPatch) -> None:
     _profiles(monkeypatch, {"jump": _profile("jump")})
     route = await proxy_jump.resolve_jump_route(_profile("2001:db8::2", "jump"), "ssh")
     assert route is not None and route.argv[-2] == "[2001:db8::2]:22"
 
 
-async def test_jump_profile_query_keeps_the_transport_working_directory(monkeypatch):
+async def test_jump_profile_query_keeps_the_transport_working_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _profiles(monkeypatch, {"jump": _profile("jump", config_file="relative.config")})
     route = await proxy_jump.resolve_jump_route(
         _profile("target", "jump", config_file="relative.config"), "ssh", cwd="caller-work",
@@ -203,13 +208,13 @@ async def test_jump_profile_query_keeps_the_transport_working_directory(monkeypa
     assert calls[0][1]["resolve_cwd"] == "caller-work"
 
 
-async def test_jump_profile_queries_preserve_an_explicit_empty_environment(monkeypatch):
+async def test_jump_profile_queries_preserve_an_explicit_empty_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _profiles(monkeypatch, {"jump": _profile("jump")})
     await proxy_jump.resolve_jump_route(_profile("target", "jump"), "ssh", environment={})
     assert calls[0][1]["process_env"] == {}
 
 
-async def test_jump_planning_uses_the_pinned_account_environment(monkeypatch):
+async def test_jump_planning_uses_the_pinned_account_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     key = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE"
     environment = {"EXAMPLE_ACCOUNT": "selected", key: "ancestor"}
     config = _profile("target", "jump", process_env=environment)
@@ -222,7 +227,7 @@ async def test_jump_planning_uses_the_pinned_account_environment(monkeypatch):
 
 
 @pytest.mark.parametrize("jump", ["target", "first,first", ""])
-async def test_cycles_and_empty_hops_refuse_before_transport(monkeypatch, jump):
+async def test_cycles_and_empty_hops_refuse_before_transport(monkeypatch: pytest.MonkeyPatch, jump: Any) -> None:
     _profiles(monkeypatch, {
         "target": _profile("target"),
         "first": _profile("first"),
@@ -233,7 +238,7 @@ async def test_cycles_and_empty_hops_refuse_before_transport(monkeypatch, jump):
         await proxy_jump.resolve_jump_route(_profile("target", jump), "ssh")
 
 
-async def test_over_budget_profile_chain_refuses(monkeypatch):
+async def test_over_budget_profile_chain_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
     _profiles(monkeypatch, {
         f"hop{i}": _profile(f"hop{i}", f"hop{i + 1}") for i in range(10)
     })
@@ -242,8 +247,8 @@ async def test_over_budget_profile_chain_refuses(monkeypatch):
 
 
 @pytest.mark.parametrize("command", ["proxy --stdio", "none"])
-async def test_explicit_proxy_selection_does_not_resolve_a_jump(monkeypatch, command):
-    def unavailable(*args, **kwargs):
+async def test_explicit_proxy_selection_does_not_resolve_a_jump(monkeypatch: pytest.MonkeyPatch, command: Any) -> None:
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("An explicit proxy must not resolve a jump")
 
     monkeypatch.setattr(proxy_jump, "SSHProfileSource", unavailable)
@@ -251,11 +256,11 @@ async def test_explicit_proxy_selection_does_not_resolve_a_jump(monkeypatch, com
     assert await proxy_jump.resolve_jump_route(config, "ssh") is None
 
 
-async def test_jump_broker_uses_prepared_ssh_owner_not_generic_spawn(monkeypatch):
+async def test_jump_broker_uses_prepared_ssh_owner_not_generic_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
     route = proxy_jump.JumpRoute(("selected-ssh", "jump"), _profile("jump"), None)
-    process = SimpleNamespace()
-    prepared = AsyncMock(return_value=process)
-    generic = AsyncMock()
+    process: Any = SimpleNamespace()
+    prepared: Any = AsyncMock(return_value=process)
+    generic: Any = AsyncMock()
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     monkeypatch.setattr(proxy, "spawn_in_kill_on_close_job", generic)
     broker = proxy._ProxyBroker(list(route.argv), {"EXAMPLE": "value"}, ssh_route=route)
@@ -265,9 +270,9 @@ async def test_jump_broker_uses_prepared_ssh_owner_not_generic_spawn(monkeypatch
     generic.assert_not_awaited()
 
 
-async def test_resolved_direct_route_cannot_reenable_native_jump(monkeypatch):
-    process = SimpleNamespace(wait=AsyncMock(return_value=0))
-    spawn = AsyncMock(return_value=(process, None))
+async def test_resolved_direct_route_cannot_reenable_native_jump(monkeypatch: pytest.MonkeyPatch) -> None:
+    process: Any = SimpleNamespace(wait=AsyncMock(return_value=0))
+    spawn: Any = AsyncMock(return_value=(process, None))
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "spawn_in_kill_on_close_job", spawn)
     _profiles(monkeypatch, {"target": _profile("target")})
@@ -283,11 +288,11 @@ async def test_resolved_direct_route_cannot_reenable_native_jump(monkeypatch):
     ("-o", "ProxyJump=jump"), ("-oProxyJump=jump",),
     ("-o", "ProxyJump jump"),
 ])
-async def test_windows_consumes_explicit_jump_before_installing_its_proxy(monkeypatch, options):
+async def test_windows_consumes_explicit_jump_before_installing_its_proxy(monkeypatch: pytest.MonkeyPatch, options: Any) -> None:
     calls = _profiles(monkeypatch, {
         "target": _profile("target", "jump", port=2200), "jump": _profile("jump"),
     })
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     await proxy.create_ssh_subprocess(
@@ -299,26 +304,26 @@ async def test_windows_consumes_explicit_jump_before_installing_its_proxy(monkey
     assert arguments == (
         "ssh", "-p", "2200", *expected_options, "target", "remote-command", "-J", "remote-argument",
     )
-    assert proxy_jump.ssh_option(config, "proxyjump") == "jump"
+    assert ssh_option(config, "proxyjump") == "jump"
     assert route is not None and route.argv[-1] == "jump"
     assert route.argv[-2] == "target:2200"
     assert [host for host, _options in calls] == ["target", "jump"]
 
 
-def test_jump_projection_preserves_other_options_and_explicit_disable():
+def test_jump_projection_preserves_other_options_and_explicit_disable() -> None:
     args = ("ssh", "-Fconfig", "-o", "BatchMode=yes", "-Jnone", "--", "-target", "-Jremote")
     projected, config = proxy_jump.prepare_jump_arguments(args, _profile("target", "profile-jump"))
     assert projected == ("ssh", "-Fconfig", "-o", "BatchMode=yes", "--", "-target", "-Jremote")
-    assert proxy_jump.ssh_option(config, "proxyjump") == "none"
+    assert ssh_option(config, "proxyjump") == "none"
 
 
-def test_jump_options_after_destination_precede_remote_command_arguments():
+def test_jump_options_after_destination_precede_remote_command_arguments() -> None:
     args, config = proxy_jump.prepare_jump_arguments(
         ("ssh", "target", "-p2200", "-Jjump", "remote-command", "-J", "literal"),
         _profile("target"),
     )
     assert args == ("ssh", "target", "-p2200", "remote-command", "-J", "literal")
-    assert config.port == 2200 and proxy_jump.ssh_option(config, "proxyjump") == "jump"
+    assert config.port == 2200 and ssh_option(config, "proxyjump") == "jump"
 
 
 @pytest.mark.parametrize("options,endpoint", [
@@ -331,7 +336,7 @@ def test_jump_options_after_destination_precede_remote_command_arguments():
     (("-oHostName=%h.%%.example",), "target.%.example:22"),
     (("-oHostName=2001:db8::1", "-o", "Port 2200"), "[2001:db8::1]:2200"),
 ])
-async def test_cli_endpoint_overrides_bind_the_owned_forward(monkeypatch, options, endpoint):
+async def test_cli_endpoint_overrides_bind_the_owned_forward(monkeypatch: pytest.MonkeyPatch, options: Any, endpoint: Any) -> None:
     _profiles(monkeypatch, {"jump": _profile("jump")})
     args, config = proxy_jump.prepare_jump_arguments(
         ("ssh", *options, "-Jjump", "target"), _profile("target"),
@@ -342,10 +347,10 @@ async def test_cli_endpoint_overrides_bind_the_owned_forward(monkeypatch, option
 
 
 @pytest.mark.parametrize("options", [("-Jnone",), ("-o", "ProxyJump=none")])
-async def test_plain_config_cannot_reenable_an_explicitly_disabled_jump(monkeypatch, options):
+async def test_plain_config_cannot_reenable_an_explicitly_disabled_jump(monkeypatch: pytest.MonkeyPatch, options: Any) -> None:
     _profiles(monkeypatch, {"target": _profile("target")})
-    process = SimpleNamespace(wait=AsyncMock(return_value=0))
-    spawn = AsyncMock(return_value=(process, None))
+    process: Any = SimpleNamespace(wait=AsyncMock(return_value=0))
+    spawn: Any = AsyncMock(return_value=(process, None))
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "spawn_in_kill_on_close_job", spawn)
     try:
@@ -360,14 +365,14 @@ async def test_plain_config_cannot_reenable_an_explicitly_disabled_jump(monkeypa
 @pytest.mark.parametrize("options", [(), ("-p2200",), ("-lprobe",), ("-oHostName=endpoint",)])
 @pytest.mark.parametrize("inherited", ["jump", "proxy"])
 async def test_plain_config_overrides_preserve_inherited_native_routes(
-    monkeypatch, options, inherited,
-):
+    monkeypatch: pytest.MonkeyPatch, options: Any, inherited: Any,
+) -> None:
     root = _profile(
         "target", "gateway" if inherited == "jump" else None,
         proxy_command="owned-proxy --stdio" if inherited == "proxy" else None,
     )
     calls = _profiles(monkeypatch, {"target": root, "gateway": _profile("gateway")})
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     await proxy.create_ssh_subprocess(
@@ -384,9 +389,9 @@ async def test_plain_config_overrides_preserve_inherited_native_routes(
 
 
 @pytest.mark.parametrize("command", ["owned-proxy --stdio", "none"])
-async def test_cli_proxy_command_overrides_profile_jump(monkeypatch, command):
+async def test_cli_proxy_command_overrides_profile_jump(monkeypatch: pytest.MonkeyPatch, command: Any) -> None:
     _profiles(monkeypatch, {"target": _profile("target", proxy_command=command)})
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     config = _profile("target", "profile-jump")
@@ -396,13 +401,13 @@ async def test_cli_proxy_command_overrides_profile_jump(monkeypatch, command):
     await proxy.create_ssh_subprocess(*args, config=config)
     _args, selected, route, _kwargs = prepared.await_args.args
     assert selected.proxy_command == command
-    assert proxy_jump.ssh_option(selected, "proxyjump") is None
+    assert ssh_option(selected, "proxyjump") is None
     assert route is None
 
 
-async def test_cli_proxy_command_is_not_lost_from_a_direct_profile(monkeypatch):
+async def test_cli_proxy_command_is_not_lost_from_a_direct_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     _profiles(monkeypatch, {"target": _profile("target", proxy_command="owned-proxy --stdio")})
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     await proxy.create_ssh_subprocess(
@@ -416,22 +421,22 @@ async def test_cli_proxy_command_is_not_lost_from_a_direct_profile(monkeypatch):
     (("-oProxyCommand=first", "-oProxyJump=second"), "first", None),
     (("-oProxyJump=first", "-oProxyCommand=second"), None, "first"),
 ])
-def test_cli_proxy_selection_preserves_first_selected_route(options, command, jump):
+def test_cli_proxy_selection_preserves_first_selected_route(options: Any, command: Any, jump: Any) -> None:
     _args, config = proxy_jump.prepare_jump_arguments(
         ("ssh", *options, "target"), _profile("target"),
     )
     assert config.proxy_command == command
-    assert proxy_jump.ssh_option(config, "proxyjump") == jump
+    assert ssh_option(config, "proxyjump") == jump
 
 
 @pytest.mark.parametrize("options", [("-F", "selected.conf"), ("-Fselected.conf",)])
-async def test_cli_config_selection_rebinds_root_and_every_jump(monkeypatch, options):
+async def test_cli_config_selection_rebinds_root_and_every_jump(monkeypatch: pytest.MonkeyPatch, options: Any) -> None:
     selected_root = _profile(
         "target", "gateway", config_file="selected.conf", hostname="selected-target.example", port=2200,
     )
     gateway = _profile("gateway", config_file="selected.conf", identity_file="selected-key")
     calls = _profiles(monkeypatch, {"target": selected_root, "gateway": gateway})
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     arguments = ("selected-ssh", *options, "-Jgateway", "target")
@@ -460,29 +465,29 @@ async def test_cli_config_selection_rebinds_root_and_every_jump(monkeypatch, opt
     "ProxyCommand = proxy --endpoint=value",
     "ProxyCommand=proxy --endpoint=value",
 ])
-def test_proxy_setting_uses_its_first_name_separator_not_command_equals(setting):
+def test_proxy_setting_uses_its_first_name_separator_not_command_equals(setting: Any) -> None:
     _args, config = proxy_jump.prepare_jump_arguments(
         ("ssh", "-o", setting, "target"), SSHConfig("target"),
     )
     assert config.proxy_command == "proxy --endpoint=value"
 
 
-def test_tag_option_does_not_consume_the_destination_position():
+def test_tag_option_does_not_consume_the_destination_position() -> None:
     args, config = proxy_jump.prepare_jump_arguments(
         ("ssh", "-P", "scope", "target", "-J", "jump"), SSHConfig("target"),
     )
     assert args == ("ssh", "-P", "scope", "target")
-    assert proxy_jump.ssh_option(config, "proxyjump") == "jump"
+    assert ssh_option(config, "proxyjump") == "jump"
 
 
 @pytest.mark.parametrize("filename", [None, "same.conf"])
 async def test_profile_routing_refreshes_on_relaunch_with_the_same_cached_config(
-    monkeypatch, filename,
-):
+    monkeypatch: pytest.MonkeyPatch, filename: Any,
+) -> None:
     cached = _profile("target", config_file=filename)
     profiles = {"target": cached, "gateway": _profile("gateway", config_file=filename)}
     calls = _profiles(monkeypatch, profiles)
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     await proxy.create_ssh_subprocess("selected-ssh", "target", config=cached)
@@ -491,14 +496,14 @@ async def test_profile_routing_refreshes_on_relaunch_with_the_same_cached_config
     await proxy.create_ssh_subprocess("selected-ssh", "target", config=cached)
     route = prepared.await_args.args[2]
     assert route is not None and route.argv[-1] == "gateway"
-    assert proxy_jump.ssh_option(cached, "proxyjump") is None
+    assert ssh_option(cached, "proxyjump") is None
     assert [host for host, _options in calls] == ["target", "target", "gateway"]
 
 
 @pytest.mark.parametrize("command", ["owned-proxy --stdio", "none"])
-async def test_profile_refresh_preserves_explicit_programmatic_proxy(monkeypatch, command):
+async def test_profile_refresh_preserves_explicit_programmatic_proxy(monkeypatch: pytest.MonkeyPatch, command: Any) -> None:
     _profiles(monkeypatch, {"target": _profile("target", config_file="same.conf")})
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     await proxy.create_ssh_subprocess(
@@ -510,12 +515,12 @@ async def test_profile_refresh_preserves_explicit_programmatic_proxy(monkeypatch
 
 
 @pytest.mark.parametrize("jump", [False, True])
-async def test_cli_proxy_choice_beats_programmatic_proxy_after_refresh(monkeypatch, jump):
+async def test_cli_proxy_choice_beats_programmatic_proxy_after_refresh(monkeypatch: pytest.MonkeyPatch, jump: Any) -> None:
     fresh = _profile("target", "gateway" if jump else None, config_file="same.conf")
     if not jump:
         fresh = SSHConfig("target", config_file="same.conf", proxy_command="none")
     _profiles(monkeypatch, {"target": fresh, "gateway": _profile("gateway")})
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     option = "-Jgateway" if jump else "-oProxyCommand=none"
@@ -528,7 +533,7 @@ async def test_cli_proxy_choice_beats_programmatic_proxy_after_refresh(monkeypat
     assert (route is not None) is jump
 
 
-async def test_cli_proxy_disable_survives_native_none_normalization(monkeypatch):
+async def test_cli_proxy_disable_survives_native_none_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
     _profiles(monkeypatch, {"target": _profile("target", config_file="same.conf")})
     args, selected = await proxy_jump.prepare_windows_launch(
         ("ssh", "-Fsame.conf", "-oProxyCommand=none", "target"),
@@ -536,16 +541,16 @@ async def test_cli_proxy_disable_survives_native_none_normalization(monkeypatch)
     )
     assert "-oProxyCommand=none" in args
     assert selected.proxy_command is None
-    assert proxy_jump.ssh_option(selected, "proxycommand") is None
-    assert proxy_jump.ssh_option(selected, "proxyjump") is None
+    assert ssh_option(selected, "proxycommand") is None
+    assert ssh_option(selected, "proxyjump") is None
 
 
-async def test_changed_file_does_not_restore_the_previous_programmatic_proxy(monkeypatch):
+async def test_changed_file_does_not_restore_the_previous_programmatic_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     _profiles(monkeypatch, {
         "target": _profile("target", "gateway", config_file="selected.conf"),
         "gateway": _profile("gateway", config_file="selected.conf"),
     })
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     await proxy.create_ssh_subprocess(
@@ -564,13 +569,13 @@ async def test_changed_file_does_not_restore_the_previous_programmatic_proxy(mon
     ("ProxyJump", "none", False),
 ])
 async def test_profile_refresh_preserves_explicit_programmatic_proxy_options(
-    monkeypatch, key, value, jump,
-):
+    monkeypatch: pytest.MonkeyPatch, key: Any, value: Any, jump: Any,
+) -> None:
     _profiles(monkeypatch, {
         "target": _profile("target", config_file="same.conf"),
         "gateway": _profile("gateway", config_file="same.conf"),
     })
-    prepared = AsyncMock(return_value=SimpleNamespace())
+    prepared: Any = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
     await proxy.create_ssh_subprocess(
@@ -579,10 +584,10 @@ async def test_profile_refresh_preserves_explicit_programmatic_proxy_options(
     )
     selected, route = prepared.await_args.args[1:3]
     assert (route is not None) is jump
-    assert proxy_jump.ssh_option(selected, key) == value
+    assert ssh_option(selected, key) == value
 
 
-async def test_profile_refresh_preserves_explicit_fields_but_not_cli_replaced_values(monkeypatch):
+async def test_profile_refresh_preserves_explicit_fields_but_not_cli_replaced_values(monkeypatch: pytest.MonkeyPatch) -> None:
     fresh = SSHConfig("target", config_file="same.conf", effective_config=(
         ("hostname", "target"), ("user", "cli-user"), ("port", "2300"),
     ))
@@ -604,7 +609,7 @@ async def test_profile_refresh_preserves_explicit_fields_but_not_cli_replaced_va
 @pytest.mark.parametrize("destination", [
     ("ssh://cli-user@target:2300",), ("--", "ssh://cli-user@target:2300"),
 ])
-async def test_uri_user_and_port_override_programmatic_fields_after_refresh(monkeypatch, destination):
+async def test_uri_user_and_port_override_programmatic_fields_after_refresh(monkeypatch: pytest.MonkeyPatch, destination: Any) -> None:
     _profiles(monkeypatch, {
         "target": SSHConfig("target", config_file="same.conf", effective_config=(
             ("hostname", "target"), ("user", "cli-user"), ("port", "2300"),
@@ -627,8 +632,8 @@ async def test_uri_user_and_port_override_programmatic_fields_after_refresh(monk
     (("cli-user@target",), "cli-user", 2200),
 ])
 async def test_programmatic_destination_identity_binds_owned_forward(
-    monkeypatch, arguments, user, port,
-):
+    monkeypatch: pytest.MonkeyPatch, arguments: Any, user: Any, port: Any,
+) -> None:
     _profiles(monkeypatch, {"jump": _profile("jump")})
     original = SSHConfig(
         "target", user="old-user", port=2200, extra_options={"ProxyJump": "jump"},
@@ -648,15 +653,15 @@ async def test_programmatic_destination_identity_binds_owned_forward(
     ("ssh", "-oHostName=target%", "target"),
     ("ssh", "-oProxyCommand=first", "-Jsecond", "target"),
 ])
-def test_malformed_jump_options_refuse_before_native_launch(args):
+def test_malformed_jump_options_refuse_before_native_launch(args: Any) -> None:
     with pytest.raises(ValueError):
         proxy_jump.prepare_jump_arguments(args, _profile("target"))
 
 
-async def test_posix_keeps_its_native_jump_arguments(monkeypatch):
-    process = SimpleNamespace(wait=AsyncMock(return_value=0))
-    spawn = AsyncMock(return_value=(process, None))
-    plan = AsyncMock(side_effect=AssertionError("POSIX must keep native jump handling"))
+async def test_posix_keeps_its_native_jump_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    process: Any = SimpleNamespace(wait=AsyncMock(return_value=0))
+    spawn: Any = AsyncMock(return_value=(process, None))
+    plan: Any = AsyncMock(side_effect=AssertionError("POSIX must keep native jump handling"))
     monkeypatch.setattr(proxy, "_is_windows", lambda: False)
     monkeypatch.setattr(proxy, "spawn_in_kill_on_close_job", spawn)
     monkeypatch.setattr(proxy, "resolve_jump_route", plan)

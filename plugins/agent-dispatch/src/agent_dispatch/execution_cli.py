@@ -6,24 +6,46 @@ import argparse
 import dataclasses
 import json
 import os
+import shutil
 import subprocess
 import sys
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PosixPath, PureWindowsPath
+from typing import Any, cast
 
 from agent_procutil import no_window_kwargs
 
 from .loop_commands import _resolve_cli_module
 
 
-def _core():
+def _core() -> Any:
     return _resolve_cli_module()
 
 
 _DETACHED_CLI_ARGS: argparse.Namespace | None = None
 
 
-def _run_resolution_step(step: Any, *, cwd: str | None = None) -> dict:
+def _emit(payload: Any) -> int:
+    return cast(int, _core()._emit(payload))
+
+
+def _wait_command_argv(cmd: tuple[str, ...]) -> list[str]:
+    argv = list(cmd)
+    if os.name == "nt" and argv and PureWindowsPath(argv[0]).suffix.casefold() == ".ps1":
+        shell = shutil.which("pwsh")
+        if shell is None:
+            root = os.environ.get("SystemRoot", r"C:\Windows")
+            try:
+                fallback = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            except NotImplementedError:
+                fallback = PosixPath(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            shell = str(fallback) if fallback.is_file() else None
+        if shell is None:
+            raise FileNotFoundError("PowerShell is required to execute '.ps1' wait commands on Windows")
+        return [shell, "-NoProfile", "-NonInteractive", "-File", argv[0], *argv[1:]]
+    return argv
+
+
+def _run_resolution_step(step: Any, *, cwd: str | None = None) -> dict[str, Any]:
     """Execute one non-advisory :class:`ResolutionStep` in the caller's worktree.
 
     Runs the step's fixed ``argv`` (git only) and returns a bounded result. An
@@ -67,9 +89,9 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
             "plan only -- re-run with --execute to perform the unwind "
             "(destructive steps discard working-tree state)"
         )
-        return _core()._emit(payload)
+        return _emit(payload)
 
-    results: list[dict] = []
+    results: list[dict[str, Any]] = []
     instructions: list[str] = []
     failed = False
     for step in plan.steps:
@@ -92,7 +114,7 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
     _core()._emit(payload)
     return 1 if failed else 0
 
-def _spawn_detached_waiter(spec: Any) -> dict:
+def _spawn_detached_waiter(spec: Any) -> dict[str, Any]:
     """Re-exec ``agent-dispatch run`` (without ``--detach``) as a fully detached
     waiter that outlives this process, so the kicking worker can be torn down
     while a cheap OS-level process owns the wait and fires the resume."""
@@ -147,7 +169,8 @@ def _spawn_detached_waiter(spec: Any) -> dict:
     return {"pid": proc.pid, "argv": argv}
 
 
-def _register_run_waiter(args: argparse.Namespace, spec: Any, handle: dict, suspended: dict | None) -> dict | None:
+def _register_run_waiter(args: argparse.Namespace, spec: Any, handle: dict[str, Any],
+                         suspended: dict[str, Any] | None) -> dict[str, Any] | None:
     """Compatibility wrapper retained for re-export/tests.
 
     Detached waiter registration is now prepared atomically via the coordinator
@@ -161,8 +184,8 @@ def _register_run_waiter(args: argparse.Namespace, spec: Any, handle: dict, susp
 def _rollback_detached_wait(
     args: argparse.Namespace,
     spec: Any,
-    suspended: dict | None,
-) -> dict | None:
+    suspended: dict[str, Any] | None,
+) -> dict[str, Any] | None:
     if not spec.task_id or not suspended or "status" not in suspended:
         return None
     worker_id = suspended.get("worker_id")
@@ -204,7 +227,7 @@ def _rollback_detached_wait(
     }
 
 
-def _suspend_for_detached_wait(args: argparse.Namespace, spec: Any) -> dict | None:
+def _suspend_for_detached_wait(args: argparse.Namespace, spec: Any) -> dict[str, Any] | None:
     """Compatibility wrapper retained for re-export/tests.
 
     The atomic detached-waiter prepare path now owns suspension + waiter
@@ -246,6 +269,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         message=args.message,
         waiter_generation=args.waiter_generation,
     )
+    release_exclusive = bool(getattr(args, "release_exclusive", False))
+    if release_exclusive and not (args.detach and spec.task_id):
+        print("agent-dispatch: --release-exclusive requires --detach --task", file=sys.stderr)
+        return 2
     delegation = None
     owner_prefix = None
     delegation_reason = "not_requested"
@@ -282,7 +309,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             if not worker_id:
                 worker_id = _core()._resolve_owner(args, verb="run --detach")
             if worker_id is None:
-                return _core()._emit(
+                return _emit(
                     {
                         "detached": False,
                         "error": "could not resolve the owning worker for suspend",
@@ -297,13 +324,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
             if not caller_host and spec.resume_worktree:
                 caller_host = spec.resume_worktree.partition("/")[0] or None
             if not caller_host:
-                return _core()._emit(
+                return _emit(
                     {
                         "detached": False,
                         "error": "could not resolve the caller host for detached wait recovery",
                         "claim": None,
                     }
                 )
+            if release_exclusive:
+                try:
+                    with _core()._client(args) as c:
+                        capability = c.health().get("delegated_run_waiters", {})
+                except Exception:  # noqa: BLE001 -- an unverified opt-in cannot suspend
+                    print("agent-dispatch: could not verify coordinator support for --release-exclusive", file=sys.stderr)
+                    return 1
+                if not isinstance(capability, dict) or capability.get("release_exclusive") != 1:
+                    print("agent-dispatch: coordinator does not support --release-exclusive", file=sys.stderr)
+                    return 2
             try:
                 with _core()._client(args) as c:
                     prepared = c.prepare_run_waiter(
@@ -313,6 +350,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                         reason=reason,
                         resume_worktree=spec.resume_worktree or "",
                         command=list(spec.command),
+                        **({"release_exclusive": True} if release_exclusive else {}),
                         **({"kind": "delegated", "delegation": delegation} if delegation else {}),
                     )
             except Exception as exc:  # noqa: BLE001
@@ -356,7 +394,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 )
                 waiter = prepared
         if spec.task_id and prepared is None:
-            return _core()._emit(
+            return _emit(
                 {
                     "detached": False,
                     "resume_worktree": spec.resume_worktree,
@@ -369,6 +407,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             )
         if delegation:
             from .delegated_waiter_cli import activate
+            assert prepared is not None and owner_prefix is not None
             report = activate(args, spec, prepared, owner_prefix, _core()._client)
             report["suspended"] = suspended
             _core()._emit(report)
@@ -381,7 +420,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 rollback = _rollback_detached_wait(args, spec, suspended)
             else:
                 rollback = {"error": str(exc)}
-            return _core()._emit(
+            return _emit(
                 {
                     "detached": False,
                     "resume_worktree": spec.resume_worktree,
@@ -394,7 +433,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             )
         finally:
             globals()["_DETACHED_CLI_ARGS"] = None
-        return _core()._emit(
+        return _emit(
             {
                 "detached": True,
                 "resume_worktree": spec.resume_worktree,
@@ -410,7 +449,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     def runner(cmd: tuple[str, ...]) -> int:
         try:
             proc = subprocess.run(  # noqa: S603 -- operator-supplied wait
-                list(cmd), check=False, **no_window_kwargs()
+                _wait_command_argv(cmd), check=False, **no_window_kwargs()
             )
             return proc.returncode
         except (OSError, subprocess.SubprocessError) as exc:
@@ -420,7 +459,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         from . import companion, remote_dispatch
         waiter_generation = spec.waiter_generation
         if waiter_generation is None:
-            return _core()._emit(
+            return _emit(
                 {
                     "command": list(spec.command),
                     "returncode": 125,
@@ -457,7 +496,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             report["waiter"] = aborted or {"accepted": False, "waiter": None}
             report["resumed"] = None
             report["claim_released"] = None
-            return _core()._emit(report)
+            return _emit(report)
         with _core()._client(args) as c:
             armed = c.arm_run_waiter(
                 spec.task_id,
@@ -481,7 +520,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     )
             except Exception:  # noqa: BLE001 -- degraded report only
                 aborted = None
-            return _core()._emit(
+            return _emit(
                 {
                     "command": list(spec.command),
                     "returncode": 125,
@@ -510,12 +549,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         report["waiter"] = waiter
         report["resumed"] = None
         report["claim_released"] = None
-        return _core()._emit(report)
+        return _emit(report)
 
     report = run_and_resume(spec, runner=runner, resumer=bridge.send_nudge)
     if spec.task_id:
         report["claim_released"] = None
-    return _core()._emit(report)
+    return _emit(report)
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
     """Feed one task **lifecycle event** through a declarative evaluator and apply
@@ -554,7 +593,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         report = evaluate_and_apply(
             evaluator, event, creator=lambda *a, **k: {}, repo=args.repo, apply=False
         )
-        return _core()._emit(report)
+        return _emit(report)
 
     with _core()._client(args) as c:
         try:
@@ -564,7 +603,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         except EvaluatorError as exc:
             print(f"agent-dispatch: {exc}", file=sys.stderr)
             return 2
-    return _core()._emit(report)
+    return _emit(report)
 
 
 def _cmd_verify_submitted(args: argparse.Namespace) -> int:
@@ -574,7 +613,7 @@ def _cmd_verify_submitted(args: argparse.Namespace) -> int:
             c.verify_submitted(task_id, evaluator_ref=args.evaluator_ref)
             for task_id in args.task_id
         ]
-    return _core()._emit(reports if len(reports) != 1 else reports[0])
+    return _emit(reports if len(reports) != 1 else reports[0])
 
 def _cmd_charter_show(args: argparse.Namespace) -> int:
     from .worker_charter import charter_text

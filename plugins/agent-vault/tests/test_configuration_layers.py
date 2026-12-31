@@ -356,18 +356,90 @@ def test_native_project_scope_rejects_invalid_requests_before_dispatch(monkeypat
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("operation", ["contract", "scoped-contract", "invalid-contract", "pipe-client"])
+def test_native_client_startup_does_not_import_server_code(
+    tmp_path: Path, operation: str,
+) -> None:
+    source = Path(config.__file__).resolve().parents[1]
+    blocked = ["asyncio"] if operation == "pipe-client" else [
+        "agent_vault.cli", "agent_vault.winpipe", "asyncio",
+    ]
+    arguments = ["invocation-contract", "--json"]
+    if operation != "contract":
+        arguments = [
+            "--configuration-root",
+            "relative" if operation == "invalid-contract" else str(tmp_path),
+            *arguments,
+        ]
+    script = (
+        "import importlib.abc,json,sys\n"
+        f"sys.path.insert(0,{str(source)!r})\n"
+        f"blocked={blocked!r}\n"
+        "assert not set(blocked).intersection(sys.modules)\n"
+        "class NoServerImports(importlib.abc.MetaPathFinder):\n"
+        " def find_spec(self,fullname,path=None,target=None):\n"
+        "  if fullname in blocked: raise AssertionError('eager server import: '+fullname)\n"
+        "sys.meta_path.insert(0,NoServerImports())\n"
+    )
+    script += (
+        "import agent_vault.winpipe\nassert not set(blocked).intersection(sys.modules)\nprint('{}')\n"
+        if operation == "pipe-client" else
+        "from agent_vault.__main__ import main\n"
+        f"sys.argv=['agent-vault',*{arguments!r}]\nraise SystemExit(main())\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script], cwd=tmp_path,
+        env={**os.environ, "AGENT_VAULT_NO_SELFPROVISION": "1"},
+        capture_output=True, text=True, timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == (2 if operation == "invalid-contract" else 0), result.stderr
+    if operation == "invalid-contract":
+        assert "--configuration-root" in result.stderr
+    elif operation != "pipe-client":
+        contract = json.loads(result.stdout)
+        assert contract["schema"] == "agent-vault.invocation" and contract["version"] == 1
+        assert "ssh-key-install-pin-v1" in contract["capabilities"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_native_entrypoint_preserves_ordinary_cli_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_vault import __main__ as entry
+    from agent_vault.invocation import configuration_root, use_configuration_root
+
+    calls: list[tuple[list[str] | None, str | None]] = []
+
+    def command(argv: list[str] | None = None) -> int:
+        calls.append((argv, configuration_root()))
+        return 9
+
+    monkeypatch.setattr(entry, "cli_main", command)
+    monkeypatch.setattr(sys, "argv", [
+        "agent-vault", "--configuration-root", str(tmp_path), "status", "--json",
+    ])
+    with use_configuration_root(str(tmp_path / "outer")):
+        assert entry.main() == 9
+    assert calls == [(None, str(tmp_path / "outer"))]
+
+
 def test_native_invocation_contract_is_read_only(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from agent_vault import cli
 
     monkeypatch.setattr(cli, "_main", lambda argv: pytest.fail("metadata reached dispatch"))
     assert cli.main(["invocation-contract", "--json"]) == 0
     contract = json.loads(capsys.readouterr().out)
+    assert contract["capabilities"].pop() == "repository-scope-selectors-v1"
     assert contract["capabilities"].pop() == "native-default-owner-v1"
     assert contract == {
         "schema": "agent-vault.invocation", "version": 1,
         "capabilities": [
             "configuration-root-v1", "batch-get-v1", "ssh-key-install-pin-v1",
             "authenticated-curl-v1", "daemon-bind-default-v1", "preserved-cache-recovery-v1",
+            "authenticated-curl-custom-headers-v1",
+            "authenticated-curl-exact-path-v1",
+            "authenticated-curl-allowed-methods-v1",
             "credential-read-require-running-v1",
             "prepared-application-no-service-v1",
             "windows-machine-cache-v1",
@@ -375,6 +447,10 @@ def test_native_invocation_contract_is_read_only(monkeypatch: pytest.MonkeyPatch
             *(["key-attachment-create-only-v1"] if os.name != "nt" else []),
             *(["key-attachment-exclusive-export-v1"] if os.name == "posix" else []),
             "service-cache-maintenance-v1",
+            "native-password-lifetime-policy-v1",
+            "native-password-lifetime-ensure-default-v1",
+            "native-unlock-broker-v1",
+            "dynamic-loopback-only-v1",
         ],
     }
 
@@ -609,6 +685,127 @@ def test_installed_reader_uses_retained_sdk_for_qualified_activation(
                           2 if enabled in (False, None) else 1)
     assert not (home / ".agent-vault" / "scripts").exists()
     assert not (installed.parents[2] / "scripts").exists()
+
+
+def test_application_footprint_vault_resolves_its_sibling_worktrees_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    real_report = configuration.owner_report
+    base, knowledge, _local, _global_path, report = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(configuration, "owner_report", real_report)
+    write(knowledge, {"enabled": True, "vault": "knowledge"})
+    home = tmp_path / "home"
+    apps = home / ".copilot-extensions" / "apps"
+    peer = apps / "agent-worktrees"
+    python = peer / "versions" / "1.0.0" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"fixture interpreter; never executed")
+    (peer / "current-version").write_text("1.0.0", encoding="utf-8")
+    slot = apps / "agent-vault" / "versions" / "1.0.0"
+    bootstrap = slot / ".runtime-bootstrap"
+    bootstrap.mkdir(parents=True)
+    for source in (Path(configuration.__file__).parents[2] / "scripts").glob("versioned_runtime*.py"):
+        shutil.copy2(source, bootstrap / source.name)
+    _peer_launch._load_primitive(
+        bootstrap / "versioned_runtime.py", "_vault_app_footprint_fixture_runtime",
+    ).mark_complete(peer, "1.0.0")
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
+    monkeypatch.setattr(Path, "home", lambda: home)
+    for name in ("AGENT_RT_ROOT", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_CONFIGURATION_CONTEXT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENT_VAULT_HOME", str(apps / "agent-vault"))
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert argv[0] == str(python)
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(report).encode(), b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert configuration.runtime_enabled(str(base)) is True
+    assert calls
+
+
+def test_legacy_resolver_is_loaded_once_per_unchanged_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bootstrap = tmp_path / ".runtime-bootstrap"
+    bootstrap.mkdir()
+    sdk = bootstrap / "versioned_runtime.py"
+    component = bootstrap / "versioned_runtime_leases.py"
+    sdk.write_text("def resolve_python(root):\n    return None\n", encoding="utf-8")
+    component.write_text("VERSION = 1\n", encoding="utf-8")
+    monkeypatch.setattr(configuration, "_resolvers", {})
+    real_load = _peer_launch._load_primitive
+    loads: list[Path] = []
+
+    def load(path: Path, name: str) -> object:
+        loads.append(path)
+        return real_load(path, name)
+
+    monkeypatch.setattr(_peer_launch, "_load_primitive", load)
+    monkeypatch.delitem(sys.modules, "_vault_configuration_runtime", raising=False)
+
+    first = configuration._configuration_resolver(sdk)
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def counted_read_bytes(self: Path) -> bytes:
+        reads.append(self)
+        return real_read_bytes(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", counted_read_bytes)
+        assert all(configuration._configuration_resolver(sdk) is first for _ in range(50))
+    assert reads == []
+    assert loads == [sdk]
+
+    component.write_text("VERSION = 22\n", encoding="utf-8")
+    reloaded = configuration._configuration_resolver(sdk)
+    assert reloaded is not first
+    assert configuration._configuration_resolver(sdk) is reloaded
+    assert loads == [sdk, sdk]
+
+
+def test_concurrent_cold_resolutions_load_the_sdk_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    bootstrap = tmp_path / ".runtime-bootstrap"
+    bootstrap.mkdir()
+    sdk = bootstrap / "versioned_runtime.py"
+    sdk.write_text("def resolve_python(root):\n    return None\n", encoding="utf-8")
+    monkeypatch.setattr(configuration, "_resolvers", {})
+    real_load = _peer_launch._load_primitive
+    loads: list[Path] = []
+    loading = threading.Event()
+    release = threading.Event()
+
+    def load(path: Path, name: str) -> object:
+        loads.append(path)
+        loading.set()
+        release.wait(5)
+        return real_load(path, name)
+
+    monkeypatch.setattr(_peer_launch, "_load_primitive", load)
+    monkeypatch.delitem(sys.modules, "_vault_configuration_runtime", raising=False)
+    results: list[object] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(configuration._configuration_resolver(sdk)))
+        for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    assert loading.wait(5)
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert len(results) == 8
+    assert all(result is results[0] for result in results)
+    assert loads == [sdk]
 
 
 @pytest.mark.parametrize("implicit", [False, True])

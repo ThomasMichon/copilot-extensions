@@ -7,6 +7,7 @@ functions below were moved verbatim, with no behavior change.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from . import claim_history, config as cfg, obligations, tracking
 from .config import Config
@@ -55,7 +56,7 @@ def abandon_pr(
     confirm: bool,
     creation_id: str | None = None,
     expected_revision: int | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Close a tracked PR WITHOUT merging -- the ``pr-abandon`` primitive.
 
     The pragmatic, friction-based follow-up to ``pr-merge-obligation-gate``
@@ -105,7 +106,7 @@ def abandon_pr(
     if expected_revision is not None:
         return {"success": False, "error": "--expected-revision requires --creation."}
 
-    base: dict = {"success": False, "worktree_id": worktree_id}
+    base: dict[str, Any] = {"success": False, "worktree_id": worktree_id}
     if not (reason or "").strip():
         return {**base, "error": (
             "pr-abandon: --reason is required (both before and after "
@@ -118,6 +119,14 @@ def abandon_pr(
     record = pr_ops._load_record_or_none(worktree_id)
     if record is None:
         return {**base, "error": f"No tracking record found for '{worktree_id}'."}
+
+    from .providers.shadow_only import pr_abandon_shadow_preflight
+
+    preflight_err = pr_abandon_shadow_preflight(
+        record, config, base=base, pr_number=pr_number, target_repo=target_repo,
+    )
+    if preflight_err is not None:
+        return preflight_err
 
     pr_ops._reconcile_active_pr(record, config)
     if pr_number is not None:
@@ -143,6 +152,12 @@ def abandon_pr(
 
     if pr.state == "merged":
         return {**base, "error": f"PR #{number} is already merged; nothing to abandon."}
+
+    post_err = pr_abandon_shadow_preflight(
+        record, config, base=base, pr_number=number, target_repo=repo, selected_pr=pr,
+    )
+    if post_err is not None:
+        return post_err
 
     from . import providers
 
@@ -187,9 +202,9 @@ def abandon_pr(
 
 
 def _abandon_pr_settle_locked(
-    base: dict, yaml_path: Path, *, number: int, reason: str,
+    base: dict[str, Any], yaml_path: Path, *, number: int, reason: str,
     already_closed: bool, warning: str,
-) -> dict:
+) -> dict[str, Any]:
     """The re-load -> settle -> save tail of :func:`abandon_pr`, run under the
     record lock -- NO network I/O in this window (matches
     :func:`pr_ops._set_pr_locked`'s own convention; the provider close

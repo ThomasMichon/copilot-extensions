@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import os
 import re
 import subprocess
+import sys
+from typing import Any
 from . import credential_store, gh_account, oauth_device, picker_auth
 
 
-def add_parser(sub) -> None:
+def add_parser(sub: Any) -> None:
     parser = sub.add_parser("authorize", help="Explicitly sign in/authorize CodeSpaces on this device")
     parser.add_argument("--account", default="", help="Required GitHub login, if already selected")
     parser.add_argument("--user-initiated", action="store_true", help="Confirm explicit operator activation")
@@ -36,14 +39,25 @@ def command(args: argparse.Namespace) -> int:
     return 0
 
 
-def authorize(account: str, progress) -> str:
+# Standard GitHub logins (1-39 chars, preserving legacy trailing-hyphen logins
+# such as `A-`) and Enterprise Managed User (EMU) underscore logins.
+_GITHUB_LOGIN_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9-]{0,38}|[A-Za-z0-9][A-Za-z0-9_-]{0,37}[A-Za-z0-9]"
+)
+
+
+def _is_valid_github_login(value: str) -> bool:
+    return bool(_GITHUB_LOGIN_RE.fullmatch(value))
+
+
+def authorize(account: str, progress: Callable[[str], None]) -> str:
     """Run gh in an isolated config, adopt only a scope/identity-verified result."""
-    if account and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", account):
+    if account and not _is_valid_github_login(account):
         raise ValueError("Invalid GitHub account.")
     root = picker_auth.auth_root()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if root.is_symlink() or (
-        os.name == "posix" and (
+        sys.platform != "win32" and (
             root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077
         )
     ):
@@ -53,14 +67,14 @@ def authorize(account: str, progress) -> str:
     credential = oauth_device.acquire(lambda message: progress(target + "\n" + message))
     verified = oauth_device.verify(credential, account)
     login = verified["account"]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login):
+    if not _is_valid_github_login(login):
         raise RuntimeError("GitHub returned an invalid login.")
     if verified["status"] != "ready":
         raise RuntimeError("Authorization did not grant a verified codespace scope.")
     destination = root / login.casefold()
     destination.mkdir(mode=0o700, exist_ok=True)
     if destination.is_symlink() or (
-        os.name == "posix" and (
+        sys.platform != "win32" and (
             destination.stat().st_uid != os.getuid() or destination.stat().st_mode & 0o077
         )
     ):

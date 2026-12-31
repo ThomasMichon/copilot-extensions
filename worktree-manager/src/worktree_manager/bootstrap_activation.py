@@ -51,6 +51,26 @@ def started_outcome(stdout: str, generation: str) -> dict[str, Any] | None:
     return None
 
 
+def _retire_outgoing_footprint(root: Path) -> dict[str, Any]:
+    """Retire the other install footprint's daemon; reported, never a veto on this activation."""
+    try:
+        from . import mux_footprint_handoff
+
+        return mux_footprint_handoff.retire_outgoing(root)
+    except Exception as error:  # noqa: BLE001 - activation success never depends on peer cleanup.
+        return {"outcome": "error", "reason": f"{type(error).__name__}: {error}"}
+
+
+def _cutover_watch_caches(root: Path, slot: Path) -> dict[str, Any]:
+    """Restart stale ``terminal watch-cache`` daemons onto *slot*; reported, never a veto."""
+    try:
+        from . import watch_cache_cutover
+
+        return watch_cache_cutover.cutover_watch_caches_after_update(root=root, slot=slot)
+    except Exception as error:  # noqa: BLE001 - activation success never depends on auxiliary watch-cache cutover.
+        return {"outcome": "error", "reason": f"{type(error).__name__}: {error}"}
+
+
 def main(argv: list[str] | None = None) -> int:
     from . import mux_daemon, mux_daemon_cutover
     from . import _installation_context
@@ -84,11 +104,22 @@ def main(argv: list[str] | None = None) -> int:
             break
         if attempt or not mux_daemon.ensure_daemon_running(root):
             raise RuntimeError("Constructed Manager daemon startup did not become ready")
-    print(json.dumps({**result, "runtime_generation": slot.name}), flush=True)
-    return int(
+    serving = (
+        result["action"] in ("cutover", "legacy-cutover")
+        and isinstance(outcome, dict) and outcome.get("ok") is True
+        or result["action"] == "noop" and result.get("reason") == "already-active-version"
+    )
+    activation_failed = (
         result["action"] in ("error", "refused")
         or (isinstance(outcome, dict) and outcome.get("ok") is False)
     )
+    if serving:
+        # Only once this footprint's daemon serves, so the profile is never left without one.
+        result = {**result, "footprint_handoff": _retire_outgoing_footprint(root)}
+    if not activation_failed:
+        result = {**result, "watch_cache_cutover": _cutover_watch_caches(root, slot)}
+    print(json.dumps({**result, "runtime_generation": slot.name}), flush=True)
+    return int(activation_failed)
 
 
 if __name__ == "__main__":

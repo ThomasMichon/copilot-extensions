@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from repository_policy import AgentHostingError, require_agent_hosting, validate_hosting_result
 
@@ -41,9 +41,16 @@ class SessionHostingFence:
         )
 
     def changed(self, manager: SessionManager) -> bool:
+        from .managed_stop_state import TOKEN_FAMILY, manual_resume_admitted
+
         return (
             manager._sessions.get(self.session.session_id) is not self.session
-            or self.session._stop_requested
+            or (
+                self.session._stop_requested or self.stop_token is not None
+                and self.stop_token.startswith(TOKEN_FAMILY)
+            ) and not manual_resume_admitted(
+                manager, self.session.session_id, self.stop_token,
+            )
             or self.capture(manager, self.session) != self
         )
 
@@ -113,7 +120,7 @@ async def _resume_codespace_selection(
     allow_missing: bool = False,
 ) -> tuple[CliNamespaceResolver, SpawnTarget] | None:
     from .agent_registry_namespace import CliNamespaceResolver
-    from .models import SessionStatus
+    from .session_status import SessionStatus
 
     metadata = session.target.codespace or {}
     name = metadata.get("name")
@@ -147,8 +154,9 @@ def _retained_receiving_target(retained: SpawnTarget, candidate: SpawnTarget) ->
     metadata = retained.codespace or {}
     negotiated = dict(metadata)
     negotiated.pop("portable_receiving_policy", None)
-    if "portable_receiving_policy" in (candidate.codespace or {}):
-        negotiated["portable_receiving_policy"] = candidate.codespace["portable_receiving_policy"]
+    candidate_metadata = candidate.codespace or {}
+    if "portable_receiving_policy" in candidate_metadata:
+        negotiated["portable_receiving_policy"] = candidate_metadata["portable_receiving_policy"]
     return replace(retained, codespace=negotiated)
 
 
@@ -173,7 +181,7 @@ async def _require_retained_codespace_checkout(target: SpawnTarget) -> None:
 def marketplace_id() -> str:
     """Use the receiving installation's scope, never request environment overrides."""
     from . import _peer_launch
-    from .install_paths import uses_legacy_install_dir
+    from .install_paths import uses_application_install_dir, uses_legacy_install_dir
     from .session_lifecycle_cli import (
         _agent_bridge_installation_context,
         _agent_bridge_owner_root,
@@ -182,7 +190,7 @@ def marketplace_id() -> str:
     root = _agent_bridge_owner_root()
     context = _agent_bridge_installation_context()
     if not context:
-        if not uses_legacy_install_dir(root):
+        if not uses_legacy_install_dir(root) and not uses_application_install_dir(root):
             raise AgentHostingError(
                 "Cannot establish repository hosting policy: non-legacy installation "
                 "context is unavailable"
@@ -269,7 +277,7 @@ async def resolve_project_cwd(target: SpawnTarget) -> str:
         policy_check_args(None, worktree_id=target.worktree_id), target.project,
     )
     validate_policy_result(result)
-    return result["repository"]
+    return cast(str, result["repository"])
 
 
 def policy_check_args(
@@ -297,6 +305,7 @@ async def query_ssh_policy(target: SpawnTarget, *, operation: str) -> dict[str, 
     """Read the actual receiving owner without starting an agent channel."""
     if not target.host or not target.project:
         raise unsupported_receiver("SSH without an execution owner", operation=operation)
+    host = target.host
     from ssh_manager import SSHProfileResolutionError, SSHProfileSource, get_default_manager
 
     from .worktree_owner_operation import owner_ssh_command
@@ -313,10 +322,10 @@ async def query_ssh_policy(target: SpawnTarget, *, operation: str) -> dict[str, 
 
     async def read_policy() -> CommandResult:
         await manager.ensure_connected(
-            target.host, SSHProfileSource(host_alias=target.host, resolve_timeout=30),
+            host, SSHProfileSource(host_alias=host, resolve_timeout=30),
             preserve_existing_forwards=True,
         )
-        return await manager.exec_command(target.host, command, timeout=30)
+        return await manager.exec_command(host, command, timeout=30)
 
     try:
         result = await asyncio.wait_for(read_policy(), timeout=30)
@@ -332,7 +341,7 @@ async def query_ssh_policy(target: SpawnTarget, *, operation: str) -> dict[str, 
         payload = json.loads(result.stdout)
     except (TypeError, ValueError) as exc:
         raise unsupported_receiver("SSH policy check", operation=operation) from exc
-    return payload
+    return cast(dict[str, Any], payload)
 
 
 async def require_owner_hosting(
@@ -444,11 +453,45 @@ async def _activate_provider_target(
                 ) from exc
 
 
+def _is_trusted_driver_exec_venue(venue: Any) -> bool:
+    if not isinstance(venue, dict):
+        return False
+    if (
+        venue.get("transport") != "driver-exec"
+        or venue.get("effective_security_profile") != "trusted"
+        or venue.get("security_profile") != "trusted"
+        or venue.get("dispatch_only")
+    ):
+        return False
+    for key in ("configured_security_profile", "observed_security_profile"):
+        if key in venue and venue.get(key) != "trusted":
+            return False
+    return True
+
+
+def _candidate_repo_info(candidate: SpawnTarget) -> tuple[bool, str | None]:
+    """Return ``(handled, repo)`` when *candidate* already carries its trust/repo outcome."""
+    for meta in (candidate.container, candidate.venue):
+        if not isinstance(meta, dict):
+            continue
+        if (
+            meta.get("security_profile") == "restricted"
+            or meta.get("effective_security_profile") == "restricted"
+        ):
+            return True, None
+        repo = meta.get("repo")
+        if isinstance(repo, str) and repo.strip():
+            return True, repo.strip()
+    return False, None
+
+
 async def resolve_namespace_with_plugins(
     owner: AgentResolver, resolver: NamespaceResolver, name: str, *,
     repo: str | None = None, repo_remote: str | None = None,
 ) -> SpawnTarget:
     """Revalidate before plugin staging and before publishing the final target."""
+    import inspect
+
     from .admin_resolver import AdminResolver
 
     if isinstance(resolver, AdminResolver):
@@ -459,12 +502,28 @@ async def resolve_namespace_with_plugins(
         resolver, name, extra_plugins=[], repo=repo, repo_remote=repo_remote,
     )
     await require_target_hosting(candidate)
-    extra = await owner._related_plugins_for(resolver, name)
-    target = await owner._call_resolver(
-        resolver, name, extra_plugins=extra, repo=repo, repo_remote=repo_remote,
-    )
-    await require_target_hosting(target)
+    handled, candidate_repo = _candidate_repo_info(candidate)
+    if handled:
+        extra = []
+        if candidate_repo:
+            try:
+                from .related_plugins import related_plugins_for_repo
+                extra = related_plugins_for_repo(candidate_repo)
+            except Exception:  # pragma: no cover - defensive
+                extra = []
+    else:
+        extra = await owner._related_plugins_for(resolver, name)
+    accepts_extra = "extra_plugins" in inspect.signature(resolver.resolve).parameters
+    if extra and accepts_extra:
+        target = await owner._call_resolver(
+            resolver, name, extra_plugins=extra, repo=repo, repo_remote=repo_remote,
+        )
+        await require_target_hosting(target)
+    else:
+        target = candidate
     metadata = target.codespace or target.container
+    if metadata is None and _is_trusted_driver_exec_venue(target.venue):
+        metadata = target.venue
     if metadata is not None:
         metadata["related_plugins"] = [
             ref.selection() for ref in extra
@@ -484,9 +543,9 @@ async def resolve_elevated_relay(owner: AgentResolver, name: str) -> SpawnTarget
         return None
     target = owner._resolve_static(name)
     await require_target_hosting(target, operation="elevated relay")
-    token = await asyncio.to_thread(elevated.ensure_running)
+    await asyncio.to_thread(elevated.ensure_running)
     return SpawnTarget(
-        type="command", spawn_command=elevated.relay_spawn_command(name, token=token),
+        type="command", spawn_command=elevated.relay_spawn_command(name),
         project=target.project, cwd=target.cwd, worktree_id=target.worktree_id,
         explicit_cwd=target.explicit_cwd, elevated=True,
     )

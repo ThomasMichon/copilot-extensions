@@ -439,6 +439,55 @@ def test_global_local_plugin_is_active(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_explicit_copilot_home_selects_its_settings_and_installed_payload(
+    tmp_path: Path, enabled: bool,
+) -> None:
+    user = tmp_path / "user"
+    selected_home = tmp_path / "cli-state"
+    selected = selected_home / "installed-plugins" / "local" / "demo"
+    _write_json(selected / "plugin.json", {"name": "demo"})
+    _write_json(selected_home / "settings.json", {"enabledPlugins": {"demo@local": enabled}})
+    _installed(user, "local", "demo")
+    _write_json(user / ".copilot" / "settings.json", {"enabledPlugins": {"demo@local": True}})
+
+    report = resolve_active_plugins(
+        home=user, copilot_home=selected_home, include_projects=False,
+    )
+    assert report.authority is ScanAuthority.COMPLETE
+    assert set(report.active) == ({"demo@local"} if enabled else set())
+    if enabled:
+        assert report.active["demo@local"].root_for_scope("global") == selected.resolve()
+    assert resolve_active_plugins(
+        home=user, include_projects=False,
+    ).active["demo@local"].root != selected.resolve()
+
+
+def test_explicit_copilot_home_resolves_relative_marketplace_without_moving_user_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = tmp_path / "user"
+    selected_home = tmp_path / "cli-state"
+    plugin = _plugin(selected_home, "local", "demo")
+    _write_json(selected_home / "settings.json", {
+        "enabledPlugins": {"demo@local": True},
+        "extraKnownMarketplaces": {
+            "local": {"source": {"source": "directory", "path": "./.ai"}},
+        },
+    })
+    visited = []
+
+    def projects(root: Path) -> tuple[list[tuple[str, Path]], list[Any], ScanAuthority]:
+        visited.append(root)
+        return [], [], ScanAuthority.COMPLETE
+
+    monkeypatch.setattr(resolver, "_verified_project_roots", projects)
+    report = resolve_active_plugins(home=user, copilot_home=selected_home)
+    assert visited == [user / ".agent-worktrees"]
+    assert report.authority is ScanAuthority.COMPLETE
+    assert report.active["demo@local"].root_for_scope("global") == plugin
+
+
 def test_global_only_resolution_does_not_visit_project_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -512,6 +561,35 @@ def test_empty_plugin_filter_preserves_entire_previous_roster(tmp_path: Path) ->
     )
     assert report.active == {}
     assert report.reconcile(previous) == previous
+
+
+@pytest.mark.parametrize("layer", ["global", "global-override", "project"])
+def test_activation_byte_limit_bounds_cold_and_cached_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: str,
+) -> None:
+    project = tmp_path / "project"
+    settings = {
+        "global": tmp_path / ".copilot" / "settings.json",
+        "global-override": tmp_path / ".copilot" / "settings.local.json",
+        "project": project / ".github" / "copilot" / "settings.json",
+    }[layer]
+    _write_json(settings, {"enabledPlugins": {"demo@local": True}, "other": "x" * 2048})
+    _installed(tmp_path, "local", "demo")
+    monkeypatch.setattr("plugin_activation._config_io._cache_enabled", lambda: True)
+    monkeypatch.setattr("plugin_activation._config_io._is_settled", lambda *_: True)
+
+    def resolve(limit: int | None) -> resolver.ActivationReport:
+        return resolve_active_plugins(
+            home=tmp_path, project_root=project, include_projects=False, max_settings_bytes=limit,
+        )
+
+    for warm in (False, True):
+        if warm:
+            assert "demo@local" in resolve(None).active
+        report = resolve(512)
+        assert report.authority is ScanAuthority.INDETERMINATE
+        assert "demo@local" not in report.active
+        assert any("byte limit" in (finding.detail or "") for finding in report.findings)
 
 
 @pytest.mark.parametrize("override", [False, True])
@@ -1846,3 +1924,28 @@ def test_project_identity_memo_unit_windows_handle_cleanup(
         with pytest.raises(OSError):
             _project_identity._windows_write_version(Path("synthetic"))
     assert closed == ([] if failure == "open" else [42])
+
+
+def test_default_worktrees_home_uses_suite_registry_under_new_footprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = tmp_path / "user"
+    suite = user / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    visited: list[Path] = []
+
+    def capture_roots(aw_home: Path) -> tuple[list[tuple[str, Path]], list[Any], ScanAuthority]:
+        visited.append(aw_home)
+        return [], [], ScanAuthority.COMPLETE
+
+    monkeypatch.setattr(resolver, "_verified_project_roots", capture_roots)
+    resolve_active_plugins(home=user)
+    assert visited == [suite / "registry"]
+
+    # Explicit worktrees_home override still takes precedence.
+    custom = tmp_path / "custom-aw"
+    visited.clear()
+    resolve_active_plugins(home=user, worktrees_home=custom)
+    assert visited == [custom]

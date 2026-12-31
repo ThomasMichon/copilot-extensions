@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import importlib
 import logging
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 try:
-    import tomllib
+    tomllib: Any = importlib.import_module("tomllib")
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 only
-    import tomli as tomllib
+    tomllib = importlib.import_module("tomli")
 
 from .source_config import config_path
 
@@ -48,7 +50,7 @@ class ManagerConfig:
     maintenance: MaintenanceConfig = MaintenanceConfig()
 
 
-def _load(path: Path) -> dict:
+def _load(path: Path) -> dict[str, Any]:
     try:
         value = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -60,33 +62,33 @@ def _load(path: Path) -> dict:
     return value
 
 
-def _positive_timeout(table: dict, key: str, default: float) -> float:
+def _positive_timeout(table: dict[str, Any], key: str, default: float) -> float:
     value = table.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         raise ManagerConfigError(f"ahp.{key} must be a positive number")
     return float(value)
 
 
-def _restart_recovery(data: dict) -> RestartRecoveryConfig:
+def _restart_recovery(data: dict[str, Any]) -> RestartRecoveryConfig:
     raw = data.get("restart_recovery", {})
     if not isinstance(raw, dict):
         raise ManagerConfigError("restart_recovery must be a TOML table")
     unknown = raw.keys() - {"shutdown_notifications", "automatic_restore"}
     if unknown:
-        raise ManagerConfigError(f"unknown restart_recovery setting: {sorted(unknown)[0]}")
+        raise ManagerConfigError(f"unknown restart_recovery setting: {min(unknown)}")
     for key, value in raw.items():
         if type(value) is not bool:
             raise ManagerConfigError(f"restart_recovery.{key} must be a boolean")
     return RestartRecoveryConfig(**raw)
 
 
-def _maintenance(data: dict) -> MaintenanceConfig:
+def _maintenance(data: dict[str, Any]) -> MaintenanceConfig:
     raw = data.get("maintenance", {})
     if not isinstance(raw, dict):
         raise ManagerConfigError("maintenance must be a TOML table")
     unknown = raw.keys() - {"automatic"}
     if unknown:
-        raise ManagerConfigError(f"unknown maintenance setting: {sorted(unknown)[0]}")
+        raise ManagerConfigError(f"unknown maintenance setting: {min(unknown)}")
     if "automatic" in raw and type(raw["automatic"]) is not bool:
         raise ManagerConfigError("maintenance.automatic must be a boolean")
     return MaintenanceConfig(**raw)

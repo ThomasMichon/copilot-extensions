@@ -4,6 +4,8 @@
 [#6234](https://github.com/ThomasMichon/copilot-extensions/issues/6234);
 engine application remains
 [#6737](https://github.com/ThomasMichon/copilot-extensions/issues/6737).
+See [Operating governed Python artifacts](../../../docs/governed-artifact-operations.md)
+for the operator evidence and rollback decision guide.
 
 **Status: Design approved in #6795; inert record implemented in #7044.**
 Release approval adapter implemented in #8568; installation-owned policy intent
@@ -91,6 +93,31 @@ Public profiles contain only dependency identities/hashes and portable target
 constraints, never private feed identities, credentials or third-party bytes.
 Private feed-compatibility evidence remains adopter-owned. Public approval
 cannot certify that a private mirror carries a wheel or permits its acquisition.
+
+The [Torch CPU wheel lock](torch-cpu-cp312-linux-x86_64.lock) records a
+verified Torch dependency subset for CPython 3.12 on Linux x86_64. It is
+validation evidence, not an authority-selected profile: it does not bind a
+first-party release, cover the engine's other dependencies, or qualify native
+execution. Source and admission evidence stay with the adopter.
+
+For an explicitly authorized standalone Index CPU qualification,
+`tools/resolve_index_cpu_wheels.py` extends that subset to the selected release.
+Run it with the repository's packaging-aware Python, an independently verified
+`cpu-query` release descriptor, and a private receipt whose digest was approved
+with the already-admitted wheel set. The receipt binds exact filenames, hashes,
+upload times and yank/withdrawal evidence. Held packages shadow only their own
+project in the existing isolated resolver; required remaining packages use
+the explicitly permitted seasoned default registry. The held byte allowance
+does not increase the remote per-wheel limit. If native resolution uses shared
+metadata without retrieving a selected archive, the existing acquisition owner
+obtains and checks that exact offered file under the remaining budget. Held
+files are still read from their admitted local bytes. Unoffered files or digest
+differences are refused before publishing a lock.
+
+The tool writes a private wheel pool, source-neutral requirements lock and
+separate provenance receipt into a new directory. It does not configure an
+installer or install, approve or activate a candidate. Offline staging and
+real-model qualification remain separate gates.
 
 ## Closed input and selected result
 

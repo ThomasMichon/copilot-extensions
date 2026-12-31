@@ -12,10 +12,14 @@ if TYPE_CHECKING:
     from .db import Database
     from .result_snapshot import _TextBudget
 
-_MESSAGE_ID = re.compile(r'<agent-message\b[^>]*\bmsg-id="(\d+)"')
+_LEADING_AGENT_MESSAGE_TAG = re.compile(
+    r"^(?:\s*<current_datetime>[^<]*</current_datetime>)*\s*<agent-message(?=\s|>)([^>]*)>",
+    re.DOTALL,
+)
+_ATTR_RE = re.compile(r'(?:^|\s)([a-zA-Z0-9_-]+)="([^"]*)"(?=\s|$)')
 
 
-def consumed_message_id(event: dict[str, Any]) -> int | None:
+def _root_bridge_envelope(event: dict[str, Any]) -> str | None:
     data = event.get("data") or {}
     if (
         event.get("type") != "user.message"
@@ -25,8 +29,42 @@ def consumed_message_id(event: dict[str, Any]) -> int | None:
         or data.get("source") != "agent-bridge"
     ):
         return None
-    match = _MESSAGE_ID.search(str(data.get("transformedContent") or data.get("content") or ""))
-    return int(match[1]) if match else None
+    text = data.get("transformedContent")
+    if text is None:
+        text = data.get("content")
+    return text if isinstance(text, str) else None
+
+
+def consumed_message_id(event: dict[str, Any]) -> int | None:
+    text = _root_bridge_envelope(event)
+    if text is None:
+        return None
+    tag = _LEADING_AGENT_MESSAGE_TAG.match(text)
+    if tag is None:
+        return None
+    ids = [value for key, value in _ATTR_RE.findall(tag.group(1)) if key == "msg-id"]
+    return int(ids[0]) if len(ids) == 1 and re.fullmatch(r"[0-9]+", ids[0]) else None
+
+
+def consumed_retained_handoff(
+    event: dict[str, Any],
+) -> tuple[int, str, str, str] | None:
+    """Extract ``(message_id, retained_session, retained_consumer, retained_handoff)``
+    only from the leading root ``agent-bridge`` envelope (never quoted prose)."""
+    text = _root_bridge_envelope(event)
+    if text is None:
+        return None
+    tag = _LEADING_AGENT_MESSAGE_TAG.match(text)
+    if tag is None:
+        return None
+    attrs = dict(_ATTR_RE.findall(tag.group(1)))
+    mid = attrs.get("msg-id")
+    rsess = attrs.get("retained-session")
+    rcons = attrs.get("retained-consumer")
+    rhand = attrs.get("retained-handoff")
+    if not (mid and mid.isdigit() and rsess and rcons and rhand):
+        return None
+    return int(mid), rsess, rcons, rhand
 
 
 def record_consumption(db: Database, session_id: str, events: list[dict[str, Any]]) -> None:
@@ -34,7 +72,19 @@ def record_consumption(db: Database, session_id: str, events: list[dict[str, Any
     for event in events:
         message_id = consumed_message_id(event)
         if message_id is not None:
-            db.consume_live_message(session_id, message_id, now)
+            updated = db.consume_live_message(session_id, message_id, now)
+            if not updated:
+                retained = consumed_retained_handoff(event)
+                if retained is not None and hasattr(db, "consume_matched_retained_handoff"):
+                    mid, rsess, rcons, rhand = retained
+                    db.consume_matched_retained_handoff(
+                        session_id,
+                        mid,
+                        retained_session=rsess,
+                        retained_consumer=rcons,
+                        retained_handoff=rhand,
+                        now=now,
+                    )
             observed = db.live_message_receipt(session_id, message_id)
             if observed is not None and observed["consumed_at"] is not None:
                 generated = db.execute_read(

@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
 
 import pytest
 from agent_procutil import no_window_kwargs
 from test_provider_acquisition import acquisition_receiver
-from test_provider_delta import ENTRY, FAMILY
+from test_provider_delta import ENTRY, FAMILY, Receiver
 
 from agent_index.index_config import IndexConfig, ModelProfile
 from agent_index.indexing.path_index import PathIndex
@@ -28,6 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from agent_index.index_config import IndexConfig, ModelProfile
+from agent_index.indexing.change_hints import ChangeHints
 from agent_index.indexing.engine import _index_source
 from agent_index.indexing.path_index import PathIndex
 from agent_index.indexing.state import IndexState
@@ -55,12 +59,15 @@ class Client:
         return np.array([[len(text), 1] for text in texts], dtype=np.float32)
 
 _index_source(
-    "alias", config=config, state=IndexState.load(config.state_file),
+    sys.argv[3] if len(sys.argv) > 3 else "alias",
+    config=config, state=IndexState.load(config.state_file),
     path_index=PathIndex(root / "paths.db"), multi_store=store,
     multi_clients={name: Client(name) for name in profiles}, full=False,
     connector=CliSourceConnector("forge", ProviderManifest(
         source_name="forge", command=(sys.executable, str(root / "provider.py")),
     )),
+    change_hints=ChangeHints.from_json((root / "claim.json").read_text())
+    if len(sys.argv) > 4 else None,
 )
 """
 
@@ -68,13 +75,13 @@ _index_source(
 @pytest.mark.parametrize("selected", [False, True], ids=["legacy", "source-aware"])
 @pytest.mark.parametrize("models", [1, 2])
 def test_external_pages_resume_after_restart_without_reacquiring_acknowledged_items(
-    tmp_path, monkeypatch, selected, models,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: bool, models: int,
+) -> None:
     if selected:
         monkeypatch.setenv("AGENT_INDEX_STORE_LAYOUT", LAYOUT)
     else:
         monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
-    receiver = acquisition_receiver(tmp_path)
+    receiver = cast(Callable[[Path], Receiver], acquisition_receiver)(tmp_path)
     receiver.config["metadata"]["source_delta"]["acquisition_page_versions"] = []
     receiver.config["delta"] = {
         "version": 1, "commit": "base", "complete": True, "deletions": [],
@@ -91,13 +98,13 @@ def test_external_pages_resume_after_restart_without_reacquiring_acknowledged_it
     config = IndexConfig(data_dir=tmp_path / "data", model_profiles=profiles, cluster_enabled=False)
     config.ensure_dirs()
 
-    def open_store():
+    def open_store() -> MultiModelStore:
         store = initialize_source_store(config) if selected else MultiModelStore(config.lance_dir)
         for profile in profiles.values():
             store.register_model(profile)
         return store
 
-    def run():
+    def run() -> subprocess.CompletedProcess[str]:
         receiver.save()
         return subprocess.run(
             [sys.executable, "-c", DRIVER, str(tmp_path), str(models)],
@@ -131,9 +138,11 @@ def test_external_pages_resume_after_restart_without_reacquiring_acknowledged_it
     assert {request["model"] for request in requests} == set(profiles)
     store = open_store()
     paths = PathIndex(tmp_path / "paths.db")
-    assert store.get_document(FAMILY, "new.md").content == ENTRY["content"]
+    new = store.get_document(FAMILY, "new.md")
+    assert new is not None and new.content == ENTRY["content"]
     assert store.get_document(FAMILY + ":commits", "history") is not None
-    assert store.get_document(FAMILY, "keep.md").content == ENTRY["content"]
+    keep = store.get_document(FAMILY, "keep.md")
+    assert keep is not None and keep.content == ENTRY["content"]
     assert store.get_document(FAMILY, "gone.md") is None
     assert store.get_document(FAMILY + ":commits", "old-history") is None
     assert paths.count() == 3

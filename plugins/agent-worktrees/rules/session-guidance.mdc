@@ -1,0 +1,6 @@
+---
+description: 'Discover worktrees, related repos and execution identity'
+alwaysApply: true
+---
+
+Prefer `agent-worktrees` on PATH (`--help`, `<verb> --help`): `get execution-identity`, `machine-context`, `state-root --pair --json`, `related list`, `related resolve <name>`, `repos account-for <owner/repo>`, `status`, `claims show`, `get pr-profile`. Use `agent-pull-requests` for PRs; `finalize` only after delivery and obligation checks.

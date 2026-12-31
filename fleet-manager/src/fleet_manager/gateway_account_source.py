@@ -47,10 +47,18 @@ class AccountSourceGrant:
     recipient: str
     host: str
     action: str
+    resource: str | None = None
+    tenant: str | None = None
 
     def __post_init__(self) -> None:
         if (not all(_text(getattr(self, name)) for name in _FIELDS | {"principal"})
-                or self.action != "get-github-token"):
+                or self.action not in ("get-github-token", "get-azure-token")):
+            raise ValueError("invalid-account-source-grant")
+        if self.action == "get-azure-token":
+            if (not _text(self.resource) or self.resource == "*"
+                    or not _text(self.tenant) or self.tenant == "*"):
+                raise ValueError("invalid-account-source-grant")
+        elif self.resource is not None or self.tenant is not None:
             raise ValueError("invalid-account-source-grant")
 
     def fields(self) -> dict[str, str]:
@@ -85,7 +93,10 @@ class AccountSourceHandler:
                 or not all(_text(item) for item in (fleet, gateway, slot, installation))
                 or type(grants) is not tuple or not 0 < len(grants) <= 128
                 or any(type(grant) is not AccountSourceGrant for grant in grants)
-                or len(set(grants)) != len(grants)):
+                or len({
+                    (g.principal, g.source, g.account, g.recipient, g.host, g.action)
+                    for g in grants
+                }) != len(grants)):
             raise ValueError("invalid-account-source-binding")
         self._source, self._grants = source, grants
         self._fleet, self._gateway, self._slot = fleet, gateway, slot
@@ -143,8 +154,11 @@ class AccountSourceHandler:
         if leased and value["lease_contract"] != LEASE_CONTRACT:
             return _error(409, "source-lease-unsupported")
         fields = {name: value[name] for name in _FIELDS}
-        if not any(grant.fields() == fields for grant in selected):
+        matched = next((grant for grant in selected if grant.fields() == fields), None)
+        if matched is None:
             return _error(403, "source-binding-denied")
+        if not normal and matched.action == "get-azure-token":
+            return _error(409, "source-fetch-unsupported")
         started_wall, started = time.time(), time.monotonic()
         timeout = min(20.0, context.expires_at - started_wall)
         if timeout <= 0:
@@ -161,36 +175,56 @@ class AccountSourceHandler:
             request.lifetime.check()
             if time.time() >= context.expires_at:
                 return _error(403, "source-caller-denied")
-            result = self._result(raw, fields, leased, started_wall, started)
+            result = self._result(raw, matched, leased, started_wall, started)
         except asyncio.CancelledError:
             raise
         except Exception:
             return _error(503, "source-credential-unavailable")
         if normal:
+            token_expires_at = result.get("token_expires_at")
             result |= {
                 **fields, "fetch_contract": NORMAL_FETCH_CONTRACT,
-                "acquisition": "normal-fetch", "token_expires_at": None,
+                "acquisition": "normal-fetch", "token_expires_at": token_expires_at,
             }
         return _json(200, result | {"installationId": self._installation})
 
     @staticmethod
-    def _result(raw: str | None, fields: dict[str, str], leased: bool,
+    def _result(raw: str | None, grant: AccountSourceGrant, leased: bool,
                 started_wall: float, started: float) -> dict[str, Any]:
-        if not isinstance(raw, str) or not 0 < len(raw) <= 16384:
+        if not isinstance(raw, str) or not 0 < len(raw) <= 32768:
             raise ValueError
         response = {}
         for line in raw.strip("\n").split("\n"):
             key, separator, value = line.partition("=")
-            if not separator or key in response or not _text(value):
+            limit = 16384 if key == "token" else 2048
+            if not separator or key in response or not _text(value, limit=limit):
                 raise ValueError
             response[key] = value
-        expected = {"protocol", "host", "username", "token"} | (_LEASE_FIELDS if leased else set())
+        is_azure = grant.action == "get-azure-token"
+        base_fields = (
+            {"protocol", "host", "username", "token", "expires_on", "resource", "tenant"}
+            if is_azure else {"protocol", "host", "username", "token"}
+        )
+        expected = base_fields | (_LEASE_FIELDS if leased else set())
         if (set(response) != expected or response["protocol"] != "https"
-                or response["host"] != fields["host"] or response["username"] != fields["account"]):
+                or response["host"] != grant.host or response["username"] != grant.account):
             raise ValueError
         result: dict[str, Any] = {
-            "token": response["token"], "account": fields["account"], "host": fields["host"],
+            "token": response["token"], "account": grant.account, "host": grant.host,
         }
+        if is_azure:
+            if response["resource"] != grant.resource or response["tenant"] != grant.tenant:
+                raise ValueError
+            if not re.fullmatch(r"[0-9]+", response["expires_on"]):
+                raise ValueError
+            expires_on = int(response["expires_on"])
+            if not time.time() < expires_on < 1e12:
+                raise ValueError
+            result |= {
+                "token_expires_at": expires_on,
+                "resource": grant.resource,
+                "tenant": grant.tenant,
+            }
         if leased:
             if (response["lease_contract"] != LEASE_CONTRACT
                     or re.fullmatch("[0-9a-f]{32}", response["lease_id"]) is None):

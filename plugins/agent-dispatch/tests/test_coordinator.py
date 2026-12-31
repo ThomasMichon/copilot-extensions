@@ -411,7 +411,6 @@ def test_create_app_registers_representative_extracted_route_groups(app: FastAPI
         "/tasks",
         "/claim",
         "/spawn-reservations",
-        "/routing-assignments",
         "/schedules",
     } <= route_paths
 

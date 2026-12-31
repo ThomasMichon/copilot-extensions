@@ -16,6 +16,7 @@ _ok()   { printf '  [OK]   %s\n' "$1"; }
 _skip() { printf '  [SKIP] %s\n' "$1"; }
 _fail() { printf '  [FAIL] %s\n' "$1" >&2; }
 _step() { printf '  ...    %s\n' "$1"; }
+_warn() { printf '  [WARN] %s\n' "$1" >&2; }
 
 _source_kind() {
     case "$(printf '%s' "${COPILOT_PLUGIN_STAGED_FROM:-$1}" | tr '\\' '/')" in
@@ -437,15 +438,48 @@ if [[ "$ACTION" == cell-repair || "$ACTION" == cell-uninstall || "$ACTION" == ce
         _fail 'Cell lifecycle actions must be explicit, not inherited'
         exit 2
     }
-    # Management uses an existing Python, never a repaired/deleted cell runtime.
-    for lifecycle_python in python3 python; do
-        if command -v "$lifecycle_python" >/dev/null 2>&1; then
-            cd "$HOME"
-            exec "$lifecycle_python" -I -B "$SCRIPT_DIR/cell_lifecycle.py" "${ORIGINAL_ARGS[@]}"
+    . "$SCRIPT_DIR/cell-lifecycle-bootstrap.sh"
+    lifecycle_python="$(_resolve_cell_lifecycle_python)" || exit $?
+    cd "$HOME"
+    exec "$lifecycle_python" -I -B "$SCRIPT_DIR/cell_lifecycle.py" "${ORIGINAL_ARGS[@]}"
+fi
+
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+MACHINES_UV=""
+MACHINES_BOOTSTRAP_PYTHON=""
+MACHINES_BOOTSTRAP_STARTED="$SECONDS"
+MACHINES_INSTALL_DEADLINE="${AGENT_MACHINES_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
+if [[ ! "$MACHINES_INSTALL_DEADLINE" =~ ^[1-9][0-9]*$ ]]; then
+    case "$ACTION" in cell-provision|slot-*) _fail 'Cell installer deadline must be a positive number of seconds'; exit 2 ;; esac
+    if [[ "$MACHINES_INSTALL_DEADLINE" =~ ^-?[0-9]+$ ]]; then
+        MACHINES_INSTALL_DEADLINE_DISABLED=1
+    else
+        MACHINES_INSTALL_DEADLINE_DISABLED=0
+    fi
+    MACHINES_INSTALL_DEADLINE=480
+else
+    MACHINES_INSTALL_DEADLINE_DISABLED=0
+fi
+case "$ACTION" in
+    cell-provision|slot-*)
+        [[ -n "$CONTEXT" && -n "$EXPECTED_MARKETPLACE_ID" ]] || {
+            _fail "$ACTION requires --context and --expected-marketplace-id"
+            exit 1
+        }
+        ;;
+esac
+case "$ACTION" in
+    install|init|provision|cell-provision) _initialize_machines_bootstrap Prepare "$MACHINES_INSTALL_DEADLINE" || exit $? ;;
+    stamp)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_machines_bootstrap Inspect "$MACHINES_INSTALL_DEADLINE" || exit $?
         fi
-    done
-    _fail 'Cell lifecycle management requires an existing Python 3.10+ interpreter'
-    exit 1
+        ;;
+    *) _initialize_machines_bootstrap Inspect "$MACHINES_INSTALL_DEADLINE" || exit $? ;;
+esac
+if [[ -n "$MACHINES_BOOTSTRAP_PYTHON" ]]; then
+    export COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON="$MACHINES_BOOTSTRAP_PYTHON"
 fi
 
 # Cell-local slot actions authorize themselves from the explicit context
@@ -473,6 +507,11 @@ if [[ "$ACTION" != "slot-provision" &&
     if [[ "$LEGACY_PROBE_STATUS" -ne 0 ]]; then
         exit "$LEGACY_PROBE_STATUS"
     fi
+fi
+if [[ "$MACHINES_INSTALL_DEADLINE_DISABLED" == 0 ]]; then
+    remaining=$((MACHINES_INSTALL_DEADLINE - (SECONDS - MACHINES_BOOTSTRAP_STARTED)))
+    ((remaining > 0)) || { _fail 'Installer deadline expired during bootstrap'; exit 1; }
+    export AGENT_MACHINES_INSTALL_DEADLINE_SEC="$remaining"
 fi
 set -- "${ORIGINAL_ARGS[@]}"
 
@@ -518,7 +557,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)
@@ -533,7 +576,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -552,7 +599,7 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                     # COPILOT_PLUGIN_INSTALL_DEADLINE_SEC, else 480s; <=0 disables.
                     __ss_deadline=480
                     __ss_dl_var="$(printf '%s' "$__ss_name" | sed 's/[^A-Za-z0-9][^A-Za-z0-9]*/_/g' | tr '[:lower:]' '[:upper:]')_INSTALL_DEADLINE_SEC"
-                    __ss_dl_raw="${!__ss_dl_var:-}"
+                    __ss_dl_raw="$(printenv "$__ss_dl_var" 2>/dev/null || true)"
                     if [[ -z "$__ss_dl_raw" ]]; then __ss_dl_raw="${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}"; fi
                     if [[ "$__ss_dl_raw" =~ ^-?[0-9]+$ ]]; then __ss_deadline="$__ss_dl_raw"; fi
                     export COPILOT_PLUGIN_INSTALL_STAGED=1
@@ -711,16 +758,8 @@ VENV_PYTHON="$VENV_DIR/bin/python"
 # === end install-contract:v3 versioned-venv ===
 
 _source_python() {
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1 &&
-                "$candidate" -I -c 'import sys; assert sys.version_info >= (3, 10)' >/dev/null 2>&1; then
-            command -v "$candidate"
-            return 0
-        fi
-    done
-    _fail 'Source runtime selection requires a bootstrap Python interpreter'
-    return 1
+    [[ -n "$MACHINES_BOOTSTRAP_PYTHON" ]] || _initialize_machines_bootstrap Inspect || return
+    printf '%s\n' "$MACHINES_BOOTSTRAP_PYTHON"
 }
 
 _source_runtime_identity() {
@@ -774,30 +813,33 @@ _cell_payload_identity() {
         --payload "${1:-$PLUGIN_DIR}" --version "$PACKAGE_VERSION"
 }
 
-PACKAGE_VERSION="$SRC_VERSION"
-_initialize_source_runtime || exit 1
-if [[ "$__cell_slot_direct" == 1 ]]; then
-    SELECTED_PAYLOAD_HASH="$(_cell_payload_identity)" || exit 1
-    if [[ -n "${AGENT_MACHINES_EXPECTED_PAYLOAD_HASH:-}" &&
-          "$AGENT_MACHINES_EXPECTED_PAYLOAD_HASH" != "$SELECTED_PAYLOAD_HASH" ]]; then
-        _fail 'Payload changed across the installation transaction'
-        exit 1
+_initialize_installer_identity() {
+    PACKAGE_VERSION="$SRC_VERSION"
+    _initialize_source_runtime || return
+    if [[ "$__cell_slot_direct" == 1 ]]; then
+        SELECTED_PAYLOAD_HASH="$(_cell_payload_identity)" || return
+        if [[ -n "${AGENT_MACHINES_EXPECTED_PAYLOAD_HASH:-}" &&
+            "$AGENT_MACHINES_EXPECTED_PAYLOAD_HASH" != "$SELECTED_PAYLOAD_HASH" ]]; then
+            _fail 'Payload changed across the installation transaction'
+            return 1
+        fi
+        export AGENT_MACHINES_EXPECTED_PAYLOAD_HASH="$SELECTED_PAYLOAD_HASH"
     fi
-    export AGENT_MACHINES_EXPECTED_PAYLOAD_HASH="$SELECTED_PAYLOAD_HASH"
-fi
-SELECTED_SOURCE_IDENTITY="$SOURCE_RUNTIME_IDENTITY"
-[[ -n "$SELECTED_SOURCE_IDENTITY" ]] || SELECTED_SOURCE_IDENTITY='{}'
-if [[ -n "${AGENT_MACHINES_EXPECTED_SOURCE_IDENTITY:-}" &&
-      "$AGENT_MACHINES_EXPECTED_SOURCE_IDENTITY" != "$SELECTED_SOURCE_IDENTITY" ]]; then
-    _fail 'Source runtime identity changed across the installation transaction'
-    exit 1
-fi
-export AGENT_MACHINES_EXPECTED_SOURCE_IDENTITY="$SELECTED_SOURCE_IDENTITY"
-# Source manifest inputs are captured before activation.
-if [[ -n "${SOURCE_RUNTIME_IDENTITY:-}" ]]; then
-    SOURCE_OWNER="${COPILOT_PLUGIN_STAGED_FROM:-$PLUGIN_DIR}"
-    SOURCE_MANIFEST_GIT="$(_git_info "$(cd "$SOURCE_OWNER/../.." && pwd)")" || exit 1
-fi
+    SELECTED_SOURCE_IDENTITY="$SOURCE_RUNTIME_IDENTITY"
+    [[ -n "$SELECTED_SOURCE_IDENTITY" ]] || SELECTED_SOURCE_IDENTITY='{}'
+    if [[ -n "${AGENT_MACHINES_EXPECTED_SOURCE_IDENTITY:-}" &&
+        "$AGENT_MACHINES_EXPECTED_SOURCE_IDENTITY" != "$SELECTED_SOURCE_IDENTITY" ]]; then
+        _fail 'Source runtime identity changed across the installation transaction'
+        return 1
+    fi
+    export AGENT_MACHINES_EXPECTED_SOURCE_IDENTITY="$SELECTED_SOURCE_IDENTITY"
+    if [[ -n "${SOURCE_RUNTIME_IDENTITY:-}" ]]; then
+        SOURCE_OWNER="${COPILOT_PLUGIN_STAGED_FROM:-$PLUGIN_DIR}"
+        SOURCE_MANIFEST_GIT="$(_git_info "$(cd "$SOURCE_OWNER/../.." && pwd)")" || return
+    fi
+}
+
+_initialize_installer_identity || exit 1
 
 if [[ ( "$ACTION" == "cell-provision" || "$ACTION" == "slot-cutover" ) &&
       -z "${AGENT_MACHINES_CELL_PROVISION_LOCK_HELD:-}" ]]; then
@@ -1206,16 +1248,7 @@ if [[ "$ACTION" == "cell-provision" ]]; then
 fi
 
 _bootstrap_python() {
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Prefers the current `venv` link's
-    # python, then python3/python on PATH. Prints nothing + returns 1 if none
-    # found (#935).
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
+    _source_python
 }
 
 _source_snapshot() {
@@ -1605,44 +1638,23 @@ _versioned_mark_complete() {
     _runtime_construction_complete "$actual_hash"
 }
 
-# --- self-provisioning (runtime-self-provisioning pattern) -------------------
-# Vendor a standalone uv when absent (pristine box has neither uv nor pip/venv).
-_ensure_uv() {
-    command -v uv >/dev/null 2>&1 && return 0
-    local tooldir="$INSTALL_DIR/tool"
-    if [[ -x "$tooldir/uv" ]]; then export PATH="$tooldir:$PATH"; return 0; fi
-    _step "uv not found -- vendoring a standalone uv into $tooldir"
-    mkdir -p "$tooldir"
-    local url="https://astral.sh/uv/install.sh" script="$tooldir/uv-install.sh" got=""
-    if command -v curl >/dev/null 2>&1; then curl -LsSf "$url" -o "$script" 2>/dev/null && got=1; fi
-    if [[ -z "$got" ]] && command -v wget >/dev/null 2>&1; then wget -qO "$script" "$url" 2>/dev/null && got=1; fi
-    if [[ -z "$got" ]] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$url" "$script" <<'PY' 2>/dev/null && got=1
-import sys, urllib.request
-urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
-PY
-    fi
-    if [[ -n "$got" && -s "$script" ]]; then
-        env UV_INSTALL_DIR="$tooldir" UV_UNMANAGED_INSTALL="$tooldir" INSTALLER_NO_MODIFY_PATH=1 sh "$script" >/dev/null 2>&1 || true
-    fi
-    [[ -x "$tooldir/bin/uv" && ! -x "$tooldir/uv" ]] && ln -sf "$tooldir/bin/uv" "$tooldir/uv" 2>/dev/null || true
-    if [[ -x "$tooldir/uv" ]]; then export PATH="$tooldir:$PATH"; _ok "Vendored uv into $tooldir"; return 0; fi
-    return 1
-}
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local helper_dir py idx site_prefix=""
+    helper_dir="$(_machines_installer_support)" || return
+    [[ -f "$helper_dir/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    py="$(_source_python)" || return
+    idx="$("$py" -I -B -X utf8 "$helper_dir/installer_pip_index.py" \
+        --uv "$MACHINES_UV" --site-prefix "$site_prefix" </dev/null)" || return
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
 # Deploy the self-provisioning binstub (install-on-first-use). Fast path execs the
@@ -1683,6 +1695,12 @@ export PYTHONUTF8=1
 _name="agent-machines"
 _root="$HOME/.$_name"
 _resolver="$_root/bin/resolve-runtime.sh"
+if [ -n "${AGENT_MACHINES_NO_SELFPROVISION:-}" ] && {
+    [ ! -f "$_resolver" ] || ! grep -Fq '# Trace contract: normal/read-only/ready-v1' "$_resolver"
+}; then
+    printf '[agent-machines] ready-only runtime resolver is unavailable.\n' >&2
+    exit 126
+fi
 _resolve() {
     AGENT_RT_PY=""
     if [ -f "$_resolver" ]; then
@@ -1702,6 +1720,10 @@ _resolve() {
 }
 _resolve
 [ -n "$AGENT_RT_PY" ] && exec "$AGENT_RT_PY" -m agent_machines "$@"
+if [ -n "${AGENT_MACHINES_NO_SELFPROVISION:-}" ]; then
+    printf '[agent-machines] runtime not provisioned (AGENT_MACHINES_NO_SELFPROVISION set).\n' >&2
+    exit 1
+fi
 _install="$(cat "$_root/payload-dir" 2>/dev/null)/scripts/init.sh"
 [ -f "$_install" ] || _install="$(ls "$HOME"/.copilot/installed-plugins/*/"$_name"/scripts/init.sh 2>/dev/null | head -n1)"
 if [ ! -f "$_install" ]; then
@@ -1884,25 +1906,11 @@ if [[ ! -d "$PKG_SRC_DIR" ]]; then
     exit 1
 fi
 
-# Find a Python interpreter
-PYTHON_CMD=""
-for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-        if "$candidate" --version 2>&1 | grep -qi python; then
-            PYTHON_CMD="$candidate"
-            break
-        fi
-    fi
-done
-if [[ -z "$PYTHON_CMD" ]]; then
-    _fail 'Python not found on PATH (need 3.10+)'
-    exit 1
-fi
+PYTHON_CMD="$(_source_python)" || exit 1
 _ok "Python: $PYTHON_CMD"
 
 _ensure_uv_index
-HAVE_UV=0
-if _ensure_uv; then HAVE_UV=1; fi
+HAVE_UV=1
 
 # -- 1. Directories ----------------------------------------------------
 mkdir -p "$INSTALL_DIR"
@@ -1917,7 +1925,7 @@ _ok "Directories: $INSTALL_DIR"
 if [[ "$CELL_MODE" == 0 ]]; then
     BIN_HOOK_DIR="$INSTALL_DIR/bin"
     mkdir -p "$BIN_HOOK_DIR"
-    for h in killswitch_mutation.py bootstrap-check.ps1 bootstrap-check.sh bootstrap-killswitch-guard.ps1 bootstrap-killswitch-guard.sh; do
+    for h in killswitch_mutation.py bootstrap-check.ps1 bootstrap-check.sh bootstrap-killswitch-json-query.awk bootstrap-killswitch-uv.sh bootstrap-killswitch-python-version.txt bootstrap-killswitch-guard.ps1 bootstrap-killswitch-guard.sh; do
         [ -f "$SCRIPT_DIR/$h" ] && cp -f "$SCRIPT_DIR/$h" "$BIN_HOOK_DIR/$h"
     done
     _ok "Session-start hook: $BIN_HOOK_DIR/bootstrap-check.sh"
@@ -1927,17 +1935,16 @@ fi
 _versioned_slot_clean || exit 1
 if [[ "$_RUNTIME_CONSTRUCTION_REUSE" != 1 ]]; then
 if [[ "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" ]]; then
-    if [[ "$HAVE_UV" -eq 1 ]]; then
-        _step 'Creating venv via uv...'
-        _versioned_slot_clean
-        uv venv "$VENV_DIR" --allow-existing >/dev/null 2>&1 || {
-            _step 'uv venv failed -- falling back to python -m venv'
-            "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1
-        }
-    else
-        _step 'Creating venv via python -m venv...'
-        "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1
-    fi
+    _step 'Creating venv via managed uv Python...'
+    _versioned_slot_clean
+    (
+        unset UV_PYTHON UV_PYTHON_PREFERENCE UV_MANAGED_PYTHON UV_NO_MANAGED_PYTHON
+        unset VIRTUAL_ENV CONDA_PREFIX PYTHONHOME PYTHONPATH UV_WORKING_DIR UV_WORKING_DIRECTORY
+        unset UV_ISOLATED UV_ENV_FILE UV_PROJECT UV_FROZEN UV_LOCKED UV_NO_SYNC UV_CONFIG_FILE
+        export UV_NO_CONFIG=1
+        . "$(_machines_installer_support)/installer-engine.sh"
+        new_signed_venv "$MACHINES_UV" "$VENV_DIR" 3.12
+    ) || exit 1
     if [[ ! -x "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"
         exit 1
@@ -1958,7 +1965,6 @@ fi
 # try (and fail) to resolve same-named index packages. `plugin-activation`
 # is installed LAST since it imports `dropin_registry`/`plugin_resolve` at
 # module load time.
-workspace_refresh=()
 for _lib_entry in \
     'dropin-registry:agent-dropin-registry' \
     'plugin-resolve:agent-plugin-resolve' \
@@ -1967,6 +1973,8 @@ for _lib_entry in \
     'machine-transport:agent-machine-transport' \
     'installation-context:agent-installation-context' \
     'installer-readiness:agent-installer-readiness' \
+    'cli-core:agent-cli-core' \
+    'killswitch:agent-killswitch' \
     'plugin-activation:agent-plugin-activation'; do
     _lib_dir_name="${_lib_entry%%:*}"
     _lib_pkg_name="${_lib_entry#*:}"
@@ -1979,9 +1987,7 @@ for _lib_entry in \
         _lib_path="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/$_lib_dir_name"
     fi
     if [[ -f "$_lib_path/pyproject.toml" ]]; then
-        if [[ "$HAVE_UV" -eq 1 ]]; then
-            workspace_refresh+=(--reinstall-package "$_lib_pkg_name")
-        else
+        if [[ "$HAVE_UV" -ne 1 ]]; then
             _lib_install_rc=0
             "$VENV_PYTHON" -I -B "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$_lib_path" || _lib_install_rc=$?
             if [[ "$_lib_install_rc" -ne 0 ]]; then
@@ -1996,13 +2002,13 @@ done
 # -- 3. Install the package into the venv ------------------------------
 if [[ "$HAVE_UV" -eq 1 ]]; then
     if [[ "$CELL_MODE" == 1 ]]; then
-        if "$VENV_PYTHON" -I -B "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "${workspace_refresh[@]}" "$PLUGIN_DIR" --quiet; then
+        if "$VENV_PYTHON" -I -B "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet; then
             PACKAGE_INSTALL_STATUS=0
         else
             PACKAGE_INSTALL_STATUS=$?
         fi
     else
-        if "$VENV_PYTHON" -I -B "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "${workspace_refresh[@]}" "$PLUGIN_DIR" --quiet 2>/dev/null; then
+        if "$VENV_PYTHON" -I -B "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet 2>/dev/null; then
             PACKAGE_INSTALL_STATUS=0
         else
             PACKAGE_INSTALL_STATUS=$?
@@ -2166,8 +2172,8 @@ EOF
     )" || exit 1
     if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN:-}" ]]; then
         if ! printf '%s\n' "$manifest_json" |
-            "$VENV_PYTHON" -I -B -X utf8 "$SOURCE_PLUGIN_DIR/scripts/command_binding.py" \
-                --payload-root "$SOURCE_PLUGIN_DIR" --source-payload-root "$SOURCE_PLUGIN_DIR" \
+            "$VENV_PYTHON" -I -B -X utf8 "$PLUGIN_DIR/scripts/command_binding.py" \
+                --payload-root "$PLUGIN_DIR" --source-payload-root "$SOURCE_PLUGIN_DIR" \
                 --plugin-id agent-machines --legacy-root "$INSTALL_DIR" \
                 --project-root "${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}" \
                 --publish-legacy --write-manifest >/dev/null; then

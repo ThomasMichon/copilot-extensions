@@ -1,5 +1,10 @@
 # Identifier-blocklist sweep
 
+Block private metadata, including legacy worktree IDs that encode a machine
+name. Do not add blanket patterns for codename-plus-suffix worktree IDs:
+an alias approved for public attribution may have exactly that form.
+Individual names known to be private still belong on the relevant denylist.
+
 A pluggable, cross-repo mechanism for keeping employer-internal (or any
 other operator-private) identifiers out of a public repo, without hand-
 maintaining a copy of the denylist in every place that needs to enforce it.

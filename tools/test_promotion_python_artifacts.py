@@ -382,13 +382,7 @@ def test_promotion_cli_never_executes_candidate_composer_with_release_authority(
     tools = repo / "tools"
     for name in ("changefile.py", "accumulate_bumps.py", "materialize_main.py"):
         (tools / name).write_text("raise RuntimeError('candidate accessed release authority')")
-    script = (
-        repo / "plugins" / "customizing-copilot" / "skills"
-        / "reviewing-customizations" / "scripts" / "manage-instruction-projections.py"
-    )
-    script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text("raise RuntimeError('candidate projection accessed release authority')")
-    _commit(repo, "poison candidate composition and projections")
+    _commit(repo, "poison candidate composition")
     result = subprocess.run(
         [sys.executable, str(Path(promotion.__file__)), "--repo", str(repo),
          "--dev-ref", "dev", "--main-ref", "main", "--push",
@@ -400,7 +394,6 @@ def test_promotion_cli_never_executes_candidate_composer_with_release_authority(
     assert result.returncode == 0, result.stderr
     assert "pushed candidate branch: release/trusted-composition" in result.stdout
     assert "candidate accessed release authority" not in result.stderr
-    assert "candidate projection accessed release authority" not in result.stderr
     workflow = yaml.safe_load(
         (Path(promotion.__file__).resolve().parent.parent / ".github"
          / "workflows" / "validate-and-promote.yml").read_text(),
@@ -1482,6 +1475,20 @@ def test_tag_resolution_is_bounded_and_only_initial_404_means_absence(monkeypatc
         assert publisher._tag_commit("example/plugins", "demo-v1.0") == (
             None if kind == "absent" else TREE
         )
+
+
+def test_tag_commit_uses_verification_token_for_read_only_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[list[str], bool]] = []
+
+    def gh(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((argv, bool(kwargs.get("verification"))))
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"object": {"type": "commit", "sha": TREE}}), "",
+        )
+
+    monkeypatch.setattr(publisher, "_gh", gh)
+    assert publisher._tag_commit("example/plugins", "demo-v1.0") == TREE
+    assert seen == [(["api", "repos/example/plugins/git/ref/tags/demo-v1.0"], True)]
 
 
 def test_tag_created_between_absence_check_and_release_creation_blocks_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -21,6 +21,7 @@ import datetime
 import os
 import re
 import types
+from pathlib import Path
 
 import pytest
 
@@ -34,7 +35,7 @@ GOLDEN_DIR = os.path.join(os.path.dirname(__file__), "goldens", "picker")
 _TOPBAR_RE = re.compile(r"^\s*Worktree Manager.*$")
 
 
-def _isolate_pivots(monkeypatch, tmp_path):
+def _isolate_pivots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Empty pivot + plugin dirs so no locally-installed contributed pivot
     leaks into the grid -- keeps the golden environment-neutral (mirrors
     ``test_picker_capture.py``'s own helper of the same name)."""
@@ -69,7 +70,9 @@ def _golden(name: str, actual: str) -> str:
         return fh.read()
 
 
-def _source(raws: list[dict], *, local=("anomalous-potato", "Win")):
+def _source(
+    raws: list[dict[str, object]], *, local: tuple[str, str] = ("anomalous-potato", "Win"),
+) -> types.SimpleNamespace:
     """A hermetic fleet source over exactly ``raws`` (frozen clock; no git/
     SSH/subprocess) -- the same shape ``test_picker_capture.py``'s own
     ``_fixture_source`` builds, parameterized over the row set."""
@@ -84,39 +87,39 @@ def _source(raws: list[dict], *, local=("anomalous-potato", "Win")):
     return src
 
 
-def _capture_grid(monkeypatch, tmp_path, raws: list[dict]) -> str:
+def _capture_grid(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raws: list[dict[str, object]]) -> str:
     _isolate_pivots(monkeypatch, tmp_path)
     caps = pcap.capture(_source(raws), live=False)
     return _normalize(caps["text"])
 
 
-def test_empty_worktrees_list_matches_golden(monkeypatch, tmp_path):
+def test_empty_worktrees_list_matches_golden(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """No worktrees at all -- the "nothing here yet" state."""
     grid = _capture_grid(monkeypatch, tmp_path, [])
     assert grid == _golden("scenario_empty.txt", grid)
 
 
-def test_active_only_worktrees_list_matches_golden(monkeypatch, tmp_path):
+def test_active_only_worktrees_list_matches_golden(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A single, currently-attached live session -- no Recent/Completed rows
     at all."""
     raws = [
         {"id": "anomalous-potato-win-20260627-a001", "title": "Ship the release notes",
          "status": "active", "started_at": "2026-06-27T17:45:00",
          "turn_count": 12, "state": "wip", "ahead": 1, "behind": 0,
-         "mux_attached": True, "mux_clients": 1},
+         "session_lock_live": True, "mux_attached": True, "mux_clients": 1},
     ]
     grid = _capture_grid(monkeypatch, tmp_path, raws)
     assert grid == _golden("scenario_active_only.txt", grid)
 
 
-def test_mixed_worktrees_list_matches_golden(monkeypatch, tmp_path):
+def test_mixed_worktrees_list_matches_golden(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """ACTIVE + a spread of Recent states (wip/dirty/unused/completed) --
     the everyday, most-representative shape of the Worktrees pivot."""
     raws = [
         {"id": "anomalous-potato-win-20260627-m001", "title": "Ship the release notes",
          "status": "active", "started_at": "2026-06-27T17:45:00",
          "turn_count": 12, "state": "wip", "ahead": 1, "behind": 0,
-         "mux_attached": True, "mux_clients": 1},
+         "session_lock_live": True, "mux_attached": True, "mux_clients": 1},
         {"id": "anomalous-potato-win-20260627-m002", "title": "Fix the flaky test",
          "status": "active", "started_at": "2026-06-27T16:00:00",
          "turn_count": 3, "state": "dirty"},
@@ -131,7 +134,7 @@ def test_mixed_worktrees_list_matches_golden(monkeypatch, tmp_path):
     assert grid == _golden("scenario_mixed.txt", grid)
 
 
-def test_claims_worktree_matches_golden(monkeypatch, tmp_path):
+def test_claims_worktree_matches_golden(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A worktree carrying an open PR -- the CLAIMS column's non-empty state
     (#3307 Phase 4: standardized on the shared ``claims_rank`` module's
     summary text, replacing the single-PR-only column). ``claims_summary``
@@ -150,7 +153,7 @@ def test_claims_worktree_matches_golden(monkeypatch, tmp_path):
     assert grid == _golden("scenario_claims.txt", grid)
 
 
-def test_long_running_worktree_matches_golden(monkeypatch, tmp_path):
+def test_long_running_worktree_matches_golden(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A worktree started weeks ago, with substantial session history and a
     RECENT real resume (``last_resumed_at``), but NOT currently attached (so
     it lands in Recent, not Active) -- next to a worktree created yesterday
@@ -175,7 +178,7 @@ def test_long_running_worktree_matches_golden(monkeypatch, tmp_path):
     assert grid == _golden("scenario_long_running.txt", grid)
 
 
-def test_handoff_and_acp_worktrees_match_golden(monkeypatch, tmp_path):
+def test_handoff_and_acp_worktrees_match_golden(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """#3307 Phase 5: the retired "R" column's values redistributed --
     row 1 is handed-off with no live successor yet (state reads HANDOFF,
     lands in Recent); row 2 is a live ACP/bridge-interface worktree owned by

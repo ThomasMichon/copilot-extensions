@@ -9,6 +9,14 @@ from .runtime_custody import RuntimeCustodyError, _normalized_schema
 INDEX = "live_messages_unresolved_original"
 PREDICATE = "consumed_at IS NULL AND disposition_json IS NULL AND kind NOT LIKE 'control:%'"
 _SQL = f"CREATE INDEX IF NOT EXISTS {INDEX} ON live_messages(session_id,id) WHERE {PREDICATE}"
+INTERRUPT_INDEX = "live_messages_unconsumed_handoff"
+INTERRUPT_PREDICATE = (
+    "handoff_started_at IS NOT NULL AND consumed_at IS NULL AND disposition_json IS NULL"
+)
+_INTERRUPT_SQL = (
+    f"CREATE INDEX IF NOT EXISTS {INTERRUPT_INDEX} ON live_messages(session_id,id) "
+    f"WHERE {INTERRUPT_PREDICATE}"
+)
 
 
 def validate_exact_live_schema(conn: sqlite3.Connection) -> None:
@@ -28,6 +36,7 @@ def validate_exact_live_schema(conn: sqlite3.Connection) -> None:
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Prepare a derived index without changing durable receipts or schema version."""
     conn.execute(_SQL)
+    conn.execute(_INTERRUPT_SQL)
 
 
 def require_schema(conn: sqlite3.Connection) -> None:

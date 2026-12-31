@@ -57,6 +57,17 @@ export const PROMPT_REPLY_GUIDANCE = "To reply, use the exact argv[0] from " +
 // docs/delegation-contract.md flags as "experimental until single-stream
 // admission is proven".
 export const DELIVERY_SOURCE = "agent-bridge";
+const DISPLAY_BODY_LIMIT = 4000;
+const DISPLAY_SENDER_LIMIT = 120;
+
+function displayText(value, limit) {
+  const text = String(value ?? "");
+  let preview = text.slice(0, limit);
+  if (text.length > limit && /[\uD800-\uDBFF]$/.test(preview)) preview = preview.slice(0, -1);
+  return preview.replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0B-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]/g, "") +
+    (text.length > limit ? "\n[Message preview truncated]" : "");
+}
 
 export function renderDeliveredPrompt(msg) {
   const kind = msg.kind && msg.kind !== "prompt" ? String(msg.kind) : null;
@@ -78,14 +89,19 @@ export function renderDeliveredPrompt(msg) {
 // delivered message. Centralized so every delivery path (today: the inbox
 // poller) is guaranteed to carry an explicit, non-"user" source.
 export function buildDeliveredSendOptions(msg) {
+  const sender = displayText(msg.sender || "peer", DISPLAY_SENDER_LIMIT)
+    .split("\n", 1)[0].replace(/\t/g, " ").trim() || "peer";
+  const body = displayText(msg.body, DISPLAY_BODY_LIMIT);
   return {
     prompt: renderDeliveredPrompt(msg),
-    displayPrompt: `Message from ${msg.sender || "peer"} (via agent-bridge)`,
+    displayPrompt: `Message from ${sender} (via agent-bridge)${body ? `\n\n${body}` : ""}`,
     source: DELIVERY_SOURCE,
   };
 }
 
-const MSG_ID_ATTR = /<agent-message\b[^>]*\bmsg-id="(\d+)"/;
+const LEGACY_DATETIME_PREFIX = /^<current_datetime>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})<\/current_datetime>(?:\r?\n){1,2}/;
+const LEADING_MESSAGE_HEADER = /^\s*<agent-message(?=\s|>)([^>]*)>/;
+const MESSAGE_ATTR = /(?:^|\s)([\w-]+)="([^"]*)"(?=\s|$)/g;
 
 // The bridge message id a `user.message` event carries, when it is one of our
 // deliveries (the rendered envelope names it), else null.
@@ -93,8 +109,13 @@ export function consumedMessageId(event) {
   if (event?.type !== "user.message" || isSubAgentEvent(event)) return null;
   const data = event.data || {};
   if (data.source !== undefined && data.source !== DELIVERY_SOURCE) return null;
-  const match = MSG_ID_ATTR.exec(String(data.transformedContent ?? data.content ?? ""));
-  return match ? Number(match[1]) : null;
+  const content = data.transformedContent ?? data.content;
+  if (typeof content !== "string") return null;
+  const header = LEADING_MESSAGE_HEADER.exec(content.replace(LEGACY_DATETIME_PREFIX, ""));
+  if (!header) return null;
+  const ids = [...header[1].matchAll(MESSAGE_ATTR)].filter((match) => match[1] === "msg-id");
+  const id = ids.length === 1 && /^\d+$/.test(ids[0][2]) ? Number(ids[0][2]) : null;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 // Messages handed to session.send() that the CLI has not yet recorded as a
@@ -105,16 +126,20 @@ export class InFlightMessages {
   constructor(limit = 50) {
     this.pending = new Map();
     this.consumed = new Set();
+    this.unacknowledgedConsumed = new Set();
+    this.unacknowledgedMessages = new Map();
+    this.uncertain = new Set();
     this.consumptionObservers = new Set();
     this.limit = limit;
   }
 
   sent(msg) {
     if (this.consumed.has(msg.id)) return;
-    this.pending.set(msg.id, msg);
-    while (this.pending.size > this.limit) {
-      this.pending.delete(this.pending.keys().next().value);
+    if (!this.pending.has(msg.id)
+        && this.pending.size + this.unacknowledgedConsumed.size >= this.limit) {
+      throw new Error("native delivery observation capacity reached; original input retained");
     }
+    this.pending.set(msg.id, msg);
   }
 
   observe(event) {
@@ -126,7 +151,12 @@ export class InFlightMessages {
   }
 
   _rememberConsumed(id) {
+    if (this.pending.has(id)) {
+      this.unacknowledgedConsumed.add(id);
+      this.unacknowledgedMessages.set(id, this.pending.get(id));
+    }
     this.pending.delete(id);
+    this.uncertain.delete(id);
     this.consumed.delete(id);
     this.consumed.add(id);
     while (this.consumed.size > this.limit) {
@@ -134,9 +164,16 @@ export class InFlightMessages {
     }
   }
 
+  acknowledged(ids) {
+    for (const id of ids) {
+      this.unacknowledgedConsumed.delete(id);
+      this.unacknowledgedMessages.delete(id);
+    }
+  }
+
   watchConsumption() {
     // Keep active delivery observations even when the bounded history evicts them.
-    const consumed = new Set(this.consumed);
+    const consumed = new Set([...this.consumed, ...this.unacknowledgedConsumed]);
     const polled = new Set();
     let selected = false;
     const observer = (id) => {
@@ -231,6 +268,12 @@ export class PendingInputNotice {
     if (!this.pending.size && !this.incomplete) this.lastNoticeAt = null;
   }
 
+  held(sessionId, id) {
+    if (sessionId !== this.sessionId) return;
+    this.pending.delete(id);
+    if (!this.pending.size && !this.incomplete) this.lastNoticeAt = null;
+  }
+
   postTool(input, invocation, sessionId, enabled) {
     if (!enabled || !sessionId || sessionId !== this.sessionId
         || input?.sessionId !== sessionId || invocation?.sessionId !== sessionId
@@ -245,7 +288,7 @@ export class PendingInputNotice {
           (this.pending.size ? "Known messages remain pending; idle submission is not guaranteed. " : "") +
           "Original inbox receipts remain authoritative; do not acknowledge or replay uncertain input."
         : `Agent-bridge has ${this.pending.size} pending message(s) awaiting SDK submission. ` +
-          "Idle submission is not guaranteed; do not end your turn solely for this notice. " +
+          "They are submitted when this session next goes idle; do not end your turn solely for this notice. " +
           "Do not send an acknowledgement or replay input.",
     };
   }
@@ -264,6 +307,8 @@ const MAIN_TURN_END = new Set(["assistant.idle", "session.idle"]);
 export class MainTurn {
   constructor() {
     this.running = false;
+    // Counts idle episodes: each running -> idle transition starts a new one.
+    this.episode = 0;
   }
 
   observe(event) {
@@ -271,6 +316,7 @@ export class MainTurn {
     const type = event?.type;
     if (MAIN_TURN_START.has(type)) this.running = true;
     else if (MAIN_TURN_END.has(type)) {
+      if (this.running) this.episode += 1;
       this.running = false;
       return true;
     }
@@ -339,20 +385,34 @@ export function modeApplied(result) {
 // its end. Each event keeps its id, so the bridge drops what it already has.
 export const REPLAY_MAX_EVENTS = 1500;
 export const REPLAY_MAX_BYTES = 8 * 1024 * 1024;
+const SDK_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function representedEvent(event) {
+  const item = { type: event.type, id: event.id ?? null, data: event.data ?? {} };
+  if (event.agentId) item.agentId = event.agentId;
+  const stamp = event.timestamp;
+  const seconds = typeof stamp === "string" && SDK_TIMESTAMP.test(stamp)
+    ? Date.parse(stamp) / 1000 : undefined;
+  if (Number.isFinite(seconds) && seconds > 0) item.timestamp = seconds;
+  return item;
+}
 
 export function transcriptTail(text, types, maxEvents = REPLAY_MAX_EVENTS) {
+  return representedTranscript(text, types, maxEvents).events;
+}
+
+export function representedTranscript(text, types, maxEvents = REPLAY_MAX_EVENTS) {
   const out = [];
+  let complete = true;
   for (const line of String(text || "").split("\n")) {
     if (!line.trim()) continue;
     let ev;
-    try { ev = JSON.parse(line); } catch { continue; } // a torn first or last line
-    if (!ev || typeof ev.type !== "string" || !types.has(ev.type)) continue;
-    const item = { type: ev.type, id: ev.id ?? null, data: ev.data ?? {} };
-    if (ev.agentId) item.agentId = ev.agentId;
-    if (typeof ev.timestamp === "string") item.timestamp = Date.parse(ev.timestamp) / 1000 || undefined;
-    out.push(item);
+    try { ev = JSON.parse(line); } catch { complete = false; continue; }
+    if (!ev || typeof ev.type !== "string") { complete = false; continue; }
+    if (!types.has(ev.type)) continue;
+    out.push(representedEvent(ev));
   }
-  return out.slice(-maxEvents);
+  return { events: out.slice(-maxEvents), complete: complete && out.length <= maxEvents };
 }
 
 // Follow the conversation this extension serves. Its id comes from SESSION_ID
@@ -476,7 +536,8 @@ export function serializedRegister(
 // whose registration hasn't committed (or was refused) -- the original queue
 // would keep the message and deliver it twice. A rollover that does commit in
 // between is followed by the bridge's alias forwarding. Best-effort and
-// ordered: the batch stops at the first send failure (unacked redelivers).
+// ordered: ACKs require native consumption. A submission with no reply retains
+// its original in-process fence; durable recovery belongs to retained providers.
 //
 // ``mainTurn`` (a MainTurn) says whether an interrupt has a main turn to abort;
 // without one, every interrupt aborts first (the historical behavior).
@@ -491,17 +552,24 @@ export async function drainInbox(sid, options) {
 
 async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainTurn,
   pluginReadiness = false, isCurrent = () => true, log = () => {}, onPending = () => {},
-  onSubmitted = () => {} }, consumption) {
+  onSubmitted = () => {}, onHeld = () => {} }, consumption) {
   const base = `/api/v1/live-sessions/${encodeURIComponent(sid)}`;
   const inbox = `${base}/messages?exact_native=true${pluginReadiness ? "&plugin_readiness=true" : ""}`;
   const data = await getJson(inbox);
-  const messages = data?.messages;
-  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const messages = Array.isArray(data?.messages) ? data.messages : [];
   consumption.select(messages.filter((msg) => msg && typeof msg.id === "number").map((msg) => msg.id));
   onPending(sid, messages.filter((msg) => msg && !consumption.has(msg.id)
     && !inFlight.pending.has(msg.id)));
   const delivered = [];
   let interrupted = false;
+  const holdUnattempted = (startIndex) => {
+    for (let j = startIndex; j < messages.length; j++) {
+      const candidate = messages[j];
+      if (candidate && typeof candidate.id === "number" && !inFlight.pending.has(candidate.id)) {
+        onHeld(sid, candidate.id);
+      }
+    }
+  };
   const currentNative = async (msg) => {
     if (!msg.exact_session) return true;
     if (!isCurrent() || msg.original_session_id !== sid
@@ -517,18 +585,25 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
     return true;
   };
   const stillCurrent = (msg) => !msg.exact_session || isCurrent();
-  for (const incoming of messages) {
-    let msg = incoming;
+  for (let index = 0; index < messages.length; index++) {
+    let msg = messages[index];
     if (!msg || typeof msg.id !== "number") continue;
+    const wasPending = inFlight.pending.has(msg.id);
+    let sendAttempted = false;
     try {
-      if (!await currentNative(msg) || !stillCurrent(msg)) continue;
+      if (!await currentNative(msg) || !stillCurrent(msg)) {
+        if (!wasPending) onHeld(sid, msg.id);
+        continue;
+      }
       if (consumption.has(msg.id)) {
+        onSubmitted(sid, msg.id);
         delivered.push(msg.id);
         continue;
       }
       if (String(msg.kind || "").startsWith("startup:prompt:")) {
         if (!pluginReadiness || !msg.plugin_readiness) {
           log(`startup message ${msg.id} held: readiness context unavailable`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         const observed = await observePluginReadiness(session, msg.plugin_readiness, {
@@ -536,32 +611,42 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
         });
         if (observed.status !== "ready") {
           log(`startup message ${msg.id} held: ${observed.reason}`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         const retained = await getJson(inbox);
-        if (!isCurrent() || !retained?.messages?.some((row) => row.id === msg.id)) continue;
+        if (!isCurrent() || !retained?.messages?.some((row) => row.id === msg.id)) {
+          if (!wasPending) onHeld(sid, msg.id);
+          continue;
+        }
         const context = await session.rpc.metadata.snapshot();
         if (!isCurrent() || !readinessContextMatches(context, msg.plugin_readiness)) {
           log(`startup message ${msg.id} held: native context changed before delivery`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         msg = { ...msg, kind: "prompt" };
       }
       if (consumption.has(msg.id)) {
+        onSubmitted(sid, msg.id);
         delivered.push(msg.id);
         continue;
       }
+      if (inFlight.pending.has(msg.id)) continue;
       const plan = deliveryPlan(msg, { mainTurnRunning: mainTurn ? mainTurn.running : true });
       // One interrupt per batch: a second interrupt in the same batch must not
       // cancel the turn the first one just started.
       const abort = plan.abortFirst && !interrupted;
       if (msg.delivery === "interrupt") interrupted = true;
+      if (abort && inFlight.uncertain.size) {
+        log(`interrupt ${msg.id} held: original SDK effects remain uncertain; no abort or replay`);
+        holdUnattempted(index);
+        break;
+      }
+      inFlight.sent(msg);
+      inFlight.uncertain.add(msg.id);
       if (abort) {
-        try {
-          await session.abort();
-        } catch (e) {
-          log(`abort failed before message ${msg.id}: ${e.message}`);
-        }
+        await session.abort();
         // The abort discarded every message still pending in the CLI;
         // re-send those (oldest first) so the interrupt loses nothing.
         const replay = inFlight.takeBefore(msg.id);
@@ -573,24 +658,53 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
               || !inFlight.pending.has(earlier.id)) {
             continue;
           }
+          inFlight.uncertain.add(earlier.id);
           await session.send({ ...deliveryPlan(earlier).options, mode: "immediate" });
+          inFlight.uncertain.delete(earlier.id);
         }
       }
-      if (!await currentNative(msg) || !stillCurrent(msg)) continue;
+      if (!await currentNative(msg) || !stillCurrent(msg)) {
+        if (!wasPending) onHeld(sid, msg.id);
+        continue;
+      }
       if (!consumption.has(msg.id)) {
+        sendAttempted = true;
         await session.send(deliveryPlan(msg, {
           mainTurnRunning: mainTurn ? mainTurn.running : true,
         }).options);
+        inFlight.uncertain.delete(msg.id);
         onSubmitted(sid, msg.id);
-        if (!consumption.has(msg.id)) inFlight.sent(msg);
+      } else {
+        onSubmitted(sid, msg.id);
       }
       delivered.push(msg.id);
     } catch (e) {
       log(`deliver failed for message ${msg.id}: ${e.message}`);
+      if (!sendAttempted && !wasPending) onHeld(sid, msg.id);
+      holdUnattempted(index + 1);
       break;
     }
   }
-  if (delivered.length > 0) await post("POST", `${base}/messages/ack`, { ids: delivered });
+  const observed = delivered.filter((id) => consumption.has(id));
+  const candidates = [...inFlight.unacknowledgedConsumed].filter((id) => !observed.includes(id))
+    .map((id) => ({
+      id, message: inFlight.unacknowledgedMessages.get(id),
+    }));
+  const exact = candidates.find(({ message }) => message?.exact_session);
+  let exactCurrent = false;
+  if (exact) {
+    try {
+      exactCurrent = await currentNative(exact.message);
+    } catch (error) {
+      log(`consumed exact input held: ${error.message}`);
+    }
+  }
+  const consumed = [...candidates.filter(({ message }) => !message?.exact_session
+    || exactCurrent && stillCurrent(message) && message.original_session_id === sid)
+    .map(({ id }) => id), ...observed];
+  if (consumed.length > 0 && await post("POST", `${base}/messages/ack`, { ids: consumed })) {
+    inFlight.acknowledged(consumed);
+  }
   return delivered;
 }
 

@@ -129,6 +129,34 @@ def _neutralize(monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any]) -> No
 
 
 class TestBindSession:
+    @pytest.mark.parametrize("shared_lock", [True, False])
+    def test_bind_requires_shared_lock_to_reclaim_live_head(
+        self, tmp_tracking_dir: Path, tmp_session_state_dir: Path, monkeypatch_config: None,
+        monkeypatch: pytest.MonkeyPatch, shared_lock: bool,
+    ) -> None:
+        from agent_worktrees import session_liveness, sessions
+
+        _save_record(tmp_tracking_dir, "wt-bound", _path("/tmp/src/wt-bound"))
+        monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_session_state_dir)
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: True)
+        for session_id in ("old", "new") if shared_lock else ("old",):
+            directory = tmp_session_state_dir / session_id
+            directory.mkdir()
+            (directory / "inuse.1001.lock").touch()
+        tracking_session_registry.register_session("wt-bound", "old", pane_id="%0")
+        captured: dict[str, Any] = {}
+        _neutralize(monkeypatch, captured)
+
+        assert m.cmd_bind_session(_args(
+            worktree_id="wt-bound", session_id="new", pane="%0", pid=None if shared_lock else 1001,
+        )) == 0
+
+        record = load_record(tmp_tracking_dir / "wt-bound.yaml")
+        assert record.resolved_head_session == ("new" if shared_lock else "old")
+        if shared_lock:
+            assert _required(record.session_entry("new")).pid == 1001
+            assert _required(record.replayed_head_transition).reason == "reclaim"
+
     def test_manager_owned_session_skips_registry_and_only_ensures_monitor(
         self, tmp_tracking_dir: Path, monkeypatch_config: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:

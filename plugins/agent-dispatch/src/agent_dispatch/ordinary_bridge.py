@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess as subprocess
 import logging
 import time
 from dataclasses import asdict
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+import httpx
+from agent_killswitch import tripped
 
 from .bridge import BridgeCarriedSessionBusy as BridgeCarriedSessionBusy, BridgeUnavailable
 from .procutil import agent_bridge_launch_prefix, no_window_kwargs
@@ -18,10 +23,18 @@ from .ordinary_agent_facts import (
 from .ordinary_agent_storage import (
     record_created_agent as record_created_agent, record_resumed_agent as record_resumed_agent,
 )
+from .ordinary_invocation import KEYED_NATIVE_PROTOCOL as KEYED_NATIVE_PROTOCOL
+
+# Mirrors agent_bridge.protocol.KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION.
+KEYED_WORKSPACE_NO_PAIR_PROTOCOL = 53
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from .client import DispatchClient
+
+# Change KillSwitches (docs/INVARIANTS.md); tripping either restores the prior behavior.
+CREATE_TIMEOUT_KILLSWITCH_GUID = "f3ede658-4898-4235-b28f-026522121e6c"
+TERMINAL_HOLD_KILLSWITCH_GUID = "59a7377d-e3e2-49f7-8bd9-5fcf54c19471"
 
 
 def reserve_for_backend(
@@ -56,6 +69,15 @@ def reserve_for_backend(
 
 class CreatedAgentUnrecorded(BridgeCarriedSessionBusy):
     """Creation may have occurred but storage is unproven; retain the reservation."""
+
+
+_TERMINAL_CREATION_CODE = re.compile(r"""["']code["']\s*:\s*["'](creation_conflict|creation_terminal)["']""")
+
+
+def _terminal_creation_conflict_code(stderr: str | None, stdout: str | None) -> str | None:
+    """Return an explicit terminal creation refusal code; bare HTTP 409 replays stay retryable."""
+    match = _TERMINAL_CREATION_CODE.search(f"{stderr or ''}\n{stdout or ''}")
+    return match.group(1) if match else None
 
 
 def _json_result(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
@@ -227,9 +249,15 @@ def reconcile_created(supervisor: Any, reservation: dict[str, Any], task: dict[s
 def start(
     task: dict[str, Any], *, client: Any, agent: str, prompt: str,
     project: str | None = None, charter: str | None = None,
+    model: str | None = None, reasoning_effort: str | None = None,
     timeout: float = 180, no_pair: bool = False, worktree_writer: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create without a prompt, durably store, then send to the retained handle."""
+    """Create without a prompt, durably store, then send to the retained handle.
+
+    ``bridge create`` may cold-launch an agent, so it gets at least 360 seconds
+    (unless ``CREATE_TIMEOUT_KILLSWITCH_GUID`` is tripped) while other bridge calls keep ``timeout``.
+    """
+    create_timeout = timeout if tripped(CREATE_TIMEOUT_KILLSWITCH_GUID) else max(timeout, 360.0)
     prefix = agent_bridge_launch_prefix()
     from .client_errors import DispatchError
     if not prefix:
@@ -255,14 +283,15 @@ def start(
 
     def run(
         arguments: list[str], *, prompt_input: str | None = None, read_only: bool = False,
-        execution_prefix: list[str] | None = None,
+        execution_prefix: list[str] | None = None, timeout_override: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         from .ordinary_bridge_diagnostics import run as observed_run
 
         diagnostics.secrets["BRIDGE_INPUT_SECRET"] = prompt_input or ""
         return observed_run(
             execution_prefix or prefix, arguments, diagnostics=diagnostics, runner=subprocess.run,
-            prompt_input=prompt_input, read_only=read_only, timeout=timeout,
+            prompt_input=prompt_input, read_only=read_only,
+            timeout=timeout if timeout_override is None else timeout_override,
         )
 
     try:
@@ -314,16 +343,18 @@ def start(
     if execution_machine is not None:
         from .client_pool_placement import _validate_contract
         try:
-            _validate_contract(client.pool_placement_contract(), driver="ordinary-bridge")
+            contract = _validate_contract(client.pool_placement_contract(), driver="ordinary-bridge")
             if not info:
+                from .ordinary_pool_allocation import original_owned, require_support
+                if original_owned(reservation, "ordinary-bridge", reservation.get("worktree_ownership") or "created"):
+                    require_support(contract)
                 from .ordinary_assignment import current_task
                 current_task(client, task)
         except (DispatchError, TaskError, ValueError, AttributeError) as exc:
             raise BridgeCarriedSessionBusy(f"ordinary pool initial startup is unqualified: {exc}") from exc
     diagnostics.creation_key = reservation.get("creation_key")
     from .bridge import registered_agent_project
-    harness = registered_agent_project(agent, strict=True)
-    project = reservation.get("allocation_project") or harness or project
+    project = reservation.get("allocation_project") or registered_agent_project(agent, strict=True) or project
     from .hosting_policy import require_execution_harness
 
     if not info and (project or reservation.get("worktree_path") or reservation.get("worktree")):
@@ -333,8 +364,6 @@ def start(
         )
     from .workspace_binding import bind_allocation
     from .spawn_factories import SpawnPreparationRetained
-    if execution_machine is None and no_pair:
-        raise BridgeUnavailable("legacy ordinary Bridge create cannot express the no-pair allocation override")
     if execution_machine is not None and not info:
         from .ordinary_pool_startup import prepare_owned_workspace
         try:
@@ -459,6 +488,7 @@ def start(
                 not isinstance(stored.get("execution_machine"), str)
                 or normalize_host(stored["execution_machine"]) != normalize_host(execution_machine)
             )
+            or owned_creation and stored.get("creation_nonce") != invocation["binding"]["creation_nonce"]
         ):
             raise CreatedAgentUnrecorded("ordinary invocation storage/read-back capability is unproven")
         info["startup_invocation"] = invocation
@@ -638,14 +668,25 @@ def start(
             if owned_creation:
                 current_task(client, task)
             target = f"{project}@{agent}" if project and "@" not in agent else agent
-            from .ordinary_invocation import KEYED_NATIVE_PROTOCOL
+            use_bridge_no_pair = bool(no_pair and not assigned)
+            required_protocol = (
+                max(KEYED_NATIVE_PROTOCOL, KEYED_WORKSPACE_NO_PAIR_PROTOCOL)
+                if use_bridge_no_pair
+                else KEYED_NATIVE_PROTOCOL
+            )
             argv = ["--json", "create", target, "--require-agent-hosting",
                     "--creation-key", reservation["creation_key"],
-                    "--min-daemon-protocol", str(KEYED_NATIVE_PROTOCOL)]
+                    "--min-daemon-protocol", str(required_protocol)]
+            if use_bridge_no_pair:
+                argv.append("--no-pair")
             if assigned:
                 argv += ["--worktree-id", reservation["worktree"]]
             if charter:
                 argv += ["--charter", charter]
+            if model:
+                argv += ["--model", model]
+            if reasoning_effort:
+                argv += ["--effort", reasoning_effort]
             try:
                 writer_input = None
                 if writer_admission is not None:
@@ -663,9 +704,25 @@ def start(
                     argv += ["--worktree-writer-file", "-"]
                     writer_input = json.dumps(writer_admission.requirement)
                 from .session_origin import create as create_with_origin
-                created = create_with_origin(run, reservation, argv, prompt_input=writer_input)
+                created = create_with_origin(
+                    partial(run, timeout_override=create_timeout), reservation, argv, prompt_input=writer_input,
+                )
                 if created.returncode:
-                    raise CreatedAgentUnrecorded(created.stderr or created.stdout or "ordinary bridge create failed")
+                    detail = created.stderr or created.stdout or "ordinary bridge create failed"
+                    code = _terminal_creation_conflict_code(created.stderr, created.stdout)
+                    if code and not tripped(TERMINAL_HOLD_KILLSWITCH_GUID):
+                        # Retrying the same creation key can never succeed; hold the
+                        # task so reconciliation stops deferring it every reserving_timeout.
+                        try:
+                            client.set_hold(
+                                task["id"], reason=f"ordinary bridge keyed creation refused ({code}): {detail[:200]}",
+                                actor="ordinary-bridge", expected_status=task.get("status"),
+                                expected_generation=task.get("generation"),
+                                expected_reservation_key=reservation.get("key"), preserve_existing=True,
+                            )
+                        except (DispatchError, TaskError, AttributeError, ValueError, httpx.HTTPError, OSError):
+                            logging.getLogger(__name__).exception("could not hold task %s after %s", task["id"], code)
+                    raise CreatedAgentUnrecorded(detail)
                 info = _json_result(created)
                 validate_created(info, project=project)
                 if owned_creation:
@@ -715,12 +772,15 @@ def start(
 
 def observe(handle: dict[str, Any], *, timeout: float = 180) -> subprocess.CompletedProcess[str]:
     """Wait after durable send publication; observation never reallocates an agent."""
+    from .bridge_continuation_cli import observation_environment
+
     prefix = agent_bridge_launch_prefix()
     if not prefix:
         raise BridgeUnavailable("ordinary send was accepted; Bridge observation capability is unavailable")
     session_id = handle["session"].removeprefix("local-body:")
     try:
         return subprocess.run([*prefix, "wait", session_id, "--json"], capture_output=True,
-                              text=True, check=False, timeout=timeout, **no_window_kwargs())
+                              text=True, check=False, timeout=timeout,
+                              env=observation_environment(), **no_window_kwargs())
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BridgeUnavailable(f"ordinary send was accepted; observation failed for {session_id}: {exc}") from exc

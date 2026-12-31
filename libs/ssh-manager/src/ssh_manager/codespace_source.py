@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from .config_sources import SSHConfig
 
@@ -47,7 +48,7 @@ class CodespaceConfigSource:
         codespace_name: str,
         *,
         config_dir: Path | str | None = None,
-        gh_env: dict | None = None,
+        gh_env: dict[str, str] | None = None,
     ) -> None:
         self._codespace_name = codespace_name
         self._config_dir = Path(config_dir) if config_dir else _DEFAULT_CONFIG_DIR
@@ -62,7 +63,7 @@ class CodespaceConfigSource:
         return self._codespace_name
 
     @property
-    def gh_env(self) -> dict | None:
+    def gh_env(self) -> dict[str, str] | None:
         """The pinned ``gh`` subprocess environment, or ``None`` (ambient).
 
         Read by :class:`~ssh_manager.manager.ConnectionManager` (duck-typed
@@ -131,7 +132,7 @@ class CodespaceConfigSource:
                     )
                     continue
                 if result.returncode != 0:
-                    from .manager import TRANSIENT_SSH_STDERR
+                    from .command_retry import TRANSIENT_SSH_STDERR
 
                     stderr = (result.stderr or "").strip()
                     dial.stderr = stderr
@@ -158,8 +159,8 @@ class CodespaceConfigSource:
         raise last_error  # type: ignore[misc]
 
     @staticmethod
-    def _parse_ssh_config(raw: str) -> dict:
-        result: dict = {"extra_options": {}}
+    def _parse_ssh_config(raw: str) -> dict[str, Any]:
+        result: dict[str, Any] = {"extra_options": {}}
         for line in raw.splitlines():
             line = line.strip()
             if not line:

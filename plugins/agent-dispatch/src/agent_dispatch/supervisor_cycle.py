@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from .client_errors import DispatchError
 from .action_controls import action_inhibited
 from .admission_holds import supervisor_inhibited
+from .placement_audit_outbox import PlacementAuditOutbox
 from .spawn_diagnostics import SpawnDiagnostics, diagnostic_text
 
 if TYPE_CHECKING:
@@ -45,6 +46,13 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
             getattr(self, name)(**kwargs)
 
     call("reconcile")
+    with trace.stage("finalize_obsolete_closeouts"):
+        from .supervisor_relevance_finalize_first import sweep as finalize_obsolete_closeouts
+
+        try:
+            finalize_obsolete_closeouts(self)
+        except Exception as exc:  # An additive closeout sweep never gates the cycle.
+            log.error("relevance finalize-first sweep failed: %s", diagnostic_text(str(exc), trace.secrets))
     call("reconcile_reserving", now=now)
     call("release_requested_bodies", now=now)
     call("bind_headless_owner_sessions")
@@ -247,9 +255,10 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
         try:
             if ok:
                 with task_trace.stage("record_spawn"):
+                    revision = handle.get("startup_revision", reservation.get("startup_revision"))
                     self.client.record_spawn(
                         key, session_handle=handle.get("session"), worktree=handle.get("worktree"),
-                        startup_complete=True, startup_revision=reservation.get("startup_revision"),
+                        startup_complete=True, startup_revision=revision,
                         **({"session_info": handle["session_info"]} if "session_info" in handle else {}),
                     )
                 if self.publish_activity:
@@ -289,8 +298,29 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
         except DispatchError as exc:
             log.error("bookkeeping failed for reservation %s: %s", key,
                       diagnostic_text(str(exc), task_trace.secrets))
+        # Optional audit runs only after authoritative settlement, so it can never gate it.
+        record_placement_decision(self, task["id"], key, ok, handle)
     if self.event_wake is not None:
         with trace.stage("event_acknowledge"):
             self.event_wake.acknowledge()
     call("_sync_event_subscriptions")
     return spawned
+
+
+def record_placement_decision(
+    self: Supervisor, task_id: str, key: str, ok: bool, handle: dict[str, object],
+) -> None:
+    """Best-effort: hand the fleet spawn fn's placement decision to the
+    nonblocking audit outbox, which appends it as a task event off the cycle."""
+    take = getattr(self.spawn_fn, "take_placement_decision", None)
+    record = getattr(self.client, "record_placement_decision", None)
+    decision = take(task_id) if callable(take) else None
+    if not isinstance(decision, dict) or not callable(record):
+        return
+    decision = {**decision, "spawn_ok": bool(ok), "spawned_on": handle.get("machine")}
+    outbox = self.placement_audit
+    if outbox is None:
+        outbox = self.placement_audit = PlacementAuditOutbox(record)
+    if not outbox.submit(key, decision):
+        log.debug("placement decision for task %s (%s) omitted (audit sink unavailable or full)",
+                  task_id, key)

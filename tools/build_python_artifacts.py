@@ -1,65 +1,21 @@
 #!/usr/bin/env python3
 """Build content-addressed plugin wheels, their vendored closure and manifest.
-Recursively discover live editable references and materialized in-tree copies.
-Publication, signing and pipeline orchestration remain separate owners.
 
-**Artifact identity.** Per the effort's resolved Open Design Questions, an
-artifact set's identity folds together:
+Recursively discovers live editable references and materialized in-tree copies
+using ``uv_editable_ref``'s dual-layout canonical resolver. Publication, signing,
+and pipeline orchestration remain separate owners.
 
-* a **payload hash** -- a content hash of the plugin's own directory plus
-  every vendored lib directory it needs, walked directly on disk (not
-  `git HEAD`: promotion builds from a scratch tree already mutated by
-  version bumps and materialization, so the bytes actually fed to the
-  build can differ from `HEAD` even though both describe "this commit" --
-  hashing the working tree is the only way the identity matches what was
-  actually built);
-* the **platform/python tags** read directly off the built wheels'
-  filenames (the canonical, self-describing source for this -- never
-  guessed from the running interpreter), with a conflicting pair of
-  non-universal tags across the wheel set treated as a hard failure rather
-  than resolved by whichever wheel happened to be built first;
-* the **build-tool closure** actually used -- a single, pre-resolved
-  ``setuptools``/``wheel`` version pair, pinned into one dedicated venv
-  (``resolve_toolchain_lock``) BEFORE any wheel is built and reused,
-  unchanged, across every wheel in one invocation (and, when a caller
-  passes the same ``--toolchain-venv`` across several invocations, across
-  a whole promotion run). Every wheel is built with ``uv build --wheel
-  --no-build-isolation`` against that one locked venv rather than `uv`'s
-  normal per-wheel isolated PEP 517 build, which would otherwise silently
-  resolve "whatever satisfies pyproject.toml's open-floor `requires`
-  today" -- unrecorded and unreproducible run-to-run. Each built wheel's
-  own `dist-info/WHEEL` ``Generator:`` line is read back and verified to
-  match the locked toolchain exactly; a mismatch (or a missing
-  `Generator:` line) fails the build closed rather than silently recording
-  an unknown or drifted toolchain; and
-* every **wheel's own filename and digest** -- two artifact sets with the
-  same source/tags/toolchain but byte-different wheels must never collide
-  on the same `artifact_id`.
-
-**Manifest schema note (version 3):** ``build_toolchain`` is a structured
-record containing ``packages``, ``lock_id``, and mandatory ``provenance``
-(source policy and resolved interpreter; public policy also binds age,
-pins, and eligible file hashes), describing the one locked toolchain
-every wheel in the set was built against -- not schema version 1's ad hoc
-list of per-wheel ``Generator:`` strings gathered after the fact.
-``packaging`` is locked alongside ``setuptools``/``wheel`` so this tool's
-own ``[build-system].requires`` verification can run inside the locked,
-policy-selected venv rather than depending on ``packaging`` being
-importable in whatever process runs this tool. Resolved locks also record
-source policy and interpreter provenance, both included in ``lock_id``.
-The default remains governed-only. Public promotion runners may explicitly
-select ``--toolchain-source seasoned-public --toolchain-min-age-days 7``;
-this build-tooling exception never applies to consumer runtime dependencies.
+Artifact identity folds together:
+* the working-tree payload hash of the consumer plus its vendored lib closure,
+* platform/python tags parsed from built wheel filenames (conflicting tags fail),
+* the locked ``setuptools``/``wheel``/``packaging`` build-tool closure and
+  provenance verified against every wheel's ``dist-info/WHEEL`` ``Generator:`` line,
+* every wheel's filename and digest.
 
 Usage::
 
     python tools/build_python_artifacts.py agent-bridge --out-dir /tmp/dist
-
-    # Share one locked toolchain across several plugins in one promotion
-    # run by passing the SAME --toolchain-venv to each invocation:
     python tools/build_python_artifacts.py agent-bridge --out-dir /tmp/dist \\
-        --toolchain-venv /tmp/toolchain-venv
-    python tools/build_python_artifacts.py agent-worktrees --out-dir /tmp/dist \\
         --toolchain-venv /tmp/toolchain-venv
 """
 from __future__ import annotations
@@ -67,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -203,25 +160,8 @@ def find_in_tree_lib_sources(consumer_dir: Path) -> list[tuple[str, str, str]]:
 
 
 def _validate_in_tree_lib_dir(label: str, unresolved: Path) -> Path:
-    """Structural acceptance check for an in-tree vendored `libs/<lib>`
-    directory -- deliberately lighter than
-    `uv_editable_ref.uv_editable_problems` (which enforces the ESCAPING
-    dev-branch form's own requirements: `editable = true` and a path that
-    escapes the consumer root -- both of which a correct in-tree vendored
-    copy must NOT have). Still requires the materializer's accepted Python
-    source layout, `pyproject.toml`, and a symlink-free tree, so it never builds
-    or describe a source a real materialization would consider incomplete.
-    Takes the UNRESOLVED candidate path and checks `.is_symlink()` on it
-    directly -- `Path.resolve()` follows symlinks, so checking a path
-    that's already been resolved can never detect one; this must run
-    before resolving. Also walks the ENTIRE tree for a nested symlink
-    (reusing `uv_editable_ref._find_symlink` -- the same check
-    `uv_editable_problems` applies to the escaping form) -- checking only
-    the lib directory itself would miss a symlink anywhere below it, which
-    hashing/building would then silently follow and consume bytes from
-    outside the vendored tree entirely. Returns the resolved canonical
-    directory."""
-    if unresolved.is_symlink():
+    """Validate an in-tree vendored ``libs/<lib>`` directory (ordinary, link-free, with sources)."""
+    if uer._is_link_or_reparse_point(unresolved):
         raise ArtifactBuildError(f"{label}: {unresolved} is a symlink -- refusing")
     canonical = unresolved.resolve()
     if not canonical.is_dir():
@@ -245,26 +185,25 @@ def _validate_in_tree_lib_dir(label: str, unresolved: Path) -> Path:
 def _validate_editable_canonical_ref(
     *, consumer_dir: Path, name: str, raw_path: str, lib: str, root: Path | None = None,
 ) -> Path:
-    """Full acceptance check for one escaping canonical reference, including
-    explicitly retained flat modules -- the same rules
-    `uv_editable_ref.uv_editable_problems` applies, but scoped to a single
-    entry rather than a whole consumer's table. Applied uniformly at
-    EVERY recursion depth (not only the originally requested top-level
-    plugin, which already gets the aggregate `uv_editable_problems` check
-    too): a nested lib can carry its own escaping, editable reference, and
-    without this it would be queued and built completely unvalidated --
-    an unsafe name, a path resolving outside the canonical `libs/<lib>`, a
-    missing/incomplete directory, or a symlinked tree, none of which this
-    script would otherwise catch at that depth. Returns the resolved
-    canonical directory."""
+    """Validate one escaping canonical reference at any depth using the shared dual-layout resolver."""
     if not uer.is_safe_lib_name(lib):
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path}: unsafe lib name {lib!r}"
         )
-    canonical_unresolved = (LIBS_DIR if root is None else root / "libs") / lib
-    bad_ancestor = uer._find_symlinked_ancestor(
-        canonical_unresolved, REPO if root is None else root,
+    effective_root = REPO if root is None else root
+    effective_root_r = effective_root.resolve()
+    canonical_relative, check_source_ancestors = uer.resolve_canonical_source_relative(
+        consumer_dir, effective_root_r, name=name, raw_path=raw_path, lib=lib,
     )
+    if check_source_ancestors:
+        bad_source = uer._find_symlinked_ancestor(consumer_dir, effective_root_r)
+        if bad_source is not None:
+            raise ArtifactBuildError(
+                f"{consumer_dir}: {name} -> {raw_path}: {bad_source} is a "
+                "symlink -- refusing (a paired service consumer path must be a real directory)"
+            )
+    canonical_unresolved = effective_root_r / canonical_relative
+    bad_ancestor = uer._find_symlinked_ancestor(canonical_unresolved, effective_root_r)
     if bad_ancestor is not None:
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path}: {bad_ancestor} is a "
@@ -279,14 +218,14 @@ def _validate_editable_canonical_ref(
     if canonical_unresolved.resolve() != canonical:
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path} (resolved {canonical}) is "
-            f"not libs/{lib}"
+            f"not {canonical_relative.as_posix()}"
         )
     if not uer.has_canonical_python_sources(canonical):
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path} (resolved {canonical}): "
             "src does not exist and no valid flat py-modules are declared"
         )
-    if not (canonical / "pyproject.toml").is_file():
+    if not (canonical / "pyproject.toml").is_file() or uer._is_link_or_reparse_point(canonical / "pyproject.toml"):
         raise ArtifactBuildError(
             f"{consumer_dir}: {name} -> {raw_path} (resolved {canonical}): "
             "pyproject.toml is missing"
@@ -302,16 +241,7 @@ def _validate_editable_canonical_ref(
 
 
 def _check_no_in_tree_editable_entries(consumer_dir: Path) -> None:
-    """Fails closed on an `editable = true` entry whose path does NOT
-    escape ``consumer_dir``'s own root -- a combination neither discovery
-    function covers (`find_uv_editable_refs` only ever returns escaping
-    entries; `find_in_tree_lib_sources` explicitly skips every
-    `editable = true` entry, escaping or not), so it would otherwise be
-    silently omitted from the manifest entirely rather than built or
-    explicitly rejected. `editable = true` is reserved for the dev-branch
-    canonical reference, which always escapes to a top-level `libs/<lib>`;
-    an in-tree path marked editable has no established meaning in this
-    repo and must not be silently dropped."""
+    """Fail closed on an ``editable = true`` entry whose path stays inside ``consumer_dir``."""
     sources = _read_sources_table(consumer_dir)
     consumer_root = consumer_dir.resolve()
     for name, entry in sources.items():
@@ -336,13 +266,7 @@ def _check_no_in_tree_editable_entries(consumer_dir: Path) -> None:
 def _add_vendored_lib(
     out: dict[str, Path], pending: list[Path], *, lib: str, canonical: Path, label: str
 ) -> None:
-    """Records ``lib`` -> ``canonical`` in ``out``, queueing it for
-    recursion the first time it's seen. Fails closed if ``lib`` was
-    already recorded pointing at a DIFFERENT canonical directory --
-    deduplicating solely by the final directory name would otherwise
-    silently drop one of two genuinely distinct sources that happen to
-    share a name (e.g. `libs/a/libs/widget` and `libs/b/libs/widget`),
-    building and describing only whichever was visited first."""
+    """Record ``lib`` -> ``canonical`` in ``out``, refusing ambiguous same-name roots."""
     existing = out.get(lib)
     if existing is not None:
         if existing.resolve() != canonical.resolve():
@@ -358,21 +282,12 @@ def _add_vendored_lib(
 def resolve_vendored_libs(
     consumer_dir: Path, *, root: Path | None = None,
 ) -> list[tuple[str, Path]]:
-    """Discover the materializer's complete recursive vendored-lib closure.
-
-    Accept escaping editable canonical references, explicitly retained flat
-    canonical sources, and noneditable in-tree/sibling copies. Validate the
-    top-level consumer with the shared materializer policy, then validate each
-    nested reference individually: a legitimate sibling reference need not
-    escape to top-level ``libs`` or carry ``editable = true``.
-
-    Every library must retain the same declared Python layout, metadata and
-    containment guarantees before and after materialization. Return sorted
-    ``(lib_name, canonical_dir)`` pairs, refusing ambiguous same-name roots.
-    """
+    """Discover the materializer's complete recursive vendored-lib closure."""
     out: dict[str, Path] = {}
     pending = [consumer_dir]
     seen_dirs: set[Path] = set()
+    effective_root = REPO if root is None else root
+    effective_root_r = effective_root.resolve()
     is_top_level = True
     while pending:
         current = pending.pop()
@@ -383,7 +298,7 @@ def resolve_vendored_libs(
         if is_top_level:
             consumer_label = current_r.name
             problems = uer.uv_editable_problems(
-                consumer_label, current, repo=REPO if root is None else root,
+                consumer_label, current, repo=effective_root,
             )
             if problems:
                 raise ArtifactBuildError(
@@ -403,11 +318,12 @@ def resolve_vendored_libs(
             if not editable:
                 if name in in_tree_names:
                     continue
+                canonical_rel, _ = uer.resolve_canonical_source_relative(
+                    current, effective_root_r, name=name, raw_path=raw_path, lib=lib,
+                )
                 if not (
                     uer.is_safe_lib_name(lib)
-                    and uer.is_retained_flat_ref(
-                        current, name, (LIBS_DIR if root is None else root / "libs") / lib,
-                    )
+                    and uer.is_retained_flat_ref(current, name, effective_root_r / canonical_rel)
                 ):
                     raise ArtifactBuildError(
                         f"{current}: {name} -> {raw_path} is not editable = "
@@ -415,12 +331,8 @@ def resolve_vendored_libs(
                         "vendored-lib location -- refusing to silently omit "
                         "it from the artifact set"
                     )
-            # Validated per-entry at EVERY recursion depth (not only via
-            # the top-level `uv_editable_problems` call above) -- a nested
-            # lib can carry its own escaping, editable reference, and
-            # without this it would be queued and built unvalidated.
             canonical = _validate_editable_canonical_ref(
-                consumer_dir=current, name=name, raw_path=raw_path, lib=lib, root=root,
+                consumer_dir=current, name=name, raw_path=raw_path, lib=lib, root=effective_root,
             )
             _add_vendored_lib(
                 out, pending, lib=lib, canonical=canonical, label=str(current)
@@ -449,57 +361,31 @@ _PAYLOAD_IGNORE_SUFFIXES = (".pyc", ".pyo")
 
 
 def directory_content_hash(d: Path) -> str:
-    """A hex digest over every regular file's relative path and content
-    under ``d`` (skipping VCS/cache/build-artifact noise), sorted so
-    traversal order never affects the result. This hashes the actual
-    working tree -- never `git HEAD` -- because promotion builds from a
-    scratch tree already mutated by version bumps and materialization: the
-    bytes a build actually consumes can differ from `HEAD` even when both
-    nominally describe the same commit, and the payload hash must track
-    what was really built. Must be called BEFORE building anything from
-    ``d`` -- a build backend (even one invoked with build isolation) can
-    leave residue inside the source tree itself (e.g. a `*.egg-info`
-    directory setuptools' `build_meta` creates alongside the sources), and
-    hashing after the fact would fold build output into the identity of
-    the very input that produced it."""
+    """Hex digest over regular files under ``d`` (skipping VCS/cache/build noise), pre-build."""
     entries: list[tuple[str, str]] = []
-    for p in sorted(d.rglob("*")):
-        if ".test-runs" in p.relative_to(d).parts:
-            continue
-        if not p.is_file():
-            continue
-        rel_parts = p.relative_to(d).parts
-        if any(part in _PAYLOAD_IGNORE_DIR_NAMES for part in rel_parts[:-1]):
-            continue
-        if any(part.endswith(".egg-info") for part in rel_parts):
-            # A build backend (setuptools' build_meta in particular) can
-            # leave a `*.egg-info` directory inside the source tree even
-            # for an isolated wheel build -- unlike `_PAYLOAD_IGNORE_DIR_NAMES`'
-            # fixed names, its own directory name varies per-package (e.g.
-            # `demo.egg-info`), so it must be matched by suffix, not exact
-            # name. Without this, a build left behind from one invocation
-            # changes the NEXT invocation's "pre-build" payload hash for
-            # otherwise-unchanged source (mirrors `uv_editable_ref._file_hashes`'s
-            # own identical exclusion).
-            continue
-        if p.suffix in _PAYLOAD_IGNORE_SUFFIXES:
-            continue
-        rel = p.relative_to(d).as_posix()
-        entries.append((rel, hashlib.sha256(p.read_bytes()).hexdigest()))
-    flattened = [field for pair in sorted(entries) for field in pair]
-    return _hash_fields(*flattened)
+
+    def _walk(directory: str, prefix: str) -> None:
+        with os.scandir(directory) as children:
+            for e in children:
+                n = e.name
+                if n == ".test-runs" or n.endswith(".egg-info"):
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if n not in _PAYLOAD_IGNORE_DIR_NAMES:
+                        _walk(e.path, f"{prefix}{n}/")
+                elif not n.endswith(_PAYLOAD_IGNORE_SUFFIXES) and e.is_file(follow_symlinks=True):
+                    with open(e.path, "rb") as s:
+                        h = hashlib.sha256(s.read()).hexdigest()
+                    entries.append((f"{prefix}{n}", h))
+
+    _walk(os.fspath(d), "")
+    return _hash_fields(*(f for pair in sorted(entries) for f in pair))
 
 
 def compute_payload_hash(
     dirs: list[Path], *, workers: int = 1, root: Path | None = None,
 ) -> str:
-    """A single hash over every directory in ``dirs`` (plugin + vendored
-    libs), each identified by its repo-relative path and its own working-
-    tree content hash (`directory_content_hash`). Sorted so key order never
-    affects the hash, and the relative path is included so swapping which
-    lib lives at which path is itself a change (not just the content). Must
-    be called BEFORE building any wheel from ``dirs`` -- see
-    `directory_content_hash`'s own docstring."""
+    """Single hash over repo-relative paths and working-tree digests of ``dirs``, pre-build."""
     return payload_hash_directories(dirs, root=REPO if root is None else root,
         directory_hash=directory_content_hash, hash_fields=_hash_fields, workers=workers)
 
@@ -797,7 +683,7 @@ def build_plugin_artifacts(
     just not shared with any other call."""
     if not uer.is_safe_lib_name(plugin):
         raise ArtifactBuildError(f"{plugin!r} is not a safe plugin name")
-    from application_sources import artifact_project
+    from application_sources import adopter_mode, artifact_project
 
     try:
         plugin_dir, identity = artifact_project(REPO, plugin)
@@ -815,7 +701,8 @@ def build_plugin_artifacts(
         )
 
     vendored_libs = resolve_vendored_libs(plugin_dir)
-    if plugin == "agent-containers":
+    # The suite's Containers runtime inputs; an adopter project may share the name, not the layout.
+    if plugin == "agent-containers" and not adopter_mode():
         from plugin_runtime_resources import build_inputs
         try:
             build_inputs(plugin_dir, root=REPO)

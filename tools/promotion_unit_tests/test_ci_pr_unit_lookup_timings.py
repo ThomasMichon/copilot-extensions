@@ -14,6 +14,7 @@ import pytest
 import ci_pr_unit_reuse as reuse
 from candidate_qualification_receipt import PACKET_FILES
 from promotion_unit_tests.test_ci_pr_unit_reuse import case as case
+from promotion_unit_tests.test_ci_pr_unit_reuse import derived_packet as derived_packet
 from promotion_unit_tests.test_ci_pr_unit_reuse import packet_case as packet_case
 from promotion_unit_tests.test_packet import SOURCE
 
@@ -72,9 +73,9 @@ def test_lookup_attributes_provider_and_actual_packet_work_without_extra_request
 
     def verify(
         raw: bytes, artifact: reuse.JsonObject, identity: reuse.JsonObject,
-        manifest: reuse.JsonObject, root: Path,
+        root: Path, controllers: tuple[str, ...] = (),
     ) -> reuse.JsonObject:
-        result = original(raw, artifact, identity, manifest, root)
+        result = original(raw, artifact, identity, root, controllers)
         clock.value += 0.25
         return result
 
@@ -84,7 +85,7 @@ def test_lookup_attributes_provider_and_actual_packet_work_without_extra_request
 
     monkeypatch.setattr(reuse, "verify_download", verify)
     result = reuse.resolve(
-        case.identity, case.manifest, case.root, 100, read, case.now, timings.phase,
+        case.identity, case.root, 100, read, case.now, timings.phase,
     )
     assert result["mode"] == "reused"
     assert len(case.calls) == 4 and case.calls[-1][1]
@@ -118,7 +119,7 @@ def test_failed_provider_phase_is_retained_without_consuming_another_request(
 
     with pytest.raises(subprocess.TimeoutExpired):
         reuse.resolve(
-            case.identity, case.manifest, case.root, 100, read, case.now, timings.phase,
+            case.identity, case.root, 100, read, case.now, timings.phase,
         )
     report = timings.snapshot()
     assert len(case.calls) == 2
@@ -132,7 +133,6 @@ def test_failed_provider_phase_is_retained_without_consuming_another_request(
 def test_expired_lookup_emits_attribution_and_keeps_the_existing_fresh_fallback(
     case: PacketCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    (case.root / "tools/promotion-unit-manifest.json").write_text(json.dumps(case.manifest))
     event, output, destination = tmp_path / "event", tmp_path / "outputs", tmp_path / "result"
     event.write_text(json.dumps(case.event))
     environment = {

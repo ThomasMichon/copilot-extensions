@@ -6,9 +6,11 @@ import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from ssh_manager import CodespaceConfigSource
 
 from agent_bridge.session_host import codespace_transport
 
@@ -16,27 +18,29 @@ NAME = "example-target"
 pytestmark = pytest.mark.asyncio
 
 
-def _result(data=None, *, stdout=None, stderr="", code=0):
+def _result(
+    data: Any = None, *, stdout: str | None = None, stderr: str = "", code: int = 0,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(
         [], code, json.dumps(data) if stdout is None else stdout, stderr,
     )
 
 
-def _denied(status=404):
+def _denied(status: int = 404) -> subprocess.CompletedProcess[str]:
     return _result(stdout="", stderr=f"gh: Request denied (HTTP {status})", code=1)
 
 
 @pytest.fixture
-def run_gh(monkeypatch):
+def run_gh(monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setenv("GH_TOKEN", "ambient-token")
     monkeypatch.setenv("GITHUB_TOKEN", "other-ambient-token")
     run = Mock()
-    monkeypatch.setattr(codespace_transport.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     return run
 
 
 @pytest.mark.parametrize("state", ["Available", "Shutdown", "Unavailable", "Starting"])
-async def test_exact_target_state_has_no_list_limit(run_gh, state):
+async def test_exact_target_state_has_no_list_limit(run_gh: Mock, state: str) -> None:
     run_gh.return_value = _result({"name": NAME, "state": state})
 
     assert await codespace_transport.CodeSpaceTransport(NAME).is_running() is (
@@ -48,7 +52,7 @@ async def test_exact_target_state_has_no_list_limit(run_gh, state):
     assert call.args[0] == [
         "gh", "api", f"/user/codespaces/{NAME}",
         "--method", "GET", "--hostname", "github.com",
-        "--jq", "{name: .name, state: .state}",
+        "--jq", '{name: .name, state: .state, owner: (.owner.login // "")}',
     ]
     assert 0 < call.kwargs["timeout"] <= 30
     assert call.kwargs["creationflags"] == codespace_transport._creation_flags()
@@ -57,8 +61,8 @@ async def test_exact_target_state_has_no_list_limit(run_gh, state):
 @pytest.mark.parametrize("status", [401, 403, 404])
 @pytest.mark.parametrize("login_label", ["account", "as"])
 async def test_wrong_ambient_account_retries_explicit_keyring_accounts(
-    run_gh, status, login_label,
-):
+    run_gh: Mock, status: int, login_label: str,
+) -> None:
     status_text = (
         f"  Logged in to github.com {login_label} wrong-account (keyring)\n"
         f"  Logged in to github.com {login_label} owning-account (keyring)\n"
@@ -92,8 +96,10 @@ async def test_wrong_ambient_account_retries_explicit_keyring_accounts(
     assert all("ssh" not in c.args[0] and "list" not in c.args[0] for c in calls)
 
 
-async def test_verified_fallback_account_reaches_ssh_config_and_proxy(run_gh, tmp_path):
-    source = codespace_transport.CodespaceConfigSource(NAME, config_dir=tmp_path)
+async def test_verified_fallback_account_reaches_ssh_config_and_proxy(
+    run_gh: Mock, tmp_path: Path,
+) -> None:
+    source = CodespaceConfigSource(NAME, config_dir=tmp_path)
     transport = codespace_transport.CodeSpaceTransport(NAME, source=source)
     run_gh.side_effect = [
         _denied(),
@@ -112,16 +118,20 @@ async def test_verified_fallback_account_reaches_ssh_config_and_proxy(run_gh, tm
 
     assert run_gh.call_args.args[0] == ["gh", "codespace", "ssh", "--config", "-c", NAME]
     assert run_gh.call_args.kwargs["env"]["GH_TOKEN"] == "owner-token"
+    assert config.process_env is not None
     assert config.process_env["GH_TOKEN"] == "owner-token"
     assert "GITHUB_TOKEN" not in config.process_env
+    assert config.config_file is not None
     assert Path(config.config_file).parent == tmp_path
 
 
-async def test_first_connection_resolves_account_without_prior_availability_read(run_gh):
+async def test_first_connection_resolves_account_without_prior_availability_read(
+    run_gh: Mock,
+) -> None:
     manager = SimpleNamespace(ensure_connected=AsyncMock(), exec_command=AsyncMock(
         return_value=SimpleNamespace(exit_code=0, stdout="ok", stderr=""),
     ))
-    transport = codespace_transport.CodeSpaceTransport(NAME, manager=manager)
+    transport = codespace_transport.CodeSpaceTransport(NAME, manager=cast(Any, manager))
     run_gh.side_effect = [
         _denied(),
         _result(stdout="Logged in to github.com account owning-account\n"),
@@ -133,16 +143,19 @@ async def test_first_connection_resolves_account_without_prior_availability_read
     await transport.run("echo ok")
 
     manager.ensure_connected.assert_awaited_once()
+    assert manager.ensure_connected.await_args is not None
     bound_source = manager.ensure_connected.await_args.args[1]
     assert bound_source.gh_env["GH_TOKEN"] == "owner-token"
     assert len(run_gh.call_args_list) == 4
 
 
 @pytest.mark.parametrize("accessible", [True, False])
-async def test_explicit_source_account_is_not_replaced_by_ambient_auth(run_gh, accessible):
+async def test_explicit_source_account_is_not_replaced_by_ambient_auth(
+    run_gh: Mock, accessible: bool,
+) -> None:
     source_env = {"GH_TOKEN": "pinned-token"}
     source = SimpleNamespace(_gh_env=source_env)
-    transport = codespace_transport.CodeSpaceTransport(NAME, source=source)
+    transport = codespace_transport.CodeSpaceTransport(NAME, source=cast(Any, source))
     run_gh.return_value = (
         _result({"name": NAME, "state": "Available"}) if accessible else _denied()
     )
@@ -157,7 +170,9 @@ async def test_explicit_source_account_is_not_replaced_by_ambient_auth(run_gh, a
 
 
 @pytest.mark.parametrize("failure", ["missing-token", "empty-token", "denied"])
-async def test_no_verified_account_is_unknown_not_unavailable(run_gh, failure):
+async def test_no_verified_account_is_unknown_not_unavailable(
+    run_gh: Mock, failure: str,
+) -> None:
     responses = [
         _denied(),
         _result(stdout="Logged in to github.com account example-account (keyring)\n"),
@@ -186,35 +201,39 @@ async def test_no_verified_account_is_unknown_not_unavailable(run_gh, failure):
     {"name": NAME, "state": None},
     {"name": NAME, "state": ""},
 ])
-async def test_malformed_or_mismatched_target_cannot_be_treated_as_stopped(run_gh, payload):
+async def test_malformed_or_mismatched_target_cannot_be_treated_as_stopped(
+    run_gh: Mock, payload: Any,
+) -> None:
     run_gh.return_value = _result(payload)
     with pytest.raises(RuntimeError, match="requested target"):
         await codespace_transport.CodeSpaceTransport(NAME).is_running()
     run_gh.assert_called_once()
 
 
-async def test_invalid_json_is_an_error(run_gh):
+async def test_invalid_json_is_an_error(run_gh: Mock) -> None:
     run_gh.return_value = _result(stdout="{invalid")
     with pytest.raises(RuntimeError, match="invalid JSON"):
         await codespace_transport.CodeSpaceTransport(NAME).is_running()
 
 
 @pytest.mark.parametrize("error", [OSError("missing gh"), subprocess.TimeoutExpired("gh", 30)])
-async def test_process_failures_remain_inconclusive(run_gh, error):
+async def test_process_failures_remain_inconclusive(run_gh: Mock, error: Exception) -> None:
     run_gh.side_effect = error
     with pytest.raises(RuntimeError, match="lookup failed"):
         await codespace_transport.CodeSpaceTransport(NAME).is_running()
     run_gh.assert_called_once()
 
 
-async def test_server_failure_does_not_fan_out_to_other_accounts(run_gh):
+async def test_server_failure_does_not_fan_out_to_other_accounts(run_gh: Mock) -> None:
     run_gh.return_value = _result(stdout="", stderr="gh: server error (HTTP 500)", code=1)
     with pytest.raises(RuntimeError, match="could not verify"):
         await codespace_transport.CodeSpaceTransport(NAME).is_running()
     run_gh.assert_called_once()
 
 
-async def test_account_queries_share_one_deadline(run_gh, monkeypatch):
+async def test_account_queries_share_one_deadline(
+    run_gh: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         codespace_transport, "time",
         SimpleNamespace(monotonic=Mock(side_effect=[100.0, 105.0, 110.0, 131.0])),
@@ -228,13 +247,13 @@ async def test_account_queries_share_one_deadline(run_gh, monkeypatch):
     assert [call.kwargs["timeout"] for call in run_gh.call_args_list] == [25.0, 20.0]
 
 
-async def test_unknown_account_output_is_not_an_unavailable_target(run_gh):
+async def test_unknown_account_output_is_not_an_unavailable_target(run_gh: Mock) -> None:
     run_gh.side_effect = [_denied(), _result(stdout="unrecognized status output")]
     with pytest.raises(RuntimeError, match="enumerate GitHub accounts"):
         await codespace_transport.CodeSpaceTransport(NAME).is_running()
 
 
-async def test_nonzero_auth_status_can_still_supply_another_valid_account(run_gh):
+async def test_nonzero_auth_status_can_still_supply_another_valid_account(run_gh: Mock) -> None:
     run_gh.side_effect = [
         _denied(),
         _result(stdout="", stderr="Logged in to github.com as valid-account\n", code=1),
@@ -244,7 +263,7 @@ async def test_nonzero_auth_status_can_still_supply_another_valid_account(run_gh
     assert await codespace_transport.CodeSpaceTransport(NAME).is_running() is True
 
 
-async def test_target_name_is_encoded_as_one_api_path_component(run_gh):
+async def test_target_name_is_encoded_as_one_api_path_component(run_gh: Mock) -> None:
     name = "example/target?state=Available"
     run_gh.return_value = _result({"name": name, "state": "Available"})
     assert await codespace_transport.CodeSpaceTransport(name).is_running() is True
@@ -266,8 +285,8 @@ async def test_target_name_is_encoded_as_one_api_path_component(run_gh):
     ],
 )
 async def test_relay_reconnect_gate_retires_only_on_stopped_states(
-    run_gh, state, expected,
-):
+    run_gh: Mock, state: str, expected: bool | None,
+) -> None:
     run_gh.return_value = _result({"name": NAME, "state": state})
     transport = codespace_transport.CodeSpaceTransport(NAME)
 

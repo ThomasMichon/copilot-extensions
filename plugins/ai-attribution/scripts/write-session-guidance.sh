@@ -18,22 +18,22 @@ script="$root/scripts/write_session_guidance.py"
 
 MAX_INPUT_BYTES=65536
 GUIDANCE_MAX_BYTES=4096
-CACHE_FORMAT_VERSION=3
+CACHE_FORMAT_VERSION=4
 GUIDANCE_HEADER=$'# AI attribution session guidance\n\n'
 SESSION_ID_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 
 run_python_fallback() {
     # $1, if provided, is the already-drained stdin text to re-supply.
-    local python
-    python="$(command -v python3 || command -v python || true)"
-    if [[ -z "$python" || ! -f "$script" ]]; then
+    local helper="$root/scripts/hook-uv-python.sh"
+    if [[ ! -f "$helper" || ! -f "$script" ]]; then
         printf '{}'
         return 0
     fi
+    . "$helper"
     if [[ $# -ge 1 ]]; then
-        PYTHONPATH="" "$python" "$script" <<<"$1" || printf '{}'
+        hook_uv_python "$script" <<<"$1" || printf '{}'
     else
-        PYTHONPATH="" "$python" "$script" || printf '{}'
+        hook_uv_python "$script" || printf '{}'
     fi
 }
 
@@ -76,7 +76,24 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
             key="$(printf '%s' "$repo_root" | sha256sum | cut -c1-16)"
         fi
 
-        cache_dir="$resolved_home/.copilot/ai-attribution-cache"
+        copilot_base="$resolved_home/.copilot"
+        if [[ -n "${COPILOT_HOME:-}" && "${COPILOT_HOME}" =~ [^[:space:]] ]]; then
+            if [[ "$COPILOT_HOME" != /* ]]; then
+                run_python_fallback "$stdin_text"
+                exit 0
+            fi
+            anc="$COPILOT_HOME"
+            while [[ "$anc" != "/" && "$anc" != "." ]]; do
+                if [[ -L "$anc" || ( -e "$anc" && ! -d "$anc" ) ]]; then
+                    run_python_fallback "$stdin_text"
+                    exit 0
+                fi
+                anc="${anc%/*}"
+                anc="${anc:-/}"
+            done
+            copilot_base="$COPILOT_HOME"
+        fi
+        cache_dir="$copilot_base/ai-attribution-cache"
         cache_path="$cache_dir/$key.json"
         if [[ -f "$cache_path" && ! -L "$cache_path" ]]; then
             if data="$(cat "$cache_path" 2>/dev/null)" && [[ -n "$data" ]]; then
@@ -96,8 +113,10 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
                         if ! printf '%s' "$data" | jq -e \
                             --arg home "$resolved_home" --arg repo "$repo_root" --arg cwd "$(pwd -P)" \
                             --arg dirs "${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:-}" \
+                            --arg copilot_home "${COPILOT_HOME:-}" \
                             --arg xdg "${XDG_CONFIG_HOME:-}" --arg appdata "${APPDATA:-}" \
-                            '.profile_environment.version == 1
+                            '.profile_environment.version == 2
+                             and .profile_environment.copilot_home == $copilot_home
                              and .profile_environment.home_environment == $home
                              and .profile_environment.repo == $repo
                              and .profile_environment.cwd == $cwd
@@ -112,11 +131,13 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
                             && IFS= read -r -d '' expected \
                             && IFS= read -r -d '' kind; do
                             component="$profile_path"
+                            is_leaf=1
                             while [[ "$component" != "/" && "$component" != "." ]]; do
-                                if [[ -L "$component" ]]; then
+                                if [[ -L "$component" ]] || [[ "$is_leaf" -eq 0 && -e "$component" && ! -d "$component" ]]; then
                                     run_python_fallback "$stdin_text"
                                     exit 0
                                 fi
+                                is_leaf=0
                                 case "$component" in
                                     */*) component="${component%/*}"; component="${component:-/}" ;;
                                     *) component="." ;;
@@ -168,7 +189,7 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
                     # Session-scoped target: create each level and refuse
                     # (falling through to the unchanged python path) at the
                     # first sign of a symlink.
-                    copilot_root="$resolved_home/.copilot"
+                    copilot_root="$copilot_base"
                     state_root="$copilot_root/session-state"
                     session_root="$state_root/$session_id"
                     instructions_dir="$session_root/instructions"

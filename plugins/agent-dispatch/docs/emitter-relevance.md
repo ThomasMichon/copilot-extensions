@@ -82,6 +82,22 @@ A newer accepted source observation invalidates an older task snapshot.
 Domain-specific source revision/reopen semantics still belong to the adapter;
 an opaque `observation_ref` is not a provider transaction or an atomic source lock.
 
+### Receipt-independent task discovery
+
+A command emitter can set `relevance.task_repo` to its exact, canonical task
+repository and accept version-2 input: `{"version":2,"tasks":[{"snapshot":...}]}`
+(the version-1 observations response is unchanged). Use the snapshot's
+`dedup_key`, not an emitter receipt, to identify the backing object. Omit
+`task_repo` to preserve the version-1 input and receipt-driven selection.
+
+A receiver advertising `source_candidate_pages` pages its durable task rows
+under the active emitter's registered repository, source, origin, and evaluator
+scope. Held and terminal tasks do not enter the page. A stored cursor rotates
+through bounded pages across ticks and restarts. Already-pending requests and
+closeouts still follow their original recovery paths. The snapshot/report
+transaction fences still apply. The append-only creation receipt window remains
+an audit surface and does not limit discovery in this mode.
+
 Snapshots use one bounded `GET /task-relevance/snapshots`; reports use one
 `POST /task-relevance/reports`, each capped at 100 tasks. Each request discovers
 fresh registrar declarations once, outside queue write transactions. Each task

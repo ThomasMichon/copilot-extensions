@@ -568,16 +568,18 @@ def test_packaged_manager_provider_loads_its_declared_canonical_owners(tmp_path:
         assert all(Path(cast(str, module.__file__)).is_relative_to(bundle) for module in modules.values())
         permissions = modules["source_preparation_process"].procutil_module("python_cache_permissions")
         assert Path(cast(str, permissions.__file__)).is_relative_to(bundle)
+        resources = importlib.import_module("plugin_runtime_resources")
+        assert Path(cast(str, resources.__file__)).is_relative_to(bundle)
+        # The packaged build reads each application's trusted setup from its own bundle.
+        trusted = [
+            *(f"plugins/{name}/setup.py" for name in resources.APPLICATIONS),
+            f"{resources.CONSUMER.as_posix()}/setup.py",
+        ]
+        assert resources.TRUSTED_ROOT.resolve() == bundle.resolve()
+        assert [name for name in trusted if not (resources.TRUSTED_ROOT / name).is_file()] == []
         assert modules["local_install_source"].repository_source(
             tmp_path, {"source": "github", "repo": "Example/Suite"}, deadline=1,
         ) == {"kind": "github", "canonical": "github:example/suite", "ref": ""}
-        projection = bundle / (
-            "plugins/customizing-copilot/skills/reviewing-customizations/scripts"
-        )
-        # Keep both path changes on the same undo stack.
-        monkeypatch.setattr(sys, "path", [str(projection), *sys.path])
-        loaded = importlib.import_module("instruction_projections")
-        assert Path(cast(str, loaded.__file__)).is_relative_to(bundle)
     finally:
         for name, module in list(sys.modules.items()):
             filename = getattr(module, "__file__", None)
@@ -743,14 +745,18 @@ def test_single_consumer_wrapper_refreshes_declared_standalone_assets(tmp_path: 
 def test_single_consumer_canonical_reference_refreshes_support_before_conversion(tmp_path: Path, case: str) -> None:
     canonical, destination = tmp_path / "canonical", tmp_path / "release"
     source = canonical / "plugins/agent-vault"
+    required = (*engine.PYTHON_FILES, *engine.SUPPORT_FILES, *engine.native_files(source, canonical))
     for ext in ("ps1", "sh"):
         text = engine.canonical_line(ext) + "\n"
         _write(source / f"scripts/install.{ext}", text)
         _write(destination / f"scripts/install.{ext}", text)
         _write(canonical / f"libs/installer-engine/installer-engine.{ext}",
                "# fixture engine uses " + engine.SUPPORT_FILES[0] + "\n")
-    for name in (*engine.PYTHON_FILES, *engine.SUPPORT_FILES):
-        _write(canonical / "libs/installer-engine" / name, "# canonical " + name + "\n")
+    for name in required:
+        _write(
+            engine.native_source(canonical / "libs/installer-engine", name),
+            "# canonical " + name + "\n",
+        )
     if case != "absent":
         _write(source / "scripts/installer_engine_commands.py", "# admitted older helper\n")
         _write(destination / "scripts/installer_engine_commands.py",
@@ -768,9 +774,9 @@ def test_single_consumer_canonical_reference_refreshes_support_before_conversion
                                     for path in destination.rglob("*") if path.is_file()}
     else:
         assert log and all(line.startswith("OK") for line in log), log
-        for name in (*engine.PYTHON_FILES, *engine.SUPPORT_FILES, "installer-engine.ps1", "installer-engine.sh"):
+        for name in (*required, "installer-engine.ps1", "installer-engine.sh"):
             assert (destination / "scripts" / name).read_bytes() == (
-                canonical / "libs/installer-engine" / name
+                engine.native_source(canonical / "libs/installer-engine", name)
             ).read_bytes()
         for ext in ("ps1", "sh"):
             assert engine.is_local_ref(

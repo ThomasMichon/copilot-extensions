@@ -25,6 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from agent_logger.config import RepositoryConfigError, load_config
+from agent_logger.journal_chain import iter_session_history
 from agent_logger.segmenter.platform import detect_machine, sanitize_path_component
 
 
@@ -40,13 +41,12 @@ def _parse_machine(raw: str) -> tuple[str, bool]:
 
 
 def _read_start_time(session_dir: Path) -> str | None:
-    """Try to extract the timestamp from the first event in events.jsonl."""
+    """Try to extract the timestamp from the first event in the session history."""
     events_file = session_dir / "events.jsonl"
     if not events_file.exists():
         return None
     try:
-        with events_file.open("r", encoding="utf-8", errors="replace") as fh:
-            first_line = fh.readline().strip()
+        first_line = next(iter_session_history(session_dir), "").strip()
         if not first_line:
             return None
         obj = json.loads(first_line)
@@ -84,8 +84,12 @@ def find_current_session() -> tuple[str, Path]:
 
     Returns (session_id, session_dir).
     """
-    home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
-    state_root = Path(home) / ".copilot" / "session-state"
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override):
+        state_root = Path(override) / "session-state"
+    else:
+        home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
+        state_root = Path(home) / ".copilot" / "session-state"
     if not state_root.is_dir():
         raise FileNotFoundError(f"No session state directory: {state_root}")
 
@@ -129,7 +133,9 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", help="Print all values as JSON")
     args = parser.parse_args()
 
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors="replace")
 
     try:
         cfg = load_config()
@@ -146,8 +152,12 @@ def main() -> None:
     if args.session == "current":
         session_id, session_dir = find_current_session()
     else:
-        home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
-        session_dir = Path(home) / ".copilot" / "session-state" / args.session
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        if override and os.path.isabs(override):
+            session_dir = Path(override) / "session-state" / args.session
+        else:
+            home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
+            session_dir = Path(home) / ".copilot" / "session-state" / args.session
         session_id = args.session
         if not session_dir.is_dir():
             print(f"Error: session directory not found: {session_dir}", file=sys.stderr)

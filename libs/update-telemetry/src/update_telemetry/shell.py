@@ -10,16 +10,53 @@ its installer retains deadline, staging and installation ownership.
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
+import re
 import sys
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import NoReturn, TextIO, TypedDict, cast
+from typing import NoReturn, Protocol, TextIO, TypedDict, cast
 
 from .human import HumanLineBuffer, HumanOperation, native_output
 from .redact import redact
+
+
+class _TraceRecorder(Protocol):
+    def record_trace(
+        self, event: str, code: str, message: str, *, phase: str,
+        elapsed_ms: float | None = None, links: dict[str, str] | None = None,
+        completeness: str = "producer-shaped",
+    ) -> bool: ...
+
+
+def _launch_recorder(launch_id: str | None, diagnostics: TextIO) -> _TraceRecorder | None:
+    if launch_id is None:
+        return None
+    try:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", launch_id):
+            raise ValueError("invalid launch identity")
+        # Optional integration: update-telemetry remains independently stdlib-only.
+        provider = importlib.import_module("process_telemetry.command_errors")
+        recorder = cast(_TraceRecorder, provider.CommandErrorRecorder(
+            "worktree-launch", "shell-setup",
+            lock_wait_seconds=0.0, diagnostic_stream=diagnostics,
+        ))
+        if not callable(getattr(recorder, "record_trace", None)):
+            raise ValueError("trace provider does not support retained scopes")
+        return recorder
+    except Exception:
+        try:
+            print(
+                "Launch setup trace unavailable; inspect command-error discovery. "
+                "Temporary setup output is not retained trace coverage.",
+                file=diagnostics,
+            )
+        except Exception:
+            pass
+        return None
 
 
 class ShellProgress:
@@ -27,6 +64,7 @@ class ShellProgress:
         self, log: TextIO, terminal: TextIO, *, interactive: bool = False,
         wall: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] | None = None,
+        trace: _TraceRecorder | None = None, launch_id: str | None = None,
     ) -> None:
         self.log = log
         self.terminal = terminal
@@ -37,6 +75,36 @@ class ShellProgress:
         self.failed = False
         self.lines = HumanLineBuffer(self._log_line)
         self.level = "INFO"
+        self.trace = trace
+        self.trace_links = {"launch_id": launch_id} if launch_id is not None else {}
+        self.trace_action = "setup-action"
+        self.trace_action_number = 0
+        self.trace_warned = False
+
+    def trace_event(
+        self, event: str, code: str, *, phase: str = "application",
+        elapsed: float | None = None,
+    ) -> None:
+        if self.trace is None:
+            return
+        try:
+            retained = self.trace.record_trace(
+                event, code, code.replace("-", " "), phase=phase,
+                elapsed_ms=None if elapsed is None else max(0.0, elapsed * 1000),
+                links=self.trace_links,
+                completeness=(
+                    "incomplete" if event == "unknown" or self.trace_warned else "metadata-only"
+                ),
+            )
+        except Exception:
+            retained = False
+        if not retained and not self.trace_warned:
+            self.trace_warned = True
+            try:
+                print("Launch setup trace incomplete; inspect command-error discovery.",
+                      file=self.log)
+            except Exception:
+                pass
 
     def write(self, text: str) -> int:
         self.log.write(text)
@@ -75,14 +143,22 @@ class ShellProgress:
             action = HumanOperation(message)
             action.__enter__()
             self.action = action
+            self.trace_action = "maintenance" if message == "maintenance" else "setup-action"
+            self.trace_action_number += 1
+            self.trace_links["operation_id"] = f"setup-action-{self.trace_action_number}"
+            self.trace_event("stage", self.trace_action + "-started", phase="child")
         elif kind == "end":
             if self.action is None or value not in {"done", "failed"}:
                 raise ValueError("launcher completed an unknown action or outcome")
             self.failed |= value == "failed"
             elapsed = None if completed_at is None else completed_at - self.action.started
+            self.trace_event(
+                "stage", self.trace_action + "-" + value, phase="child", elapsed=elapsed,
+            )
             self.action.complete(value, message, elapsed=elapsed)
             self.action.__exit__(None, None, None)
             self.action = None
+            self.trace_links.pop("operation_id", None)
         elif kind == "finish":
             if self.action is not None:
                 raise ValueError("launcher stopped with an incomplete action")
@@ -90,6 +166,10 @@ class ShellProgress:
                 "warning" if self.failed else "done",
                 "maintenance finished with warnings; launch continues"
                 if self.failed else "maintenance finished",
+            )
+            self.trace_event(
+                "finish", "setup-finished-with-warnings" if self.failed else "setup-finished",
+                phase="completion",
             )
             return False
         else:
@@ -128,8 +208,11 @@ def _records(
 def render(
     events: Path, ready: Path, log: TextIO, terminal: TextIO, *,
     parent: int, interactive: bool, _parent_loss: Callable[[], None] | None = None,
+    trace: _TraceRecorder | None = None, launch_id: str | None = None,
 ) -> None:
-    progress = ShellProgress(log, terminal, interactive=interactive)
+    progress = ShellProgress(
+        log, terminal, interactive=interactive, trace=trace, launch_id=launch_id,
+    )
     stopped = threading.Event()
     changed = threading.Condition()
     started: set[int] = set()
@@ -164,6 +247,9 @@ def render(
     sampler = threading.Thread(target=sample, name="launch-action-clock")
     sampler.start()
     try:
+        if trace is None:
+            progress.trace = _launch_recorder(launch_id, progress.log)
+        progress.trace_event("start", "setup-started", phase="entry")
         with progress.root:
             try:
                 ready.write_text("0\n", encoding="ascii")
@@ -191,6 +277,7 @@ def render(
                             changed.notify_all()
                         ready.write_text(fields[1] + "\n", encoding="ascii")
             except BaseException as exc:
+                progress.trace_event("unknown", "setup-incomplete", phase="completion")
                 progress.echo = False
                 progress.lines.flush()
                 if progress.action is not None:
@@ -276,6 +363,7 @@ def main() -> int:
                 args.events, args.ready, log, sys.stderr,
                 parent=args.parent, interactive=args.interactive == "1",
                 _parent_loss=parent_loss,
+                launch_id=os.environ.get("WORKTREE_LAUNCH_ID"),
             )
         args.ready.write_text("finished\n", encoding="ascii")
     except (OSError, RuntimeError, ValueError) as exc:

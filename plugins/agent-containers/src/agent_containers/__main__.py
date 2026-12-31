@@ -32,18 +32,13 @@ from typing import Any, cast
 
 from agent_procutil import no_window_flags as _creation_flags
 
-from . import claim_provider_cli, hosting_policy, plugin_config, rescue_capture_cli
+from . import claim_provider_cli, consumer_telemetry, hosting_policy, plugin_config, rescue_capture_cli
 from . import copilot_process_auth as process_auth
 from .application_provider import add_install_parsers
-from .config import (
-    RESTRICTED_PROFILE,
-    ContainersConfig,
-    FleetConfig,
-    load_config,
-)
+from .config import RESTRICTED_PROFILE, ContainersConfig, FleetConfig, load_config
+from .driver_cli import add_runtime_proxy_parser
 from .resolver import (
     _append_copilot_args,
-    add_related_plugins,
     build_restricted_acp_spawn_command,
     host_gh_token,
     resolve_extra_copilot_args,
@@ -71,11 +66,17 @@ def _runtime_drivers() -> Any:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Console entry; offers opt-in, content-free lifecycle records after the run."""
+    return cast(int, consumer_telemetry.instrument(_main)(argv))
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agent-containers",
         description="Local Docker dev-container fleet + lease broker",
     )
     parser.add_argument("--verbose", "-v", action="store_true", help="Debug logging")
+    parser.add_argument("--fleet-repository", type=Path, help="Checkout supplying fleet configuration")
     sub = parser.add_subparsers(dest="command")
 
     fleet_p = sub.add_parser("fleet", help="List fleet containers + lease status")
@@ -101,13 +102,13 @@ def main(argv: list[str] | None = None) -> int:
 
     for name, helptext, argname in (
         ("down", "Stop (keep warm) all containers in a fleet", "fleet"),
-        ("start", "Start all stopped containers in a fleet", "fleet"),
+        ("start", "Start stopped containers in a fleet, or a single container", "target"),
         ("rm", "Remove all containers in a fleet (destructive)", "fleet"),
         ("stop", "Stop a single running container", "name"),
         ("remove", "Remove a single (stopped) container", "name"),
     ):
         p = sub.add_parser(name, help=helptext)
-        p.add_argument(argname, help="Fleet name" if argname == "fleet" else "Container name")
+        p.add_argument(argname, help={"fleet": "Fleet name", "target": "Fleet or container name"}.get(argname, "Container name"))
         if name in {"down", "rm"}:
             p.add_argument("--json", action="store_true", help="Emit operation result JSON")
             p.add_argument(
@@ -123,9 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     plugin_config.add_subparsers(sub)
     sub.add_parser("drivers", help="List registered external runtime drivers").add_argument(
         "--json", action="store_true", help="Emit JSON")
-    proxy = sub.add_parser("runtime-proxy", help=argparse.SUPPRESS)
-    proxy.add_argument("--fleet")
-    proxy.add_argument("argv", nargs=argparse.REMAINDER)
+    add_runtime_proxy_parser(sub.add_parser("runtime-proxy", help=argparse.SUPPRESS))
     rescue_capture_cli.add_rescue_capture_parser(sub)
     borrow_p = sub.add_parser("borrow", help="Lease a free container to an effort")
     borrow_p.add_argument("effort", help="Effort name (lease holder)")
@@ -151,6 +150,9 @@ def main(argv: list[str] | None = None) -> int:
 
     from .dispatch_projection import add_exec_subparser
     add_exec_subparser(sub)
+
+    from .stage_ref import add_parser as add_stage_ref_parser
+    add_stage_ref_parser(sub)
 
     from .copilot_login import add_copilot_login_subparser as _add_copilot_login_subparser
     _add_copilot_login_subparser(sub)
@@ -225,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     host_state.add_argument("name", help="Container name")
     host_state.add_argument("--expected-instance", default=None)
     host_state.add_argument("--expected-runtime", default=None)
+    host_state.add_argument("--expected-container-id", default=None)
     host_cleanup = sub.add_parser(
         "session-host-cleanup",
         help="Remove one launch-only trusted-container environment file",
@@ -259,6 +262,9 @@ def main(argv: list[str] | None = None) -> int:
         "(not-found -> exit 3).",
     )
     ns_resolve_p.add_argument("name", help="Container name")
+    ns_resolve_p.add_argument("--driver-exec-only", action="store_true",
+        help="Resolve only driver-exec members, without preparing SSH.",
+    )
     add_plugin_selection_arguments(ns_resolve_p)
     ns_target_p = sub.add_parser(
         "namespace-target-repo",
@@ -299,6 +305,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 1
 
+    repository = args.fleet_repository
+    if repository is None:
+        return _dispatch(args)
+    if not repository.is_absolute() or not (repository / ".git").exists():
+        parser.error("--fleet-repository requires an absolute checkout root")
+    from ._invoke import fleet_repository
+
+    token = fleet_repository.set(repository)
+    try:
+        return _dispatch(args)
+    finally:
+        fleet_repository.reset(token)
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     try:
         if getattr(args, "func", None) is not None:
             return cast(int, args.func(args))
@@ -318,10 +339,9 @@ def main(argv: list[str] | None = None) -> int:
             return lifecycle.dispatch_stop_or_remove(args)
         if args.command == "leases":
             return _cmd_leases()
-        if args.command in ("drivers", "runtime-proxy"):
+        if args.command == "drivers":
             from . import driver_cli
-            return (driver_cli.cmd_drivers if args.command == "drivers"
-                    else driver_cli.cmd_runtime_proxy)(args)
+            return driver_cli.cmd_drivers(args)
         if args.command == "lifecycle-clear":
             return _cmd_lifecycle_clear(args)
         if args.command == "exec":
@@ -398,7 +418,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "namespace-list":
             return _cmd_namespace_list()
         if args.command == "namespace-resolve":
-            return _cmd_namespace_resolve(args)
+            from .namespace_cli import resolve
+            return resolve(args)
         if args.command == "namespace-target-repo":
             return target_repo_for_cli(args.name)
         if args.command == "namespace-ensure-ready":
@@ -538,31 +559,9 @@ def _cmd_session_host_prepare(args: argparse.Namespace) -> int:
 
 def _cmd_session_host_state(args: argparse.Namespace) -> int:
     """Emit lifecycle state without starting or attaching to the container."""
-    from .lifecycle import inspect_container
+    from .session_host_state import run
 
-    drivers = _runtime_drivers()
-    drivers.discover(load_config(), member=args.name)
-    try:
-        handle = args.expected_instance and drivers.prepared_handle(  # runtime checked first
-            args.name, args.expected_instance, args.expected_runtime)
-        details = (drivers.inspect_pinned(args.name, args.expected_instance)
-                   or inspect_container(handle or args.name))
-    except drivers.RetiredIncarnation:
-        details = {}  # the prepared member is gone; its id now names another
-    except RuntimeError as exc:
-        detail = str(exc)
-        if "No such object" not in detail and "No such container" not in detail:
-            raise
-        details = {}
-    state = str((details.get("State") or {}).get("Status") or "").lower()
-    print(json.dumps({
-        "name": args.name,
-        "state": state or "missing",
-        "running": state == "running",
-        "container_id": details.get("Id") or None,
-        "started_at": (details.get("State") or {}).get("StartedAt") or None,
-    }))
-    return 0
+    return run(args, _runtime_drivers(), load_config())
 
 
 def _cmd_session_host_cleanup(args: argparse.Namespace) -> int:
@@ -592,7 +591,6 @@ def _cmd_session_host_cleanup(args: argparse.Namespace) -> int:
 # shim reconstructs SpawnTarget / NamespaceAgentInfo. not-found -> exit 3 (the
 # bridge maps it back to KeyError). Containers have no bad-state distinction
 # (ensure_ready starts a stopped one), so there is no exit-4 case here.
-_NS_NOT_FOUND_EXIT = 3
 
 
 def _cmd_namespace_list() -> int:
@@ -602,25 +600,6 @@ def _cmd_namespace_list() -> int:
     from .resolver import ContainerResolver
 
     print(json.dumps(asyncio.run(ContainerResolver().list_specs())))
-    return 0
-
-
-def _cmd_namespace_resolve(args: argparse.Namespace) -> int:
-    """Print a JSON spawn spec resolving a container name (#892 Inc 3b).
-
-    A not-found maps to exit 3 (bridge -> ``KeyError``), preserving the
-    resolver's contract across the process boundary.
-    """
-    import asyncio
-
-    from .resolver import ContainerResolver
-
-    try:
-        spec = asyncio.run(ContainerResolver().resolve_spec(args.name))
-    except KeyError as e:
-        print(str(e).strip("'"), file=sys.stderr)
-        return _NS_NOT_FOUND_EXIT
-    print(json.dumps(add_related_plugins(spec, getattr(args, "stage_plugins", []))))
     return 0
 
 
@@ -738,7 +717,7 @@ def _cmd_fleet_op(args: argparse.Namespace) -> int:
             )
         deferred = bool(result.deferred)
     elif args.command == "start":
-        names = fleet_mod.start(config, args.fleet)
+        names = fleet_mod.start(config, args.target)
         print(f"Started: {', '.join(names) if names else '(none)'}")
     elif args.command == "rm":
         result = fleet_mod.remove_fleet(
@@ -959,8 +938,16 @@ def _launch_container_agent(
     portable_policy: bool = False,
 ) -> int:
     """Launch through the trust-profiled transport while holding its lock."""
+    from .exec_subdir import resolve_exec_subdir, resolve_exec_target_cwd, retarget_exec_subdir
+
+    workspace_folder = fleet.workspace_folder or config.workspace_folder
+    exec_subdir = resolve_exec_subdir()
+    effective_dir = resolve_exec_target_cwd(workspace_folder, exec_subdir) if exec_subdir else workspace_folder
     if actual_profile == RESTRICTED_PROFILE:
-        acp_command = hosting_policy.guarded_launch(acp_command, fleet.workspace_folder or config.workspace_folder)
+        acp_command = hosting_policy.guarded_launch(
+            retarget_exec_subdir(acp_command, workspace_folder, exec_subdir),
+            effective_dir, containment_root=workspace_folder if exec_subdir else None,
+        )
         spawn_cmd = build_restricted_acp_spawn_command(
             container_id or args.name,
             user,
@@ -1054,8 +1041,8 @@ def _launch_container_agent(
         ssh_config = prepare_ssh_config(member, user) if plan.ssh else None
         copilot_auth_env = process_auth.prepare_launch(config, fleet, member, user)
         acp_command = hosting_policy.exec_launch(  # portable: no guest agent-worktrees guard
-            process_auth.wrap_command(acp_command, copilot_auth_env), fleet.workspace_folder or config.workspace_folder,
-            portable=portable_policy and not plan.ssh,
+            retarget_exec_subdir(process_auth.wrap_command(acp_command, copilot_auth_env), workspace_folder, exec_subdir),
+            workspace_folder, portable=portable_policy and not plan.ssh, subdir=exec_subdir,
         )
         remote_command = build_remote_command(acp_command, remote_env)
         spawn_cmd = build_ssh_command(

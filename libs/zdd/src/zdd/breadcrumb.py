@@ -83,7 +83,7 @@ def breadcrumb_path(config_dir: str | os.PathLike[str]) -> Path:
 
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    routing_persistence.write(path, data)
+    routing_persistence.write(path, data, private=True)
 
 
 def _now_iso() -> str:

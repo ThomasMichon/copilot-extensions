@@ -3,12 +3,32 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import os
 from pathlib import Path
 import stat
 import sys
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+if TYPE_CHECKING:
+    from plugin_test_job_observation import ENVIRONMENT as JOB_OBSERVATION_ENV
+    from plugin_test_resources import scratch_root
+elif __package__:
+    from .plugin_test_job_observation import ENVIRONMENT as JOB_OBSERVATION_ENV
+    from .plugin_test_resources import scratch_root
+else:
+    from plugin_test_job_observation import ENVIRONMENT as JOB_OBSERVATION_ENV
+    from plugin_test_resources import scratch_root
+
+
+def _native_application_sandbox(sandbox: Path, runner_temp: Path) -> bool:
+    resolved = sandbox.resolve()
+    if resolved.is_relative_to(runner_temp.resolve()):
+        return True
+    return (
+        sys.platform == "win32" and os.environ.get("AGENT_SCRATCH_ROOT") is None
+        and resolved.parent == scratch_root(Path(__file__).resolve().parents[1], create=False).resolve()
+    )
 
 
 class _PinnedProcess(Protocol):
@@ -117,7 +137,7 @@ def _native_scope_environment(environment: dict[str, str]) -> dict[str, str]:
 
     if caller_unit() is None:
         return environment
-    uid = os.getuid()
+    uid = cast(Callable[[], int], getattr(os, "getuid"))()
     bus = Path(f"/run/user/{uid}/bus")
     try:
         info = bus.lstat()
@@ -129,14 +149,53 @@ def _native_scope_environment(environment: dict[str, str]) -> dict[str, str]:
     return {**environment, "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(bus)}
 
 
+def _bind_native_scope_bus(environment: dict[str, str], sandbox: Path) -> None:
+    if sys.platform != "linux" or not environment.get("DBUS_SESSION_BUS_ADDRESS"):
+        return
+    from agent_procutil.linux_daemon_scope import caller_unit
+
+    if caller_unit() is None:
+        return
+    uid = os.getuid()
+    native = Path(f"/run/user/{uid}/systemd/private")
+    try:
+        info = native.lstat()
+    except OSError:
+        raise ValueError("Native application testing requires an existing private user-manager bus.") from None
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid:
+        raise ValueError("Native application private user-manager bus is not owned by the current user.")
+    runtime = Path(environment["XDG_RUNTIME_DIR"])
+    info = runtime.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+        or not runtime.resolve().is_relative_to(sandbox.resolve())
+    ):
+        raise ValueError("Native application runtime directory must remain inside its sandbox.")
+    manager = runtime / "systemd"
+    manager.mkdir(mode=0o700)
+    (manager / "private").symlink_to(native)
+
+
 def run_contained(
-    owner: Any, command: list[str], *, cwd: Path, env: dict[str, str], sandbox: Path,
+    owner: Any, command: Sequence[str], *, cwd: Path, env: Mapping[str, str], sandbox: Path,
     limits: Any, daemon_purpose: str, daemon_lease: Any, qualification: Any,
     native_application: bool,
 ) -> int:
     # Keep the original owner's native operations and instrumentation seams.
+    absolute_deadline = getattr(limits, "absolute_deadline", None)
     if type(native_application) is not bool:
         raise ValueError("native application testing must be explicitly selected")
+    observation = getattr(owner.os, "environ", {}).get(JOB_OBSERVATION_ENV) == "1"
+    if observation and (
+        owner.os.name != "nt" or qualification is not None
+        or owner.os.environ.get("GITHUB_ACTIONS") != "true"
+        or owner.os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+        or owner.os.environ.get(owner.CONTAINED_ENV) == "1"
+    ):
+        raise owner.ContainmentError("CI Job observation requires its disposable hosted Windows owner.")
+    if observation:
+        env = dict(env)
+        env.pop(JOB_OBSERVATION_ENV, None)
     if native_application:
         temporary = owner.os.environ.get("RUNNER_TEMP")
         if (
@@ -144,13 +203,14 @@ def run_contained(
             or owner.os.environ.get("GITHUB_ACTIONS") != "true"
             or owner.os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
             or not temporary or not owner.Path(temporary).is_absolute()
-            or not sandbox.resolve().is_relative_to(owner.Path(temporary).resolve())
+            or not _native_application_sandbox(sandbox, owner.Path(temporary))
             or owner.os.environ.get(owner.CONTAINED_ENV) == "1"
         ):
             raise owner.ContainmentError("Native application testing requires its disposable hosted CI owner.")
         env = dict(env)
         env.pop(owner.CONTAINED_ENV, None)
         env = _native_scope_environment(env)
+        _bind_native_scope_bus(env, sandbox)
     lifecycle_results: list[_CleanupOutcome] = []
     if qualification is not None:
         if owner.os.name != "nt":
@@ -178,7 +238,10 @@ def run_contained(
                 lease=daemon_lease,
                 **(
                     {"deadline": qualification.boundary.whole_deadline, "cleanup_results": lifecycle_results}
-                    if qualification is not None else {"cleanup_results": lifecycle_results}
+                    if qualification is not None else {
+                        "cleanup_results": lifecycle_results,
+                        **({"deadline": absolute_deadline} if absolute_deadline is not None else {}),
+                    }
                 ),
             ) as daemon_environment:
                 if pins is not None:
@@ -190,6 +253,7 @@ def run_contained(
                         **({"qualification": qualification} if qualification is not None else {}),
                         **({"native_application": True} if native_application else {}),
                         **({"native_observer": pins.observe} if pins is not None else {}),
+                        **({"job_observation": True} if observation else {}),
                     )
                 except BaseException as error:
                     controller_error = error
@@ -235,7 +299,9 @@ def run_contained(
             ) from unreaped
     if changed:
         return 125
+    if absolute_deadline is not None and owner.time.monotonic() >= absolute_deadline:
+        return 124
     if qualification is not None:
         qualification.registry_unchanged = True
         qualification.require_settled(owner.time.monotonic)
-    return result
+    return 1 if observation and result == 0 else result

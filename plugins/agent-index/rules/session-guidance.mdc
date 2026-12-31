@@ -1,0 +1,6 @@
+---
+description: 'Search indexed repositories and configured sources'
+alwaysApply: true
+---
+
+Prefer `agent-index` on PATH for enabled semantic and lexical sources: `status` checks coverage; `search "<query>" --limit 5 --json` finds leads. Verify at source.

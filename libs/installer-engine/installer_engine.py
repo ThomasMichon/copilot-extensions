@@ -3,7 +3,6 @@
 from __future__ import annotations
 from collections.abc import Callable, Iterator
 
-import importlib.util
 import codecs
 import hashlib
 import io
@@ -20,7 +19,6 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from types import ModuleType
 from typing import Any, TypedDict, cast
 
 if sys.version_info >= (3, 11):
@@ -47,29 +45,36 @@ from installer_wheel_inputs import _check_deadline, _ordinary
 from installer_provider_roots import check_construction
 from installer_wheel_snapshot import (
     WheelInstallInputs, WheelReuseInputs as WheelReuseInputs, _digest as _snapshot_digest,
-    _open as _snapshot_open, _unchanged as _snapshot_unchanged)
+    _open as _snapshot_open, _unchanged as _snapshot_unchanged, retained_procutil,
+    snapshot_regular_file_sigs as _sig_c, verify_closed_sources as _ver_c)
 
 _open, _unchanged, _digest = _snapshot_open, _snapshot_unchanged, _snapshot_digest
 from installer_source_build import (
     _package_roots as _package_roots,
     SourceWheelInputs, _selected_extras as _selected_extras,
     _source_deadline, _source_phase, retained_input_graph, retained_source_wheels,
+    retained_inputs, frozen_procutil as _procutil, _package_name as _package_name,
+    _load_procutil as _load_procutil, _LIMITS as _source_wheel_limits,
     revalidate_input_content, check_dev_owner,
     _construction_hash as _construction_hash,
+    _profile_hash as _profile_hash,
     _wheel_construction_hash as _wheel_construction_hash)
 from installer_engine_health import (
     application_staging_environment as _application_staging_environment,
     application_uv_selection as application_uv_selection,
+    clamp_same_volume_uv_cache as clamp_same_volume_uv_cache,
     HealthRepairRequired as HealthRepairRequired,
     _PREPARE_INSTALLED_CHECK,
     verify_installed_inputs as verify_installed_inputs,
     verify_application_wheels as verify_application_wheels,
 )
+from installer_engine_short_slot import CandidatePaths, ShortApplicationSlot, guardian_identity
 
 _ProgressOptions = TypedDict("_ProgressOptions", {"on_progress": Callable[[], None]}, total=False)
 _SourceFileOptions = TypedDict(
     "_SourceFileOptions", {"on_progress": Callable[[], None], "include_generated": bool}, total=False,
 )
+_DiagnosticOptions = TypedDict("_DiagnosticOptions", {"diagnostics_path": Path}, total=False)
 _GENERATED_DIRECTORIES = {
     ".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".test-runs",
     "build", "dist", "node_modules",
@@ -87,6 +92,7 @@ class FrozenInputs:
     source_wheels: SourceWheelInputs | None = None
     application: Path | None = None
     closed_wheel_source: bool = False
+    diagnostics: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,11 +108,6 @@ class ReadyCandidate:
 
 class ContentRepairRequired(RuntimeError):
     """Published bytes differ; a caller must select a distinct generation."""
-
-
-def _package_name(root: Path) -> str:
-    name = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["name"]
-    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def _selected_local_packages(
@@ -147,30 +148,27 @@ def _source_files(
 ) -> tuple[Path, ...]:
     files: set[Path] = set()
 
-    def scan_error(error: OSError) -> None:
-        raise error
+    def _walk(native_dir: str, logical_dir: Path) -> None:
+        with os.scandir(native_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                path = logical_dir / name
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    if name in _GENERATED_DIRECTORIES or name.endswith((".egg-info", ".dist-info")):
+                        if not include_generated or name not in {"build", "dist", "node_modules"}:
+                            continue
+                    _walk(entry.path, path)
+                elif stat.S_ISREG(mode):
+                    if not name.endswith((".pyc", ".pyo")):
+                        files.add(path)
+                else:
+                    raise ValueError(f"Runtime input entry is not ordinary: {path}")
+        if on_progress is not None:
+            on_progress()
 
     for root in roots:
-        native_root = Path(_native_retained_path(root))
-        for directory, children, names in os.walk(native_root, onerror=scan_error, followlinks=False):
-            parent = root / Path(directory).relative_to(native_root)
-            for name in list(children):
-                path = parent / name
-                mode = Path(_native_retained_path(path)).lstat().st_mode
-                if not stat.S_ISDIR(mode):
-                    raise ValueError(f"Runtime input directory is not ordinary: {path}")
-                if not include_generated and (
-                    name in _GENERATED_DIRECTORIES or name.endswith((".egg-info", ".dist-info"))
-                ):
-                    children.remove(name)
-            for name in names:
-                path = parent / name
-                if not stat.S_ISREG(Path(_native_retained_path(path)).lstat().st_mode):
-                    raise ValueError(f"Runtime input file is not ordinary: {path}")
-                if include_generated or not name.endswith((".pyc", ".pyo")):
-                    files.add(path)
-            if on_progress is not None:
-                on_progress()
+        _walk(_native_retained_path(root), root)
     return tuple(sorted(files))
 
 
@@ -186,8 +184,12 @@ def _source_input_files(
     return _source_files(roots, **options)
 
 
+_DEFAULT_BOUNDED_CONTENT_MAP = _bounded_content_map
+
+
 def freeze_inputs(
     plugin: Path, destination: Path, *, deadline: float | None = None,
+    progress_deadline: Callable[[], float] | None = None,
     on_progress: Callable[[], None] | None = None,
     additional_plugins: tuple[Path, ...] = (),
     closed_wheel_source: bool = False,
@@ -199,8 +201,13 @@ def freeze_inputs(
     Numbered construction consumes these copies non-editably, never a live checkout.
     A complete operation may retain additional applications in the same closure.
     """
-    if deadline is not None:
-        _check_deadline(deadline)
+    def check_time() -> None:
+        if deadline is not None:
+            _check_deadline(deadline)
+        if progress_deadline is not None:
+            _check_deadline(progress_deadline())
+
+    check_time()
     if type(closed_wheel_source) is not bool:
         raise ValueError("Closed-wheel source selection must be a boolean")
     if not isinstance(additional_plugins, tuple):
@@ -219,29 +226,28 @@ def freeze_inputs(
             raise ValueError(f"Frozen input destination is inside runtime source: {destination}")
     progress: _ProgressOptions = {"on_progress": on_progress} if on_progress is not None else {}
     files = _source_input_files(roots, closed_wheel_source=closed_wheel_source, **progress)
+    sig_map = _bounded_content_map if _bounded_content_map is _DEFAULT_BOUNDED_CONTENT_MAP else None
+    before_stats = _sig_c(files, native_path=_native_retained_path, check_time=check_time, on_progress=on_progress, content_map=sig_map) if closed_wheel_source else {}
     Path(_native_retained_path(destination)).mkdir(parents=True, exist_ok=False)
     try:
-        buffer_limit = 32 * 1024 * 1024
-        with tempfile.SpooledTemporaryFile(
-            max_size=buffer_limit, dir=_native_retained_path(destination),
-        ) as buffer:
+        buffer_limit = 96 * 1024 * 1024
+        spool_dir = _native_retained_path(destination.parent)
+        with tempfile.SpooledTemporaryFile(max_size=buffer_limit, dir=spool_dir) as buffer:
             offsets: dict[Path, tuple[int, int]] = {}
 
             def retain_source(source: Path, data: bytes) -> None:
-                if deadline is not None:
-                    _check_deadline(deadline)
+                check_time()
                 offsets[source] = (buffer.tell(), len(data))
                 if buffer.tell() + len(data) > buffer_limit:
                     buffer.rollover()
                 if buffer.write(data) != len(data):
                     raise OSError("Frozen source buffer write was incomplete")
 
-            before = runtime.fingerprint_source(files, on_file=retain_source, **progress)
+            before = runtime.fingerprint_source(files, on_file=retain_source, parallel_reads=True, **progress)
             # Finish the full baseline before copying, preserving the mutation barrier.
             def retained_sources() -> Iterator[tuple[Path, bytes]]:
                 for source in files:
-                    if deadline is not None:
-                        _check_deadline(deadline)
+                    check_time()
                     offset, length = offsets[source]
                     buffer.seek(offset)
                     data = buffer.read(length)
@@ -249,19 +255,17 @@ def freeze_inputs(
                         raise OSError("Frozen source buffer read was incomplete")
                     yield source, data
 
+            for p in {destination / s.relative_to(common).parent for s in files}:
+                Path(_native_retained_path(p)).mkdir(parents=True, exist_ok=True)
+
             def write_source(item: tuple[Path, bytes]) -> None:
                 source, data = item
-                if deadline is not None:
-                    _check_deadline(deadline)
-                target = destination / source.relative_to(common)
-                Path(_native_retained_path(target.parent)).mkdir(parents=True, exist_ok=True)
-                Path(_native_retained_path(target)).write_bytes(data)
-                shutil.copymode(
-                    _native_retained_path(source), _native_retained_path(target),
-                    follow_symlinks=False,
-                )
-                if deadline is not None:
-                    _check_deadline(deadline)
+                check_time()
+                ns, nt = _native_retained_path(source), _native_retained_path(destination / source.relative_to(common))
+                Path(nt).write_bytes(data)
+                if os.name != "nt" or not closed_wheel_source or not (os.lstat(ns).st_mode & stat.S_IWRITE):
+                    shutil.copymode(ns, nt, follow_symlinks=False)
+                check_time()
 
             _bounded_content_map(
                 write_source, retained_sources(),
@@ -284,58 +288,29 @@ def freeze_inputs(
             changed = sorted(set(after_files).symmetric_difference(files))
             detail = ", ".join(str(path.relative_to(common)) for path in changed[:10])
             raise RuntimeError(f"Runtime input file set changed while freezing inputs: {detail}")
-        after = runtime.fingerprint_source(files, **progress)
         native_roots = tuple(Path(_native_retained_path(root)) for root in frozen_roots)
-        frozen_hash = runtime.fingerprint_source(_source_input_files(
-            native_roots, closed_wheel_source=closed_wheel_source, **progress,
-        ), **progress)
+        frozen_files = _source_input_files(native_roots, closed_wheel_source=closed_wheel_source, **progress)
+        source_verified = (
+            _ver_c(files, before_stats, offsets, np=_native_retained_path, check_time=check_time, on_progress=on_progress, content_map=sig_map)
+            if closed_wheel_source else False
+        )
+        after = before if source_verified else runtime.fingerprint_source(files, **progress)
+        frozen_hash = runtime.fingerprint_source(frozen_files, **progress)
         if before != after or before != frozen_hash:
             raise RuntimeError("Runtime input content changed while freezing inputs")
-        if deadline is not None:
-            _check_deadline(deadline)
-        return FrozenInputs(
-            frozen_plugin, frozen_roots, frozen_hash,
-            closed_wheel_source=closed_wheel_source,
-        )
+        check_time()
+        return FrozenInputs(frozen_plugin, frozen_roots, frozen_hash, closed_wheel_source=closed_wheel_source)
     except BaseException:
         shutil.rmtree(_native_retained_path(destination))
         raise
 
 
-def _procutil(inputs: FrozenInputs) -> ModuleType:
-    for root in inputs.packages:
-        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        if data["project"]["name"] == "agent-procutil":
-            path = root / "src" / "agent_procutil" / "__init__.py"
-            namespace = "_installer_procutil_" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()
-            spec = importlib.util.spec_from_file_location(namespace, path)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"Cannot load frozen installer process ownership: {path}")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = module
-            try:
-                spec.loader.exec_module(module)
-            except BaseException:
-                sys.modules.pop(spec.name, None)
-                raise
-            return module
-    raise ValueError("Runtime inputs do not declare the canonical agent-procutil dependency")
-
-
-@contextmanager
 def _retained_inputs(
     inputs: FrozenInputs, uv: Path, python: Path, *, refresh: bool, timeout: float = 180,
-) -> Iterator[FrozenInputs]:
-    with ExitStack() as owner:
-        with _source_phase("retention", timeout, {}) as progress:
-            def completed() -> None:
-                _source_deadline(progress)
-                progress.renew()
-
-            frozen = owner.enter_context(_retained_input_graph(
-                inputs, uv, python, refresh=refresh, on_progress=completed,
-            ))
-        yield frozen
+) -> AbstractContextManager[FrozenInputs]:
+    return retained_inputs(
+        inputs, uv, python, refresh=refresh, timeout=timeout, engine=sys.modules[__name__],
+    )
 
 
 @contextmanager
@@ -346,7 +321,7 @@ def _retained_input_graph(inputs: FrozenInputs, uv: Path, python: Path, *, refre
         inputs, uv, python, refresh=refresh, on_progress=on_progress,
         engine=sys.modules[__name__],
     ) as frozen:
-        yield frozen
+        yield replace(frozen, diagnostics=inputs.diagnostics)
 
 
 def _child(
@@ -355,84 +330,92 @@ def _child(
     environment: dict[str, str] | None = None, cwd: Path | None = None,
     candidate: Path | None = None,
     on_progress: Callable[[], None] | None = None,
-    allow_breakaway: bool = False,
+    allow_breakaway: bool = False, isolate_wheel_deadline: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ if environment is None else environment)
     if environment is None:
         for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
             env.pop(name, None)
-    procutil = _procutil(inputs)
-    native_argv = argv
-    if os.name == "nt" and Path(argv[0]).is_absolute():
-        executable = _native_retained_path(argv[0])
-        if Path(argv[0]).name.lower() == "powershell.exe":
-            ordinary = runtime._normalize_windows_extended_path(argv[0])
-            if Path(ordinary).is_absolute() and len(ordinary) < 260:
-                executable = ordinary
-        native_argv = [executable, *argv[1:]]
-    for attempt in range(len(delays) + 1):
-        decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace")
-                    for name in ("stdout", "stderr")}
-        try:
-            output_fds = {name: sys.stderr.fileno() for name in ("stdout", "stderr")}
-        except (AttributeError, io.UnsupportedOperation):
-            output_fds = {}
+    with retained_procutil(
+        inputs, source_loader=_procutil, package_loader=_load_procutil, limits=_source_wheel_limits,
+    ) as procutil:
+        native_argv = argv
+        if os.name == "nt" and Path(argv[0]).is_absolute():
+            executable = _native_retained_path(argv[0])
+            if Path(argv[0]).name.lower() == "powershell.exe":
+                ordinary = runtime._normalize_windows_extended_path(argv[0])
+                if Path(ordinary).is_absolute() and len(ordinary) < 260:
+                    executable = ordinary
+            native_argv = [executable, *argv[1:]]
+        for attempt in range(len(delays) + 1):
+            decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace")
+                        for name in ("stdout", "stderr")}
+            try:
+                output_fds = {name: sys.stderr.fileno() for name in ("stdout", "stderr")}
+            except (AttributeError, io.UnsupportedOperation):
+                output_fds = {}
 
-        def relay(name: str, data: bytes) -> None:
-            if not output_fds:
-                sys.stderr.write(decoders[name].decode(data))
-                sys.stderr.flush()
-            if on_progress is not None:
-                on_progress()
+            def relay(name: str, data: bytes) -> None:
+                if not output_fds:
+                    sys.stderr.write(decoders[name].decode(data))
+                    sys.stderr.flush()
+                if on_progress is not None:
+                    on_progress()
 
-        remaining = timeout
-        if inputs.wheel_inputs is not None:
-            _check_deadline(inputs.wheel_inputs.deadline)
-            remaining = min(timeout, inputs.wheel_inputs.deadline - time.monotonic())
-        try:
-            result = run_owned(
-                native_argv, cwd=cwd or Path(Path(argv[0]).resolve().anchor), env=env, timeout=remaining,
-                procutil=procutil, construction_fd=descriptor,
-                on_output=relay if on_progress is not None or not output_fds else None,
-                output_fds=output_fds,
-                allow_breakaway=allow_breakaway,
-                **cast(dict[str, Any], {
-                    "runtime_root": candidate.parent.parent, "runtime_version": candidate.name,
-                    "runtime_path": Path(runtime.__file__),
-                } if candidate is not None else {}),
-                **cast(dict[str, Any], {"deadline": inputs.wheel_inputs.deadline} if inputs.wheel_inputs is not None else {}),
-            )
+            remaining, child_deadline = timeout, None
             if inputs.wheel_inputs is not None:
-                _check_deadline(inputs.wheel_inputs.deadline)
-            return result
-        except subprocess.CalledProcessError as error:
-            diagnostic = error.stdout + error.stderr
-            if attempt == len(delays) or not re.search(transient, diagnostic):
-                if diagnostic:
-                    print(f"Installer child failed:\n{diagnostic}", file=sys.stderr, flush=True)
+                if isolate_wheel_deadline:
+                    child_deadline = max(inputs.wheel_inputs.deadline, time.monotonic() + timeout)
+                else:
+                    _check_deadline(inputs.wheel_inputs.deadline)
+                    child_deadline = inputs.wheel_inputs.deadline
+                    remaining = min(timeout, child_deadline - time.monotonic())
+            try:
+                result = run_owned(
+                    native_argv, cwd=cwd or Path(Path(argv[0]).resolve().anchor), env=env, timeout=remaining,
+                    procutil=procutil, construction_fd=descriptor,
+                    on_output=relay if on_progress is not None or not output_fds else None,
+                    output_fds=output_fds,
+                    allow_breakaway=allow_breakaway,
+                    **cast(_DiagnosticOptions, {
+                        "diagnostics_path": inputs.plugin / "scripts" / "installer_diagnostics.py",
+                    } if getattr(inputs, "diagnostics", False) else {}),
+                    **guardian_identity(runtime, candidate),
+                    **cast(dict[str, Any], {"deadline": child_deadline} if child_deadline is not None else {}),
+                )
+                if inputs.wheel_inputs is not None and not isolate_wheel_deadline:
+                    _check_deadline(inputs.wheel_inputs.deadline)
+                return result
+            except subprocess.CalledProcessError as error:
+                diagnostic = (error.stdout or "") + (error.stderr or "")
+                if attempt == len(delays) or not re.search(transient, diagnostic):
+                    if diagnostic:
+                        print(f"Installer child failed:\n{diagnostic}", file=sys.stderr, flush=True)
+                    else:
+                        print(f"Installer child failed (exit {error.returncode}): {Path(argv[0]).name}", file=sys.stderr, flush=True)
+                    raise
+                print(
+                    f"Installer child hit a transient failure; retrying in {delays[attempt]}s:\n"
+                    f"{diagnostic}", file=sys.stderr, flush=True,
+                )
+                if inputs.wheel_inputs is not None and not isolate_wheel_deadline and (
+                    inputs.wheel_inputs.deadline - time.monotonic() <= delays[attempt]
+                ):
+                    _check_deadline(inputs.wheel_inputs.deadline)
+                    raise TimeoutError("closed wheel acquisition/assembly deadline would expire during retry")
+                time.sleep(delays[attempt])
+            except subprocess.TimeoutExpired as error:
+                diagnostic = str(error.stdout or "") + str(error.stderr or "")
+                print(
+                    f"Installer child timed out after {remaining}s:\n{diagnostic}",
+                    file=sys.stderr, flush=True,
+                )
                 raise
-            print(
-                f"Installer child hit a transient failure; retrying in {delays[attempt]}s:\n"
-                f"{diagnostic}", file=sys.stderr, flush=True,
-            )
-            if inputs.wheel_inputs is not None and (
-                inputs.wheel_inputs.deadline - time.monotonic() <= delays[attempt]
-            ):
-                _check_deadline(inputs.wheel_inputs.deadline)
-                raise TimeoutError("closed wheel acquisition/assembly deadline would expire during retry")
-            time.sleep(delays[attempt])
-        except subprocess.TimeoutExpired as error:
-            diagnostic = str(error.stdout or "") + str(error.stderr or "")
-            print(
-                f"Installer child timed out after {remaining}s:\n{diagnostic}",
-                file=sys.stderr, flush=True,
-            )
-            raise
-        finally:
-            for decoder in decoders.values():
-                sys.stderr.write(decoder.decode(b"", final=True))
-            sys.stderr.flush()
-    raise AssertionError("installer retry loop did not settle")
+            finally:
+                for decoder in decoders.values():
+                    sys.stderr.write(decoder.decode(b"", final=True))
+                sys.stderr.flush()
+        raise AssertionError("installer retry loop did not settle")
 
 
 def _input_origins(inputs: FrozenInputs, slot: Path | None = None) -> dict[str, str]:
@@ -440,7 +423,7 @@ def _input_origins(inputs: FrozenInputs, slot: Path | None = None) -> dict[str, 
         if slot is None or inputs.wheel_inputs is None:
             raise ValueError("Application origins require the retained slot and complete wheels")
         return {
-            name: (slot / "wheels" / filename).as_uri()
+            name: _file_uri(slot / "wheels" / filename)
             for name, _version, filename, _digest in inputs.wheel_inputs.distributions
         }
     if inputs.source_wheels is not None:
@@ -457,7 +440,7 @@ def _input_origins(inputs: FrozenInputs, slot: Path | None = None) -> dict[str, 
         }
     return {
         tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["name"]:
-        root.as_uri() for root in _installed_packages(inputs)
+        _file_uri(root) for root in _installed_packages(inputs)
     }
 
 
@@ -514,11 +497,10 @@ def _construct(
                     if identity is not None else None
                 ),
                 "payload_hash": inputs.payload_hash,
-                "source_hash": _construction_hash(
-                    _source_input_files(
-                        inputs.packages, closed_wheel_source=inputs.closed_wheel_source,
-                    ), inputs.extras, inputs.local_packages,
-                ),
+                "source_hash": _profile_hash(inputs.retained_hash, inputs.extras, inputs.local_packages)
+                if inputs.retained_hash is not None else _construction_hash(
+                    _source_input_files(inputs.packages, closed_wheel_source=inputs.closed_wheel_source),
+                    inputs.extras, inputs.local_packages),
                 "wheel_inputs": inputs.wheel_inputs.receipt(),
                 "extras": list(inputs.extras),
                 "local_packages": list(inputs.local_packages) if inputs.local_packages is not None else None,
@@ -542,7 +524,6 @@ def _construct(
         if runtime.fingerprint_source(tuple(copied)) != before:
             raise RuntimeError("Application inputs changed while copying the slot project")
         _verify_application_wheels(inputs, slot)
-        environment = _application_staging_environment(inputs.application, uv, base_python)
         command = (
             [
                 str(Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0"
@@ -550,9 +531,13 @@ def _construct(
                 "-NoProfile", "-NonInteractive", "-File", str(slot / "install.ps1"), "--stage",
             ] if os.name == "nt" else ["/bin/sh", str(slot / "install.sh"), "--stage"]
         )
+        staging_cwd = Path(Path(command[0]).resolve().anchor)
+        environment = _application_staging_environment(
+            inputs.application, uv, base_python, slot=slot, cwd=staging_cwd,
+        )
         _child(
             command, inputs=inputs, descriptor=descriptor, timeout=timeout, candidate=slot,
-            environment=environment,
+            environment=environment, cwd=staging_cwd,
         )
         if (
             _source_files((inputs.application,)) != files
@@ -653,18 +638,16 @@ def numbered_candidate(
     health_module: str, health_callable: str | None = None,
     validate_candidate: Callable[[Path], None] | None = None,
     construction_callable: str | None = None, construction_data: dict[str, Any] | None = None,
-    process_retention: bool = False,
-    reuse_generations: bool = False,
+    process_retention: bool = False, reuse_generations: bool = False,
     expected_source_identity: dict[str, Any] | None = None,
-    extras: tuple[str, ...] = (),
-    local_packages: tuple[str, ...] | None = None,
+    extras: tuple[str, ...] = (), local_packages: tuple[str, ...] | None = None,
     wheel_inputs: WheelInstallInputs | WheelReuseInputs | None = None,
-    application: Path | None = None,
-    closed_wheel_source: bool = False,
-    nested_environment: bool = False,
-    source_wheel_cache_root: Path | None = None,
+    application: Path | None = None, closed_wheel_source: bool = False,
+    nested_environment: bool = False, source_wheel_cache_root: Path | None = None,
+    short_application_slot: bool = False,
     expected_payload_hash: str | None = None,
     wait_timeout: float = 180, child_timeout: float = 180,
+    progress: Callable[[str], None] | None = None, diagnostics: bool = False,
 ) -> AbstractContextManager[ReadyCandidate]:
     """Construct or reuse an immutable identity; lifecycle owns cutover/governance.
 
@@ -676,19 +659,15 @@ def numbered_candidate(
     return _candidate(
         root, version, plugin=plugin, uv=uv, base_python=base_python,
         health_module=health_module, health_callable=health_callable,
-        validate_candidate=validate_candidate,
-        construction_callable=construction_callable, construction_data=construction_data,
-        process_retention=process_retention, reuse_generations=reuse_generations,
-        expected_source_identity=expected_source_identity,
-        extras=extras,
-        local_packages=local_packages,
-        wheel_inputs=wheel_inputs,
-        application=application,
-        closed_wheel_source=closed_wheel_source,
-        nested_environment=nested_environment,
-        source_wheel_cache_root=source_wheel_cache_root,
-        expected_payload_hash=expected_payload_hash,
-        wait_timeout=wait_timeout, child_timeout=child_timeout,
+        validate_candidate=validate_candidate, construction_callable=construction_callable,
+        construction_data=construction_data, process_retention=process_retention,
+        reuse_generations=reuse_generations, expected_source_identity=expected_source_identity,
+        extras=extras, local_packages=local_packages, wheel_inputs=wheel_inputs,
+        application=application, closed_wheel_source=closed_wheel_source,
+        nested_environment=nested_environment, source_wheel_cache_root=source_wheel_cache_root,
+        short_application_slot=short_application_slot,
+        expected_payload_hash=expected_payload_hash, diagnostics=diagnostics,
+        wait_timeout=wait_timeout, child_timeout=child_timeout, progress=progress,
     )
 
 
@@ -715,20 +694,26 @@ def _candidate(
     validate_candidate: Callable[[Path], None] | None = None,
     construction_callable: str | None = None, construction_data: dict[str, Any] | None = None,
     process_retention: bool = False, dev_owner: str | None = None,
-    reuse_generations: bool = False,
-    expected_source_identity: dict[str, Any] | None = None,
-    extras: tuple[str, ...] = (),
-    local_packages: tuple[str, ...] | None = None,
+    reuse_generations: bool = False, expected_source_identity: dict[str, Any] | None = None,
+    extras: tuple[str, ...] = (), local_packages: tuple[str, ...] | None = None,
     wheel_inputs: WheelInstallInputs | WheelReuseInputs | None = None,
-    application: Path | None = None,
-    closed_wheel_source: bool = False,
-    nested_environment: bool = False,
-    source_wheel_cache_root: Path | None = None,
+    application: Path | None = None, closed_wheel_source: bool = False,
+    nested_environment: bool = False, source_wheel_cache_root: Path | None = None,
+    short_application_slot: bool = False,
     expected_payload_hash: str | None = None,
     wait_timeout: float = 180, child_timeout: float = 180,
+    progress: Callable[[str], None] | None = None, diagnostics: bool = False,
 ) -> Iterator[ReadyCandidate]:
     if expected_payload_hash is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_payload_hash):
         raise ValueError("Expected runtime payload hash must be a full source SHA256")
+
+    def report(phase: str) -> None:
+        if progress is not None:
+            progress(phase)
+
+    report("source-admission")
+    if short_application_slot and root.absolute() != root.resolve():
+        raise ValueError("Short staging requires a canonical application root.")
     root = root.resolve()
     if type(closed_wheel_source) is not bool or closed_wheel_source and (
         dev_owner is not None or not isinstance(wheel_inputs, (WheelInstallInputs, WheelReuseInputs))
@@ -742,10 +727,13 @@ def _candidate(
         dev_owner is not None or not isinstance(wheel_inputs, (WheelInstallInputs, WheelReuseInputs))
     ):
         raise ValueError("Application construction requires immutable inspected wheel inputs")
+    if short_application_slot and (application is None or reuse_generations):
+        raise ValueError("Short staging requires an exact immutable application generation.")
+    short = ShortApplicationSlot(root, version) if short_application_slot else None
     _assert_source_pin(plugin, expected_source_identity)
     extras = _selected_extras(plugin, extras)
     def installed_python(slot: Path) -> Path | None:
-        python = runtime.slot_python(root, slot.name)
+        python = runtime._slot_python_at(slot) if short is not None else runtime.slot_python(root, slot.name)
         if nested_environment and (
             python is None or python.parent.parent != slot / ".venv"
         ):
@@ -776,12 +764,13 @@ def _candidate(
         root, wheel_inputs.receipt() if wheel_inputs is not None else None,
         core=_package_name(plugin),
     )
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runtime._runtime_component("versioned_runtime_identity").mkdir_private(root, parents=True, exist_ok=True)
     (root / ".installer-inputs").mkdir(parents=True, exist_ok=True)
-    with _source_phase("source-selection", child_timeout, {}) as progress:
+    report("source-fingerprint")
+    with _source_phase("source-selection", child_timeout, {}) as source_progress:
         def selected() -> None:
-            _source_deadline(progress)
-            progress.renew()
+            _source_deadline(source_progress)
+            source_progress.renew()
 
         inputs = FrozenInputs(
             plugin.resolve(strict=True), packages,
@@ -796,7 +785,9 @@ def _candidate(
             extras=extras, local_packages=local_packages, wheel_inputs=wheel_inputs,
             application=application,
             closed_wheel_source=closed_wheel_source,
+            diagnostics=diagnostics,
         )
+    report("source-fingerprint-ready")
     with ExitStack() as retained:
         if dev_owner is not None:
             _check_dev_owner(root, dev_owner)
@@ -816,18 +807,18 @@ def _candidate(
                 ):
                     version = generation
                     break
-        decision = runtime.check_admission(root, version, payload_hash=inputs.payload_hash)
+        paths = CandidatePaths(runtime, root, version, application, short)
+        decision = paths.admission(inputs.payload_hash)
         _refuse(decision, version)
         if isinstance(wheel_inputs, WheelReuseInputs) and decision != runtime.ADMIT_REUSE:
             raise HealthRepairRequired("Existing wheel evidence cannot construct a missing runtime")
         if decision == runtime.ADMIT_REUSE:
-            with runtime.retention_custody(
-                root, version, payload_hash=inputs.payload_hash,
-                timeout=_lease_timeout(inputs, wait_timeout),
-            ) as (slot, descriptor):
+            report("reuse-retention")
+            with paths.retain(inputs.payload_hash, _lease_timeout(inputs, wait_timeout)) as (slot, descriptor):
                 if expected_payload_hash is not None:
                     _revalidate_input_content(inputs)
                 _assert_source_pin(plugin, expected_source_identity)
+                report("reuse-health")
                 _verify_installed(
                     inputs, slot, installed_python(slot), health_module,
                     descriptor, child_timeout, health_callable=health_callable,
@@ -848,121 +839,140 @@ def _candidate(
                 )
             return
         with ExitStack() as construction:
+            report("construction-lease")
             with runtime.construction_lease(
                 root, version, timeout=_lease_timeout(inputs, wait_timeout),
             ) as descriptor:
+                report("construction-lease-acquired")
                 _assert_source_pin(plugin, expected_source_identity)
                 if dev_owner is not None:
                     _check_dev_owner(root, dev_owner)
-                decision = runtime.check_admission(root, version, payload_hash=inputs.payload_hash)
+                decision = paths.admission(inputs.payload_hash)
                 _refuse(decision, version)
                 reused = decision == runtime.ADMIT_REUSE
                 if not reused:
-                    slot = runtime.slot(root, version)
-                    environment = slot / ".venv" if application is not None or nested_environment else slot
-                    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-                    if construction_callable is not None:
-                        # UV's non-editable metadata projection is a build input,
-                        # not the selected source payload copied by preparation.
-                        temporary = retained.enter_context(_temporary_inputs(None))
-                        with _source_phase("payload-snapshot", child_timeout, {}) as progress:
-                            deadline = _source_deadline(progress)
-                            if inputs.wheel_inputs is not None:
-                                deadline = min(deadline, inputs.wheel_inputs.deadline)
-                            frozen = freeze_inputs(
-                                inputs.plugin, _private_retained_root(Path(temporary)) / "source",
-                                deadline=deadline, on_progress=progress.renew,
-                                closed_wheel_source=inputs.closed_wheel_source,
-                            )
-                        payload = replace(inputs, plugin=frozen.plugin, packages=frozen.packages)
-                        _revalidate_input_content(payload)
-                        _assert_source_pin(payload.plugin, expected_source_identity)
-                    inputs = retained.enter_context(_retained_inputs(
-                        inputs, uv, python, refresh=False, timeout=child_timeout,
-                    ))
-                    if wheel_inputs is None:
-                        def run_source_build(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
-                            return _child(
-                                argv, inputs=inputs, descriptor=descriptor,
-                                timeout=min(child_timeout, options.pop("timeout", child_timeout)),
-                                candidate=slot, **options,
-                            )
-
-                        cache_root = root if source_wheel_cache_root is None else source_wheel_cache_root
-                        inputs = retained.enter_context(retained_source_wheels(
-                            inputs, cache_root, uv, base_python,
-                            run=run_source_build, timeout=child_timeout,
+                    # Clean only a pre-existing unready partial slot so fresh installs avoid
+                    # zero-timeout publication-lock contention while keeping protected slots safe.
+                    slot = paths.create()
+                    completed = False
+                    try:
+                        environment = slot / ".venv" if application is not None or nested_environment else slot
+                        python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+                        payload = inputs
+                        if construction_callable is not None and not inputs.closed_wheel_source:
+                            # UV's non-editable metadata projection is a build input,
+                            # not the selected source payload copied by preparation.
+                            temporary = retained.enter_context(_temporary_inputs(None))
+                            with _source_phase("payload-snapshot", child_timeout, {}) as source_progress:
+                                frozen = freeze_inputs(
+                                    inputs.plugin, _private_retained_root(Path(temporary)) / "source",
+                                    deadline=inputs.wheel_inputs.deadline if inputs.wheel_inputs is not None else None,
+                                    progress_deadline=lambda: source_progress.deadline,
+                                    on_progress=selected,
+                                    closed_wheel_source=inputs.closed_wheel_source,
+                                )
+                            payload = replace(inputs, plugin=frozen.plugin, packages=frozen.packages)
+                            _revalidate_input_content(payload)
+                            _assert_source_pin(payload.plugin, expected_source_identity)
+                        report("retain-uv-inputs")
+                        inputs = retained.enter_context(_retained_inputs(
+                            inputs, uv, python, refresh=False, timeout=child_timeout,
                         ))
-                    python = _construct(
-                        inputs, slot, uv, base_python, descriptor, child_timeout,
-                        **({"nested_environment": True} if nested_environment else {}),
-                    )
-                    origin_proof = Path(_native_retained_path(slot / ".runtime-input-origins.json"))
-                    if origin_proof.is_symlink():
-                        raise RuntimeError("Frozen installation origin evidence cannot be a symlink")
-                    origin_proof.write_text(json.dumps({
-                        "schema": "installer-engine.frozen-input-origins",
-                        "version": 2 if inputs.wheel_inputs is not None else 1,
-                        "packages": _input_origins(inputs, slot),
-                        **({"wheel_inputs": inputs.wheel_inputs.receipt()}
-                           if inputs.wheel_inputs is not None else {}),
-                        **({"source_wheels": inputs.source_wheels.receipt()}
-                           if inputs.source_wheels is not None else {}),
-                        **({"extras": list(inputs.extras)} if inputs.extras else {}),
-                        **({"local_packages": list(inputs.local_packages)}
-                           if inputs.local_packages is not None else {}),
-                    }, indent=2) + "\n", encoding="utf-8")
-                    if process_retention:
-                        bootstrap = Path(_native_retained_path(slot / ".runtime-bootstrap"))
-                        if bootstrap.is_symlink():
-                            raise RuntimeError("Runtime bootstrap cannot be a symlink")
-                        bootstrap.mkdir()
-                        for name in (
-                            "runtime_launcher.py", "versioned_runtime.py",
-                            "versioned_runtime_leases.py", "versioned_runtime_source.py",
-                            "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py",
-                            "versioned_runtime_construction.py",
-                            "versioned_runtime_publication.py",
-                            "versioned_runtime_cache.py", "daemon_instance_runtime.pyz",
-                        ):
-                            source = (
-                                slot / "runtime" if inputs.application is not None
-                                else inputs.plugin / "scripts"
-                            ) / name
-                            shutil.copyfile(source, bootstrap / name)
-                    if construction_callable is not None:
-                        _revalidate_input_content(payload)
-                        _assert_source_pin(payload.plugin, expected_source_identity)
-                        _prepare_installed(
-                            inputs, slot, python, construction_callable,
-                            construction_data or {}, descriptor, child_timeout, payload,
+                        if construction_callable is not None and inputs.closed_wheel_source:
+                            payload = inputs
+                            _assert_source_pin(payload.plugin, expected_source_identity)
+                        report("retained-uv-inputs-ready")
+                        if wheel_inputs is None:
+                            def run_source_build(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+                                return _child(
+                                    argv, inputs=inputs, descriptor=descriptor,
+                                    timeout=min(child_timeout, options.pop("timeout", child_timeout)),
+                                    candidate=slot, **options,
+                                )
+
+                            cache_root = root if source_wheel_cache_root is None else source_wheel_cache_root
+                            inputs = retained.enter_context(retained_source_wheels(
+                                inputs, cache_root, uv, base_python,
+                                run=run_source_build, timeout=child_timeout,
+                            ))
+                        report("construct-runtime")
+                        python = _construct(
+                            inputs, slot, uv, base_python, descriptor, child_timeout,
+                            **({"nested_environment": True} if nested_environment else {}),
                         )
-                        _revalidate_input_content(payload)
-                        _assert_source_pin(payload.plugin, expected_source_identity)
-                    _verify_installed(
-                        inputs, slot, python, health_module, descriptor, child_timeout,
-                        health_callable=health_callable,
-                        confirm_source_contents=construction_callable is None,
-                    )
-                    if inputs.wheel_inputs is not None:
-                        inputs.wheel_inputs.verify()
-                    if inputs.source_wheels is not None:
-                        inputs.source_wheels.verify()
-                    if validate_candidate is not None:
-                        validate_candidate(slot)
-                    _assert_source_pin(plugin, expected_source_identity)
-                    if dev_owner is not None:
-                        _check_dev_owner(root, dev_owner)
-                    runtime.mark_complete(
-                        root, version, payload_hash=inputs.payload_hash, dev_owner=dev_owner,
-                    )
+                        report("constructed-runtime")
+                        origin_proof = Path(_native_retained_path(slot / ".runtime-input-origins.json"))
+                        if origin_proof.is_symlink():
+                            raise RuntimeError("Frozen installation origin evidence cannot be a symlink")
+                        origin_proof.write_text(json.dumps({
+                            "schema": "installer-engine.frozen-input-origins",
+                            "version": 2 if inputs.wheel_inputs is not None else 1,
+                            "packages": _input_origins(inputs, slot),
+                            **({"wheel_inputs": inputs.wheel_inputs.receipt()}
+                               if inputs.wheel_inputs is not None else {}),
+                            **({"source_wheels": inputs.source_wheels.receipt()}
+                               if inputs.source_wheels is not None else {}),
+                            **({"extras": list(inputs.extras)} if inputs.extras else {}),
+                            **({"local_packages": list(inputs.local_packages)}
+                               if inputs.local_packages is not None else {}),
+                        }, indent=2) + "\n", encoding="utf-8")
+                        if process_retention:
+                            bootstrap = Path(_native_retained_path(slot / ".runtime-bootstrap"))
+                            if bootstrap.is_symlink():
+                                raise RuntimeError("Runtime bootstrap cannot be a symlink")
+                            bootstrap.mkdir()
+                            for name in (
+                                "runtime_launcher.py", "versioned_runtime.py", "versioned_runtime_leases.py",
+                                "versioned_runtime_source.py", "versioned_runtime_identity.py",
+                                "versioned_runtime_fingerprint.py", "versioned_runtime_construction.py",
+                                "versioned_runtime_publication.py", "versioned_runtime_cache.py",
+                                "daemon_instance_runtime.pyz",
+                                *(("_short_runtime_slot.py",) if short is not None else ()),
+                            ):
+                                source = (
+                                    slot / "runtime" if inputs.application is not None
+                                    else inputs.plugin / "scripts"
+                                ) / name
+                                shutil.copyfile(source, bootstrap / name)
+                        if construction_callable is not None:
+                            _revalidate_input_content(payload)
+                            _assert_source_pin(payload.plugin, expected_source_identity)
+                            report("prepare-installed-runtime")
+                            _prepare_installed(
+                                inputs, slot, python, construction_callable,
+                                construction_data or {}, descriptor, child_timeout, payload,
+                            )
+                            _revalidate_input_content(payload)
+                            _assert_source_pin(payload.plugin, expected_source_identity)
+                        report("verify-installed-runtime")
+                        _verify_installed(
+                            inputs, slot, python, health_module, descriptor, child_timeout,
+                            health_callable=health_callable,
+                            confirm_source_contents=construction_callable is None,
+                        )
+                        if inputs.wheel_inputs is not None:
+                            inputs.wheel_inputs.verify()
+                        if inputs.source_wheels is not None:
+                            inputs.source_wheels.verify()
+                        if validate_candidate is not None:
+                            validate_candidate(slot)
+                        _assert_source_pin(plugin, expected_source_identity)
+                        if dev_owner is not None:
+                            _check_dev_owner(root, dev_owner)
+                        paths.complete(inputs.payload_hash, dev_owner)
+                        completed = True
+                        report("runtime-complete")
+                    except BaseException:
+                        if not completed and short is None:
+                            try:
+                                runtime.discard_failed_candidate(root, version)
+                            except Exception as cleanup_error:
+                                print(f"failed-candidate-cleanup: {cleanup_error}", file=sys.stderr, flush=True)
+                        raise
                 # Transfer to retention while construction is still owned. The
                 # caller never joins cutover coordination holding construction.
                 slot, retention_descriptor = construction.enter_context(
-                    runtime.retention_custody(
-                        root, version, payload_hash=inputs.payload_hash,
-                        timeout=_lease_timeout(inputs, wait_timeout),
-                    )
+                    paths.retain(inputs.payload_hash, _lease_timeout(inputs, wait_timeout)),
                 )
             if reused:
                 if expected_payload_hash is not None:
@@ -981,6 +991,7 @@ def _candidate(
                 root, wheel_inputs.receipt() if wheel_inputs is not None else None,
                 core=_package_name(plugin),
             )
+            report("candidate-retained")
             yield ReadyCandidate(
                 slot, inputs.payload_hash, reused, retention_descriptor, inputs.plugin, inputs.extras,
                 inputs.local_packages,

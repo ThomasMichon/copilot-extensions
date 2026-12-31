@@ -149,9 +149,13 @@ def test_reset_retry_charges_budget_without_changing_the_origin_chain(wrapped: b
 
 
 @pytest.mark.parametrize("failure,maximum,expected_calls", [
-    ("reset", 4, 2), ("reset", 1, 1), ("tls", 4, 1), ("http", 4, 1), ("missing", 4, 1),
+    ("reset", 4, 2), ("reset", 1, 1), ("tls", 4, 1), ("http", 4, 1), ("transient-http", 4, 3),
+    ("transient-http", 1, 1), ("missing", 4, 1),
 ])
-def test_retry_is_bounded_and_does_not_retry_other_failures(failure: str, maximum: int, expected_calls: int) -> None:
+def test_retry_is_bounded_and_does_not_retry_other_failures(
+    failure: str, maximum: int, expected_calls: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(acquisition.time, "sleep", lambda _s: None)
     feed = acquisition.WheelFeed("sha256:" + "b" * 64, "https://feed.invalid/simple")
     client = acquisition._Client(
         limits(max_requests=maximum), time.monotonic() + 5, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), {},
@@ -164,12 +168,16 @@ def test_retry_is_bounded_and_does_not_retry_other_failures(failure: str, maximu
             raise URLError(ConnectionResetError(10054, "fixture reset"))
         if failure == "tls":
             raise URLError(ssl.SSLError("fixture TLS failure"))
-        raise HTTPError(request.full_url, 404 if failure == "missing" else 500, "fixture error", cast(Message, {}), None)
+        code = 404 if failure == "missing" else (500 if failure == "transient-http" else 403)
+        raise HTTPError(request.full_url, code, "fixture error", cast(Message, {}), None)
 
     cast(Any, client.opener).open = open_request
     message = (
         "request budget" if maximum == 1 else
-        "unavailable" if failure == "missing" else "wheel feed request failed"
+        "unavailable" if failure == "missing" else
+        r"wheel feed request failed \(HTTP 500\)" if failure == "transient-http" else
+        r"wheel feed request failed \(HTTP 403\)" if failure == "http" else
+        "wheel feed request failed"
     )
     expected_error = acquisition.AcquisitionUnavailable if failure == "missing" else acquisition.WheelError
     with pytest.raises(expected_error, match=message) as raised:
@@ -177,6 +185,93 @@ def test_retry_is_bounded_and_does_not_retry_other_failures(failure: str, maximu
     assert isinstance(raised.value, acquisition.AcquisitionUnavailable) is (failure == "missing")
     assert len(calls) == expected_calls
     assert client.requests == expected_calls
+
+
+def test_transient_http_retry_recovers_respects_retry_after_and_propagates_safe_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core_native_feed_errors
+
+    slept: list[float] = []
+    monkeypatch.setattr(acquisition.time, "sleep", lambda seconds: slept.append(seconds))
+    feed = acquisition.WheelFeed("sha256:" + "b" * 64, "https://feed.invalid/simple")
+    response = object()
+
+    # 1. Transient 503 followed by 429 (Retry-After: 1) then 200 succeeds cleanly with chain length 1.
+    client = acquisition._Client(
+        limits(max_requests=6), time.monotonic() + 30, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), {},
+    )
+    attempts = 0
+
+    def flaky_open(request: Request, *, timeout: float) -> object:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise HTTPError(request.full_url, 503, "busy", cast(Message, {}), None)
+        if attempts == 2:
+            raise HTTPError(request.full_url, 429, "slow down", cast(Message, {"Retry-After": "1"}), None)
+        return response
+
+    cast(Any, client.opener).open = flaky_open
+    result, _location, chain = client.request(
+        "https://feed.invalid/simple/fixture/", feed, None, "application/json", index=True,
+    )
+    assert result is response
+    assert attempts == 3 and client.requests == 3
+    assert chain == [hashlib.sha256(b"https://feed.invalid").hexdigest()]
+    assert slept == [0.25, 1.0]
+
+    # 2. Retry-After exceeding the allowed wait cap (including an oversized 400-digit decimal)
+    # returns HTTP 429 immediately without retrying early or raising OverflowError.
+    for raw_header in ("60", "9" * 400):
+        slept.clear()
+        client_cap = acquisition._Client(
+            limits(max_requests=6), time.monotonic() + 120, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), {},
+        )
+        cap_calls = 0
+
+        def long_retry_after(request: Request, *, timeout: float, _hdr: str = raw_header) -> object:
+            nonlocal cap_calls
+            cap_calls += 1
+            raise HTTPError(request.full_url, 429, "slow down", cast(Message, {"Retry-After": _hdr}), None)
+
+        cast(Any, client_cap.opener).open = long_retry_after
+        with pytest.raises(acquisition.WheelError, match=r"wheel feed request failed \(HTTP 429\)"):
+            client_cap.request("https://feed.invalid/simple/fixture/", feed, None, "application/json", index=True)
+        assert cap_calls == 1 and slept == []
+
+    # 3. Redirects do NOT reset the per-request transient HTTP retry budget.
+    client_redir = acquisition._Client(
+        limits(max_requests=8, max_redirects=4), time.monotonic() + 30,
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), {},
+    )
+    redir_calls = 0
+
+    def redir_then_502(request: Request, *, timeout: float) -> object:
+        nonlocal redir_calls
+        redir_calls += 1
+        if redir_calls == 1:
+            raise HTTPError(request.full_url, 502, "bad gw", cast(Message, {}), None)
+        if redir_calls == 2:
+            raise HTTPError(
+                request.full_url, 302, "moved", cast(Message, {"Location": "https://other.invalid/whl"}), None,
+            )
+        raise HTTPError(request.full_url, 502, "bad gw", cast(Message, {}), None)
+
+    cast(Any, client_redir.opener).open = redir_then_502
+    with pytest.raises(acquisition.WheelError, match=r"wheel feed request failed \(HTTP 502\)"):
+        client_redir.request("https://feed.invalid/simple/fixture/", feed, None, "application/json", index=True)
+    # 1 (502 -> retry #1) + 1 (302) + 1 (502 -> retry #2) + 1 (502 -> exhausted) = 4 calls.
+    assert redir_calls == 4
+
+    # 4. core_native_feed_errors preserves validated numeric HTTP status and redacts malformed text.
+    assert core_native_feed_errors.guarded_stop_reason(
+        acquisition.WheelError("wheel feed request failed (HTTP 503)"), deadline_expired=False,
+    ) == "guarded feed request failed (HTTP 503)"
+    assert core_native_feed_errors.guarded_stop_reason(
+        acquisition.WheelError("wheel feed request failed (HTTP 503 https://secret.invalid)"),
+        deadline_expired=False,
+    ) == "guarded feed input was refused"
 
 
 @pytest.mark.parametrize("boundary", ["deadline", "peer-failure"])

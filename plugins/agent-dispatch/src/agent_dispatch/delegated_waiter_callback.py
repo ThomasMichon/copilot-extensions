@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 # File-entry callbacks must expose the package parent, not shadow stdlib
 # modules such as 'queue' with this package's own files.
@@ -16,7 +18,7 @@ import httpx
 from agent_dispatch.delegated_waiter_contract import PROTOCOL, validate_delegation, validate_event
 
 
-def _validated_envelope(envelope: dict) -> dict:
+def _validated_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
     identity = validate_delegation(envelope["delegation"])
     fields = {"task_id", "generation", "delegation"}
     if "legacy_root" in envelope and "installation" not in identity:
@@ -30,8 +32,18 @@ def _validated_envelope(envelope: dict) -> dict:
     return identity
 
 
-def complete(envelope: dict, event: dict, client_factory) -> int:
+def _strip_native_snapshot(event: object) -> object:
+    if isinstance(event, dict) and ("snapshot" in event or "snapshot_protocol" in event):
+        if (event.get("snapshot_protocol") != "agent-worktrees.pr-snapshot/v1"
+                or not isinstance(event.get("snapshot"), dict)):
+            return event
+        return {k: v for k, v in event.items() if k not in ("snapshot", "snapshot_protocol")}
+    return event
+
+
+def complete(envelope: dict[str, Any], event: dict[str, Any], client_factory: Callable[..., Any]) -> int:
     identity = _validated_envelope(envelope)
+    event = cast(dict[str, Any], _strip_native_snapshot(event))
     validate_event(event, identity)
     args = argparse.Namespace(shared=identity["shared"], url=None, token=None, control_token=None)
     with client_factory(args, ensure=False) as client:
@@ -67,8 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             from agent_dispatch.delegated_waiter_context import restore_legacy
             restore_legacy(envelope.get("legacy_root"))
-        raw = sys.stdin.read(65537)
-        if len(raw) > 65536:
+        raw = sys.stdin.read(1_200_001)
+        if len(raw) > 1_200_000:
             raise ValueError("oversized callback")
         return complete(envelope, json.loads(raw), callback_client)
     except (OSError, RuntimeError, httpx.HTTPError, ValueError, KeyError, TypeError):
@@ -76,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-def callback_client(args, *, ensure: bool = False):
+def callback_client(args: Any, *, ensure: bool = False) -> Any:
     """Resolve the supported ambient route without booting services or the CLI."""
     from agent_dispatch.client import DispatchClient
     from agent_dispatch.config import (

@@ -66,27 +66,27 @@ and #1919's catalog contract, not another catalog or store of record.
 
 ## Validation
 
-- [ ] Actual render-route response and serialization finish in under 2 seconds
+- [x] Actual render-route response and serialization finish in under 2 seconds
       with both a warm snapshot and cold cache, including a blocked slow
       source. Assert no foreground crawl/native/SSH/session-history/Git/mux
       computation; a hidden await or recomputation is not a cached read.
-- [ ] Rendering uses the existing Worktree Manager-backed projection, not
+- [x] Rendering uses the existing Worktree Manager-backed projection, not
       fabricated rows. A bounded integration fixture distinguishes published
       source generations and preserves compatible group/row semantics.
-- [ ] Cold/warming, stale, incomplete, unavailable, incompatible and confirmed
+- [x] Cold/warming, stale, incomplete, unavailable, incompatible and confirmed
       complete-empty states remain distinguishable. Malformed/failed refreshes
       preserve prior good rows and healthy peers, with explicit diagnostics.
-- [ ] Concurrent cold requests and explicit refresh callers perform one
+- [x] Concurrent cold requests and explicit refresh callers perform one
       underlying read per equivalent key. Cancellation and the 10-second
       caller wall wait do not cancel/release the holder; a later caller joins
       it and eventual completion publishes at most once.
-- [ ] Measure real explicit-refresh wall behavior for fast success, partial
+- [x] Measure real explicit-refresh wall behavior for fast success, partial
       source failure and a blocked holder. Verify the 10-second wait boundary
       and reported pending/timed-out state independently of CPU cost and
       unchanged native execution timeout.
-- [ ] Provider/generation replacement and bounded shutdown fence old
+- [x] Provider/generation replacement and bounded shutdown fence old
       publication while retaining actual holder accounting.
-- [ ] Protocol/capability gating handles old-client/new-daemon and
+- [x] Protocol/capability gating handles old-client/new-daemon and
       new-client/old-daemon combinations. Unsupported refresh controls are not
       sent; metadata-free legacy responses remain explicitly unknown without
       breaking the prior supported request/response shape. An old client's
@@ -95,6 +95,10 @@ and #1919's catalog contract, not another catalog or store of record.
 - [ ] Exact-action detail/resume/lineage, optional-sibling fallback, ownership,
       namespace circuit and privacy regressions remain green on supported
       platforms; existing test containment and portfolio limits are preserved.
+
+Current passing cases and unresolved regression failures are recorded in
+[cache validation evidence](cache-validation.md). The eighth clause remains
+open; the focused run is not a green full-suite or adoption verdict.
 
 The measured goal is response latency, not subprocess timeout configuration
 or a mocked duration field. Real-source adoption remains the parent effort's

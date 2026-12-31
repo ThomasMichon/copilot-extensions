@@ -8,7 +8,7 @@ version = "0.1.0-dev11"
 description = "Inspect plugin inventory and activation and resolve identity-verified roots"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Thomas Michon" }
 ]
@@ -42,3 +42,9 @@ select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/plugin_activation/**/*.py" },
+]

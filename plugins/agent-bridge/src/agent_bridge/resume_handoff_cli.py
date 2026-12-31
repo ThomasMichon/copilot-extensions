@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from http.client import HTTPException
 from typing import Any
 
@@ -19,7 +20,7 @@ def _singleton_repo_for_target(
     client: Any,
     target: str,
     *,
-    match_agents,
+    match_agents: Callable[[str, list[dict[str, Any]]], list[str]],
 ) -> SingletonRepo | None:
     repo_name = repo_name_from_anchor_key(target)
     if repo_name:
@@ -51,7 +52,7 @@ def reject_singleton_create(
     *,
     client: Any,
     target: str,
-    match_agents,
+    match_agents: Callable[[str, list[dict[str, Any]]], list[str]],
 ) -> None:
     """Raise a declared create refusal for singleton-class repo targets."""
     repo = _singleton_repo_for_target(client, target, match_agents=match_agents)
@@ -61,7 +62,7 @@ def reject_singleton_create(
         f"[BLOCKED] '{target}' resolves to singleton repo '{repo.name}'.\n"
         "  `create` is the fresh-worktree gesture; singleton repos have one "
         "anchor checkout, not a second worktree to create.\n"
-        f"  Resume the current head:   agent-bridge resume {target}\n"
+        f"  Resume the current head:   agent-bridge resume {target} --legacy-selector\n"
         f"  Roll it forward in place: agent-bridge handoff {target}",
         file=sys.stderr,
     )
@@ -74,14 +75,16 @@ def run_resume(
     target: str,
     reclaim: bool,
     as_json: bool,
-    json_out,
-    match_agents,
-    startup_request_timeout,
+    json_out: Callable[[dict[str, Any]], None],
+    match_agents: Callable[[str, list[dict[str, Any]]], list[str]],
+    startup_request_timeout: Callable[..., float | None],
     strict: bool = False,
     cli: bool = False,
     worktree_only: bool = False,
     worktree_writer: dict[str, Any] | None = None,
     retained_recovery: dict[str, Any] | None = None,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> None:
     """Implementation of ``agent-bridge resume`` with singleton fallback.
 
@@ -178,6 +181,8 @@ def run_resume(
                 request_timeout=startup_request_timeout(resume=True),
                 **({"worktree_writer": worktree_writer} if worktree_writer is not None else {}),
                 **({"retained_recovery": retained_recovery} if retained_recovery is not None else {}),
+                **({"model": model} if model is not None else {}),
+                **({"effort": effort} if effort is not None else {}),
             )
             if worktree_writer is not None and (
                 result.get("session_id") != target
@@ -208,7 +213,7 @@ def run_resume(
                     print(f"[OK] Session {target} resumed ({status})")
             return
         except BridgeClientError as exc:
-            if exc.status != 404 or worktree_writer is not None:
+            if exc.status != 404 or worktree_writer is not None or model is not None or effort is not None:
                 _fail(f"Could not resume session {target}: {exc.detail}")
 
     attempts: list[tuple[str, str, str]] = [("Worktree", target, target)]
@@ -262,7 +267,7 @@ def run_handoff(
     target: str,
     reason: str | None,
     seed: bool,
-    match_agents,
+    match_agents: Callable[[str, list[dict[str, Any]]], list[str]],
 ) -> None:
     """Implementation of ``agent-bridge handoff`` with singleton fallback."""
 

@@ -11,11 +11,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 from packaging.version import Version
 
 
-def manifest_bytes(identity: dict, slot: Path, payload_hash: str) -> bytes:
+def manifest_bytes(identity: dict[str, Any], slot: Path, payload_hash: str) -> bytes:
     info = identity["build_info"]
     package_version = info["version"]
     if Version(package_version) != Version(identity["package_version"]):
@@ -92,16 +93,17 @@ def start_published_application() -> int:
 
 @contextmanager
 def application_publication() -> Iterator[None]:
-    """Complete application startup through the original command owner's lease."""
-    from . import _command_binding as binding, config
+    """Publish through the executing app's selected root or the original marketplace owner."""
+    from . import app_footprint
+    from . import _command_binding as binding
     from ._build_info import BUILD_INFO
     from .runtime_candidate import _native
 
     environment = Path(sys.prefix).resolve()
-    root = config.install_dir().resolve()
-    slot = root / "versions" / environment.parent.name
-    if environment.name != ".venv" or not _native(slot / ".venv").samefile(environment):
+    slot = environment.parent
+    if environment.name != ".venv" or slot.parent.name != "versions" or not environment.is_dir():
         raise RuntimeError("Application publication requires its installed version slot")
+    root = slot.parent.parent
     declaration = json.loads(_native(slot / "application.json").read_text(encoding="utf-8"))
     construction = declaration["construction"]
     content = manifest_bytes({
@@ -114,6 +116,30 @@ def application_publication() -> Iterator[None]:
         or BUILD_INFO["runtime_version"] != slot.name
     ):
         raise RuntimeError("Application deployment differs from its installed Source identity")
+    app = app_footprint.current()
+    if app is not None:
+        from .runtime_monitor_retirements import _runtime
+
+        if not app.root.samefile(root):
+            raise RuntimeError("Worktrees publication differs from its application footprint")
+        runtime = _runtime()
+
+        def verify_selection() -> None:
+            if runtime.current_version(root) != slot.name or not runtime.is_complete(
+                root, slot.name, expect_hash=construction["payload_hash"],
+            ):
+                raise RuntimeError("Worktrees application is not the selected complete slot")
+
+        with runtime._publication_lease(root):
+            verify_selection()
+            prior = read_manifest(root)
+        yield
+        with runtime._publication_lease(root):
+            verify_selection()
+            if read_manifest(root) != prior:
+                raise RuntimeError("Worktrees deployment changed during application startup")
+            publish(root, content)
+        return
     owner = Path(os.environ["COPILOT_PLUGIN_STAGED_FROM"])
     if not owner.is_absolute():
         raise ValueError("Application publication requires its absolute original command owner")

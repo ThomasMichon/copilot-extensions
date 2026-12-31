@@ -7,19 +7,28 @@ import errno
 from functools import lru_cache
 import os
 from pathlib import Path
+import secrets
+import shutil
+import sys
+import tempfile
+import time
+import weakref
 from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import ctypes
 
 
-def _apis():
+def _apis() -> tuple[Any, Any]:
+    if os.name != "nt":
+        raise NotImplementedError("Windows security APIs require Windows")
     import ctypes
     from ctypes import wintypes
 
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    ctypes_mod: Any = ctypes
+    advapi = ctypes_mod.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes_mod.WinDLL("kernel32", use_last_error=True)
     advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
     advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
     kernel.LocalFree.argtypes = [ctypes.c_void_p]
@@ -27,25 +36,31 @@ def _apis():
     return advapi, kernel
 
 
-def _sid_text(pointer) -> str:
+def _sid_text(pointer: Any) -> str:
+    if os.name != "nt":
+        raise NotImplementedError("Windows security APIs require Windows")
     import ctypes
     from ctypes import wintypes
 
+    ctypes_mod: Any = ctypes
     advapi, kernel = _apis()
     text = wintypes.LPWSTR()
     if not advapi.ConvertSidToStringSidW(pointer, ctypes.byref(text)):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise ctypes_mod.WinError(ctypes_mod.get_last_error())
     try:
-        return text.value
+        return text.value or ""
     finally:
         kernel.LocalFree(ctypes.cast(text, ctypes.c_void_p))
 
 
 @lru_cache(maxsize=4)
 def _current_sids(pid: int) -> tuple[str, ...]:
+    if os.name != "nt":
+        return ()
     import ctypes
     from ctypes import wintypes
 
+    ctypes_mod: Any = ctypes
     advapi, kernel = _apis()
     kernel.GetCurrentProcess.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -61,17 +76,17 @@ def _current_sids(pid: int) -> tuple[str, ...]:
     advapi.GetTokenInformation.restype = wintypes.BOOL
     token = wintypes.HANDLE()
     if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise ctypes_mod.WinError(ctypes_mod.get_last_error())
     try:
         result = []
         for kind in (1, 4):  # TokenUser and TokenOwner (including elevated owner).
             size = wintypes.DWORD()
             advapi.GetTokenInformation(token, kind, None, 0, ctypes.byref(size))
             if not size.value:
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise ctypes_mod.WinError(ctypes_mod.get_last_error())
             buffer = ctypes.create_string_buffer(size.value)
             if not advapi.GetTokenInformation(token, kind, buffer, size, ctypes.byref(size)):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise ctypes_mod.WinError(ctypes_mod.get_last_error())
             sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p)).contents.value
             result.append(_sid_text(sid))
         return tuple(result)
@@ -80,9 +95,12 @@ def _current_sids(pid: int) -> tuple[str, ...]:
 
 
 def _path_owner_sid(path: Path) -> str:
+    if os.name != "nt":
+        raise NotImplementedError("Windows security APIs require Windows")
     import ctypes
     from ctypes import wintypes
 
+    ctypes_mod: Any = ctypes
     advapi, kernel = _apis()
     advapi.GetNamedSecurityInfoW.argtypes = [
         wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
@@ -95,7 +113,7 @@ def _path_owner_sid(path: Path) -> str:
         str(path), 1, 1, ctypes.byref(owner), None, None, None, ctypes.byref(descriptor),
     )
     if error:
-        raise ctypes.WinError(error)
+        raise ctypes_mod.WinError(error)
     try:
         return _sid_text(owner)
     finally:
@@ -122,9 +140,12 @@ def _attributes_type() -> type[ctypes.Structure]:
 
 @contextlib.contextmanager
 def _creation_attributes(*, directory: bool) -> Iterator[ctypes.Structure]:
+    if os.name != "nt":
+        raise NotImplementedError("Windows security APIs require Windows")
     import ctypes
     from ctypes import wintypes
 
+    ctypes_mod: Any = ctypes
     advapi, kernel = _apis()
     advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
@@ -143,7 +164,7 @@ def _creation_attributes(*, directory: bool) -> Iterator[ctypes.Structure]:
     if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, 1, ctypes.byref(descriptor), None,
     ):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise ctypes_mod.WinError(ctypes_mod.get_last_error())
     try:
         attributes = _attributes_type()
         yield attributes(ctypes.sizeof(attributes), descriptor, 0)
@@ -159,25 +180,110 @@ def _creation_error(error: int, path: Path) -> OSError:
         return FileNotFoundError(errno.ENOENT, "private inventory parent is missing", str(path))
     if error == 5:
         return PermissionError(errno.EACCES, "private inventory creation was denied", str(path))
-    import ctypes
-    return ctypes.WinError(error)
-
-
-def mkdir_private(path: Path, *, exist_ok: bool = False) -> None:
     if os.name != "nt":
-        path.mkdir(mode=0o700, exist_ok=exist_ok)
+        return OSError(error, "private inventory creation failed", str(path))
+    import ctypes
+    ctypes_mod: Any = ctypes
+    return cast(OSError, ctypes_mod.WinError(error))
+
+
+def mkdir_private(path: Path, *, parents: bool = False, exist_ok: bool = False) -> None:
+    if os.name != "nt":
+        path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
         return
     import ctypes
     from ctypes import wintypes
 
+    ctypes_mod: Any = ctypes
+    if parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
     _, kernel = _apis()
     kernel.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
     kernel.CreateDirectoryW.restype = wintypes.BOOL
     with _creation_attributes(directory=True) as attributes:
         created = kernel.CreateDirectoryW(str(path), ctypes.byref(attributes))
-        error = 0 if created else ctypes.get_last_error()
+        error = 0 if created else ctypes_mod.get_last_error()
     if not created and not (error in (80, 183) and exist_ok and path.is_dir()):
         raise _creation_error(error, path)
+
+
+def mkdtemp_private(parent: Path, *, prefix: str = "", suffix: str = "") -> Path:
+    """Create a unique private directory pinning explicit TokenUser ACL on Windows."""
+    if os.name != "nt":
+        return Path(tempfile.mkdtemp(suffix=suffix, prefix=prefix, dir=str(parent)))
+    for _ in range(64):
+        candidate = parent / f"{prefix}{secrets.token_hex(8)}{suffix}"
+        try:
+            mkdir_private(candidate, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise FileExistsError(errno.EEXIST, "private temporary directory could not be allocated", str(parent))
+
+
+class PrivateTemporaryDirectory(tempfile.TemporaryDirectory[str]):
+    """TemporaryDirectory whose Windows root uses explicit TokenUser SDDL."""
+
+    def __init__(
+        self, suffix: str | None = None, prefix: str | None = None,
+        dir: str | os.PathLike[str] | None = None,
+        ignore_cleanup_errors: bool = False, *, delete: bool = True,
+    ) -> None:
+        if os.name != "nt":
+            if sys.version_info >= (3, 12):
+                super().__init__(
+                    suffix=suffix, prefix=prefix, dir=dir,
+                    ignore_cleanup_errors=ignore_cleanup_errors, delete=delete,
+                )
+            else:
+                super().__init__(
+                    suffix=suffix, prefix=prefix, dir=dir,
+                    ignore_cleanup_errors=ignore_cleanup_errors,
+                )
+            return
+        parent = Path(dir) if dir is not None else Path(tempfile.gettempdir())
+        self.name = str(mkdtemp_private(parent, prefix=prefix or "", suffix=suffix or ""))
+        self._ignore_cleanup_errors = ignore_cleanup_errors
+        self._delete = delete
+        cleanup_fn = getattr(self, "_cleanup")
+        if sys.version_info >= (3, 12):
+            self._finalizer = weakref.finalize(
+                self, cleanup_fn, self.name,
+                warn_message=f"Implicitly cleaning up {self!r}",
+                ignore_errors=self._ignore_cleanup_errors,
+                delete=self._delete,
+            )
+        else:
+            self._finalizer = weakref.finalize(
+                self, cleanup_fn, self.name,
+                warn_message=f"Implicitly cleaning up {self!r}",
+                ignore_errors=self._ignore_cleanup_errors,
+            )
+
+
+@contextlib.contextmanager
+def private_temp_dir(parent: Path, *, prefix: str = "") -> Iterator[Path]:
+    """Context manager yielding a private temporary directory with explicit TokenUser ACL."""
+    path = mkdtemp_private(parent, prefix=prefix)
+    try:
+        yield path
+    finally:
+        for attempt in range(5):
+            if not os.path.lexists(path):
+                break
+            try:
+                shutil.rmtree(path)
+                break
+            except FileNotFoundError:
+                break
+            except OSError as error:
+                if (
+                    os.name != "nt"
+                    or getattr(error, "winerror", None) not in (5, 32, 33)
+                    or attempt == 4
+                ):
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
 
 def open_private(path: Path, flags: int, mode: int = 0o600) -> int:
@@ -189,6 +295,8 @@ def open_private(path: Path, flags: int, mode: int = 0o600) -> int:
     from ctypes import wintypes
     import msvcrt
 
+    ctypes_mod: Any = ctypes
+    msvcrt_mod: Any = msvcrt
     _, kernel = _apis()
     kernel.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
@@ -215,10 +323,10 @@ def open_private(path: Path, flags: int, mode: int = 0o600) -> int:
                 str(path), access, 3, ctypes.byref(attributes), disposition, 0x00200080, None,
             )
             if handle is None or handle == invalid_handle:
-                raise _creation_error(ctypes.get_last_error(), path)
+                raise _creation_error(ctypes_mod.get_last_error(), path)
         # The HANDLE already carries access and noninheritance. Omitting text
         # flags keeps the CRT descriptor binary; append is its remaining policy.
-        descriptor = msvcrt.open_osfhandle(handle, flags & os.O_APPEND)
+        descriptor = cast(int, msvcrt_mod.open_osfhandle(handle, flags & os.O_APPEND))
         handle = None
         try:
             os.set_inheritable(descriptor, False)

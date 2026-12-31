@@ -7,15 +7,19 @@ import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
+from agent_procutil import no_window_kwargs
 
-from test_managed_session import SCRIPTS, environment, load, no_window_kwargs
+from test_managed_session import SCRIPTS, environment, load
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows regex and shared proof consumers")
 @pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-def test_native_shell_arguments_preserve_original_predicates_and_rollback(tmp_path, shell):
+def test_native_shell_arguments_preserve_original_predicates_and_rollback(
+    tmp_path: Path, shell: str,
+) -> None:
     executable = shutil.which(shell)
     if not executable:
         if os.environ.get("AGENT_WORKTREES_REQUIRE_NATIVE_MEMBERSHIP") == "1":
@@ -63,10 +67,13 @@ def test_native_shell_arguments_preserve_original_predicates_and_rollback(tmp_pa
          *(bool(pattern.search(command)) for pattern in originals[1:])]
         for command in commands
     ]
-    cases = []
+    cases: list[dict[str, object]] = []
 
-    def add(args, expected, *, key="toolArgs", declaration=None, prior=False, batch=None):
-        event = {"toolName": "powershell", key: args}
+    def add(
+        args: object, expected: bool, *, key: str = "toolArgs",
+        declaration: object = None, prior: bool = False, batch: object = None,
+    ) -> None:
+        event: dict[str, object] = {"toolName": "powershell", key: args}
         if key == "toolArgs":
             event["tool_input"] = {"command": "Set-Content ignored"}
         if batch is not None:
@@ -84,10 +91,12 @@ def test_native_shell_arguments_preserve_original_predicates_and_rollback(tmp_pa
         for carrier in ("toolArgs", "tool_input"):
             add(command, True, key=carrier)
             for index, key in enumerate(policy["nativeShellReadCommandKeys"]):
-                args = {earlier: None for earlier in policy["nativeShellReadCommandKeys"][:index]}
-                args[key] = command
-                args.update(description="Fixture read", path="efforts/private.md")
-                add(args, True, key=carrier)
+                keyed: dict[str, str | None] = {
+                    earlier: None for earlier in policy["nativeShellReadCommandKeys"][:index]
+                }
+                keyed[key] = command
+                keyed.update(description="Fixture read", path="efforts/private.md")
+                add(keyed, True, key=carrier)
     for command in commands:
         if command in relevance.SHELL_READ_HEADS:
             expected = True
@@ -99,20 +108,26 @@ def test_native_shell_arguments_preserve_original_predicates_and_rollback(tmp_pa
                 and not any(pattern.search(command) for pattern in originals[1:])
             )
         add({"command": command}, expected)
-    for args in (None, False, "", {}, {"command": " "}, '{"command":"cat ."}',
-                 '["cat ."]', "null", {"command": "cat \u0131"}, {"Command": "cat ."}):
-        add(args, False)
+    rejected: tuple[object, ...] = (
+        None, False, "", {}, {"command": " "}, '{"command":"cat ."}',
+        '["cat ."]', "null", {"command": "cat \u0131"}, {"Command": "cat ."},
+    )
+    for rejected_args in rejected:
+        add(rejected_args, False)
     add({"command": None, "cmd": "cat .", "input": "Set-Content ignored"}, True)
     add({"command": " ", "cmd": "cat ."}, False)
     add({"command": "Set-Content ignored", "cmd": "cat ."}, False)
-    safe = [{"name": "powershell", "args": {"cmd": "cat ."}},
+    safe: list[object] = [{"name": "powershell", "args": {"cmd": "cat ."}},
             {"name": "view", "args": {"command": "Set-Content ignored"}},
             {"name": "pwsh", "args": "ls ."}, {"name": "powershell", "args": "Get-Location"}]
     add({"command": "Set-Content ignored"}, True, batch=safe)
     for index in range(len(safe) + 1):
-        for member in ({"name": "powershell", "args": {"command": "cat git"}},
-                       {"name": "powershell", "args": '{"command":"cat ."}'},
-                       {"name": "unknown", "args": {"command": "cat ."}}, None):
+        members: tuple[object, ...] = (
+            {"name": "powershell", "args": {"command": "cat git"}},
+            {"name": "powershell", "args": '{"command":"cat ."}'},
+            {"name": "unknown", "args": {"command": "cat ."}}, None,
+        )
+        for member in members:
             batch = copy.deepcopy(safe)
             batch.insert(index, member)
             add({"command": "cat ."}, False, batch=batch)
@@ -120,7 +135,7 @@ def test_native_shell_arguments_preserve_original_predicates_and_rollback(tmp_pa
     add("cat .", False, batch=[safe[0]] * 129)
     add("cat .", False, batch=[])
     add("cat .", False, batch={"name": "powershell", "args": "cat ."})
-    invalid = [None, False, [], {}, {"version": 2, **{k: v for k, v in facts.items() if k != "version"}},
+    invalid: list[object] = [None, False, [], {}, {"version": 2, **{k: v for k, v in facts.items() if k != "version"}},
                {**facts, "read": ""}, {**facts, "read": "("}, {**facts, "reject": []},
                {**facts, "reject": [*facts["reject"][:4], False]},
                {**facts, "reject": [*facts["reject"][:4], "("]}]
@@ -151,6 +166,9 @@ def test_native_shell_arguments_preserve_original_predicates_and_rollback(tmp_pa
         "                if (-not $heads.Contains($command)) { return $false }\n"
         "            }\n"
     ) + source[end:]
+    bounded_read = '(Read-PreToolText $path 131072 $true).Replace('
+    assert prior.count(bounded_read) == 1
+    prior = prior.replace(bounded_read, '[IO.File]::ReadAllText($path, $utf8).Replace(', 1)
     previous_function = prior[prior.index("function Test-NativePreToolSources("):
                               prior.index("function Get-NativePreToolBatch(")]
     assert hashlib.sha256(previous_function.encode()).hexdigest() == (

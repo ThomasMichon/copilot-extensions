@@ -1180,6 +1180,17 @@ def test_query_frontdoors_refuse_point_domains_without_empty_success(
         payload = http.get("/search", params=params).json()
         assert payload["available"] is False
         assert payload["hits"] == [] and "SourceLayoutError" in payload["error"]
+        for path, term in (("/search", {"query": "searchable"}),
+                           ("/similar", {"chunk_id": "missing"})):
+            response = http.post(path, json={
+                "query_contract_version": 1, **term, "source": query_source,
+                "file_path_glob": "*.md", "include_metadata": True,
+            })
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["query_contract_version"] == 1
+            assert payload["available"] is False
+            assert payload["hits"] == [] and "SourceLayoutError" in payload["error"]
     for path, params in (("/similar", {"id": "missing"}), ("/clusters", {})):
         payload = http.get(path, params=params).json()
         assert payload["available"] is False and "SourceLayoutError" in payload["error"]

@@ -1,0 +1,93 @@
+# Podman/Buildah OCI Containerfile for agent-chat-service.
+# Build from repository root:
+#   podman build --format oci -f services/chat/Containerfile \
+#       --build-arg PYTHON_BASE=<immutable-image@sha256:...> .
+
+ARG PYTHON_BASE
+ARG UV_BASE=ghcr.io/astral-sh/uv:0.11.7
+FROM ${UV_BASE} AS uv
+
+FROM ${PYTHON_BASE} AS builder
+ARG PYTHON_BASE
+ARG PYTHON_INDEX_URL=https://pypi.org/simple/
+ARG UV_EXCLUDE_NEWER="7 days"
+ENV PIP_INDEX_URL=${PYTHON_INDEX_URL} \
+    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL} \
+    UV_EXCLUDE_NEWER=${UV_EXCLUDE_NEWER}
+
+RUN python -I -c "import os,re; v=os.environ['PYTHON_BASE']; assert re.fullmatch(r'[^@]+@sha256:[0-9a-f]{64}', v) and not v.endswith(':' + '0'*64)"
+COPY --from=uv /uv /usr/local/bin/uv
+RUN ! command -v cc && ! command -v gcc
+
+WORKDIR /src
+COPY libs/versioned-runtime libs/versioned-runtime
+COPY libs/installer-engine libs/installer-engine
+COPY libs/agent-procutil libs/agent-procutil
+COPY libs/single-instance-lease libs/single-instance-lease
+COPY libs/endpoint-rendezvous libs/endpoint-rendezvous
+COPY services/chat services/chat
+
+RUN set -eu; \
+    CUTOFF="$(python -I -c "import sys; sys.path.insert(0, '/src/libs/installer-engine'); from installer_dependency_policy import prepare_uv_install; a = prepare_uv_install('/usr/local/bin/uv', ['--no-cache', 'pip']); print(a[a.index('--exclude-newer') + 1])")"; \
+    mkdir -p /wheels; \
+    for pkg in /src/libs/agent-procutil /src/libs/single-instance-lease /src/libs/endpoint-rendezvous /src/services/chat; do \
+        uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels "${pkg}"; \
+    done; \
+    printf '%s\n' \
+        'agent-procutil @ file:///src/libs/agent-procutil' \
+        'agent-single-instance-lease @ file:///src/libs/single-instance-lease' \
+        'agent-endpoint-rendezvous @ file:///src/libs/endpoint-rendezvous' \
+        > /tmp/overrides.txt; \
+    printf '%s\n' '/src/services/chat[service]' \
+        | uv pip compile --no-cache --exclude-newer "${CUTOFF}" --generate-hashes --no-header --no-annotate \
+            --override /tmp/overrides.txt \
+            --no-emit-package agent-procutil \
+            --no-emit-package agent-single-instance-lease \
+            --no-emit-package agent-endpoint-rendezvous \
+            --no-emit-package agent-chat-service \
+            - -o /wheels/requirements.lock; \
+    if grep -qE '^[^#[:space:]]' /wheels/requirements.lock; then \
+        python -I -m pip download --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+            --dest /wheels -r /wheels/requirements.lock; \
+    fi; \
+    uv venv /opt/venv; \
+    for wheel in /wheels/agent_chat_service-*.whl; do \
+        uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
+            --no-cache --python /opt/venv/bin/python "${wheel}[service]"; \
+    done; \
+    rm -f /tmp/overrides.txt /wheels/requirements.lock
+
+FROM ${PYTHON_BASE}
+ARG SOURCE_COMMIT=unknown
+
+LABEL org.opencontainers.image.title="agent-chat-service" \
+      org.opencontainers.image.revision="${SOURCE_COMMIT}" \
+      dev.copilot-extensions.service.id="agent-chat-service" \
+      dev.copilot-extensions.service.contract="copilot-extensions.service-contract/v1"
+
+COPY --from=builder /opt/venv /opt/venv
+
+RUN set -eu; \
+    groupadd --gid 65532 chat-service; \
+    useradd --uid 65532 --gid 65532 --home-dir /state \
+        --no-create-home --shell /usr/sbin/nologin chat-service; \
+    mkdir -p /config; \
+    install -d -m 700 -o 65532 -g 65532 /state
+
+ENV PATH="/opt/venv/bin:${PATH}" \
+    HOME=/state \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    COPILOT_EXTENSIONS_DAEMON_REGISTRY=/state/chat-instances
+
+USER 65532:65532
+WORKDIR /state
+VOLUME ["/state"]
+EXPOSE 8791
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["python", "-I", "-B", "-m", "agent_chat_service.hosting", "--config", "/config/chat.json", "--run-dir", "/state/chat-run", "--health"]
+
+ENTRYPOINT ["python", "-I", "-B", "-m", "agent_chat_service.hosting"]
+CMD ["--config", "/config/chat.json", "--run-dir", "/state/chat-run", "--require-existing-storage"]

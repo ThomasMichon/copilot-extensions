@@ -15,6 +15,7 @@ from .acquisition_contract import (
     AcquisitionRefused, AcquisitionRequest, InstalledWorktreeWriter, WorktreeWriterRequirement,
 )
 from .acquisition_journal import _digest
+from .session_state import publish
 
 if TYPE_CHECKING:
     from .creation_worktree_writer import CreationWriterScope
@@ -411,8 +412,7 @@ async def registration_pending(manager: Any, session: Any) -> None:
             with contextlib.suppress(Exception):
                 await session.client.shutdown()
     finally:
-        session.client = None
-        session.status = SessionStatus.STOPPED
+        publish(session, client=None, status=SessionStatus.STOPPED)
         manager._db.update_session_status(
             session.session_id, SessionStatus.STOPPED.value, time.time(),
         )

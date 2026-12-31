@@ -81,6 +81,24 @@ not a fallback into another generation's service code. Reinstalling an older
 release regenerates its matching stable launcher; merely moving the runtime
 marker backwards does not recreate an older launch contract.
 
+The slot-local coordinator and supervisor first use their packaged native UV
+provider to select the already-addressed completed application environment.
+The existing packaged-assets/materialization owner supplies that provider and
+its native capture script/executable inside the same application wheel; no mutable
+payload or root-wide helper is borrowed. Selection is acquisition-free, ignores
+foreign UV/Python selection hints and requires the exact addressed interpreter.
+Missing UV/support or failed selection refuses before cache/policy readers or
+service execution. The query's original caller owns a kill-on-close Job through
+the packaged pre-interpreter capture host, with cleanup reserved inside the
+ten-second admission deadline; timeout or caller death retires query descendants
+without relying on the service's enclosing Job. No Python helper executes before
+this selection. The existing cache policy, service/profile configuration,
+logging, direct coordinator worker and supervisor-lane admission then retain
+their original owners. `-DescribeLaunch` also performs this admission because
+its descriptor can feed durable startup; it is not an alternate unqualified
+worker path. `-ResolveOnly` still stops at the stable runtime lookup without
+requiring UV or loading slot-local service code.
+
 Changed launchers use the bounded atomic publisher. Readers permitting
 replacement retain the complete old script. On a Windows sharing conflict,
 the incoming installer may retire an exact outgoing generated PowerShell
@@ -131,10 +149,10 @@ it does not require migrating those profiles into a master.
 For installer-owned profiles only, the existing classic lane publishes an
 optional `lane_readiness` extension through `supervisor_status_io`: profile and
 settings identities, profile-content generation, runtime version, native
-PID/birth/custody and a finite completed cycle. The per-profile lease prevents
-duplicate new-style lanes. Native admission, process liveness, cycle start or
-failure cannot establish readiness; stale versions/settings and unconfirmed
-custody are not ready.
+PID/birth/custody, current cycle state and a finite completed cycle. The
+per-profile lease prevents duplicate new-style lanes. Native admission,
+process liveness, cycle start or failure cannot establish readiness;
+stale versions/settings and unconfirmed custody are not ready.
 The profile marker is consumed before worker spawning, not inherited by workers.
 
 The optional `completed_cycle` record retains a successful cycle's finite
@@ -142,7 +160,13 @@ timestamps, cycle ID, runtime version and native generation while the next
 cycle publishes its current progress. A new generation or settings identity
 cannot inherit that proof. Readers retain compatibility with older completed
 status records; an invalid new record cannot fall back to older fields.
-This is startup completion evidence, not a fresh health/progress claim.
+Pending first-cycle evidence is accepted only when the current runtime marks
+the cycle as running, explicitly records `updated_at: null`, and has no failed
+first-cycle attempt. A failed poll writes a failure transition. The supervisor
+may become ready after a later cycle completes, but a failed first attempt is
+never reported as pending. Older writers without these fields cannot supply
+pending evidence. This is startup completion evidence, not a fresh
+health/progress claim.
 Installer preflight reuses the supervisor's canonical parser without loading
 unrelated queue commands. Source startup observes configured and primary-native
 intent together, then keeps its separate admission-time policy check.
@@ -150,9 +174,41 @@ Capability detection and Source startup share one selected interpreter, retainin
 the existing unsupported-probe fallback without treating startup-action failures
 as permission to start a classic lane.
 
+On Windows, the active coordinator in the selected installation declares that
+installation's current cutover owner: the caller must match its native token
+user and elevation and be able to query, synchronize with, and control the
+recorded process identity. Source startup checks before scheduled-launcher
+changes and again under the coordinator start lock. A reachable HTTP endpoint
+does not prove process authority. A token-context refusal leaves the active
+route and coordinator untouched; use the existing owner path for that
+installation instead of switching tokens. A replacement must pass the same
+native checks before it can become the active coordinator. The existing
+birth-identity, trampoline and graceful retirement checks still apply.
+The checks are confined to explicit Windows startup and replacement. They use
+short-lived local kernel handles, without spawning helpers, polling a token, or
+adding work to task submission and coordinator request handling. A denied
+control handle adds at most one query-only observation, which can disprove a
+stale identity but cannot authorize control of a live matching one.
+
+Client discovery is separate from process control. If Windows denies a process
+query for the selected listener, clients can still use the route when native
+listener and kernel birth evidence match, the coordinator's own health response
+confirms the selected active slot through the configured client authentication
+path, and a final read confirms the route did not change. The normal same-token
+client path does not add a health round trip. This additional read-only path does
+not admit startup, cutover, or retirement.
+
 A classic lane observes selected-version/profile supersession at a cycle
-boundary and leaves its loop without stopping its workers. The incoming ensure
-waits for its own completed cycle. There is no migration to a master daemon.
+boundary and leaves its loop without stopping its workers. An ordinary ensure
+waits for its own completed cycle. The installer and Source startup wait up to
+60 seconds. If either observes a live native owner with a valid, incomplete
+first-cycle record when that wait ends, it continues with a warning. The
+warning does not mean the lane is ready; malformed completion evidence still
+fails readiness. The internal installer-only `__source-start` path may report
+the same pending outcome for a validated live Source supervisor; ordinary
+readiness calls remain strict. A failed first cycle is reported as an
+unconfirmed readiness failure, not as pending. There is no migration to a
+master daemon.
 Existing `serve` mode retains its own role and singleton contract.
 Generated scheduled activation uses that same profile-bound ensure and lease,
 not an unmarked classic loop. Admission output has a separate log so the

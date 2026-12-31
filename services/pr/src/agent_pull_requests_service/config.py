@@ -200,7 +200,7 @@ class HostConfig:
     bindings: tuple[WatchScopeBinding, ...]
     observations: tuple[NativeObservationBinding, ...]
     gateway_ca: Path | None = None
-    interval: int = 5
+    interval: int = 30
     operation_seconds: int = 60
     drain_timeout: int = 60
     workspaces: WorkspaceConfig | None = None
@@ -501,7 +501,7 @@ def load_config(path: Path) -> HostConfig:
         access_token_file=_path(value["access_token_file"]),
         bindings=tuple(bindings), observations=tuple(observations),
         gateway_ca=_path(value["gateway_ca"]) if "gateway_ca" in value else None,
-        interval=_seconds(value.get("interval", 5)),
+        interval=_seconds(value.get("interval", 30)),
         operation_seconds=seconds,
         drain_timeout=_seconds(value.get("drain_timeout", 60)),
         workspaces=_workspaces(value["workspaces"], bindings, observations, seconds)

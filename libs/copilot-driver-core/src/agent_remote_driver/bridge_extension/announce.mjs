@@ -7,9 +7,17 @@
 
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 export const ANNOUNCED_MARKER = "agent-bridge-announced";
+
+export function defaultStateRoot(env = process.env) {
+  const override = typeof env.COPILOT_HOME === "string" ? env.COPILOT_HOME.trim() : "";
+  if (override && isAbsolute(override)) {
+    return join(override, "session-state");
+  }
+  return join(homedir(), ".copilot", "session-state");
+}
 
 /**
  * True the first time it is asked for a session, false afterwards. With no
@@ -18,7 +26,7 @@ export const ANNOUNCED_MARKER = "agent-bridge-announced";
  */
 export function firstLoadThisSession(
   sessionId,
-  { stateRoot = join(homedir(), ".copilot", "session-state"), now = () => new Date() } = {},
+  { stateRoot = defaultStateRoot(), now = () => new Date() } = {},
 ) {
   if (!sessionId) return true;
   try {

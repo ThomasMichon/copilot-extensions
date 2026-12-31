@@ -40,6 +40,10 @@ class LiveMessageEnqueue:
 
 
 def _requires_retained_admission(request: LiveMessageEnqueue) -> bool:
+    from .live_questions import QUESTION_CONTROL
+
+    if request.kind == QUESTION_CONTROL and request.exact_session:
+        return False
     return request.delivery == "interrupt" or (
         request.kind != "control:plugin-readiness"
         and request.kind.casefold().startswith(("control:", "startup:"))
@@ -94,7 +98,7 @@ def _duplicate(
         "WHERE alias_session_id = live_messages.session_id), live_messages.session_id)"
     )
     existing = db.execute_read(
-        "SELECT id, session_id, sender, body, reply_to, kind, delivery, exact_session, runtime_custody_json, handoff_json, message_contract_json, disposition_json, "
+        "SELECT id, session_id, sender, body, reply_to, kind, delivery, exact_session, runtime_custody_json, handoff_json, message_contract_json, disposition_json, producer_target_json, "
         f"{msg_canon} = {_CANON} AS same_target, "
         f"(? IS NULL OR {_CANON} = {_CANON}) AS same_expected "
         "FROM live_messages WHERE idempotency_key = ?",
@@ -123,6 +127,13 @@ def _duplicate(
     same_expected = (
         request.expected_session_id is None or request.expected_session_id == row["session_id"]
     ) if retained or request.exact_session else bool(row["same_expected"])
+    if row["producer_target_json"] is not None:
+        from .durable_inbox import original_target
+
+        same_target = row["producer_target_json"] == original_target(
+            request, retained_only=json.loads(row["producer_target_json"]).get("retained_only") is True,
+        )
+        same_expected = same_target
     if (
         same_target and same_expected
         and row["sender"] == request.sender and row["body"] == request.body
@@ -151,11 +162,19 @@ def _enrolled_admission(
     if rows and rows[0]["installation"] == "compatible-inbox-v1":
         if rows[0]["session_id"] != request.session_id:
             raise RuntimeCustodyError("Native SDK inbox requires the exact native session id")
+        control = request.kind.casefold().startswith("control:")
+        supported_control = request.kind in (
+            "control:replay-history", "control:set-mode", "control:set-mode-ready",
+        )
         if (
-            request.delivery not in ("steer", "queue") or request.kind.casefold().startswith("control:")
+            request.delivery not in ("steer", "queue", "interrupt") or (control and not supported_control)
             or (request.kind.casefold().startswith("startup:") and not _ready_startup(conn, request))
         ):
             raise RuntimeCustodyError("Native SDK inbox control, startup or interrupt is unsupported")
+        if _requires_retained_admission(request) and not _ready_startup(conn, request):
+            from .compatible_inbox import require_control_admission
+
+            require_control_admission(db, conn, None)
         return None
     if not rows:
         target = conn.execute(
@@ -221,10 +240,20 @@ def enqueue_fresh(
             replay = _duplicate(db, request, None, original_association=True)
             if replay is not None:
                 return replay
+            if not request.kind.casefold().startswith(("control:", "startup:")):
+                from .durable_inbox import enqueue
+
+                return enqueue(conn, request)
             selected = _enrolled_admission(db, conn, request, admission, inbox_refusal)
+            native_control = selected is None and _requires_retained_admission(request) and bool(conn.execute(
+                "SELECT 1 FROM bridge_inbox_consumers WHERE session_id=? "
+                "AND installation='compatible-inbox-v1' AND current=1",
+                (request.session_id,),
+            ).fetchone())
             result = _insert(
                 db, request, selected, conn.execute,
                 verified_startup=_ready_startup(conn, request),
+                verified_native_control=native_control,
             )
             if result[0] is not None:
                 from .compatible_inbox import retain_message
@@ -240,7 +269,7 @@ def enqueue_fresh(
 def _insert(
     db: Database, request: LiveMessageEnqueue, admission: RuntimeAdmission | None,
     execute: Callable[[str, tuple[object, ...]], sqlite3.Cursor],
-    *, verified_startup: bool = False,
+    *, verified_startup: bool = False, verified_native_control: bool = False,
 ) -> tuple[int | None, str | None]:
     association = admission_document(admission)
     from .message_contracts import producer_contract
@@ -283,7 +312,7 @@ def _insert(
             request.expected_session_id, request.expected_session_id, request.expected_session_id,
             request.exact_session, request.session_id, request.expected_session_id,
             request.require_idle,
-            _requires_retained_admission(request) and not verified_startup,
+            _requires_retained_admission(request) and not (verified_startup or verified_native_control),
             association, request.session_id, request.session_id, request.session_id,
         ),
     )
@@ -292,7 +321,7 @@ def _insert(
     replay = _duplicate(db, request, association)
     if replay is not None:
         return replay
-    if association is None and _requires_retained_admission(request) and db.execute_read(
+    if association is None and not verified_native_control and _requires_retained_admission(request) and db.execute_read(
         f"SELECT 1 FROM bridge_inbox_consumers WHERE session_id=? OR session_id={_CANON} LIMIT 1",
         (request.session_id, request.session_id, request.session_id),
     ):

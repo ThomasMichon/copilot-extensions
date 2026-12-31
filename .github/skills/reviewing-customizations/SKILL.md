@@ -1,8 +1,8 @@
 ---
 name: reviewing-customizations
 description: >
-  Access the checkout's canonical customization-review procedure and instruction
-  projection tools when reviewing this repository without installed plugins.
+  Access the checkout's customization review and scanner when reviewing
+  this repository without installed plugins.
   Trigger phrases include:
   - 'repository customization review'
 ---

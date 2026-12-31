@@ -2,19 +2,43 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 import contextlib
 import inspect
 import os
 import threading
 from functools import wraps
 from pathlib import Path
+from typing import Any, ParamSpec, TypeVar
 
+from dropin_registry import ScanAuthority
 import yaml
 
-from . import config as cfg, pr_publication_state, pr_publish, publication_deadline, tracking
+from . import config as cfg, config_acquisition, pr_publication_state, pr_publish, publication_deadline, tracking
 from . import record_machine_identity
+from .acquisition_report import SourceObservation
+from .providers.pr_source import canonical_destination
 
 _held = threading.local()
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_REAL_LOAD_PROJECT_CONFIG = cfg.load_project_config
+_REAL_LOAD_CONFIG = cfg.load_config
+_POLICY_FAILED_STAGES = frozenset({
+    "config-yaml", "config-dropins", "config-dropin-entry",
+    "inrepo-file", "inrepo-yaml", "committed-decoding", "related-file",
+})
+_POLICY_FAILED_REASONS = frozenset({
+    "unreadable-source", "invalid-yaml", "invalid-shape", "invalid-entry",
+    "invalid-composition", "invalid-registry-source", "registry-helper-unavailable",
+    "migration-failed", "control-plane-related-pr-failed",
+    "source-selection-failed", "committed-source-unavailable", "source-disappeared",
+})
+_PROVENANCE_ONLY = frozenset({
+    "owner-coverage-unavailable", "presence-provenance-unavailable",
+    "cached-config-unattributed", "membership-unobserved",
+    "activation-unobserved", "activation-scope-incomplete", "migration-unavailable",
+})
 
 
 class PublicationAuthorityBusy(TimeoutError):
@@ -42,10 +66,10 @@ class PublicationAuthorityBusy(TimeoutError):
         }
 
 
-def publication(function):
+def publication(function: Callable[_P, _R]) -> Callable[_P, _R]:
     signature = inspect.signature(function)
     @wraps(function)
-    def guarded(*args, **kwargs):
+    def guarded(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         arguments = signature.bind(*args, **kwargs).arguments
         config = arguments["config"]
         prcfg = arguments.get("prcfg", config.default_repo.pr)
@@ -54,9 +78,9 @@ def publication(function):
     return guarded
 
 
-def registry_transaction(function):
+def registry_transaction(function: Callable[_P, _R]) -> Callable[_P, _R]:
     @wraps(function)
-    def guarded(*args, **kwargs):
+    def guarded(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         with guard():
             return function(*args, **kwargs)
     return guarded
@@ -65,12 +89,15 @@ def registry_transaction(function):
 class PublicationLock:
     """Acquire finalization before authority and release in reverse order."""
 
-    def __init__(self, finalization, record, pr, *, timeout):
+    def __init__(
+        self, finalization: Any, record: tracking.WorktreeRecord,
+        pr: tracking.PRRecord | None, *, timeout: float,
+    ) -> None:
         self.finalization = finalization
         self.record = record
         self.pr = pr
         self.timeout = timeout
-        self.authority = None
+        self.authority: contextlib.AbstractContextManager[None] | None = None
 
     def acquire(self) -> None:
         self.finalization.acquire()
@@ -93,12 +120,12 @@ class PublicationLock:
 
 
 @contextlib.contextmanager
-def guard(*, timeout: float | None = None):
+def guard(*, timeout: float | None = None) -> Iterator[None]:
     """Exclude PR association writers across all projects in this installation."""
     path = cfg.install_dir() / "pr-rewrite-authority.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     key = os.path.normcase(str(path.resolve()))
-    paths = getattr(_held, "paths", None)
+    paths: set[str] | None = getattr(_held, "paths", None)
     if paths is None:
         paths = _held.paths = set()
     if key in paths:
@@ -119,7 +146,7 @@ def guard(*, timeout: float | None = None):
             pr_publish._unlock_publish_file(fh)
 
 
-def _projection(record: tracking.WorktreeRecord | None) -> tuple:
+def _projection(record: tracking.WorktreeRecord | None) -> tuple[Any, ...]:
     if record is None or not record.prs:
         return ()
     return (record.repo, record.worktree_id, record.worktree_path, record.branch, tuple(
@@ -155,21 +182,22 @@ class _StrictLoader(yaml.SafeLoader):
     pass
 
 
-def _mapping(loader, node):
+def _mapping(loader: _StrictLoader, node: yaml.MappingNode) -> dict[Any, Any]:
     loader.flatten_mapping(node)
-    result = {}
+    construct: Callable[[yaml.Node], Any] = getattr(loader, "construct_object")
+    result: dict[Any, Any] = {}
     for key_node, value_node in node.value:
-        key = loader.construct_object(key_node)
+        key = construct(key_node)
         if key in result:
             raise ValueError("Duplicate key in PR authority state.")
-        result[key] = loader.construct_object(value_node)
+        result[key] = construct(value_node)
     return result
 
 
 _StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
 
 
-def _read(path: Path, *, context: str = "PR authority state") -> dict:
+def _read(path: Path, *, context: str = "PR authority state") -> dict[str, Any]:
     try:
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=_StrictLoader)
     except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
@@ -211,7 +239,7 @@ def _ledgers(project: str) -> dict[Path, str]:
     return {cfg.tracking_dir(name).resolve(): name for name in names}
 
 
-def _live_prs(data: dict, path: Path) -> list[dict]:
+def _live_prs(data: dict[str, Any], path: Path) -> list[dict[str, Any]]:
     if not isinstance(data.get("worktree_id"), str) or not data["worktree_id"]:
         raise ValueError(f"Missing worktree identity in PR authority state: {path}")
     if "pr" in data and data["pr"] is not None and not isinstance(data["pr"], dict):
@@ -219,9 +247,9 @@ def _live_prs(data: dict, path: Path) -> list[dict]:
     prs = data.get("prs", [data["pr"]] if data.get("pr") else [])
     if not isinstance(prs, list) or any(not isinstance(p, dict) for p in prs):
         raise ValueError(f"Malformed tracked PR list: {path}")
-    live = []
+    live: list[dict[str, Any]] = []
     for pr in prs:
-        for field in ("state", "branch", "repo", "remote", "head_identity", "rewrite_identity"):
+        for field in ("state", "branch", "repo", "head_repo", "remote", "head_identity", "rewrite_identity"):
             if field in pr and not isinstance(pr[field], str):
                 raise ValueError(f"Malformed tracked PR {field}: {path}")
         state = pr.get("state", "")
@@ -230,6 +258,73 @@ def _live_prs(data: dict, path: Path) -> list[dict]:
         if state not in ("merged", "closed", "completed", "abandoned"):
             live.append(pr)
     return live
+
+
+def _repo_config(config: cfg.Config) -> cfg.RepoConfig | None:
+    return config.repos.get(config.repo_name) or (
+        next(iter(config.repos.values())) if len(config.repos) == 1 else None
+    )
+
+
+def _incomplete_policy_acquisition(observations: list[SourceObservation]) -> bool:
+    """Fail closed on dropped/malformed policy sources; tolerate provenance-only gaps."""
+    for observation in observations:
+        indeterminate = observation.authority is ScanAuthority.INDETERMINATE
+        if indeterminate and observation.stage in _POLICY_FAILED_STAGES:
+            return True
+        if any(finding.reason in _POLICY_FAILED_REASONS for finding in observation.findings):
+            return True
+        reasons = {
+            finding.reason
+            for finding in observation.findings
+            if indeterminate or finding.status == "indeterminate"
+        }
+        if (indeterminate and not reasons) or reasons - _PROVENANCE_ONLY:
+            return True
+    return False
+
+
+def _load_peer_repo_config(
+    project: str, caller_config: cfg.Config, cache: dict[str, cfg.RepoConfig | None],
+    *, strict: bool = False,
+) -> cfg.RepoConfig | None:
+    if project == caller_config.repo_name:
+        return _repo_config(caller_config)
+    if project in cache:
+        cached = cache[project]
+        if strict and cached is None:
+            raise ValueError(f"Cannot load layered configuration for peer project '{project}'.")
+        return cached
+    local_config = cfg.project_dir(project) / "config.yaml"
+    if _exists(local_config):
+        _read(local_config, context="project configuration")
+    try:
+        with config_acquisition.capture_config_observations() as observations:
+            if strict and cfg.load_project_config is _REAL_LOAD_PROJECT_CONFIG:
+                previous = cfg.active_project()
+                cfg.set_active_project(project)
+                try:
+                    loaded = cfg.load_config(
+                        local_config,
+                        project=project,
+                        include_control_plane_related_pr=True,
+                        strict_inrepo_config=True,
+                    )
+                finally:
+                    cfg.set_active_project(previous)
+            else:
+                loaded = cfg.load_project_config(project)
+        if strict and _incomplete_policy_acquisition(observations):
+            raise ValueError(f"Incomplete layered configuration for peer project '{project}'.")
+        repo_cfg = _repo_config(loaded)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"Cannot load layered configuration for peer project '{project}'.") from exc
+        repo_cfg = None
+    if strict and repo_cfg is None:
+        raise ValueError(f"Cannot resolve repository configuration for peer project '{project}'.")
+    cache[project] = repo_cfg
+    return repo_cfg
 
 
 def assert_exclusive(
@@ -242,6 +337,19 @@ def assert_exclusive(
     identity_expected = destination_identity or identity or pr.rewrite_identity or pr.head_identity
     if recovery and not identity_expected:
         raise ValueError("Recovery requires an observed, exact publication destination.")
+    caller_repo = _repo_config(config)
+    caller_provider = pr.provider or (caller_repo.pr.provider if caller_repo is not None else "")
+    caller_api_base = caller_repo.pr.api_base if caller_repo is not None else ""
+    caller_policy = caller_repo.pr.publication_checks if caller_repo is not None else None
+    caller_canonical = (
+        canonical_destination(
+            identity_expected, caller_provider, api_base=caller_api_base,
+            repo_slug=pr.head_repo or pr.repo,
+            gitea_ssh_url=caller_policy.ssh_url if caller_policy is not None else "",
+        )
+        if identity_expected and caller_provider else identity_expected
+    )
+    peer_configs: dict[str, cfg.RepoConfig | None] = {}
     try:
         ledgers = _ledgers(config.repo_name)
     except ValueError as exc:
@@ -312,6 +420,44 @@ def assert_exclusive(
                         raise ValueError("Another tracking record has an unreadable PR destination; rewrite refused.")
                     waived.append(f"Historical PR destination unreadable: {path}")
                     continue
-                if candidate_identity == identity_expected:
+                same_dest = candidate_identity == identity_expected
+                if not same_dest and caller_canonical:
+                    candidate_provider = str(candidate.get("provider") or "")
+                    need_strict_peer = caller_provider == "gitea" or candidate_provider == "gitea"
+                    try:
+                        peer_repo = _load_peer_repo_config(
+                            ledgers[ledger], config, peer_configs, strict=need_strict_peer,
+                        )
+                    except ValueError as exc:
+                        if not recovery:
+                            raise ValueError("Cannot resolve another project's PR destination; rewrite refused.") from exc
+                        waived.append(f"Historical project destination unavailable: {path}")
+                        peer_repo = None
+                    peer_provider = (
+                        candidate_provider
+                        or (peer_repo.pr.provider if peer_repo is not None else "")
+                        or caller_provider
+                    )
+                    peer_api_base = (
+                        peer_repo.pr.api_base if peer_repo is not None else (
+                            caller_api_base if peer_provider == caller_provider else ""
+                        )
+                    )
+                    peer_policy = peer_repo.pr.publication_checks if peer_repo is not None else None
+                    peer_ssh_url = peer_policy.ssh_url if peer_policy is not None else ""
+                    peer_repo_slug = str(candidate.get("head_repo") or candidate.get("repo") or "")
+                    candidate_canonical = (
+                        canonical_destination(
+                            candidate_identity, peer_provider, api_base=peer_api_base,
+                            repo_slug=peer_repo_slug, gitea_ssh_url=peer_ssh_url,
+                        )
+                        if peer_provider else candidate_identity
+                    )
+                    same_dest = (
+                        bool(candidate_canonical)
+                        and peer_provider == caller_provider
+                        and candidate_canonical == caller_canonical
+                    )
+                if same_dest:
                     raise ValueError("Another worktree tracks this PR head; shared history cannot be rewritten.")
     return tuple(sorted(set(waived)))

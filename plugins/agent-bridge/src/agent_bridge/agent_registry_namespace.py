@@ -3,24 +3,56 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import inspect
 import json
 import logging
+import os
 import shutil
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
+from typing import Any, Literal, overload
 
 from agent_procutil import no_window_flags
 from agent_procutil.metrics import CpuObservation
 
 from .agent_registry_common import NamespaceAgentInfo
+from .namespace_launch_plan import NamespaceLaunchPlanner, ObservedRun
 from .transport import PluginRef, SpawnTarget
 from .reader_admission import ReaderAdmission
+from .reader_command import OwnedReaderCommand
 from .reader_observation import ReaderCpuObservation
+from .ssh_command_guard import refuse_unless_codespace
 
 log = logging.getLogger("agent-bridge")
+
+# Opt-in diagnostics: each CPU sample walks the host's whole process table.
+READER_CPU_OBSERVATION_ENV = "AGENT_BRIDGE_READER_CPU_OBSERVATION"
+
+
+async def _owned_reader_run(
+    cmd: list[str],
+    *,
+    timeout: float,
+    env: Mapping[str, str] | None = None,
+    cwd: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run an owned, unobserved namespace read, forwarding a replayed launch's env/cwd."""
+    if env is None and cwd is None:
+        return await asyncio.to_thread(OwnedReaderCommand().run, cmd, timeout=timeout)
+    return await asyncio.to_thread(
+        OwnedReaderCommand().run, cmd, timeout=timeout, env=env, cwd=cwd,
+    )
+
+
+def reader_cpu_observation_enabled() -> bool:
+    """Whether namespace-list reads run the per-read CPU sampler."""
+    value = os.environ.get(READER_CPU_OBSERVATION_ENV, "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
 
 _NS_NOT_FOUND_EXIT = 3
 _NS_BAD_STATE_EXIT = 4
@@ -40,6 +72,31 @@ class NamespaceListIncomplete(RuntimeError):
     """
 
 
+def _escape_non_printable(text: str) -> str:
+    return "".join(
+        ch if ch.isprintable()
+        else (f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        for ch in text
+    )
+
+
+def _stderr_tail(stderr: str, *, max_lines: int = 3, max_chars: int = 240) -> str:
+    """Return a bounded, single-line tail of provider stderr for daemon logs."""
+    if not stderr:
+        return ""
+    lines = [
+        _escape_non_printable(" ".join(line.split()))
+        for line in stderr.splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        return ""
+    tail = " | ".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        return "..." + tail[-(max_chars - 3):]
+    return tail
+
+
 class NamespaceResolver(ABC):
     """Pluggable resolver for a namespace of agents."""
 
@@ -54,7 +111,7 @@ class NamespaceResolver(ABC):
         self,
         name: str,
         *,
-        extra_plugins: list[PluginRef] = (),
+        extra_plugins: Sequence[PluginRef] = (),
         repo: str | None = None,
         repo_remote: str | None = None,
     ) -> SpawnTarget:
@@ -79,7 +136,7 @@ class NamespaceResolver(ABC):
         return None
 
     @property
-    def pending_list_task(self) -> asyncio.Task[list[NamespaceAgentInfo]] | None:
+    def pending_list_task(self) -> asyncio.Task[builtins.list[NamespaceAgentInfo]] | None:
         """Actual enumeration holder, if it can outlive a cancelled caller."""
         return None
 
@@ -110,6 +167,8 @@ class CliNamespaceResolver(NamespaceResolver):
         self._list_timed_out = False
         self._list_native_success = False
         self._cpu_observation = ReaderCpuObservation(prefix)
+        self._observe_cpu = reader_cpu_observation_enabled()
+        self._launch_planner = NamespaceLaunchPlanner()
 
     def invalidate_list_cache(self) -> None:
         """Drop the cached ``list()`` result so the next call re-queries live."""
@@ -136,14 +195,21 @@ class CliNamespaceResolver(NamespaceResolver):
     async def _run(
         self, argv: list[str], *, timeout: float = 90.0,
     ) -> tuple[int, str, str] | None:
-        """Run ``<binstub> <argv...>`` or return ``None`` if launch failed."""
+        """Run the provider, preserving launch failures for owner-only resolution."""
+        from .container_fleet_context import check_provider_arguments, provider_arguments
+
+        owner_only_resolve = argv[:1] == ["namespace-resolve"] and self._fallback is None
         if self._command:
-            cmd = [*self._command, *argv]
+            command = self._command
         else:
             exe = shutil.which(self._binstub)
             if not exe:
+                if owner_only_resolve:
+                    raise RuntimeError("CLI namespace provider executable is unavailable")
                 return None
-            cmd = [exe, *argv]
+            command = [exe]
+        arguments = await provider_arguments(command, self.prefix, argv)
+        cmd = [*command, *arguments]
 
         def _call() -> subprocess.CompletedProcess[str]:
             creationflags = no_window_flags()
@@ -157,16 +223,27 @@ class CliNamespaceResolver(NamespaceResolver):
 
         try:
             if argv == ["namespace-list"]:
-                result = await self._cpu_observation.run(cmd, timeout=timeout)
+                reader: ObservedRun = (
+                    self._cpu_observation.run if self._observe_cpu else _owned_reader_run
+                )
+                if self._launch_planner.accepts(command, arguments):
+                    result = await self._launch_planner.run(cmd, reader, timeout=timeout)
+                else:
+                    result = await reader(cmd, timeout=timeout)
             else:
                 result = await asyncio.to_thread(_call)
-            return result.returncode, result.stdout, result.stderr
         except subprocess.TimeoutExpired:
+            if owner_only_resolve:
+                raise RuntimeError("CLI namespace provider timed out during resolution") from None
             if argv == ["namespace-list"]:
                 self._list_timed_out = True
             log.warning("CLI namespace call exceeded execution timeout: %s %s", self._binstub, argv)
             return None
-        except Exception:
+        except Exception as exc:
+            if owner_only_resolve:
+                if isinstance(exc, FileNotFoundError):
+                    raise RuntimeError("CLI namespace provider executable is unavailable") from None
+                raise RuntimeError("CLI namespace provider could not execute resolution") from None
             log.debug(
                 "CLI namespace call failed: %s %s",
                 self._binstub,
@@ -175,7 +252,19 @@ class CliNamespaceResolver(NamespaceResolver):
             )
             return None
 
-    async def _fallback_or_raise(self, method: str, *args, **kwargs):
+        check_provider_arguments(arguments, result.returncode, result.stderr)
+        return result.returncode, result.stdout, result.stderr
+
+    @overload
+    async def _fallback_or_raise(self, method: Literal["list"]) -> builtins.list[NamespaceAgentInfo]: ...
+
+    @overload
+    async def _fallback_or_raise(self, method: Literal["resolve"], name: str, **kwargs: Any) -> SpawnTarget: ...
+
+    @overload
+    async def _fallback_or_raise(self, method: Literal["ensure_ready"], name: str) -> None: ...
+
+    async def _fallback_or_raise(self, method: str, *args: Any, **kwargs: Any) -> Any:
         if self._fallback is None:
             raise RuntimeError(
                 f"{self._binstub} {method} unavailable and no in-process "
@@ -204,7 +293,7 @@ class CliNamespaceResolver(NamespaceResolver):
             task.add_done_callback(self._on_list_done)
         return await asyncio.shield(task)
 
-    def _on_list_done(self, task: asyncio.Task[list[NamespaceAgentInfo]]) -> None:
+    def _on_list_done(self, task: asyncio.Task[builtins.list[NamespaceAgentInfo]]) -> None:
         if self._list_task is task:
             self._list_task = None
         if not task.cancelled():
@@ -212,7 +301,7 @@ class CliNamespaceResolver(NamespaceResolver):
             if error is not None:
                 log.warning("Namespace '%s:' enumeration failed: %s", self._prefix, error)
 
-    async def _list_once(self, *, timeout: float | None = None) -> list[NamespaceAgentInfo]:
+    async def _list_once(self, *, timeout: float | None = None) -> builtins.list[NamespaceAgentInfo]:
         """Enumerate this namespace's agents.
 
         A missing binstub (the provider isn't installed on this machine) is
@@ -267,7 +356,7 @@ class CliNamespaceResolver(NamespaceResolver):
 
     async def _enumerate_once(
         self, *, timeout: float | None, ttl: float,
-    ) -> list[NamespaceAgentInfo]:
+    ) -> builtins.list[NamespaceAgentInfo]:
 
         exe_candidate = self._command[0] if self._command else self._binstub
         binstub_present = shutil.which(exe_candidate) is not None
@@ -305,6 +394,22 @@ class CliNamespaceResolver(NamespaceResolver):
                 return []
             return await self._fallback_or_raise("list")
 
+        if res is not None and res[0] != 0:
+            tail = _stderr_tail(res[2])
+            if tail:
+                log.warning(
+                    "CLI namespace '%s:' enumeration failed (exit %d): %s",
+                    self._prefix,
+                    res[0],
+                    tail,
+                )
+            else:
+                log.warning(
+                    "CLI namespace '%s:' enumeration failed (exit %d)",
+                    self._prefix,
+                    res[0],
+                )
+
         reason = "failed to execute" if res is None else f"exited {res[0]}"
         if self._fallback is None:
             raise NamespaceListIncomplete(f"{self._binstub} namespace-list {reason}")
@@ -314,7 +419,7 @@ class CliNamespaceResolver(NamespaceResolver):
         self,
         name: str,
         *,
-        extra_plugins: list[PluginRef] = (),
+        extra_plugins: Sequence[PluginRef] = (),
         repo: str | None = None,
         repo_remote: str | None = None,
     ) -> SpawnTarget:
@@ -330,7 +435,7 @@ class CliNamespaceResolver(NamespaceResolver):
         self,
         name: str,
         *,
-        extra_plugins: list[PluginRef] = (),
+        extra_plugins: Sequence[PluginRef] = (),
         repo: str | None = None,
         repo_remote: str | None = None,
     ) -> SpawnTarget:
@@ -359,7 +464,11 @@ class CliNamespaceResolver(NamespaceResolver):
             if rc == 0:
                 try:
                     spec = json.loads(out)
-                except Exception:
+                except (ValueError, RecursionError):
+                    if self._fallback is None:
+                        raise RuntimeError(
+                            "CLI namespace provider returned malformed resolution JSON"
+                        ) from None
                     log.warning(
                         "namespace-resolve output unparseable (%s) -- falling "
                         "back",
@@ -367,6 +476,8 @@ class CliNamespaceResolver(NamespaceResolver):
                         exc_info=True,
                     )
                 else:
+                    if not isinstance(spec, dict):
+                        raise RuntimeError("CLI namespace provider returned a non-object resolution")
                     raw_venue = spec.get("venue")
                     if raw_venue is not None and not isinstance(raw_venue, dict):
                         raise RuntimeError(
@@ -383,10 +494,9 @@ class CliNamespaceResolver(NamespaceResolver):
                             f"{self._binstub} namespace-resolve returned an "
                             "invalid workspace_folder"
                         )
-                    if security_profile is not None and security_profile not in {
-                        "trusted",
-                        "restricted",
-                    }:
+                    if security_profile is not None and security_profile not in (
+                        "trusted", "restricted",
+                    ):
                         raise RuntimeError(
                             f"{self._binstub} namespace-resolve returned an "
                             "invalid security_profile"
@@ -540,7 +650,7 @@ class CliNamespaceResolver(NamespaceResolver):
                     if target_type != "command":
                         raise RuntimeError(
                             f"{self._binstub} namespace-resolve returned "
-                            f"unsupported target type {target_type!r}"
+                            "an unsupported target type"
                         )
                     if (
                         not isinstance(spawn_command, list)
@@ -554,6 +664,7 @@ class CliNamespaceResolver(NamespaceResolver):
                             f"{self._binstub} namespace-resolve returned an "
                             "invalid spawn_command"
                         )
+                    refuse_unless_codespace(spawn_command, spec.get("codespace"), agent=name)
                     self.invalidate_list_cache()
                     return SpawnTarget(
                         type=target_type,
@@ -562,6 +673,25 @@ class CliNamespaceResolver(NamespaceResolver):
                         codespace=spec.get("codespace"),
                         container=spec.get("container"),
                         venue=venue or None,
+                    )
+            else:
+                tail = _stderr_tail(err)
+                if tail:
+                    log.warning(
+                        "CLI namespace '%s:' resolution failed (exit %d): %s",
+                        self._prefix,
+                        rc,
+                        tail,
+                    )
+                else:
+                    log.warning(
+                        "CLI namespace '%s:' resolution failed (exit %d)",
+                        self._prefix,
+                        rc,
+                    )
+                if self._fallback is None:
+                    raise RuntimeError(
+                        f"CLI namespace provider exited with status {rc} during resolution"
                     )
         return await self._fallback_or_raise(
             "resolve",

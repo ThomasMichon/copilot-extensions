@@ -28,6 +28,7 @@ from agent_index import config
 from agent_index import __main__ as agent_main
 from agent_index import __version__
 from agent_index.index_config import IndexConfig
+from test_runtime_gate import _fixture_bootstrap_selector
 
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -1484,11 +1485,11 @@ def test_parent_lock_reenters_through_generated_launcher_for_recovery(
         '[project]\nname = "agent-index"\nversion = "9.9.9"\n',
         encoding="utf-8",
     )
-    for name in (
-        "resolve_effective_config.py", "config_commands.py", "resolve-activation-role.py",
-        "config_schema.py",
-    ):
-        shutil.copy2(PLUGIN / "scripts" / name, scripts / name)
+    shutil.copytree(
+        PLUGIN / "scripts", scripts, dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    _fixture_bootstrap_selector(scripts)
     if os.name == "nt":
         shutil.copy2(
             PLUGIN / "scripts" / "runtime-gate.ps1",
@@ -3582,8 +3583,8 @@ def test_selected_completed_runtime_requires_successful_import(
     )
     monkeypatch.setattr(CELL, "_run_context", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(
-        CELL.subprocess,
-        "run",
+        CELL._cell_process_helpers(),
+        "runtime_probe",
         lambda *_args, **_kwargs: SimpleNamespace(
             returncode=1,
             stdout="",
@@ -4108,8 +4109,8 @@ def test_completed_slot_corruption_is_not_silently_overwritten(
         ),
     )
     monkeypatch.setattr(
-        CELL.subprocess,
-        "run",
+        CELL._cell_process_helpers(),
+        "runtime_probe",
         lambda *_args, **_kwargs: SimpleNamespace(
             returncode=1,
             stdout="",
@@ -4932,6 +4933,8 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
     shell: str,
     exit_code: int,
 ) -> None:
+    from test_install_engine_adoption import stage_index_installer
+
     if shell == "bash":
         if os.name == "nt":
             pytest.skip("POSIX installer wrapper test")
@@ -4960,6 +4963,7 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
             ') > "%CAPTURE%"\r\n'
             f"exit /b {exit_code}\r\n",
             encoding="utf-8",
+            newline="\n",
         )
     else:
         fake_python = fake_bin / "python"
@@ -4991,10 +4995,24 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
         "PYTHONHOME": str(tmp_path / "malicious-pythonhome"),
     }
     context = tmp_path / "install.json"
+    payload = stage_index_installer(
+        tmp_path / "repository/plugins/agent-index", materialized=False,
+    )
+    scripts = payload / "scripts"
+    shutil.copy2(PLUGIN / "pyproject.toml", payload / "pyproject.toml")
+    shutil.copytree(PLUGIN / "scripts/installation-context", scripts / "installation-context")
+    coordinator = scripts / "cell-runtime.py"
+    shutil.copy2(SCRIPT, coordinator)
+    engine = payload.parents[1] / "libs/installer-engine"
     if shell == "bash":
+        provider = engine / "bootstrap-uv.sh"
+        provider.write_text(
+            f"resolve_uv_bootstrap_python() {{ printf '%s\\n' '{fake_python}'; }}\n",
+            encoding="utf-8",
+        )
         command = [
             executable,
-            str(PLUGIN / "scripts" / "install.sh"),
+            str(scripts / "install.sh"),
             "cell-recover",
             "--context",
             str(context),
@@ -5002,13 +5020,21 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
             "example--1234",
         ]
     else:
+        quoted_python = str(fake_python).replace("'", "''")
+        with (scripts / "versioned_runtime_native.ps1").open("a", encoding="utf-8") as native_file:
+            native_file.write(
+                "\nfunction Resolve-NativeBootstrapPython {\n"
+                "    param($MinimumMinor, $Action, $Root, $BootstrapDirectory, $UvPath, $InvokeCaptured)\n"
+                f"    return '{quoted_python}'\n"
+                "}\n"
+            )
         command = [
             executable,
             "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            str(PLUGIN / "scripts" / "install.ps1"),
+            str(scripts / "install.ps1"),
             "-Action",
             "cell-recover",
             "-Context",
@@ -5037,9 +5063,10 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
     coordinator_cwd = Path(lines[0]).resolve()
     assert coordinator_cwd == profile.resolve()
     assert coordinator_cwd != PLUGIN.resolve()
+    assert coordinator_cwd != payload.resolve()
     assert coordinator_cwd != untrusted_cwd.resolve()
     assert lines[1:3] == ["unset", "unset"]
-    assert str(SCRIPT) in lines[3]
+    assert str(coordinator) in lines[3]
     assert str(context) in lines[3]
     assert "cell-recover" in lines[3]
     assert "-I" in lines[3]

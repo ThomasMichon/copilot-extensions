@@ -7,7 +7,8 @@ The registry is repository-side evidence; no runtime component reads it.
 The registry and `tools/check-agent-bridge-contracts.py` are **not** a CI gate.
 Refresh evidence and run the checker manually (or through the on-demand
 `Installation context full` portfolios) when deliberately working on Bridge
-protocol evidence; ordinary source changes do not require a recapture.
+protocol evidence; ordinary source changes do not require a recapture or a
+fingerprint refresh.
 Statements below about CI or required contract gates are historical.
 
 The H1 prior-runtime corpus also retains the exact `0.4.0-dev150` frontend
@@ -416,11 +417,11 @@ closure, fixture hashes and source bindings.
 
 Classify the change before touching a golden packet:
 
-- An implementation-only flow change leaves every fixture and its original
-  `captured_from` provenance untouched. Refresh only that source's fingerprint
-  in `registry.json`, set `semantic: false`, and explain the unchanged wire
-  behavior in `non_semantic_reason`. Run the affected producer/consumer tests;
-  the classification is not permission to skip behavioral validation.
+- An implementation-only flow change leaves `registry.json`, every fixture and
+  its original `captured_from` provenance untouched. Do not refresh the
+  source's fingerprint in the same PR (see "No same-PR hash pins" in
+  `CONTRIBUTING.md`). Run the affected producer/consumer tests; skipping the
+  refresh is not permission to skip behavioral validation.
 - A semantic change keeps `semantic: true` and requires matching current
   evidence for the affected source. Add the affected capture and its provenance;
   unrelated captures may retain their original commits and packets. They do not
@@ -435,6 +436,12 @@ add a second, stricter rule that every capture matches today's implementation.
 The checker still rejects unrefreshed source hashes, unjustified non-semantic
 classification, uncovered semantic changes and corrupt historical provenance.
 Never bulk-rebaseline goldens to make an implementation-only update pass.
+
+A stale source fingerprint is a change trigger, not a contributor step. Whoever
+next works on Bridge protocol evidence runs the checker and classifies each
+drifted source in a separate refresh PR before adding captures: an unchanged
+wire behavior gets its refreshed fingerprint, `semantic: false` and a
+`non_semantic_reason`; a semantic change gets matching current evidence.
 
 When a duplicate source is removed, its source record may retain the historical
 `path` with `current_path` pointing to an independently registered, byte-identical
@@ -1108,7 +1115,12 @@ fixtures are re-observed. Two fixed current fixtures, `messages` and
 `wrapper-settings-reader`, permit source-only relocation to their canonical
 core files only when both the Git blob and SHA-256 equal the prior capture.
 Their non-provenance payloads remain unchanged; relocation is not a new runtime
-observation. No other fixture is writable. Registry hashes/provenance use the
+observation. If a canonical source changed, the tool replays the frozen wire
+frames (including the preference tail and unknown frame) through the current
+writer and reader, or runs the frozen settings cases in isolated homes. It
+records that observation only when the expected behavior matches; changed
+behavior requires separately reviewed vectors. No other fixture is writable.
+Registry hashes/provenance use the
 canonical codec without reformatting unrelated records. Historical fixtures
 and their legacy source registrations remain unchanged.
 Review these six outputs and any immutable provenance chunks; do not replace

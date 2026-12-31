@@ -13,6 +13,14 @@ class GuardedSelectionError(ValueError):
     """A guarded native selection could not establish its input boundaries."""
 
 
+class GuardedWitnessError(GuardedSelectionError):
+    """Keep witness refusals distinguishable without reporting input data."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        self.code = code
+        super().__init__(f"{code}: {reason}")
+
+
 _GENERIC = "guarded feed input was refused"
 _REQUEST_FAILURE = "wheel feed request failed or timed out"
 _REQUEST_CAUSES = (
@@ -29,6 +37,7 @@ _REQUEST_REASON = re.compile(
     + r"),errno=(?P<errno>none|-?[0-9]{1,10}),"
     r"winerror=(?P<winerror>none|-?[0-9]{1,10}),tls=(?P<tls>none|-?[0-9]{1,10})\]"
 )
+_HTTP_STATUS_FAILURE = re.compile(r"wheel feed request failed \(HTTP (?P<status>[1-5][0-9]{2})\)")
 _SAFE_REASONS = {
     "wheel feed request failed or timed out": "guarded feed request failed or timed out",
     "wheel feed body read failed or timed out": "guarded feed response read failed or timed out",
@@ -51,6 +60,8 @@ _SAFE_REASONS = {
     "guarded index exceeds its byte budget": "guarded index exceeds its byte budget",
     "guarded index contains invalid admission evidence": "guarded index contains invalid admission evidence",
     "guarded candidate changed after acquisition": "guarded candidate changed after acquisition",
+    "selected wheel index digest differs from the exact lock": "WITNESS_HASH_MISMATCH: feed and selected digests differ",
+    "held wheel changed before resolution": "WITNESS_HASH_MISMATCH: held wheel changed before resolution",
     "guarded candidate has invalid dependencies": "guarded candidate has invalid dependencies",
     "guarded candidate has a direct dependency": "guarded candidate has a direct dependency",
 }
@@ -133,7 +144,11 @@ def guarded_stop_reason(failure: BaseException | None, *, deadline_expired: bool
             recorded = _request_reason(failure)
             if recorded is not None:
                 return recorded
-            return _SAFE_REASONS.get(str(failure), _GENERIC)
+            text = str(failure)
+            http_match = _HTTP_STATUS_FAILURE.fullmatch(text)
+            if http_match is not None:
+                return f"guarded feed request failed (HTTP {http_match['status']})"
+            return _SAFE_REASONS.get(text, _GENERIC)
         except Exception:  # noqa: BLE001
             return _GENERIC
     return "guarded native resolver deadline exceeded" if deadline_expired else _GENERIC

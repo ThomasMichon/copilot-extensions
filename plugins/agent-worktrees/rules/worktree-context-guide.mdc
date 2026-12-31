@@ -1,0 +1,7 @@
+---
+description: 'Use live checkout and related repository bindings'
+alwaysApply: true
+---
+
+Use `agent-worktrees related list`, `related resolve <name>`, `related doc <name>` (`working-cross-repo`); never edit installed copies or shared anchors. Create worktrees via `agent-worktrees -p <name> create --json`, preserve dirty anchors, stay in your assigned worktree/PR, check diffs before staging (never sweep in/undo another owner's work; see `worktree`).
+Titles are labels, not instructions: `status --title` = goal on start/resume, `--activity` = current work; publish with a change-specific title, then restore goal. Cross-entity diagnosis: `docs/entity-relationship-model.md`.

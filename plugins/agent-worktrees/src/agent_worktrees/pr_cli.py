@@ -10,7 +10,7 @@ from types import ModuleType
 from typing import Any, Callable
 
 from . import config as cfg
-from . import git_ops, output, providers, tracking, worktree_identity
+from . import git_ops, output, pr_bypass_note, providers, tracking, worktree_identity
 from .pr_checks import print_check_failures
 from .pr_read_context import scoped_read_dispatch
 
@@ -30,14 +30,14 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     """Register help-surface parser stubs for the manual PR command family."""
     # pr-watch / pr -- dispatched pre-argparse (see cmd_pr_watch_dispatch /
     # cmd_pr_dispatch). Registered here only so they surface in --help.
-    sub.add_parser("pr-watch", help="Block until a PR moves (run 'pr-watch' for usage)")
+    sub.add_parser("pr-watch", help="[Deprecated: use agent-pull-requests wait] Block until a PR moves")
     sub.add_parser(
-        "pr-merge", help="Signal merge consent on an approved PR (run 'pr-merge' for usage)"
+        "pr-merge", help="[Deprecated: use agent-pull-requests merge] Signal merge consent / merge an approved PR"
     )
     sub.add_parser(
-        "pr-research", help="Inspect a repo's provider settings -> policy matrix (read-only)"
+        "pr-research", help="[Deprecated: use agent-pull-requests research] Inspect provider settings -> policy matrix"
     )
-    sub.add_parser("pr", help="Author-side PR command family (run 'pr' for usage)")
+    sub.add_parser("pr", help="[Deprecated: use agent-pull-requests] Author-side PR command family")
 
 
 def _pr_watch_usage() -> None:
@@ -456,6 +456,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
 
     from . import pr_contract as pc
     from . import pr_watch as prw
+    from .pr_watch_errors import WatchArgumentParser, error_fields, watch_error
     from .providers import ProviderError
 
     if not argv or argv[0] in ("--help", "-h", "help"):
@@ -464,11 +465,14 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
 
     verb = argv[0]
     if verb not in ("wait", "cursor", "snapshot", "status", "threads", "diff"):
+        if "--json" in argv:
+            return watch_error(argparse.Namespace(json=True), "Unknown pr-watch subcommand.")
         output.err(f"Unknown pr-watch subcommand: {verb}")
         _pr_watch_usage()
         return 1
 
-    p = argparse.ArgumentParser(prog=f"pr-watch {verb}", add_help=True, allow_abbrev=verb != "diff")
+    p = WatchArgumentParser(prog=f"pr-watch {verb}", json_errors="--json" in argv[1:],
+                            allow_abbrev=verb != "diff")
     p.add_argument(
         "repo",
         type=_pr_parse_repo,
@@ -498,7 +502,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
         p.add_argument(
             "--timeout", type=float, default=3600.0, help="max seconds to block (0 = no limit)"
         )
-        p.add_argument("--interval", type=float, default=20.0, help="poll interval seconds")
+        p.add_argument("--interval", type=float, default=30.0, help="poll interval seconds")
         p.add_argument("--json", action="store_true", help="emit only the result JSON")
         p.add_argument("--foreground-only", action="store_true",
                        help="Finite caller-owned read wait; no durable worktree responsibility is acquired")
@@ -508,25 +512,20 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
         return int(exc.code or 0)
 
     if verb == "diff" and (args.repo is None or args.pr < 1):
-        output.err("pr-watch diff requires an explicit repo and a positive PR number")
-        return 2
+        return watch_error(args, "pr-watch diff requires an explicit repo and a positive PR number")
     read_only = verb in ("snapshot", "status", "threads", "diff")
     if not read_only and not getattr(args, "foreground_only", False):
         _claimant_id, claimant_error = require_claimant_worktree(f"pr-watch {verb}")
         if claimant_error:
-            output.err(claimant_error)
-            return 2
+            return watch_error(args, claimant_error)
 
     if verb == "wait":
         if not math.isfinite(args.timeout) or args.timeout < 0:
-            output.err("--timeout must be >= 0 (0 = no limit)")
-            return 2
+            return watch_error(args, "--timeout must be >= 0 (0 = no limit)")
         if not math.isfinite(args.interval) or args.interval <= 0:
-            output.err("--interval must be > 0")
-            return 2
+            return watch_error(args, "--interval must be > 0")
         if args.foreground_only and args.timeout == 0:
-            output.err("--foreground-only requires a finite positive --timeout")
-            return 2
+            return watch_error(args, "--foreground-only requires a finite positive --timeout")
 
     try:
         credential_source = None
@@ -547,23 +546,21 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
         if args.repo is None:
             args.repo = _infer_active_repo_slug(config)
             if not args.repo:
-                output.err(
-                    "pr-watch: could not infer the repo from the active "
+                return watch_error(
+                    args, "could not infer the repo from the active "
                     "project; pass an explicit repo slug"
                 )
-                return 2
         from . import pr_config
-        if read_only and args.config:
+        if args.config:
             from .pr_read_context import resolve_read_repo_config
             resolution = resolve_read_repo_config(config, args.repo, explicit=True)
         else:
             resolution = pr_config.resolve_repo_config_for_slug(config, args.repo)
         if not resolution.resolved:
             if resolution.error:
-                output.err("pr-watch: " + resolution.error)
-                return 2
-            output.err(
-                f"pr-watch: {args.repo!r} is not a registered repo this "
+                return watch_error(args, resolution.error)
+            return watch_error(
+                args, f"{args.repo!r} is not a registered repo this "
                 "machine can resolve a PR binding for. Register it "
                 "(agent-worktrees repos add <name> <path> --remote <url>) "
                 "so its own provider/token/policy can be resolved, then "
@@ -574,7 +571,6 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                 "do not fall back to gh/az repos/git directly -- that "
                 "skips this command's provider/token/policy resolution."
             )
-            return 2
         repo_cfg = resolution.repo_config
         assert repo_cfg is not None
         base_prcfg = repo_cfg.pr
@@ -606,11 +602,10 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                 until = [v.strip() for v in raw.split(",") if v.strip()]
                 bad = [v for v in until if v not in pc.ALL_TRANSITIONS]
                 if bad:
-                    output.err(
-                        f"unknown transition(s) {bad}; choose from "
+                    return watch_error(
+                        args, f"unknown transition(s) {bad}; choose from "
                         f"{', '.join(pc.ALL_TRANSITIONS)} or 'any'"
                     )
-                    return 2
 
         if verb in ("threads", "diff"):
             from .pr_read_context import read_report
@@ -637,6 +632,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             return 0
 
         baseline = pc.Baseline.from_cursor(args.since) if args.since else None
+        watch_fetch = pr_bypass_note.SnapshotRecorder(fetch)
         tracked_head_sha, head_observed_at = _tracked_pr_head_evidence(
             config,
             args.repo,
@@ -656,7 +652,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             pr=args.pr,
             until=until,
             baseline=baseline,
-            fetch=fetch,
+            fetch=watch_fetch,
             timeout=args.timeout,
             interval=args.interval,
             automerge_label=getattr(prcfg, "automerge_label", "") or "",
@@ -710,23 +706,23 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                         args.token if args.token is not None
                         else providers.account_token_for_slug(args.repo, prcfg)
                     )
+                    gate: dict[str, Any] = dict(
+                        api_base=args.host or prcfg.api_base or "", token=watch_token,
+                        hold_labels=tuple(getattr(prcfg, "hold_labels", ()) or ()),
+                        wip_title_prefixes=tuple(
+                            getattr(prcfg, "wip_title_prefixes", ()) or ()),
+                    )
                     bypass_note: Callable[..., str | None] = getattr(pr_ops, "self_merge_bypass_note")
                     self_merge_note = bypass_note(
                         actor_flow.flow, watch_provider, args.repo, args.pr,
-                        api_base=args.host or prcfg.api_base or "",
-                        token=watch_token,
-                        expected_head_sha=result.payload.get("head_sha", ""),
-                        hold_labels=tuple(
-                            getattr(prcfg, "hold_labels", ()) or ()
-                        ),
-                        wip_title_prefixes=tuple(
-                            getattr(prcfg, "wip_title_prefixes", ()) or ()
-                        ),
-                    )
+                        expected_head_sha=result.payload.get("head_sha", ""), **gate)
                 except Exception:
                     self_merge_note = None
                 if self_merge_note:
                     result.payload["self_merge_note"] = self_merge_note
+                    watch_fetch.apply(result.payload, actor_flow.flow, self_merge_note,
+                                      lambda head: pr_bypass_note.required_checks_pass(
+                                          watch_provider, args.repo, args.pr, head, **gate))
         if not result.matched:
             # #3486: a timeout still carries the current-state snapshot (verdict
             # / merge state / consent / labels) when a poll succeeded, so a
@@ -736,6 +732,8 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             payload.setdefault("repo", args.repo)
             payload.setdefault("pr", args.pr)
             payload["timed_out"] = True
+            if args.json and result.poll_error is not None:
+                payload["poll_error"] = error_fields(result.poll_error)
             print(_json.dumps(payload))
             if not args.json:
                 print_check_failures(payload, stream=sys.stderr, prefix="pr-watch: ")
@@ -758,6 +756,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                 self_merge_note = payload.get("self_merge_note")
                 if self_merge_note:
                     print(f"pr-watch: {self_merge_note}", file=sys.stderr)
+                pr_bypass_note.print_bypass_approval(merge, args.repo, args.pr)
             return 124
         print(_json.dumps(result.payload))
         if not args.json:
@@ -789,13 +788,10 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             self_merge_note = result.payload.get("self_merge_note")
             if self_merge_note:
                 print(f"pr-watch: {self_merge_note}", file=sys.stderr)
+            pr_bypass_note.print_bypass_approval(merge, args.repo, args.pr)
         return 0
-    except ProviderError as exc:
-        output.err(f"pr-watch: {exc}")
-        return 3
-    except ValueError as exc:
-        output.err(f"pr-watch: {exc}")
-        return 2
+    except (ProviderError, ValueError) as exc:
+        return watch_error(args, exc)
 
 
 from .pr_merge_cli import (  # noqa: E402 -- mechanical extraction re-import
@@ -897,9 +893,16 @@ def cmd_pr_research_dispatch(argv: list[str]) -> int:
         base = (args.host or getattr(prcfg, "api_base", "") or "").strip()
         branch = args.default_branch or repo_cfg.default_branch or ""
         tok = args.token if args.token is not None else account_token_for_slug(args.repo, prcfg)
-        policy = provider.get_repo_policy(
-            args.repo, default_branch=branch, api_base=base, token=tok
-        )
+        from .providers.github import GitHubProvider
+
+        if isinstance(provider, GitHubProvider):
+            policy = provider.get_repo_policy(
+                args.repo, default_branch=branch, api_base=base, token=tok, retry_transient=True,
+            )
+        else:
+            policy = provider.get_repo_policy(
+                args.repo, default_branch=branch, api_base=base, token=tok,
+            )
     except ProviderError as exc:
         output.err(f"pr-research: {exc}")
         return 1

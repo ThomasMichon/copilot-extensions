@@ -1,7 +1,7 @@
 """Networking-scope helpers for ``tools/run_tests_in_devcontainer.py``'s
 Phase 2 split -- factored out to keep that module under its line-count
 cap. See that module's docstring and
-``efforts/active/devcontainer-test-isolation/README.md`` for the design
+``efforts/2026/12/13 devcontainer-test-isolation/README.md`` for the design
 rationale: dependency resolution gets a network-enabled pass
 (``prepare_dependencies``), then every attached network is removed
 (``disconnect_container_networks``) before the real, network-disconnected

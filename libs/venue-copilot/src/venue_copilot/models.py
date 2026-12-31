@@ -98,8 +98,12 @@ def _strip_line_comments(raw: str) -> str:
 
 
 def _settings_path() -> Path:
-    """Return the host Copilot settings path."""
-    return Path.home() / ".copilot" / "settings.json"
+    """Return the host Copilot settings path ($COPILOT_HOME if absolute, else ~/.copilot)."""
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    copilot_home = (
+        Path(override) if override and os.path.isabs(override) else Path.home() / ".copilot"
+    )
+    return copilot_home / "settings.json"
 
 
 def _host_settings_config() -> dict[str, str]:

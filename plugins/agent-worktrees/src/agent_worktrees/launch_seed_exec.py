@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
+import json
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path, PureWindowsPath
+from typing import Any, cast
 from uuid import uuid4
 
 from agent_procutil import no_window_kwargs
 
-from . import embody_resume, installer, launch_admission, launch_seed_state, sessions
+from . import installer, launch_admission, launch_seed_state, sessions
 from . import tracking, tracking_write
-from . import launch_execution
+from . import launch_execution, launch_failure
 from .native_arguments import SETUP_VALUE_OPTIONS, VALUE_OPTIONS
 
 BOUNDARY_MARKER = "# agent-worktrees:launch-seed-boundary-v1"
@@ -32,11 +36,11 @@ def _interactive_console() -> bool:
         import ctypes
 
         # Windows NUL can report isatty() without an attached console.
-        return bool(ctypes.windll.kernel32.GetConsoleCP())
+        return bool(getattr(ctypes, "windll").kernel32.GetConsoleCP())
     return True
 
 
-def _final_cold_error(record) -> str | None:
+def _final_cold_error(record: tracking.WorktreeRecord) -> str | None:
     verdict = sessions.verify_worktree_active(record)
     if verdict is None or not verdict.probes_ok or not verdict.mux_probe_ok:
         return "Could not verify cold Copilot handoff; the seed remains staged."
@@ -58,13 +62,14 @@ def deferred_command(
     command: list[str], record_path: Path, *, seed_id: str | None = None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None = None,
     prepare_native: bool = True,
     environment: dict[str, str] | None = None,
     mux: bool = False,
 ) -> list[str]:
     native = None
-    if admission_only and prepare_native and native_resume_session is None:
+    if admission_only and prepare_native and native_resume_session is None and not automatic_restore:
         native = _headed_admission_command(
             command, record_path, preserve_seed_id=preserve_seed_id, correlation=correlation,
             environment=environment, mux=mux,
@@ -73,6 +78,7 @@ def deferred_command(
         native = _native_setup_command(
             command, record_path, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+            automatic_restore=automatic_restore,
             correlation=correlation, environment=environment, mux=mux,
         )
     if native is not None:
@@ -82,6 +88,8 @@ def deferred_command(
                 raise RuntimeError("Native POSIX setup requires the standard env utility")
             return [utility, "BASH_ENV=", *native]
         return native
+    if automatic_restore:
+        raise ValueError("Automatic restoration requires native post-setup admission")
     prefix = [
         sys.executable, "-m", "agent_worktrees.launch_seed_exec",
         "--record", str(record_path),
@@ -94,6 +102,8 @@ def deferred_command(
         prefix += ["--preserve-seed-id", preserve_seed_id]
     if native_resume_session:
         prefix += ["--native-resume-session", native_resume_session]
+    if automatic_restore:
+        prefix += ["--automatic-restore"]
     if correlation:
         prefix += correlation.options()
     return [*prefix, "--", *command]
@@ -189,6 +199,7 @@ def copied_setup_command(command: list[str], record_path: Path) -> list[str]:
 def _native_setup_command(
     command: list[str], record_path: Path, *, seed_id: str | None,
     admission_only: bool, preserve_seed_id: str | None, native_resume_session: str | None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None,
     copy_only: bool = False,
     environment: dict[str, str] | None = None,
@@ -211,13 +222,14 @@ def _native_setup_command(
         inner = _native_setup_command(
             command[delimiter + 1:], record_path, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+            automatic_restore=automatic_restore,
             correlation=correlation, copy_only=copy_only,
             environment=environment,
             mux=mux,
         )
         if inner is None:
             return None
-        copied_setup = Path(inner[_script_index(inner)])
+        copied_setup = Path(inner[cast(int, _script_index(inner))])
         return [
             *command[:outer], str(copied_setup.with_name("launch-command" + suffix)),
             *command[outer + 1:delimiter + 1], *inner,
@@ -233,6 +245,7 @@ def _native_setup_command(
     from . import session_shell
     from .manager_launch_cli import _worktree_manager_root
 
+    value: str | None
     if posix and not copy_only:
         from .launch_seed_contract import supports_posix_setup
 
@@ -305,6 +318,8 @@ def _native_setup_command(
             "-LaunchParentId": "--launch-parent-id",
         }
         flags = [names.get(value, value) if i % 2 == 0 else value for i, value in enumerate(flags)]
+    if automatic_restore:
+        flags.append("--launch-automatic-restore" if posix else "-LaunchAutomaticRestore")
     return [*command[:index], str(prepared.wrapper), *flags, *command[index + 1:]]
 
 
@@ -448,15 +463,16 @@ def launch(
     record_path: Path, command: list[str], *, invoke: bool = False, seed_id: str | None = None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     correlation: launch_execution.Correlation | None = None,
 ) -> int:
     if (invoke or admission_only) and _headed_session(command) is not None and correlation is None:
         correlation = launch_execution.Correlation(uuid4().hex, uuid4().hex)
-    def work(execution=None):
+    def work(execution: launch_execution.Execution | None = None) -> int:
         return _admitted_launch(
             record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-            execution=execution,
+            automatic_restore=automatic_restore, execution=execution,
         )
     return launch_execution.run(record_path, correlation, work) if correlation else work()
 
@@ -492,30 +508,31 @@ def _launch_headed(
     record_path: Path, prepared: PreparedLaunch, execution: launch_execution.Execution,
     session_id: str, *, admission_only: bool = False, preserve_seed_id: str | None = None,
 ) -> int:
-    from agent_remote_driver.headed.caller import execute
-    from . import launch_seed_native
-
     subject = execution.subject
     correlation = launch_execution.Correlation(
-        subject["attempt_id"], subject["resolution_id"], subject["parent_id"],
+        cast(str, subject["attempt_id"]), cast(str, subject["resolution_id"]),
+        cast(str | None, subject["parent_id"]),
     )
 
     planned_status = getattr(execution, "planned_status", None)
 
     def admit() -> None:
         launch_seed_native.admit(
-            record_path, correlation, subject["operation_id"], planned_status=planned_status,
+            record_path, correlation, cast(str, subject["operation_id"]), planned_status=planned_status,
         )
 
     def spawned(pid: int, birth: str) -> None:
         launch_seed_native.spawned(
-            record_path, correlation, subject["operation_id"],
+            record_path, correlation, cast(str, subject["operation_id"]),
             pid=pid, process_start_time=birth,
         )
 
-    attempt = record_path.parent / "launch-attempts" / subject["attempt_id"] / subject["operation_id"]
+    attempt = record_path.parent / "launch-attempts" / cast(str, subject["attempt_id"]) / cast(str, subject["operation_id"])
     try:
-        def run(check):
+        from agent_remote_driver.headed.caller import execute
+        from . import launch_seed_native
+
+        def run(check: Callable[[], None]) -> tuple[int, bool]:
             return execute(
                 prepared.argv, session_id=session_id, attempt_directory=attempt,
                 state_file=attempt / "headed.json", cwd=os.getcwd(),
@@ -524,7 +541,7 @@ def _launch_headed(
             )
         if admission_only:
             with launch_seed_native.admission(
-                record_path, correlation, subject["operation_id"], admission_only=True,
+                record_path, correlation, cast(str, subject["operation_id"]), admission_only=True,
                 preserve_seed_id=preserve_seed_id, require_cold_stop=False,
                 planned_status=planned_status,
             ) as check:
@@ -533,11 +550,22 @@ def _launch_headed(
             code, certain = run(admit)
     except OSError as exc:
         restored = launch_seed_state.restore(record_path, prepared.receipt) if prepared.receipt else None
-        print(f"Could not start headed coordinator: {exc}; seed restoration: {restored}", file=sys.stderr)
-        return 3
+        return launch_failure.refuse(
+            record_path, "headed-coordinator-start-failed",
+            f"Could not start headed coordinator: {exc}; seed restoration: {restored}",
+            execution=execution, error=exc,
+        )
+    except (ValueError, RuntimeError, ImportError, subprocess.SubprocessError) as exc:
+        launch_failure.observe(
+            record_path, "headed-execution-unconfirmed-handoff-retained", execution=execution, error=exc,
+        )
+        if isinstance(exc, ValueError):
+            raise
+        raise ValueError("Headed execution is unconfirmed; the original handoff is retained") from exc
     execution.process_exit_code = code
     execution.failed = execution.failed or not certain
     if not certain:
+        launch_failure.observe(record_path, "headed-native-receipt-unconfirmed", execution=execution)
         print(
             "Headed native receipt is unconfirmed; the original handoff was not replayed or restored.",
             file=sys.stderr,
@@ -548,12 +576,14 @@ def _launch_headed(
 def _admitted_launch(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool, preserve_seed_id: str | None, native_resume_session: str | None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None,
 ) -> int:
     if not _valid_request(
         record_path, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
         preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
     ):
+        launch_failure.observe(record_path, "backend-request-refused", execution=execution, exit_code=3)
         return 3
     if admission_only and (native_resume_session is not None or _headed_session(command) is None):
         with launch_admission.guard(record_path):
@@ -561,12 +591,13 @@ def _admitted_launch(
                 record_path, command, invoke=invoke, seed_id=seed_id, admission_only=True,
                 preserve_seed_id=preserve_seed_id,
                 native_resume_session=native_resume_session,
+                automatic_restore=automatic_restore,
                 execution=execution,
             )
     return _launch(
         record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
         preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-        execution=execution,
+        automatic_restore=automatic_restore, execution=execution,
     )
 
 
@@ -592,22 +623,99 @@ def _valid_request(
 @dataclass(frozen=True)
 class PreparedLaunch:
     argv: list[str]
-    receipt: dict | None
+    receipt: dict[str, Any] | None
     environment: dict[str, str] | None
     setup_seed_id: str | None = None
+
+
+_TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
+_RESUMABLE_STATUSES = frozenset({"complete", "completed", "finalized"})
+
+
+def _resolution_planned_status_path(
+    record_path: Path, attempt_id: str, resolution_id: str,
+) -> Path:
+    from . import launch_attempt
+
+    return launch_attempt._path(
+        record_path.parent, attempt_id, resolution_id,
+    ).with_name(f"{launch_attempt.identity(resolution_id)}.planned-status.json")
+
+
+def retain_resolution_planned_status(
+    record_path: Path, attempt_id: str, resolution_id: str, status: str,
+) -> None:
+    from . import launch_attempt
+
+    path = _resolution_planned_status_path(record_path, attempt_id, resolution_id)
+    launch_attempt._mkdir(path.parent)
+    launch_attempt._write(path, {"version": 1, "status": status})
+
+
+def read_resolution_planned_status(
+    record_path: Path, attempt_id: str, resolution_id: str,
+) -> str | None:
+    try:
+        path = _resolution_planned_status_path(record_path, attempt_id, resolution_id)
+        with path.open("rb") as stream:
+            raw = stream.read(1025)
+        value = json.loads(raw) if len(raw) <= 1024 else None
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(value, dict) or set(value) != {"version", "status"}
+        or value["version"] != 1 or not isinstance(value["status"], str)
+    ):
+        return None
+    return value["status"]
+
+
+def native_resume_correlation(
+    record_path: Path, record: tracking.WorktreeRecord, args: argparse.Namespace,
+) -> launch_execution.Correlation | None:
+    """Snapshot resolve-time status for non-preview native resume launches."""
+    if not getattr(args, "native_resume_session", None) or getattr(args, "dry_run", False):
+        return None
+    if getattr(args, "require_launch_attempt", False):
+        from . import launch_attempt
+
+        active = launch_attempt.active_resolution()
+        if active is not None:
+            retain_resolution_planned_status(record_path, active[0], active[1], record.status)
+        return None
+    correlation = launch_execution.Correlation(uuid4().hex, uuid4().hex)
+    retain_resolution_planned_status(
+        record_path, correlation.attempt_id, correlation.resolution_id, record.status,
+    )
+    return correlation
+
+
+def _native_status_refused(record: tracking.WorktreeRecord, planned_status: str | None) -> bool:
+    status = record.status
+    if status not in _TERMINAL_STATUSES:
+        return False
+    if getattr(record, "kind", None) in tracking.MANAGED_KINDS:
+        return True
+    return not (planned_status == status and status in _RESUMABLE_STATUSES)
 
 
 def _prepare(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
+    planned_status: str | None = None,
+    fast_admission: bool = False,
+    own_pane: str | None = None,
 ) -> PreparedLaunch | int:
     try:
         record = tracking.load_record(record_path)
     except (OSError, ValueError) as exc:
-        print(f"Could not read launch-prompt worktree: {exc}", file=sys.stderr)
-        return 3
+        return launch_failure.refuse(
+            record_path, "worktree-read-failed", f"Could not read launch-prompt worktree: {exc}",
+            execution=execution, error=exc,
+        )
     from . import agent_policy
     from .retained_native_resume import require_record as require_retained_native
     from repository_policy import AgentHostingError
@@ -616,70 +724,101 @@ def _prepare(
         agent_policy.require(record.worktree_path)
         require_retained_native(record, native_resume_session)
     except (AgentHostingError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
-        return 3
+        return launch_failure.refuse(
+            record_path, "backend-policy-refused", str(exc), execution=execution, error=exc,
+        )
     current = (
         launch_seed_state.peek(record_path, read_only=True) if admission_only
         else launch_seed_state.peek(record_path)
     )
     if native_resume_session:
+        from . import fast_launch_guard, psmux_restore_store
         from .session_liveness import session_liveness
 
-        if (
-            record.resolved_head_session != native_resume_session
-            or record.pending_handoffs
-            or getattr(record, "execution_leg_opaque", False)
-            or getattr(record, "session_backend_opaque", False)
-            or record.status in {"finalizing", "complete", "completed", "finalized", "archived"}
-            or sessions.has_mux_session(record.worktree_id)
-            or session_liveness(native_resume_session) != "dead"
-        ):
-            print("Native head changed, is live, or has unconfirmed liveness.", file=sys.stderr)
-            return 3
-        cold_error = _final_cold_error(record)
-        if cold_error:
-            print(cold_error, file=sys.stderr)
-            return 3
+        effective_planned = planned_status
+        if effective_planned is None and execution is not None:
+            effective_planned = read_resolution_planned_status(
+                record_path,
+                cast(str, execution.subject["attempt_id"]),
+                cast(str, execution.subject["resolution_id"]),
+            )
+        if fast_admission:
+            if (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session)) or _native_status_refused(record, effective_planned):
+                return launch_failure.refuse(record_path, "native-head-changed-or-unverified", "Native head changed, is live, or has unconfirmed liveness.", execution=execution)
+            if cold_error := fast_launch_guard.fast_cold_refusal_message(record, planned_status=effective_planned, native_resume_session=native_resume_session, own_pane=own_pane):
+                return launch_failure.refuse(record_path, "native-resume-cold-check-refused", cold_error, execution=execution)
+        else:
+            if (
+                record.resolved_head_session != native_resume_session
+                or record.pending_handoffs
+                or (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session))
+                or getattr(record, "execution_leg_opaque", False)
+                or getattr(record, "session_backend_opaque", False)
+                or _native_status_refused(record, effective_planned)
+                or psmux_restore_store.other_mux_live(record.worktree_id)
+                or session_liveness(native_resume_session) != "dead"
+            ):
+                return launch_failure.refuse(
+                    record_path, "native-head-changed-or-unverified",
+                    "Native head changed, is live, or has unconfirmed liveness.", execution=execution,
+                )
+            cold_error = _final_cold_error(record)
+            if cold_error:
+                return launch_failure.refuse(
+                    record_path, "native-resume-cold-check-refused", cold_error, execution=execution,
+                )
     if admission_only:
         if (
             record.pending_seed
             or (preserve_seed_id and (current is None or current.seed_id != preserve_seed_id))
             or (not preserve_seed_id and current is not None)
         ):
-            print("Launch intent changed after planning; refresh and retry.", file=sys.stderr)
-            return 3
+            return launch_failure.refuse(
+                record_path, "launch-intent-changed",
+                "Launch intent changed after planning; refresh and retry.", execution=execution,
+            )
         current = None
     if record.pending_seed:
         current = launch_seed_state.stage(record_path)
     if seed_id and (current is None or current.seed_id != seed_id):
-        print("Staged launch prompt is missing or superseded; refresh and retry.", file=sys.stderr)
-        return 3
+        return launch_failure.refuse(
+            record_path, "staged-seed-missing-or-superseded",
+            "Staged launch prompt is missing or superseded; refresh and retry.", execution=execution,
+        )
     if current is not None and current.handoff_id:
-        print(
+        return launch_failure.refuse(
+            record_path, "previous-seed-handoff-unconfirmed",
             "A previous launch-prompt handoff is in progress or unconfirmed; "
             "the seed is retained, but will not be submitted twice.",
-            file=sys.stderr,
+            execution=execution,
         )
-        return 3
     receipt = None
-    argv = command
+    argv: list[str] | None = command
     if invoke and current is not None:
         if Path(command[0]).name.lower() in {"gh", "gh.exe"} and command[1:2] == ["copilot"]:
-            print(
+            return launch_failure.refuse(
+                record_path, "intermediary-backend-refused",
                 "Launch prompt remains staged: gh copilot is an intermediary, "
                 "not a confirmed Copilot startup boundary. Configure a direct "
                 "Copilot executable before retrying.",
-                file=sys.stderr,
+                execution=execution,
             )
-            return 3
-        cold_error = _final_cold_error(record)
+        if fast_admission:
+            from . import fast_launch_guard
+            cold_error = fast_launch_guard.fast_cold_refusal_message(record, planned_status=planned_status, own_pane=own_pane)
+        else:
+            cold_error = _final_cold_error(record)
         if cold_error:
-            print(cold_error, file=sys.stderr)
-            return 3
+            return launch_failure.refuse(record_path, "seeded-cold-check-refused", cold_error, execution=execution)
         receipt = launch_seed_state.take(record_path, seed_id=current.seed_id)
         if receipt["seed"] is None:
-            print("Launch prompt was already handed off or superseded; refresh and retry.", file=sys.stderr)
-            return 3
+            return launch_failure.refuse(
+                record_path, "seed-already-handed-off-or-superseded",
+                "Launch prompt was already handed off or superseded; refresh and retry.",
+                execution=execution,
+            )
+        from . import embody_resume
+
         seed = receipt["seed"]["text"]
         argv = embody_resume.with_seed(command, seed)
         if execution:
@@ -691,12 +830,12 @@ def _prepare(
             record_path, current.seed_id, command, execution.child() if execution else None,
         )
         if argv is None:
-            print(
+            return launch_failure.refuse(
+                record_path, "setup-boundary-unsupported",
                 "Launch prompt remains staged: this launcher must adopt "
                 "the required launch-seed/attempt invocation boundary or use normalized setup.",
-                file=sys.stderr,
+                execution=execution,
             )
-            return 3
     child_environment = execution.environment(invoke=invoke) if execution else None
     if child_environment is None and launch_execution.NATIVE_HINT_ENV in os.environ:
         child_environment = os.environ.copy()
@@ -707,7 +846,7 @@ def _prepare(
         child_environment = dict(child_environment if child_environment is not None else os.environ)
         child_environment.pop(ENVIRONMENT_KEY, None)
     return PreparedLaunch(
-        argv, receipt, child_environment, current.seed_id if current is not None and not invoke else None,
+        cast(list[str], argv), receipt, child_environment, current.seed_id if current is not None and not invoke else None,
     )
 
 
@@ -715,17 +854,25 @@ def _launch(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
+    automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
 ) -> int:
+    from . import worktree_lifecycle
+
+    started_at = time.time()
     # Head writers use this record lock, not the independent launch lease.
     with (
+        worktree_lifecycle.guard(record_path)
+        if admission_only and (native_resume_session is not None or _headed_session(command) is None)
+        else nullcontext()
+    ), (
         tracking._RecordLock(record_path, require_sidecar=True)
         if native_resume_session is not None else nullcontext()
     ):
         prepared = _prepare(
             record_path, command, invoke=invoke, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-            execution=execution,
+            automatic_restore=automatic_restore, execution=execution,
         )
         if isinstance(prepared, int):
             return prepared
@@ -752,7 +899,7 @@ def _launch(
             # consumers must not allocate a new one.
             process = subprocess.Popen(
                 argv, stdout=sys.stdout, stderr=sys.stderr,
-                **({"env": child_environment} if child_environment is not None else {}),
+                **cast(dict[str, Any], {"env": child_environment} if child_environment is not None else {}),
                 **({} if _interactive_console() else no_window_kwargs()),
             )
         except (OSError, ValueError) as exc:
@@ -760,9 +907,22 @@ def _launch(
 
             _cleanup_startup_command(argv)
             restored = launch_seed_state.restore(record_path, receipt) if receipt else None
-            print(f"Could not start Copilot command: {exc}; seed restoration: {restored}", file=sys.stderr)
-            return 3
+            return launch_failure.refuse(
+                record_path, "backend-start-failed",
+                f"Could not start Copilot command: {exc}; seed restoration: {restored}",
+                execution=execution, error=exc,
+            )
     cleanup_failed = False
+    if not automatic_restore:
+        from . import psmux_restore_store
+
+        try:
+            proj = tracking.load_record(record_path).repo
+        except Exception:
+            proj = None
+        psmux_restore_store.clear_explicit_stop_if_before(
+            record_path.stem, before_ts=started_at, project=proj,
+        )
     if execution:
         execution.spawned(process.pid, invoke=invoke)
     if receipt:
@@ -770,6 +930,7 @@ def _launch(
             launch_seed_state.finish(record_path, receipt)
         except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld, KeyboardInterrupt) as exc:
             cleanup_failed = True
+            launch_failure.observe(record_path, "seed-cleanup-unconfirmed", execution=execution, error=exc)
             print(
                 f"Copilot started, but staged-seed cleanup is unconfirmed: {exc}. "
                 "The retained handoff will not be automatically resubmitted.",
@@ -787,6 +948,7 @@ def _launch(
             continue
 
 
+@tracking_write.foreground_completion()
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record", type=Path, required=True)
@@ -795,6 +957,7 @@ def main() -> int:
     parser.add_argument("--admission-only", action="store_true")
     parser.add_argument("--preserve-seed-id", default=None)
     parser.add_argument("--native-resume-session", default=None)
+    parser.add_argument("--automatic-restore", action="store_true")
     parser.add_argument("--launch-attempt-id", default=None)
     parser.add_argument("--launch-resolution-id", default=None)
     parser.add_argument("--launch-parent-id", default=None)
@@ -803,6 +966,7 @@ def main() -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a launch command is required")
+    correlation = None
     try:
         correlation = (
             launch_execution.Correlation(
@@ -816,11 +980,14 @@ def main() -> int:
             admission_only=args.admission_only,
             preserve_seed_id=args.preserve_seed_id,
             native_resume_session=args.native_resume_session,
+            automatic_restore=args.automatic_restore,
             correlation=correlation,
         )
     except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:
-        print(f"Could not hand off staged launch prompt: {exc}", file=sys.stderr)
-        return 3
+        return launch_failure.refuse(
+            args.record, "seed-handoff-failed", f"Could not hand off staged launch prompt: {exc}",
+            error=exc, correlation=correlation,
+        )
 
 
 if __name__ == "__main__":

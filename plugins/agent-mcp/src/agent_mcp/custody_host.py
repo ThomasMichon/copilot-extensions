@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import hmac
 import json
 import logging
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from agent_procutil.daemon_instances import daemon_entrypoint
 
@@ -19,22 +21,24 @@ from .custody_contract import CONTRACT, host_descriptor, supports
 from .custody_intake import ClientIntake
 from .custody_session import CustodySession
 from .custody_wire import MAX_FRAME
+from .ipc import _join_cleanup
 from .request_context import CONTEXT_VERSION, request_root
-from .serve import Server, _join_cleanup
+from .serve import Server
 
 log = logging.getLogger("agent-mcp.custody")
 _RETRY_SECONDS = 30
+_Signature = tuple[str, tuple[int, int, int] | None]
 
 
 @dataclass(eq=False)
 class HostedSession:
-    owner: CustodySession
+    owner: Any
     connector: BackendConnector
     writer: asyncio.StreamWriter
     generation: str | None = None
-    signature: tuple | None = None
-    adopted_signature: tuple | None = None
-    migration: asyncio.Task | None = None
+    signature: _Signature | None = None
+    adopted_signature: _Signature | None = None
+    migration: asyncio.Task[None] | None = None
     retry_at: float = 0
     closing: bool = False
 
@@ -47,7 +51,10 @@ class CustodyHost(Server):
     yet. Only actually equivalent stdio contexts are eligible.
     """
 
-    def __init__(self, socket_path, backend_handle, runtime_root, **options):
+    def __init__(
+        self, socket_path: str | Path, backend_handle: str | Path,
+        runtime_root: str | Path, **options: Any,
+    ) -> None:
         root = Path(runtime_root)
         if not root.is_absolute() or not root.is_dir():
             raise ValueError("custody requires an existing absolute installation root")
@@ -63,16 +70,16 @@ class CustodyHost(Server):
         self._runtime_root = None
         self.sessions: set[HostedSession] = set()
 
-    async def _start_control_listener(self):
+    async def _start_control_listener(self) -> None:
         return None
 
-    def _authenticated(self, request):
+    def _authenticated(self, request: dict[str, Any]) -> bool:
         token = request.get("token")
         return self._token is None or (
             isinstance(token, str) and hmac.compare_digest(token, self._token)
         )
 
-    async def _dispatch(self, request):
+    async def _dispatch(self, request: Any) -> dict[str, Any]:
         if not isinstance(request, dict) or not self._authenticated(request):
             return {"ok": False, "error": "unauthorized"}
         self._touch()
@@ -87,10 +94,14 @@ class CustodyHost(Server):
             }
         return {"ok": False, "error": "custody supports attach and ping only"}
 
-    def _configuration(self, request):
+    def _configuration(self, request: dict[str, Any]) -> Any:
+        from .source_serving import same_directory
+
+        installation_root = request.get("installation_root")
         if (
             not supports(request.get("custody"))
-            or request.get("installation_root") != str(self.installation)
+            or not isinstance(installation_root, str)
+            or not same_directory(Path(installation_root), self.installation)
             or not isinstance(request.get("bridge"), str) or not request["bridge"]
             or not isinstance(request.get("execution_context"), dict)
         ):
@@ -99,10 +110,10 @@ class CustodyHost(Server):
             request["bridge"], request, load_config, repository_root=request_root(request),
         )
 
-    def _selection(self):
+    def _selection(self) -> _Signature:
         return selection_signature(self.installation, self.backend_handle)
 
-    async def _migrate(self, entry):
+    async def _migrate(self, entry: HostedSession) -> None:
         try:
             await entry.owner.handover(entry.connector)
             entry.generation = entry.connector.generation
@@ -113,7 +124,7 @@ class CustodyHost(Server):
             if entry.owner.state.uncertain:
                 entry.writer.close()
 
-    def inspect_sessions(self):
+    def inspect_sessions(self) -> None:
         """Schedule independent handovers; never wait for one client's mutation."""
         for entry in tuple(self.sessions):
             if entry.owner.state.uncertain:
@@ -134,7 +145,7 @@ class CustodyHost(Server):
             entry.signature = signature
             entry.migration = asyncio.create_task(self._migrate(entry))
 
-    async def _sweep_loop(self):
+    async def _sweep_loop(self) -> None:
         try:
             while True:
                 await asyncio.sleep(1)
@@ -143,7 +154,7 @@ class CustodyHost(Server):
         except asyncio.CancelledError:
             pass
 
-    async def _settle(self, entry):
+    async def _settle(self, entry: HostedSession) -> None:
         entry.closing = True
         if entry.migration is not None:
             await asyncio.gather(entry.migration, return_exceptions=True)
@@ -152,7 +163,9 @@ class CustodyHost(Server):
         except Exception:
             log.warning("custody client teardown incomplete; accepted effects may be unknown")
 
-    async def _run_session(self, request, reader, writer):
+    async def _run_session(
+        self, request: dict[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> None:
         if not self._authenticated(request):
             await self._send(writer, {"ok": False, "error": "unauthorized"})
             return
@@ -171,7 +184,7 @@ class CustodyHost(Server):
         write_lock = asyncio.Lock()
         attached = False
 
-        async def sink(message):
+        async def sink(message: dict[str, Any]) -> None:
             wire = (json.dumps(message, allow_nan=False) + "\n").encode()
             if len(wire) > MAX_FRAME:
                 raise ValueError("client output frame exceeds its byte budget")
@@ -179,7 +192,7 @@ class CustodyHost(Server):
                 writer.write(wire)
                 await writer.drain()
 
-        async def ready():
+        async def ready() -> None:
             nonlocal attached
             reply = {"ok": True, "attached": True, "custody": CONTRACT}
             if required_mode:
@@ -190,7 +203,9 @@ class CustodyHost(Server):
             await self._send(writer, reply)
             attached = True
 
-        owner = CustodySession(cfg, sink, required_trace_bookkeeping=required_mode)
+        owner: Any = cast(Any, CustodySession)(
+            cfg, sink, required_trace_bookkeeping=required_mode,
+        )
         entry = HostedSession(owner, connector, writer)
         self._attached += 1
         self._touch()
@@ -199,7 +214,7 @@ class CustodyHost(Server):
             entry.generation = connector.generation
             entry.adopted_signature = connector.signature
             self.sessions.add(entry)
-            await ClientIntake(owner, reader, on_eof=owner.client_eof).run()
+            await cast(Any, ClientIntake)(owner, reader, on_eof=owner.client_eof).run()
         except Exception as exc:
             if not attached:
                 await self._send(writer, execution_context.config_failure(exc))
@@ -215,7 +230,7 @@ class CustodyHost(Server):
                 self._touch()
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     """Explicit internal provider entrypoint; does not alter current selection."""
     import argparse
 
@@ -234,7 +249,7 @@ def main(argv=None):
     "agent-mcp-custody", source=__file__, purpose="production",
     runtime_root=lambda socket_path, backend_handle, runtime_root: str(Path(socket_path).parent),
 )
-def _run_host(socket_path, backend_handle, runtime_root):
+def _run_host(socket_path: str, backend_handle: str, runtime_root: str) -> int:
     from . import __version__
 
     server = CustodyHost(socket_path, backend_handle, runtime_root, version=__version__)

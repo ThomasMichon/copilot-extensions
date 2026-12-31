@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import runpy
 from typing import Callable, ContextManager, Iterator
 
 import importlib.machinery
@@ -42,6 +43,77 @@ STATIC_BUILD = (
     '[build-system]\nrequires = ["setuptools>=68"]\n'
     'build-backend = "setuptools.build_meta"\n'
 )
+
+
+def test_driver_connector_build_and_static_admission_share_complete_resources() -> None:
+    source = ROOT / "plugins/agent-remote-driver"
+    helper = runpy.run_path(str(ROOT / "libs/versioned-runtime/standalone_build.py"))
+    selected = helper["application_resources"](source, "agent_remote_driver_app")
+    metadata, admitted = resources.build_inputs(source, root=ROOT)
+    project = metadata["project"]
+    assert isinstance(project, dict) and project["name"] == "agent-remote-driver"
+    assert {
+        "agent_remote_driver_app/" + name: path for name, path in selected.items()
+    } == admitted
+    expected = {
+        "plugin.json",
+        *(
+            path.relative_to(source).as_posix()
+            for path in (source / "extensions").rglob("*.mjs")
+        ),
+        *(
+            path.relative_to(source).as_posix()
+            for path in (source / "extensions").rglob("native-connector.json")
+        ),
+        "extensions/agent-remote-driver/sdk-compat.mjs",
+        "extensions/agent-remote-driver/native-connector.mjs",
+        *(
+            "extensions/agent-remote-driver/core/" + name
+            for name in (
+                "announce.mjs", "bridge-endpoint.mjs", "delivery.mjs", "delivery-state.mjs",
+                "extension.mjs", "machine-context.mjs", "metadata.mjs", "native-connector.mjs",
+                "plugin-readiness.mjs", "questions.mjs", "remote-driver.mjs",
+                "retained-delivery.mjs", "sdk-compat.mjs",
+            )
+        ),
+        "extensions/agent-remote-driver/headed/connection.mjs",
+        "extensions/agent-remote-driver/headed/acp-adapter.mjs",
+    }
+    assert set(selected) == {"_runtime_assets/" + name for name in expected}
+    compatibility = selected["_runtime_assets/extensions/agent-remote-driver/sdk-compat.mjs"]
+    assert compatibility.read_bytes() == (
+        ROOT / "libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/sdk-compat.mjs"
+    ).read_bytes()
+
+
+def test_driver_connector_acquisition_retains_its_nonpackaged_build_owner() -> None:
+    import build_python_artifacts as builder
+    import local_install_source as local
+
+    roots = local._build_input_roots(ROOT, ("agent-remote-driver",), builder)
+    helper = ROOT / "libs/versioned-runtime/standalone_build.py"
+    assert any(helper.is_relative_to(path) for path in roots)
+    _metadata, packaged = resources.build_inputs(ROOT / "plugins/agent-remote-driver", root=ROOT)
+    assert helper not in packaged.values()
+
+
+def test_driver_connector_sdist_reuses_its_packaged_bytes(tmp_path: Path) -> None:
+    import shutil
+
+    source = ROOT / "plugins/agent-remote-driver"
+    helper = runpy.run_path(str(ROOT / "libs/versioned-runtime/standalone_build.py"))
+    selected = helper["application_resources"](source, "agent_remote_driver_app")
+    for relative, original in selected.items():
+        target = tmp_path / "src/agent_remote_driver_app" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, target)
+    recovered = helper["application_resources"](tmp_path, "agent_remote_driver_app")
+    assert set(recovered) == set(selected)
+    assert all(value is None for value in recovered.values())
+    assert all(
+        (tmp_path / "src/agent_remote_driver_app" / name).read_bytes() == original.read_bytes()
+        for name, original in selected.items()
+    )
 
 
 def test_gateway_build_context_contains_the_canonical_runtime_and_cache_closure() -> None:
@@ -228,6 +300,58 @@ def test_noncanonical_containers_location_does_not_borrow_hook_authority(
     root = None if root_kind == "absent" else tmp_path / "other"
     with pytest.raises(PromotionArtifactError, match="unsupported executable"):
         resources.build_inputs(container_project, root=root)
+
+
+@pytest.fixture
+def published_container_project(tmp_path: Path) -> Path:
+    source = tmp_path / "plugins/agent-containers"
+    _write(
+        source / "pyproject.toml",
+        (STATIC_BUILD + '[project]\nname = "agent-containers"\nversion = "1.0"\n').encode(),
+    )
+    _write(source / "setup.py", (ROOT / "plugins/agent-containers/setup.py").read_bytes())
+    _write(source / "runtime-source.json", b"{}\n")
+    _write(
+        source / "_standalone_runtime_build.py",
+        (ROOT / "libs/versioned-runtime/standalone_build.py").read_bytes(),
+    )
+    for destination in RESOURCE_NAMES.values():
+        _write(source / "src" / destination, b"# embedded resource\n")
+    return source
+
+
+def test_containers_admits_a_published_application_with_its_resources_embedded(
+    published_container_project: Path, tmp_path: Path,
+) -> None:
+    data, admitted = resources.build_inputs(published_container_project, root=tmp_path)
+    assert data["project"] == {"name": "agent-containers", "version": "1.0"}
+    assert admitted == {}
+
+
+@pytest.mark.parametrize("destination", list(RESOURCE_NAMES.values()), ids=list(RESOURCE_NAMES))
+def test_containers_refuses_a_published_application_missing_an_embedded_resource(
+    published_container_project: Path, tmp_path: Path, destination: str,
+) -> None:
+    (published_container_project / "src" / destination).unlink()
+    with pytest.raises(PromotionArtifactError, match="missing runtime resource: " + destination):
+        resources.build_inputs(published_container_project, root=tmp_path)
+
+
+@pytest.mark.parametrize("fault", ["helper-missing", "helper-tamper", "unpublished"])
+def test_containers_refuses_a_published_application_with_foreign_build_ownership(
+    published_container_project: Path, tmp_path: Path, fault: str,
+) -> None:
+    source = published_container_project
+    message = "included runtime build helper differs"
+    if fault == "helper-missing":
+        (source / "_standalone_runtime_build.py").unlink()
+    elif fault == "helper-tamper":
+        (source / "_standalone_runtime_build.py").write_bytes(b"raise AssertionError\n")
+    else:
+        (source / "runtime-source.json").unlink()
+        message = "runtime build helper differs from the trusted builder"
+    with pytest.raises(PromotionArtifactError, match=message):
+        resources.build_inputs(source, root=tmp_path)
 
 
 def test_ordinary_static_package_needs_no_runtime_resources(tmp_path: Path) -> None:

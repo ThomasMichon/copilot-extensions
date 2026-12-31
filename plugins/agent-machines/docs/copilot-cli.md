@@ -9,6 +9,10 @@ Use the exact Agent Machines executable from the current session's command
 catalog. The commands below abbreviate that executable as `agent-machines`.
 `--copilot PATH`, before the operation, selects a particular native front door.
 It otherwise uses the current execution environment's `copilot`.
+On Windows, if that selection is an App Execution Alias, the command refuses
+before launching it. Pass `--copilot PATH` with the installed Copilot package
+executable instead of the alias. The command does not switch to another
+installation or bypass owned process containment.
 
 ## Inspect before changing
 
@@ -130,5 +134,5 @@ Ordinary Bridge ACP launches now inherit native update policy instead of
 adding an unconditional opt-out. Explicit caller opt-outs still work.
 Isolated acquisition, test and sandbox pins remain independent.
 
-See [the operator skill](../skills/controlling-copilot-updates/SKILL.md) and
+See [the operator skill](../runbooks/controlling-copilot-updates/RUNBOOK.md) and
 [requirement configuration](configuration.md) for the other ownership boundary.

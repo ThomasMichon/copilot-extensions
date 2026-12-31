@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
+import os
 import re
 import uuid
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from candidate_qualification_receipt import regular_bytes
 from promotion_unit_contract import decode_json
@@ -16,7 +18,9 @@ FILES = {"candidate.bundle", "candidate.json"}
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
-def validate_record(record: object, *, dev_sha: str, main_before: str, candidate_sha: str) -> dict:
+def validate_record(
+    record: object, *, dev_sha: str, main_before: str, candidate_sha: str,
+) -> dict[str, Any]:
     if (
         not isinstance(record, dict) or set(record) != {
             "schema", "version", "dev_sha", "main_before", "candidate_sha",
@@ -48,8 +52,8 @@ def validate_record(record: object, *, dev_sha: str, main_before: str, candidate
 
 
 def export_candidate(
-    directory: Path, *, repo: Path, report: dict, content_tree: str, prepared_at: str,
-) -> dict:
+    directory: Path, *, repo: Path, report: dict[str, Any], content_tree: str, prepared_at: str,
+) -> dict[str, Any]:
     import promote_release as promotion
 
     directory.mkdir(parents=True, exist_ok=False)
@@ -83,7 +87,7 @@ def export_candidate(
 
 def import_candidate(
     directory: Path, *, repo: Path, dev_sha: str, main_before: str, candidate_sha: str,
-) -> dict:
+) -> dict[str, Any]:
     """Import only object data and recheck the full candidate and content trees."""
     import promote_release as promotion
 
@@ -118,9 +122,10 @@ def import_candidate(
     state = decode_json(promotion._git(
         ["show", record["candidate_sha"] + ":" + promotion.PIPELINE_STATE_PATH], cwd=repo,
     ))
-    last = state.get("last_promotion", {})
+    last = state.get("last_promotion") if isinstance(state, dict) else None
     if (
-        last.get("dev_head") != dev_sha or last.get("main_before") != main_before
+        not isinstance(last, dict)
+        or last.get("dev_head") != dev_sha or last.get("main_before") != main_before
         or last.get("promoted_at") != record["prepared_at"]
     ):
         raise ValueError("frozen candidate state differs from its preparation")
@@ -131,7 +136,7 @@ def publish_frozen(
     directory: Path, *, repo: Path, dev_head: str, main_head: str,
     promotion_time: str | None, python_artifacts_dir: Path | None,
     push: bool, candidate_branch: str | None, candidate_sha: str,
-) -> dict:
+) -> dict[str, Any]:
     import promote_release as promotion
     from promotion_python_artifacts import validate_composed_artifacts
 
@@ -151,8 +156,14 @@ def publish_frozen(
             python_artifacts_dir, scratch=scratch, content_tree=record["content_tree"],
             dev_head=dev_head, main_before=main_head,
         )
-        if push:
-            promotion.push_candidate(record["candidate_sha"], candidate_branch, cwd=scratch, git=promotion._git)
+        if push and candidate_branch:
+            if TYPE_CHECKING:
+                from promotion_candidate import push_candidate
+            else:
+                # Preserve the publication seam on the promotion module.
+                from promote_release import push_candidate
+
+            push_candidate(record["candidate_sha"], candidate_branch, cwd=scratch, git=promotion._git)
     finally:
         promotion.remove_scratch_worktree(scratch, repo=repo)
     return {
@@ -168,7 +179,9 @@ def main() -> None:
     parser.add_argument("--dev-sha", required=True)
     parser.add_argument("--main-before", required=True)
     parser.add_argument("--candidate-sha", required=True)
-    parser.add_argument("--checkout", type=Path)
+    parser.add_argument(
+        "--checkout", type=Path, help="Check out the candidate in a detached worktree without Git hooks.",
+    )
     parser.add_argument("--build-artifacts", type=Path)
     parser.add_argument("--validate-artifacts", type=Path)
     parser.add_argument("--reuse-artifacts-repository")
@@ -181,7 +194,8 @@ def main() -> None:
         import promote_release as promotion
 
         promotion._git(
-            ["worktree", "add", "--detach", str(args.checkout.resolve()), record["candidate_sha"]],
+            ["-c", f"core.hooksPath={os.devnull}", "worktree", "add", "--detach",
+             str(args.checkout.resolve()), record["candidate_sha"]],
             cwd=args.repo,
         )
     if args.build_artifacts is not None:

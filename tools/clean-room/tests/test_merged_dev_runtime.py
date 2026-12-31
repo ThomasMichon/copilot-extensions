@@ -20,14 +20,13 @@ SCENARIO = Path(__file__).resolve().parents[1] / "scenarios" / "merged-dev-runti
     ("agent-machines", "init.sh", "provision"),
     ("agent-ssh", "install.sh", "provision"),
     ("agent-pull-requests", "install.sh", "provision"),
-    ("budget-guidance", "install.sh", "provision"),
     ("agent-worktrees", "install.sh", "provision"),
     ("agent-dispatch", "install.sh", "install"),
     ("agent-index", "install.sh", "install"),
     ("agent-logger", "install.sh", "provision"),
     ("agent-vault", "install.sh", "provision"),
 ])
-def test_fresh_installer_action_publishes_required_command(plugin, installer, action):
+def test_fresh_installer_action_publishes_required_command(plugin: str, installer: str, action: str) -> None:
     bash = shutil.which("bash")
     if not bash:
         pytest.skip("Bash unavailable")
@@ -37,13 +36,13 @@ def test_fresh_installer_action_publishes_required_command(plugin, installer, ac
         [bash, "-c", 'set -eu\nPLUGIN="$1"\n' + selection
          + '\nprintf "%s\\n%s\\n" "$INSTALLER" "$INSTALL_ACTION"', "scenario-selection", plugin],
         capture_output=True, text=True, timeout=10,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [installer, action]
 
 
-def _version_witness(plugin, version_command, reported):
+def _version_witness(plugin: str, version_command: str, reported: str) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
     if not bash:
         pytest.skip("Bash unavailable")
@@ -59,7 +58,7 @@ def _version_witness(plugin, version_command, reported):
          + "\n_verify_source_version", "source-version", generation,
          reported.format(plugin=plugin, generation=generation), plugin, version_command],
         capture_output=True, text=True, timeout=10,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
     )
 
 
@@ -82,13 +81,13 @@ def _version_witness(plugin, version_command, reported):
     ("{plugin}\n1.2.3", False),
     ("other-command\n{generation}", False),
 ])
-def test_source_version_witness_matches_the_exact_command_field(plugin, version_command, reported, accepted):
+def test_source_version_witness_matches_the_exact_command_field(plugin: str, version_command: str, reported: str, accepted: bool) -> None:
     result = _version_witness(plugin, version_command, reported)
     assert (result.returncode == 0) is accepted, result.stdout + result.stderr
 
 
 @pytest.mark.skipif(os.name == "nt", reason="native POSIX scenario")
-def test_source_version_witness_accepts_argparse_wrapping(capsys):
+def test_source_version_witness_accepts_argparse_wrapping(capsys: pytest.CaptureFixture[str]) -> None:
     generation = "1.2.3+source." + "a" * 40 + "." + "0" * 16
     parser = argparse.ArgumentParser(
         formatter_class=lambda prog: argparse.HelpFormatter(prog, width=len(generation) + 1),
@@ -113,6 +112,6 @@ def test_source_version_witness_accepts_argparse_wrapping(capsys):
     ("agent-index\n{generation}", False),
     ("1.2.3", False),
 ])
-def test_index_source_version_witness_requires_the_exact_bare_generation(reported, accepted):
+def test_index_source_version_witness_requires_the_exact_bare_generation(reported: str, accepted: bool) -> None:
     result = _version_witness("agent-index", "agent-index version", reported)
     assert (result.returncode == 0) is accepted, result.stdout + result.stderr

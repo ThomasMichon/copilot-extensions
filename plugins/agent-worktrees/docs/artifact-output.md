@@ -7,6 +7,24 @@ created final compartment. It uses the existing
 It does not copy or move existing user files, discover an account, change
 configuration, activate a service or maintain a destination inventory.
 
+## Staged input is not a destination
+
+A caller may prepare an authorized deliverable in permitted session storage
+and supply its complete content through the existing bounded `files` input.
+The CLI accepts text, not a path or session identifier. Do not reinterpret
+an artifact name as a file, submit partial reads, or use session storage
+as the native allocation root. The same destination checks still apply.
+
+Choose the delivery method **before** allocation. For an authorized local
+OneDrive sync folder, [ordinary file copy](../../agent-conduct-guidance/docs/artifact-lifecycle.md#local-onedrive-copy)
+from a finished session file is a separate route. It does not invoke
+`output-produce` or require a cloud API. The reparse-point refusal below
+applies to this native allocator, not to every filesystem copy.
+
+If native production is required, its checks still apply. Version 1 does
+not accept a foreign receipt. Keep any failed or uncertain allocation
+with its original owner; never retry it through a different route.
+
 ## Negotiate, resolve, then produce
 
 Use the selected runtime's exact command. First request:

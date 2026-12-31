@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from collections.abc import Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_task_models import RelationshipReconcileBody
 from .queue import TaskQueue
 from .queue_records import TaskError
@@ -16,14 +18,14 @@ def register_task_relationship_routes(
     app: FastAPI,
     queue: TaskQueue,
     *,
-    control_token: str | None,
-    emit_event: Callable[[str, dict], None],
+    control_token: ControlTokenLike,
+    emit_event: Callable[[str, dict[str, Any]], None],
 ) -> None:
     @app.get("/tasks/{task_id}/relationship")
     def get_task_relationship(
         task_id: str,
         event_id: int | None = Query(None, ge=1, le=2**63 - 1),
-    ) -> dict | None:
+    ) -> dict[str, Any] | None:
         if queue.get(task_id) is None:
             raise HTTPException(404, detail="no such task")
         return queue.task_relationship(task_id, event_id=event_id)
@@ -46,7 +48,7 @@ def register_task_relationship_routes(
             )
         ],
     )
-    def reconcile_task_relationship(task_id: str, body: RelationshipReconcileBody) -> dict:
+    def reconcile_task_relationship(task_id: str, body: RelationshipReconcileBody) -> dict[str, Any]:
         try:
             return queue.reconcile_task_relationship(task_id, event_id=body.event_id)
         except TaskError as exc:

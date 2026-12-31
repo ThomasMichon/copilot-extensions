@@ -1,0 +1,6 @@
+---
+description: 'Decide AI-assistance disclosure and persona-neutral content before publishing'
+alwaysApply: true
+---
+
+[owner: ai-attribution] Before publishing, classify this contribution's audience: self-authored (no other party's content/participation yet), inline reply on an automated review bot's own comment thread (not a PR-level review/verdict), or response to another party's PR/issue/thread; also check if target host is operator-only (`internal_host`). Disclose AI assistance prominently whenever addressing another party (incl. PR-level reviews engaging bot findings) in public/private repos including operator-owned; `internal_host`, self-authored, or bot-comment-only inline replies may omit by default. Keep public artifacts persona-neutral, strip secrets/private IDs/hosts/paths/accounts/records/rationale, use generic placeholders, and audit live; Invoke the `ai-attribution` skill for the full workflow. Public codename+suffix may equal worktree ID; legacy machine-name IDs stay private.

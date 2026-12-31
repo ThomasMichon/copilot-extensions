@@ -20,7 +20,7 @@ import copy
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from string import Formatter
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - pyyaml is a hard dependency
     yaml = None  # type: ignore[assignment]
 
 from .repo_trust import has_symlink_ancestor, path_traverses_symlink, repo_config_is_trusted
+from .config_analytics import ANALYTICS_DEFAULTS, AnalyticsConfig
 from .config_process_logs import ProcessLogArchiveConfig
 from .config_sync_protection import SYNC_PROTECTION_DEFAULTS, SyncProtectionConfig
 from .config_sync_policy import SyncPolicyConfig
@@ -87,6 +88,10 @@ DEFAULTS: dict[str, Any] = {
         # source sets its own name to run in parallel.
         "lock_name": "session-sync.lock",
         "usage_capture": True,
+        # Opt-in rollout gate for sharded v2 usage-evidence on single oversized
+        # sessions (>20,000 rows or >16 MiB); enable after readers/transfers
+        # support v2 manifests and canonical shards.
+        "usage_capture_sharded": False,
         # Target-independent post-push notify. After any successful push the
         # engine fires a best-effort HTTP POST to `url` (JSON body
         # {"machine": <machine>}; `{machine}` in the url is also substituted),
@@ -181,6 +186,8 @@ DEFAULTS: dict[str, Any] = {
         # Index db path; None -> <home>/review-catalog.db.
         "db_path": None,
     },
+    # Scheduled JSON-only fleet analytics compilation + optional post-compile trigger.
+    "analytics": ANALYTICS_DEFAULTS,
 }
 
 REPO_CONFIG_FILENAMES: tuple[str, ...] = (
@@ -257,14 +264,13 @@ class RepositoryConfigError(ValueError):
 def home_dir() -> Path:
     """Return the agent-logger runtime/home directory.
 
-    Honors ``$AGENT_LOGGER_HOME``; defaults to ``~/.agent-logger``. This is a
-    *local* directory and must never be a cloud-synced folder (an active
-    SQLite state DB lives here in later phases).
+    Honors ``$AGENT_LOGGER_HOME``; defaults to the active footprint's
+    ``agent-logger`` root. This is a *local* directory and must never be a
+    cloud-synced folder (an active SQLite state DB lives here in later phases).
     """
-    env = os.environ.get("AGENT_LOGGER_HOME")
-    if env:
-        return Path(env).expanduser()
-    return Path.home() / ".agent-logger"  # marketplace-isolation: allow legacy compatibility root
+    from agent_procutil.footprint import peer_root
+
+    return peer_root("agent-logger")
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -646,7 +652,9 @@ def _load_repo_config(path: Path) -> dict[str, Any]:
     return result
 
 
-class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
+class Config(
+    ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig, AnalyticsConfig
+):
     """Resolved agent-logger configuration."""
 
     def __init__(
@@ -663,6 +671,7 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
         self.repo_config_path = repo_config_path
         self.repo_root = repo_root
         self._machine_origin = _machine_origin
+        self.configuration_provenance: dict[str, Any] = {}
         _ = self.process_log_reclamation
         _ = self.sync_protection
 
@@ -677,7 +686,7 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
 
     @property
     def sync_target(self) -> str:
-        return self._data.get("sync", {}).get("target", "local")
+        return cast(str, self._data.get("sync", {}).get("target", "local"))
 
     @property
     def sync_path(self) -> Path:
@@ -694,6 +703,9 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
         configured = self._data.get("sync", {}).get("source")
         if configured:
             return Path(configured).expanduser()
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        if override and os.path.isabs(override):
+            return Path(override)
         return Path.home() / ".copilot"
 
     @property
@@ -813,7 +825,7 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
 
     @property
     def log_path_template(self) -> str:
-        return self._data.get("log", {}).get("path_template", DEFAULTS["log"]["path_template"])
+        return cast(str, self._data.get("log", {}).get("path_template", DEFAULTS["log"]["path_template"]))
 
     @property
     def log_root(self) -> Path:
@@ -824,15 +836,15 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
 
     @property
     def log_timezone(self) -> str | None:
-        return self._data.get("log", {}).get("timezone")
+        return cast("str | None", self._data.get("log", {}).get("timezone"))
 
     @property
     def voice_pack(self) -> str:
-        return self._data.get("log", {}).get("voice_pack", "none")
+        return cast(str, self._data.get("log", {}).get("voice_pack", "none"))
 
     @property
     def note_marker(self) -> str:
-        return self._data.get("log", {}).get("note_marker", DEFAULTS["log"]["note_marker"])
+        return cast(str, self._data.get("log", {}).get("note_marker", DEFAULTS["log"]["note_marker"]))
 
     @property
     def log_template(self) -> str | None:
@@ -844,23 +856,23 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
 
     @property
     def narration_style(self) -> str | None:
-        return self._data.get("log", {}).get("narration_style")
+        return cast("str | None", self._data.get("log", {}).get("narration_style"))
 
     @property
     def exemplars(self) -> str | list[str] | None:
-        return self._data.get("log", {}).get("exemplars")
+        return cast("str | list[str] | None", self._data.get("log", {}).get("exemplars"))
 
     @property
     def closing_remark(self) -> str | None:
-        return self._data.get("log", {}).get("closing_remark")
+        return cast("str | None", self._data.get("log", {}).get("closing_remark"))
 
     @property
     def machine_name(self) -> str | None:
-        return self._data.get("machine", {}).get("name")
+        return cast("str | None", self._data.get("machine", {}).get("name"))
 
     @property
     def machine_role(self) -> str | None:
-        return self._data.get("machine", {}).get("role")
+        return cast("str | None", self._data.get("machine", {}).get("role"))
 
     # -- background chronicle -------------------------------------------
 

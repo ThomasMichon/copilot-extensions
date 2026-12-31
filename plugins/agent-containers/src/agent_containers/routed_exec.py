@@ -10,9 +10,13 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .runtime_drivers import Route
 
 
-def _owner_of(target: str):
+def _owner_of(target: str) -> Route | None:
     from . import runtime_drivers  # late: runtime_drivers re-exports this module
 
     return runtime_drivers.owner_of(target)
@@ -29,6 +33,7 @@ class _ExecArgs:
     inherit_env: list[str] = field(default_factory=list)
     workdir: str | None = None
     interactive: bool = False
+    tty: bool = False
     unsupported: list[str] = field(default_factory=list)
 
 
@@ -57,9 +62,14 @@ def _parse_docker_exec(argv: list[str]) -> _ExecArgs | None:
             continue
         if option.startswith("-"):
             letters = option[1:] if not option.startswith("--") else ""
-            if option == "--interactive" or (letters and set(letters) <= {"i", "t"}):
-                parsed.interactive = parsed.interactive or "i" in letters or option == "--interactive"
-            elif option != "--tty":
+            if option == "--interactive":
+                parsed.interactive = True
+            elif option == "--tty":
+                parsed.tty = True
+            elif letters and set(letters) <= {"i", "t"}:
+                parsed.interactive = parsed.interactive or "i" in letters
+                parsed.tty = parsed.tty or "t" in letters
+            else:
                 parsed.unsupported.append(option)
             index += 1
             continue
@@ -80,9 +90,33 @@ def _parse_docker_cp(argv: list[str]) -> tuple[str, str, str] | None:
     return argv[2], target, path
 
 
+def _run_exec(
+    parsed: _ExecArgs, route: Route, *, input_text: str | None, timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    driver, name = route.driver, route.name
+    if parsed.unsupported:
+        raise RuntimeError(
+            f"runtime driver '{driver.name}' cannot express docker exec "
+            f"options {parsed.unsupported}"
+        )
+    env = dict(parsed.env)
+    for key in parsed.inherit_env:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    result = driver.exec(
+        name, parsed.command, user=parsed.user, env=env,
+        workdir=parsed.workdir,
+        stdin=input_text if parsed.interactive else None,
+        timeout=timeout, instance_id=route.instance_id,
+    )
+    return subprocess.CompletedProcess(
+        [driver.name, "exec", name], result.exit_code, result.stdout, result.stderr,
+    )
+
+
 def run_routed(
     argv: list[str], *, input_text: str | None = None, timeout: float = 30.0,
-) -> subprocess.CompletedProcess | None:
+) -> subprocess.CompletedProcess[str] | None:
     """Run a Docker-shaped exec/cp through the owning external driver.
 
     Returns ``None`` (the caller runs ``argv`` unchanged) unless ``argv``
@@ -93,25 +127,7 @@ def run_routed(
         route = _owner_of(parsed.target)
         if route is None:
             return None
-        driver, name = route.driver, route.name
-        if parsed.unsupported:
-            raise RuntimeError(
-                f"runtime driver '{driver.name}' cannot express docker exec "
-                f"options {parsed.unsupported}"
-            )
-        env = dict(parsed.env)
-        for key in parsed.inherit_env:
-            if key in os.environ:
-                env[key] = os.environ[key]
-        result = driver.exec(
-            name, parsed.command, user=parsed.user, env=env,
-            workdir=parsed.workdir,
-            stdin=input_text if parsed.interactive else None,
-            timeout=timeout, instance_id=route.instance_id,
-        )
-        return subprocess.CompletedProcess(
-            [driver.name, "exec", name], result.exit_code, result.stdout, result.stderr,
-        )
+        return _run_exec(parsed, route, input_text=input_text, timeout=timeout)
     copied = _parse_docker_cp(argv)
     if copied is not None:
         source, target, path = copied
@@ -135,6 +151,11 @@ def stream_routed(argv: list[str]) -> list[str]:
     route = _owner_of(parsed.target)
     if route is None:
         return argv
+    if parsed.tty and not getattr(route.driver, "supports_interactive_tty", False):
+        raise RuntimeError(
+            f"runtime driver '{route.driver.name}' streams stdio without allocating an "
+            "interactive terminal (-t/--tty) and cannot run interactive TTY commands"
+        )
     if parsed.unsupported:
         raise RuntimeError(
             f"runtime driver '{route.driver.name}' cannot express docker exec "

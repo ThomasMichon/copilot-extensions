@@ -20,6 +20,28 @@ _PROBE_IDENTITY = ("-c", "user.name=agent-worktrees", "-c", "user.email=agent-wo
 _report_history: ContextVar[
     dict[tuple[tuple[str, ...], str], CompletedProcess[str]] | None
 ] = ContextVar("finalize_report_history", default=None)
+_symbolic_bases: ContextVar[dict[str, tuple[str, ...]] | None] = ContextVar(
+    "finalize_symbolic_bases", default=None,
+)
+
+
+@contextmanager
+def symbolic_base_aliases(overrides: dict[str, str]) -> Iterator[None]:
+    """Map verified fallback commit SHAs back to their symbolic remote-tracking
+    base refs so :func:`creation_point` preserves historical cross-base reset
+    evidence while graph checks run against the verified SHAs."""
+    by_sha: dict[str, list[str]] = {}
+    for symbolic_ref, sha in overrides.items():
+        if symbolic_ref and sha:
+            by_sha.setdefault(sha, []).append(symbolic_ref)
+    if not by_sha:
+        yield
+        return
+    token = _symbolic_bases.set({sha: tuple(refs) for sha, refs in by_sha.items()})
+    try:
+        yield
+    finally:
+        _symbolic_bases.reset(token)
 
 
 @contextmanager
@@ -64,7 +86,7 @@ class Landing:
         """The upstream as people write it (``origin/dev``); checks use the full ref."""
         return self.upstream.removeprefix("refs/remotes/")
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return {"ref": self.ref, "upstream": self.label, "landed": self.landed,
                 "ancestor": self.ancestor, "cherry": self.cherry,
                 "squash": self.squash, "blobs": self.blobs}
@@ -152,8 +174,12 @@ def creation_point(ref: str, cwd: str, *, published_bases: tuple[str, ...] = ())
         return ""
     remote = source.partition("/")[0]
     remote_prefix = f"refs/remotes/{remote}/"
+    aliases = _symbolic_bases.get() or {}
+    expanded_bases = tuple(
+        sym for base in published_bases for sym in aliases.get(base, (base,))
+    )
     sources = {f"refs/remotes/{source}"} | {
-        base for base in published_bases if base.startswith(remote_prefix)
+        base for base in expanded_bases if base.startswith(remote_prefix)
     }
     shadows = sorted(ref.replace("refs/remotes/", "refs/heads/", 1) for ref in sources)
     refs_r = _history_read(
@@ -185,7 +211,7 @@ def creation_point(ref: str, cwd: str, *, published_bases: tuple[str, ...] = ())
                 created = sha
                 break
     return _later_resets_to_source(
-        entries, created, source, published_bases, cwd, names=names,
+        entries, created, source, expanded_bases, cwd, names=names,
     ) if created else ""
 
 
@@ -297,7 +323,7 @@ def _blobs_on_upstream(branch: str, upstream: str, cwd: str) -> bool:
 
 def _blobs_from_base(branch: str, upstream: str, base_sha: str, cwd: str) -> bool:
 
-    def run_git(*args: str):
+    def run_git(*args: str) -> CompletedProcess[str]:
         return git_ops.git(*args, cwd=cwd, check=False)
 
     try:

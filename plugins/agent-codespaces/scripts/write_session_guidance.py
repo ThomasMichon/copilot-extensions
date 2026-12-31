@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 _SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
 _MAX_INPUT_BYTES = 64 * 1024
@@ -105,7 +106,7 @@ def _codespace_map_argv(root: Path, cwd: str | None) -> list[str] | None:
     return [shell, str(script), *extra] if shell and script.is_file() else None
 
 
-def _run_codespace_map(root: Path, payload: dict) -> str:
+def _run_codespace_map(root: Path, payload: dict[str, Any]) -> str:
     cwd = payload.get("cwd")
     valid_cwd = (
         cwd if isinstance(cwd, str) and cwd and os.path.isabs(cwd) and os.path.isdir(cwd)
@@ -114,12 +115,12 @@ def _run_codespace_map(root: Path, payload: dict) -> str:
     argv = _codespace_map_argv(root, valid_cwd)
     if argv is None:
         return ""
-    launch_kwargs = {}
+    launch_kwargs: dict[str, Any] = {}
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", ""):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
         from agent_codespaces._peer_launch import no_window_kwargs
 
-        launch_kwargs = no_window_kwargs()
+        launch_kwargs = dict(no_window_kwargs())
     try:
         completed = subprocess.run(
             argv,
@@ -134,9 +135,19 @@ def _run_codespace_map(root: Path, payload: dict) -> str:
             raise GuidanceRefused(f"CodeSpaces map probe failed: {error}") from error
         return ""
     if completed.returncode and os.environ.get("COPILOT_EXTENSIONS_CONTEXT", ""):
-        detail = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
+        raw_stderr = completed.stderr or b""
+        detail = (
+            raw_stderr.decode("utf-8", errors="replace").strip()
+            if isinstance(raw_stderr, bytes)
+            else str(raw_stderr).strip()
+        )
         raise GuidanceRefused(detail or f"CodeSpaces map probe exited {completed.returncode}")
-    return _producer_context(completed.stdout) if completed.returncode == 0 else ""
+    if completed.returncode != 0:
+        return ""
+    raw_stdout = completed.stdout
+    return _producer_context(
+        raw_stdout if isinstance(raw_stdout, bytes) else str(raw_stdout).encode("utf-8")
+    )
 
 
 def _is_link_or_reparse(path: Path) -> bool:
@@ -150,7 +161,8 @@ def _is_link_or_reparse(path: Path) -> bool:
     )
 
 
-def write_session_guidance(payload: dict, *, home: Path | None = None) -> bool:
+def write_session_guidance(payload: dict[str, Any], *, home: Path | None = None) -> bool:
+    explicit_home = home is not None
     home = home or Path.home()
     session_id = payload.get("sessionId")
     if not isinstance(session_id, str) or not _SESSION_IDENTIFIER.fullmatch(session_id):
@@ -184,8 +196,22 @@ def write_session_guidance(payload: dict, *, home: Path | None = None) -> bool:
 
     temporary: Path | None = None
     try:
-        copilot_root = home / ".copilot"
-        copilot_root.mkdir(exist_ok=True)
+        copilot_override = os.environ.get("COPILOT_HOME", "").strip() if not explicit_home else ""
+        if copilot_override:
+            if not os.path.isabs(copilot_override):
+                return False
+            copilot_root = Path(copilot_override)
+            cursor = copilot_root
+            while True:
+                if cursor.exists() and _is_link_or_reparse(cursor):
+                    return False
+                if cursor.parent == cursor:
+                    break
+                cursor = cursor.parent
+            copilot_root.mkdir(parents=True, exist_ok=True)
+        else:
+            copilot_root = home / ".copilot"
+            copilot_root.mkdir(exist_ok=True)
         if _is_link_or_reparse(copilot_root):
             return False
         state_root = copilot_root / "session-state"

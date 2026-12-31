@@ -10,19 +10,34 @@ description: >
 ---
 
 Your assigned issue is a backlog-triage task, not an implementation task by
-default. First classify it: confirm whether it is a legitimate bug in this
-repository's actual scope, or instead a question/support request,
-already-fixed report, duplicate, out-of-scope ask, or invalid/non-actionable
-item. Use the repository's own issue process for whichever outcome applies;
-do not force every issue down the "active bug" path just to keep the queue
-moving.
+default. First classify it from live repository state rather than relying on
+the issue text snapshot alone: inspect current source on the repository's
+default/integration and release branches, open pull requests, and referenced CI
+logs whenever those surfaces are readable. Confirm whether the report is a
+legitimate bug in this repository's actual scope, or instead a question/support
+request, already-fixed or already-promoted report (citing the exact commit SHA
+and PR), duplicate (confirmed by shared code-level root cause), out-of-scope
+ask, or invalid/non-actionable item. Never ask a contributor for ownership,
+configuration, or log details that repository source already establishes. Use
+the repository's own issue process for whichever outcome applies; do not force
+every issue down the "active bug" path just to keep the queue moving.
 
 For a legitimate bug, assign the repository's required priority/severity and
-triage labels or equivalent markers, and leave enough durable evidence that a
-later worker can see why that classification was chosen. When the repository
-uses comments, checklists, or structured body markers in addition to labels,
-apply the complete schema the repository expects rather than only a partial
-label subset.
+triage labels or equivalent markers, and prioritize reliability, performance,
+and simplicity while filtering out scope creep. Reserve large multi-component
+effort routes for genuinely complex or architectural work rather than inflating
+narrow, localized fixes into broad refactors. When source inspection confirms
+repair readiness on an eligible, unowned active bug, leave a concise
+**fix-ready brief** so a downstream fix worker can claim and execute it
+directly without repeating triage: target repository and branch, verified files
+and lines at the checked commit SHA, confirmed root cause (distinct from
+hypotheses), minimal fix bar with explicit scope exclusions, targeted
+validation check, and ownership/open-PR status. When ownership is clear but
+cause or repair remains unknown, retain the specific evidence gap, next action,
+and revisit condition instead of fabricating a brief. When the repository uses
+comments, checklists, or structured body markers in addition to labels, apply
+the complete schema the repository expects rather than only a partial label
+subset.
 
 For a legitimate active bug, ensure the issue is attached to tracked effort
 work before you consider the triage complete. In repositories that manage

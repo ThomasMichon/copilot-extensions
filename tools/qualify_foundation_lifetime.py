@@ -9,7 +9,8 @@ from pathlib import Path
 import sys
 import time
 
-from _admission_protocol import AlreadyRunningError, acquire
+from _admission_protocol import acquire
+from single_instance_lease import AlreadyRunningError
 from plugin_test_cache import ordinary_cache_root
 from plugin_test_containment import Limits, TestSandbox, isolated_environment, run_contained
 from plugin_test_resources import record_owner, runs_root, venv_root
@@ -21,6 +22,9 @@ MODULES = {
     "first-use": "test_first_use_genesis.py",
     "vault-command": "test_first_use_vault_command.py",
     "vault-bootstrap": "test_first_use_vault_bootstrap.py",
+    "dispatch-original": (
+        "test_first_use_dispatch.py::test_actual_dispatch_original_provision_survives_caller_loss"
+    ),
 }
 
 
@@ -49,16 +53,24 @@ def _run_packet(module: str, python: Path) -> int:
         environment["UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS"] = "1"
         environment["UPDATE_DRIVER_NATIVE_LIFETIME"] = "1"
         environment.pop("UPDATE_DRIVER_NATIVE_SERVICE_LIFETIME", None)
-        if module in {"vault-command", "vault-bootstrap"}:
+        if module in {"vault-command", "vault-bootstrap", "dispatch-original"}:
             environment["UPDATE_DRIVER_NATIVE_SERVICE_LIFETIME"] = "1"
         tests = ROOT / "libs" / "update-driver" / "tests"
+        controls = [str(tests / "test_native_lifetime.py")]
+        if module == "dispatch-original":
+            controls = [
+                str(tests / "test_native_lifetime.py") + "::test_fixture_identity_mismatch_closes_without_termination",
+                str(tests / "test_native_lifetime.py") + "::test_native_worker_survives_submitter_job_only_in_production",
+                str(ROOT / "libs/agent-procutil/tests/test_durable_wmi_job_survival.py"),
+            ]
         try:
             result = run_contained(
                 [
                     str(python), "-m", "pytest", "-q",
                     "--basetemp", str(sandbox / "t"),
-                    "-o", f"cache_dir={sandbox / 'pytest-cache'}", "--timeout=1200",
-                    str(tests / selected), str(tests / "test_native_lifetime.py"),
+                    "-o", f"cache_dir={sandbox / 'pytest-cache'}",
+                    "--timeout=900" if module == "dispatch-original" else "--timeout=1200",
+                    str(tests / selected), *controls,
                 ],
                 cwd=tests.parent, env=environment, sandbox=sandbox,
                 limits=Limits(

@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePath
 
 
 def render(
     project: str, payload: Path, *, windows: bool, family: str = "current",
-    user_bin: Path | None = None,
+    user_bin: PurePath | None = None,
 ) -> dict[str, str]:
     """Render current bytes or a historical family from #1901/#1909."""
     historical = family in ("traced", "ambient")
     ambient = family == "ambient"
     installed = family == "current" and user_bin is not None
-    command_dir = user_bin if installed else payload / "bin" / "payload"
+    command_dir: PurePath = user_bin if (family == "current" and user_bin is not None) else payload / "bin" / "payload"
     comment = (
         "This project entry point delegates to the installed user-side command."
         if installed else "This attributable project entry point is pinned to its owning payload."

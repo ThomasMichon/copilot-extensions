@@ -140,7 +140,10 @@ def _fault_frontend_restart_hostindex_loss(
             raise RuntimeError("frontend did not stop; HostIndex was not modified")
         removed = HostIndex(index_path).remove(session_id)
         if not removed:
-            raise RuntimeError("target HostIndex record disappeared before fault injection")
+            # A retiring record is left to its retirement's confirmed stop.
+            raise RuntimeError(
+                "target HostIndex record disappeared or is retiring; fault not injected"
+            )
     finally:
         if not core._service_is_running():
             quiet_service_call(core._service_start)
@@ -180,6 +183,8 @@ def _cmd_deploy(
     args: argparse.Namespace, *, conditional: ConditionalCutover | None = None,
     routing_dir: Path | None = None,
     serving: ServingRuntime | None = None,
+    held_lock: Any | None = None,
+    auto_adopt_request: dict[str, Any] | None = None,
 ) -> None:
     from zdd import breadcrumb, routing
     from zdd.cutover import CutoverOrchestrator, CutoverResult
@@ -190,9 +195,69 @@ def _cmd_deploy(
     from .config import config_dir, load_config, load_or_create_auth_token
     from .routing_state import active_route_is_forward
 
+    if getattr(args, "auto_adopt_request", None) and (
+        not getattr(args, "reconcile_serving", False)
+        or getattr(args, "probe_serving", False)
+        or getattr(args, "probe_native_owner", False)
+        or getattr(args, "probe_adoption", False)
+        or getattr(args, "require_live_predecessor", False)
+        or getattr(args, "force", False)
+        or getattr(args, "recover", False)
+        or getattr(args, "reconcile_writer", False)
+        or getattr(args, "dry_run", False)
+        or conditional is not None
+    ):
+        raise ValueError(
+            "auto-adopt request requires --reconcile-serving without conflicting flags"
+        )
+
+    if getattr(args, "reconcile_writer", False):
+        if (
+            conditional is not None
+            or serving is not None
+            or auto_adopt_request is not None
+            or getattr(args, "auto_adopt_request", None)
+            or getattr(args, "force", False)
+            or getattr(args, "recover", False)
+            or getattr(args, "reconcile_serving", False)
+            or getattr(args, "probe_serving", False)
+            or getattr(args, "probe_adoption", False)
+            or getattr(args, "probe_native_owner", False)
+            or getattr(args, "require_live_predecessor", False)
+        ):
+            raise ValueError(
+                "writer reconciliation cannot be combined with force, recover, reconcile-serving, "
+                "probe-serving, probe-adoption, probe-native-owner, require-live-predecessor, "
+                "auto-adopt-request, or conditional cutover"
+            )
+        from .writer_reconcile import reconcile_writer_cli
+
+        reconcile_writer_cli(args)
+        return
+
+    if getattr(args, "dry_run", False):
+        raise ValueError("--dry-run/-n on deploy requires --reconcile-writer")
+
+    if getattr(args, "probe_native_owner", False) and (
+        not getattr(args, "probe_serving", False)
+        or not getattr(args, "reconcile_serving", False)
+        or getattr(args, "require_live_predecessor", False)
+        or conditional is not None or serving is not None
+    ):
+        raise ValueError("native owner verification requires the read-only serving reconcile probe")
+
+    if getattr(args, "probe_adoption", False) and (
+        not getattr(args, "probe_serving", False)
+        or not getattr(args, "reconcile_serving", False)
+        or getattr(args, "require_live_predecessor", False)
+        or conditional is not None or serving is not None
+    ):
+        raise ValueError("adoption diagnostics require the read-only serving reconcile probe")
+
     if getattr(args, "require_live_predecessor", False) and serving is None:
         from .serving_reconcile import (
             ServingReconcileError, compare_serving_version, observe_serving,
+            verify_target_protocol,
         )
 
         if (
@@ -204,6 +269,7 @@ def _cmd_deploy(
             if observed is None:
                 raise ServingReconcileError("required cutover has no verified live local predecessor")
             if compare_serving_version(observed.version, __version__) == "current":
+                verify_target_protocol(getattr(observed, "protocol_version", None))
                 current_result = {"ok": True, "serving_reconcile": "current", "skipped": False}
                 if getattr(args, "json", False):
                     core = _core()
@@ -291,9 +357,28 @@ def _cmd_deploy(
 
     def spawn_passive(port: int) -> Any:
         nonlocal candidate
-        cmd = [sys.executable, "-m", "agent_bridge", "start", "--port", str(port), "--passive"]
+        if auto_adopt_request is not None:
+            cmd = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-X",
+                "utf8",
+                str(auto_adopt_request["expected_runtime_launcher"]),
+                "--runtime-identity",
+                str(auto_adopt_request["expected_runtime_identity"]),
+                "-m",
+                "agent_bridge",
+                "start",
+                "--port",
+                str(port),
+                "--passive",
+            ]
+        else:
+            cmd = [sys.executable, "-m", "agent_bridge", "start", "--port", str(port), "--passive"]
         if serving is not None:
-            from .serving_candidate import ServingCandidate
+            from .serving_candidate import ServingCandidate, register_pending_launch
 
             candidate = ServingCandidate(
                 Path(config_dir()), port, __version__,
@@ -305,6 +390,7 @@ def _cmd_deploy(
                 drain_timeout=args.drain_timeout,
                 before_shutdown=verify_predecessor_for_rollback,
             )
+            register_pending_launch(Path(config_dir()), candidate.launch_id)
             cmd.extend(["--serving-launch-id", candidate.launch_id])
         # A passive generation inside the deploy's Job would die with it once
         # the cutover retires the active daemon: never start it contained.
@@ -427,6 +513,17 @@ def _cmd_deploy(
             candidate.verify_health(core._service_health_on_port(candidate.port, host=host))
         except Exception as exc:
             return f"successor identity changed before publication ({type(exc).__name__})"
+        if auto_adopt_request is not None:
+            from .auto_adopt_gates import check_auto_adopt_selection_fast
+            from .install_paths import install_dir
+
+            # Bounded O(1) selector recheck under routing lock; full slot/receipt
+            # verification already ran under the outer publication lease.
+            fast_err = check_auto_adopt_selection_fast(
+                install_dir().resolve(), str(auto_adopt_request["target_version"]),
+            )
+            if fast_err is not None:
+                return f"auto-adopt forward admission refused ({fast_err})"
         return None
 
     def verify_predecessor_for_rollback() -> None:
@@ -459,6 +556,52 @@ def _cmd_deploy(
             ordinary_predecessor = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
             if ordinary_predecessor is None and isinstance(table.get("previous"), dict):
                 unconfirmed_previous = table["previous"]
+        routing_adapter: Any = None
+        if auto_adopt_request is not None:
+            from .auto_adopt_gates import revalidate_auto_adopt_request
+            from .install_paths import install_dir
+            from .source_start import _publication_lease_for
+
+            inst_root = install_dir().resolve()
+            cfg_root = Path(config_dir()).resolve()
+            req_snapshot = auto_adopt_request
+
+            class _LeasedRoutingProxy:
+                """Hold installer publication lease outside routing lock on forward publish only."""
+
+                _wrapped = routing
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(routing, name)
+
+                def publish_active_with_previous_guarded(
+                    self, *p_args: Any, **p_kwargs: Any,
+                ) -> Any:
+                    if not successor_published:
+                        with _publication_lease_for(inst_root):
+                            ok_valid, defer_reason = revalidate_auto_adopt_request(
+                                req_snapshot,
+                                running_version=__version__,
+                                install_root=inst_root,
+                                config_root=cfg_root,
+                                check_breadcrumb=False,
+                            )
+                            if not ok_valid:
+                                raise routing.ActivePublicationRefused(
+                                    f"auto-adopt forward admission refused ({defer_reason})"
+                                )
+                            return routing.publish_active_with_previous_guarded(
+                                *p_args, **p_kwargs,
+                            )
+                    return routing.publish_active_with_previous_guarded(
+                        *p_args, **p_kwargs,
+                    )
+
+            routing_adapter = _LeasedRoutingProxy()
+
+        orch_routing_kwargs: dict[str, Any] = (
+            {"routing_mod": routing_adapter} if routing_adapter is not None else {}
+        )
         orch = CutoverOrchestrator(
             config_dir(),
             bind=cfg.bind,
@@ -467,6 +610,7 @@ def _cmd_deploy(
             health_check=health_check,
             make_client=make_client,
             pick_free_port=pick_free_port,
+            **orch_routing_kwargs,
             refuse_old=refuse_serving if serving is not None else refuse_ordinary,
             expected_old=predecessor if serving is not None else ordinary_predecessor,
             on_published=(
@@ -501,7 +645,7 @@ def _cmd_deploy(
                 finally:
                     lock.release()
         else:
-            res = run_cutover()
+            res = run_cutover(held_lock)
     finally:
         if candidate is not None:
             candidate.close(completed=res is not None and res.ok)
@@ -586,15 +730,14 @@ def _cmd_deploy(
                     "POST", "/api/v1/session-hosts/reattach",
                     request_timeout=5.0, allow_retry=False,
                 ) or {}
-                res.steps.append(
-                    f"post-cutover reattach: {reattach.get('reattached', 0)} session(s)"
-                )
+                res.steps.extend(_format_post_cutover_reattach_steps(reattach))
             except Exception as exc:  # noqa: BLE001 -- best-effort, never fails the cutover
                 res.steps.append(f"post-cutover reattach failed (non-fatal): {exc}")
 
     if res.ok and serving is not None:
         from .serving_reconcile import (
             ServingReconcileError, compare_serving_version, observe_serving,
+            verify_target_protocol,
         )
 
         try:
@@ -604,9 +747,39 @@ def _cmd_deploy(
                     or compare_serving_version(current.version, __version__) != "current"
                 ):
                     raise ServingReconcileError("cutover did not converge the serving runtime")
+                verify_target_protocol(getattr(current, "protocol_version", None))
         except ServingReconcileError as exc:
             res.ok = False
             res.error = str(exc)
+
+    if auto_adopt_request is not None:
+        from datetime import datetime, timezone
+
+        from .auto_adopt import sanitize_auto_adopt_reason, write_auto_adopt_outcome
+
+        final_active = routing.read_active_endpoint(config_dir(), verify_listener=False)
+        safe_reason = (
+            None
+            if res.ok
+            else sanitize_auto_adopt_reason(res.error, rolled_back=bool(res.rolled_back))
+        )
+        write_auto_adopt_outcome(
+            Path(auto_adopt_request["config_root"]),
+            {
+                "schema_version": 1,
+                "attempt_id": auto_adopt_request["attempt_id"],
+                "target_version": auto_adopt_request["target_version"],
+                "incumbent_pid": auto_adopt_request["incumbent_pid"],
+                "successor_pid": final_active.pid if res.ok and final_active is not None else None,
+                "successor_generation": (
+                    final_active.generation if res.ok and final_active is not None else None
+                ),
+                "outcome": "succeeded" if res.ok else ("rolled_back" if res.rolled_back else "failed"),
+                "rolled_back": bool(res.rolled_back),
+                "reason": safe_reason,
+                "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
 
     if args.json:
         core._json_out(res.to_dict())
@@ -620,6 +793,21 @@ def _cmd_deploy(
         else:
             print(f"[FAIL] Cutover failed: {res.error}", file=sys.stderr)
     sys.exit(0 if res.ok else 1)
+
+
+def _format_post_cutover_reattach_steps(reattach: dict[str, Any]) -> list[str]:
+    """Render post-cutover reattach counts and any unreattached stopped sessions."""
+    steps = [f"post-cutover reattach: {reattach.get('reattached', 0)} session(s)"]
+    stopped = reattach.get("stopped_sessions")
+    if isinstance(stopped, list) and stopped:
+        preview = ", ".join(str(sid) for sid in stopped[:5])
+        more = f" (+{len(stopped) - 5} more)" if len(stopped) > 5 else ""
+        steps.append(
+            f"post-cutover notice: {len(stopped)} previously active/idle "
+            f"session(s) could not be reattached and are now stopped "
+            f"({preview}{more}); run 'agent-bridge resume <id>' or recreate them"
+        )
+    return steps
 
 
 def add_deploy_cutover_flags(
@@ -645,7 +833,18 @@ def add_deploy_cutover_flags(
             "--require-live-predecessor", action="store_true",
             help="Installer-only graceful cutover: require a verified live local predecessor; never cold-start or force retirement.",
         )
-        parser.add_argument("--recover", action="store_true", help="Only heal a prior aborted cutover: undrain a survivor left drained by a cutover that never completed, then exit. Does not start a new cutover.")
+        parser.add_argument(
+            "--recover", action="store_true",
+            help="Only heal a prior aborted cutover: undrain a survivor left drained by a cutover that never completed, then exit. Does not start a new cutover.",
+        )
+        parser.add_argument(
+            "--reconcile-writer", action="store_true",
+            help="Owner-led reconciliation of retained stateful cutover evidence (cutover.json): verify single active writer custody, retire any verified never-promoted passive candidate, and clear cutover.json without starting a new cutover.",
+        )
+        parser.add_argument(
+            "--dry-run", "-n", action="store_true",
+            help="Preview verified writer reconciliation plan without mutating daemons, receipts, or breadcrumbs (requires --reconcile-writer).",
+        )
         parser.add_argument(
             "--reconcile-serving", action="store_true",
             help="Installer reconcile: cut over only an adopted healthy older daemon; never cold-start, force retirement or repair stale cutovers.",
@@ -653,6 +852,18 @@ def add_deploy_cutover_flags(
         parser.add_argument(
             "--probe-serving", action="store_true",
             help="Installer-only read-only serving check; exits 10 when an older daemon needs a transition.",
+        )
+        parser.add_argument(
+            "--probe-native-owner", action="store_true",
+            help="Require the current local worker to belong to the selected Linux user service.",
+        )
+        parser.add_argument(
+            "--probe-adoption", action="store_true",
+            help="Report relaunch selection, live serving, and adoption state as distinct read-only evidence.",
+        )
+        parser.add_argument(
+            "--auto-adopt-request", default=None, metavar="PATH",
+            help=argparse.SUPPRESS,
         )
     # `default=argparse.SUPPRESS`, not `False`: the top-level `--json` flag
     # (`build_parser()`) already sets `args.json` in the shared Namespace

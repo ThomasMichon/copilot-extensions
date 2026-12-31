@@ -53,6 +53,8 @@ import {
   getPreviousSession,
   abortHandoffTask,
   abortFileHandoff,
+  copilotHome,
+  sessionStateHandoffPath,
 } from "../extensions/context-handoff/handoff-core.mjs";
 import { extractRecoveryLocatorFromPrompt } from "../extensions/context-handoff/cutover-seed.mjs";
 import { formatHandoffMarkdown } from "../extensions/context-handoff/handoff-markdown.mjs";
@@ -129,8 +131,10 @@ function withTempHome(fn) {
   const dir = mkdtempSync(join(tmpdir(), "context-handoff-home-"));
   const oldHome = process.env.HOME;
   const oldUserProfile = process.env.USERPROFILE;
+  const oldCopilotHome = process.env.COPILOT_HOME;
   process.env.HOME = dir;
   process.env.USERPROFILE = dir;
+  process.env.COPILOT_HOME = join(dir, ".copilot");
   try {
     fn(dir);
   } finally {
@@ -138,6 +142,8 @@ function withTempHome(fn) {
     else process.env.HOME = oldHome;
     if (oldUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = oldUserProfile;
+    if (oldCopilotHome === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = oldCopilotHome;
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -1811,7 +1817,7 @@ test("storeHandoff never notes the worktree record itself (save_handoff_prompt m
   const source = readFileSync(
     join(
       dirname(fileURLToPath(import.meta.url)),
-      "..", "extensions", "context-handoff", "handoff-core.mjs",
+      "..", "extensions", "context-handoff", "baton-store.mjs",
     ),
     "utf-8",
   );
@@ -2127,6 +2133,25 @@ test("getPreviousSession reports no predecessor honestly instead of guessing", (
   assert.equal(result.available, true);
   assert.equal(result.predecessorSession, null);
   assert.match(result.reason, /no recorded handoff names this session/);
+});
+
+test("copilotHome and sessionStateHandoffPath honor absolute COPILOT_HOME and ignore relative", () => {
+  const prev = process.env.COPILOT_HOME;
+  try {
+    const custom = join(tmpdir(), "tmp-copilot-home-test");
+    process.env.COPILOT_HOME = custom;
+    assert.equal(copilotHome(), custom);
+    assert.equal(
+      sessionStateHandoffPath("sess-42"),
+      join(custom, "session-state", "sess-42", "handoff-request.json"),
+    );
+
+    process.env.COPILOT_HOME = "relative/copilot";
+    assert.notEqual(copilotHome(), "relative/copilot");
+  } finally {
+    if (prev === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = prev;
+  }
 });
 
 test("getPreviousSession reports unavailable for a session not recorded on the worktree", () => {
@@ -2468,6 +2493,50 @@ for (const failure of ["settlement", "abandon-reply", "candidate"]) {
     }
   });
 }
+
+test("abortHandoffTask retries a qualified historical creator without abandoning again", () => {
+  const task = {
+    id: "task-42", labels: ["handoff"], status: "abandoned", attempts: 0,
+    target_machine: "example-host", target_worktree: "wt-9",
+    handoff_claim_contract: "context-handoff-creator-claim/v1",
+    handoff_claim: {
+      contract: "context-handoff-creator-claim/v1", machine: "example-host-wsl",
+      project: "creator", worktree_id: "wt-9", creation_nonce: "record-one",
+      claim_nonce: "claim-one", kind: "task", ref: "task-42", legacy_machine: "EXAMPLE-HOST",
+    },
+  };
+  const calls = [];
+  const execute = (bin, argv) => {
+    if (argv[0] === "show") return JSON.stringify(task);
+    if (argv[0] === "payload") return "";
+    calls.push(argv[0]);
+    if (bin === "agent-worktrees") {
+      assert.equal(argv[argv.indexOf("--owner-ref") + 1], "example-host-wsl/creator/wt-9");
+      assert.equal(argv[argv.indexOf("--expected-record-nonce") + 1], "record-one");
+      return JSON.stringify({ cancelled: true });
+    }
+    assert.equal(argv[0], "handoff-claim");
+    return JSON.stringify({ id: task.id, taskTerminal: true, claimSettled: true });
+  };
+  const retry = () => abortHandoffTask("C:\\example", task.id, "retry", execute);
+  const result = retry();
+  assert.equal(result.ok, true);
+  assert.equal(result.claimSettled, true);
+  assert.deepEqual(calls, ["cancel-handoff", "cancel-handoff", "handoff-claim"]);
+
+  calls.length = 0;
+  for (const [target, legacy] of [
+    ["example-host", "other-host"], ["EXAMPLE-HOST-WSL", "example-host-wsl"],
+    [null, "example-host"], ["example-host", 42],
+  ]) {
+    task.target_machine = target;
+    task.handoff_claim.legacy_machine = legacy;
+    const refused = retry();
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /Creator binding contradicts/);
+  }
+  assert.deepEqual(calls, []);
+});
 
 test("abortHandoffTask never interprets missing or contradictory execution evidence as unconsumed", () => {
   for (const fields of [{}, { attempts: null }, { attempts: 1 }, { attempts: 0, owner: "worker" }]) {

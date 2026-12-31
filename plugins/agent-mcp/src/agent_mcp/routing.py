@@ -9,11 +9,15 @@ import itertools
 import json
 import os
 from dataclasses import asdict, replace
+from typing import TYPE_CHECKING, Any
 
 from .config import BridgeConfig, ToolFilter
 from .decorators import BridgeContext, build_decorators
 from .pipeline import Pipeline, error_response, is_request, result_response
 from .routing_errors import CompatibilityError as CompatibilityError, RoutingError
+
+if TYPE_CHECKING:
+    from .client import OneShotSession
 
 
 def isolated_config(cfg: BridgeConfig) -> BridgeConfig:
@@ -25,7 +29,9 @@ def isolated_config(cfg: BridgeConfig) -> BridgeConfig:
         if secret.source_env
     }
     for auth in (*cfg.auths, *cfg.server.url_secrets.values()):
-        identity = {"endpoint": endpoint, "headers": cfg.headers, "auth": asdict(auth)}
+        identity: dict[str, Any] = {
+            "endpoint": endpoint, "headers": cfg.headers, "auth": asdict(auth),
+        }
         if auth.source_env:
             identity["source_env_value"] = os.environ.get(auth.source_env)
         auth.cache.key = "route-" + hashlib.sha256(
@@ -41,12 +47,14 @@ class RoutedCore:
         assert cfg.routing is not None
         self.cfg = cfg
         self.spec = cfg.routing
-        self._sessions = {}
+        self._sessions: dict[str, OneShotSession] = {}
+        self._opening_sessions: dict[str, OneShotSession] = {}
+        self._closing = False
         self._session_configs: dict[str, BridgeConfig] = {}
         self._locks = {key: asyncio.Lock() for key in self.spec.targets}
         self._request_locks = {key: asyncio.Lock() for key in self.spec.targets}
         self._catalog_lock = asyncio.Lock()
-        self._contract: list[dict] | None = None
+        self._contract: list[dict[str, Any]] | None = None
         self._verified: set[str] = set()
         self._ids = itertools.count(1)
         ctx = BridgeContext(new_id=self.new_id, emit_to_client=lambda _m: None)
@@ -58,17 +66,21 @@ class RoutedCore:
     def new_id(self) -> str:
         return f"route-{next(self._ids)}"
 
-    async def _session(self, target: str):
-        from .client import OneShotSession
+    async def _session(self, target: str) -> OneShotSession:
+        from .client import OneShotSession, UpstreamError
         from .auth.identity import resolve_entra_identity
 
         async with self._locks[target]:
+            if self._closing:
+                raise UpstreamError("routed session is closing; no new target admitted")
             cfg = copy.deepcopy(self.spec.targets[target])
             for auth in (*cfg.auths, *cfg.server.url_secrets.values()):
                 if auth.normalized_kind == "entra":
                     auth.identity_context = await resolve_entra_identity(
                         auth, timeout=cfg.timeout)
             cfg = isolated_config(cfg)
+            if self._closing:
+                raise UpstreamError("routed session is closing; no new target admitted")
             if target in self._sessions and self._session_configs[target] != cfg:
                 session = self._sessions.pop(target)
                 self._session_configs.pop(target, None)
@@ -76,13 +88,22 @@ class RoutedCore:
                 await session.__aexit__(None, None, None)
             if target not in self._sessions:
                 session = OneShotSession(cfg)
-                await session.__aenter__()
-                self._sessions[target] = session
-                self._session_configs[target] = cfg
+                self._opening_sessions[target] = session
+                try:
+                    await session.__aenter__()
+                    self._opening_sessions.pop(target, None)
+                    if self._closing:
+                        await session.force_close_transport()
+                        raise UpstreamError("routed session is closing; no new target admitted")
+                    self._sessions[target] = session
+                    self._session_configs[target] = cfg
+                except BaseException:
+                    self._opening_sessions.pop(target, None)
+                    raise
             return self._sessions[target]
 
     @staticmethod
-    def _normalized(tools: list[dict]) -> list[dict]:
+    def _normalized(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if any(not isinstance(t.get("name"), str) or not t["name"] for t in tools):
             raise CompatibilityError("routing compatibility error: invalid tool name")
         names = [t["name"] for t in tools]
@@ -90,11 +111,11 @@ class RoutedCore:
             raise CompatibilityError("routing compatibility error: duplicate tool name")
         return sorted(tools, key=lambda t: t["name"])
 
-    async def catalog(self) -> list[dict]:
+    async def catalog(self) -> list[dict[str, Any]]:
         async with self._catalog_lock:
             return await self._catalog_locked()
 
-    async def _catalog_locked(self) -> list[dict]:
+    async def _catalog_locked(self) -> list[dict[str, Any]]:
         if self._contract is None:
             async with self._request_locks[self.spec.catalog]:
                 session = await self._session(self.spec.catalog)
@@ -125,10 +146,11 @@ class RoutedCore:
                 [*schema.get("required", []), self.spec.parameter]))
         return tools
 
-    async def _execute(self, msg: dict) -> dict | None:
+    async def _execute(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         target = msg["_routing_target"]
         await self.catalog()
-        if msg["params"]["name"] not in {t["name"] for t in self._contract}:
+        contract = self._contract or []
+        if msg["params"]["name"] not in {t["name"] for t in contract}:
             return error_response(msg, "tool is not part of the routing contract", -32601)
         # Identity transitions cannot close a connection while another call on
         # the same target is using it. Distinct targets remain concurrent.
@@ -143,14 +165,14 @@ class RoutedCore:
             upstream = {k: v for k, v in msg.items() if k != "_routing_target"}
             # Correlation IDs belong to each isolated connection, not to callers.
             upstream["id"] = session._need_client().new_id()
-            response = await session._pipeline_core(upstream)
+            response: dict[str, Any] | None = await session._pipeline_core(upstream)
         if not is_request(msg):
             return None
         if response is not None:
             response = {**response, "id": msg["id"]}
         return response
 
-    async def handle(self, msg: dict) -> dict | None:
+    async def handle(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         from .client import UpstreamError, tool_visible
         from . import protocol
 
@@ -178,6 +200,10 @@ class RoutedCore:
                 ) or not tool_visible(name, self.spec.targets[target].tools):
                     return error_response(msg, "tool denied by routing target authorization",
                                           code=-32601) \
+                        if is_request(msg) else None
+                if not isinstance(args, dict):
+                    return error_response(msg, f"required routing selector '{self.spec.parameter}' "
+                                          "must name a configured target", -32602) \
                         if is_request(msg) else None
                 stripped = {k: v for k, v in args.items() if k != self.spec.parameter}
                 routed = {**msg, "_routing_target": target,
@@ -229,14 +255,18 @@ class RoutedCore:
             raise
 
     async def _close_all(self) -> None:
+        self._closing = True
         errors = await asyncio.gather(
             *(policy.aclose() for policy in self._policies.values()),
             return_exceptions=True,
         )
         try:
+            opening = list(self._opening_sessions.values())
+            self._opening_sessions.clear()
             errors.extend(await asyncio.gather(
                 *(session.__aexit__(None, None, None)
                   for session in self._sessions.values()),
+                *(session.force_close_transport() for session in opening),
                 return_exceptions=True,
             ))
         finally:
@@ -245,3 +275,16 @@ class RoutedCore:
         for error in errors:
             if isinstance(error, BaseException):
                 raise error
+
+    async def force_close_transports(self) -> None:
+        """Bypass policy cleanup and close/reap every owned or opening target transport."""
+        self._closing = True
+        sessions = list(self._sessions.values()) + list(self._opening_sessions.values())
+        self._sessions.clear()
+        self._opening_sessions.clear()
+        self._session_configs.clear()
+        if sessions:
+            await asyncio.gather(
+                *(s.force_close_transport() for s in sessions),
+                return_exceptions=True,
+            )

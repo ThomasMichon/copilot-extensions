@@ -16,6 +16,29 @@ class _Client(Protocol):
     def health(self) -> dict[str, Any]: ...
 
 
+# Windows reads a command line by starting PowerShell for a CIM query. That
+# routinely takes about a second and exceeds two seconds under update load; a
+# timeout must not be mistaken for a foreign process.
+IDENTITY_CHECK_TIMEOUT = 10.0
+
+_OWNERSHIP_CHANGED = "central retirement ownership changed"
+_NO_NATIVE_IDENTITY = "central predecessor has no native identity"
+_PREDECESSOR_UNAVAILABLE = "central predecessor identity is unavailable"
+_SUCCESSOR_NOT_READY = "central successor is not ready"
+_REFUSALS = frozenset({
+    _OWNERSHIP_CHANGED, _NO_NATIVE_IDENTITY, _PREDECESSOR_UNAVAILABLE, _SUCCESSOR_NOT_READY,
+})
+
+
+def _failure(exc: Exception) -> dict[str, Any]:
+    outcome: dict[str, Any] = {"exit_confirmed": False, "reason": type(exc).__name__}
+    # Only fixed refusal texts are recorded, so the lifecycle log names the
+    # failed check without copying arbitrary exception content.
+    if isinstance(exc, RuntimeError) and str(exc) in _REFUSALS:
+        outcome["detail"] = str(exc)
+    return outcome
+
+
 def retire_predecessor(
     root: Path, previous: Endpoint, successor: Endpoint, *,
     make_client: Callable[[Endpoint], _Client], graceful_timeout: float = 5.0,
@@ -35,15 +58,15 @@ def retire_predecessor(
             or not successor.process_start_time
             or diagnostics.process_start_time(successor.pid) != successor.process_start_time
         ):
-            raise RuntimeError("central retirement ownership changed")
+            raise RuntimeError(_OWNERSHIP_CHANGED)
 
-    def verify_previous() -> None:
+    def verify_previous(*, command: bool = True) -> None:
         if (
             not previous.pid or not previous.process_start_time
             or diagnostics.process_start_time(previous.pid) != previous.process_start_time
-            or not _pid_is_agent_bridge(previous.pid, timeout=2.0)
+            or (command and not _pid_is_agent_bridge(previous.pid, timeout=IDENTITY_CHECK_TIMEOUT))
         ):
-            raise RuntimeError("central predecessor identity is unavailable")
+            raise RuntimeError(_PREDECESSOR_UNAVAILABLE)
 
     def verify_successor_health() -> None:
         body = make_client(successor).health()
@@ -54,12 +77,12 @@ def retire_predecessor(
             or not isinstance(slot, dict) or slot.get("pid") != successor.pid
             or slot.get("role") != "active" or slot.get("active") != successor.to_dict()
         ):
-            raise RuntimeError("central successor is not ready")
+            raise RuntimeError(_SUCCESSOR_NOT_READY)
 
     try:
         verify_route(require_previous=False)
         if not previous.pid or not previous.process_start_time:
-            raise RuntimeError("central predecessor has no native identity")
+            raise RuntimeError(_NO_NATIVE_IDENTITY)
         if process_exit.observe_original_exit(previous.pid, previous.process_start_time):
             return {"exit_confirmed": True, "forced": False}
         verify_previous()
@@ -76,11 +99,13 @@ def retire_predecessor(
                 return {"exit_confirmed": True, "forced": False}
             # Serialize the irreversible signal with route publication. The
             # native handle/pidfd prevents PID reuse; no group or tree is signaled.
+            # The command line was checked after pinning (verify_previous above);
+            # under the lock, re-check start time only so no slow query holds it.
             with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
                 verify_route()
-                verify_previous()
+                verify_previous(command=False)
                 verify_successor_health()
                 pinned.terminate(timeout=5.0)
             return {"exit_confirmed": True, "forced": True}
     except Exception as exc:
-        return {"exit_confirmed": False, "reason": type(exc).__name__}
+        return _failure(exc)

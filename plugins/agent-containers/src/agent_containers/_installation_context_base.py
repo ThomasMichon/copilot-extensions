@@ -64,6 +64,7 @@ MAX_SNAPSHOT_CONTENT_BYTES = 4_294_967_296
 DEACTIVATION_RECORDS_DIR = "deactivations"
 RETIREMENT_RECORDS_DIR = "retirements"
 RETIREMENT_ID = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?", flags=re.ASCII)
+_PROMOTED_MARKETPLACE_KEY = "copilot-extensions"
 
 
 @dataclass(frozen=True)
@@ -201,6 +202,23 @@ def _path_is_fully_qualified(
         path = PureWindowsPath(os.fspath(value))
         return bool(path.drive and path.root)
     return PurePosixPath(os.fspath(value)).is_absolute()
+
+
+def _default_durable_home(
+    durable_home: str | os.PathLike[str] | None,
+    home: Path,
+    environment: Mapping[str, str] | None = None,
+) -> Path:
+    if durable_home:
+        return Path(durable_home)
+    env = os.environ if environment is None else environment
+    override = env.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
+    if override:
+        candidate = Path(override)
+        if not _path_is_fully_qualified(candidate):
+            _fail("COPILOT_EXTENSIONS_DURABLE_HOME must be absolute.")
+        return candidate
+    return home / ".copilot-extensions"
 
 
 def _path_key(path: Path) -> str:

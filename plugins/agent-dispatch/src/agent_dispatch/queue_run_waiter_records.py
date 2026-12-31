@@ -73,6 +73,7 @@ def run_waiter_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "resume_worktree": row["resume_worktree"],
         "command": json.loads(row["command_json"] or "[]"),
         "state": row["state"],
+        "release_exclusive": bool(row["release_exclusive"]),
         "retired_reason": row["retired_reason"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -83,6 +84,8 @@ def run_waiter_summary(waiter: dict[str, Any]) -> dict[str, Any]:
     summary = {field: waiter[field] for field in (
         "command", "state", "created_at", "updated_at",
     )}
+    if waiter.get("release_exclusive"):
+        summary["release_exclusive"] = True
     if waiter.get("kind") == "delegated":
         identity = waiter["delegation"]
         summary.update(kind="delegated", generation=waiter["generation"],

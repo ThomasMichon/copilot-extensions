@@ -11,11 +11,12 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+from typing import Any
 
 from agent_procutil import no_window_flags
 
 
-def add_copilot_login_subparser(sub) -> None:
+def add_copilot_login_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = sub.add_parser(
         "copilot-login",
         help=(
@@ -40,12 +41,18 @@ def add_copilot_login_subparser(sub) -> None:
 _CONFIG_PATH = "~/.copilot/config.json"
 
 
-def _run(argv: list[str], *, interactive: bool = False, **kwargs):
-    """Run a Docker-shaped exec, through the runtime driver for driver members."""
-    from .runtime_drivers import run_routed, stream_routed
+def _require_interactive_tty(container_name: str) -> None:
+    if not all(getattr(stream, "isatty", lambda: False)() for stream in (sys.stdin, sys.stdout)):
+        raise RuntimeError(
+            f"`agent-containers copilot-login` for '{container_name}' requires an interactive "
+            "terminal (TTY) to display the OAuth device code and cannot run non-interactively"
+        )
 
-    if interactive:
-        return subprocess.run(stream_routed(argv), **kwargs)
+
+def _run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    """Run a Docker-shaped exec, through the runtime driver for driver members."""
+    from .routed_exec import run_routed
+
     routed = run_routed(argv, input_text=kwargs.get("input"), timeout=kwargs.get("timeout", 30))
     return routed if routed is not None else subprocess.run(argv, **kwargs)
 
@@ -150,12 +157,14 @@ def cmd_copilot_login(args: argparse.Namespace) -> int:
     yet (the RuntimeError raised by the launch paths names this exact
     command).
     """
+    _require_interactive_tty(args.name)
     from .config import RESTRICTED_PROFILE, load_config
     from .resolver import (
         copilot_cli_token_from_json_text,
         import_copilot_cli_token,
         resolve_live_exec_target,
     )
+    from .routed_exec import stream_routed
 
     target = resolve_live_exec_target(args.name, config=load_config())
     if target.actual_profile == RESTRICTED_PROFILE:
@@ -173,6 +182,10 @@ def cmd_copilot_login(args: argparse.Namespace) -> int:
 
     container_id = target.container_id
     user = target.user
+    login_argv = stream_routed([
+        "docker", "exec", "-it", "-u", user, container_id,
+        "copilot", "login", "--device-code", "--host", "https://github.com",
+    ])
     pre_login_snapshot = _read_container_config(container_id, user)
 
     print(
@@ -182,14 +195,7 @@ def cmd_copilot_login(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
     try:
-        login_proc = _run(
-            [
-                "docker", "exec", "-it", "-u", user, container_id,
-                "copilot", "login", "--device-code", "--host", "https://github.com",
-            ],
-            interactive=True,
-            creationflags=no_window_flags(),
-        )
+        login_proc = subprocess.run(login_argv, creationflags=no_window_flags())
         if login_proc.returncode != 0:
             raise RuntimeError(
                 f"`copilot login` inside '{args.name}' exited "

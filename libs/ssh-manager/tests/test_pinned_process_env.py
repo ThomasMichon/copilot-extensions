@@ -9,6 +9,9 @@ a CodeSpace owned by another account.
 
 from __future__ import annotations
 
+from typing import Any
+from pathlib import Path
+
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -34,11 +37,11 @@ _RAW = """Host cs.fixture-box.main
 PINNED = {"PATH": "fixture-path", "GH_TOKEN": "synthetic-owner-token"}
 
 
-def _pinned_config(**overrides) -> SSHConfig:
+def _pinned_config(**overrides: Any) -> SSHConfig:
     return SSHConfig(host_alias="cs.fixture-box.main", user="vscode", process_env=dict(PINNED), **overrides)
 
 
-def test_codespace_source_carries_its_pinned_environment(tmp_path, monkeypatch):
+def test_codespace_source_carries_its_pinned_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = CodespaceConfigSource("fixture-box", config_dir=tmp_path, gh_env=dict(PINNED))
     monkeypatch.setattr(source, "_fetch_gh_config", lambda: _RAW)
     assert source.refresh().process_env == PINNED
@@ -48,7 +51,7 @@ def test_codespace_source_carries_its_pinned_environment(tmp_path, monkeypatch):
     assert ambient.refresh().process_env is None
 
 
-def test_pinned_environment_is_not_identity_equality_or_repr():
+def test_pinned_environment_is_not_identity_equality_or_repr() -> None:
     pinned = _pinned_config()
     plain = SSHConfig(host_alias="cs.fixture-box.main", user="vscode")
     assert pinned == plain
@@ -56,7 +59,7 @@ def test_pinned_environment_is_not_identity_equality_or_repr():
     assert "synthetic-owner-token" not in repr(pinned)
 
 
-def test_ssh_process_env_prefers_pinned_and_applies_extras(monkeypatch):
+def test_ssh_process_env_prefers_pinned_and_applies_extras(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "environ", {"PATH": "ambient", "GH_TOKEN": "ambient-token"})
     assert proxy.ssh_process_env(SSHConfig(host_alias="box")) is None
     assert proxy.ssh_process_env(SSHConfig(host_alias="box"), {"X": "1"}) == {
@@ -66,21 +69,24 @@ def test_ssh_process_env_prefers_pinned_and_applies_extras(monkeypatch):
 
 
 @pytest.mark.parametrize("windows", [False, True])
-async def test_create_ssh_subprocess_defaults_to_the_pinned_environment(monkeypatch, windows):
+async def test_create_ssh_subprocess_defaults_to_the_pinned_environment(monkeypatch: pytest.MonkeyPatch, windows: Any) -> None:
     monkeypatch.setattr(proxy, "_is_windows", lambda: windows)
     monkeypatch.setattr(os, "environ", {"GH_TOKEN": "ambient-token"})
-    process = SimpleNamespace(wait=AsyncMock(return_value=0), pid=1, returncode=None)
-    spawn = AsyncMock(return_value=(process, None))
-    brokers = []
-    metadata_environments = []
+    process: Any = SimpleNamespace(wait=AsyncMock(return_value=0), pid=1, returncode=None)
+    spawn: Any = AsyncMock(return_value=(process, None))
+    brokers: list[Any] = []
+    metadata_environments: list[Any] = []
 
-    def profile(host, **kwargs):
+    def profile(host: Any, **kwargs: Any) -> Any:
         metadata_environments.append(kwargs["process_env"])
         return SimpleNamespace(
             get_ssh_config=lambda: SSHConfig(host, process_env=kwargs["process_env"]),
+            get_ssh_config_async=AsyncMock(return_value=SSHConfig(
+                host, process_env=kwargs["process_env"],
+            )),
         )
 
-    def make_broker(command, env, **kwargs):
+    def make_broker(command: Any, env: Any, **kwargs: Any) -> Any:
         brokers.append(env)
         return SimpleNamespace(start=AsyncMock(return_value=34567), close=AsyncMock())
 
@@ -105,14 +111,14 @@ async def test_create_ssh_subprocess_defaults_to_the_pinned_environment(monkeypa
     assert metadata_environments == ([PINNED, {"EXPLICIT": "1"}] if windows else [])
 
 
-async def test_local_forward_spawns_with_the_pinned_environment(monkeypatch):
-    seen = []
+async def test_local_forward_spawns_with_the_pinned_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
 
-    async def spawn(*args, **kwargs):
+    async def spawn(*args: Any, **kwargs: Any) -> Any:
         seen.append(kwargs.get("env"))
         return SimpleNamespace(returncode=None, stderr=None, kill=lambda: None)
 
-    async def accepts(port):
+    async def accepts(port: Any) -> Any:
         return True
 
     monkeypatch.setattr(forward_mod, "create_ssh_subprocess", spawn)
@@ -121,14 +127,14 @@ async def test_local_forward_spawns_with_the_pinned_environment(monkeypatch):
     assert seen == [PINNED]
 
 
-async def test_credential_relay_spawns_with_the_pinned_environment(monkeypatch):
-    seen = []
+async def test_credential_relay_spawns_with_the_pinned_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
 
-    async def spawn(*args, **kwargs):
+    async def spawn(*args: Any, **kwargs: Any) -> Any:
         seen.append(kwargs["env"])
         return SimpleNamespace(pid=7, returncode=None, stderr=None)
 
-    async def settled(self, proc):
+    async def settled(self: Any, proc: Any) -> Any:
         return _SettleResult(True, "", False)
 
     monkeypatch.setattr(relay_mod, "create_ssh_subprocess", spawn)
@@ -141,17 +147,17 @@ async def test_credential_relay_spawns_with_the_pinned_environment(monkeypatch):
     assert set(seen[0]) - set(PINNED)  # still carries the relay's owner marker
 
 
-async def test_reverse_candidates_spawn_with_the_pinned_environment(monkeypatch):
-    seen = []
+async def test_reverse_candidates_spawn_with_the_pinned_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
 
-    async def spawn(*args, **kwargs):
+    async def spawn(*args: Any, **kwargs: Any) -> Any:
         seen.append(kwargs["env"])
         return SimpleNamespace(pid=100 + len(seen), returncode=None, stderr=None)
 
-    async def settled(self, proc):
+    async def settled(self: Any, proc: Any) -> Any:
         return _SettleResult(True, "")
 
-    async def observe(attempt):
+    async def observe(attempt: Any) -> Any:
         return ReverseEvidence(attempt.attempt_id, "ready")
 
     monkeypatch.setattr(candidate_mod, "create_ssh_subprocess", spawn)

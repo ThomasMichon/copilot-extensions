@@ -1,0 +1,6 @@
+---
+description: 'Find and manage cloud development environments'
+alwaysApply: true
+---
+
+Prefer `agent-codespaces` on PATH for cloud dev environments and leases: `list`, `status`; see `codespaces-lifecycle`. For managed repos use `agent-worktrees related resolve <name>` with `AGENT_WORKTREES_NO_SELFPROVISION=1` scoped to the query. Codespaces delegation means no local checkout. Missing lookup is not permission.

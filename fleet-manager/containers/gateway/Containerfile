@@ -1,0 +1,86 @@
+# Podman/Buildah OCI Containerfile for fleet-manager-gateway.
+# Build from repository root:
+#   podman build --format oci -f fleet-manager/containers/gateway/Containerfile \
+#       --build-arg PYTHON_BASE=<immutable-image@sha256:...> .
+
+ARG PYTHON_BASE
+ARG UV_BASE=ghcr.io/astral-sh/uv:0.11.7
+FROM ${UV_BASE} AS uv
+
+FROM ${PYTHON_BASE} AS builder
+ARG PYTHON_BASE
+ARG PYTHON_INDEX_URL=https://pypi.org/simple/
+ARG UV_EXCLUDE_NEWER="7 days"
+ENV PIP_INDEX_URL=${PYTHON_INDEX_URL} \
+    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL} \
+    UV_EXCLUDE_NEWER=${UV_EXCLUDE_NEWER}
+
+RUN python -I -c "import os,re; v=os.environ['PYTHON_BASE']; assert re.fullmatch(r'[^@]+@sha256:[0-9a-f]{64}', v) and not v.endswith(':' + '0'*64)"
+COPY --from=uv /uv /usr/local/bin/uv
+RUN ! command -v cc && ! command -v gcc
+
+WORKDIR /src
+COPY fleet-manager/ fleet-manager/
+COPY libs/versioned-runtime/ libs/versioned-runtime/
+COPY libs/installer-engine/ libs/installer-engine/
+COPY libs/agent-procutil/ libs/agent-procutil/
+
+RUN set -eu; \
+    CUTOFF="$(python -I -c "import sys; sys.path.insert(0, '/src/libs/installer-engine'); from installer_dependency_policy import prepare_uv_install; a = prepare_uv_install('/usr/local/bin/uv', ['--no-cache', 'pip']); print(a[a.index('--exclude-newer') + 1])")"; \
+    mkdir -p /wheels; \
+    uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels /src/libs/agent-procutil; \
+    uv build --no-cache --exclude-newer "${CUTOFF}" --wheel --out-dir /wheels /src/fleet-manager; \
+    printf '%s\n' \
+        'agent-procutil @ file:///src/libs/agent-procutil' \
+        > /tmp/overrides.txt; \
+    printf '%s\n' '/src/fleet-manager[service-gateway]' \
+        | uv pip compile --no-cache --exclude-newer "${CUTOFF}" --generate-hashes --no-header --no-annotate \
+            --override /tmp/overrides.txt \
+            --no-emit-package agent-procutil \
+            --no-emit-package fleet-manager \
+            - -o /wheels/requirements.lock; \
+    if grep -qE '^[^#[:space:]]' /wheels/requirements.lock; then \
+        python -I -m pip download --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+            --dest /wheels -r /wheels/requirements.lock; \
+    fi; \
+    uv venv /opt/gateway; \
+    for wheel in /wheels/fleet_manager-*.whl; do \
+        uv pip install --offline --no-index --find-links /wheels --only-binary :all: \
+            --no-cache --python /opt/gateway/bin/python "${wheel}[service-gateway]"; \
+    done; \
+    rm -f /tmp/overrides.txt /wheels/requirements.lock
+
+FROM ${PYTHON_BASE}
+ARG SOURCE_COMMIT=unknown
+
+LABEL org.opencontainers.image.title="fleet-manager-gateway" \
+      org.opencontainers.image.revision="${SOURCE_COMMIT}" \
+      dev.copilot-extensions.service.id="fleet-manager-gateway" \
+      dev.copilot-extensions.service.contract="copilot-extensions.service-contract/v1"
+
+COPY --from=builder /opt/gateway /opt/gateway
+
+RUN set -eu; \
+    groupadd --gid 10001 gateway; \
+    useradd --uid 10001 --gid 10001 --home-dir /state \
+        --no-create-home --shell /usr/sbin/nologin gateway; \
+    mkdir -p /config; \
+    install -d -m 700 -o 10001 -g 10001 /state
+
+ENV PATH="/opt/gateway/bin:${PATH}" \
+    HOME=/state \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    FLEET_GATEWAY_PORT=8787
+
+USER 10001:10001
+WORKDIR /state
+VOLUME ["/state"]
+EXPOSE 8787
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["python", "-I", "-c", "import json,os,pathlib,socket; cfg=pathlib.Path('/config/listener.json'); port=int(json.loads(cfg.read_text()).get('port', os.environ.get('FLEET_GATEWAY_PORT', '8787'))) if cfg.is_file() else int(os.environ.get('FLEET_GATEWAY_PORT', '8787')); s=socket.create_connection(('127.0.0.1', port), timeout=2); s.close()"]
+
+ENTRYPOINT ["fleet-manager"]
+CMD ["serve", "--role", "gateway", "--service-policy", "/config/policy.json", "--tls-config", "/config/listener.json"]

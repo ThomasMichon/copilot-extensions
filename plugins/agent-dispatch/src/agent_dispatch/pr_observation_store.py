@@ -13,7 +13,7 @@ Deliberately its **own small SQLite file**, not a new table folded into
 largest by a wide margin (grandfathered in `tools/module-size-baseline.json`
 at its current size) -- growing it further to host an unrelated concern
 (PR-target observation caching has no owner/generation/claim semantics in
-common with task/spawn-reservation/routing-assignment rows) is exactly the
+common with task/spawn-reservation rows) is exactly the
 unbounded-growth failure the module-size guard now exists to catch. A
 self-contained store, one small module, is the componentized alternative:
 ``queue.py`` does not need to know this concern exists at all.
@@ -96,7 +96,7 @@ class PRObservationStore:
                 conn.execute("ALTER TABLE pr_observations ADD COLUMN last_commit_at REAL")
 
     @staticmethod
-    def _to_row(observation: PRObservation) -> dict[str, str]:
+    def _to_row(observation: PRObservation) -> dict[str, str | float | None]:
         return {
             "approval_status": observation.approval_status.value,
             "mergeability": observation.mergeability.value,

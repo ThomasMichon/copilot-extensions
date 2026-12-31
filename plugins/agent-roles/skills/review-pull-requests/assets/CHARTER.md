@@ -38,6 +38,9 @@ Apply [Maintainer mode](../references/maintainer-mode.md) only when selected.
   work-conserving minimum while eligible work and capacity exist, not a ceiling>`.
 - Explicit operator/host limits and expansion budget: `<actual constraints;
   additional authorized capacity may serve more work; no new resource grant>`.
+- Minimum available lanes, if explicitly requested: `<positive integer or not
+  selected; report actual available/running capacity and concrete shortfall,
+  not configured slots or retained handles>`.
 - Mode: `<continuous | finite-drain>`.
 - Stop criterion: `<explicit operator stop for continuous, or complete finite
   cohort/population outcome plus all parent obligations>`.
@@ -55,8 +58,15 @@ Apply [throughput and loop discipline](../references/throughput-and-loops.md).
 
 - Success measure: `<zero eligible PRs awaiting reviewer action in a complete
   census; terminal outcomes and explicit hand-backs per period>`.
-- Re-review triggers: `<new head, author input, overlapping base change,
-  relevant check/policy change; never an identical verdict on an unchanged head>`.
+- Census/action counters: `<complete population, exclusions, actionable PRs,
+  retained follow-ups and holds; cold review_actions is not a complete census>`.
+- Ambiguous coverage: `<actual target-policy decisions for individual native
+  opinions versus aggregate state; unclear foreign coverage does not defer a
+  warranted authorized own review or force approval>`.
+- Re-review triggers: `<substantive head change by any contributor and author
+  input by default; opt-in overlapping base change or relevant check/policy
+  change, if any; proven clean rebase carries the verdict; never an identical
+  verdict on an unchanged head>`.
 - Per-PR round cap without new author input and per-PR time budget:
   `<chosen values and single-report escalation owner>`.
 - Unchanged-window count, backstop watch cadence and maximum: `<chosen values>`.
@@ -150,8 +160,12 @@ inputs, not evidence that the actual adapters or model passed.
 - [ ] Native same-owner checkpoint versus explicit accepted new-owner transfer.
 - [ ] Actual merge, owned effect/resource settlement and full parent gate.
 - [ ] Empty continuous census does not complete; finite drain needs full proof.
-- [ ] Unchanged head without new input posts no repeated verdict; base-only
-  movement re-reviews only an overlapping delta.
+- [ ] Unchanged head without new input posts no repeated verdict; substantive
+  head changes by any contributor and author input start a round by default;
+  a proven clean rebase carries the verdict, target advance never blocks it,
+  and uncertain equivalence gets the delta/full gate; CI and other PRs are not
+  review inputs and check state is reported as a merge gate; opt-in base
+  triggers re-review only an overlapping delta.
 - [ ] Round cap, time budget and watch backoff stop loops with one report.
 - [ ] Explicit hand-backs, hold revisit/default actions and live-state re-check
   before each consent request.

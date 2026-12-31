@@ -22,14 +22,23 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from .agent_registry_discovery import DiscoveryResult
+
+if TYPE_CHECKING:
+    from .agent_registry_resolver import AgentResolver
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
 log = logging.getLogger("agent-bridge")
 
 
-async def _run_in_daemon_thread(func, *args, **kwargs):
+async def _run_in_daemon_thread(
+    func: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs,
+) -> _T:
     """Run ``func`` in a brand-new, single-use ``daemon=True`` thread and
     await its result.
 
@@ -66,9 +75,9 @@ async def _run_in_daemon_thread(func, *args, **kwargs):
     thread traceback). Caught and ignored here, the same shutdown race
     ``app.py``'s own equivalent readiness helper already guards against."""
     loop = asyncio.get_running_loop()
-    future: asyncio.Future = loop.create_future()
+    future: asyncio.Future[_T] = loop.create_future()
 
-    def _set_result(result: Any) -> None:
+    def _set_result(result: _T) -> None:
         if not future.done():
             future.set_result(result)
 
@@ -105,6 +114,29 @@ class _DiscoveryMixin:
     ok_at``, ``_discovery_ever_ok``, ``_watchdog_timeout``, ``_freshness_
     deadline``, ``_resolver``) and the namespace-side ``_reconcile_
     namespace_set`` method it calls on a clean pass."""
+
+    _resolver: AgentResolver
+    _discovery_task: asyncio.Task[None] | None
+    _discovery_generation: int
+    _discovery_started_at: float | None
+    _discovery_ok_at: float | None
+    _discovery_ever_ok: bool
+    _last_discovery_result: DiscoveryResult | None = None
+    _watchdog_timeout: float
+    _freshness_deadline: float
+
+    @property
+    def last_discovery_result(self) -> DiscoveryResult | None:
+        """Most recent recorded discovery outcome for readiness diagnostics."""
+        return self._last_discovery_result
+
+    @property
+    def discovery_in_flight(self) -> bool:
+        """Whether an initial or refresh discovery scan is still running."""
+        return self._discovery_task is not None and not self._discovery_task.done()
+
+    if TYPE_CHECKING:
+        def _reconcile_namespace_set(self) -> None: ...
 
     async def _maybe_refresh_discovery(
         self, *, force: bool, max_wait: float | None = None,
@@ -266,7 +298,12 @@ class _DiscoveryMixin:
         :meth:`get_snapshot`'s) could observe "discovery ok, zero known
         namespaces" and wrongly treat readiness as warm before any actual
         namespace has even been discovered yet."""
-        outcome = await _run_in_daemon_thread(self._resolver._scan_provider_report, force=True)
+        try:
+            outcome = await _run_in_daemon_thread(self._resolver._scan_provider_report, force=True)
+        except Exception:
+            if generation == self._discovery_generation:
+                self._last_discovery_result = DiscoveryResult(ok=False, raised=True)
+            raise
         if generation != self._discovery_generation:
             return
         if isinstance(outcome, DiscoveryResult):
@@ -274,6 +311,7 @@ class _DiscoveryMixin:
         else:
             report, start_generation = outcome
             discovery = self._resolver._apply_provider_report(report, start_generation)
+        self._last_discovery_result = discovery
         if discovery.ok:
             self._discovery_ok_at = time.monotonic()
             self._discovery_ever_ok = True

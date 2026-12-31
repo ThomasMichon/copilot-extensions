@@ -16,13 +16,14 @@ from .client import ClientError
 
 MAX_RESOURCE_BYTES = 1024 * 1024
 PACKAGE_FILES = (
-    "__init__.py", "catalog.py", "cli.py",
+    "__init__.py", "catalog.py", "cli.py", "cli_convergence.py",
     "client.py", "store.py", "transport.py", "hosting.py", "workspace.py", "collaboration.py",
     "construction.py", "setup.py",
     "_versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_construction.py",
     "versioned_runtime_publication.py", "versioned_runtime_source.py", "versioned_runtime_cache.py",
     "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py",
     "installer_engine.py", "installer_engine_health.py", "installer_engine_process.py",
+    "installer_engine_short_slot.py",
     "installer_dependency_policy.py", "installer_dependency_config.py", "installer_retained_content.py",
     "installer_dependency_arguments.py",
     "installer_wheel_inputs.py", "installer_wheel_snapshot.py", "runtime_launcher.py",
@@ -69,6 +70,15 @@ def _path_key(path: Path) -> Path:
 
 def installed_catalog() -> dict[str, Any]:
     """Return exact isolated argv only after checking the imported installed closure."""
+    return _installed_catalog()
+
+
+def _construction_catalog() -> tuple[dict[str, Any], dict[str, bytes]]:
+    resources: dict[str, bytes] = {}
+    return _installed_catalog(resources), resources
+
+
+def _installed_catalog(resources: dict[str, bytes] | None = None) -> dict[str, Any]:
     try:
         distribution = metadata.distribution("agent-chat-service")
         if distribution.version != __version__.replace("-dev", ".dev"):
@@ -107,6 +117,8 @@ def installed_catalog() -> dict[str, Any]:
             if entry.size != len(data) or entry.hash.value != encoded:
                 _refuse()
             digests[name] = digest.hex()
+            if resources is not None:
+                resources[name] = data
         interpreter = Path(sys.executable)
         if not interpreter.is_absolute() or not interpreter.is_file():
             _refuse()

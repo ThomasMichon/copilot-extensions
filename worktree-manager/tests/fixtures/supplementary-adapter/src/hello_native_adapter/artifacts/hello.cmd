@@ -1,0 +1,1 @@
+@echo hello-native 1.0 from %~dp0

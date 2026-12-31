@@ -727,6 +727,32 @@ or whole-parent completion gate is added.
 
 Current bounded #9470/#9479 literal-forwarding and blanket-renderer-removal credit remains as recorded above. This intake does not restore the eliminated renderer-admission fence or introduce a renderer-capability handshake; full Manager/live survival and distinct remote/elevated acceptance remain separate.
 
+#### Tier 1 local hosting slices (A-D)
+
+On operator direction (2026-12-04) that every agent-bridge ACP flow use a
+Session Host, Tier 1 runs command sessions whose agent runs unelevated on the
+bridge's machine (local providers) under a **local** Session Host and removes
+the process-owned ACP branch. A Session Host runs on the machine of the agent
+it hosts, with that agent's privilege, and never runs `ssh` (operator
+direction, 2026-12-07): mesh SSH and CodeSpace targets reach their agent only
+through a Host on the target machine, and an elevated agent runs under an
+elevated Session Host that the bridge connects to directly. Slice contents,
+ordering and scoring against the retained rows above are in
+[tier-1-local-hosting.md](tier-1-local-hosting.md).
+
+- [x] **A - ssh-manager self-contained stdio command**
+- [x] **B - Session Host child environment and stderr**
+- [x] **C - launch preparation split**
+- [ ] **D - hosted command sessions** (originally #15539), merged as six
+  slices, each ticked here once it has merged:
+  - [x] **D-S1 - elevated relay token**
+  - [x] **D-S2 - session-owned auth-hook forwards**
+  - [x] **D-S3 - verified far-side reap**
+  - [x] **D-S4 - local custody primitives**
+  - [x] **D-S5 - hosted launch wiring** (command launches; the SSH half is
+    dropped)
+  - [ ] **D-S6 - cutover**
+
 ## Validation Plan
 
 All detailed controls below are **agent-recommended** ways to prove the
@@ -1094,6 +1120,49 @@ and does not delay final Copilot exit indefinitely merely to deliver a lifecycle
 notice; the existing bounded/quiet absent-handler contract remains intact.
 
 ## Journal
+
+### 2026-12-08 UTC - Far-side Host v2 re-cut and session owner refactor
+
+The far-side stop work (#15749) did not converge: 18 review rounds and 96
+findings, with the late rounds still finding four to six each. Nearly half
+were new ways for an absent file, a race, a malformed field or a recycled PID
+to be read as "the Host is gone". On operator direction it is closed and
+re-cut as the far-side Session Host v2 series
+([far-side-session-host-v2.md](far-side-session-host-v2.md)). Registration
+files on the target are untrusted discovery hints, the bridge authenticates
+the Host with a challenge-response handshake, and a reservation is released
+only on positive proof. The Host keeps running when the SSH connection drops,
+and the bridge rediscovers it from the registration files on the target and
+reconnects. The slices are F1a to F7; F1a is #15841.
+
+D-S6's first slice, S6a-1 (#15750), lands as is. Most of its review findings
+were interleaving and cancellation-ownership races, so the per-session owner
+refactor in [session-owner.md](session-owner.md) (R0 to R3b) comes before
+the rest of D-S6.
+
+Follow-ups: #15836 (Unix-socket local forward), #15837 (whether a CodeSpace
+restart changes its boot id), #15839 (reach of the Host's own stop).
+
+### 2026-12-07 UTC - D-S2 to D-S4 and their prerequisites merged
+
+D-S2 to D-S4 (#15570, #15571, #15572) merged. The far-side launch fence
+(#15576) merged after 10 review rounds and a hosted Windows qualification,
+and the ssh-manager Windows prerequisites W1a (#15648) and W2a (#15649)
+merged. Remaining: D-S5 and D-S6, the Windows hosted-client slices W1b and
+W2b, and the far-side stop slices that follow the fence.
+
+### 2026-12-06 UTC - Tier 1 slice D cut into reviewable pull requests
+
+The single hosted-transport change for slice D (#15539) did not converge
+over three review rounds (5, 5 and 6 new findings per round), so it is cut
+into the six pull requests D-S1 to D-S6 above instead of adding rounds.
+D-S1 to D-S4 do not depend on each other: each applies alone to `dev`, is
+green there and is reviewed in parallel. D-S5 (hosted launch wiring) follows
+once all four have merged, then D-S6 (cutover), which is the only slice that
+routes SSH and command sessions through the hosted path and deletes the
+process-owned branch. Earlier slices change existing launches only by their
+own stated fix. Review findings already addressed on the single change stay
+with the slice that owns the code they fixed.
 
 ### 2026-11-19 UTC - Proposed finite reaper attachment receiving
 

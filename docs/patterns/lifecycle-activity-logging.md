@@ -22,7 +22,7 @@ not compose into a trace — the exact failure mode this pattern prevents (a rea
 regression once reaped live sessions on Windows, where the launcher wrote nothing
 durable and the timeline had to be inferred by hand).
 
-## The two tiers
+## Existing lifecycle tiers
 
 Logging is split into two deliberately different tiers. Know which you are
 writing to.
@@ -51,6 +51,28 @@ writing to.
 
 Do not put verbose step spam in Tier A, and do not rely on Tier B for anything
 after ~10 subsequent launches or a reboot.
+
+## Retained command and launch traces
+
+The [command execution trace contract](../../efforts/active/discoverable-command-errors/command-contract.md)
+extends the diagnostic requirement beyond coarse lifecycle events and ephemeral
+setup detail. Every supported invocation, especially a launch or resume
+attempt, needs a later-agent-discoverable trail of reached stages, privacy-safe
+causal diagnostics and the actually observed outcome. Its evidence cannot exist
+only in Tier B or only for nonzero exits.
+
+Compose the existing diagnostic writer, elapsed retention and read-only inventory
+with the actual entry, setup/progress and process owners. Keep Tier A coarse and
+Tier C cutover-only; link existing invocation/attempt/launch identities instead
+of duplicating their authority or copying protected prompts. Producers shape
+messages before retention; an unreviewed archive of raw shell commands, argv or
+child output is not an acceptable shortcut.
+
+The table above describes the existing lifecycle stores, not implementation of
+that expanded trace contract. Source integration and native qualification remain
+tracked by the owning effort. In particular, repository hosting admission still
+governs Manager setup/trace-file creation; diagnostics cannot authorize a launch
+or setup effect that the receiving owner refused.
 
 ## Standard approach
 

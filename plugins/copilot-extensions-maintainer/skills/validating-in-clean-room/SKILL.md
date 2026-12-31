@@ -1,24 +1,6 @@
 ---
 name: validating-in-clean-room
-description: >
-  How to validate copilot-extensions plugins and assembled harnesses in the
-  disposable clean-room rig (tools/clean-room/): run a scenario on a fresh box,
-  evaluate cr-report.json / cr-logs and classified jams, delegate Tier-E
-  literal-mode judging to clean-room-judge, and author scenarios against the
-  scenario contract. Use when running, reading, or extending clean-room
-  validation of install/bootstrap/provision/behavior flows. Trigger phrases
-  include:
-  - 'clean room'
-  - 'clean-room test'
-  - 'validate plugin install'
-  - 'run the clean room'
-  - 'fresh machine test'
-  - 'clean-room scenario'
-  - 'author a clean-room scenario'
-  - 'evaluate a clean-room run'
-  - 'does this plugin self-provision'
-  - 'validate on a fresh box'
-  - 'pristine box test'
+description: 'Run, judge (via clean-room-judge), or author disposable clean-room validation scenarios under tools/clean-room/ for plugins and harnesses.'
 ---
 
 # Validating in the clean room
@@ -105,14 +87,15 @@ Notes:
   (`-TokenAccount <user>` / `--token-account <user>` to pick which `gh` account).
   `-NoToken` / `--no-token` falls back to the explicit device-code `auth` image.
   Never bake credentials into a base/pristine image.
-- **Feeds.** Runtime uv defaults to the anonymous public
-  `https://packagefeedproxy.microsoft.io/pypi/simple/` via container
+- **Feeds.** Runtime uv defaults to the public PyPI index,
+  `https://pypi.org/simple/`, via container
   `UV_DEFAULT_INDEX`. CLI `-UvIndex` / `--uv-index` overrides `CR_UV_INDEX`,
   which overrides that default; an explicit empty argument disables the fixture.
   Host feed configuration and credentials are never auto-forwarded. An npm feed
   remains an explicit build-time choice (`-NpmRegistry …`). The public-feed
-  blocking control includes the Microsoft mirror; use another reachable index
-  explicitly for its positive control.
+  blocking control null-routes `pypi.org`, `files.pythonhosted.org`,
+  `registry.npmjs.org`, and `download.pytorch.org`; use another reachable
+  index explicitly for its positive control.
 - **Never write run artifacts into the repo tree.** Results land in a machine-local
   dir outside the repo (the run prints its exact path). The rig may run from an
   anchor checkout; per-run state in a repo is a hazard.
@@ -207,7 +190,7 @@ Under `tools/clean-room/scenarios/` today:
 | Scenario | Tier/family | Purpose |
 |----------|-------------|---------|
 | `generic-single-plugin` | reference | Configurable install → bootstrap → binstub → plugin-load → register check. |
-| `budget-guidance-solo` | P/F1 | Credential-free local snapshot: stamp, remove the original copy, first-use provision, installed source/version and offline posture, plus the installed extension's fake-SDK fixture. No live Copilot session or host rollout. |
+| `budget-guidance-solo` | P/F1 | Isolated quota extension with its packaged SDK adapter and a fake session; no credentials or installation |
 | `agent-worktrees-solo` | P/F1 | Worktree base stands up solo and round-trips `register` → `create` → `finalize`. |
 | `agent-bridge-solo` | P/F1 | agent-bridge provisions and read verbs answer without an agent-worktrees base. |
 | `agent-codespaces-solo` | P/F1 | agent-codespaces read verbs degrade safely without an agent-worktrees base. |

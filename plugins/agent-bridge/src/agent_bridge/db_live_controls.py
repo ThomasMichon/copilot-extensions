@@ -32,6 +32,16 @@ class LiveControlsMixin(DatabaseOperations):
             "kind = 'control:plugin-readiness'" if readiness_only else
             f"kind LIKE 'control:%' AND kind != '{QUESTION_CONTROL}'"
         )
+        canon_rows = self.execute_read(f"SELECT {_CANON}", (session_id, session_id))
+        canon_sid = canon_rows[0][0] if canon_rows else session_id
+        if not self.execute_read(
+            f"SELECT 1 FROM live_messages WHERE session_id=? AND {selected} "
+            "AND disposition_json IS NULL "
+            "AND ((delivered_at IS NULL AND claimed_at IS NULL) "
+            "OR runtime_custody_json IS NOT NULL OR handoff_json IS NOT NULL) LIMIT 1",
+            (canon_sid,),
+        ):
+            return []
         with self._write_lock:
             conn = self._get_conn()
             conn.execute("BEGIN IMMEDIATE")

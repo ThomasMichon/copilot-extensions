@@ -4,32 +4,68 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING, Any, cast
 
-try:
-    from update_telemetry.human import HumanOperation, current_operation
-    from update_telemetry.human import native_output as _native_output
-except ImportError:  # older runtimes without the shared human adapter
-    HumanOperation = None
+if TYPE_CHECKING:
+    from update_telemetry.human import HumanOperation as _HumanOperationType
 
-    def current_operation():
-        return None
-
-
-def human_operation(label: str, *, enabled: bool = True):
-    return HumanOperation(label) if HumanOperation and enabled else contextlib.nullcontext()
+    HumanOperation: type[_HumanOperationType] | None
+    current_operation: Callable[[], _HumanOperationType | None]
+    _native_output: Callable[[], AbstractContextManager[None]]
 
 
-def native_output():
-    return _native_output() if HumanOperation else contextlib.nullcontext()
+def _load_human_adapter() -> None:
+    if "HumanOperation" in globals():
+        return
+    try:
+        from update_telemetry import human
+
+        globals().update(
+            HumanOperation=human.HumanOperation,
+            current_operation=human.current_operation,
+            _native_output=human.native_output,
+        )
+    except ImportError:
+        globals().update(HumanOperation=None, current_operation=lambda: None)
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"HumanOperation", "current_operation", "_native_output"}:
+        _load_human_adapter()
+        if name in globals():
+            return globals()[name]
+    raise AttributeError(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"HumanOperation", "current_operation", "_native_output"})
+
+
+def human_operation(label: str, *, enabled: bool = True) -> AbstractContextManager[Any]:
+    """Return the optional human-progress scope without eager adapter imports."""
+    _load_human_adapter()
+    factory = globals()["HumanOperation"]
+    return cast(AbstractContextManager[Any], factory(label)) if factory is not None and enabled else contextlib.nullcontext()
+
+
+def native_output() -> AbstractContextManager[None]:
+    """Temporarily use the adapter's native-output scope when it is available."""
+    _load_human_adapter()
+    if globals()["HumanOperation"] is None:
+        return contextlib.nullcontext()
+    return cast(Callable[[], AbstractContextManager[None]], globals()["_native_output"])()
 
 
 def _human(message: str, state: str | None = None) -> bool:
-    operation = current_operation()
+    _load_human_adapter()
+    operation = cast("Callable[[], _HumanOperationType | None]", globals()["current_operation"])()
     if operation is None:
         return False
     operation.progress(message, state=state)
@@ -39,49 +75,110 @@ def _human(message: str, state: str | None = None) -> bool:
 #: Envelope schema version for :func:`_json_output`'s versioned JSON mode.
 _JSON_SCHEMA_VERSION = 1
 
+#: Maximum bytes passed to a single ``os.write(1, ...)`` call.
+#: Staying at or below 16 KiB avoids Windows console/ConPTY/CRT single-write
+#: buffer ceilings (which can surface as ``OSError: [Errno 22]`` on large
+#: payloads) while keeping syscall overhead negligible for big JSON envelopes.
+_STDOUT_WRITE_CHUNK_BYTES = 16384
 
-def write_real_stdout(payload: str) -> None:
+
+def _utf8_chunk_end(data: bytes, start: int, max_bytes: int) -> int:
+    """Return an end index in ``(start, len(data)]`` that avoids splitting a
+    UTF-8 codepoint across ``os.write`` chunks whenever possible."""
+    total = len(data)
+    limit = min(start + max(1, max_bytes), total)
+    if limit >= total:
+        return total
+    end = limit
+    while end > start and (data[end] & 0xC0) == 0x80:
+        end -= 1
+    return end if end > start else limit
+
+
+def write_real_stdout(payload: str, *, read_only: bool = False) -> None:
     """Write *payload* once to the real stdout, never replaying on failure.
 
     :func:`capture_json_output` swaps ``sys.__stdout__`` for an in-memory
     :class:`io.StringIO`; write straight to that (no OS handle involved, so
     nothing can be partially delivered). Otherwise write directly to the
-    real OS fd 1 -- bypassing ``sys.__stdout__``'s buffered TextIOWrapper
-    (and its separate ``flush()`` step) entirely, so a transient console/
-    handle fault (observed on Windows as ``OSError`` 22) can never leave an
-    indeterminate amount already delivered that a retry would then
-    duplicate. A write failure here is unrecoverable; report it clearly
-    instead of an unhandled traceback.
+    real OS fd 1 in bounded UTF-8-aligned chunks -- bypassing
+    ``sys.__stdout__``'s buffered TextIOWrapper (and its separate ``flush()``
+    step) while handling POSIX/Windows short writes and avoiding oversized
+    single writes that fail with ``OSError`` 22 on Windows console/SSH
+    handles. Already-delivered bytes are never replayed; any write error
+    reports clearly to stderr (including incomplete-output status when bytes
+    were already emitted) and exits non-zero. The failure does not establish
+    the operation's outcome; opt in to direct retry guidance only for a
+    proven read-only command.
     """
     stream = sys.__stdout__
     if isinstance(stream, io.StringIO):
         stream.write(payload)
         return
+    raw = payload.encode("utf-8", errors="replace")
+    total = len(raw)
+    written = 0
     try:
-        os.write(1, payload.encode("utf-8", errors="replace"))
+        while written < total:
+            end = _utf8_chunk_end(raw, written, _STDOUT_WRITE_CHUNK_BYTES)
+            chunk = raw[written:end]
+            count = os.write(1, chunk)
+            if count <= 0 or count > len(chunk):
+                raise OSError(
+                    errno.EIO,
+                    f"invalid stdout write byte count ({count} for {len(chunk)} bytes)",
+                )
+            written += count
     except OSError as exc:
+        detail = "; emitted output is incomplete" if written else ""
+        recovery = (
+            "Retry this read-only command in a fresh terminal."
+            if read_only else
+            "A known read-only command can be retried in a fresh terminal. "
+            "Otherwise, the operation may already have taken effect: inspect "
+            "or reconcile the original result or receipt before any retry."
+        )
         print(
-            f"agent-worktrees: could not write to stdout ({exc}). This "
-            "terminal's stdout handle appears to be broken; close it and "
-            "retry in a fresh terminal.",
+            f"agent-worktrees: stdout write failed after {written} of {total} bytes "
+            f"({exc}){detail}. The stdout handle appears to be broken. {recovery}",
             file=sys.stderr,
         )
         raise SystemExit(1) from exc
 
 
-def json_output_text(data: dict) -> str:
+def json_output_text(data: dict[str, Any]) -> str:
     """Serialize the exact versioned, indented stdout envelope."""
     envelope = {"version": _JSON_SCHEMA_VERSION, **data}
     return json.dumps(envelope, indent=2) + "\n"
 
 
-def _json_output(data: dict) -> None:
+def with_launch_trace_support(data: dict[str, Any]) -> dict[str, Any]:
+    """Attach optional native support from the already selected interpreter."""
+    nested = data.get("launch")
+    launch = nested if isinstance(nested, dict) else data
+    if launch.get("action") not in {"exec", "refresh"}:
+        return data
+    try:
+        from process_telemetry.command_errors_assets import native_powershell_support
+
+        support = native_powershell_support()
+    except Exception:
+        support = {"version": 1, "available": False}
+    decorated = {**launch, "command_trace_support": support}
+    return {**data, "launch": decorated} if isinstance(nested, dict) else decorated
+
+
+def _json_output(data: dict[str, Any], *, read_only: bool = False) -> None:
     """Write a versioned JSON envelope to the real stdout.
 
     Always writes to ``sys.__stdout__`` so it works inside
     :func:`stdout_to_stderr` blocks.
     """
-    write_real_stdout(json_output_text(data))
+    text = json_output_text(with_launch_trace_support(data))
+    if read_only:
+        write_real_stdout(text, read_only=True)
+    else:
+        write_real_stdout(text)
 
 
 def _json_error(message: str, exit_code: int = 1) -> int:
@@ -107,11 +204,11 @@ def capture_json_output() -> Iterator[io.StringIO]:
     """
     buf = io.StringIO()
     saved = sys.__stdout__
-    sys.__stdout__ = buf
+    setattr(sys, "__stdout__", buf)
     try:
         yield buf
     finally:
-        sys.__stdout__ = saved
+        setattr(sys, "__stdout__", saved)
 
 
 
@@ -235,7 +332,7 @@ def info(msg: str) -> None:
     print(f"  {msg}")
 
 
-def _emit_register_session_result(args: argparse.Namespace, result: dict) -> None:
+def _emit_register_session_result(args: argparse.Namespace, result: dict[str, Any]) -> None:
     text = json.dumps(result, separators=(",", ":"))
     holder = getattr(args, "result_holder", None)
     if isinstance(holder, list):

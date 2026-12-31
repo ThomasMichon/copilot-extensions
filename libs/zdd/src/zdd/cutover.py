@@ -408,7 +408,7 @@ class CutoverOrchestrator:
                 pass
         if self._refuse_current_old(result):
             return result
-        if self.routing is routing and conditional is None:
+        if (self.routing is routing or getattr(self.routing, "_wrapped", None) is routing) and conditional is None:
             try:
                 publication_witness = routing.publication_witness(
                     self.config_dir, deadline=routing_deadline(None, self.routing_lock_timeout)

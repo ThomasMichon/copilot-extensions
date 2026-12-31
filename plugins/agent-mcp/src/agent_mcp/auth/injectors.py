@@ -15,14 +15,24 @@ import contextlib
 import logging
 import os
 import shutil
+import sys
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from agent_procutil import windowless_daemon_kwargs
 
 from .._exec import no_window_creationflags, resolve_argv
 from ..config import AuthSpec, BridgeConfig
+from ..home import default_home_dir
+from ..path_env import build_child_env, resolve_execution_cwd
 from ..routing_errors import RoutingError
+from . import base as _base
 from .base import AuthInjector, CompositeInjector, NoneInjector, TokenInjector
+
+if TYPE_CHECKING:
+    from credential_relay.sources.az_login import AzLoginSource
 
 log = logging.getLogger("agent-mcp.auth")
 
@@ -69,7 +79,7 @@ async def _terminate_tree(proc: asyncio.subprocess.Process | None) -> None:
     """
     if proc is None or proc.returncode is not None:
         return
-    if os.name == "nt":
+    if sys.platform == "win32":
         with contextlib.suppress(Exception):
             tree_kill = await asyncio.create_subprocess_exec(
                 "taskkill", "/T", "/F", "/PID", str(proc.pid),
@@ -106,7 +116,10 @@ class EnvInjector(TokenInjector):
 
     async def _acquire(self) -> str | None:
         if self.spec.source_env:
-            return os.environ.get(self.spec.source_env)
+            value = os.environ.get(self.spec.source_env)
+            if not value:
+                self.last_failure = f"environment variable {self.spec.source_env} is not set"
+            return value
         return self.spec.value
 
 
@@ -138,7 +151,7 @@ class EntraInjector(TokenInjector):
         self._source = self._new_source()
 
     @staticmethod
-    def _new_source():
+    def _new_source() -> AzLoginSource:
         from credential_relay.sources.az_login import AzLoginSource
 
         # The bridge config is itself the allowlist boundary, so permit any scope
@@ -212,6 +225,11 @@ class EntraInjector(TokenInjector):
             # client doesn't leak processes per acquisition/401 retry.
             await _terminate_tree(proc)
             return None
+        except asyncio.CancelledError:
+            # Cancelled by an enclosing deadline: reap the helper tree before
+            # propagating, and shield the reap from a repeated cancellation.
+            await asyncio.shield(_terminate_tree(proc))
+            raise
         except OSError as exc:
             log.error("%s get-access-token failed to launch: %s", helper, exc)
             return None
@@ -242,10 +260,11 @@ class EntraInjector(TokenInjector):
             if self.spec.tenant:
                 args += ["--tenant", self.spec.tenant]
             result = await azure_json(args, timeout=self._timeout)
-            if not isinstance(result, dict) or not isinstance(result.get("accessToken"), str):
+            token = result.get("accessToken") if isinstance(result, dict) else None
+            if not isinstance(token, str):
                 raise RoutingError("routing target authentication failed: missing Azure token")
             await self._assert_identity()
-            return result["accessToken"]
+            return token
         helper = None if self.spec.tenant else shutil.which(self._RELAY_HELPER)
         if helper:
             token = await self._acquire_via_helper(helper)
@@ -298,20 +317,61 @@ class GitCredentialInjector(AuthInjector):
         self._host = host
         self._timeout = timeout
         self._cached: dict[str, str] | None = None
+        self._failed_at: float | None = None
         from credential_relay.sources.git_credential import GitCredentialSource
 
         self._source = GitCredentialSource()
 
     async def invalidate(self) -> None:
         self._cached = None
+        self._failed_at = None
+
+    def needs_priming(self) -> bool:
+        if self.spec.cache.scope == "none" or self._cached is not None:
+            return False
+        return not (self._failed_at is not None
+                    and time.monotonic() - self._failed_at < _base.NEGATIVE_CACHE_SECONDS)
+
+    async def prime(self) -> None:
+        if self.needs_priming():
+            await self._creds()
 
     async def _creds(self) -> dict[str, str]:
-        if self._cached is None:
+        if self._cached is not None:
+            return self._cached
+        # A response with no secret is a failure, not a credential: remember it
+        # only briefly (like TokenInjector), so a transient helper failure
+        # recovers without a bridge restart. ``scope: none`` disables it.
+        if (self.spec.cache.scope != "none" and self._failed_at is not None
+                and time.monotonic() - self._failed_at < _base.NEGATIVE_CACHE_SECONDS):
+            return {}
+        try:
             resp = await self._source.resolve(
                 "get", {"protocol": "https", "host": self._host}, timeout=self._timeout
             )
-            self._cached = parse_response(resp)
-        return self._cached
+        except asyncio.CancelledError:
+            self._failed_at = time.monotonic()
+            self.last_failure = (
+                f"git credential lookup for host {self._host} was cancelled before completing"
+            )
+            raise
+        except Exception as exc:
+            # Remember a raising helper too, so retries observe the cooldown.
+            self._failed_at = time.monotonic()
+            self.last_failure = (
+                f"git credential lookup for host {self._host} failed: "
+                f"{_base.describe_acquisition_error(exc)}"
+            )
+            raise
+        creds = parse_response(resp)
+        if creds.get("password") or creds.get("token"):
+            self._failed_at = None
+            self.last_failure = None
+            self._cached = creds
+        else:
+            self._failed_at = time.monotonic()
+            self.last_failure = f"git credential returned no secret for host {self._host}"
+        return creds
 
     async def headers(self) -> dict[str, str]:
         creds = await self._creds()
@@ -352,13 +412,57 @@ class CommandInjector(TokenInjector):
 
     name = "command"
 
-    def __init__(self, spec: AuthSpec, *, timeout: float = 30.0,
-                 repair_timeout: float = 300.0) -> None:
+    def __init__(
+        self,
+        spec: AuthSpec,
+        *,
+        timeout: float = 30.0,
+        repair_timeout: float = 300.0,
+        owner_repo: str | None = None,
+        owner_repo_root: Path | None = None,
+        inherited_path: str | None = None,
+    ) -> None:
         super().__init__(spec)
         self._timeout = timeout
         # A repair (e.g. reinstalling mint tooling) is inherently slower than a
         # mint, so it gets its own, more generous timeout.
         self._repair_timeout = repair_timeout
+        self._owner_repo = owner_repo
+        self._owner_repo_root = owner_repo_root
+        self._inherited_path = inherited_path
+
+    def _child_env(self) -> dict[str, str]:
+        workspaces: list[Path] = [Path.cwd()]
+        if self._owner_repo_root is not None:
+            workspaces.append(self._owner_repo_root)
+        return build_child_env(
+            os.environ,
+            caller_path=self._inherited_path,
+            owner_repo=self._owner_repo,
+            owner_repo_root=self._owner_repo_root,
+            workspace_roots=workspaces,
+        )
+
+    def _shared_cache_key(self, explicit_key: str | None) -> str:
+        from . import token_cache
+
+        base = explicit_key or super()._cache_key()
+        if self._owner_repo is None and self._owner_repo_root is None:
+            return base
+        return token_cache.default_key(
+            kind=f"command:{base}",
+            command=[self._owner_repo or "__hoisted__", str(self._owner_repo_root or "")],
+            resource=None,
+            scope=None,
+            tenant=None,
+            header=self.spec.header,
+        )
+
+    def _cache_key(self) -> str:
+        return self._shared_cache_key(None)
+
+    def _child_cwd(self) -> str:
+        return resolve_execution_cwd(self._owner_repo, self._owner_repo_root, default_home_dir())
 
     def _stdin(self) -> bytes:
         """git-credential request body: ``key=value`` lines + blank terminator."""
@@ -384,7 +488,13 @@ class CommandInjector(TokenInjector):
             return fields.get(self.spec.field_name)
         return _token_from(out)
 
-    async def _run_command(self, argv: list[str]) -> tuple[str | None, bool]:
+    async def _run_command(
+        self,
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> tuple[str | None, bool]:
         """Run the mint command once. Returns ``(token_or_None, hard_failed)``.
 
         ``hard_failed`` is True only for a *tooling* failure -- timeout, missing
@@ -392,6 +502,10 @@ class CommandInjector(TokenInjector):
         clean exit whose output merely lacks a token is **not** a hard failure
         (returns ``(None, False)``), so repair never fires on a well-behaved-but-
         empty response.
+
+        ``last_failure`` can reach MCP client replies, so it names only the neutral
+        "auth command"; the resolved helper path (which may reveal private
+        directory or account names) stays in the local log.
         """
         proc: asyncio.subprocess.Process | None = None
         try:
@@ -400,6 +514,8 @@ class CommandInjector(TokenInjector):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=cwd,
                 **windowless_daemon_kwargs(),  # Windows: no console window;
                                                 # POSIX: own process group so a
                                                 # multi-process mint command can
@@ -410,6 +526,7 @@ class CommandInjector(TokenInjector):
             )
         except (TimeoutError, asyncio.TimeoutError):
             log.error("auth command timed out (%.0fs): %s", self._timeout, argv[0])
+            self.last_failure = f"auth command timed out ({self._timeout:.0f}s)"
             # wait_for cancelled communicate() but left the child running -- a
             # hung helper (e.g. an interactive credential prompt) would otherwise
             # leak a process, one per acquisition/401-retry. Reap the whole
@@ -417,8 +534,17 @@ class CommandInjector(TokenInjector):
             # multi-process wrapper, not a guaranteed single process.
             await _terminate_tree(proc)
             return None, True
+        except asyncio.CancelledError:
+            # Cancelled by an enclosing deadline before our own timeout fired:
+            # record why (the tracked acquisition negative-caches it) and reap
+            # the helper tree, shielded so a repeated cancellation can't skip it.
+            log.warning("auth command cancelled before completing: %s", argv[0])
+            self.last_failure = "auth command cancelled before completing"
+            await asyncio.shield(_terminate_tree(proc))
+            raise
         except FileNotFoundError:
             log.error("auth command not found on PATH: %s", argv[0])
+            self.last_failure = "auth command not found on PATH"
             return None, True
 
         if proc.returncode != 0:
@@ -426,11 +552,23 @@ class CommandInjector(TokenInjector):
             # and/or sensitive diagnostics inherited by the MCP host's logs.
             log.error("auth command failed (exit %s): %s -- %s",
                       proc.returncode, argv[0], self._bound_err(stderr))
+            # stderr stays in the log only: the failure reason may be surfaced
+            # to the MCP client, and helper diagnostics can be sensitive.
+            self.last_failure = f"auth command failed (exit {proc.returncode})"
             return None, True
 
-        return self._parse_token(stdout.decode(errors="replace")), False
+        token = self._parse_token(stdout.decode(errors="replace"))
+        if not token:
+            log.warning("auth command returned no token: %s", argv[0])
+            self.last_failure = "auth command returned no token"
+        return token, False
 
-    async def _run_repair(self) -> bool:
+    async def _run_repair(
+        self,
+        *,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> bool:
         """Run the configured ``auth.repair`` command once; True on a clean exit.
 
         A repair (e.g. reinstalling/refreshing the mint tooling) takes no
@@ -438,7 +576,7 @@ class CommandInjector(TokenInjector):
         under its own generous timeout. Its stdout is discarded; only bounded
         stderr is logged, and only when the repair itself fails.
         """
-        argv = resolve_argv(self.spec.repair)
+        argv = resolve_argv(self.spec.repair, path=env.get("PATH") if env else None)
         log.warning("auth command failed; running repair once: %s", argv[0])
         proc: asyncio.subprocess.Process | None = None
         try:
@@ -447,6 +585,8 @@ class CommandInjector(TokenInjector):
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=cwd,
                 **windowless_daemon_kwargs(),  # same tree-reapable launch as the
                                                 # mint command above
             )
@@ -457,6 +597,9 @@ class CommandInjector(TokenInjector):
             log.error("auth repair timed out (%.0fs): %s", self._repair_timeout, argv[0])
             await _terminate_tree(proc)
             return False
+        except asyncio.CancelledError:
+            await asyncio.shield(_terminate_tree(proc))
+            raise
         except FileNotFoundError:
             log.error("auth repair not found on PATH: %s", argv[0])
             return False
@@ -480,10 +623,12 @@ class CommandInjector(TokenInjector):
         argv = self.spec.command
         if not argv:
             return None
-        # Resolve argv[0] so a .cmd/.bat credential binstub (e.g. vault.cmd)
-        # spawns on Windows -- create_subprocess_exec only auto-appends .exe.
-        argv = resolve_argv(argv)
-        token, hard_failed = await self._run_command(argv)
+        # Resolve argv[0] against the sanitized inherited PATH so .cmd/.bat
+        # credential binstubs (e.g. agent-vault.cmd) spawn reliably on Windows.
+        child_env = self._child_env()
+        child_cwd = self._child_cwd()
+        argv = resolve_argv(argv, path=child_env.get("PATH"))
+        token, hard_failed = await self._run_command(argv, env=child_env, cwd=child_cwd)
         if not hard_failed:
             return token
         # Self-heal (opt-in): when the mint command *hard-fails* and a ``repair``
@@ -491,8 +636,8 @@ class CommandInjector(TokenInjector):
         # browser-minting bridge recover from broken tooling (e.g. an out-of-date
         # Playwright that can't drive an updated Edge) instead of just yielding no
         # token. Strictly bounded -- a single repair + single retry, never a loop.
-        if self.spec.repair and await self._run_repair():
-            token, hard_failed = await self._run_command(argv)
+        if self.spec.repair and await self._run_repair(env=child_env, cwd=child_cwd):
+            token, hard_failed = await self._run_command(argv, env=child_env, cwd=child_cwd)
             if not hard_failed:
                 return token
         return None
@@ -510,7 +655,13 @@ def _build_one(spec: AuthSpec, cfg: BridgeConfig) -> AuthInjector:
     if kind == "gh":
         return GhInjector(spec, timeout=cfg.timeout)
     if kind == "command":
-        return CommandInjector(spec, timeout=cfg.timeout)
+        return CommandInjector(
+            spec,
+            timeout=cfg.timeout,
+            owner_repo=cfg.owner_repo,
+            owner_repo_root=cfg.owner_repo_root,
+            inherited_path=cfg.inherited_path,
+        )
     if kind == "git-credential":
         host = urlsplit(cfg.server.url or "").hostname or ""
         return GitCredentialInjector(spec, host=host, timeout=cfg.timeout)
@@ -537,6 +688,12 @@ class RequiredAuthInjector(AuthInjector):
 
     async def invalidate(self) -> None:
         await self.inner.invalidate()
+
+    async def prime(self) -> None:
+        await self.inner.prime()
+
+    def needs_priming(self) -> bool:
+        return self.inner.needs_priming()
 
 
 def build_injector(cfg: BridgeConfig) -> AuthInjector:

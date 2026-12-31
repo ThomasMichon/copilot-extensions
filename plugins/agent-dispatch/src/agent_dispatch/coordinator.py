@@ -29,6 +29,7 @@ from . import __version__
 from .consumer_telemetry import LEGACY, attach, owning_lifespan
 from . import coordinator_loops as _coordinator_loops
 from .config import DEFAULT_HANDOFF_FALLBACK_GRACE, DEFAULT_ORPHAN_GRACE
+from .control_authority import ControlAuthority, as_control_authority
 from .coordinator_auth import _make_auth, install_scope_boundary
 from .coordinator_directory import register_directory_routes
 from .coordinator_loops import (
@@ -55,21 +56,21 @@ from .coordinator_loops import (
 from .coordinator_registries import register_registry_routes
 from .coordinator_execution_scopes import register_execution_scope_routes
 from .coordinator_execution_runtime import coordinator_incarnation, register_execution_runtime_routes
+from .coordinator_refresh import register_refresh_routes
 from .coordinator_spawn import register_spawn_routes
 from .coordinator_status import _slot_descriptor, register_status_routes
 from .coordinator_tasks import register_task_routes
 from .coordinator_worktree_status import register_worktree_status_routes
+from .coordinator_worktree_steering import register_worktree_steering_routes
+from .coordinator_writer_stores import CoordinatorWriterStores, coordinator_side_stores
 from .events import EventBus
 from .lease import FencingGuard
 from .loop_governance import LoopGovernance
 from .queue import TaskQueue
 from .registrar_discovery import RegistrarSources
-from .run_waiter_recovery import (
-    recover_run_waiters,
-)
+from .run_waiter_recovery import recover_run_waiters
 from .waiter_maintenance import WaiterMaintenance
 from .satellites import FleetDirectory
-from .worktree_status_relay import WorktreeStatusRelayStore
 
 log = logging.getLogger("agent-dispatch.coordinator")
 
@@ -145,7 +146,7 @@ def create_app(
     queue: TaskQueue,
     *,
     token: str | None = None,
-    control_token: str | None = None,
+    control_token: str | ControlAuthority | None = None,
     sweep_interval: float = 0.0,
     orphan_grace: float = DEFAULT_ORPHAN_GRACE,
     handoff_fallback_enabled: bool = False,
@@ -162,6 +163,8 @@ def create_app(
     pool_publication_enabled: bool = False,
     periodic_relevance_interval: float = 0.0,
     consumer_telemetry: Any = LEGACY,
+    local_control_ipc: bool = False,
+    native_writers: CoordinatorWriterStores | None = None,
 ) -> FastAPI:
     """Build the coordinator app over an existing :class:`TaskQueue`.
 
@@ -193,30 +196,29 @@ def create_app(
     if cohort_sources is not None and not callable(wake_is_active):
         raise ValueError("configured cohort source requires active-owner authority")
     from .periodic_relevance import validate_periodic_relevance
+    # Validate from *configured* authority; the secret resolves per request.
+    control_token = as_control_authority(control_token)
     validate_periodic_relevance(
         periodic_relevance_interval, cohort_sources, wake_is_active, control_token,
+        local_control_ipc=local_control_ipc,
     )
     if pool_publication_enabled and (
-        cohort_sources is None or not control_token
+        cohort_sources is None or not control_token.configured
         or not math.isfinite(sweep_interval) or sweep_interval <= 0
     ):
         raise ValueError(
             "pool publication requires the coordinator registrar, configured control authority "
             "and enabled GC cadence"
         )
-    if (
-        token is not None
-        and control_token is not None
-        and secrets.compare_digest(token, control_token)
-    ):
-        raise ValueError(
-            "AGENT_DISPATCH_CONTROL_TOKEN must differ from AGENT_DISPATCH_TOKEN"
-        )
+    direct = control_token.direct_value
+    if token is not None and direct is not None and secrets.compare_digest(token, direct):
+        raise ValueError("AGENT_DISPATCH_CONTROL_TOKEN must differ from AGENT_DISPATCH_TOKEN")
+    control_token.reject_value(token)
     from .client_authority import validate_server_authority
 
     validate_server_authority()
     bus = EventBus()
-    consumer = attach(bus, consumer_telemetry, authenticated=bool(token))
+    consumer = attach(bus, consumer_telemetry)
     directory = FleetDirectory(fencing_floor=queue.advance_fencing_epoch)
     # FleetDirectory.discover_coordinator() already matches the shape the
     # Rendezvous Protocol expects, so this in-process fencing guard needs no
@@ -225,9 +227,8 @@ def create_app(
     # fencing check trivially passes, preserving today's non-federated
     # behavior exactly (agent-dispatch-fleet-authority effort, Phase 1).
     fencing_guard = FencingGuard(directory)
-    relay = WorktreeStatusRelayStore(
-        Path(queue.db_path).parent / "worktree-status-relay.sqlite3"
-    )
+    native_lifecycle = native_writers is not None
+    relay, steering = coordinator_side_stores(Path(queue.db_path), native_writers)
 
     coordinator_mcp = None
     mcp_app = None
@@ -256,6 +257,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         loop = asyncio.get_running_loop()
+        _app.state.event_loop = loop
         def notify(signal: Callable[[], None]) -> None:
             loop.call_soon_threadsafe(signal)
         bus.bind_loop(loop)
@@ -483,19 +485,15 @@ def create_app(
         # self-retire, and a claim mid-flight is never dropped.
         self_retire_task = None
         _sr_enabled, _sr_poll, _sr_confirmations = _self_retire_settings()
-        # Slot-ownership observability (process-slot-ownership Phase 5): a small,
-        # continuously-updated status dict `/health` renders under `"slot"` so an
-        # operator (or `agent-dispatch health`) can see this loop's own view of
-        # itself without grepping logs -- armed?, generation, confirms toward
-        # self-retire. Purely observational; never read by the loop's own logic.
+        # Native replacements leave retirement and recovery to the cutover owner.
         _app.state.self_retire_status = {
-            "enabled": _sr_enabled,
+            "enabled": _sr_enabled and not native_lifecycle,
             "armed": False,
             "generation": None,
             "superseded": False,
             "confirms": 0,
         }
-        if _sr_enabled:
+        if _sr_enabled and not native_lifecycle:
             async def _self_retire_loop() -> None:
                 import os as _os
 
@@ -602,11 +600,11 @@ def create_app(
         abandoned_passive_reap_task = None
         _apr_enabled, _apr_poll, _apr_grace = _abandoned_passive_reap_settings()
         _app.state.abandoned_passive_reap_status = {
-            "enabled": _apr_enabled,
+            "enabled": _apr_enabled and not native_lifecycle,
             "armed": False,
             "last_outcome": None,
         }
-        if _apr_enabled:
+        if _apr_enabled and not native_lifecycle:
             async def _abandoned_passive_reap_loop() -> None:
                 import os as _os
 
@@ -685,7 +683,7 @@ def create_app(
         # with ``AGENT_DISPATCH_SELF_UPDATE=0`` -- see ``_self_update_settings``.
         self_update_task = None
         _su_enabled, _su_poll, _su_confirmations, _su_cooldown = _self_update_settings()
-        if _su_enabled:
+        if _su_enabled and not native_lifecycle:
             async def _self_update_loop() -> None:
                 import os as _os
 
@@ -809,9 +807,14 @@ def create_app(
                     waiter_maintenance.start()
                 yield
             finally:
+                local_ctrl = getattr(_app.state, "local_control_server", None)
+                if local_ctrl is not None:
+                    await local_ctrl.stop_and_drain()
+                _app.state.event_loop = None
                 from .telemetry import close_configured_retained_sink
 
                 close_configured_retained_sink()
+                await asyncio.to_thread(as_control_authority(control_token).close)
                 await relevance_maintenance.close()
                 await waiter_maintenance.close()
                 queue.set_wake_notifier(None)
@@ -904,6 +907,7 @@ def create_app(
                         await worktree_status_relay
                     except asyncio.CancelledError:
                         pass
+                queue.close()
 
     app = FastAPI(
         title="agent-dispatch",
@@ -919,6 +923,7 @@ def create_app(
     # Back-compat alias for the pre-generalization attribute name.
     app.state.satellites = directory
     app.state.worktree_status_relay = relay
+    app.state.local_control_ipc = local_control_ipc
     # Graceful-cutover drain gate (docs/patterns/graceful-daemon-cutover.md).
     app.state.drain_gate = DrainGate()
     from .coordinator_pool_source import CoordinatorPoolSource
@@ -959,37 +964,30 @@ def create_app(
             }
             for error in errors
         ]
-        return JSONResponse(
-            status_code=status,
-            content=jsonable_encoder({"detail": safe_errors}),
-        )
-
+        return JSONResponse(status_code=status, content=jsonable_encoder({"detail": safe_errors}))
 
     register_status_routes(
-        app, queue, bus, control_token=control_token,
-        data_auth_required=token is not None,
-        cohort_source_owned=cohort_source is not None,
+        app, queue, bus, control_token=control_token, data_auth_required=token is not None,
+        cohort_source_owned=cohort_source is not None, local_control_ipc=local_control_ipc,
     )
     register_directory_routes(app, directory)
     register_task_routes(
-        app,
-        queue,
-        bus,
-        control_token=control_token,
+        app, queue, bus, control_token=control_token,
         resolve_owner_session_id=lambda worker_id: _resolve_owner_session_id(worker_id),
         fencing_guard=fencing_guard,
     )
     register_spawn_routes(
-        app, queue, bus, control_token=control_token,
-        restricted_ingress_authenticated=bool(token),
+        app, queue, bus, control_token=control_token, restricted_ingress_authenticated=bool(token),
     )
     register_registry_routes(
-        app, queue, control_token=control_token, cohort_source=cohort_source,
-        relevance_sources=cohort_sources,
+        app, queue, control_token=control_token,
+        cohort_source=cohort_source, relevance_sources=cohort_sources,
     )
     register_execution_scope_routes(app, queue, bus, control_token=control_token)
     register_execution_runtime_routes(app, queue, bus, control_token=control_token)
+    register_refresh_routes(app, queue, bus)
     register_worktree_status_routes(app, relay)
+    register_worktree_steering_routes(app, steering, bus)
 
     if mcp_app is not None:
         # Mounted last so the coordinator's own routes take precedence.

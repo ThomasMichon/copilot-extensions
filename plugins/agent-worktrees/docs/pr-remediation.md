@@ -77,7 +77,20 @@ interruption and transport-uncertain outcomes remain consumed (`unknown`, or
 `in_flight` after a hard crash). Corrupt/unreadable ledgers fail closed.
 
 Requeue consumption is once per full canonical target, full source head and
-policy ID, regardless of reason or new evaluation. No automatic retry, skip,
+policy ID, regardless of reason or new evaluation, with one exception: an
+expired evaluation whose context carries a native `buildId` is consumed once per
+expired build, so a requeued build that passes and later expires again on the
+same head can be requeued again. Such expired-build requeues do not count toward
+the per-head allowance, so a flaky recovery can still follow one on that head.
+A flaky recovery posts the per-head cross-venue marker, which refuses every later
+requeue on that head, including a later expiry. A ledger written before per-build
+keys still refuses the same evaluation it recorded under the per-head key. An
+expiry that arrives without a `buildId` falls back to the per-head key, but still
+refuses an evaluation that a per-build record for the same head and policy holds,
+including one whose outcome is unknown. Once a ledger holds a per-build record it
+is written as version 2 before the PATCH, so an older runtime that reads only
+version 1 refuses that ledger rather than requeueing the evaluation again; other
+ledgers stay at version 1. No automatic retry, skip,
 ledger clearing or retry-reset switch exists. Inspect native read-only reports
 to reconcile unknown outcomes; retain the consumed ledger. This is a
 machine-local safety boundary, not a cross-machine consensus service.

@@ -21,9 +21,11 @@ def boundary(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     selected: list[ast.stmt] = [
         node for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "__future__"
-        or isinstance(node, ast.FunctionDef) and node.name == "send_command"
+        or isinstance(node, ast.FunctionDef) and node.name in {
+            "send_command", "_ready_for_work", "_unverified_windows_owner",
+        }
     ]
-    assert len(selected) == 2
+    assert len(selected) == 4
     calls: list[str] = []
     state = SimpleNamespace(response=None, discovered=True, invalid=False)
 
@@ -52,16 +54,19 @@ def boundary(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         request: dict[str, Any], _timeout: float | None,
         context: SimpleNamespace, **options: object,
     ) -> dict[str, Any] | None:
-        assert options == {"before_builtin": True}
         assert request["kpdb"] == "synthetic-vault"
         assert context.group == "Example"
+        if options in ({}, {"before_builtin": False}):
+            calls.append("fallback")
+            return None
+        assert options == {"before_builtin": True}
         calls.append("preferred")
         response: dict[str, Any] | None = state.response
         return response
 
     package_name = "promotion_vault_transport"
     package = ModuleType(package_name)
-    package.__dict__["__path__"] = []
+    package.__dict__["__path__"] = [str(ROOT / "plugins/agent-vault/src/agent_vault")]
     extensions = ModuleType(f"{package_name}.extensions")
     extensions.__dict__.update(
         TransportContext=SimpleNamespace,
@@ -119,7 +124,9 @@ def test_unavailable_discovery_preserves_preferred_authority_without_native_fall
             assert caught.value is boundary.invalid
         elif mode == "declined":
             assert caught.value is boundary.original
-    assert boundary.calls == ["discovery", "preferred"]
+    assert boundary.calls == [
+        "discovery", "preferred", *(["fallback"] if mode == "absent" else []),
+    ]
 
 
 def test_legacy_strict_call_retains_its_existing_absent_advertisement_default(
@@ -173,7 +180,7 @@ def test_retained_extension_failure_never_reenters_transport_selection(
 
     instance = SimpleNamespace(
         _transports_before=[
-            SimpleNamespace(name="selected", fn=selected),
+            SimpleNamespace(name="selected", fn=selected, bind=lambda _ctx: selected),
             SimpleNamespace(name="unqualified", fn=other),
         ],
         _transports_after=[],
@@ -212,7 +219,7 @@ def test_qualification_logging_is_sanitized_without_changing_legacy_selection(
 
     ranked = [
         SimpleNamespace(name="private-transport-name", fn=broken),
-        SimpleNamespace(name="available", fn=available),
+        SimpleNamespace(name="available", fn=available, bind=lambda _ctx: available),
     ]
     instance = SimpleNamespace(
         _transports_before=ranked if before_builtin else [],
@@ -273,11 +280,16 @@ def test_restricted_reader_requires_advertisement_on_both_readiness_and_read(
         return {"ok": True, "value": "synthetic-value"}
 
     cli = ModuleType(f"{boundary.package}.cli")
-    cli.__dict__.update(send_command=send)
+    cli.__dict__.update(send_command=send, _ready_for_work=boundary.namespace["_ready_for_work"])
     cache = ModuleType(f"{boundary.package}.cache")
     cache.__dict__.update(get_cache=lambda: SimpleNamespace(enabled=False))
+    read_client = ModuleType(f"{boundary.package}.read_client")
+    read_client.__dict__.update(ReadSession=lambda **_kw: SimpleNamespace(
+        activate=nullcontext, warning=None,
+    ))
     monkeypatch.setitem(sys.modules, cli.__name__, cli)
     monkeypatch.setitem(sys.modules, cache.__name__, cache)
+    monkeypatch.setitem(sys.modules, read_client.__name__, read_client)
     monkeypatch.setattr(sys.modules[boundary.package], "cli", cli, raising=False)
     namespace: dict[str, Any] = {
         "__name__": f"{boundary.package}.credential_reads",

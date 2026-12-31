@@ -8,20 +8,40 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
-import json
+import functools
 import logging
 import math
-import re
+import os
 import subprocess
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .carrier import CarrierLease, CarrierUnavailable, PersistentCarrier
+from .carrier_protocol import _Process
+from .command_retry import (  # noqa: F401 -- re-exported for existing importers
+    TRANSIENT_SSH_STDERR,
+    exec_with_retry,
+    is_transient_ssh_failure,
+)
 from .config_sources import ConfigSource, SSHConfig
+from .confirmed_forwards import (
+    ForwardConfirmationError, confirm_session_forwards, session_forward_pairs,
+)
+from .connection_info import ConnectionInfo as ConnectionInfo
+from .connection_info import carrier_transport_identity as _carrier_transport_identity
+from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
+from .manager_redaction import (
+    HostPolicy,
+    PolicyDial,
+    launch_retryable,
+    policy_exit,
+    shown,
+    terminate_to_completion,
+)
 from .platform import (
     PlatformInfo,
     detect_platform,
@@ -29,7 +49,9 @@ from .platform import (
     socket_path_for_host,
 )
 from .process import PROCESS_CLEANUP_TIMEOUT, TERMINATE_GRACE, terminate_ssh_process_tree
-from .proxy import create_ssh_subprocess
+from .proxy import create_ssh_subprocess, redaction_kwargs
+from .redaction import Policy, RedactedSSHConnectionError
+from .self_contained_launch import self_contained_launch
 
 log = logging.getLogger("ssh-manager")
 
@@ -42,25 +64,6 @@ log = logging.getLogger("ssh-manager")
 _STDIO_CHANNEL_LIMIT_BYTES = 50 * 1024 * 1024
 EXEC_COMMAND_CLEANUP_TIMEOUT = PROCESS_CLEANUP_TIMEOUT
 
-
-def _carrier_transport_identity(info: ConnectionInfo) -> str:
-    """Key a carrier by SSH routing plus tunnels inherited by its process."""
-    forwards = sorted(
-        " ".join(str(forward).split())
-        for forward in getattr(info, "port_forwards", [])
-    )
-    if not forwards:
-        return info.connection_identity
-    encoded = json.dumps(
-        {
-            "connection_identity": info.connection_identity,
-            "port_forwards": forwards,
-        },
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 # Module-level default instance (lazy-initialized)
 _default_manager: ConnectionManager | None = None
@@ -78,21 +81,13 @@ def get_default_manager() -> ConnectionManager:
 
 
 async def _terminate_process_tree(
-    proc: asyncio.subprocess.Process,
-    *,
-    grace: float = TERMINATE_GRACE,
+    proc: asyncio.subprocess.Process, *, grace: float = TERMINATE_GRACE, redact: Policy = False,
 ) -> None:
-    """Terminate an SSH child and any children it spawned."""
-    cleanup = asyncio.create_task(terminate_ssh_process_tree(proc, grace=grace))
-    cancelled = False
-    while not cleanup.done():
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            cancelled = True
-    cleanup.result()
-    if cancelled:
-        raise asyncio.CancelledError
+    """Terminate an SSH child and any children it spawned, deferring a
+    cancellation of this caller until that ends (see :func:`terminate_to_completion`)."""
+    await terminate_to_completion(
+        functools.partial(terminate_ssh_process_tree, proc, grace=grace), redact,
+    )
 
 
 @dataclass
@@ -120,121 +115,37 @@ class CommandResult:
             )
 
 
-# The dev-tunnel service behind CodeSpace SSH resets a share of connections
-# mid-flight ("An existing connection was forcibly closed", "error getting
-# tunnel", an RPC "Unavailable", a bare exit 255). These signatures classify
-# such a transient transport failure so idempotent callers can retry instead
-# of failing an operation that would succeed on a second try. ssh_manager owns
-# CommandResult, so this is the one shared definition for every plugin.
-_TRANSIENT_SSH_EXIT = 255
-TRANSIENT_SSH_STDERR = re.compile(
-    r"forcibly closed|connection reset|broken pipe|closed network connection|"
-    r"connection closed|wsarecv|kex_exchange_identification|error getting tunnel|"
-    r"code = Unavailable|server preface|Connection timed out|"
-    r"Timeout, server .* not responding",
-    re.IGNORECASE,
-)
-
-
-def is_transient_ssh_failure(result: CommandResult) -> bool:
-    """True when ``result`` is a transient SSH/tunnel failure, not a genuine
-    nonzero exit of the remote command."""
-    if getattr(result, "timed_out", False):
-        return True
-    code = getattr(result, "exit_code", None)
-    if code == _TRANSIENT_SSH_EXIT:
-        return True
-    return bool(
-        code not in (0, None)
-        and TRANSIENT_SSH_STDERR.search(getattr(result, "stderr", "") or "")
-    )
-
-
-async def exec_with_retry(
-    manager: "ConnectionManager",
-    host: str,
-    command: str,
-    *,
-    timeout: float | None = 60.0,
-    input_bytes: bytes | None = None,
-    attempts: int = 3,
-    reconnect=None,
-) -> CommandResult:
-    """``exec_command`` with retry and backoff on transient SSH/tunnel failures.
-
-    Only for IDEMPOTENT commands -- a retry may re-run the command. A genuine
-    nonzero exit of the remote command is returned at once. Between attempts
-    it best-effort awaits ``reconnect()`` to heal a dropped ControlMaster (a
-    no-op for direct SSH, where each exec is a fresh connection).
-    """
-    kwargs: dict = {"timeout": timeout}
-    if input_bytes is not None:
-        kwargs["input_bytes"] = input_bytes
-    result = await manager.exec_command(host, command, **kwargs)
-    delay = 2.0
-    for attempt in range(1, attempts):
-        if not is_transient_ssh_failure(result):
-            return result
-        log.warning(
-            "Transient SSH failure on %s (attempt %d/%d, exit %s); retrying in %.0fs: %s",
-            host, attempt, attempts, getattr(result, "exit_code", None), delay,
-            (getattr(result, "stderr", "") or "").strip()[:200],
-        )
-        if reconnect is not None:
-            try:
-                await reconnect()
-            except Exception as exc:  # noqa: BLE001 -- best-effort heal
-                log.debug("Reconnect before retry on %s failed: %s", host, exc)
-        await asyncio.sleep(delay)
-        delay = min(delay * 2, 8.0)
-        result = await manager.exec_command(host, command, **kwargs)
-    return result
-
-
-@dataclass
-class ConnectionInfo:
-    """Information about an active SSH master connection."""
-
-    host: str
-    config: SSHConfig
-    socket_path: Path
-    master_process: asyncio.subprocess.Process | None
-    platform: PlatformInfo
-    port_forwards: list[str] = field(default_factory=list)
-    connection_identity: str = ""
-    child_processes: list[asyncio.subprocess.Process] = field(default_factory=list)
-    # Environment override for every SSH subprocess spawned for this
-    # connection (control master, exec_command, open_stdio_channel,
-    # disconnect's ``-O exit``, and -- critically -- the Windows proxy
-    # broker's actual ProxyCommand child, e.g. ``gh cs ssh --stdio``).
-    # Sourced from the ``ConfigSource`` used to establish this connection
-    # (see ``ensure_connected``): a multi-account ``ConfigSource`` such as
-    # ``CodespaceConfigSource``/``CodespaceSource`` already pins its own
-    # *config-fetch* subprocess (``gh codespace ssh --config``) to the
-    # right account via this same env, but until this field existed nothing
-    # threaded it onward to the actual connection -- every SSH spawn after
-    # that point silently fell back to the ambient process environment's gh
-    # identity, producing a confusing 404 ("getting full codespace details")
-    # whenever that ambient account differs from the CodeSpace's owner.
-    # ``None`` preserves the historical ambient-inherit behavior for any
-    # ``ConfigSource`` that doesn't expose one.
-    env: dict[str, str] | None = None
-
-    @property
-    def multiplexed(self) -> bool:
-        """Whether this connection uses ControlMaster multiplexing."""
-        return self.platform.supports_control_master
-
-
 class ConnectionManager:
     """Owns one SSH ControlMaster connection per remote host.
 
     Thread-safe via per-host async locks. Supports both ControlMaster
     multiplexing (Unix) and direct SSH fallback (Windows).
+
+    ``redact_diagnostics`` (default off; also accepted per call by
+    ``ensure_connected``, ``exec_command`` and ``disconnect``, and sticky for a
+    host key once used, from then on even in a call already running) keeps
+    those calls -- reconnects, retries and teardown, ``disconnect_all``
+    included -- value-free: no log record, exception or dial-log entry names a
+    host key, destination, socket, argv, command or ssh output. Logs show
+    ``<redacted>``, the dial log is skipped, launches use
+    :func:`~ssh_manager.proxy.create_ssh_subprocess`'s redaction (a launch
+    already running keeps its launch-time mode), and failures leave as in
+    :mod:`ssh_manager.redaction`. Stdio channels and carriers are outside the
+    policy.
     """
 
-    def __init__(self, platform: PlatformInfo | None = None) -> None:
+    # Immutable class defaults keep a manager built without ``__init__`` (as
+    # some callers' fixtures do) working with the policy off.
+    _redact: bool = False
+    _redacted_hosts: frozenset[str] = frozenset()
+
+    def __init__(
+        self, platform: PlatformInfo | None = None, *, redact_diagnostics: bool = False,
+    ) -> None:
         self._platform = platform or detect_platform()
+        self._redact = redact_diagnostics
+        # Host keys ever used under the policy: it stays on for them, whoever calls.
+        self._redacted_hosts = frozenset()
         self._connections: dict[str, ConnectionInfo] = {}
         self._carriers: dict[str, PersistentCarrier] = {}
         self._carrier_hosts: dict[str, str] = {}
@@ -246,6 +157,10 @@ class ConnectionManager:
     def platform(self) -> PlatformInfo:
         return self._platform
 
+    def redacts(self, host: str) -> bool:
+        """Whether the redaction policy is on for ``host``."""
+        return self._redact or host in self._redacted_hosts
+
     async def _get_lock(self, host: str) -> asyncio.Lock:
         """Get or create a per-host lock."""
         async with self._global_lock:
@@ -253,6 +168,7 @@ class ConnectionManager:
                 self._locks[host] = asyncio.Lock()
             return self._locks[host]
 
+    @policy_exit("connect")
     async def ensure_connected(
         self,
         host: str,
@@ -260,20 +176,35 @@ class ConnectionManager:
         port_forwards: list[str] | None = None,
         *,
         preserve_existing_forwards: bool = False,
+        confirm_session_remote_forwards: bool = False,
+        redact_diagnostics: Policy = False,
     ) -> ConnectionInfo:
         """Ensure a master connection exists for the given host.
 
         Idempotent -- if a matching connection already exists and is
         healthy, returns it. If port_forwards differ from an existing
         connection, disconnects and reconnects with the new forwards.
+        Multiplexed callers may require acknowledgement of session forwards
+        separately from any profile forwarding. Direct connections do not
+        provide this confirmation.
+        ``redact_diagnostics``: see the class docstring.
         """
+        redact = redact_diagnostics
         lock = await self._get_lock(host)
         async with lock:
             existing = self._connections.get(host)
             forwards = (
                 list(existing.port_forwards)
                 if preserve_existing_forwards and existing is not None
-                else port_forwards or []
+                else list(port_forwards or ())
+            )
+            if forwards and confirm_session_remote_forwards and not self._platform.supports_control_master:
+                raise ForwardConfirmationError()
+            confirm = bool(forwards) and (
+                confirm_session_remote_forwards or (
+                    existing is not None and existing.session_forwards_confirmed
+                    and sorted(existing.port_forwards) == sorted(forwards)
+                )
             )
 
             # Check existing connection
@@ -292,19 +223,21 @@ class ConnectionManager:
                 if existing.connection_identity != config.connection_identity:
                     log.info(
                         "Connection identity changed for %s, reconnecting",
-                        host,
+                        shown(redact, host),
                     )
                     await self._disconnect_unlocked(host)
-                elif sorted(existing.port_forwards) != sorted(forwards):
+                elif sorted(existing.port_forwards) != sorted(forwards) or (
+                    confirm and not existing.session_forwards_confirmed
+                ):
                     log.info(
                         "Port forwards changed for %s, reconnecting",
-                        host,
+                        shown(redact, host),
                     )
                     await self._disconnect_unlocked(host)
                 elif existing.master_process and existing.master_process.returncode is not None:
                     log.info(
                         "Master process died for %s (rc=%d), reconnecting",
-                        host,
+                        shown(redact, host),
                         existing.master_process.returncode,
                     )
                     await self._disconnect_unlocked(host)
@@ -314,7 +247,7 @@ class ConnectionManager:
             # Establish new connection
             config = await asyncio.to_thread(config_source.get_ssh_config)
             env = getattr(config_source, "gh_env", None)
-            return await self._connect(host, config, forwards, env=env)
+            return await self._connect(host, config, forwards, confirm=confirm, env=env, redact=redact)
 
     async def _connect(
         self,
@@ -322,29 +255,41 @@ class ConnectionManager:
         config: SSHConfig,
         port_forwards: list[str],
         *,
+        confirm: bool = False,
         env: dict[str, str] | None = None,
+        redact: Policy = False,
     ) -> ConnectionInfo:
         """Establish a new master SSH connection."""
         ensure_socket_dir(self._platform)
 
+        pairs = session_forward_pairs(config, port_forwards) if confirm else []
         socket = socket_path_for_host(
             self._platform,
             config.hostname or config.host_alias,
             config.user,
             config.port,
-            namespace=host,
+            namespace=f"{host}:{uuid.uuid4().hex}" if pairs else host,
         )
 
         if self._platform.supports_control_master:
             proc = await self._connect_with_retry(
-                config, socket, port_forwards, env=env, target=host,
+                config, socket, [] if pairs else port_forwards, env=env, target=host, redact=redact,
+                foreground=bool(pairs),
             )
+            if pairs:
+                try:
+                    await confirm_session_forwards(config, socket, pairs, env=env, redact=redact)
+                    if proc.returncode is not None:
+                        raise ForwardConfirmationError()
+                except BaseException:
+                    await _terminate_process_tree(proc, redact=redact)
+                    raise
         else:
             # Direct mode -- no persistent master process
             proc = None
             log.info(
                 "Platform does not support ControlMaster; using direct SSH for %s",
-                host,
+                shown(redact, host),
             )
 
         info = ConnectionInfo(
@@ -356,14 +301,15 @@ class ConnectionManager:
             port_forwards=port_forwards,
             connection_identity=config.connection_identity,
             env=env,
+            session_forwards_confirmed=bool(pairs),
         )
         self._connections[host] = info
 
         log.info(
             "Connected to %s (mode=%s, socket=%s)",
-            host,
+            shown(redact, host),
             self._platform.mode.value,
-            socket,
+            shown(redact, socket),
         )
         return info
 
@@ -376,31 +322,38 @@ class ConnectionManager:
         env: dict[str, str] | None = None,
         attempts: int = 3,
         target: str = "",
+        redact: Policy = False,
+        foreground: bool = False,
     ) -> asyncio.subprocess.Process:
         """Start the ControlMaster, retrying a transient tunnel reset (2 s, 4 s).
-        Each attempt is one dial-log line for *target*."""
-        from .dial_log import Dial, account_of
+        Each attempt is one dial-log line for *target* (none under ``redact``,
+        read as the attempt ends, whose entries would name the target and its failure)."""
+        from .dial_log import account_of
 
         delay = 2.0
         for attempt in range(1, attempts + 1):
             try:
-                with Dial(target or config.ssh_target, "control_master", attempt=attempt,
-                          account=account_of(env)) as dial:
+                with PolicyDial(redact, target or config.ssh_target, "control_master",
+                                attempt=attempt, account=account_of(env)) as dial:
                     proc = await self._start_control_master(
-                        config, socket, port_forwards, env=env,
+                        config, socket, port_forwards, env=env, redact=redact,
+                        **({"foreground": True} if foreground else {}),
                     )
                     dial.outcome = "ok"
                     return proc
             except ConnectionError as exc:
-                if attempt >= attempts:
+                if attempt >= attempts or not launch_retryable(exc):
                     raise
                 log.warning(
                     "SSH connect to %s failed (attempt %d/%d); retrying in %.0fs: %s",
-                    config.ssh_target, attempt, attempts, delay, exc,
+                    shown(redact, config.ssh_target), attempt, attempts, delay,
+                    shown(redact, exc),
                 )
                 await asyncio.sleep(delay)
                 delay *= 2
-        raise ConnectionError(f"ControlMaster failed to establish for {config.ssh_target}")
+        raise ConnectionError(
+            f"ControlMaster failed to establish for {shown(redact, config.ssh_target)}"
+        )
 
     async def _start_control_master(
         self,
@@ -409,39 +362,50 @@ class ConnectionManager:
         port_forwards: list[str],
         *,
         env: dict[str, str] | None = None,
+        redact: Policy = False,
+        foreground: bool = False,
     ) -> asyncio.subprocess.Process:
         """Start an SSH ControlMaster process."""
         args = self._base_ssh_args(config)
         args.extend([
             "-o", f"ControlPath={socket}",
             "-o", "ControlMaster=yes",
-            "-o", "ControlPersist=yes",
+            "-o", f"ControlPersist={'no' if foreground else 'yes'}",
             "-N",  # no remote command -- just hold the connection
         ])
+        if foreground and any(key == "forkafterauthentication" for key, _ in config.effective_config):
+            args.extend(["-o", "ForkAfterAuthentication=no"])
 
         for fwd in port_forwards:
             args.append(fwd)  # e.g., "-R 9857:localhost:9857"
 
         args.append(config.ssh_target)
 
-        log.debug("Starting ControlMaster: %s", " ".join(args))
+        log.debug("Starting ControlMaster: %s", shown(redact, " ".join(args)))
 
         proc = await create_ssh_subprocess(
             *args,
             config=config,
             stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL if foreground else asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL if foreground else asyncio.subprocess.PIPE,
             env=env,
+            **redaction_kwargs(redact),
         )
 
         # Wait briefly for connection to establish or fail
         try:
             await asyncio.wait_for(self._wait_for_socket(socket), timeout=15.0)
         except asyncio.CancelledError:
-            await _terminate_process_tree(proc)
+            await _terminate_process_tree(proc, redact=redact)
             raise
         except (TimeoutError, asyncio.TimeoutError):
+            if redact:
+                await _terminate_process_tree(proc, redact=redact)
+                raise RedactedSSHConnectionError(
+                    "connect", "ConnectionError",
+                    detail="SSH ControlMaster failed to establish; ssh output withheld",
+                ) from None
             stderr = ""
             if proc.stderr:
                 try:
@@ -449,7 +413,7 @@ class ConnectionManager:
                     stderr = raw.decode(errors="replace")
                 except (TimeoutError, Exception):  # noqa: S110
                     pass  # best-effort stderr capture
-            await _terminate_process_tree(proc)
+            await _terminate_process_tree(proc, redact=redact)
             raise ConnectionError(
                 f"ControlMaster failed to establish for {config.ssh_target}: {stderr}"
             ) from None
@@ -498,7 +462,13 @@ class ConnectionManager:
         is no persistent master connection to carry them.
         """
         args = self._base_ssh_args(info.config)
-        if info.multiplexed:
+        if info.session_forwards_confirmed:
+            args[1:1] = [
+                "-S", str(info.socket_path), "-o", "ControlMaster=no",
+                "-o", "ControlPersist=no", "-o", "ProxyCommand=false",
+                "-o", "ClearAllForwardings=yes",
+            ]
+        elif info.multiplexed:
             args.extend([
                 "-o", f"ControlPath={info.socket_path}",
                 "-o", "ControlMaster=no",
@@ -513,6 +483,7 @@ class ConnectionManager:
                 args.extend(parts)
         return args
 
+    @policy_exit("exec")
     async def exec_command(
         self,
         host: str,
@@ -521,6 +492,7 @@ class ConnectionManager:
         input_bytes: bytes | None = None,
         *,
         on_output: Callable[[str, bytes], None] | None = None,
+        redact_diagnostics: Policy = False,
     ) -> CommandResult:
         """Run a command over the multiplexed (or direct) SSH connection.
 
@@ -529,11 +501,13 @@ class ConnectionManager:
 
         Returns a CommandResult with stdout, stderr, exit code, and
         timeout status. Does not raise on nonzero exit -- call
-        result.check() if you want exceptions.
+        result.check() if you want exceptions. ``redact_diagnostics``: see the
+        class docstring; the result itself is returned as-is.
         """
+        redact = redact_diagnostics
         if host not in self._connections:
             raise RuntimeError(
-                f"No connection to {host}. Call ensure_connected() first."
+                f"No connection to {shown(redact, host)}. Call ensure_connected() first."
             )
 
         info = self._connections[host]
@@ -546,7 +520,7 @@ class ConnectionManager:
         args.append(info.config.ssh_target)
         args.append(command)
 
-        log.debug("exec_command on %s: %s", host, command)
+        log.debug("exec_command on %s: %s", shown(redact, host), shown(redact, command))
 
         started = time.monotonic()
         try:
@@ -561,6 +535,7 @@ class ConnectionManager:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=info.env,
+                **redaction_kwargs(redact),
             )
 
             timed_out = False
@@ -575,14 +550,14 @@ class ConnectionManager:
                     )
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(capture, timeout=timeout)
             except (TimeoutError, asyncio.TimeoutError):
-                await _terminate_process_tree(proc)
+                await _terminate_process_tree(proc, redact=redact)
                 stdout_bytes, stderr_bytes = await proc.communicate()
                 timed_out = True
             except asyncio.CancelledError:
-                await _terminate_process_tree(proc)
+                await _terminate_process_tree(proc, redact=redact)
                 raise
             except Exception:
-                await _terminate_process_tree(proc)
+                await _terminate_process_tree(proc, redact=redact)
                 raise
             finally:
                 if proc in info.child_processes and proc.returncode is not None:
@@ -595,8 +570,9 @@ class ConnectionManager:
                 timed_out=timed_out,
             )
         except BaseException as exc:
-            # Direct mode: a spawn that raises, or a cancelled exec, is still a logged dial.
-            if not info.multiplexed:
+            # Direct mode: a spawn that raises, or a cancelled exec, is still a
+            # logged dial -- unless redacted (the entry names the host and error).
+            if not info.multiplexed and not redact:
                 from .dial_log import account_of, record
 
                 record(host, kind="direct_exec", elapsed_s=time.monotonic() - started,
@@ -604,7 +580,7 @@ class ConnectionManager:
                        reason=f"{type(exc).__name__}: {exc}", stderr=str(exc),
                        account=account_of(info.env))
             raise
-        if not info.multiplexed:  # direct mode: every exec is a fresh connection
+        if not info.multiplexed and not redact:  # direct mode: each exec is a fresh dial
             from .dial_log import account_of, record
 
             transient = is_transient_ssh_failure(result)
@@ -622,6 +598,7 @@ class ConnectionManager:
         remote_cmd: str,
         *,
         discard_stderr: bool = False,
+        required_session_forwards: Sequence[str] = (),
     ) -> asyncio.subprocess.Process:
         """Open a bidirectional stdin/stdout channel for ACP sessions.
 
@@ -630,11 +607,19 @@ class ConnectionManager:
         over the existing ControlMaster when available.
         """
         if host not in self._connections:
+            if required_session_forwards:
+                raise ForwardConfirmationError()
             raise RuntimeError(
                 f"No connection to {host}. Call ensure_connected() first."
             )
 
         info = self._connections[host]
+        if required_session_forwards and (
+            not info.session_forwards_confirmed
+            or info.master_process is None or info.master_process.returncode is not None
+            or sorted(info.port_forwards) != sorted(required_session_forwards)
+        ):
+            raise ForwardConfirmationError()
         args = self._mux_ssh_args(info)
         args.append(info.config.ssh_target)
         args.append(remote_cmd)
@@ -670,6 +655,95 @@ class ConnectionManager:
 
         info.child_processes.append(proc)
         return proc
+
+    async def direct_stdio_command(
+        self,
+        host: str,
+        remote_cmd: str,
+        *,
+        port_forwards: Sequence[str] = (),
+        cwd: str | os.PathLike[str] | None = None,
+        broker_python: str | None = None,
+    ) -> tuple[list[str], dict[str, str] | None]:
+        """Argv and env for a self-contained stdio SSH client owned elsewhere.
+
+        Unlike :meth:`open_stdio_channel`, nothing is spawned or tracked here:
+        the command never rides this manager's ControlMaster, so a separate
+        owner such as a session host keeps it alive across
+        :meth:`disconnect_all`. ``remote_cmd`` follows the destination after
+        ``--``, so OpenSSH never reads it as client options, and
+        ``RemoteCommand=none`` overrides a profile ``RemoteCommand``. The
+        owner must spawn the command in ``cwd`` (default: the current
+        directory at this call): every ``ssh -G`` check runs there, so
+        relative paths in the command line or configuration name the same
+        files when the client starts.
+
+        ``port_forwards`` is deliberately narrow: each must be a loopback TCP
+        remote forward, ``-R [bind:]port:host:port`` with an optional
+        ``127.0.0.1``/``[::1]`` bind, a ``127.0.0.1``/``[::1]`` host and
+        explicit ports 1..65535. Local, dynamic, socket-path, wildcard or
+        non-loopback forwards and port 0 raise ``ValueError``. The client owns
+        exactly these forwards; a far-side port named by the connection's
+        configured remote forwards (``info.port_forwards``) is reserved for ssh
+        invocations this manager spawns, so a request for it, or a repeated
+        request, raises ``ValueError``.
+
+        On POSIX, proxy routes are kept exactly as configured. Each
+        ``ProxyJump`` hop, nested ones included, is resolved with
+        ``ssh -G``, and a hop whose ``ControlPath`` lies in this manager's
+        private socket directory raises ``ValueError``: it would ride a
+        ControlMaster that :meth:`disconnect_all` closes. A ``ProxyCommand``
+        body is not parsed (see :mod:`ssh_manager.self_contained_launch`). On
+        Windows a route through a ``ProxyCommand`` or ``ProxyJump`` needs a
+        proxy broker owned by the launching process. With ``broker_python``
+        (an interpreter that can import ``ssh_manager``) the command runs the
+        brokered helper (:mod:`ssh_manager.brokered_launch`), which launches
+        the verified client behind a broker it owns for the client's
+        lifetime; without it such a route raises
+        :class:`~ssh_manager.self_contained_launch.ProxiedRouteUnsupportedError`
+        (a ``ValueError``). ``proxy_command="none"`` disables a profile route,
+        and ``broker_python`` is ignored for any route that needs no broker.
+        The final command line is checked against the configuration OpenSSH
+        resolves for it (``ssh -G``): missing requested forwards,
+        multiplexing, or a launch that cannot be prepared or resolved raises
+        ``ValueError`` without echoing configuration values.
+
+        Forwards the configuration declares (profile, ``Include`` or
+        ``Match``) keep their usual best-effort semantics: the client neither
+        owns nor guarantees them. They are resolved without the requested
+        forwards, and a declared remote forward on a requested far-side port
+        -- identical to the request or not, whatever its bind address or
+        spelling -- raises ``ValueError``.
+        Without them, ``ExitOnForwardFailure`` ends the client when any
+        requested forward cannot be established, so it never runs without
+        one; it exits with status 255 after logging the refusal at ``FATAL``
+        (raised from a profile's ``QUIET``), which
+        :func:`~ssh_manager.forward_failure.failed_requested_forwards` reads
+        back from its stderr. With them, the forward-failure setting is left to the
+        configuration, so a requested forward that fails to bind surfaces
+        later (for example as a failed credential request), not at launch. A
+        configuration that clears all forwarding is kept for a client that
+        requests none and refused otherwise. See
+        :func:`~ssh_manager.forward_ownership.plan_forwarding`.
+        """
+        info = self._connections.get(host)
+        if info is None:
+            raise RuntimeError(
+                f"No connection to {host}. Call ensure_connected() first."
+            )
+        # Checks the requests against the connection's reserved ports; the
+        # launch adds them only after resolving the profile's own forwards.
+        owned_forward_args(host, info.port_forwards, port_forwards)
+        config = info.config
+        args = self._base_ssh_args(config)
+        # A profile RemoteCommand would make OpenSSH refuse ``remote_cmd``.
+        args[1:1] = [*MULTIPLEX_OFF_OPTIONS, "-o", "RemoteCommand=none"]
+        args.extend(["--", config.ssh_target, remote_cmd])
+        return await self_contained_launch(
+            host, args, config, info.env, port_forwards,
+            socket_dir=self._platform.socket_dir, cwd=cwd,
+            broker_python=broker_python,
+        )
 
     async def close_stdio_channel(
         self,
@@ -747,11 +821,14 @@ class ConnectionManager:
                 await _terminate_process_tree(proc)
 
         def _new_carrier() -> PersistentCarrier:
+            # asyncio's Process satisfies the carrier's process protocol at
+            # runtime; its read-only ``returncode`` property is not a settable
+            # protocol attribute, and the closer receives what the opener made.
             return PersistentCarrier(
                 identity,
                 remote_command,
-                _open,
-                _close,
+                cast("Callable[[], Awaitable[_Process]]", _open),
+                cast("Callable[[_Process], Awaitable[None]]", _close),
                 on_retired=self._carrier_retired,
                 **options,
             )
@@ -821,18 +898,21 @@ class ConnectionManager:
             ),
         }
 
-    async def disconnect(self, host: str) -> None:
-        """Tear down the master connection for a host."""
+    @policy_exit("close")
+    async def disconnect(self, host: str, *, redact_diagnostics: Policy = False) -> None:
+        """Tear down the master connection for a host (``redact_diagnostics``:
+        see the class docstring)."""
         lock = await self._get_lock(host)
         async with lock:
-            await self._disconnect_unlocked(host)
+            await self._disconnect_unlocked(host, redact=redact_diagnostics)
 
-    async def _disconnect_unlocked(self, host: str) -> None:
+    async def _disconnect_unlocked(self, host: str, *, redact: Policy = False) -> None:
         """Disconnect without acquiring the lock (caller holds it)."""
         if host not in self._connections:
             return
 
         info = self._connections.pop(host)
+        redact = HostPolicy(self, host, redact)
         carrier_identity = _carrier_transport_identity(info)
         carrier = self._carriers.get(carrier_identity)
         if carrier is not None:
@@ -850,7 +930,7 @@ class ConnectionManager:
 
         for child in list(info.child_processes):
             if child.returncode is None:
-                await _terminate_process_tree(child)
+                await _terminate_process_tree(child, redact=redact)
             if child in info.child_processes:
                 info.child_processes.remove(child)
 
@@ -870,17 +950,20 @@ class ConnectionManager:
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                     env=info.env,
+                    **redaction_kwargs(redact),
                 )
                 await asyncio.wait_for(proc.wait(), timeout=5.0)
             except (TimeoutError, asyncio.TimeoutError) as e:
-                await _terminate_process_tree(proc)
-                log.warning("Graceful disconnect failed for %s: %s", host, e)
+                await _terminate_process_tree(proc, redact=redact)
+                log.warning("Graceful disconnect failed for %s: %s",
+                            shown(redact, host), shown(redact, e))
             except OSError as e:
-                log.warning("Graceful disconnect failed for %s: %s", host, e)
+                log.warning("Graceful disconnect failed for %s: %s",
+                            shown(redact, host), shown(redact, e))
 
         # Kill master process if still running
         if info.master_process and info.master_process.returncode is None:
-            await _terminate_process_tree(info.master_process)
+            await _terminate_process_tree(info.master_process, redact=redact)
 
         # Clean up stale socket
         if info.socket_path.exists():
@@ -889,7 +972,7 @@ class ConnectionManager:
             except OSError:
                 pass
 
-        log.info("Disconnected from %s", host)
+        log.info("Disconnected from %s", shown(redact, host))
 
     def list_connections(self) -> list[ConnectionInfo]:
         """List all active connections."""

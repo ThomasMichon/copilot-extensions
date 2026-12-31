@@ -3,6 +3,7 @@
 import copy
 import json
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -11,7 +12,7 @@ from agent_codespaces import copilot_detach as detach
 
 
 @pytest.fixture
-def flow(monkeypatch):
+def flow(monkeypatch: pytest.MonkeyPatch) -> Any:
     context = json.dumps({
         "schema": "agent-bridge.receiving-policy", "version": 1, "marketplaceId": "",
     })
@@ -25,10 +26,10 @@ def flow(monkeypatch):
         policy_context = context
         capabilities = {"daemon_port": 12001}
 
-        def run(self, *args, **kwargs):
+        def run(self, *args: Any, **kwargs: Any) -> None:
             pytest.fail("unexpected real Bridge subprocess")
 
-        def launch(self, request):
+        def launch(self, request: dict[str, Any]) -> tuple[str, bytes]:
             state.launch_calls.append(copy.deepcopy(request))
             return "selected-receiver", json.dumps({
                 "request": {**request, "policy_context": context},
@@ -49,37 +50,40 @@ def flow(monkeypatch):
     )
     monkeypatch.setattr("agent_codespaces.copilot_venue.claim_or_exit_code", lambda *a, **k: None)
 
-    async def forward(*a, **k):
+    async def forward(*a: Any, **k: Any) -> bool:
         return True
 
     monkeypatch.setattr("agent_codespaces.session_forwards.await_owner_bridge_forward", forward)
-    monkeypatch.setattr(launch.owner, "ensure_owner_running", lambda config: True)
-    monkeypatch.setattr(launch.owner, "get_pending_delivery", lambda *a: copy.deepcopy(state.pending))
+    monkeypatch.setattr("agent_codespaces.portable_mux_launch.owner.ensure_owner_running", lambda config: True)
+    monkeypatch.setattr("agent_codespaces.portable_mux_launch.owner.get_pending_delivery", lambda *a: copy.deepcopy(state.pending))
     monkeypatch.setattr(
-        launch.owner, "get_hold",
+        "agent_codespaces.portable_mux_launch.owner.get_hold",
         lambda *a: SimpleNamespace(sessions={"cli:scope": state.meta}) if state.meta else None,
     )
 
-    def hold(name, tenant, **kwargs):
+    def hold(name: str, tenant: str, **kwargs: Any) -> None:
         state.meta = {
             "mux_session": kwargs["mux_session"], "mux_endpoint": kwargs["mux_endpoint"],
             "confirmed": kwargs.get("confirmed", False),
         }
 
-    monkeypatch.setattr(launch.owner, "hold", hold)
-    monkeypatch.setattr(launch.owner, "record_pending_delivery", lambda name, tenant, value: setattr(state, "pending", copy.deepcopy(value)))
-    monkeypatch.setattr(launch.owner, "release", lambda *a: state.releases.append(a))
+    monkeypatch.setattr("agent_codespaces.portable_mux_launch.owner.hold", hold)
+    monkeypatch.setattr("agent_codespaces.portable_mux_launch.owner.record_pending_delivery", lambda name, tenant, value: setattr(state, "pending", copy.deepcopy(value)))
+    monkeypatch.setattr("agent_codespaces.portable_mux_launch.owner.release", lambda *a: state.releases.append(a))
 
-    def deliver(pending, **kwargs):
+    def deliver(pending: dict[str, Any], **kwargs: Any) -> Any:
         state.sends.append(pending["idempotency_key"])
-        return launch.owned_result(
+        return launch.owned_result(  # type: ignore[attr-defined]
             True, session_id=pending["session_id"], operation=pending["operation"],
             note=pending["envelope"]["prompt"], context=pending["envelope"]["plugin_context"],
         )
 
     monkeypatch.setattr(launch, "reconcile_owned_delivery", deliver)
 
-    def ssh(args, *, remote_cmd_builder, remote_input_builder, receiving_context, result_sink, settle_on_disconnect):
+    def ssh(
+        args: Any, *, remote_cmd_builder: Any, remote_input_builder: Any, receiving_context: str,
+        result_sink: Any, settle_on_disconnect: bool,
+    ) -> Any:
         assert receiving_context == context
         assert settle_on_disconnect is False
         args.plugin_prepared_context["plugin_context"] = {
@@ -115,7 +119,7 @@ def flow(monkeypatch):
         "mux_session": "legacy", "venue": {"kind": "codespace", "target": "cs-fixture"},
     }
 
-    def invoke():
+    def invoke() -> Any:
         return launch.cmd_launch(
             state.args, copy.deepcopy(state.plan), object(), SimpleNamespace(state="Available"),
             ssh_session=state.ssh,
@@ -125,7 +129,7 @@ def flow(monkeypatch):
     return state
 
 
-def test_complete_launch_send_and_rejoin_keep_the_same_native_conversation(flow, capsys):
+def test_complete_launch_send_and_rejoin_keep_the_same_native_conversation(flow: Any, capsys: pytest.CaptureFixture[str]) -> None:
     assert flow.invoke() == 0
     first = json.loads(capsys.readouterr().out)
     assert first["seeded"] is True
@@ -144,7 +148,7 @@ def test_complete_launch_send_and_rejoin_keep_the_same_native_conversation(flow,
     assert flow.releases == []
 
 
-def test_lost_creation_reply_recovers_the_original_attempt_without_reseeding(flow, capsys):
+def test_lost_creation_reply_recovers_the_original_attempt_without_reseeding(flow: Any, capsys: pytest.CaptureFixture[str]) -> None:
     flow.unknown = True
     assert flow.invoke() == detach._BUSY_EXIT
     capsys.readouterr()
@@ -159,7 +163,7 @@ def test_lost_creation_reply_recovers_the_original_attempt_without_reseeding(flo
     assert len(flow.sends) == 1
 
 
-def test_registration_timeout_retains_attempt_then_recovers_without_replacement(flow, capsys):
+def test_registration_timeout_retains_attempt_then_recovers_without_replacement(flow: Any, capsys: pytest.CaptureFixture[str]) -> None:
     flow.registration_missing = True
     assert flow.invoke() == detach._BUSY_EXIT
     capsys.readouterr()
@@ -173,7 +177,7 @@ def test_registration_timeout_retains_attempt_then_recovers_without_replacement(
     assert len(flow.sends) == 1
 
 
-def test_recovery_refuses_changed_receiving_assets_before_remote_effect(flow, capsys):
+def test_recovery_refuses_changed_receiving_assets_before_remote_effect(flow: Any, capsys: pytest.CaptureFixture[str]) -> None:
     flow.unknown = True
     assert flow.invoke() == detach._BUSY_EXIT
     capsys.readouterr()
@@ -187,18 +191,18 @@ def test_recovery_refuses_changed_receiving_assets_before_remote_effect(flow, ca
     assert flow.releases == flow.reservation_releases == flow.sends == []
 
 
-def test_managed_identity_refuses_before_peer_or_claim(flow):
+def test_managed_identity_refuses_before_peer_or_claim(flow: Any) -> None:
     flow.args.worktree_id = "managed-worktree"
     assert flow.invoke() == 1
     assert flow.meta is flow.pending is None
     assert flow.launch_calls == []
 
 
-def test_portable_launch_reports_the_current_owner_assigned_forward(flow, monkeypatch, capsys):
-    seen = []
+def test_portable_launch_reports_the_current_owner_assigned_forward(flow: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    seen: list[tuple[str, Any]] = []
     flow.args.local_forwards = ["0:3000"]
 
-    def reported(name, local, prior, assigned):
+    def reported(name: str, local: Any, prior: Any, assigned: Any) -> dict[int, int]:
         seen.append((name, local))
         return {49152: 3000}
 
@@ -211,7 +215,7 @@ def test_portable_launch_reports_the_current_owner_assigned_forward(flow, monkey
     assert result["local_forwards_ready"] == {"49152": True}
 
 
-def test_failure_before_command_build_keeps_the_original_prepared_request(flow, capsys):
+def test_failure_before_command_build_keeps_the_original_prepared_request(flow: Any, capsys: pytest.CaptureFixture[str]) -> None:
     original_ssh = flow.ssh
     flow.args.copilot_args = ["--model", "fixture"]
     flow.ssh = lambda *a, **k: 1
@@ -226,15 +230,15 @@ def test_failure_before_command_build_keeps_the_original_prepared_request(flow, 
     assert flow.launch_calls == [request]
 
 
-def test_selected_bridge_adapter_keeps_support_payload_on_stdin(monkeypatch):
+def test_selected_bridge_adapter_keeps_support_payload_on_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_codespaces import bridge_receiving
 
     policy_context = json.dumps({
         "schema": "agent-bridge.receiving-policy", "version": 1, "marketplaceId": "",
     })
-    calls = []
+    calls: list[tuple[Any, Any]] = []
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         calls.append((argv, kwargs))
         if argv[-1] == "--owner":
             output = {
@@ -252,9 +256,10 @@ def test_selected_bridge_adapter_keeps_support_payload_on_stdin(monkeypatch):
             }
         return SimpleNamespace(returncode=0, stdout=json.dumps(output))
 
-    monkeypatch.setattr(bridge_receiving.worktrees, "validate_context", lambda: None)
-    monkeypatch.setattr(bridge_receiving.shutil, "which", lambda name: "/selected/bridge")
-    monkeypatch.setattr(bridge_receiving.subprocess, "run", run)
+    monkeypatch.setattr("agent_codespaces.bridge_receiving.worktrees.validate_context", lambda: None)
+    monkeypatch.setattr("agent_codespaces.bridge_receiving.shutil.which", lambda name: "/selected/bridge")
+    monkeypatch.setattr(bridge_receiving, "_powershell_shim", lambda: None)
+    monkeypatch.setattr("agent_codespaces.bridge_receiving.subprocess.run", run)
     bridge = bridge_receiving.BridgeReceiving()
     assert bridge.launch({"registration": {"port": 12001}}) == ("receiver", b"private-support")
     assert calls[0][0][0] == calls[1][0][0] == "/selected/bridge"

@@ -22,3 +22,39 @@ for _name in (
 ):
     assert _name not in globals(), f"duplicate original asyncio-timeout test: {_name}"
     globals()[_name] = getattr(_original, _name)
+
+
+def test_unmatched_ascii_skips_ast_parse_while_non_ascii_still_parses(
+    guard: object, tmp_path: Path, monkeypatch: object,
+) -> None:
+    import ast
+    from typing import Any
+
+    module: Any = guard
+    patch: Any = monkeypatch
+    plain = tmp_path / "plain.py"
+    plain.write_text("import asyncio\nasync def f() -> int:\n    return 1\n", encoding="utf-8")
+    homoglyph = tmp_path / "homoglyph.py"
+    homoglyph.write_text(
+        "import asyncio\nasync def f(proc):\n"
+        "    try:\n"
+        "        await asyncio.\uff57\uff41\uff49\uff54\uff3f\uff46\uff4f\uff52(proc.wait(), timeout=1)\n"
+        "    except TimeoutError:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    parsed: list[str] = []
+    original_parse = ast.parse
+
+    def record_parse(source: str, *args: Any, **kwargs: Any) -> Any:
+        parsed.append(source)
+        return original_parse(source, *args, **kwargs)
+
+    patch.setattr(module, "REPO", tmp_path)
+    patch.setattr(module.ast, "parse", record_parse)
+    assert module._analyze(plain) == []
+    assert parsed == []
+    problems = module._analyze(homoglyph)
+    assert len(problems) == 1
+    assert "missing asyncio.TimeoutError" in problems[0]
+    assert len(parsed) == 1

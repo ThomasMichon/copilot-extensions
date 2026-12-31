@@ -114,14 +114,20 @@ def apply_claim_add(args: dict[str, Any]) -> dict[str, Any]:
             # rather than duplicating that predicate here, so this verb can
             # never drift from the one place the invariant is enforced.
             return {"error": "rejected", "message": str(exc)}
-        if kind == "task" and not record.creation_nonce:
-            record.creation_nonce = secrets.token_hex(8)
+        if kind == "task":
+            try:
+                selector = claims_binding.record_selector(record)
+            except (OSError, ValueError) as exc:
+                return {"error": "rejected", "message": str(exc)}
+            if not selector:
+                record.creation_nonce = secrets.token_hex(8)
         reopened = was_finalized and record.status == "active"
         # worktree-finality-and-obligations Phase 2: on reopen, surface what
         # the earlier finalize's `release_all_resources` cascade let go --
         # reopening restores the worktree to `active`, never those resources.
         released_by_finalize = list(record.last_finalize_released) if reopened else []
         try:
+            binding = claims_binding.for_claim(record, claim)
             tracking.save_record(record, yaml_path)
         except ValueError as exc:
             return {"error": "rejected", "message": str(exc)}
@@ -145,8 +151,34 @@ def apply_claim_add(args: dict[str, Any]) -> dict[str, Any]:
         "released_by_finalize": [
             {"kind": c.kind, "ref": c.ref, "note": c.note} for c in released_by_finalize
         ],
-        **({"claim_binding": binding} if (binding := claims_binding.for_claim(record, claim)) else {}),
+        **({"claim_binding": binding} if binding else {}),
     }
+
+
+def _reject_active_deploy_lease_clear(match: tracking_claims.ResourceClaim) -> dict[str, Any] | None:
+    if match.kind != "deploy-lease":
+        return None
+    from plugin_resolve import PromotedLeaseError, active_promoted_footprint_lease
+
+    try:
+        active = active_promoted_footprint_lease()
+    except (PromotedLeaseError, OSError):
+        return {
+            "error": "rejected",
+            "message": (
+                f"cannot clear {match.ref}: unable to verify promoted-footprint lease state; "
+                "use `agent-worktrees deploy-lease release`"
+            ),
+        }
+    if active is not None and f"deploy-lease:{active.lease_id}" == match.ref:
+        return {
+            "error": "rejected",
+            "message": (
+                f"claim {match.ref} is backed by an active promoted-footprint deploy lease "
+                f"(expires {active.expires_at}); run `agent-worktrees deploy-lease release` instead"
+            ),
+        }
+    return None
 
 
 def apply_claim_release(args: dict[str, Any]) -> dict[str, Any]:
@@ -167,6 +199,8 @@ def apply_claim_release(args: dict[str, Any]) -> dict[str, Any]:
             return {"error": "not_found"}
         if match.has_producer:
             return {"error": "rejected", "message": "producer claims require verified close or accepted handoff"}
+        if rejection := _reject_active_deploy_lease_clear(match):
+            return rejection
         from . import paired_claims
         try:
             paired_claims.require_clearable(record, ref)
@@ -255,9 +289,13 @@ def apply_claim_settle(args: dict[str, Any]) -> dict[str, Any]:
             "expected_record_nonce", "expected_claim_nonce", "expected_kind",
         ))
         if any(pin is not None for pin in pins):
+            try:
+                selector = claims_binding.record_selector(record)
+            except (OSError, ValueError) as exc:
+                return {"error": "rejected", "message": str(exc)}
             if (
                 not all(isinstance(pin, str) and pin for pin in pins)
-                or record.creation_nonce != pins[0]
+                or selector != pins[0]
                 or match is None or match.claim_nonce != pins[1] or match.kind != pins[2]
                 or match.metadata_opaque
             ):
@@ -269,6 +307,9 @@ def apply_claim_settle(args: dict[str, Any]) -> dict[str, Any]:
                 return {"error": "rejected", "message": "creator handoff has an associated successor candidate"}
         if match is not None and match.has_producer:
             return {"error": "rejected", "message": "producer claims require verified close or accepted handoff"}
+        if match is not None and disposition != obligations.ACTIVE:
+            if rejection := _reject_active_deploy_lease_clear(match):
+                return rejection
         if skip_if_released and match is not None and match.state == "released":
             return {"ok": True, "skipped": "released"}
         reservation = (
@@ -321,16 +362,22 @@ def apply_claim_bind(args: dict[str, Any]) -> dict[str, Any]:
             or record.status in {"finalizing", "orphaned"}
         ):
             return {"error": "rejected", "message": "creator task claim cannot be qualified"}
-        record.creation_nonce = record.creation_nonce or secrets.token_hex(8)
+        try:
+            selector = claims_binding.record_selector(record)
+        except (OSError, ValueError) as exc:
+            return {"error": "rejected", "message": str(exc)}
+        if not selector:
+            record.creation_nonce = secrets.token_hex(8)
         claim.claim_nonce = claim.claim_nonce or secrets.token_hex(16)
         try:
+            binding = claims_binding.for_claim(record, claim)
             tracking.save_record(record, path)
         except ValueError as exc:
             return {"error": "rejected", "message": str(exc)}
-        return {"ok": True, "claim_binding": claims_binding.for_claim(record, claim)}
+        return {"ok": True, "claim_binding": binding}
 
 
 tracking_write.register_verb("claim_bind", apply_claim_bind)
-tracking_write.register_verb("claim_add", apply_claim_add, version=5)
-tracking_write.register_verb("claim_release", apply_claim_release, version=5)
-tracking_write.register_verb("claim_settle", apply_claim_settle, version=5)
+tracking_write.register_verb("claim_add", apply_claim_add, version=6)
+tracking_write.register_verb("claim_release", apply_claim_release, version=6)
+tracking_write.register_verb("claim_settle", apply_claim_settle, version=6)

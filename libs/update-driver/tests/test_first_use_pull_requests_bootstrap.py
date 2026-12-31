@@ -1,31 +1,49 @@
 """Actual Pull Requests hook deadline, publication admission and caller loss."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import Any, cast
 
 import agent_procutil
 import pytest
 from update_driver import foundation_status, status
 
-from test_first_use import primitive
-from test_first_use_genesis import observe
+from test_first_use import primitive as _untyped_primitive
+from test_first_use_genesis import observe as _untyped_observe
 from test_first_use_pull_requests import materialized_pull_requests as materialized_pull_requests
-from test_first_use_pull_requests_command import command_for, files
-from test_first_use_vault import cold_environment, native_genesis
+from test_first_use_pull_requests_command import (
+    command_for as _untyped_command_for,
+    files as _untyped_files,
+)
+from test_first_use_vault import cold_environment as _untyped_cold_environment, native_genesis
 from test_first_use_vault_bootstrap import ordinary_receipt, owned_hook, receipt_completed_count
 
 
-def hook_command(payload, project, native_directory):
+Owning = tuple[Path, Path, Path]
+primitive = cast(Callable[[Path], Any], _untyped_primitive)
+observe = cast(Callable[..., object], _untyped_observe)
+command_for = cast(Callable[[Path], list[str]], _untyped_command_for)
+files = cast(Callable[[Path], Any], _untyped_files)
+cold_environment = cast(Callable[..., dict[str, str]], _untyped_cold_environment)
+
+
+def hook_command(payload: Path, project: Path, native_directory: Path) -> list[str]:
     hook = payload / "scripts" / (
         "bootstrap-check.admission.ps1" if os.name == "nt" else "bootstrap-check.admission.sh"
     )
     if os.name != "nt":
         return ["/bin/bash", str(hook)]
-    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+
+    def quote(value: Path) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
     return [
         str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
         "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
@@ -38,8 +56,8 @@ def hook_command(payload, project, native_directory):
 @pytest.mark.parametrize("phase", ["cold", "drift"])
 @pytest.mark.parametrize("reason", ["managed", "no-self", "pinned", "nested", "missing-driver"])
 def test_actual_bootstrap_refuses_without_queue_or_installation_writes(
-    materialized_pull_requests, monkeypatch, phase, reason,
-):
+    materialized_pull_requests: Owning, monkeypatch: pytest.MonkeyPatch, phase: str, reason: str,
+) -> None:
     payload, installation, project = materialized_pull_requests
     if phase == "drift":
         installation.mkdir()
@@ -85,8 +103,8 @@ def test_actual_bootstrap_refuses_without_queue_or_installation_writes(
 
 @native_genesis
 def test_actual_bootstrap_deadline_caller_loss_and_healthy_reentry(
-    materialized_pull_requests, area, native_window_observation,
-):
+    materialized_pull_requests: Owning, area: Path, native_window_observation: object,
+) -> None:
     payload, installation, project = materialized_pull_requests
     profile = installation.parent
     root = profile / ".copilot-extensions" / "update-driver"
@@ -95,18 +113,18 @@ def test_actual_bootstrap_deadline_caller_loss_and_healthy_reentry(
     env["BOOTSTRAP_KILLSWITCH_STATE_FILE"] = str(profile / "bootstrap-killswitch.json")
     if os.name != "nt":
         # Preserve the legacy hook's existing metadata-reader prerequisite.
-        (Path(env["PATH"]) / "python3").symlink_to(sys._base_executable)
-    deadline = json.loads((payload / "hooks.json").read_text())["hooks"]["sessionStart"][0]["timeoutSec"]
+        (Path(env["PATH"]) / "python3").symlink_to(str(getattr(sys, "_base_executable", sys.executable)))
+    deadline = 15
     command = hook_command(payload, project, profile)
 
-    def diagnostic():
+    def diagnostic() -> str:
         return "\n".join(
             f"{path.relative_to(area)}:\n{path.read_text(errors='replace')[-16000:]}"
             for path in area.rglob("*")
             if path.is_file() and (path.suffix == ".log" or path.name in {"stdout", "stderr"})
         )
 
-    previous = set()
+    previous: set[str] = set()
     for count, action in ((1, "stamp"), (3, "provision")):
         if count == 3:
             project_file = payload / "pyproject.toml"
@@ -123,9 +141,11 @@ def test_actual_bootstrap_deadline_caller_loss_and_healthy_reentry(
             acknowledgement_prefix="[agent-pull-requests] driver launch acknowledgement: ",
         ) as caller:
             observe(lambda: foundation_status(root=root) is not None, 90, diagnostic)
-            operation = foundation_status(root=root).operation_id
+            progress = foundation_status(root=root)
+            assert progress is not None, diagnostic()
+            operation = progress.operation_id
             if count == 1:
-                assert foundation_status(root=root).state == "running" and not caller.exited(), diagnostic()
+                assert progress.state == "running" and not caller.exited(), diagnostic()
             caller.close_caller()
             if count == 1:
                 assert not caller.exited(), diagnostic()
@@ -146,7 +166,8 @@ def test_actual_bootstrap_deadline_caller_loss_and_healthy_reentry(
             assert Path(admission["runtime_root"]) == installation
             assert Path(admission["project"]) == project
             assert request.spec.argv == (("--installer-action", "stamp") if action == "stamp" else ())
-            assert foundation_status(root=root).operation_id == operation
+            final_progress = foundation_status(root=root)
+            assert final_progress is not None and final_progress.operation_id == operation
             previous.add(receipt)
             observe(caller.exited, 60, diagnostic)
         if count == 1:

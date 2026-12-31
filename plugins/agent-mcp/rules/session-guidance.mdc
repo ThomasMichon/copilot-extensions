@@ -1,0 +1,6 @@
+---
+description: 'Find MCP bridges and CLI tool calls'
+alwaysApply: true
+---
+
+Prefer `agent-mcp` on PATH for configured MCP bridges: `status`, `diagnose <bridge>`, `call` or `materialize`. Keep the bound identity and scope.

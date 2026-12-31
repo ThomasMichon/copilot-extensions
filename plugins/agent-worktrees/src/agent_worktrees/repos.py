@@ -781,6 +781,10 @@ def add_repo(
         f"Repo '{name}' registered at {path} ({plat}) [{entry.repo_class}{agent_note}]"
     )
     _best_effort_pin_credential(entry, plat)
+    if plat == "windows" and (local := entry.local_path(plat)):
+        from . import git_longpaths
+
+        git_longpaths.ensure_repository(local)
     return entry
 
 
@@ -885,7 +889,8 @@ def clone_repo(
         except (git_ops.GitError, RepositoryResolutionError) as exc:
             output.err(str(exc))
             return None
-    argv = ["git", *extra_args, "clone", remote, str(target_path)]
+    from . import git_longpaths
+    argv = ["git", *extra_args, *git_longpaths.invocation_args(), "clone", remote, str(target_path)]
 
     def _redact(text: str) -> str:
         # Git itself can echo the injected -c argument (e.g. with tracing
@@ -942,7 +947,7 @@ def clone_repo(
             ).stdout.strip()
             if current != declared_branch:
                 checkout = subprocess.run(
-                    ["git", "-C", str(target_path), "checkout", declared_branch],
+                    ["git", "-C", str(target_path), *git_longpaths.invocation_args(), "checkout", declared_branch],
                     capture_output=True, text=True, timeout=30, **no_window_kwargs(),
                 )
                 if checkout.returncode == 0:
@@ -1257,7 +1262,7 @@ class RepoStatus:
     error: str = ""
 
 
-def _git(path: str, *args: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+def _git(path: str, *args: str, timeout: float | None = 60) -> subprocess.CompletedProcess[str]:
     # Inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE (e.g. from a hook or a
     # parent git process) must never redirect a registry repo's status or
     # sync to another repository: always act on `path`.
@@ -1356,7 +1361,7 @@ def sync_repo(entry: RepoEntry, plat: str | None = None) -> tuple[str, str]:
         if not remotes.stdout.strip():
             return ("skipped", "local-only repository (no remotes configured)")
         if branch and current != branch:
-            checkout = _git(path, "checkout", branch)
+            checkout = _git(path, "checkout", branch, timeout=None)
             if checkout.returncode != 0:
                 return (
                     "skipped",
@@ -1366,10 +1371,11 @@ def sync_repo(entry: RepoEntry, plat: str | None = None) -> tuple[str, str]:
             current = branch
         target = branch or current
         # Preserve repository-scoped credentials rather than using a plain fetch.
-        git_ops.fetch("origin", cwd=path, timeout=180, isolated_repository=True)
+        git_ops.fetch("origin", cwd=path, isolated_repository=True)
         if not target:
             return ("skipped", "no branch to fast-forward")
-        ff = _git(path, "merge", "--ff-only", f"origin/{target}")
+        # Never kill local tree writes mid-way: a partial merge leaves it dirty.
+        ff = _git(path, "merge", "--ff-only", f"origin/{target}", timeout=None)
         if ff.returncode != 0:
             return ("skipped", "not fast-forwardable (diverged)")
         return ("synced", target)

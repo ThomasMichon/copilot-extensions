@@ -14,6 +14,8 @@ from typing import Any
 
 import yaml
 
+from .install_paths import sibling_install_dir
+
 REMOTE_COMMAND_PROTOCOL_VERSION = 14
 #: Minimum local agent-bridge HTTP protocol that honors an optional
 #: copilot_args field on a remote session.create request (a charter overlay);
@@ -44,6 +46,7 @@ class LocalBridgeRemoteClient:
 
     def __init__(self, *, config_dir: Path | None = None) -> None:
         self._config_dir = config_dir
+        self._registered_hosts: dict[str, str] = {}
 
     @staticmethod
     def _explicit_base_url(value: str) -> str:
@@ -80,10 +83,12 @@ class LocalBridgeRemoteClient:
         return value.rstrip("/")
 
     def _connection(self) -> tuple[str, str]:
-        _default_dir = "~/.agent-bridge"  # marketplace-isolation: allow registry
-        config_dir = self._config_dir or Path(
-            os.environ.get("AGENT_BRIDGE_CONFIG_DIR", _default_dir)
-        ).expanduser()
+        override = os.environ.get("AGENT_BRIDGE_CONFIG_DIR") or os.environ.get(
+            "AGENT_BRIDGE_INSTALL_DIR"
+        )
+        config_dir = self._config_dir or (
+            Path(override).expanduser() if override else sibling_install_dir("agent-bridge")
+        )
         explicit = os.environ.get("AGENT_BRIDGE_BASE_URL")
         if explicit:
             base_url = self._explicit_base_url(explicit)
@@ -239,11 +244,68 @@ class LocalBridgeRemoteClient:
             )
         return payload
 
-    @staticmethod
-    def _host_path(host: str, suffix: str) -> str:
+    def _registered_host(self, host: str, *, timeout: float) -> str:
+        """Return the registered topology key that ``host`` names.
+
+        Fleet pools and placement candidates name hosts by their SSH alias,
+        while the Bridge carrier refuses alias targeting of an independent
+        execution space and requires its registered key. Translate an alias
+        that names the only SSH environment of exactly one registered
+        machine. Keep every other value unchanged (an exact key, an alias of
+        one environment of a multi-environment machine, an unknown or
+        ambiguous alias, or an unreadable registry), so the carrier keeps
+        its environment selection and reports its own refusal.
+        """
+        normalized = normalize_host(host)
+        cached = self._registered_hosts.get(normalized)
+        if cached is not None:
+            return cached
+        try:
+            payload = self._request(
+                "GET",
+                "/api/v1/machines",
+                timeout=max(1.0, min(timeout, 10.0)),
+            )
+        except (RemoteBridgeUnavailable, RemoteBridgeOperationError):
+            return normalized
+        machines = payload.get("machines") if isinstance(payload, dict) else None
+        if not isinstance(machines, list):
+            return normalized
+        keys: list[str] = []
+        alias_owners: list[tuple[str, int]] = []
+        for machine in machines:
+            if not isinstance(machine, dict):
+                continue
+            key = machine.get("key")
+            if not isinstance(key, str) or not key.strip():
+                continue
+            keys.append(key)
+            environments = machine.get("ssh_environments")
+            if not isinstance(environments, list):
+                continue
+            if any(
+                isinstance(env, dict)
+                and isinstance(env.get("alias"), str)
+                and normalize_host(env["alias"]) == normalized
+                for env in environments
+            ):
+                alias_owners.append((key, len(environments)))
+        target = normalized
+        if not any(normalize_host(key) == normalized for key in keys):
+            # The carrier selects a multi-environment machine's environment
+            # only by its exact alias; its key is ambiguous there. Translate
+            # only when the key still selects the aliased environment.
+            if len(alias_owners) == 1 and alias_owners[0][1] == 1:
+                target = normalize_host(alias_owners[0][0])
+        self._registered_hosts[normalized] = target
+        return target
+
+    def _host_path(self, host: str, suffix: str, *, timeout: float = 10.0) -> str:
         return (
             "/api/v1/remote/"
-            + urllib.parse.quote(normalize_host(host), safe="")
+            + urllib.parse.quote(
+                self._registered_host(host, timeout=timeout), safe=""
+            )
             + suffix
         )
 
@@ -290,6 +352,8 @@ class LocalBridgeRemoteClient:
         caller_id: str,
         timeout: float,
         charter: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "agent": agent,
@@ -297,10 +361,17 @@ class LocalBridgeRemoteClient:
             "caller_id": caller_id,
             "timeout": timeout,
         }
-        # Mirrors BridgeClient.start_session's charter -> copilot_args translation:
-        # the remote carrier has no dedicated charter field, only copilot_args.
+        # Mirrors BridgeClient.start_session's charter/model/effort -> copilot_args translation:
+        # the remote carrier has no dedicated fields, only copilot_args.
+        copilot_args: list[str] = []
         if charter:
-            body["copilot_args"] = ["--agent", charter]
+            copilot_args += ["--agent", charter]
+        if model:
+            copilot_args += ["--model", model]
+        if reasoning_effort:
+            copilot_args += ["--reasoning-effort", reasoning_effort]
+        if copilot_args:
+            body["copilot_args"] = copilot_args
         return self._request(
             "POST",
             self._host_path(host, "/sessions"),
@@ -308,7 +379,7 @@ class LocalBridgeRemoteClient:
             timeout=timeout + 15.0,
             required_protocol=(
                 REMOTE_SESSION_COPILOT_ARGS_PROTOCOL_VERSION
-                if charter
+                if copilot_args
                 else REMOTE_COMMAND_PROTOCOL_VERSION
             ),
         )

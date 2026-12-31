@@ -395,6 +395,51 @@ async def test_session_create_threads_copilot_args_charter_overlay() -> None:
 
 
 @pytest.mark.asyncio
+async def test_session_create_bounds_far_side_start_by_caller_deadline() -> None:
+    """The far side bounds its local start by the caller's deadline, minus a
+    margin, so a slow start returns its real error before the caller's 504."""
+    client = _RemoteClient()
+    router = CarrierRequestRouter(lambda: cast(BridgeClient, client))
+
+    for timeout, expected in ((600.0, 595.0), (5000, 595.0), (3, 1.0)):
+        client.create_calls.clear()
+        await router(
+            Envelope(
+                EnvelopeType.REQUEST,
+                request_id="create",
+                payload={
+                    "operation": "session.create",
+                    "version": 3,
+                    "agent": "task-worker",
+                    "prompt": "do the work",
+                    "caller_id": "fleet-task-a",
+                    "timeout": timeout,
+                },
+            )
+        )
+        call = client.create_calls[0]
+        assert isinstance(call, dict)
+        assert call["request_timeout"] == expected
+
+    client.create_calls.clear()
+    await router(
+        Envelope(
+            EnvelopeType.REQUEST,
+            request_id="create",
+            payload={
+                "operation": "session.create",
+                "version": 3,
+                "agent": "task-worker",
+                "prompt": "do the work",
+                "caller_id": "fleet-task-a",
+                "timeout": True,
+            },
+        )
+    )
+    assert "request_timeout" not in client.create_calls[0]
+
+
+@pytest.mark.asyncio
 async def test_session_create_rejects_copilot_args_below_min_version() -> None:
     """An older carrier (version 2) must refuse rather than silently drop
     copilot_args -- a rolling upgrade must never lose a requested charter."""
@@ -813,6 +858,56 @@ async def test_event_subscription_preserves_ids_names_and_payloads() -> None:
         "continuity_id": "epoch-a",
     }
     assert client.streams[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_event_subscription_survives_an_id_less_status_notice() -> None:
+    class _NoticeClient(_RemoteClient):
+        def stream_events(self, *args: Any, **kwargs: Any) -> _FakeStream:
+            stream = super().stream_events(*args, **kwargs)
+            notice = {"id": "", "event": "session_status", "data": {"status": "stopped"}}
+            stream._events = iter([notice, *stream._events])
+            return stream
+
+    client = _NoticeClient()
+    result = await CarrierRequestRouter(lambda: cast(BridgeClient, client))(
+        Envelope(
+            EnvelopeType.REQUEST, subscription_id="sub-a", replayable=True, position=4,
+            payload={"operation": "session.events", "version": 1,
+                     "session_id": "session-a", "caller_id": "consumer-a"},
+        )
+    )
+    result = cast(AsyncGenerator[Envelope, None], result)
+    assert (await anext(result)).type is EnvelopeType.RESPONSE
+    event = await anext(result)
+    await result.aclose()
+    assert event.type is EnvelopeType.EVENT and event.payload["id"] == 5
+
+
+@pytest.mark.asyncio
+async def test_event_subscription_ends_on_a_retired_source_control() -> None:
+    class _RetiredClient(_RemoteClient):
+        def stream_events(self, *args: Any, **kwargs: Any) -> _FakeStream:
+            stream = super().stream_events(*args, **kwargs)
+            control = {"id": "", "event": "bridge_control",
+                       "data": {"code": "source_unavailable", "message": "retired"}}
+            stream._events = iter([control, *stream._events])
+            return stream
+
+    client = _RetiredClient()
+    result = await CarrierRequestRouter(lambda: cast(BridgeClient, client))(
+        Envelope(
+            EnvelopeType.REQUEST, subscription_id="sub-a", replayable=True, position=4,
+            payload={"operation": "session.events", "version": 1,
+                     "session_id": "session-a", "caller_id": "consumer-a"},
+        )
+    )
+    result = cast(AsyncGenerator[Envelope, None], result)
+    assert (await anext(result)).type is EnvelopeType.RESPONSE
+    error = await anext(result)
+    assert error.type is EnvelopeType.ERROR and error.payload["code"] == "source_unavailable"
+    with pytest.raises(StopAsyncIteration):
+        await anext(result)
 
 
 @pytest.mark.asyncio
@@ -1342,6 +1437,48 @@ async def test_failed_carrier_restart_returns_structured_503(
     assert exc.value.code == "carrier_unavailable"
     assert exc.value.reconnectable is True
     assert lease.released is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "reconnectable"),
+    [
+        (CarrierUnavailable("no carrier for peer", reconnectable=False), False),
+        (CarrierUnavailable("carrier starting", reconnectable=True), True),
+        (ConnectionRefusedError("ssh refused"), False),
+    ],
+)
+async def test_absent_carrier_is_route_failure_not_missing_session(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
+    reconnectable: bool,
+) -> None:
+    class _Resolver:
+        def resolve_ssh_environment(self, _host: str) -> tuple[object, SimpleNamespace]:
+            return object(), SimpleNamespace(
+                alias="example-host",
+                user=None,
+                port=22,
+                shell="bash",
+                name="linux",
+            )
+
+    async def acquire(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise failure
+
+    monkeypatch.setattr(
+        "agent_bridge.carrier.acquire_remote_carrier", acquire
+    )
+    service = RemoteOperationService(cast(AgentResolver, _Resolver()), request_timeout=0.01)
+
+    with pytest.raises(RemoteBridgeError) as exc:
+        await service.session_status(
+            "example-host", "session-a", caller_id="consumer-a"
+        )
+
+    assert exc.value.status == 503
+    assert exc.value.code == "carrier_unavailable"
+    assert exc.value.reconnectable is reconnectable
 
 
 @pytest.mark.asyncio

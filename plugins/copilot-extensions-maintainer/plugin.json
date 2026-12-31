@@ -19,6 +19,5 @@
     "copilot-extension"
   ],
   "skills": "skills/",
-  "agents": "agents/",
-  "hooks": "hooks.json"
+  "agents": "agents/"
 }

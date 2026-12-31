@@ -21,7 +21,7 @@ _FIELDS = {
 }
 _COMMANDS = frozenset({
     "show", "payload", "start", "progress", "heartbeat", "complete", "abandon",
-    "relevance-closeout",
+    "relevance-closeout", "suspend",
 })
 
 
@@ -129,10 +129,24 @@ def run_task_worker(args: argparse.Namespace, worker: TaskWorker) -> int:
             raise DispatchError(400, f"invalid result: {exc}") from exc
     if args.command == "abandon" and not args.permit:
         raise DispatchError(403, "task abandonment requires --permit")
+    if args.command == "suspend":
+        if not getattr(args, "for_update", False):
+            raise DispatchError(403, "task-scoped workers may only use suspend --for-update")
+        if getattr(args, "no_cooldown", False) or getattr(args, "cooldown_seconds", None) is not None:
+            raise DispatchError(403, "suspend --for-update cannot be combined with cooldown flags")
+        if not getattr(args, "refresh_id", None) or not str(args.refresh_id).strip():
+            raise DispatchError(400, "suspend --for-update requires --refresh-id")
     with worker.client() as client:
         if args.command == "relevance-closeout":
             from .relevance_closeout_cli import closeout
             response = closeout(client, worker.task_id, worker.worker_id)
+        elif args.command == "suspend":
+            response = client.suspend_for_update(
+                worker.task_id,
+                worker.worker_id,
+                refresh_id=str(args.refresh_id).strip(),
+                reason=args.reason,
+            )
         elif args.command == "show":
             response = client.get(worker.task_id)
         elif args.command == "payload":
@@ -160,4 +174,9 @@ def run_task_worker(args: argparse.Namespace, worker: TaskWorker) -> int:
             raise DispatchError(404, "task has no resolvable payload")
         print(response["payload"])
         return 0
-    return core._emit(response)
+    raw_fmt = getattr(args, "out_format", None)
+    if raw_fmt is not None:
+        from .cli_convergence import emit_formatted
+
+        return emit_formatted(response, raw_fmt=raw_fmt, default_emit=core._emit)
+    return int(core._emit(response))

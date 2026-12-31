@@ -2,7 +2,7 @@
 
 ## Static type checking
 
-The complete standalone source and fixture project (27 physical Python files)
+The complete standalone source and fixture project (28 physical Python files)
 is admitted to strict MyPy for the declared Python 3.10 target on both Linux
 and Windows:
 
@@ -40,6 +40,24 @@ An explicit `fleet.policy` host reference and `[fleet]` distribution extra
 enable only the two signed-grant TLS routes; ordinary native hosting is
 unchanged. Gateway CLI routing and live fleet enrollment remain separate gates.
 Worker-local credential consumption is selected explicitly as described below.
+
+## Task progress
+
+On the hosted HTTP endpoint, `/health` advertises `task_progress_contract`.
+Version 1 with `transport: poll` supports `GET /tasks/{task_id}` using the ID
+from `POST /reindex`. Both the poll response and optional event stream expose
+only the durable task ID, status, stage, percentage, attempt count, and last
+update time. They never enqueue work or return provider details or errors.
+
+When the same contract also advertises `stream_transport: sse`, use
+`GET /tasks/{task_id}/events`. It emits the current snapshot and subsequent
+changed snapshots as `task_progress` events, even when a separate worker
+writes the progress. It may coalesce rapid updates. Streams end on terminal
+state, host drain, service shutdown, or after one minute; a reconnect starts from a fresh
+snapshot, not an event replay. Unknown tasks return `404`; passive, draining,
+busy, or unavailable hosts return `503` before streaming starts.
+Use polling if the host advertises version 1 without SSE. If it advertises
+neither supported capability, detailed progress is unavailable.
 
 ## Generic offline Linux image context
 
@@ -256,6 +274,17 @@ agent-index-service stage --config /absolute/host.yaml --install-root /absolute/
 agent-index-service candidates --config /absolute/host.yaml --install-root /absolute/service-runtime
 ```
 
+For a native CPU query candidate, use `--profile cpu-query` consistently with
+`release describe`, `release verify`, and `stage`. The descriptor adds the
+release's exact `agent-index-engine` wheel to the ordinary five-distribution
+bundle. If the selected core wheel declares `agent-configuration-layers`,
+include the matching first-party wheel in the descriptor; do not resolve it
+from the third-party lock. The platform lock must pin the CPU-only torch and sentence-transformers
+closure. The isolated candidate verifies those imports without loading models
+or starting a server. A CPU query candidate must not replace a completed
+candidate of the same version under the same install root. This profile
+does not opt into GPU packages, select a runtime, or apply to container builds.
+
 The platform-resolved third-party lock requires one exact `==` pin and one or
 more SHA-256 hashes per requirement; no includes, VCS/editable/direct URLs,
 environment markers, duplicate pins or replacements of bundled distributions.
@@ -342,6 +371,18 @@ duplicate YAML keys/source names, invalid paths, types, ports, limits and
 non-local endpoints are errors. Empty sources are rejected because the current
 core would otherwise synthesize an implicit `git` source.
 
+For a second, 768-dimensional loopback embedding model, set `engine.prose`
+with `model`, optional `port` (default 8422), optional `query_prefix` and
+optional `max_seq_length`. The code and prose vector tables remain distinct.
+The host never starts either external indexing engine. Native runtimes that
+already contain a compatible `agent-index-engine`, `torch` and
+`sentence-transformers` can opt in to `query: {mode: cpu-in-process}` to use
+both model profiles for CPU-local queries without changing indexing placement.
+An unsupported core or missing CPU runtime refuses startup rather than using
+different models or querying the indexing engines. The default service image
+does not include CPU inference dependencies; this configuration does not
+change its governed package closure or authorize a store migration.
+
 `config` validates without importing the hosted stack or creating directories.
 Every operational command requires `--config`; there is no implicit read of
 `~/.agent-index`, no repository grafting, no registry resolution and no ambient
@@ -351,6 +392,53 @@ backups and local provider discovery are selected from this configuration,
 not ambient `AGENT_INDEX_*` values. Treat the home/provider directory as
 operator-owned, trusted state. Credentials remain external; account selection
 uses the existing source connector behavior, not bundled secrets.
+
+### Explicit external-provider sources
+
+An external-only source uses exactly two fields:
+
+```yaml
+sources:
+  - name: example:documents
+    type: provider
+```
+
+`type: provider` is mandatory; the name is the existing complete source identity,
+not a new namespace. The exact name `all` is reserved for unfiltered tasks and
+is rejected; names such as `all:documents` remain valid.
+`path`, `ref`, `auth`, `trust_domain`, `remote` and unknown
+fields are rejected. The operator owns the manifest and executable under
+`<home>/providers.d`; this form does not install a provider or introduce another
+credential route. The core's
+[positive provider-selection contract](../../plugins/agent-index/docs/external-provider-selection.md)
+prevents missing or colliding manifests from falling back to a built-in source.
+Unrelated malformed manifests retain their warning/skip behavior.
+
+Before `serve`, `start` or `deploy` can admit an instance, initialize a store,
+bind a listener or start workers, the host requires
+`external-provider-source-v1` on the actual loaded indexing/default-worker
+callables and the isolated core selected for worker execution. The existing
+bounded installed-core probe uses the same prepared-only UV interpreter
+admission as the worker owner and retains import-identity checks. It does not
+execute a provider or provision a runtime. Missing, invalid or rolled-back
+support refuses with the named contract gap; there is no equivalent legacy
+fallback or full-history retry.
+Settled lookup timeouts/output-limit failures return the normal pre-effect CLI
+error. Unconfirmed native cleanup retains its exact process/Job owner and retries
+through that owner's bounded cleanup API before any subsequent runtime admission;
+pending cleanup is never converted into a settled refusal or a replacement lookup.
+The cleanup check, lookup, isolated probe and owner publication/settlement share
+one reentrant admission guard. Operational entry points acquire it before any
+environment mutation and retain it through the complete environment/lifecycle
+scope and restoration. Nested calls in that operation reuse the guard; an
+overlapping embedded call refuses before changing the environment, starting
+another lookup or overwriting an unsettled owner.
+
+Git/GitHub forms, defaults and source/account identities retain their existing
+baseline without requiring this optional capability. `config` still reports
+syntax validity only: it imports no core, scans no manifests and proves neither
+runtime compatibility nor provider availability. Lifecycle ownership, deployment,
+credentials and existing-data migration remain separate responsibilities.
 
 ### Renewable Gateway ingestion credentials
 
@@ -479,6 +567,13 @@ explicitly despite its frozen `dev` version; real wheel bundles must satisfy
 the released dependency floor.
 Smoke preparation installs only the base core and test extra; native storage
 and hosting extras are reserved for full/manual/promotion execution.
+The native provider fixture covers the actual host-config/isolated-core/default
+worker path with a real manifest/provider and temporary stores. Its isolated
+runtime copies with withheld or future declarations refuse before state
+creation, then accept the restored contract without package-version equality.
+These fixtures qualify source composition, not an installed operator service.
+Fresh-runtime controls also cover provider preflight with stdout, stderr or both
+redirected to caller-owned `StringIO` streams, without replacing those streams.
 
 The wheel carries the unchanged canonical stdlib versioned-runtime primitive as
 a build-generated package resource. A source build requires the full released

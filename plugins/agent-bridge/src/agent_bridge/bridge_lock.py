@@ -4,14 +4,18 @@ A bridge-owned Copilot session runs with ``cwd=home`` (it is not launched inside
 the worktree), so it is invisible to the worktree picker's mux + registered-
 session scans -- the #1416 blind spot. This module marks such a session's
 liveness as a small file the picker reads cheaply: it shells to
-``agent-worktrees session-lock write/remove`` (the same binstub agent-bridge
-already uses for ``resolve`` / ``head-session``), which drops a provable-liveness
+``agent-worktrees session-lock write`` (the same binstub agent-bridge already
+uses for ``resolve`` / ``head-session``), which drops a provable-liveness
 ``bridge.lock`` -- keyed on the Copilot child's pid + start-time and carrying the
 bound worktree id -- beside Copilot's own ``inuse.<pid>.lock``.
 
-Best-effort throughout: never raises into the session flow, and a **missed
-removal is harmless** -- the lock is provable-liveness, so a reader ignores it the
-moment the child pid dies (a future ``doctor`` sweep tidies stale files).
+Best-effort throughout: never raises into the session flow. The bridge never
+removes the lock when it reaps a launch: the lock is keyed by session id and
+can be republished by a replacement launch at any moment (an atomic
+``os.replace``), so no unlink from here could be bound to the launch it means
+to clear. A **retained stale lock is harmless** -- it is provable-liveness, so
+a reader ignores it the moment the recorded child pid (and start time) no
+longer match a live process, and a later write for the session replaces it.
 """
 
 from __future__ import annotations
@@ -19,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import subprocess
 
 from agent_procutil import no_window_flags
 
@@ -77,30 +80,3 @@ async def write(session_id: str, worktree_id: str | None, child_pid: int | None)
         await asyncio.wait_for(proc.wait(), timeout=_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 -- best-effort, never break a launch
         log.debug("bridge-lock write failed for %s: %s", session_id, exc)
-
-
-def remove_sync(session_id: str) -> None:
-    """Clear a session's bridge-lock (sync, fire-and-forget) at teardown.
-
-    Called from the synchronous reap path, so it must not block the loop:
-    spawns the CLI and does **not** wait. Purely tidiness -- a lingering lock is
-    already ignored by the reader once the child pid dies -- so any failure
-    (no binstub, spawn error) is silently fine.
-    """
-    if not session_id:
-        return
-    exe = _agent_worktrees_bin()
-    if not exe:
-        return
-    argv = [exe, "session-lock", "remove", "--session", session_id]
-    try:
-        subprocess.Popen(  # noqa: S603 -- fixed argv, exe via shutil.which
-            argv,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            env=_child_env(),
-            creationflags=_creationflags(),
-        )
-    except Exception as exc:  # noqa: BLE001 -- best-effort tidiness only
-        log.debug("bridge-lock remove spawn failed for %s: %s", session_id, exc)

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 from agent_procutil import no_window_kwargs
@@ -18,8 +20,18 @@ from update_driver.participant import ENVIRONMENT_KEY, ParticipantError, borrowe
 from worktree_manager import self_install
 
 
+def _record_queued(
+    queued: list[tuple[core.RequestSpec, core.TrustedRunner]],
+    spec: core.RequestSpec,
+    runner: core.TrustedRunner,
+    request_id: str = "request",
+) -> SimpleNamespace:
+    queued.append((spec, runner))
+    return SimpleNamespace(id=request_id)
+
+
 @pytest.fixture
-def installation(tmp_path, monkeypatch):
+def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     adapter = self_install._runtime_installer()
     root = tmp_path / "manager"
     slot = root / "versions" / "1.2.3"
@@ -31,21 +43,26 @@ def installation(tmp_path, monkeypatch):
     return SimpleNamespace(adapter=adapter, root=root, slot=slot, execution_root=execution_root)
 
 
-def test_publication_and_transactional_callback_need_no_task_adoption(installation, monkeypatch):
+def test_publication_and_transactional_callback_need_no_task_adoption(
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from contextlib import contextmanager
 
     state = installation
-    events = []
+    events: list[str] = []
     monkeypatch.setattr(self_install, "payload_version", lambda payload: "1.2.3")
     monkeypatch.setattr(self_install, "clean_legacy_artifacts", lambda root: [])
-    monkeypatch.setattr(self_install, "_deploy_binstubs", lambda: ())
+    commands = state.root / "fixture-bin"
+    commands.mkdir()
+    monkeypatch.setattr(self_install, "local_bin", lambda: commands)
+    monkeypatch.setattr(self_install, "_deploy_binstubs", lambda **_: [])
     monkeypatch.setattr(self_install, "_write_control_plane_provider_manifest", lambda *a, **k: None)
     adopt = Mock(side_effect=AssertionError("normal construction must not adopt a Task"))
     monkeypatch.setattr(state.adapter, "adopt_broker", adopt)
     publication = state.adapter.runtime._runtime_component("versioned_runtime_publication")
 
     @contextmanager
-    def targets(*args):
+    def targets(*args: Any) -> Iterator[None]:
         events.append("target-leases")
         try:
             yield
@@ -54,13 +71,18 @@ def test_publication_and_transactional_callback_need_no_task_adoption(installati
 
     monkeypatch.setattr(publication, "target_leases", targets)
 
-    def publish(root, version, *, expected, before_publish, forward_only):
+    def publish(
+        root: Path, version: str, *, expected: Any,
+        before_publish: Callable[[], Any], forward_only: Callable[[], bool], after_publish: Callable[[], None],
+        **_custody: object,
+    ) -> None:
         assert events == ["validate"]
         events.append("publication-lease")
         before_publish()
         assert forward_only() is True
+        after_publish()
 
-    def callback(slot):
+    def callback(slot: Path) -> None:
         assert events == [
             "validate", "publication-lease", "target-leases",
             "validate",
@@ -79,7 +101,9 @@ def test_publication_and_transactional_callback_need_no_task_adoption(installati
     adopt.assert_not_called()
 
 
-def test_source_refusal_precedes_broker_mutation(installation, monkeypatch):
+def test_source_refusal_precedes_broker_mutation(
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = installation
     monkeypatch.setattr(self_install, "payload_version", lambda payload: "1.2.3")
     adopt, activate = Mock(), Mock()
@@ -96,7 +120,9 @@ def test_source_refusal_precedes_broker_mutation(installation, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows installation integration")
-def test_adoption_without_custody_does_not_start_a_child(installation, monkeypatch):
+def test_adoption_without_custody_does_not_start_a_child(
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("COPILOT_EXTENSIONS_TEST_CONTAINED", raising=False)
     spawn = Mock()
     monkeypatch.setattr(installation.adapter.subprocess, "Popen", spawn)
@@ -107,7 +133,9 @@ def test_adoption_without_custody_does_not_start_a_child(installation, monkeypat
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows installation integration")
-def test_direct_apply_without_custody_refuses_before_construction(installation, monkeypatch):
+def test_direct_apply_without_custody_refuses_before_construction(
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = installation
     monkeypatch.delenv("COPILOT_EXTENSIONS_TEST_CONTAINED", raising=False)
     monkeypatch.setattr(self_install, "payload_version", lambda payload: "1.2.3")
@@ -115,7 +143,7 @@ def test_direct_apply_without_custody_refuses_before_construction(installation, 
     constructor = Mock(side_effect=AssertionError("construction outside driver custody"))
     monkeypatch.setattr(state.adapter, "candidate", constructor)
     result = self_install.self_install(state.root, root=state.root, dry_run=False)
-    assert result.action == "error" and "live installation custody" in result.reason
+    assert result.action == "error" and result.reason is not None and "live installation custody" in result.reason
     constructor.assert_not_called()
     assert not state.execution_root.exists()
 
@@ -123,19 +151,19 @@ def test_direct_apply_without_custody_refuses_before_construction(installation, 
 @pytest.mark.skipif(os.name != "nt", reason="Windows installation integration")
 @pytest.mark.parametrize("scoped", [False, True])
 def test_adoption_hands_live_custody_to_the_fixed_installed_entry(
-    installation, monkeypatch, scoped,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, scoped: bool,
+) -> None:
     state = installation
     monkeypatch.delenv("COPILOT_EXTENSIONS_TEST_CONTAINED", raising=False)
     interpreter = state.slot / "Scripts" / "python.exe"
     monkeypatch.setattr(state.adapter.runtime, "slot_python", lambda *args: interpreter)
-    calls = []
+    calls: list[list[str]] = []
     request = core.enqueue(
         core.RequestSpec("manager-adoption-fixture"),
         runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(state.root)),
     )
 
-    def launch(command, **options):
+    def launch(command: list[str], **options: Any) -> SimpleNamespace:
         assert command == [
             str(interpreter), "-I", "-m", "update_driver.windows_broker",
             "--runtime-root", str(state.root), "--slot", str(state.slot),
@@ -152,10 +180,12 @@ def test_adoption_hands_live_custody_to_the_fixed_installed_entry(
 
     monkeypatch.setattr(state.adapter.subprocess, "Popen", launch)
 
-    def executor(transaction):
+    def executor(transaction: core.Transaction) -> int:
         monkeypatch.setenv(ENVIRONMENT_KEY, transaction.participant_env()[ENVIRONMENT_KEY])
         if scoped:
-            with borrowed_custody(root=state.execution_root):
+            custody = borrowed_custody(root=state.execution_root)
+            assert custody is not None
+            with custody:
                 state.adapter.adopt_broker(state.root, state.slot)
         else:
             state.adapter.adopt_broker(state.root, state.slot)
@@ -166,7 +196,9 @@ def test_adoption_hands_live_custody_to_the_fixed_installed_entry(
     assert len(calls) == 1
 
 
-def test_contained_and_posix_installation_do_not_adopt_a_host_task(installation, monkeypatch):
+def test_contained_and_posix_installation_do_not_adopt_a_host_task(
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
     spawn = Mock()
     monkeypatch.setattr(installation.adapter.subprocess, "Popen", spawn)
@@ -178,8 +210,9 @@ def test_contained_and_posix_installation_do_not_adopt_a_host_task(installation,
 @pytest.mark.parametrize("changed", [None, "root", "source", "slot", "version", "oversized"])
 @pytest.mark.parametrize("skip_reconcile", [False, True])
 def test_foreground_bootstrap_queues_only_its_fixed_installation_not_application_arguments(
-    installation, monkeypatch, capsys, changed, skip_reconcile,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], changed: str | None, skip_reconcile: bool,
+) -> None:
     state = installation
     monkeypatch.setattr(state.adapter, "_source_digest", lambda payload: "a" * 64)
     state.adapter.runtime.mark_complete(state.root, state.slot.name, payload_hash="b" * 64)
@@ -197,15 +230,15 @@ def test_foreground_bootstrap_queues_only_its_fixed_installation_not_application
     # must retain this request's actual result, never choose that newer marker.
     state.adapter.runtime.mark_complete(state.root, "9.9.9", payload_hash="c" * 64)
     (state.root / "current-version").write_text("9.9.9\n", encoding="utf-8")
-    queued = []
+    queued: list[tuple[core.RequestSpec, core.TrustedRunner]] = []
 
-    def wait(request, *, output):
+    def wait(request: str, *, output: Any) -> SimpleNamespace:
         output.write(log.read_text(encoding="utf-8"))
         return SimpleNamespace(state="completed", exit_code=0, log_path=log)
 
     driver = SimpleNamespace(
         RequestSpec=core.RequestSpec, TrustedRunner=core.TrustedRunner,
-        enqueue=lambda spec, **kwargs: queued.append((spec, kwargs["runner"])) or SimpleNamespace(id="request"),
+        enqueue=lambda spec, **kwargs: _record_queued(queued, spec, kwargs["runner"]),
         drain=Mock(), wait=Mock(side_effect=wait),
     )
     args = SimpleNamespace(
@@ -239,8 +272,8 @@ def test_foreground_bootstrap_queues_only_its_fixed_installation_not_application
 
 
 def test_foreground_bootstrap_keeps_relative_source_at_admitted_anchor(
-    installation, monkeypatch,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager import source_config
 
     state = installation
@@ -283,8 +316,8 @@ print(json.dumps({{
 
 @pytest.mark.parametrize("stage_receipt", [True, False])
 def test_foreground_stage_cannot_coalesce_with_a_publishing_install(
-    installation, monkeypatch, stage_receipt,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, stage_receipt: bool,
+) -> None:
     state = installation
     monkeypatch.setattr(state.adapter, "_source_digest", lambda payload: "a" * 64)
     state.adapter.runtime.mark_complete(state.root, state.slot.name, payload_hash="b" * 64)
@@ -294,10 +327,10 @@ def test_foreground_stage_cannot_coalesce_with_a_publishing_install(
         else "copilot-extensions.manager-bootstrap",
         "version": 1, "root": str(state.root), "source": "a" * 64, "slot": str(state.slot),
     }) + "\n", encoding="utf-8")
-    queued = []
+    queued: list[tuple[core.RequestSpec, core.TrustedRunner]] = []
     driver = SimpleNamespace(
         RequestSpec=core.RequestSpec, TrustedRunner=core.TrustedRunner,
-        enqueue=lambda spec, **options: queued.append((spec, options["runner"])) or SimpleNamespace(id="stage"),
+        enqueue=lambda spec, **options: _record_queued(queued, spec, options["runner"], "stage"),
         drain=Mock(), wait=Mock(return_value=SimpleNamespace(state="completed", exit_code=0, log_path=log)),
     )
     args = SimpleNamespace(
@@ -327,8 +360,9 @@ def test_foreground_stage_cannot_coalesce_with_a_publishing_install(
 ])
 @pytest.mark.parametrize("held", [True, False])
 def test_bootstrap_retains_update_repair_authority_without_executing_inhibited_work(
-    installation, monkeypatch, command, repair, held,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    command: list[str], repair: bool, held: bool,
+) -> None:
     state = installation
     monkeypatch.setattr(state.adapter, "_source_digest", lambda payload: "a" * 64)
     state.adapter.runtime.mark_complete(state.root, state.slot.name, payload_hash="b" * 64)
@@ -342,9 +376,9 @@ def test_bootstrap_retains_update_repair_authority_without_executing_inhibited_w
         core.RequestSpec("automatic-fixture", ("update", "--auto"), cwd=str(caller)),
         runner=core.TrustedRunner((sys.executable, "-c", "raise SystemExit(99)"), str(state.root)),
     )
-    executed = []
+    executed: list[str] = []
 
-    def install(transaction):
+    def install(transaction: core.Transaction) -> int:
         if transaction.request.id == automatic.id:
             executed.append(automatic.id)
             return 0
@@ -396,8 +430,9 @@ def test_bootstrap_retains_update_repair_authority_without_executing_inhibited_w
     (["launch", "--auto"], False),
 ])
 def test_bootstrap_precheck_is_scoped_to_explicit_automatic_update(
-    installation, monkeypatch, command, inhibited,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    command: list[str], inhibited: bool,
+) -> None:
     hold = installation.root / "automatic-hold.json"
     hold.write_text('{"active":true}')
     monkeypatch.setenv("BOOTSTRAP_KILLSWITCH_STATE_FILE", str(hold))
@@ -409,7 +444,9 @@ def test_bootstrap_precheck_is_scoped_to_explicit_automatic_update(
 
 
 @pytest.mark.parametrize(("automatic", "held"), [(False, True), (True, True), (True, False)])
-def test_native_bootstrap_hold_precedes_installer(tmp_path, automatic, held):
+def test_native_bootstrap_hold_precedes_installer(
+    tmp_path: Path, automatic: bool, held: bool,
+) -> None:
     root = tmp_path / "manager"
     marker = tmp_path / "installer-ran"
     hold = tmp_path / "hold.json"
@@ -444,7 +481,9 @@ raise SystemExit(adapter.main(['--root', sys.argv[1], '--', 'update', *sys.argv[
         assert "automatic-update KillSwitch active; nothing ran" in result.stderr
 
 
-def test_native_bootstrap_hold_preserves_interrupted_fence(installation, monkeypatch):
+def test_native_bootstrap_hold_preserves_interrupted_fence(
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = installation
     hold = state.root / "hold.json"
     hold.write_text(json.dumps({"active": True}))
@@ -462,14 +501,17 @@ def test_native_bootstrap_hold_preserves_interrupted_fence(installation, monkeyp
     assert state.adapter.main(["--root", str(state.root), "--", "update", "--auto"]) == 3
 
     assert core.status() == (before,)
+    assert before.unresolved and before.recovery_authority is None and before.released_at is None
     with pytest.raises(core.InterruptedError, match="queue fenced"):
-        core.enqueue(core.RequestSpec("still-fenced", repair=True), runner=runner)
+        core.enqueue(core.RequestSpec("still-fenced"), runner=runner)
+    with pytest.raises(core.InterruptedError, match="queue fenced"):
+        core.enqueue(core.RequestSpec("still-fenced", ("--auto",)), runner=runner)
     assert json.loads(hold.read_text()) == {"active": True}
 
 
 def test_automatic_bootstrap_reads_addressed_root_not_caller_default(
-    installation, monkeypatch, tmp_path,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     state = installation
     other = tmp_path / "other-manager"
     other.mkdir()
@@ -485,8 +527,8 @@ def test_automatic_bootstrap_reads_addressed_root_not_caller_default(
 
 
 def test_automatic_bootstrap_legacy_reader_keeps_manager_veto_and_manual_bypass(
-    installation, monkeypatch,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = installation
     config = state.root / "config.toml"
     config.write_text("[maintenance]\nautomatic = false\n")
@@ -505,17 +547,19 @@ def test_automatic_bootstrap_legacy_reader_keeps_manager_veto_and_manual_bypass(
 @pytest.mark.skipif(os.name != "nt", reason="Windows removal execution ownership")
 @pytest.mark.parametrize("appears_after_observation", [False, True])
 def test_absent_removal_never_enters_driver_or_removal(
-    installation, monkeypatch, capsys, appears_after_observation,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], appears_after_observation: bool,
+) -> None:
+    from installer_dependency_config import native_retained_path
     import runtime_uninstall
 
     state = installation
     root = state.root.parent / "absent"
     original_lstat = Path.lstat
-    native_root = Path(runtime_uninstall.native_retained_path(root))
+    native_root = Path(native_retained_path(root))
     original_validate = runtime_uninstall._validated_target
 
-    def observe(path, *args, **kwargs):
+    def observe(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
         if path == native_root:
             if appears_after_observation:
                 root.mkdir()
@@ -523,7 +567,7 @@ def test_absent_removal_never_enters_driver_or_removal(
             raise FileNotFoundError(str(path))
         return original_lstat(path, *args, **kwargs)
 
-    def validate(path, *, apply):
+    def validate(path: Path, *, apply: bool) -> Any:
         result = original_validate(path, apply=apply)
         monkeypatch.setattr(Path, "lstat", observe)
         return result
@@ -554,16 +598,16 @@ def test_absent_removal_never_enters_driver_or_removal(
 @pytest.mark.skipif(os.name != "nt", reason="Windows removal execution ownership")
 @pytest.mark.parametrize("as_json", [False, True])
 def test_apply_removal_enters_the_driver_before_any_removal_custody(
-    installation, monkeypatch, as_json,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, as_json: bool,
+) -> None:
     import runtime_uninstall
 
     state = installation
     monkeypatch.setattr(state.adapter, "_source_digest", lambda payload: "a" * 64)
     monkeypatch.setattr(state.adapter, "_execution_driver", lambda payload: core)
-    calls = []
+    calls: list[bool] = []
 
-    def remove(root, *, apply, as_json):
+    def remove(root: Path, *, apply: bool, as_json: bool) -> int:
         assert root == state.root and apply
         from update_driver import participant_environment
 
@@ -577,12 +621,14 @@ def test_apply_removal_enters_the_driver_before_any_removal_custody(
         runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(state.root)),
     )
 
-    def execute(transaction):
+    def execute(transaction: core.Transaction) -> int:
         monkeypatch.setenv(ENVIRONMENT_KEY, transaction.participant_env()[ENVIRONMENT_KEY])
-        return state.adapter.main([
+        code = state.adapter.main([
             "--root", str(state.root), "--uninstall", "--apply",
             *(["--json"] if as_json else []),
         ])
+        assert type(code) is int
+        return code
 
     assert core.drain(executor=execute) == 0
     assert core.status(request.id).state == "completed"
@@ -592,8 +638,9 @@ def test_apply_removal_enters_the_driver_before_any_removal_custody(
 @pytest.mark.skipif(os.name != "nt", reason="Windows removal execution ownership")
 @pytest.mark.parametrize("appears_before_observation", [False, True])
 def test_unowned_apply_removal_queues_only_the_fixed_uninstall_command(
-    installation, monkeypatch, appears_before_observation,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    appears_before_observation: bool,
+) -> None:
     import runtime_uninstall
 
     state = installation
@@ -601,7 +648,7 @@ def test_unowned_apply_removal_queues_only_the_fixed_uninstall_command(
         state.root = state.root.parent / "appearing"
         original_validate = runtime_uninstall._validated_target
 
-        def validate(root, *, apply):
+        def validate(root: Path, *, apply: bool) -> Any:
             result = original_validate(root, apply=apply)
             root.mkdir()
             return result
@@ -610,10 +657,10 @@ def test_unowned_apply_removal_queues_only_the_fixed_uninstall_command(
     direct = Mock(side_effect=AssertionError("removal before installation execution ownership"))
     monkeypatch.setattr(runtime_uninstall, "uninstall", direct)
     monkeypatch.setattr(state.adapter, "_source_digest", lambda payload: "a" * 64)
-    queued = []
+    queued: list[tuple[core.RequestSpec, core.TrustedRunner]] = []
     driver = SimpleNamespace(
         RequestSpec=core.RequestSpec, TrustedRunner=core.TrustedRunner,
-        enqueue=lambda spec, **kwargs: queued.append((spec, kwargs["runner"])) or SimpleNamespace(id="request"),
+        enqueue=lambda spec, **kwargs: _record_queued(queued, spec, kwargs["runner"]),
         drain=Mock(), wait=Mock(return_value=SimpleNamespace(state="completed", exit_code=7)),
     )
     monkeypatch.setattr(state.adapter, "_execution_driver", lambda payload: driver)
@@ -635,7 +682,9 @@ def test_unowned_apply_removal_queues_only_the_fixed_uninstall_command(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows bootstrap admission")
-def test_internal_installer_requires_a_live_owner_before_construction(installation):
+def test_internal_installer_requires_a_live_owner_before_construction(
+    installation: SimpleNamespace,
+) -> None:
     state = installation
     with pytest.raises(RuntimeError, match="live driver custody"):
         state.adapter.main([
@@ -646,8 +695,8 @@ def test_internal_installer_requires_a_live_owner_before_construction(installati
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows owned execution")
 def test_real_bootstrap_participant_rejects_changed_source_before_installation(
-    installation, monkeypatch,
-):
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = installation
     driver = state.adapter._execution_driver(state.adapter.SCRIPTS.parent)
     monkeypatch.setattr(core, "default_root", lambda: Path.home() / ".copilot-extensions" / "update-driver")
@@ -670,9 +719,8 @@ def test_real_bootstrap_participant_rejects_changed_source_before_installation(
 
 @pytest.mark.parametrize("scoped", [False, True])
 def test_self_install_apply_joins_the_owner_without_another_request(
-    installation, monkeypatch, scoped,
-):
-    from contextlib import nullcontext
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, scoped: bool,
+) -> None:
     from worktree_manager import update_driver_cli
     from single_instance_lease.operation import OperationLock, OperationLockedError
 
@@ -681,17 +729,22 @@ def test_self_install_apply_joins_the_owner_without_another_request(
         core.RequestSpec("manager-self-install-fixture"),
         runner=core.TrustedRunner((sys.executable, "-c", "pass"), str(state.root)),
     )
-    calls = []
+    calls: list[str] = []
 
-    def operation():
+    def operation() -> int:
         with pytest.raises(OperationLockedError):
             OperationLock(state.execution_root / "execution.lock").acquire()
         calls.append("apply")
         return 17
 
-    def executor(transaction):
+    def executor(transaction: core.Transaction) -> int:
         monkeypatch.setenv(ENVIRONMENT_KEY, transaction.participant_env()[ENVIRONMENT_KEY])
-        with borrowed_custody(root=state.execution_root) if scoped else nullcontext():
+        if scoped:
+            custody = borrowed_custody(root=state.execution_root)
+            assert custody is not None
+            with custody:
+                assert update_driver_cli.self_install_request(operation) == 17
+        else:
             assert update_driver_cli.self_install_request(operation) == 17
         return 0
 
@@ -701,17 +754,19 @@ def test_self_install_apply_joins_the_owner_without_another_request(
     assert calls == ["apply"]
 
 
-def test_self_install_apply_uses_native_driver_not_ensure_worker(installation, monkeypatch):
+def test_self_install_apply_uses_native_driver_not_ensure_worker(
+    installation: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import update_driver
     from worktree_manager import update_driver_cli
 
     state = installation
     invocation = (sys.executable, "-m", "worktree_manager", "self-install", "--apply")
-    queued = []
+    queued: list[tuple[core.RequestSpec, core.TrustedRunner]] = []
     monkeypatch.setattr(update_driver, "runtime_command", lambda module, args: (invocation, {}))
     monkeypatch.setattr(
         update_driver, "enqueue",
-        lambda spec, **kwargs: queued.append((spec, kwargs["runner"])) or SimpleNamespace(id="request"),
+        lambda spec, **kwargs: _record_queued(queued, spec, kwargs["runner"]),
     )
     drain = Mock()
     monkeypatch.setattr(update_driver, "drain", drain)

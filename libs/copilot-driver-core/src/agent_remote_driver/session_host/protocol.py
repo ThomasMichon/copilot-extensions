@@ -14,8 +14,15 @@ rare event the version-mux strategy (Phase 4) exists for.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import struct
+from collections.abc import Awaitable, Callable
+from time import monotonic
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from .host import ChildProcess
 
 # Bump only on a breaking envelope change (not on an ACP change -- ACP rides the
 # data channel opaquely).
@@ -48,13 +55,21 @@ class MsgType(bytes, enum.Enum):
                        # lets the host reap a reapable child promptly instead of
                        # after the unexpected-disconnect grace window
     PING = b"?"        # first-message-only, read-only inspection on a separate connection
+    CHALLENGE = b"C"   # v2 first message: version, purpose, c1 (see host_auth)
+    PROVE = b"V"       # v2 third message: purpose, op args, mac_c
 
     # Host -> Frontend
     HELLO = b"H"       # payload: u64 max_seq + u64 child_pid + optional versioned
                        # execution-preference JSON (legacy clients ignore tail)
     FRAME = b"F"       # payload: u64 seq + raw ACP frame bytes (verbatim)
     LIVENESS = b"L"    # payload: u8 alive(1/0) + u32 exit_code
+    DRAIN_INCOMPLETE = b"I"  # empty if exit unconfirmed, otherwise dead LIVENESS payload
     PONG = b"!"        # bounded versioned snapshot + echoed inspection nonce
+    RESPONSE = b"R"    # v2 second message: c2, launch id, generation, mac_h
+    TERMINATED = b"X"  # v2 terminal ack: launch id, drain status, remaining, mac_t
+
+
+Message = tuple[MsgType | None, bytes]
 
 
 def pack_u64(n: int) -> bytes:
@@ -176,3 +191,229 @@ async def read_private_attach(reader: asyncio.StreamReader) -> bytes:
     if body[:1] != MsgType.ATTACH_PRIVATE.value:
         raise ProtocolError("invalid private attachment type")
     return body[1:]
+
+
+class MessageChannel(Protocol):
+    async def receive(self) -> Message | None: ...
+
+    async def send(self, mtype: MsgType, payload: bytes = b"") -> None: ...
+
+
+class AcpFrontProtocol(asyncio.StreamReaderProtocol):
+    def eof_received(self) -> bool:
+        super().eof_received()
+        # A detached controller must also release a backpressured child write.
+        return False
+
+
+class Front:
+    discard_writes_on_detach = False
+    def __init__(self, channel: MessageChannel, next_seq: int = 0) -> None:
+        self.channel = channel
+        self.next_seq = next_seq
+        self.send_lock = asyncio.Lock()
+        self.closed = False
+        self.replay_ready = False
+        self.terminal_claimed = False
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+
+class StreamFront(Front):
+    def __init__(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, next_seq: int = 0,
+    ) -> None:
+        super().__init__(self, next_seq)
+        self.reader = reader
+        self.writer = writer
+
+    async def receive(self) -> Message | None:
+        return await read_message(self.reader)
+
+    async def send(self, mtype: MsgType, payload: bytes = b"") -> None:
+        await write_message(self.writer, mtype, payload)
+
+    def close(self) -> None:
+        self.writer.close()
+
+
+class ReplayWindow:
+    """Backpressure rather than dropping any unacknowledged child output."""
+
+    def __init__(
+        self, max_frames: int = 4096, high_water_bytes: int = MAX_MESSAGE_BYTES,
+        drain_timeout: float = 2.0,
+    ) -> None:
+        self._max_frames = max_frames
+        self._high_water_bytes = high_water_bytes
+        self._frames = self._bytes = 0
+        self.available = asyncio.Event()
+        self.available.set()
+        self._drain_timeout = drain_timeout
+        self._drain_timer: asyncio.TimerHandle | None = None
+        self._finished = False
+        self.expired = False
+
+    def record(self, size: int) -> None:
+        self._frames += 1
+        self._bytes += size
+        if self._frames >= self._max_frames or self._bytes >= self._high_water_bytes:
+            self.available.clear()
+
+    def discard(self, size: int) -> None:
+        self._frames -= 1
+        self._bytes -= size
+        if self._frames < self._max_frames and self._bytes < self._high_water_bytes:
+            self.available.set()
+
+    async def wait_for_space(
+        self, child_alive: Callable[[], bool], output_at_eof: Callable[[], bool],
+    ) -> None:
+        while not self.available.is_set() and not output_at_eof():
+            # Process.wait() can itself be blocked by a paused child pipe.
+            if not child_alive():
+                self.begin_stop(asyncio.current_task())
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                await asyncio.wait_for(self.available.wait(), .05)
+
+    async def watch_child_exit(self, reader: asyncio.Task[None], child_alive: Callable[[], bool]) -> None:
+        # The asyncio Process can report exit before its wait() settles stdout.
+        while not reader.done() and child_alive():
+            await asyncio.wait((reader,), timeout=.2)
+        if not child_alive():
+            self.begin_stop(reader)
+
+    def begin_stop(self, reader: asyncio.Task[None] | None) -> None:
+        if not self._finished and self._drain_timer is None and reader is not None and not reader.done():
+            self._drain_timer = asyncio.get_running_loop().call_later(
+                self._drain_timeout, self._expire, reader,
+            )
+
+    def _expire(self, reader: asyncio.Task[None]) -> None:
+        self.expired = True
+        reader.cancel()
+
+    def finish(self) -> None:
+        self._finished = True
+        if self._drain_timer is not None:
+            self._drain_timer.cancel()
+
+    async def send_terminal(self, front: Front, send: Awaitable[None]) -> None:
+        # Output drain is decided before this independent transport write.
+        try:
+            await asyncio.wait_for(send, 1)
+        except (TimeoutError, asyncio.TimeoutError):
+            front.close()
+
+
+class ChildWritePump:
+    """Keep ACK and TERMINATE readable while the child input pipe is paused."""
+
+    def __init__(self, write: Callable[[bytes], Awaitable[None]]) -> None:
+        self._write = write
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
+        self._bytes = 0
+        self._task: asyncio.Task[None] | None = None
+
+    def _full(self, size: int) -> bool:
+        return self._queue.full() or self._bytes + size > MAX_MESSAGE_BYTES
+
+    async def submit(self, payload: bytes) -> None:
+        if self._full(len(payload)):
+            # Buffered receives can fill the queue without letting its writer run.
+            await asyncio.sleep(0)
+            if self._full(len(payload)):
+                raise ConnectionError("Session Host child input queue is full")
+        self._queue.put_nowait(payload)
+        self._bytes += len(payload)
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            payload = await self._queue.get()
+            await self._write(payload)
+            self._bytes -= len(payload)
+            self._queue.task_done()
+
+    async def settle_detach(self, front: Front, ack: Callable[[int], None]) -> MsgType | None:
+        """Return DETACH only after prior writes drain; admit ACK and stop meanwhile."""
+        drained = asyncio.create_task(self._queue.join())
+        incoming: asyncio.Task[Message | None] | None = None
+        deadline = monotonic() + 2.0
+        try:
+            while not drained.done():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return None
+                incoming = asyncio.create_task(front.channel.receive())
+                done, _ = await asyncio.wait(
+                    (drained, incoming), timeout=remaining, return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done or monotonic() >= deadline:
+                    return None
+                if incoming not in done:
+                    break
+                message = incoming.result()
+                if message is None:
+                    await asyncio.wait((drained,), timeout=max(0.0, deadline - monotonic()))
+                    break
+                kind, payload = message
+                if kind == MsgType.TERMINATE:
+                    return kind
+                if kind == MsgType.ACK:
+                    ack(unpack_u64(payload))
+            return MsgType.DETACH if drained.done() and monotonic() < deadline else None
+        finally:
+            tasks = (drained, incoming) if incoming is not None else (drained,)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
+async def settle_child_after_expired_drain(child: ChildProcess) -> int | None:
+    get_pipe = getattr(getattr(child, "_transport", None), "get_pipe_transport", None)
+    if callable(get_pipe):
+        for descriptor in (0, 1, 2):
+            with contextlib.suppress(OSError, AttributeError):
+                pipe = get_pipe(descriptor)
+                if pipe is not None:
+                    pipe.close()
+    if child.returncode is not None:
+        return child.returncode
+    with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+        return await asyncio.wait_for(child.wait(), 1)
+    return None
+
+
+async def finish_expired_read(
+    child: ChildProcess, record_exit: Callable[[int], None], current_front: Callable[[], Front | None],
+) -> None:
+    code = await settle_child_after_expired_drain(child)
+    if code is not None:
+        record_exit(code)
+    if (front := current_front()) is not None:
+        await report_expired_drain(front, code)
+    if code is None:
+        raise RuntimeError("Session Host child exit unconfirmed")
+
+
+async def report_expired_drain(front: Front, code: int | None) -> None:
+    """Before replay finishes, only the attaching front can send the terminal."""
+    if not front.replay_ready or front.terminal_claimed or front.closed:
+        return
+    front.terminal_claimed = True
+    payload = b"" if code is None else pack_liveness(False, code)
+    try:
+        async with front.send_lock:
+            if not front.closed:
+                with contextlib.suppress(OSError, TimeoutError, asyncio.TimeoutError):
+                    await asyncio.wait_for(front.channel.send(MsgType.DRAIN_INCOMPLETE, payload), 1)
+    finally:
+        front.close()

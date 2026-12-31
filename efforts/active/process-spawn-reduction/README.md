@@ -324,7 +324,36 @@ Replace the oversized packaged-renderer dependency rather than retaining it
 merely for code reuse. Do not add cross-file transaction machinery for this
 single-final-batch contract.
 
+**Vision-alignment steering (2026-12-04, `#15438`):** Align remaining
+Phases 1–5 with
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`consolidated-session-hooks-and-batched-discovery`,
+`proportionate-cooperation-safeguards`, `self-auditing-drop-in-composition`):
+
+1. **Baseline reflects consolidated `sessionStart` (32 -> 1):** `#15387`,
+   `#15405`, `#15412`, `#15420`, and `#15423` retired per-plugin
+   `bootstrap-check`, `register-*`, and `write-session-guidance` hooks and
+   moved `agent-bridge`/`agent-dispatch` plugin discovery to TTL+mtime-cached
+   on-demand reads. Phase 1/2/3 baselines should build from this consolidated
+   floor and eliminate remaining multi-hop shell wrapper chains
+   (`cmd -> conhost -> pwsh -> python`) and N-per-item CLI spawns via batched
+   cached map reads or warm local IPC.
+2. **Lock discipline and backoff in Phase 3 daemon churn:** snapshot under
+   short shared-data locks, compute lock-free, commit atomically, and put
+   persistently failing Git/discovery/classification probes into bounded backoff
+   rather than retrying every cycle.
+3. **Respect the 1.5 s `sessionEnd` shutdown ceiling** (`<= 1.0 s` binstub
+   runtime) on hook teardown fast paths.
+
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Proposal to build Phase 1–5 spawn budgets from the post-consolidation
+  32 -> 1 `sessionStart` baseline (`#15387`–`#15423`) and enforce `#15438`'s
+  batched/cached discovery, failure backoff, short shared-data lock critical
+  sections, and 1.5 s `sessionEnd` shutdown ceiling. Preserved all existing
+  Plan, Validation Plan, and `#5518` intake rows unchanged.
 
 ### 2026-10-30 - Proposed finite headless-baseline intake
 

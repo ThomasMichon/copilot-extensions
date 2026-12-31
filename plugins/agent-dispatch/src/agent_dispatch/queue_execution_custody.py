@@ -30,6 +30,10 @@ class PoolLaneUnavailable(ExecutionSendUnresolved):
     """
 
 
+class ExclusiveKeyUnavailable(ExecutionSendUnresolved):
+    """A cold body cannot restart until its released exclusive key is free."""
+
+
 @dataclass(frozen=True)
 class ExecutionSendIdentity:
     scope: ExecutionScope
@@ -278,7 +282,7 @@ class QueueExecutionCustodyMixin:
                     raise ci_launch_observation.ObservationConflict(
                         "reservation already has an unqualified CI launch observation"
                     )
-            require_execution_admission(conn, reservation["task_id"])
+            require_execution_admission(conn, reservation["task_id"], closeout_start=True)
             require_execution_wake_reconciliation(
                 conn, reservation["task_id"], exclusive_key=reservation["exclusive_key"],
                 creation_prefix=(

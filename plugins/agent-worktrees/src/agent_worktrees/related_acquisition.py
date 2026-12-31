@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from plugin_activation import ActivationReport
 
-    from .related import RelatedConfig
+    from .config import Config
+    from .config_acquisition import StrictOptions
+    from .related import RelatedConfig, RelatedEntry
 
 from dropin_registry import EntryStatus, ScanAuthority
 
@@ -24,14 +27,23 @@ from .acquisition_report import (
 from .source_probes import probe_source
 
 
-def parse_file(path: Path, observations: list[SourceObservation] | None = None, *, selected=False):
+def parse_file(
+    path: Path, observations: list[SourceObservation] | None = None, *, selected: bool = False,
+    strict: bool = False,
+) -> RelatedConfig:
     from . import related as r
     from .config_acquisition import current_observations
 
     diagnostics = observations if observations is not None else current_observations()
 
     try:
-        data = r.yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        if strict:
+            from .repos_configuration_sources import parse_mapping
+
+            data = parse_mapping(text)
+        else:
+            data = getattr(r, "yaml").safe_load(text)
     except FileNotFoundError:
         if selected:
             failed(diagnostics, str(path), "related-file", "source-disappeared", "selected file disappeared before reading")
@@ -54,6 +66,9 @@ def parse_file(path: Path, observations: list[SourceObservation] | None = None, 
     raw_related = data.get("related", {})
     if isinstance(raw_related, dict):
         for name, entry in raw_related.items():
+            if strict and not isinstance(name, str):
+                failed(diagnostics, str(path), "related-file", "invalid-entry", "related name must be text")
+                continue
             # A bare ``name:`` (null value) is a valid minimal link.
             if entry is None:
                 entry = {}
@@ -61,9 +76,20 @@ def parse_file(path: Path, observations: list[SourceObservation] | None = None, 
                 failed(diagnostics, str(path), "related-file", "invalid-entry",
                        "related entry must be a mapping or null")
                 continue
-            if entry.get("pr") is not None and not isinstance(entry["pr"], dict):
+            if strict and entry.get("pr") is not None:
+                from .pr_related_binding import validated_pr_block
+
+                try:
+                    validated_pr_block(entry)
+                except ValueError as exc:
+                    failed(diagnostics, str(path), "related-file", "invalid-entry", str(exc))
+                    continue
+            elif entry.get("pr") is not None and not isinstance(entry["pr"], dict):
                 failed(diagnostics, str(path), "related-file", "invalid-entry",
                        "pr must be a mapping or null")
+            if entry.get("plugins") is not None and not isinstance(entry["plugins"], list):
+                failed(diagnostics, str(path), "related-file", "invalid-entry",
+                       "plugins must be a list or null")
             try:
                 related[str(name)] = r.RelatedEntry(
                     name=str(name),
@@ -77,6 +103,7 @@ def parse_file(path: Path, observations: list[SourceObservation] | None = None, 
                     audience=r.normalize_audience(entry.get("audience")),
                     ai_attribution=r._parse_ai_attribution(entry.get("ai_attribution")),
                     plugins=r._parse_plugins(entry.get("plugins")),
+                    plugins_declared="plugins" in entry,
                     pr=r._parse_related_pr(entry.get("pr")),
                     pr_declared="pr" in entry,
                     doc_root=str(path.parent),
@@ -92,20 +119,22 @@ def parse_file(path: Path, observations: list[SourceObservation] | None = None, 
     return r.RelatedConfig(primary=primary, related=related)
 
 
-def base_path(anchor: Path, observations: list[SourceObservation] | None = None):
+def base_path(anchor: Path, observations: list[SourceObservation] | None = None) -> Path | None:
     from . import related as r
+    from .config_acquisition import current_observations
 
+    diagnostics = observations if observations is not None else current_observations()
     for candidate in (anchor / r.CANONICAL_RELATED_DIR / r.RELATED_FILENAME, r.legacy_related_path(anchor)):
-        if observations is None:
+        if diagnostics is None:
             present = candidate.exists()
         else:
-            present = probe_source(candidate, "exists", observations, "related-candidate")
+            present = probe_source(candidate, "exists", diagnostics, "related-candidate")
         if present:
             return candidate
     return None
 
 
-def overlay_path(anchor: Path, observations: list[SourceObservation] | None = None):
+def overlay_path(anchor: Path, observations: list[SourceObservation] | None = None) -> Path | None:
     from . import related as r
 
     from .config_acquisition import current_observations
@@ -130,24 +159,38 @@ def overlay_path(anchor: Path, observations: list[SourceObservation] | None = No
         return None
     observe(observations, source, "installation-context", ScanAuthority.COMPLETE, owner=marketplace_id)
     candidate = anchor / r.MARKETPLACE_OVERLAYS_DIR / marketplace_id / r.RELATED_FILENAME
-    present = candidate.exists() if observations is None else probe_source(candidate, "exists", observations, "related-candidate")
+    present = candidate.exists() if diagnostics is None else probe_source(candidate, "exists", diagnostics, "related-candidate")
     if present:
         return candidate
     return None
 
 
-def _overlay_entry(previous, entry):
-    if previous is not None and not entry.pr_declared and not entry.pr:
-        return replace(entry, pr=dict(previous.pr), pr_declared=previous.pr_declared)
-    return entry
+def _overlay_entry(previous: RelatedEntry | None, entry: RelatedEntry) -> RelatedEntry:
+    if previous is None:
+        return entry
+    updates: dict[str, Any] = {}
+    if not entry.pr_declared and not entry.pr:
+        updates["pr"] = dict(previous.pr)
+        updates["pr_declared"] = previous.pr_declared
+    if not entry.plugins_declared and not entry.plugins:
+        updates["plugins"] = [dict(item) for item in previous.plugins]
+        updates["plugins_declared"] = previous.plugins_declared
+    return replace(entry, **updates) if updates else entry
 
 
-def read(anchor, observations: list[SourceObservation] | None = None):
+def read(
+    anchor: str | Path, observations: list[SourceObservation] | None = None, *, strict: bool = False,
+) -> RelatedConfig:
     from . import related as r
+    from .config_acquisition import current_observations
 
     root = Path(anchor)
+    options: StrictOptions = {"strict": True} if strict else {}
+    if strict and observations is None:
+        observations = current_observations()
+    selected_plugin = strict and isinstance(anchor, r._PluginContributionAnchor)
     if isinstance(anchor, r._ConfigContributionAnchor) and anchor.directory_form:
-        return parse_file(root / r.RELATED_FILENAME, observations, selected=True)
+        return parse_file(root / r.RELATED_FILENAME, observations, selected=True, **options)
     try:
         plugin_anchor = r._looks_like_plugin_anchor(root) if observations is None else has_plugin_manifest(root, observations)
     except OSError as exc:
@@ -156,7 +199,7 @@ def read(anchor, observations: list[SourceObservation] | None = None):
         failed(observations, str(root), "related-anchor", "unreadable-source", type(exc).__name__)
         return r.RelatedConfig()
     if plugin_anchor:
-        return parse_file(r.legacy_related_path(root), observations)
+        return parse_file(r.legacy_related_path(root), observations, selected=selected_plugin, **options)
     merged = r.RelatedConfig()
     layers = []
     for select in (base_path, overlay_path):
@@ -169,8 +212,11 @@ def read(anchor, observations: list[SourceObservation] | None = None):
             continue
         if path is not None:
             layers.append(path)
+    if selected_plugin and not layers:
+        failed(observations, str(root), "related-file", "source-disappeared",
+               "selected plugin contribution disappeared before reading")
     for path in layers:
-        loaded = parse_file(path, observations, selected=True)
+        loaded = parse_file(path, observations, selected=True, **options)
         if loaded.primary:
             merged.primary = loaded.primary
         for name, entry in loaded.related.items():
@@ -180,12 +226,12 @@ def read(anchor, observations: list[SourceObservation] | None = None):
 
 def read_related_report(anchor: str | Path) -> AcquisitionReport[RelatedConfig]:
     """Report acquisition of one anchor's related layers, not discovery closure."""
-    observations = []
+    observations: list[SourceObservation] = []
     value = read(anchor, observations)
     return AcquisitionReport("related-layers", value, tuple(observations))
 
 
-def filesystem_anchors(base: Path, observations: list[SourceObservation] | None = None):
+def filesystem_anchors(base: Path, observations: list[SourceObservation] | None = None) -> list[str]:
     from . import related as r
 
     try:
@@ -218,25 +264,38 @@ def filesystem_anchors(base: Path, observations: list[SourceObservation] | None 
             for path in sorted(found, key=os.path.normcase)]
 
 
-def installed(root=None, *, home=None, report=None, observations=None):
+def installed(
+    root: Path | None = None,
+    *,
+    home: str | Path | None = None,
+    report: ActivationReport | None = None,
+    observations: list[SourceObservation] | None = None,
+    project_root: Path | None = None,
+) -> list[str]:
     from . import related as r
+    from .config_acquisition import current_observations
 
+    observations = observations if observations is not None else current_observations()
     override = os.environ.get(r.INSTALLED_PLUGINS_ENV)
     if root is not None or override:
         return filesystem_anchors(root or r.installed_plugins_root(), observations)
-    from .config_acquisition import current_observations
-
-    diagnostics = observations if observations is not None else current_observations()
     try:
-        report = report or r.resolve_active_plugins(home=home)
+        if report is None:
+            override = os.environ.get("COPILOT_HOME", "").strip()
+            copilot = (
+                Path(override)
+                if override and os.path.isabs(override)
+                else (Path(home) if home is not None else Path.home()) / ".copilot"
+            )
+            # A project root applies that checkout's own enable/disable overrides
+            # instead of the global-plus-registered-projects union.
+            scope: dict[str, Any] = (
+                {"include_projects": False, "project_root": project_root} if project_root is not None else {}
+            )
+            report = r.resolve_active_plugins(home=home, copilot_home=copilot, **scope)
     except (OSError, ValueError) as exc:
-        failed(diagnostics, "plugin-activation", "plugin-activation", "activation-unavailable", type(exc).__name__)
+        failed(observations, "plugin-activation", "plugin-activation", "activation-unavailable", type(exc).__name__)
         return []
-    if observations is None and (report.authority is ScanAuthority.INDETERMINATE or any(
-        decision.status is EntryStatus.INDETERMINATE for decision in report.decisions.values()
-    )):
-        failed(diagnostics, "plugin-activation", "plugin-activation", "activation-indeterminate",
-               "plugin activation could not be resolved")
     observe(observations, "plugin-activation", "plugin-activation", report.authority, findings=owner_findings(report.findings))
     if observations is not None:
         if report.plugin_names is not None:
@@ -271,17 +330,23 @@ def installed_plugin_related_anchors_report(
     root: Path | None = None, *, home: str | Path | None = None, report: ActivationReport | None = None,
 ) -> AcquisitionReport[list[str]]:
     """Retain activation decisions alongside the unchanged available anchor list."""
-    observations = []
+    observations: list[SourceObservation] = []
     value = installed(root, home=home, report=report, observations=observations)
     return AcquisitionReport("installed-plugin-related-anchors", value, tuple(observations))
 
 
-def grafted(anchors, observations=None):
+def grafted(
+    anchors: Sequence[str | Path], observations: list[SourceObservation] | None = None,
+    *, strict: bool = False,
+) -> RelatedConfig:
     from . import related as r
 
     merged = r.RelatedConfig()
     for anchor in anchors:
-        rc = r.read_related(anchor) if observations is None else read(anchor, observations)
+        if strict:
+            rc = read(anchor, observations, strict=True)
+        else:
+            rc = r.read_related(anchor) if observations is None else read(anchor, observations)
         direct = isinstance(anchor, r._ConfigContributionAnchor) and anchor.directory_form
         plugin_anchor = False if direct else (
             r._is_installed_plugin_anchor(anchor)
@@ -307,7 +372,9 @@ def grafted(anchors, observations=None):
     return merged
 
 
-def _synthesize_bound_state(anchors, merged, observations):
+def _synthesize_bound_state(
+    anchors: Sequence[str | Path], merged: RelatedConfig, observations: list[SourceObservation] | None,
+) -> None:
     from configuration_layers import ConfigurationError
 
     from . import related as r
@@ -357,15 +424,19 @@ def _synthesize_bound_state(anchors, merged, observations):
 
 def read_related_grafted_report(anchors: list[str | Path]) -> AcquisitionReport[RelatedConfig]:
     """Acquire ordered graft layers once, retaining uncertainty and positive entries."""
-    observations = []
+    observations: list[SourceObservation] = []
     value = grafted(anchors, observations)
     return AcquisitionReport("related-graft", value, tuple(observations))
 
 
 def source_anchors(
-    base_anchor, *, installed_anchors=None, observations=None,
-    configuration=None, activation_report=None,
-):
+    base_anchor: str,
+    *,
+    installed_anchors: list[str] | None = None,
+    observations: list[SourceObservation] | None = None,
+    configuration: Config | None = None,
+    activation_report: ActivationReport | None = None,
+) -> list[str]:
     from configuration_layers import ConfigurationError
 
     from . import config_sources
@@ -373,11 +444,11 @@ def source_anchors(
     from . import related_cli as cli
 
     try:
-        config = configuration if configuration is not None else cli.cfg.load_config(
+        config = configuration if configuration is not None else getattr(cli, "cfg").load_config(
             include_control_plane_related_pr=False, include_knowledge_preferences=False,
         )
         if observations is None:
-            srcs = cli.state_root_mod.config_source_anchors(config, base_anchor=base_anchor)
+            srcs = getattr(cli, "state_root_mod").config_source_anchors(config, base_anchor=base_anchor)
         else:
             source_report = config_sources.config_source_anchors_report(
                 config, base_anchor=base_anchor,
@@ -446,10 +517,10 @@ def source_anchors(
 
 def _related_config_source_anchors_report(
     base_anchor: str, *, installed_anchors: list[str] | None = None,
-    configuration=None, activation_report=None,
+    configuration: Config | None = None, activation_report: ActivationReport | None = None,
 ) -> AcquisitionReport[list[str]]:
     """Report source selection only; no registry checkout paths are resolved here."""
-    observations = []
+    observations: list[SourceObservation] = []
     value = source_anchors(
         base_anchor, installed_anchors=installed_anchors, observations=observations,
         configuration=configuration, activation_report=activation_report,
@@ -457,7 +528,9 @@ def _related_config_source_anchors_report(
     return AcquisitionReport("related-source-anchors", value, tuple(observations))
 
 
-def has_plugin_manifest(plugin_dir: Path, observations=None) -> bool:
+def has_plugin_manifest(
+    plugin_dir: Path, observations: list[SourceObservation] | None = None,
+) -> bool:
     for manifest in (plugin_dir / "plugin.json", plugin_dir / ".claude-plugin" / "plugin.json"):
         present = manifest.is_file() if observations is None else probe_source(manifest, "file", observations, "plugin-manifest")
         if present:
@@ -465,7 +538,9 @@ def has_plugin_manifest(plugin_dir: Path, observations=None) -> bool:
     return False
 
 
-def plugin_manifest_name(plugin_root: Path, observations=None) -> str:
+def plugin_manifest_name(
+    plugin_root: Path, observations: list[SourceObservation] | None = None,
+) -> str:
     from . import related as r
 
     for manifest in (plugin_root / "plugin.json", plugin_root / ".claude-plugin" / "plugin.json"):
@@ -487,7 +562,9 @@ def plugin_manifest_name(plugin_root: Path, observations=None) -> str:
     return ""
 
 
-def is_installed_plugin_anchor(anchor, observations=None) -> bool:
+def is_installed_plugin_anchor(
+    anchor: str | Path, observations: list[SourceObservation] | None = None,
+) -> bool:
     from . import related as r
 
     if isinstance(anchor, r._PluginContributionAnchor):
@@ -502,7 +579,7 @@ def is_installed_plugin_anchor(anchor, observations=None) -> bool:
         return False
 
 
-def anchor_key(anchor, observations=None) -> str:
+def anchor_key(anchor: str | Path, observations: list[SourceObservation] | None = None) -> str:
     try:
         resolved = Path(anchor).expanduser().resolve()
     except (OSError, RuntimeError) as exc:

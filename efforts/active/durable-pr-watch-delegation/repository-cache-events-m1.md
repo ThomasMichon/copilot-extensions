@@ -270,7 +270,7 @@ actual artifact/lifecycle and credential custodians; a portable foreground
 interface does not select them.
 
 The source vertical's operating flow is documented in
-[TESTING.md](../../../TESTING.md#optional-pr-service-lifecycle).
+[the testing guide](../../../docs/testing/optional-pr-service-lifecycle.md).
 Whole Fleet strict typing remains separately tracked by #9807; the focused
 standalone strict result is not a whole-project claim. Stage 5 has separately
 owned [GitHub](journal/2026/11.18%20GitHub%20shadow%20qualification.md) and

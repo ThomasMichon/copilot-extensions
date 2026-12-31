@@ -43,17 +43,22 @@ import time
 import urllib.request
 from collections.abc import Callable
 from functools import partial
+from typing import Literal
 
 from process_telemetry.buffer import BufferedSink
 
 log = logging.getLogger("agent-bridge")
+ProbeOutcome = Literal["ok", "timeout", "failed"]
+ProbeResult = bool | ProbeOutcome
 
 # Generous defaults chosen to avoid false positives: a transient blocking call on
 # the event loop (a heavy GC sweep, a slow DB write) must not trip the watchdog.
 _DEFAULT_INTERVAL = 15.0
 _DEFAULT_STARTUP_GRACE = 120.0
 _DEFAULT_SERVING_GRACE = 60.0
-_DEFAULT_SHUTDOWN_GRACE = 120.0
+# Covers a cold CodeSpace teardown (~50s stop + 90s claim release) so daemon
+# shutdown does not hard-exit before claim settlement completes.
+_DEFAULT_SHUTDOWN_GRACE = 180.0
 _WINDOWS_INTERVAL = 5.0
 _WINDOWS_SERVING_GRACE = 15.0
 # Ceiling for the doubling wait between replacement attempts after ``on_dead``
@@ -68,12 +73,12 @@ _diagnostic_owner_lock = threading.Lock()
 
 
 def _write_event(record: dict[str, object]) -> None:
+    from agent_procutil.log_rotation import append_and_rotate_log
+
     from .install_paths import effective_config_dir
 
-    with (effective_config_dir() / "agent-bridge-watchdog.log").open(
-        "a", encoding="utf-8",
-    ) as stream:
-        stream.write(json.dumps(record) + "\n")
+    log_path = effective_config_dir() / "agent-bridge-watchdog.log"
+    append_and_rotate_log(log_path, (json.dumps(record) + "\n").encode("utf-8"))
 
 
 def _start_event_writer() -> BufferedSink | None:
@@ -126,12 +131,13 @@ class ServingWatchdog:
         is_started: Callable[[], bool],
         is_shutting_down: Callable[[], bool],
         is_stopped: Callable[[], bool],
-        probe_serving: Callable[[], bool],
+        probe_serving: Callable[[], ProbeResult],
         on_dead: Callable[[str], bool | None],
         on_shutdown_stuck: Callable[[str], object] | None = None,
         interval: float = _DEFAULT_INTERVAL,
         startup_grace: float = _DEFAULT_STARTUP_GRACE,
         serving_grace: float = _DEFAULT_SERVING_GRACE,
+        timeout_serving_grace: float | None = None,
         shutdown_grace: float = _DEFAULT_SHUTDOWN_GRACE,
         max_declined: int = _MAX_DECLINED_HANDOFFS,
         sleep: Callable[[float], None] = time.sleep,
@@ -146,6 +152,11 @@ class ServingWatchdog:
         self._interval = interval
         self._startup_grace = startup_grace
         self._serving_grace = serving_grace
+        self._timeout_serving_grace = (
+            max(serving_grace, _DEFAULT_SERVING_GRACE)
+            if timeout_serving_grace is None
+            else max(serving_grace, timeout_serving_grace)
+        )
         self._shutdown_grace = shutdown_grace
         self._max_declined = max(1, max_declined)
         self._sleep = sleep
@@ -214,28 +225,42 @@ class ServingWatchdog:
         """After startup, exit if the serving probe fails past the grace window.
 
         A single failed probe is tolerated (transient loop stall); only a
-        *sustained* failure -- ``serving_grace`` seconds with no successful probe
-        and no graceful-shutdown request -- is treated as a wedge. ``declined``
-        carries startup declines; only a healthy probe resets it.
+        *sustained* failure -- ``serving_grace`` seconds for hard listener loss
+        or ``timeout_serving_grace`` seconds for pure probe timeouts on a live
+        listener -- is treated as a wedge. ``declined`` carries startup
+        declines; only a healthy probe resets it.
         """
         failing_since: float | None = None
         window_start = 0.0
         grace = self._serving_grace
+        all_timeouts = True
         while True:
             self._sleep(self._interval)
             if self._is_shutting_down():
                 self._await_shutdown()
                 return
-            if self._probe_serving():
+            result = self._probe_serving()
+            outcome: ProbeOutcome = (
+                "ok" if result is True else "failed" if result is False else result
+            )
+            if outcome == "ok":
                 failing_since = None
                 grace = self._serving_grace
                 declined = 0
+                all_timeouts = True
                 continue
+            if outcome != "timeout":
+                all_timeouts = False
             now = self._monotonic()
             if failing_since is None:
                 failing_since = window_start = now
                 continue
-            if now - window_start >= grace:
+            effective_grace = (
+                max(grace, self._timeout_serving_grace)
+                if all_timeouts and declined == 0
+                else grace
+            )
+            if now - window_start >= effective_grace:
                 if self._is_shutting_down():
                     self._await_shutdown()
                     return
@@ -247,7 +272,8 @@ class ServingWatchdog:
                     return
                 declined += 1
                 window_start = self._monotonic()
-                grace = self._next_grace(grace, self._serving_grace)
+                floor = self._timeout_serving_grace if all_timeouts else self._serving_grace
+                grace = self._next_grace(effective_grace, floor)
 
     def _await_shutdown(self) -> None:
         """Force-exit only when a requested graceful shutdown never finishes."""
@@ -278,19 +304,51 @@ def _probe_host(bind: str) -> str:
     return bind
 
 
-def _make_health_probe(bind: str, port: int, *, timeout: float = 2.0) -> Callable[[], bool]:
-    """A serving probe that GETs the unauthenticated ``/health`` endpoint."""
-    url = f"http://{_probe_host(bind)}:{port}/health"
+def _is_probe_timeout(error: BaseException) -> bool:
+    """True only when TCP connected to a live listener and the HTTP read timed out.
 
-    def _probe() -> bool:
+    ``urllib.request.urlopen`` raises ``TimeoutError`` directly when the loopback
+    socket accepted the connection but the HTTP response timed out, whereas a
+    dead/unlistening Windows loopback socket raises ``URLError`` (either
+    ``ConnectionRefusedError`` or a connect-phase timeout before Windows finishes
+    SYN retries). Keeping ``URLError`` classified as ``"failed"`` preserves fast
+    Windows listener-loss detection.
+    """
+    return isinstance(error, TimeoutError)
+
+
+def _make_classified_health_probe(
+    bind: str, port: int, *, timeout: float = 2.0,
+) -> Callable[[], ProbeOutcome]:
+    """GET ``/health?probe=liveness`` and distinguish timeouts from hard failures.
+
+    The request still crosses the listener, accept loop, middleware and event
+    loop, so it detects every wedge shape above. Distinguishing ``"timeout"``
+    (live listener, temporarily unresponsive loop) from ``"failed"`` (listener
+    lost / connection refused / non-200) lets Windows keep fast 15s Proactor
+    listener-loss recovery without falsely reaping a live daemon under brief
+    host load.
+    """
+    url = f"http://{_probe_host(bind)}:{port}/health?probe=liveness"
+
+    def _probe() -> ProbeOutcome:
         try:
             with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 -- fixed loopback http
-                return bool(resp.status == 200)
+                if resp.status == 200:
+                    return "ok"
+                _record_event("probe-failed", f"HTTPStatus:{resp.status}")
+                return "failed"
         except Exception as error:
             _record_event("probe-failed", type(error).__name__)
-            return False
+            return "timeout" if _is_probe_timeout(error) else "failed"
 
     return _probe
+
+
+def _make_health_probe(bind: str, port: int, *, timeout: float = 2.0) -> Callable[[], bool]:
+    """Boolean compatibility wrapper around :func:`_make_classified_health_probe`."""
+    classified = _make_classified_health_probe(bind, port, timeout=timeout)
+    return lambda: classified() == "ok"
 
 
 def _force_exit(reason: str) -> None:
@@ -310,6 +368,7 @@ def arm_serving_watchdog(
     interval: float = _DEFAULT_INTERVAL,
     startup_grace: float = _DEFAULT_STARTUP_GRACE,
     serving_grace: float = _DEFAULT_SERVING_GRACE,
+    timeout_serving_grace: float | None = None,
     on_dead: Callable[[str], bool | None] | None = None,
 ) -> threading.Thread | None:
     """Start the serving watchdog on a daemon thread; return it (or None).
@@ -327,12 +386,13 @@ def arm_serving_watchdog(
         is_started=lambda: bool(getattr(server, "started", False)),
         is_shutting_down=lambda: bool(getattr(server, "should_exit", False)),
         is_stopped=is_stopped,
-        probe_serving=_make_health_probe(bind, port),
+        probe_serving=_make_classified_health_probe(bind, port),
         on_dead=_force_exit if on_dead is None else on_dead,
         on_shutdown_stuck=_force_exit,
         interval=interval,
         startup_grace=startup_grace,
         serving_grace=serving_grace,
+        timeout_serving_grace=timeout_serving_grace,
     )
     thread = threading.Thread(
         target=partial(_run_watchdog, watchdog, writer),

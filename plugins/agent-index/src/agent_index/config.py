@@ -9,8 +9,12 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from . import _knowledge_overlay
+
+if TYPE_CHECKING:
+    from .rendezvous import Endpoint
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 0
@@ -148,7 +152,7 @@ def config_path() -> Path:
     return install_dir() / "config.yaml"
 
 
-def _load_yaml(path: Path) -> dict:
+def _load_yaml(path: Path) -> dict[str, Any]:
     """Load a YAML mapping from *path*, tolerating a missing/broken file ({})."""
     try:
         text = path.read_text(encoding="utf-8")
@@ -163,7 +167,7 @@ def _load_yaml(path: Path) -> dict:
         return {}
 
 
-def _load_inline_config() -> dict | None:
+def _load_inline_config() -> dict[str, Any] | None:
     encoded = os.environ.get(CONFIG_DATA_ENV)
     if not encoded:
         return None
@@ -176,7 +180,7 @@ def _load_inline_config() -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def _deep_merge_dicts(base: dict, override: dict) -> dict:
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
     for key, value in override.items():
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
@@ -186,7 +190,7 @@ def _deep_merge_dicts(base: dict, override: dict) -> dict:
     return merged
 
 
-def _merge_sources_by_precedence(high: list, low: list) -> list:
+def _merge_sources_by_precedence(high: list[Any], low: list[Any]) -> list[Any]:
     """Merge ``corpus.sources`` as the one deliberate list-merge exception.
 
     The surrounding config follows the same precedence model documented for the
@@ -215,7 +219,7 @@ def _merge_sources_by_precedence(high: list, low: list) -> list:
     return merged
 
 
-def _merge_repo_config_dicts(base: dict, override: dict) -> dict:
+def _merge_repo_config_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """Merge one lower-precedence layer with one higher-precedence layer."""
     merged = _deep_merge_dicts(base, override)
     if "indexers" in override and "indexer" not in override:
@@ -240,7 +244,7 @@ def _merge_repo_config_dicts(base: dict, override: dict) -> dict:
     return merged
 
 
-def _load_installation_context() -> dict | None:
+def _load_installation_context() -> dict[str, Any] | None:
     raw = os.environ.get(INSTALLATION_CONTEXT_ENV, "").strip()
     if not raw:
         return None
@@ -346,11 +350,11 @@ def _repo_root_for_effective_config_path(path: Path) -> Path | None:
     return None
 
 
-def _load_effective_config_path(path: Path) -> dict:
+def _load_effective_config_path(path: Path) -> dict[str, Any]:
     repo_root = _repo_root_for_effective_config_path(path)
     if repo_root is None:
         return _load_yaml(path)
-    merged: dict = {}
+    merged: dict[str, Any] = {}
     for layer in _repo_config_layers(repo_root):
         loaded = _load_yaml(layer)
         if isinstance(loaded, dict):
@@ -358,7 +362,7 @@ def _load_effective_config_path(path: Path) -> dict:
     return merged
 
 
-def _load_effective_repo_config(root: Path | None) -> dict:
+def _load_effective_repo_config(root: Path | None) -> dict[str, Any]:
     if CONFIG_DATA_ENV in os.environ:
         return _load_inline_config() or {}
     effective = os.environ.get(EFFECTIVE_CONFIG_ENV)
@@ -374,7 +378,7 @@ def _load_effective_repo_config(root: Path | None) -> dict:
     layers = _repo_config_layers(root)
     if not layers:
         return {}
-    merged: dict = {}
+    merged: dict[str, Any] = {}
     for layer in layers:
         loaded = _load_yaml(layer)
         if isinstance(loaded, dict):
@@ -456,7 +460,7 @@ def repo_has_config(root: Path) -> bool:
     return bool(_repo_config_layers(root))
 
 
-def read_indexer(root: Path | None) -> dict | None:
+def read_indexer(root: Path | None) -> dict[str, Any] | None:
     """Read the shared indexer designation (``indexer:`` block) from the repo
     config, or ``None`` when unset.
 
@@ -476,7 +480,7 @@ def read_indexer(root: Path | None) -> dict | None:
     return ind if isinstance(ind, dict) and ind.get("machine") else None
 
 
-def read_indexers(root: Path | None) -> list[dict]:
+def read_indexers(root: Path | None) -> list[dict[str, Any]]:
     """Read the ordered indexer designation(s) from the repo config (primary first).
 
     A multi-indexer deployment declares a plural ``indexers:`` list -- each element a
@@ -507,7 +511,7 @@ def read_indexers(root: Path | None) -> list[dict]:
     return []
 
 
-def read_corpus_sources() -> list[dict]:
+def read_corpus_sources() -> list[dict[str, Any]]:
     """Return the effective ``corpus.sources`` — a **virtual config grafted** from
     every adopted local project's own repo config.
 
@@ -545,7 +549,7 @@ def read_corpus_sources() -> list[dict]:
     active account. Malformed entries are dropped defensively. Returns ``[]``
     when nothing is declared anywhere.
     """
-    def _sources_of_data(data: dict) -> list[dict]:
+    def _sources_of_data(data: dict[str, Any]) -> list[dict[str, Any]]:
         corpus = data.get("corpus")
         if not isinstance(corpus, dict):
             return []
@@ -554,7 +558,7 @@ def read_corpus_sources() -> list[dict]:
             return []
         return [s for s in srcs if isinstance(s, dict) and s.get("name")]
 
-    def _sources_of(path: Path) -> list[dict]:
+    def _sources_of(path: Path) -> list[dict[str, Any]]:
         return _sources_of_data(_load_yaml(path))
 
     if os.environ.get(SOURCE_MODE_ENV) == "explicit":
@@ -564,7 +568,7 @@ def read_corpus_sources() -> list[dict]:
             raise ValueError("explicit source mode requires nonempty inline corpus.sources")
         return [dict(spec) for spec in sources]
 
-    graft: dict[str, dict] = {}
+    graft: dict[str, dict[str, Any]] = {}
 
     effective_root = repo_root()
     for spec in _sources_of_data(_load_effective_repo_config(effective_root)):
@@ -590,10 +594,22 @@ def read_corpus_sources() -> list[dict]:
 
 
 def _agent_worktrees_home() -> Path:
-    """The sibling agent-worktrees registry dir (``~/.agent-worktrees``)."""
+    """The sibling agent-worktrees registry dir.
+
+    ``<suite>/registry`` when this invocation runs from an application slot,
+    where the sibling Worktrees owner ignores inherited registry overrides;
+    otherwise ``$AGENT_WORKTREES_HOME`` or ``~/.agent-worktrees``.
+    """
+    from configuration_context.footprint import application_root, registry_root
+
+    application = application_root("agent-index", origin=__file__)
+    if application is not None:
+        return registry_root(application)
     env = os.environ.get("AGENT_WORKTREES_HOME")
+    if env:
+        return Path(env).expanduser()
     _awt = ".agent-worktrees"  # marketplace-isolation: allow registry
-    return Path(env).expanduser() if env else (Path.home() / _awt)
+    return Path.home() / _awt
 
 
 def _registry_platform_key() -> str:
@@ -649,7 +665,7 @@ def repo_checkout_path(name: str) -> Path | None:
     return Path(raw.strip()).expanduser() if isinstance(raw, str) and raw.strip() else None
 
 
-def _dump_yaml(path: Path, data: dict) -> None:
+def _dump_yaml(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     import yaml
 
@@ -667,7 +683,7 @@ def write_machine_role(role: str) -> Path:
     return set_machine_config({"role": role})
 
 
-def set_machine_config(updates: dict, remove: list[str] | None = None) -> Path:
+def set_machine_config(updates: dict[str, Any], remove: list[str] | None = None) -> Path:
     """Merge *updates* into the machine-local config file, optionally removing the
     keys in *remove* (e.g. clearing stale client routing when a box becomes a host).
     Returns its path."""
@@ -694,7 +710,7 @@ def write_indexer_designation(
     path = repo_config_path(root)
     source = path if path.exists() else None
     data = _load_yaml(source) if source is not None else {}
-    ind: dict = {"machine": machine}
+    ind: dict[str, Any] = {"machine": machine}
     if ssh:
         ind["ssh"] = ssh
     if endpoint:
@@ -704,19 +720,19 @@ def write_indexer_designation(
     return path
 
 
-def write_indexers_designation(root: Path, indexers: list[dict]) -> Path:
+def write_indexers_designation(root: Path, indexers: list[dict[str, Any]]) -> Path:
     """Record ordered multi-indexer designations into the writable overlay."""
     path = repo_config_path(root)
     source = path if path.exists() else None
     data = _load_yaml(source) if source is not None else {}
-    norm: list[dict] = []
+    norm: list[dict[str, Any]] = []
     for it in indexers:
         if not isinstance(it, dict):
             continue
         m = str(it.get("machine", "")).strip()
         if not m:
             continue
-        entry: dict = {"machine": m}
+        entry: dict[str, Any] = {"machine": m}
         if it.get("ssh"):
             entry["ssh"] = str(it["ssh"]).strip()
         if it.get("endpoint"):
@@ -779,7 +795,7 @@ def load_config() -> Config:
     )
 
 
-def discovered_endpoint():
+def discovered_endpoint() -> Endpoint | None:
     """Return the rendezvous endpoint, or None when the service is not running."""
     from . import rendezvous
 
@@ -926,8 +942,8 @@ def client_url() -> str | None:
     if routed:
         return routed
 
-    ep = discovered_endpoint()
-    if ep is None or ep.transport != "tcp":
+    discovered = discovered_endpoint()
+    if discovered is None or discovered.transport != "tcp":
         return None
-    host, port = ep.tcp_host_port
+    host, port = discovered.tcp_host_port
     return f"http://{host}:{port}"

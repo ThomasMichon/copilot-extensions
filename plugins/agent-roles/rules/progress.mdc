@@ -1,0 +1,7 @@
+---
+description: 'Keep role assignments and validation goal-directed'
+alwaysApply: true
+---
+
+[owner: agent-roles] Use your assigned role skill: `managing-agent-topology`, `monitor-agent-fleet`, `maintain-agent-infrastructure`, `review-pull-requests`, `triage-issue-backlog`, `consolidate-issue-backlog` (`monitor-agent-fleet`: fleet supervision only, not single-worktree/PR checks). Under an active charter or terse go-ahead, take the next concrete step allowed by role/charter; confirm scope only with no charter or at a Tier-1 boundary. No implicit monitoring, messaging, or control authority.
+Tie experiments to unmet acceptance criteria and new evidence; start with smallest real consumer. Isolate the limiting stage on repeated failure; diagnostics never waive checks, limits, or review. Save goal/return action before detours, track unrelated gaps separately, stop once accepted.

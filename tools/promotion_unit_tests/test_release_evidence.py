@@ -5,8 +5,12 @@ import copy
 import hashlib
 import io
 import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import subprocess
 import zipfile
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import IO, Any
 
 import pytest
 
@@ -15,16 +19,22 @@ import promotion_artifact_readiness as readiness
 import promotion_complete_source as source
 import promotion_release_evidence as evidence
 import promotion_unit_packet as packet
-import ci_pr_unit_reuse as reuse
+from promotion_python_artifacts import PromotionArtifactError
 import publish_python_artifacts as publisher
 
 DEV, CANDIDATE = "a" * 40, "b" * 40
+JsonObject = dict[str, Any]
 
 
-def archive_case():
+def bound(module: ModuleType, name: str) -> object:
+    """The value a module itself binds, including one it imports from a shared contract."""
+    return vars(module)[name]
+
+
+def archive_case() -> tuple[dict[str, bytes], JsonObject, str, bytes]:
     files = {name: b"{}\n" for name in receipt_contract.PACKET_FILES}
     hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
-    receipt = {
+    receipt: JsonObject = {
         "profile": "candidate-units-v3", "dev_sha": DEV, "candidate_sha": CANDIDATE,
         "packet_files": hashes,
         "packet_digest": receipt_contract.canonical_digest({
@@ -36,7 +46,7 @@ def archive_case():
     return files, receipt, hashlib.sha256(raw).hexdigest(), raw
 
 
-def metadata(candidate=CANDIDATE):
+def metadata(candidate: str = CANDIDATE) -> JsonObject:
     digest = "c" * 64
     return {
         "id": 2, "name": evidence.evidence_name(DEV, candidate, digest),
@@ -44,9 +54,9 @@ def metadata(candidate=CANDIDATE):
     }
 
 
-def test_release_archive_retains_exact_packet_and_qualification_without_source_files():
+def test_release_archive_retains_exact_packet_and_qualification_without_source_files() -> None:
     files, receipt, digest, receipt_raw = archive_case()
-    arguments = dict(dev_sha=DEV, candidate_sha=CANDIDATE, qualification_digest=digest)
+    arguments = {"dev_sha": DEV, "candidate_sha": CANDIDATE, "qualification_digest": digest}
     raw = evidence.evidence_archive(files, receipt, **arguments)
     assert evidence.evidence_archive(files, receipt, **arguments) == raw
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -59,7 +69,7 @@ def test_release_archive_retains_exact_packet_and_qualification_without_source_f
 
 
 @pytest.mark.parametrize("change", ["missing-file", "extra-file", "packet-byte", "qualification", "source", "candidate"])
-def test_release_archive_refuses_any_departure_from_verified_qualification(change):
+def test_release_archive_refuses_any_departure_from_verified_qualification(change: str) -> None:
     files, receipt, digest, _ = archive_case()
     if change == "missing-file":
         del files["coverage.json"]
@@ -80,7 +90,7 @@ def test_release_archive_refuses_any_departure_from_verified_qualification(chang
 
 
 @pytest.mark.parametrize("change", ["source", "name", "digest", "size-bool", "size-over", "id-bool", "state"])
-def test_only_bounded_hash_named_same_source_auxiliary_metadata_is_admitted(change):
+def test_only_bounded_hash_named_same_source_auxiliary_metadata_is_admitted(change: str) -> None:
     asset = metadata()
     assert evidence.supplementary_evidence_asset(asset, DEV)
     if change == "source":
@@ -100,8 +110,107 @@ def test_only_bounded_hash_named_same_source_auxiliary_metadata_is_admitted(chan
     assert not evidence.supplementary_evidence_asset(asset, DEV)
 
 
+@pytest.mark.parametrize(("outcome", "retry"), [
+    ("timeout-complete", False), ("timeout-partial", True), ("rate-limit-partial", True),
+    ("long-rate-limit", False), ("denied", False), ("owner-changed", False), ("second-timeout", True),
+    ("fresh-404", True), ("old-404", False), ("fresh-404-owner-changed", False), ("foreign-url", False),
+])
+def test_supplementary_upload_reconciles_before_bounded_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str, retry: bool,
+) -> None:
+    subjects = {"archive.zip": b"archive", "manifest.json": b"manifest"}
+    present: dict[str, dict[str, int]] = {"code": {"id": 1}}
+    tag = f"python-artifacts-{DEV}"
+    writes: list[str] = []
+    delays: list[int] = []
+    downloads: list[tuple[str, int, str]] = []
+    release_reads: list[str] = []
+
+    def read_release(_repository: str, expected_tag: str) -> JsonObject:
+        release_reads.append(expected_tag)
+        new_owner = outcome.endswith("owner-changed") and len(release_reads) > 1
+        release_id = 8 if new_owner else 7
+        published = datetime.now(timezone.utc) - timedelta(minutes=90 if outcome == "old-404" else 13)
+        host = "example.invalid" if outcome == "foreign-url" else "uploads.github.com"
+        return {
+            "id": release_id, "published_at": published.isoformat(),
+            "upload_url": f"https://{host}/repos/example/plugins/releases/{release_id}/assets{{?name,label}}",
+        }
+
+    def assets(
+        _repository: str, release: JsonObject, expected: dict[str, str],
+        *, pending_evidence: tuple[str, ...] = (),
+    ) -> dict[str, dict[str, int]]:
+        assert release["id"] == 7
+        assert expected == {"code": "0" * 64, **{
+            name: hashlib.sha256(raw).hexdigest() for name, raw in subjects.items()
+        }}
+        if pending_evidence:
+            assert pending_evidence == tuple(subjects)
+        return present.copy()
+
+    def upload(args: list[str], *, timeout: float) -> SimpleNamespace:
+        assert args[:9] == [
+            "api", "--hostname", "github.com", "--include", "--method", "POST",
+            "--header", "Content-Type: application/octet-stream", "--input",
+        ]
+        path = Path(args[9])
+        assert args[10] == f"https://uploads.github.com/repos/example/plugins/releases/7/assets?name={path.name}"
+        assert 0 < timeout <= 120 and path.read_bytes() == subjects[path.name]
+        writes.append(path.name)
+        if path.name == "archive.zip":
+            present["archive.zip"] = {"id": 2}
+            return SimpleNamespace(returncode=0)
+        if len(writes) == 3 and outcome != "second-timeout":
+            present["manifest.json"] = {"id": 3}
+            return SimpleNamespace(returncode=0)
+        if outcome == "denied":
+            return SimpleNamespace(returncode=1, stdout="HTTP/2 403 Forbidden\n\n", stderr="Resource not accessible")
+        if outcome == "timeout-complete":
+            present["manifest.json"] = {"id": 3}
+        if "rate-limit" in outcome:
+            delay = 7 if outcome == "rate-limit-partial" else 60
+            return SimpleNamespace(returncode=1, stdout=f"HTTP/2 429\nRetry-After: {delay}\n\n", stderr="limited")
+        if "404" in outcome:
+            return SimpleNamespace(returncode=1, stdout="HTTP/2 404 Not Found\n\n", stderr="gh: Not Found (HTTP 404)")
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    monkeypatch.setattr(readiness, "_expected", lambda *_: {"code": "0" * 64})
+    monkeypatch.setattr(readiness, "_read_release", read_release)
+    monkeypatch.setattr(readiness, "_assets", assets)
+    monkeypatch.setattr(publisher, "_tag_commit", lambda *_: DEV)
+    monkeypatch.setattr(publisher, "_gh", upload)
+    monkeypatch.setattr(publisher, "verify_asset_downloads", lambda _r, rows: downloads.extend(rows))
+    import time
+
+    monkeypatch.setattr(time, "sleep", delays.append)
+
+    def publish() -> JsonObject:
+        return evidence._publish_subjects(
+            tmp_path, subjects=subjects, repository="example/plugins", tag=tag, dev_sha=DEV, index={},
+        )
+
+    if outcome in {"owner-changed", "second-timeout", "long-rate-limit", "denied",
+                   "old-404", "fresh-404-owner-changed", "foreign-url"}:
+        with pytest.raises((ValueError, subprocess.TimeoutExpired, PromotionArtifactError)):
+            publish()
+        assert not downloads
+    else:
+        assert publish().keys() == present.keys()
+        assert [row[1] for row in downloads] == [2, 3]
+    assert writes == ([] if outcome == "foreign-url" else ["archive.zip", "manifest.json"]) + (
+        ["manifest.json"] if retry else []
+    )
+    expected_delays = [7] if outcome == "rate-limit-partial" else [5, 5] if outcome == "second-timeout" else (
+        [] if outcome in {"long-rate-limit", "denied", "old-404", "foreign-url"} else [5]
+    )
+    assert delays == expected_delays
+
+
 @pytest.mark.parametrize("change", ["none", "duplicate", "foreign-source", "bad-digest", "unknown", "too-many"])
-def test_readiness_keeps_the_exact_code_inventory_with_only_defined_auxiliary_evidence(monkeypatch, change):
+def test_readiness_keeps_the_exact_code_inventory_with_only_defined_auxiliary_evidence(
+    monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
     digest = "d" * 64
     index = {"name": "index.json", "id": 1, "digest": "sha256:" + digest, "state": "uploaded"}
     extra = metadata()
@@ -117,7 +226,7 @@ def test_readiness_keeps_the_exact_code_inventory_with_only_defined_auxiliary_ev
     elif change == "too-many":
         assets = [index, *[metadata(f"{number:040x}") for number in range(65)]]
 
-    def read(argv, **kwargs):
+    def read(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         assert kwargs == {"verification": True, "timeout": 120}
         return SimpleNamespace(returncode=0, stdout=json.dumps([assets]), stderr="")
 
@@ -126,41 +235,43 @@ def test_readiness_keeps_the_exact_code_inventory_with_only_defined_auxiliary_ev
     if change == "none":
         assert readiness._assets(*arguments) == {"index.json": index}
     else:
-        with pytest.raises(publisher.PromotionArtifactError):
+        with pytest.raises(PromotionArtifactError):
             readiness._assets(*arguments)
 
 
-def test_actual_file_boundary_is_shared_by_local_reads_and_hosted_archive_admission(tmp_path, monkeypatch):
+def test_actual_file_boundary_is_shared_by_local_reads_and_hosted_archive_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     limit = 192 * 1024 * 1024
     assert (
-        packet.MAX_UNIT_EVIDENCE_FILE_BYTES == receipt_contract.MAX_UNIT_EVIDENCE_FILE_BYTES
-        == evidence.MAX_UNIT_EVIDENCE_FILE_BYTES == reuse.MAX_UNIT_EVIDENCE_FILE_BYTES == limit
+        bound(packet, "MAX_UNIT_EVIDENCE_FILE_BYTES") == bound(receipt_contract, "MAX_UNIT_EVIDENCE_FILE_BYTES")
+        == bound(evidence, "MAX_UNIT_EVIDENCE_FILE_BYTES") == limit
     )
     probe = tmp_path / "small.json"
     probe_raw = b'{"ok":1}\n'
     probe.write_bytes(probe_raw)
     original_open = type(probe).open
-    requested_reads = []
+    requested_reads: list[int] = []
 
     class ObservedRead:
-        def __init__(self, stream):
+        def __init__(self, stream: IO[bytes]) -> None:
             self.stream = stream
 
-        def __getattr__(self, name):
+        def __getattr__(self, name: str) -> Any:
             return getattr(self.stream, name)
 
-        def __enter__(self):
+        def __enter__(self) -> ObservedRead:
             self.stream.__enter__()
             return self
 
-        def __exit__(self, *args):
+        def __exit__(self, *args: Any) -> Any:
             return self.stream.__exit__(*args)
 
-        def read(self, requested):
+        def read(self, requested: int) -> bytes:
             requested_reads.append(requested)
             return self.stream.read(requested)
 
-    def observed_open(path, *args, **kwargs):
+    def observed_open(path: Path, *args: Any, **kwargs: Any) -> Any:
         stream = original_open(path, *args, **kwargs)
         return ObservedRead(stream) if path == probe else stream
 
@@ -175,7 +286,7 @@ def test_actual_file_boundary_is_shared_by_local_reads_and_hosted_archive_admiss
             probe.write_bytes(probe_raw)
             grew = False
 
-            def growing_open(path, *args, **kwargs):
+            def growing_open(path: Path, *args: Any, **kwargs: Any) -> Any:
                 nonlocal grew
                 if path == probe and args == ("rb",) and not grew:
                     grew = True
@@ -187,7 +298,7 @@ def test_actual_file_boundary_is_shared_by_local_reads_and_hosted_archive_admiss
                 patch.setattr(type(probe), "open", growing_open)
                 patch.setattr(packet, "MAX_UNIT_EVIDENCE_FILE_BYTES", 64)
 
-                def read_probe():
+                def read_probe() -> bytes:
                     if reader == "packet":
                         return packet._read_file(tmp_path, probe.name)[0]
                     return receipt_contract.regular_bytes(tmp_path, probe.name, max_bytes=64)
@@ -203,7 +314,7 @@ def test_actual_file_boundary_is_shared_by_local_reads_and_hosted_archive_admiss
     path = tmp_path / "coverage.json"
     path.write_bytes(raw)
     with monkeypatch.context() as patch:
-        patch.setattr(packet.json, "dumps", lambda *_a, **_k: pytest.fail(
+        patch.setattr(json, "dumps", lambda *_a, **_k: pytest.fail(
             "packet reads must not serialize a second evidence-sized buffer",
         ))
         observed, value = packet._read_file(tmp_path, "coverage.json")
@@ -248,22 +359,6 @@ def test_actual_file_boundary_is_shared_by_local_reads_and_hosted_archive_admiss
     with zipfile.ZipFile(io.BytesIO(release_raw)) as retained:
         assert retained.read("coverage.json") == raw
     del release_raw
-    observed_files = {}
-
-    def binding(directory, **kwargs):
-        observed_files.update({name: (directory / name).read_bytes() for name in files})
-        return {"verified": True}
-
-    # Archive admission and bounded extraction stay real; packet semantics have their own controls.
-    with monkeypatch.context() as patch:
-        patch.setattr(reuse, "packet_binding", binding)
-        assert reuse.verify_download(
-            archive_raw,
-            {"digest": "sha256:" + hashlib.sha256(archive_raw).hexdigest(), "size_in_bytes": len(archive_raw)},
-            {"source_sha": DEV}, {}, tmp_path,
-        ) == {"verified": True}
-    assert observed_files == files
-    observed_files.clear()
     path.write_bytes(raw + b"x")
     with pytest.raises(ValueError, match="bounded"):
         packet._read_file(tmp_path, "coverage.json")
@@ -275,24 +370,22 @@ def test_actual_file_boundary_is_shared_by_local_reads_and_hosted_archive_admiss
             dev_sha=DEV, candidate_sha=CANDIDATE,
             qualification_digest=hashlib.sha256(receipt_raw).hexdigest(),
         )
-    oversized = io.BytesIO()
-    with zipfile.ZipFile(oversized, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as output:
+    oversized_archive = io.BytesIO()
+    with zipfile.ZipFile(oversized_archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as output:
         for name, content in files.items():
             output.writestr(name, content + b"x" if name == "coverage.json" else content)
-    oversized_raw = oversized.getvalue()
+    oversized_raw = oversized_archive.getvalue()
     with pytest.raises(ValueError, match="member inventory"):
         receipt_contract.verify_archive(
             oversized_raw, expected_digest="sha256:" + hashlib.sha256(oversized_raw).hexdigest(),
             expected_size=len(oversized_raw),
             packet_files=hashes,
         )
-    with pytest.raises(reuse.ReuseUnavailable, match="oversized-unit-packet-file"):
-        reuse.verify_download(oversized_raw, {}, {}, {}, tmp_path)
 
 
-def test_unit_file_allowance_does_not_increase_source_or_aggregate_budgets():
-    assert receipt_contract.MAX_PACKET_FILE_BYTES == source.MAX_PACKET_FILE_BYTES == 128 << 20
-    assert evidence.MAX_PACKET_FILE_BYTES == 128 << 20
+def test_unit_file_allowance_does_not_increase_source_or_aggregate_budgets() -> None:
+    assert bound(receipt_contract, "MAX_PACKET_FILE_BYTES") == bound(source, "MAX_PACKET_FILE_BYTES") == 128 << 20
+    assert bound(evidence, "MAX_PACKET_FILE_BYTES") == 128 << 20
     assert receipt_contract.MAX_PACKET_BYTES == 384 << 20
     assert receipt_contract.MAX_ARCHIVE_BYTES == (384 << 20) + (64 << 10)
     assert evidence.MAX_EVIDENCE_BYTES == (512 << 20) + (64 << 10)
@@ -316,8 +409,8 @@ def test_unit_file_allowance_does_not_increase_source_or_aggregate_budgets():
 
 @pytest.mark.parametrize("count,existing", [(63, False), (64, False), (63, True), (64, True)])
 def test_evidence_capacity_preflight_distinguishes_new_upload_from_existing_readback(
-    monkeypatch, count, existing,
-):
+    monkeypatch: pytest.MonkeyPatch, count: int, existing: bool,
+) -> None:
     digest, name = "d" * 64, metadata()["name"]
     expected = {"index.json": digest, name: "c" * 64}
     index = {"name": "index.json", "id": 1, "digest": "sha256:" + digest, "state": "uploaded"}
@@ -325,9 +418,9 @@ def test_evidence_capacity_preflight_distinguishes_new_upload_from_existing_read
     if existing:
         assets.append(metadata())
     before = copy.deepcopy(assets)
-    calls = []
+    calls: list[list[str]] = []
 
-    def read(argv, **kwargs):
+    def read(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         assert argv[0] == "api" and kwargs == {"verification": True, "timeout": 120}
         calls.append(argv)
         return SimpleNamespace(returncode=0, stdout=json.dumps([assets]), stderr="")
@@ -335,7 +428,7 @@ def test_evidence_capacity_preflight_distinguishes_new_upload_from_existing_read
     monkeypatch.setattr(publisher, "_gh", read)
     arguments = ("example/plugins", {"id": 11, "tag_name": f"python-artifacts-{DEV}"}, expected)
     if count == 64 and not existing:
-        with pytest.raises(publisher.PromotionArtifactError, match="capacity"):
+        with pytest.raises(PromotionArtifactError, match="capacity"):
             readiness._assets(*arguments, pending_evidence=name)
     else:
         result = readiness._assets(*arguments, pending_evidence=name)

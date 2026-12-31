@@ -11,6 +11,7 @@ import secrets
 import stat
 import time
 from pathlib import Path
+from typing import Any, Literal
 
 from zdd import breadcrumb, diagnostics, publication_history, routing
 
@@ -25,7 +26,7 @@ class ServingObservationError(RuntimeError):
     """The Manager serving state cannot be established."""
 
 
-def _existing_token(root: Path) -> tuple[str, tuple]:
+def _existing_token(root: Path) -> tuple[str, tuple[int, int, int, int]]:
     path = mux_daemon_cutover.control_token_path(root)
     before = path.lstat()
     if (
@@ -56,6 +57,8 @@ def _existing_token(root: Path) -> tuple[str, tuple]:
 def _live_owner(endpoint: routing.Endpoint) -> bool:
     from agent_procutil._daemon_instance_identity import birth_identity
 
+    if endpoint.pid is None:
+        return False
     try:
         birth_identity(endpoint.pid)
     except (OSError, RuntimeError, ValueError):
@@ -63,7 +66,7 @@ def _live_owner(endpoint: routing.Endpoint) -> bool:
     return diagnostics.process_start_time(endpoint.pid) == endpoint.process_start_time
 
 
-def _matches_health_owner(health: dict, root: Path, endpoint: routing.Endpoint, token: str) -> bool:
+def _matches_health_owner(health: dict[str, Any], root: Path, endpoint: routing.Endpoint, token: str) -> bool:
     if "pid" in health or "process_start_time" in health:
         return (
             type(health.get("pid")) is int and health["pid"] == endpoint.pid
@@ -81,7 +84,68 @@ def _matches_health_owner(health: dict, root: Path, endpoint: routing.Endpoint, 
     )
 
 
-def _closed_route_is_absent(root: Path, directory: Path, table: dict, deadline: float) -> bool:
+def _routed_owner(table: dict[str, Any]) -> routing.Endpoint:
+    raw = table.get("active")
+    if not isinstance(raw, dict):
+        raise ServingObservationError("routed Manager ownership is unconfirmed")
+    endpoint = routing.Endpoint.from_dict(raw)
+    if (
+        endpoint is None or endpoint.bind != "127.0.0.1"
+        or type(raw.get("port")) is not int or not 0 < endpoint.port < 65536
+        or type(raw.get("pid")) is not int or endpoint.pid is None or endpoint.pid <= 0
+        or type(raw.get("generation")) is not int or endpoint.generation <= 0
+        or not isinstance(endpoint.version, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,255}", endpoint.version) is None
+        or endpoint.version.endswith(".")
+        or not endpoint.process_start_time
+        or not _live_owner(endpoint)
+    ):
+        raise ServingObservationError("routed Manager ownership is unconfirmed")
+    return endpoint
+
+
+_Health = Literal["ready", "unresponsive", "uncertain"]
+
+
+def _bound_health(root: Path, table: dict[str, Any], endpoint: routing.Endpoint, timeout: float) -> _Health:
+    from work_coalescing_singleton.client import DaemonUnavailable
+
+    token, token_identity = _existing_token(root)
+    client = mux_daemon_cutover.ControlClient(
+        endpoint.base_url, root=root, timeout=min(timeout, 2.0), token=token,
+        completion_timeout_s=min(timeout, 2.0),
+    )
+    health = None
+    try:
+        health = client.health()
+    except (TimeoutError, ConnectionRefusedError):
+        state: _Health = "unresponsive"
+    except DaemonUnavailable as error:
+        state = "unresponsive" if isinstance(error.__cause__, (TimeoutError, ConnectionRefusedError)) else "uncertain"
+    else:
+        state = "ready" if (
+            isinstance(health, dict) and health.get("status") == "ready" and health.get("active") is True
+            and health.get("runtime_generation") == endpoint.version
+            and _matches_health_owner(health, root, endpoint, token)
+        ) else "uncertain"
+    if (
+        routing.read_table(mux_daemon_cutover.routing_dir(root), strict=True) != table
+        or not _live_owner(endpoint) or _existing_token(root) != (token, token_identity)
+        or state == "ready" and (health is None or not _matches_health_owner(health, root, endpoint, token))
+    ):
+        return "uncertain"
+    return state
+
+
+def probe_publication_health(root: Path, table: dict[str, Any]) -> _Health:
+    """Inspect an exact routed owner under cutover custody, not the breadcrumb's disposition."""
+    try:
+        return _bound_health(root, table, _routed_owner(table), 2.0)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return "uncertain"
+
+
+def _closed_route_is_absent(root: Path, directory: Path, table: dict[str, Any], deadline: float) -> bool:
     """Observe recorded owners only; the caller must supply native fencing."""
     from zdd.process_exit import observe_original_exit
 
@@ -138,7 +202,7 @@ def _closed_route_is_absent(root: Path, directory: Path, table: dict, deadline: 
     )
 
 
-def observe(root: Path, *, timeout: float = 2.0, ignore_custody_files: bool = False) -> dict:
+def observe(root: Path, *, timeout: float = 2.0, ignore_custody_files: bool = False) -> dict[str, Any]:
     """Observe only; never start a daemon, create credentials, or change routing."""
     try:
         if (
@@ -173,33 +237,10 @@ def observe(root: Path, *, timeout: float = 2.0, ignore_custody_files: bool = Fa
             ):
                 raise ServingObservationError("unrouted Manager ownership is unconfirmed")
             return {"state": "unfenced-absence" if ignore_custody_files else "inactive", "generation": None}
-        endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+        assert table is not None
+        endpoint = _routed_owner(table)
         if (
-            endpoint is None or endpoint.bind != "127.0.0.1"
-            or type(raw.get("port")) is not int or not 0 < endpoint.port < 65536
-            or type(raw.get("pid")) is not int or endpoint.pid <= 0
-            or type(raw.get("generation")) is not int or endpoint.generation <= 0
-            or not isinstance(endpoint.version, str)
-            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,255}", endpoint.version) is None
-            or endpoint.version.endswith(".")
-            or not endpoint.process_start_time
-            or not _live_owner(endpoint)
-        ):
-            raise ServingObservationError("routed Manager ownership is unconfirmed")
-        token, token_identity = _existing_token(root)
-        health = mux_daemon_cutover.ControlClient(
-            endpoint.base_url, root=root, timeout=min(timeout, 2.0), token=token,
-            completion_timeout_s=min(timeout, 2.0),
-        ).health()
-        if (
-            not isinstance(health, dict) or health.get("status") != "ready"
-            or health.get("active") is not True
-            or health.get("runtime_generation") != endpoint.version
-            or not _matches_health_owner(health, root, endpoint, token)
-            or routing.read_table(directory, strict=True) != table
-            or not _live_owner(endpoint)
-            or _existing_token(root) != (token, token_identity)
-            or not _matches_health_owner(health, root, endpoint, token)
+            _bound_health(root, table, endpoint, timeout) != "ready"
             or os.path.lexists(breadcrumb.breadcrumb_path(directory))
         ):
             raise ServingObservationError("routed Manager readiness is unconfirmed")

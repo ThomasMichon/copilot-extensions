@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping, Sequence
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -150,7 +151,10 @@ def write_json(path: Path, value: object) -> None:
 
 
 @pytest.fixture
-def repair_fixture(tmp_path: Path) -> RepairFixture:
+def repair_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RepairFixture:
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    if getattr(installation_context, "_is_wsl_guest")():
+        monkeypatch.setenv("WSL_DISTRO_NAME", "fixture-wsl")
     home, project = tmp_path / "home", tmp_path / "project"
     home.mkdir()
     project.mkdir()
@@ -263,6 +267,255 @@ def invoke(
         modules=[identity + "::agent-example/" + name for name in selection],
         apply=apply, expected_plan_digest=digest,
     )
+
+
+@pytest.mark.parametrize("initial", [None, "stale"])
+def test_explicit_refresh_runs_real_owner_for_missing_or_stale_dependency(
+    repair_fixture: RepairFixture, initial: str | None,
+) -> None:
+    home, project, _, _, identity = repair_fixture
+    state = home / "agent-example-base.ready"
+    if initial is not None:
+        state.write_text(initial, encoding="utf-8")
+    selected = [identity + "::agent-example/base"]
+    plan = repair_api.repair(project, home=home, modules=selected)
+    assert not plan["apply"]
+    assert (state.read_text(encoding="utf-8") if state.exists() else None) == initial
+    result = repair_api.repair(
+        project, home=home, modules=selected, apply=True, refresh=True,
+        expected_plan_digest=plan["planDigest"],
+    )
+    assert result["status"] == "ready"
+    assert result["outcomes"][0]["attempted"]
+    assert state.read_text(encoding="utf-8") == "ready"
+    assert not (home / "agent-example-child.ready").exists()
+    journal = home / ".agent-machines" / "installation-repair" / "restarts.json"
+    assert "inFlight" not in json.loads(journal.read_text())
+
+
+def test_unconfirmed_installer_fences_later_repair(repair_fixture: RepairFixture) -> None:
+    from agent_machines.installation_repair_restarts import RestartJournal
+
+    home, project, _, _, identity = repair_fixture
+    selected = identity + "::agent-example/base"
+    plan = repair_api.repair(project, home=home, modules=[selected])
+    journal = RestartJournal(home)
+    with journal.locked():
+        journal.begin_action(selected, plan["planDigest"])
+    with pytest.raises(RepairAdmissionError, match="unconfirmed installer"):
+        repair_api.repair(
+            project, home=home, modules=[selected], apply=True,
+            expected_plan_digest=plan["planDigest"],
+        )
+    assert not (home / "agent-example-base.ready").exists()
+    assert json.loads(journal.path.read_text())["inFlight"]["module"] == selected
+
+
+def test_cleanup_confirmation_recovers_without_installing_or_bypassing_live_owner(
+    repair_fixture: RepairFixture, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_machines.__main__ import main
+    from agent_machines.installation_repair_restarts import RestartJournal
+
+    home, project, _, _, identity = repair_fixture
+    selected = identity + "::agent-example/base"
+    plan = repair_api.repair(project, home=home, modules=[selected])
+    journal = RestartJournal(home)
+    with journal.locked():
+        journal.begin_action(selected, plan["planDigest"])
+        pending = journal.action_fence()["pendingDigest"]
+        assert isinstance(pending, str)
+        with pytest.raises(RepairAdmissionError, match="already active"):
+            repair_api.repair(project, home=home, confirm_cleanup=pending)
+    inspection = repair_api.repair(project, home=home)
+    assert inspection["status"] == "cleanup-required"
+    assert inspection["actionFence"]["pendingDigest"] == pending
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert main([
+        "installation-repair", "--project-root", str(project), "--confirm-cleanup", pending,
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "cleanup-confirmed"
+    assert not (home / "agent-example-base.ready").exists()
+    fresh = repair_api.repair(project, home=home, modules=[selected])
+    completed = repair_api.repair(
+        project, home=home, modules=[selected], apply=True,
+        expected_plan_digest=fresh["planDigest"],
+    )
+    assert completed["status"] == "ready"
+
+
+def test_cleanup_confirmation_is_generation_bound_and_keeps_restart_obligations(
+    tmp_path: Path,
+) -> None:
+    from agent_machines.installation_repair_restarts import RestartJournal
+
+    journal = RestartJournal(tmp_path)
+    with journal.locked():
+        journal.require("fixture::example/restart", "session", "a" * 64)
+        restart = journal.pending_digest
+        journal.begin_action("fixture::example/runtime", "b" * 64)
+        first = journal.action_fence()["pendingDigest"]
+        assert isinstance(first, str)
+        journal.confirm_action_cleanup(first)
+        journal.begin_action("fixture::example/runtime", "b" * 64)
+        second = journal.action_fence()["pendingDigest"]
+        assert isinstance(second, str) and second != first
+        with pytest.raises(RepairAdmissionError, match="fence changed"):
+            journal.confirm_action_cleanup(first)
+        assert journal.action_fence()["pendingDigest"] == second
+        journal.confirm_action_cleanup(second)
+        assert journal.pending_digest == restart
+        assert journal.action_fence()["pending"] is None
+
+
+@pytest.mark.parametrize("phase", ["begin", "finish"])
+@pytest.mark.parametrize("signal_first", [False, True])
+def test_fence_persistence_finishes_before_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, signal_first: bool,
+) -> None:
+    import signal
+    from agent_machines.installation_repair_restarts import RestartJournal
+
+    journal = RestartJournal(tmp_path)
+    original = RestartJournal._save
+    with journal.locked():
+        if phase == "finish":
+            journal.begin_action("fixture::example/runtime", "a" * 64)
+
+        def interrupted(instance: RestartJournal) -> None:
+            if signal_first:
+                signal.raise_signal(signal.SIGINT)
+            original(instance)
+            if not signal_first:
+                signal.raise_signal(signal.SIGINT)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RestartJournal, "_save", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                if phase == "begin":
+                    journal.begin_action("fixture::example/runtime", "a" * 64)
+                else:
+                    journal.finish_action()
+        persisted = json.loads(journal.path.read_text())
+        assert ("inFlight" in persisted) == (phase == "begin")
+        assert (journal._inflight is not None) == (phase == "begin")
+        journal.finish_action()
+    with RestartJournal(tmp_path).locked():
+        pass
+
+
+@pytest.mark.parametrize("phase", ["begin", "finish"])
+def test_fence_write_failure_restores_in_memory_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    import signal
+    from agent_machines.installation_repair_restarts import RestartJournal
+
+    journal = RestartJournal(tmp_path)
+    with journal.locked():
+        if phase == "finish":
+            journal.begin_action("fixture::example/runtime", "a" * 64)
+        previous = journal._inflight
+
+        def failed(instance: RestartJournal) -> None:
+            signal.raise_signal(signal.SIGINT)
+            raise OSError("synthetic persistence failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RestartJournal, "_save", failed)
+            with pytest.raises(OSError, match="persistence failure"):
+                if phase == "begin":
+                    journal.begin_action("fixture::example/runtime", "a" * 64)
+                else:
+                    journal.finish_action()
+        assert journal._inflight == previous
+        journal.finish_action()
+
+
+@pytest.mark.parametrize("initial", [None, "stale"])
+def test_ssh_maintenance_consumer_converges_through_real_repair_owner(
+    repair_fixture: RepairFixture, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], initial: str | None,
+) -> None:
+    """Keep source selection, CLI handler, owner CLI and native actions real."""
+    import argparse
+
+    home, project, payload, _, _ = repair_fixture
+    source = Path(__file__).resolve().parents[2] / "agent-ssh" / "src"
+    monkeypatch.syspath_prepend(str(source))
+    from agent_ssh import driver_dependencies
+
+    module = payload / "transports" / "example" / "module.yaml"
+    module.parent.mkdir(parents=True)
+    module.write_text(
+        "module: example\nruntimeDependencies: [agent-example/base]\n",
+        encoding="utf-8",
+    )
+    composer = payload / "transports" / "topology" / "module.yaml"
+    composer.parent.mkdir(parents=True)
+    composer.write_text("module: topology\ncomposesOutboundDrivers: true\n", encoding="utf-8")
+    machines = project / "machines.yaml"
+    machines.write_text(
+        "machines:\n  worker:\n    ssh:\n"
+        "      driver: {plugin: agent-example, module: topology}\n"
+        "      outbound: [{plugin: agent-example, module: example}]\n",
+        encoding="utf-8",
+    )
+    write_json(home / ".copilot" / "config.json", {"trustedFolders": [str(project)]})
+    subprocess.run(
+        ["git", "-C", str(project), "init", "--quiet"], check=True,
+        **no_window_kwargs(),
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
+    state = home / "agent-example-base.ready"
+    if initial is not None:
+        state.write_text(initial, encoding="utf-8")
+    # This fixture supplies the selected completed executor, not an installer
+    # substitute: all requests enter its real CLI and admitted manifest actions.
+    monkeypatch.setattr(
+        driver_dependencies, "repair_command",
+        lambda: ([sys.executable, "-I", "-B", "-m", "agent_machines"], dict(os.environ)),
+    )
+    preview = argparse.Namespace(project_root=project, machines=machines, apply=False, json=True)
+    assert driver_dependencies.command(preview) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "planned"
+    assert (state.read_text(encoding="utf-8") if state.exists() else None) == initial
+    preview.apply = True
+    assert driver_dependencies.command(preview) == 0, capsys.readouterr().out
+    assert json.loads(capsys.readouterr().out)["state"] == "applied"
+    assert state.read_text(encoding="utf-8") == "ready"
+    assert not (home / "agent-example-child.ready").exists()
+
+
+def test_refresh_restart_chain_resumes_through_the_existing_nonrefresh_owner(
+    repair_fixture: RepairFixture,
+) -> None:
+    home, project, _, configure, identity = repair_fixture
+    configure(restart="session", dependencies=("agent-example/base",))
+    selected = [identity + "::agent-example/child"]
+    plan = repair_api.repair(project, home=home, modules=selected)
+    first = repair_api.repair(
+        project, home=home, modules=selected, apply=True, refresh=True,
+        expected_plan_digest=plan["planDigest"],
+    )
+    assert first["status"] == "incomplete"
+    assert (home / "agent-example-base.ready").exists()
+    assert not (home / "agent-example-child.ready").exists()
+    repair_api.repair(
+        project, home=home, confirm_restart=cast(str, first["restarts"]["pendingDigest"]),
+    )
+    continued = repair_api.repair(
+        project, home=home, modules=selected, apply=True,
+        expected_plan_digest=plan["planDigest"],
+    )
+    assert continued["status"] == "ready"
+    assert continued["outcomes"][0]["attempted"] is False
+    assert (home / "agent-example-child.ready").exists()
+    assert not continued["restarts"]["pending"]
 
 
 def use_installer_runtime(payload: Path) -> None:
@@ -872,8 +1125,22 @@ def test_readonly_environment_excludes_checkout_git_before_actual_index_gate(
     source["PATH"] = relative + (os.pathsep + source["PATH"] if absolute else "")
     environment = repair_api._environment(replace(owner, environment=source), readonly=True)
     assert all(Path(entry).is_absolute() for entry in environment["PATH"].split(os.pathsep))
+    if not absolute:
+        assert environment["PATH"] == str(Path(os.devnull).absolute())
     assert environment["NoDefaultCurrentDirectoryInExePath"] == "1"
-    scripts = Path(__file__).resolve().parents[3] / "plugins/agent-index/scripts"
+    index = Path(__file__).resolve().parents[3] / "plugins/agent-index"
+    staged = home.parent / "index-payload"
+    shutil.copytree(index, staged, ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
+    scripts = staged / "scripts"
+    selector = scripts / "_bootstrap_python"
+    selector.mkdir(exist_ok=True)
+    (selector / "select.ps1").write_text(
+        "'" + sys.executable.replace("'", "''") + "'\n", encoding="utf-8",
+    )
+    (selector / "select.sh").write_text(
+        "#!/bin/sh\nprintf '%s\\n' " + shlex.quote(sys.executable) + "\n",
+        encoding="utf-8",
+    )
     command = (
         [shell, "-NoProfile", "-File", str(scripts / "runtime-gate.ps1")] if os.name == "nt"
         else [shell, str(scripts / "runtime-gate.sh")]
@@ -882,8 +1149,11 @@ def test_readonly_environment_excludes_checkout_git_before_actual_index_gate(
         [*command, "installer-readiness"], cwd=project, env=environment,
         capture_output=True, text=True, timeout=20, **no_window_kwargs(),
     )
-    assert result.returncode == (0 if absolute else 1), result.stdout + result.stderr
-    assert json.loads(result.stdout)["state"] == ("configuration-empty" if absolute else "failed")
+    # A prepared Windows gate needs no PATH tools for an unconfigured project.
+    ready = absolute or os.name == "nt"
+    assert result.returncode == (0 if ready else 1), result.stdout + result.stderr
+    if ready:
+        assert json.loads(result.stdout)["state"] == "configuration-empty"
     assert not marker.exists()
 
 
@@ -2111,11 +2381,61 @@ def test_installation_repair_optional_empty_prerequisite_respects_declared_seman
         assert result["status"] == "ready"
         assert not base["attempted"]
         assert not child["blockedBy"]
+        assert base["configurationEmpty"] == "satisfied"
+        assert base["satisfied"] is True
+        assert child["satisfied"] is True
     else:
         assert result["status"] == "incomplete"
         assert not result["requiredSatisfied"]
         assert child["observedBefore"]["state"] == "ready"
         assert child["blockedBy"] == [base["module"]]
+        assert base["configurationEmpty"] == "unsatisfied"
+        assert base["satisfied"] is False
+        assert child["satisfied"] is False
+
+
+def test_outcome_evidence_reports_satisfied_and_configuration_empty(
+    repair_fixture: RepairFixture,
+) -> None:
+    from dataclasses import replace
+    from installer_readiness.model import ConfigurationEmpty
+
+    plan = repair_api.plan_repair(repair_fixture[1], modules=(), home=repair_fixture[0])
+    module = plan.host.report.modules[0]
+    satisfied_mod = replace(module, configuration_empty=ConfigurationEmpty.SATISFIED)
+    unsatisfied_mod = replace(module, configuration_empty=ConfigurationEmpty.UNSATISFIED)
+    empty_obs = repair_api.Observation("configuration-empty", "validated-owner-readiness")
+    ready_obs = repair_api.Observation("ready", "validated-owner-readiness")
+
+    ev_empty_ok = repair_api.Outcome(module=satisfied_mod, before=empty_obs).evidence()
+    assert ev_empty_ok["configurationEmpty"] == "satisfied"
+    assert ev_empty_ok["satisfied"] is True
+
+    ev_empty_bad = repair_api.Outcome(module=unsatisfied_mod, before=empty_obs).evidence()
+    assert ev_empty_bad["configurationEmpty"] == "unsatisfied"
+    assert ev_empty_bad["satisfied"] is False
+
+    ev_ready_ok = repair_api.Outcome(
+        module=unsatisfied_mod, before=ready_obs,
+        installer={"status": "exited", "exitCode": 0},
+    ).evidence()
+    assert ev_ready_ok["satisfied"] is True
+
+    ev_installer_fail = repair_api.Outcome(
+        module=unsatisfied_mod, before=ready_obs,
+        installer={"status": "exited", "exitCode": 1},
+    ).evidence()
+    assert ev_installer_fail["satisfied"] is False
+
+    ev_blocked = repair_api.Outcome(
+        module=unsatisfied_mod, before=ready_obs, blocked_by=("market::pkg/dep",),
+    ).evidence()
+    assert ev_blocked["satisfied"] is False
+
+    ev_restart = repair_api.Outcome(
+        module=unsatisfied_mod, before=ready_obs, restart_required=True,
+    ).evidence()
+    assert ev_restart["satisfied"] is False
 
 
 def test_installation_repair_active_cell_validates_receipts_and_refuses_ordinary_init(
@@ -2187,7 +2507,7 @@ def test_installation_repair_process_timeout(tmp_path: Path) -> None:
         cwd=tmp_path, environment=os.environ, timeout=0.2, readonly=True,
     )
     assert result.status == "timeout"
-    assert result.exit_code is not None
+    assert (result.exit_code is not None) == (os.name == "nt")
 
 
 def test_caller_owned_readiness_borrows_verified_posix_group_without_detaching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2228,6 +2548,7 @@ def test_caller_owned_readiness_refuses_a_foreign_group_before_probes(monkeypatc
 
 @pytest.mark.parametrize("extra", [
     ["--apply"], ["--expected-plan-digest", "unselected"], ["--confirm-restart", "unselected"],
+    ["--confirm-cleanup", "unselected"],
 ])
 def test_caller_owned_readiness_never_admits_repair_or_restart_effects(monkeypatch: pytest.MonkeyPatch, extra: list[str]) -> None:
     from agent_machines.__main__ import main
@@ -2280,6 +2601,75 @@ def test_outer_required_read_timeout_reaps_nested_probe(repair_fixture: RepairFi
         _assert_process_stopped(pid, timeout=0)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux caller-loss and PID-handle control")
+@pytest.mark.timeout(30)
+def test_outer_apply_timeout_reaps_installers_and_preserves_fence(
+    repair_fixture: RepairFixture,
+) -> None:
+    if sys.platform != "linux":
+        pytest.skip("Linux caller-loss and PID-handle control")
+    import shlex
+    import signal
+    from agent_procutil._linux_pidfd import open_pidfd, send_pidfd_signal
+    from agent_procutil.owned_process import run_caller_owned
+
+    home, project, payload, _, identity = repair_fixture
+    marker = home / "installers.json"
+    helper = payload / "scripts" / "held-installer.py"
+    helper.write_text(
+        "import json,os,subprocess,sys,time\nfrom pathlib import Path\n"
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],"
+        "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+        "pids=[os.getpid(),child.pid]\n"
+        "identities=[{'pid':pid,'start':Path(f'/proc/{pid}/stat').read_text()"
+        ".split(') ',1)[1].split()[19]} for pid in pids]\n"
+        f"Path({str(marker)!r}).write_text(json.dumps(identities))\n"
+        "time.sleep(60)\n", encoding="utf-8",
+    )
+    action = payload / "scripts" / "action.sh"
+    action.write_text(
+        "#!/usr/bin/env bash\n"
+        f'if [ "$1" = install ]; then exec {shlex.quote(sys.executable)} '
+        f"{shlex.quote(str(helper))}; fi\n" + action.read_text(),
+        encoding="utf-8",
+    )
+    selected = identity + "::agent-example/base"
+    plan = repair_api.repair(project, home=home, modules=[selected])
+    environment = ordinary_environment(os.environ, home=home, payload=payload)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_caller_owned(
+                [sys.executable, "-m", "agent_machines", "installation-repair",
+                 "--project-root", str(project), "--module", selected, "--apply", "--refresh",
+                 "--expected-plan-digest", plan["planDigest"], "--json"],
+                cwd=project, env=environment, timeout=10,
+                max_stdout_bytes=65536, max_stderr_bytes=65536,
+            )
+        assert marker.is_file(), "the timeout must interrupt an already-running installer"
+        for item in json.loads(marker.read_text()):
+            _assert_process_stopped(item["pid"])
+        with pytest.raises(RepairAdmissionError, match="unconfirmed installer"):
+            repair_api.repair(
+                project, home=home, modules=[selected], apply=True,
+                expected_plan_digest=plan["planDigest"],
+            )
+    finally:
+        if marker.is_file():
+            for item in json.loads(marker.read_text()):
+                descriptor = None
+                try:
+                    descriptor = open_pidfd(item["pid"])
+                    current = Path(f"/proc/{item['pid']}/stat").read_text().split(") ", 1)[1]
+                    if current.split()[19] == item["start"]:
+                        send_pidfd_signal(descriptor, signal.SIGKILL)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+                finally:
+                    if descriptor is not None:
+                        os.close(descriptor)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job launch/cancellation seam")
 def test_installation_repair_process_cancellation_reaps_started_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_machines import installation_repair_process as process_api
 

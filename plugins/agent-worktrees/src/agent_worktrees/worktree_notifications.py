@@ -14,7 +14,10 @@ def notify_worktree_changed(worktree_path: str | None, *, lock_path: Path | None
             or not Path(worktree_path).is_absolute()
         ):
             return False
-        from . import hook_ipc
+        from . import hook_ipc, resident_push
+
+        if resident_push.notify_local(worktree_path):
+            return True
 
         return hook_ipc.send_best_effort(
             hook_ipc.WORKTREE_CHANGE_KIND, {"cwd": worktree_path},

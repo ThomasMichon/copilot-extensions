@@ -341,7 +341,7 @@ def test_current_ci_uses_admitted_units_without_legacy_promotion_dispatch() -> N
     assert set(jobs) == {"checks", "unit-tests", "pr-gate"}
     assert "inputs.promotion_run" not in json.dumps(ci)
     units = jobs["unit-tests"]
-    assert units["timeout-minutes"] == 5
+    assert units["timeout-minutes"] == 10
     assert units["permissions"] == {"contents": "read", "actions": "read"}
     assert "github.event_name != 'push'" in units["if"]
     assert set(jobs["pr-gate"]["needs"]) == {"checks", "unit-tests"}

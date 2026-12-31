@@ -1,0 +1,58 @@
+# Detection only. Replays the past week's PRs merged into dev against the
+# commits that landed while each was open, and keeps one tracking issue
+# listing the files that make PRs conflict. See tools/conflict_hotspots.py.
+name: Conflict hotspots
+
+on:
+  schedule:
+    # Weekly. The tool's default window is the 7 complete UTC days before the
+    # run, so consecutive runs are contiguous and each merged PR is counted once.
+    - cron: "43 9 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  # Serialize so a scheduled and a manual run cannot both create the issue.
+  group: conflict-hotspots
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  report:
+    name: replay merged PRs and report conflict hotspots
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # workflow_dispatch can target any ref; report only from reviewed tooling.
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Fetch dev history for the replay window
+        # 7-day window plus PRs that were open for up to ~7 weeks before
+        # merging; older PRs are reported as not replayed.
+        run: git fetch --no-tags --shallow-since=56.days origin +refs/heads/dev:refs/remotes/origin/dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Ensure the tracking label exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          gh label create conflict-hotspot
+          --repo "$GITHUB_REPOSITORY"
+          --color FBCA04
+          --description "Files that repeatedly make PRs conflict on dev"
+          --force
+      - name: Report
+        # Explicit bash runs with pipefail, so a failed issue write still fails the job.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          python tools/conflict_hotspots.py --repo "$GITHUB_REPOSITORY" --file-issue
+          | tee -a "$GITHUB_STEP_SUMMARY"

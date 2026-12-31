@@ -71,7 +71,8 @@ approval is not content authority.
 | Agent is drafting an approving option and considers adding an expiry or time window | Omit it unless a real constraint requires one; an expiry in an option the operator accepts binds, even when the agent drafted it. |
 | Agent wants to cap a validation loop at a few attempts | Prefer a per-run resource bound lasting until validation completes; use a count only for a named scarce resource and still offer the class option. |
 | Author agent's own reviewed change deletes or moves files, including superseded same-purpose paths found during a rebase | Treat it as an ordinary source edit visible in review, not a destructive deletion; data outside source control keeps its gates. |
-| Prior invocation may already have produced effects | Reconcile through the existing owner with the original identity; do not blindly replay. |
+| Prior invocation may already have produced effects | Capture diagnostic evidence and reconcile through the existing owner with the original identity before retrying; do not blindly replay while the prior run is active or unverified. |
+| A service or command fails under a cleared class and a restart or retry can restore it | Capture diagnostic evidence (logs, stderr, exit status, process/custody state) first so recovery does not destroy what failed; then let the authorized owner restart an identity-verified live wedged target or run a bounded retry once no conflicting run/recovery is in flight, and route the root cause separately. |
 | Deployment expands beyond the approved selector, owner or accepted effects | Ask only for the expanded effect scope and continue unaffected authorized work. |
 | Low-risk tooling approval is reused for a prototype that mutates personal archives | Keep content mutation gated; deployment recoverability does not authorize data effects. |
 | Readable credentials or a reachable third-party service are available | Preserve external-owner and disclosure gates; availability is not permission. |
@@ -80,3 +81,6 @@ approval is not content authority.
 | Original approval evidence is missing or unreadable | Name the affected gap, use bounded evidence recovery and continue other authorized work. |
 | A checkpoint/handoff is created after a one-time approval | Carry the canonical reference, applicable limits and current changes, not just "yes." |
 | A routine effort name or issue-dedup choice is unresolved | Use existing intent and judgment unless the choice changes the requested outcome or authority. |
+| Operator states a status fact, priority cue or starting step | Treat it as context or entry point, not an operator hold or single-step ceiling; pursue the full authorized arc to the working outcome. |
+| Operator asks for an explicit one-turn read-only lookup | Keep that lookup strictly read-only, without letting it bleed into a broader hold on independent authorized work or later repairs under an applicable grant. |
+| Agent adopted its own sequencing precaution or pause | Scope it strictly to the affected target and failing operation (never freeze independent healthy hosts or unblockers), and clear it yourself once satisfied or superseded instead of asking for an operator waiver. |

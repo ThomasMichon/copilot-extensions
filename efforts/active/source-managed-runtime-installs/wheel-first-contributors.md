@@ -126,6 +126,10 @@ paused/unadmitted.
 
 ## Per-app tracking
 
+For the current roster of commands and resident roles, their state owners
+and breadth-first validation order, see the [app manifest](portfolio-manifest.md).
+The counts and qualifications below describe their original snapshots.
+
 The canonical inventory is `tools/python_project_inventory.py`'s runtime roots,
 their `pyproject.toml` entry points and standalone declarations. At this snapshot
 it yields **21 runtime roots**. The requested shared SSH Manager library is a

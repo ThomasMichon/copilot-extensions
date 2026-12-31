@@ -191,11 +191,16 @@ class ReviewActivity:
 
     def __post_init__(self) -> None:
         _text(self.reviewer)
-        if self.status not in ("initial", "updated", "head-reviewed", "order-unknown", "unknown"):
+        if self.status not in (
+            "initial", "updated", "head-reviewed", "changes-requested", "order-unknown", "unknown",
+        ):
             raise ValueError("invalid review activity")
         if self.review_id is not None:
             _integer(self.review_id, 1)
-        if self.status in ("updated", "head-reviewed") and self.review_id is None:
+        if (
+            self.status in ("updated", "head-reviewed", "changes-requested")
+            and self.review_id is None
+        ):
             raise ValueError("review activity requires its original review identity")
 
 
@@ -274,6 +279,8 @@ def project(
     if review_activity is not None:
         if review_activity.status in ("initial", "updated"):
             reasons.append("initial-review" if review_activity.status == "initial" else "follow-up")
+        elif review_activity.status == "changes-requested" and not reasons:
+            return result("waiting", "changes-requested-on-head")
         elif not reasons:
             return result("unavailable", (
                 "reviewed-base-unknown" if review_activity.status == "head-reviewed"

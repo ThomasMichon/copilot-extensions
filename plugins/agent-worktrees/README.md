@@ -14,6 +14,27 @@ sibling plugin to use local worktree isolation. Those sibling plugins compose
 gracefully when installed (extra picker pivots, cross-machine delegation,
 CodeSpace/container resolvers), but their absence only disables those features.
 
+The payload command admits its selected completed application interpreter through
+prepared-only UV selection before cache-policy queries, readiness probes, ordinary
+entry and any boot-trace prune launch. Missing UV/admission support refuses before
+application execution without downloading or installing prerequisites. Explicit
+setup prepares them; existing context, fallback, first-use and terminal routing
+owners remain unchanged.
+
+The handwritten payload gate retains fixed-cause native refusal evidence and
+forwards ordinary commands through its optional same-selected-interpreter
+command archive. Windows uses the archive's existing bounded report/trace writer;
+POSIX automatic reporting remains disabled. Readiness keeps its isolated probe,
+cache flags and terminal ownership remain unchanged, and missing evidence support
+warns without changing the original command or result. Records exclude command
+arguments, stdin and application streams; see
+[command evidence](../../libs/process-telemetry/README.md).
+
+Automatic hook handling establishes managed-repository membership before
+resident lifecycle priority or shared policy-lock admission. Unmanaged callers
+return the existing no-op result without waiting for that lock. Managed callers
+retain normal policy evaluation and its bounded unavailable response on contention.
+
 For exclusive cross-machine resources, the [lease reference](skills/worktree/references/leases.md)
 documents ordinary acquisition and optional `--released-only` acquisition,
 which refuses expired-but-unreleased holders. Existing callers remain unchanged.
@@ -73,7 +94,7 @@ read-only admission checks, and the allocation/launch distinction.
 
 For optional encrypted PR attribution with an already configured agent-vault
 KeePass database, use `identity-vault setup/status/verify` or the
-[setting-up-pr-identity skill](skills/setting-up-pr-identity/SKILL.md).
+[setting-up-pr-identity skill](runbooks/setting-up-pr-identity/RUNBOOK.md).
 The [local setup flow](docs/identity-vault.md) reuses one shared owner key and
 persists only installation-scoped source selection; routine reads remain
 cache-only and require no vault unlock.
@@ -219,6 +240,24 @@ its finite-process helpers under `~/.agent-worktrees/bin/`, alongside the
 runtime resolvers. This keeps controller routing independent of the legacy
 `payload-dir` snapshot marker. Payload-local commands retain their own helpers;
 older or unconfigured runtimes retain the existing Manager fallback.
+
+Marketplace-backed Source application setup also publishes the canonical PowerShell and
+POSIX runtime resolvers from its installed wheel into the installation's `bin/`.
+Existing Manager launchers can therefore select the completed application slot
+without an earlier native installation. Setup requires both packaged resolvers
+before updating either file and preserves project registries and unrelated
+commands.
+
+Worktrees installed under `<suite>/apps/agent-worktrees/versions/<version>`
+uses its own slot instead of looking up a marketplace payload. The user must
+select `new` in `~/.copilot-extensions/install-footprint`; a missing or legacy
+selection does not let the app write to the legacy installation instead.
+Staging prepares the environment without publishing commands. During setup,
+Worktrees reads `<suite>/registry`, uses `<suite>/repos/<project>` for project
+state, and publishes registered project commands in the app's `bin/`.
+Monitor routing and locks belong to the app root; the rebuildable roster
+database is `state/worktrees-current.sqlite3` under that root. These paths
+do not migrate legacy records or transfer an active service.
 
 `update --inventory --json` advertises
 `project_controller_delegation` version 1 only when the running engine and
@@ -661,12 +700,18 @@ Bridge's exact-head ACP resume uses `resolve --no-resume
 --native-resume-session <id>` for the selected existing worktree. The returned
 command retains the worktree owner's process-exclusion guard through backend
 execution and rechecks native identity, process liveness and pending intent at
-the actual invocation boundary. A `finalizing` worktree refuses even before its
-cleanup lock is acquired. A live or unknown incumbent refuses; a dry-run
-plan is not launch authority. Mux embodiment takes that same per-worktree guard
-before creating a new execution leg. Older owners reject the new flag rather
-than silently returning an unfenced launch. The caller-facing mode contract is
-owned by the [Bridge resume reference](../agent-bridge/skills/agent-bridge/references/cli-commands.md#session-management).
+the actual invocation boundary. Any pre-existing staged launch seed (including an
+unconfirmed handoff) is preserved untouched via `--admission-only
+--preserve-seed-id` rather than consumed or rejected, matching CLI mux
+embodiment (`embody --bridge-acquisition`). Non-managed worktrees already in
+`complete`/`completed`/`finalized` status are admitted when their prepared
+status matches; mid-launch transitions into a terminal status, `finalizing`/
+`archived` worktrees, and terminal managed worktrees remain refused. A live or
+unknown incumbent refuses; a dry-run plan is not launch authority. Mux
+embodiment takes that same per-worktree guard before creating a new execution
+leg. Older owners reject the new flag rather than silently returning an unfenced
+launch. The caller-facing mode contract is owned by the [Bridge resume
+reference](../agent-bridge/skills/agent-bridge/references/cli-commands.md#session-management).
 
 Native mux embodiment additionally holds a per-worktree kernel lifecycle lease
 through its final check and mux invocation. Cleanup, managed removal and
@@ -758,52 +803,28 @@ provisional current-owner check without reservation. Automatic recovery,
 startup enrollment and actual native seed-delivery qualification remain
 disabled/unresolved; Windows, macOS and container restart intents refuse.
 
-## Static instruction preparation
+## Retired instruction copies
 
-Startup copies every declared instruction unchanged in process, after applicable
-worktree allocation and complete paired-plugin composition. The outer launchers
-defer resolve-time copies and run
-`knowledge compose-plugins --prepare-projections` after maintenance, before
-starting Copilot. No packaged projection engine or authoring plugin is required.
-Resolve deferral uses a call-scoped environment hint, not a new mandatory
-argument, so an older runtime can still reach the launcher's update barrier.
-Direct CLI resolve calls retain preparation by default.
-The Manager's initial resolve also defers when it will hand off to those
-launchers. Direct consumers and explicit or persisted AHP sessions still
-prepare immediately. Final preparation targets the selected launch checkout,
-including knowledge-side launches, unless an explicit harness path was supplied.
-Generated instructions live under the ignored
-`.github/instructions/agent-worktrees-generated/` namespace; tracked and staged
-paths are protected before any batch copy or cleanup.
-Inputs must be regular files; a FIFO or other nonregular input fails before it
-can block the in-process publisher. On POSIX, foreground Git preflights retain
-the Manager's owned group. An operation timeout exits that preparation so the
-outer owner reaps remaining descendants before the launcher can continue.
-Bounded backup workers keep independent process-group ownership.
+Earlier releases copied declared plugin instruction templates into each
+checkout. Plugins now ship that policy as always-applied plugin rules, and
+computed facts stay in exact-session guidance files, so nothing is copied into
+a checkout any more.
 
-Failed paired allocation or composition retains a small pending marker in this
-worktree's existing Git-administrative guidance metadata. Both the final preflight and hook
-backup refuse partial publication until successful paired composition clears
-that marker. Explicit no-pair creation does not set it. Existing worktree
-identities and checked-in guidance remain usable; pair repair is separate from
-static copying.
+Worktree create and resume, SessionStart and the launch preparation step
+(`knowledge compose-plugins --prepare-projections`, kept as a compatibility
+flag) remove what the retired publisher left behind:
 
-Successful preparation is generation-bound and reused across create/resume,
-Bridge and SessionStart while settings, payload identity/inputs, generated
-outputs and Git protection evidence remain current. Unchanged reads do not
-rebuild or copy the set. An unavailable payload yields an explicit partial
-result while safe independent sources are copied; unresolved old outputs and
-reviewed fallback remain, and no complete-readiness receipt is issued.
-Partial ownership history also prevents a valid provider from overwriting an
-unresolved provider's existing slot. Proven healthy slots remain updateable;
-unknown legacy slots wait for a complete preparation rather than being guessed.
-SessionStart queues a bounded backup only when current preparation is absent.
-Its late completion is surfaced once through the next post-tool hook:
-refreshed files require restart/new context for discovery, not an assertion
-that the running model admitted them. Idle sessions are not awakened and no
-automatic restart or runtime update is introduced. See
-`docs/patterns/worktree-scoped-dynamic-guidance.md` in the source repository.
+- untracked regular files under `.github/instructions/agent-worktrees-generated/`
+  and the directories that become empty;
+- the exact `/.github/instructions/agent-worktrees-generated/` rule in the
+  repository's `info/exclude`, once no worktree still has that directory, with
+  every other byte preserved;
+- the retired publisher's own metadata in this worktree's Git administrative
+  directory.
 
+Cleanup never touches tracked or staged files, never follows links or reparse
+points and never acts outside that directory. It is bounded, idempotent and
+quiet. A failure is reported in the result and never blocks startup.
 ## PowerShell post-tool hook
 
 The legacy-context PowerShell `postToolUse` hook contacts an already-running
@@ -839,6 +860,13 @@ See the [Configuration Reference](docs/config-reference.md#same-machine-ahp-sess
 and [CLI Reference](docs/cli-reference.md#session-lifecycle).
 
 ## Balanced Profile Assignment
+
+Native conversation Resume, including recovery and restart Resume, leaves
+model selection to Copilot's saved conversation. Worktrees does not convert
+machine-wide `model` or `effortLevel` defaults into CLI overrides on that path.
+This preserves Fusion's routing/tier separately from named-model reasoning
+effort. Explicit launch arguments still win. New conversations retain default
+injection, and context, permissions and other launch preferences are unchanged.
 
 Agent-worktrees can optionally assign eligible new interactive session
 generations from a user-owned pool of existing `copilot_profiles` using a
@@ -953,7 +981,7 @@ committing their names to topology. Their canonical role/local locus is
 read-only discovery; the emitted pair policy never authorizes anchor writes,
 standalone knowledge-agent allocation or cleanup. Existing relationship
 metadata keeps its original policy provenance. See
-[related repos](skills/agent-worktrees-related/SKILL.md) for collision,
+[related repos](runbooks/agent-worktrees-related/RUNBOOK.md) for collision,
 canonical-registration and older-provider behavior. Pair retrofit and actual
 write/finalization lifecycle remain separate native-owner operations.
 
@@ -970,20 +998,20 @@ standalone-behavior changes.
 | Skill | Description |
 |-------|-------------|
 | [worktree](skills/worktree/SKILL.md) | Worktree lifecycle -- creation, finalization, cleanup, safety rules |
-| [finalizing-worktrees](skills/finalizing-worktrees/SKILL.md) | Focused closeout entrypoint; completion/disposition versus physical removal |
-| [cleaning-worktrees](skills/cleaning-worktrees/SKILL.md) | Explicit cleanup-pass entrypoint; retained children, history and owner-qualified removal |
-| [git-collaboration](skills/git-collaboration/SKILL.md) | Pull-forward and shared feature-branch git primitives |
-| [service-lifecycle](skills/service-lifecycle/SKILL.md) | Service installer patterns -- deploy, update, status |
+| [finalizing-worktrees](runbooks/finalizing-worktrees/RUNBOOK.md) | Focused closeout entrypoint; completion/disposition versus physical removal |
+| [cleaning-worktrees](runbooks/cleaning-worktrees/RUNBOOK.md) | Explicit cleanup-pass entrypoint; retained children, history and owner-qualified removal |
+| [git-collaboration](runbooks/git-collaboration/RUNBOOK.md) | Pull-forward and shared feature-branch git primitives |
+| [service-lifecycle](runbooks/service-lifecycle/RUNBOOK.md) | Service installer patterns -- deploy, update, status |
 | [copilot-extensions-setup](skills/copilot-extensions-setup/SKILL.md) | Bootstrap agent-worktrees and optional sibling plugins |
-| [agent-worktrees-wsl-provision](skills/agent-worktrees-wsl-provision/SKILL.md) | Provision the current project in WSL |
-| [agent-worktrees-repos](skills/agent-worktrees-repos/SKILL.md) | Repos registry -- known repos and source roots |
-| [agent-worktrees-related](skills/agent-worktrees-related/SKILL.md) | Directional related-repo index and locus/delegation plan |
-| [resolving-state-home](skills/resolving-state-home/SKILL.md) | Native stateless-harness state routing and paired knowledge-worktree resolution |
+| [agent-worktrees-wsl-provision](runbooks/agent-worktrees-wsl-provision/RUNBOOK.md) | Provision the current project in WSL |
+| [agent-worktrees-repos](runbooks/agent-worktrees-repos/RUNBOOK.md) | Repos registry -- known repos and source roots |
+| [agent-worktrees-related](runbooks/agent-worktrees-related/RUNBOOK.md) | Directional related-repo index and locus/delegation plan |
+| [resolving-state-home](runbooks/resolving-state-home/RUNBOOK.md) | Native stateless-harness state routing and paired knowledge-worktree resolution |
 | [repairing-worktrees](skills/repairing-worktrees/SKILL.md) | Diagnose/repair worktree+session health via `doctor` |
-| [create-setup-script](skills/create-setup-script/SKILL.md) | Generate repo-specific session setup scripts |
+| [create-setup-script](runbooks/create-setup-script/RUNBOOK.md) | Generate repo-specific session setup scripts |
 | [working-cross-repo](skills/working-cross-repo/SKILL.md) | Good-citizen workflow for work in another registered repo |
 | [tracing-claimant-graphs](skills/tracing-claimant-graphs/SKILL.md) | Trace resource claims back to their owning worktree |
-| [setting-up-pr-identity](skills/setting-up-pr-identity/SKILL.md) | Set up and verify a shared vault-backed PR identity key |
+| [setting-up-pr-identity](runbooks/setting-up-pr-identity/RUNBOOK.md) | Set up and verify a shared vault-backed PR identity key |
 
 ## Hooks
 
@@ -1046,10 +1074,33 @@ behavior; an already-loaded older extension is not retroactively changed.
 
 | Hook | Trigger | What it does |
 |------|---------|--------------|
-| `preToolUse` | Managed-session tool calls | Runs statelessness, cross-repo, and anchor-write guards from the selected payload/runtime |
-| `postToolUse` | Managed-session tool results | Delivers disposition/binding advisories and invalidates affected resident observations |
+| `preToolUse` | Managed-session write/shell tool calls | Runs statelessness, cross-repo, and anchor-write guards from the selected payload/runtime |
+| `postToolUse` | Managed-session write/shell tool results | Delivers disposition/binding advisories and invalidates affected resident observations |
 | `sessionStart` | Managed-session start | Emits worktree/account/machine context, reload guidance, runtime bootstrap hints, repo-plugin provisioning, project hooks, session registration, anchor hygiene, and provision checks |
 | `sessionEnd` | Managed-session end | Uses original source evidence to close the matching activation, not a replacement; legacy unqualified records retain their prior behavior. Ending an interval does not conclude the resumable session |
+
+### Tool hook scope
+
+Both tool hooks declare a `matcher` naming exactly the guards' write and shell
+tools (`create`, `edit`, `apply_patch`, ..., `bash`, `powershell`, ...). The
+host full-matches it against each tool name before starting the hook, so
+read-only and coordination tools (`view`, `grep`, `glob`, `sql`, `read_bash`,
+`read_agent`, `task`, ...) start no shell, Python or monitor round-trip. A
+plugin test keeps the matcher equal to the guards' tool sets, so no policy
+decision or mutation invalidation is lost. Advisory signals change fidelity:
+
+- The disposition nudge's call counter counts write/shell calls only, so
+  `AGENT_WORKTREES_NUDGE_CALLS` is a write/shell call budget.
+- The time threshold, the late-guidance notice and the binding reminder are
+  delivered at the next write/shell call instead of the next tool call.
+- Read-only stretches no longer renew the resident monitor's idle grace; an
+  idle-exited monitor restarts on the next demand.
+- Contextual-installation diagnostics appear on write/shell calls only.
+
+The opt-in resident pre-tool and post-tool implementations register through
+the SDK, which does not apply the command-hook matcher. Both resident
+callbacks return immediately for tools outside the same matched set (pre-tool
+only while the attested guard sources are current).
 
 The standalone hook client disables bytecode writes before loading its first
 payload helper, including when session admission returns no-op. Importing the
@@ -1371,22 +1422,64 @@ not activate it.
 
 `AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION=command` is the default. Exact
 `resident` selects the experimental SDK pre-tool implementation; command entries
-then return before policy work. The host and all extension/command children must
+yield only after a successful resident callback publishes a session-scoped,
+live-process handover proof. Without that proof they evaluate normally, including
+when the extension never loads or its process exits. The host and all extension/command children must
 inherit the same launch-time value. Setting only
 `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` does not register a second hook.
-Resident mode also needs that interpreter; unavailable policy construction returns
-bounded recovery context without a fabricated permission decision, not a second
-command-policy evaluation. Confirmed protected violations retain their deny/ask
-outcomes. No live settings are changed and automatic hot handback is not provided. Keep command mode until
+Resident mode uses the owning installation's current or last-known-good slot
+interpreter unless that variable names one explicitly; unavailable policy
+construction returns bounded recovery context without a fabricated permission
+decision and leaves the command path active. Confirmed protected violations
+retain their deny/ask outcomes. No live settings are changed. The proof is not
+an atomic per-event transfer or a check of the SDK transport; keep command mode until
 matched complete-path measurements demonstrate a gain and the host's lifecycle
 is qualified. See the [resident pre-tool contract](docs/architecture.md#opt-in-resident-pre-tool-pilot)
 for selection, conservative failure behavior and lifetime limitations.
+
+On Windows, resident mode sends each matched event that needs no caller-only
+context to the running status monitor, with the same request and guard
+evaluation as the Windows command hook, instead of starting the Python policy.
+Any unavailable, refused, partial (boundary) or truncated evaluation falls back
+to the Python policy for that event, so no guard decision is relaxed. The
+monitor evaluates only when the guard sources it loaded match the caller's, so a
+monitor still running after a plugin update falls back too. POSIX keeps the
+Python policy.
 
 ACP and other hosts without a qualified extension registration/lifecycle keep
 `command` mode. Do not export `resident` as a machine-wide default: the ENV value
 selects a qualified session launch, not a feature-detection or failover mechanism.
 ACP command-hook compatibility and measured whole-path gains remain transition
 gates, not inferred benefits of moving code into an extension.
+
+### Post-tool implementation selection
+
+`AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION=command` is the default. Exact
+`resident` (with no `COPILOT_EXTENSIONS_CONTEXT`) makes the extension send each
+matched post-tool event straight to the running status monitor over its existing
+hook transport. Both command wrappers, the cached PowerShell entry and
+`hook_client.py postToolUse` yield only with the same live-process handover proof,
+checked against the input's session. The host still starts
+the matched command entry's shell, because a hook file cannot skip an entry
+conditionally, but a proven entry exits before loading its policy script or Python. This
+removes the post-tool script, interpreter and IPC client work from each matched
+write/shell call. Accounting, target invalidation,
+disposition and agenda nudges, and the binding reminder are computed by the same
+monitor code as the command path. Any other value is reported and keeps the
+command hook. A prepared installation context also keeps the command hook,
+because the extension cannot verify that context's resident.
+
+When the resident is unreachable, refuses the request or exceeds the 500 ms
+budget, Windows reports the condition once per reason and does not replay the
+call, matching the command hook's no-replay rule after a possibly delivered send.
+POSIX runs the same local advisory fallback as the command hook, within one
+two-second deadline shared with the request. A slower fallback is terminated
+(escalating to SIGKILL) and reaped before the call returns, the overrun is
+reported, and the call returns no advisory. Like resident
+pre-tool, this needs the extension to load in the session. ACP and other hosts
+without extension hooks keep `command`, and the value is set for a qualified
+session launch rather than exported machine-wide. See the
+[resident post-tool contract](docs/architecture.md#opt-in-resident-post-tool-path).
 
 ## Read-only state-root request API
 

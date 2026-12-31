@@ -506,4 +506,6 @@ async def test_retained_reattach_does_not_reap_an_unconfirmed_original_child(
     assert manager._host_index._path.read_bytes() == before
     reaper.assert_not_called()
     socket.close.assert_awaited()
-    client.adopt_session.assert_not_called()
+    # Only the pre-initialization id binding ran; the confirmed-reattach
+    # adoption is never reached for an unconfirmed child.
+    client.adopt_session.assert_called_once_with(NATIVE)

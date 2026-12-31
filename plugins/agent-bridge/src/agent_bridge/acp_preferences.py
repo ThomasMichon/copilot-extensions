@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Callable
@@ -95,8 +96,9 @@ class AcpPreferencesMixin:
         against the *select* options the agent advertised in its
         ``session/new`` / ``session/load`` response. Only options the agent
         actually offers (with the desired value among their choices) are set,
-        and only when they differ from the current value. Caller-settings mode
-        retains its degrade-safe fallback. Target-settings mode requires actual
+        and only when they differ from the current value. Both policies confirm
+        RPC results before reporting application. Caller-settings mode retains
+        its degrade-safe fallback. Target-settings mode requires actual
         readback of model/effort and fails startup if that intent is unverified;
         unsupported context is reported without a false effectiveness claim.
         Retained-load reconciliation supplies frozen caller intent and forces
@@ -106,10 +108,33 @@ class AcpPreferencesMixin:
         if not self._connection or not self._acp_session_id:
             return
         target_mode = self.preference_source == "target-settings"
+        if getattr(self, "resume_preferences", None):
+            import time
+            from .resume_preferences import (
+                _LIVE_RESUME_PREFERENCES_TIMEOUT_S,
+                apply_verified_resume_preferences,
+            )
+
+            pref_timeout = float(
+                getattr(self, "_resume_preferences_timeout_s", _LIVE_RESUME_PREFERENCES_TIMEOUT_S)
+            )
+            deadline = time.monotonic() + pref_timeout
+            outer_deadline = getattr(self, "_resume_preferences_outer_deadline", None)
+            if isinstance(outer_deadline, (int, float)):
+                deadline = min(deadline, float(outer_deadline))
+            await apply_verified_resume_preferences(
+                self, config_options, requested=self.resume_preferences,
+                target_mode=target_mode, before_effect=before_effect,
+                deadline=deadline,
+            )
+            return
+        if isinstance(config_options, (list, tuple)):
+            self._verified_options = config_options
         if target_mode:
             self._preferences_ready = False
             self._verified_options = config_options
         preserving = target_mode and (resuming or bool(self.confirmed_preferences))
+        caller_preserving = not target_mode and resuming and bool(self.confirmed_preferences)
         if target_mode:
             receipt = self.target_preferences or {}
             self._emit("preference_resolution", {
@@ -142,23 +167,36 @@ class AcpPreferencesMixin:
                         if sources.get(key) != "launch-profile":
                             desired[key] = value
                 desired.update(self.launch_preferences)
+        elif caller_preserving:
+            desired = dict(self.confirmed_preferences)
         else:
+            from .acp_defaults import AcpDefaultsConfigError
+
             try:
-                desired = (
-                    dict(caller_preferences) if caller_preferences is not None
-                    else self._resolve_caller_preferences()
-                )
+                if caller_preferences is not None:
+                    desired = dict(caller_preferences)
+                elif getattr(self, "_pre_resolved_caller_preferences", None) is not None:
+                    desired = self._resolve_caller_preferences()
+                else:
+                    desired = await asyncio.to_thread(self._resolve_caller_preferences)
+            except AcpDefaultsConfigError:
+                raise
             except Exception as exc:
                 log.debug("ACP model-config resolution failed: %s", exc)
                 desired = {}
         # Explicit requests precede inherited defaults and profile selections.
-        if self.model_override and not preserving:
+        if self.model_override and not preserving and not caller_preserving:
             desired[_ACP_MODEL_CONFIG_ID] = self.model_override
-        if self.effort_override and not preserving:
+        if self.effort_override and not preserving and not caller_preserving:
             desired[_ACP_EFFORT_CONFIG_ID] = self.effort_override
         if target_mode and self.context_override and not preserving:
             desired["context"] = self.context_override
         if not desired and not target_mode:
+            if resuming:
+                selected = self._selected_preferences(config_options)
+                if selected.get("model"):
+                    self.confirmed_preferences = selected
+                    self._emit("preference_selected", dict(selected))
             return
 
         # Index the advertised options by id -> (current_value, {allowed values}).
@@ -179,12 +217,13 @@ class AcpPreferencesMixin:
         applied: dict[str, str] = {}
         fallbacks: list[dict[str, Any]] = []
         unconfirmed: set[str] = set()
+        readback_confirmed = True
         config_ids = [_ACP_MODEL_CONFIG_ID, _ACP_EFFORT_CONFIG_ID]
-        if target_mode:
+        if target_mode or (caller_preserving and "context" in desired):
             config_ids.append("context")
         for config_id in config_ids:
             key = config_id
-            if target_mode and key == "context":
+            if (target_mode or caller_preserving) and key == "context":
                 config_id = "context" if "context" in advertised else "context_tier"
             value = desired.get(key)
             if not value:
@@ -217,34 +256,33 @@ class AcpPreferencesMixin:
                 continue
             if before_effect is not None:
                 before_effect()
+            # A mutation can change live state even when its RPC fails, raises,
+            # or returns no readback; clear cached options unless valid readback
+            # replaces them so a later live resume cannot trust a stale snapshot.
+            readback_confirmed = False
+            mutated_readback: Any = None
             try:
                 result = await self._connection.set_config_option(
                     config_id=config_id,
                     session_id=self._acp_session_id,
                     value=value,
                 )
-                if target_mode:
-                    readback = _cfg_attr(result, "config_options", "configOptions")
-                    if not isinstance(readback, (list, tuple)):
-                        unconfirmed.add(key)
-                        fallbacks.append({"config": config_id, "requested": value,
-                                          "reason": "readback-unavailable"})
-                        continue
-                    self._verified_options = readback
-                    advertised = _config_index(readback, grouped=True)
-                    unconfirmed.clear()
-                    actual = next((
-                        _cfg_attr(option, "current_value", "currentValue")
-                        for option in readback
-                        if _cfg_attr(option, "id", "id") == config_id
-                    ), None)
-                    if actual != value:
-                        fallbacks.append({"config": config_id, "requested": value,
-                                          "reason": "not-confirmed", "actual": actual})
-                        continue
-                    applied[config_id] = actual
-                else:
-                    applied[config_id] = value
+                readback = _cfg_attr(result, "config_options", "configOptions")
+                if not isinstance(readback, (list, tuple)):
+                    unconfirmed.add(key)
+                    fallbacks.append({"config": config_id, "requested": value,
+                                      "reason": "readback-unavailable"})
+                    continue
+                mutated_readback = readback
+                advertised = _config_index(readback, grouped=True)
+                readback_confirmed = True
+                unconfirmed.clear()
+                actual = (advertised.get(config_id) or (None, set()))[0]
+                if actual != value:
+                    fallbacks.append({"config": config_id, "requested": value,
+                                      "reason": "not-confirmed", "actual": actual})
+                    continue
+                applied[config_id] = actual
                 log.info(
                     "ACP session %s: set %s=%s", self._acp_session_id, config_id, value,
                 )
@@ -255,9 +293,25 @@ class AcpPreferencesMixin:
                     {"config": config_id, "requested": value, "reason": "rpc-failed",
                      "error": str(exc)}
                 )
+            finally:
+                self._verified_options = mutated_readback
 
-        if target_mode:
-            effective = self._selected_preferences(self._verified_options)
+        if not target_mode:
+            for key, value in tuple(applied.items()):
+                actual = (advertised.get(key) or (None, set()))[0] if readback_confirmed else None
+                if actual != value:
+                    applied.pop(key)
+                    if not any(item["config"] == key for item in fallbacks):
+                        fallback: dict[str, Any] = {
+                            "config": key, "requested": value,
+                            "reason": "not-confirmed" if readback_confirmed
+                            else "readback-unavailable",
+                        }
+                        if readback_confirmed:
+                            fallback["actual"] = actual
+                        fallbacks.append(fallback)
+        else:
+            effective = self._selected_preferences(self._verified_options) if readback_confirmed else {}
             final_options = _config_index(self._verified_options, grouped=True)
             for key in unconfirmed:
                 effective.pop(key, None)
@@ -275,7 +329,8 @@ class AcpPreferencesMixin:
                         ) for item in fallbacks
                     ):
                         fallbacks.append({"config": key, "requested": desired[key],
-                                          "reason": "not-offered" if desired[key] not in final_allowed
+                                          "reason": "readback-unavailable" if not readback_confirmed
+                                          else "not-offered" if desired[key] not in final_allowed
                                           else "not-confirmed",
                                           "actual": effective.get(key)})
             failed_keys = {
@@ -299,13 +354,36 @@ class AcpPreferencesMixin:
                 "applied": dict(applied),
                 "fallbacks": fallbacks,
             })
+        if (
+            not target_mode and readback_confirmed
+            and not unconfirmed and not fallbacks and applied
+        ):
+            effective_caller: dict[str, str] = {}
+            for option_key in ("model", "reasoning_effort", "context", "context_tier"):
+                entry = advertised.get(option_key)
+                if entry is not None:
+                    current_val = clean(entry[0])
+                    if current_val:
+                        norm_key = "context" if option_key == "context_tier" else option_key
+                        effective_caller[norm_key] = current_val
+            if effective_caller.get("model"):
+                self.confirmed_preferences = effective_caller
+                self._emit("preference_selected", dict(effective_caller))
         if target_mode:
+            provider_selected = self.provider_intent or receipt.get("provider_selected")
+            allow_native_default = (
+                self._local_target_settings and not preserving
+                and receipt.get("status") in {"resolved", "missing"} and not provider_selected
+            )
             required_failures = [
                 item for item in fallbacks
                 if item["config"] in {"model", "reasoning_effort"}
             ]
             if not desired.get("model"):
-                required_failures.append({"config": "model", "reason": "intent-unavailable"})
+                if not allow_native_default:
+                    required_failures.append({"config": "model", "reason": "intent-unavailable"})
+                elif not effective.get("model"):
+                    required_failures.append({"config": "model", "reason": "native-default-unconfirmed"})
             if required_failures:
                 status = "error" if any(
                     item["reason"] in {"rpc-failed", "readback-unavailable", "not-confirmed"}
@@ -319,7 +397,8 @@ class AcpPreferencesMixin:
                     f"target-settings {status}: required model/effort was not verified"
                 )
             self._emit("preference_application", {
-                "status": "applied", "requested": desired, "effective": effective,
+                "status": "applied" if applied else "unsupported" if desired else "native-default",
+                "requested": desired, "effective": effective,
                 "context_failures": [
                     item for item in fallbacks
                     if item["config"] in {"context", "context_tier"}

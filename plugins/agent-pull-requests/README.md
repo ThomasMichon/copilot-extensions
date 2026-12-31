@@ -1,22 +1,46 @@
 # agent-pull-requests
 
+Native admission failures use packaged command evidence. Legacy and selected
+cell application dispatch use the same selected interpreter's archive; the
+cell adapter retains its separate isolated bootstrap. Windows entry/report
+scopes are supported; the POSIX automatic report worker stays disabled.
+Missing evidence assets warn and preserve the original path without runtime
+acquisition. Records exclude PR bodies, arguments, input and diagnostic values;
+local entry is not provider acceptance.
+
 The optional [filtered-population profile](docs/filtered-populations.md) composes
 driver-aware expressions, inert named sets and independently owned continuing
 subscriptions through the existing foreground service/store/observer.
 It requires explicitly selected generation-three state and executing native
 population support; unselected profiles and defaults remain unchanged.
 
-Cross-repository pull-request commands for Copilot CLI sessions that need to
-act on `owner/repo` targets **without** requiring a local checkout of that repo.
+Canonical author-side and cross-repository pull-request CLI for Copilot CLI
+sessions — covering both local worktree PRs (via `agent-pull-requests <verb>`
+or `<repo> pull-requests <verb>`) and checkout-free `--repo owner/repo` targets.
 
-Configuration: [canonical owner reference](docs/configuration.md). PR/provider
+Configuration: [canonical owner reference](docs/configuration.md) (including
+[PR state caching](docs/configuration.md#pr-state-caching)). PR/provider
 preferences remain delegated to Worktrees; this plugin has no independent YAML.
 
-This plugin is the extraction from `agent-worktrees`' worktree-bound PR
-commands into a separate, API-first surface:
+This plugin replaces the author-side PR command surface formerly housed under
+`agent-worktrees`:
 
-- `agent-worktrees` remains unchanged and fully supported.
-- `status`, `create`, `merge`, and `wait` are all implemented.
+- **Canonical author surface:** `create`, `push`, `update` (including `--push`),
+  `list`, `status`, `checks`, `wait`, `cursor`, `merge`, `ready`, `nudge`,
+  `complete`, `diff`, `threads`, `comment`, `review`, `abandon`, `set`,
+  `research`, `bar`, and `rounds` are reachable via `agent-pull-requests <verb>`
+  and `<repo> pull-requests <verb>` through project binstubs. Targeting
+  requirements are verb-specific (for example, `list` always requires `--repo`,
+  `set` operates only on the active tracked worktree, and cross-repo `push`
+  requires pinned workspace arguments) — see [docs/cli-reference.md](docs/cli-reference.md)
+  and [docs/author-operations.md](docs/author-operations.md) for per-verb flags.
+- **Backward compatibility:** legacy `agent-worktrees` PR verbs (`create-pr`,
+  `pr-status`, `pr-watch`, `pr-merge`, etc.) remain available as deprecated
+  aliases that emit a suppressible stderr notice; internal peer calls from
+  `agent-pull-requests` suppress the notice automatically.
+- `--format table|json|jsonl` on `[DATA]` reads; `--dry-run`, SQLite-WAL
+  `--key` idempotency, outbound `@mention` neutralization, and `$CE_JOB_ID`
+  emergent-PR capture on `[PROC]` mutations.
 - Native [on-demand thread reads](docs/cli-reference.md#native-threads)
   reuse the existing configured Worktrees provider owner without a target checkout.
 - Native [unified-diff reads](docs/cli-reference.md#native-diff) use that same
@@ -27,6 +51,11 @@ commands into a separate, API-first surface:
 - Optional [existing-owner HTTP reports](docs/watch-gateway.md#optional-existing-owner-report-reads)
   preserve those native bodies and exits through the admitted Gateway; source
   host injection is not installed HTTP adoption or principal-bound review evidence.
+- Optional [consumer telemetry command v1](docs/consumer-telemetry-command.md)
+  emits content-free `pull_requests.lifecycle.v1` invocation records when
+  explicitly admitted by `consumer-telemetry.json` in the validated
+  installation state root (managed installs) or `~/.agent-pull-requests`
+  (legacy installs).
 
 ## Installation
 
@@ -45,6 +74,25 @@ Before completing or selecting a legacy runtime generation, both native
 installers run its actual CLI in isolation with `--help`. A successful package
 import alone is not candidate health; a failed entry point leaves the prior
 selection and completion intact.
+
+Standalone legacy `install`, `update` and `provision` prepare UV and the
+shared exact managed installer Python before source-identity reads or Windows
+driver entry. The source helper does not borrow an application slot, ambient
+Python or the Windows launcher. Source-qualified `stamp` requires those
+prerequisites already prepared; `status` and `uninstall` do not acquire them.
+Closed-wheel inputs keep their explicitly admitted Python/UV binding.
+Standalone application construction uses the shared managed-only Python 3.11
+constructor with inherited Python/project selectors and UV configuration
+isolated for that operation. The early helper remains independently versioned.
+The caller environment is restored before dependency installation, whose
+canonical seasoning and caller-relative feed/configuration policy is unchanged.
+Legacy removal also requires that exact managed helper already prepared.
+Both native adapters inspect it without acquiring prerequisites or searching
+ambient Python or launcher registrations, and refuse a selected executable,
+prefix, base prefix or base executable within the removal root. Missing
+preparation leaves runtime and durable state intact. This selection change
+does not alter application construction, state-removal policy or
+installation-cell admission.
 
 The Windows legacy `install`, `update`, and `provision` actions enter the finite
 native installation driver before staging, then adopt the finite launch broker
@@ -250,8 +298,11 @@ PowerShell command arguments travel as JSON data over stdin. PowerShell 7.3
 or newer with standard native argument passing is required through the final
 Python invocation, preserving empty arguments, multiline bodies and quotes.
 Older PowerShell hosts and batch command shims are refused before the target
-command executes; use the catalog's PowerShell command or a validated same-cell
-native peer. An empty selector is invalid, never a request for GitHub fallback.
+command executes. If lookup returns a Microsoft Store alias or package image,
+the adapter selects an unpackaged `pwsh.exe` from `PATH` or the standard
+PowerShell 7 installation directory; it does not change `PATH` or retry a launch
+outside caller-owned process containment. An empty selector is invalid, never
+a request for GitHub fallback.
 Native watch snapshots use this same command adapter and shared 60-second read
 budget. A longer deadline does not make incomplete policy evidence complete.
 
@@ -1193,8 +1244,30 @@ An older owned, completed selected runtime remains usable under current
 management receipts until an installer-driven update selects its replacement.
 The follow-on command preserves the caller's outside-payload working directory,
 argument vector, standard streams and native exit status. Context-bearing
-invocation requires an existing Python 3.10+ interpreter; this prerequisite does
-not affect native legacy first-touch installation.
+invocation selects its independently declared managed bootstrap through
+prepared-only UV inspection, never ambient `python` or `python3`. After strict
+cell selection, the selected application interpreter also passes the shared
+exact-addressed UV admission; metadata is revalidated after that bounded lookup
+before application entry. The helper and application may use different declared
+Python versions. Missing UV, prepared Python or admission support refuses without
+acquisition or implicit provisioning. Legacy READY commands use the same
+prepared-only application admission; their existing native first-touch
+installation driver remains the owner of the separate missing-runtime route.
+PowerShell forwarding keeps argument data in a per-invocation file under
+an owner-private temporary directory, removed before application entry. It does
+not consume command stdin, expand long bodies on the native command line or
+publish them in process-wide environment variables.
+Python startup sanitization happens in the selected child, not by clearing the
+caller's Python environment or changing its console encoding. Legacy module
+entry uses an isolated control process and foreground application child with the
+same admitted interpreter; other application startup/cache variables remain in
+that child's environment. Governed entry retains its existing isolated helper
+and application-child model.
+
+The [inert command controls](tests/README.md) exercise both
+dispatch paths with real prepared interpreters, without PR/provider, network,
+broker or service effects. Canonical governance and complete-selection
+regressions remain in `tests/test_cell_invocation.py`.
 
 A live lease-only holder without
 verifiable same-cell ownership blocks activation, even when its legacy endpoint

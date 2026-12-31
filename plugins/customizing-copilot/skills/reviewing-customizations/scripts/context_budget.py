@@ -6,14 +6,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from scan_agents import repo_owned_agent_files
 from scan_plugin_sources import PluginSource, _load_json, _plugin_hook_files
 from scan_skills import split_frontmatter
 from scan_text_files import PRUNE_DIRS
-from instruction_projections import instruction_delivery_inventory
+from troubleshooting_index import always_apply_rules
 
 TOKEN_HEURISTIC_CHARS = 4
 ADDITIONAL_CONTEXT_EVENTS = {
@@ -27,7 +29,7 @@ _DYNAMIC_CAPTURE_SESSION_ID = "scan-customizations-dynamic-capture"
 _DYNAMIC_CAPTURE_TIMEOUT_MARGIN_S = 5.0
 
 
-def _walk_named_files(root: Path, filename: str):
+def _walk_named_files(root: Path, filename: str) -> Iterator[Path]:
     """Yield named files without descending into excluded directory trees."""
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [name for name in dirnames if name not in PRUNE_DIRS]
@@ -48,7 +50,7 @@ def _text_metrics(text: str, *, byte_count: int | None = None) -> dict[str, int]
     }
 
 
-def _sum_metrics(entries: list[dict]) -> dict[str, int]:
+def _sum_metrics(entries: list[dict[str, Any]]) -> dict[str, int]:
     keys = ("characters", "bytes", "words", "estimated_tokens")
     return {key: sum(int(entry[key]) for entry in entries) for key in keys}
 
@@ -80,8 +82,8 @@ def _measure_files(
     *,
     frontmatter_only: bool = False,
     aliases: tuple[tuple[Path, str], ...] = (),
-) -> list[dict]:
-    entries: list[dict] = []
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
     for path in sorted(paths, key=lambda p: str(p)):
         try:
             raw = path.read_bytes()
@@ -223,9 +225,9 @@ def _hook_documents(
     root: Path,
     plugin_sources: list[PluginSource],
     home: Path,
-) -> list[tuple[Path, str, dict, tuple[tuple[Path, str], ...]]]:
+) -> list[tuple[Path, str, dict[str, Any], tuple[tuple[Path, str], ...]]]:
     """Collect file and inline hook declarations without running them."""
-    documents: list[tuple[Path, str, dict, tuple[tuple[Path, str], ...]]] = []
+    documents: list[tuple[Path, str, dict[str, Any], tuple[tuple[Path, str], ...]]] = []
     repo_hook = root / "hooks.json"
     if repo_hook.is_file():
         documents.append((repo_hook, "repository", _load_json(repo_hook), ()))
@@ -252,15 +254,15 @@ def _hook_documents(
         if isinstance(hooks, dict):
             aliases = ((home / ".copilot", alias),) if source == "user-settings" else ()
             documents.append((path, source, {"hooks": hooks}, aliases))
-    for source in plugin_sources:
-        footprint = source.payload_root
+    for plugin_source in plugin_sources:
+        footprint = plugin_source.payload_root
         for path in sorted(_plugin_hook_files(footprint)):
             documents.append(
                 (
                     path,
-                    f"plugin:{source.origin}",
+                    f"plugin:{plugin_source.origin}",
                     _load_json(path),
-                    ((footprint, f"plugin:{source.origin}"),),
+                    ((footprint, f"plugin:{plugin_source.origin}"),),
                 )
             )
     return documents
@@ -270,11 +272,11 @@ def _hook_registrations(
     root: Path,
     plugin_sources: list[PluginSource],
     home: Path,
-) -> tuple[list[dict], list[dict], list[dict]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Enumerate hook declarations without invoking or exposing commands."""
-    context_capable: list[dict] = []
-    prompt_hooks: list[dict] = []
-    not_additional_context_capable: list[dict] = []
+    context_capable: list[dict[str, Any]] = []
+    prompt_hooks: list[dict[str, Any]] = []
+    not_additional_context_capable: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for path, source, data, aliases in _hook_documents(root, plugin_sources, home):
         key = (str(path.resolve()), source)
@@ -337,6 +339,7 @@ def _run_sandboxed_session_start_hook(
         **os.environ,
         "HOME": str(sandbox_home),
         "USERPROFILE": str(sandbox_home),
+        "COPILOT_HOME": str(sandbox_home.resolve() / ".copilot"),
         "COPILOT_PLUGIN_ROOT": str(plugin_root),
         "PLUGIN_ROOT": str(plugin_root),
         "CLAUDE_PLUGIN_ROOT": str(plugin_root),
@@ -380,9 +383,9 @@ def capture_dynamic_session_files(
     root: Path,
     plugin_sources: list[PluginSource],
     home: Path,
-) -> tuple[list[dict], list[dict]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Invoke each plugin-owned sessionStart command hook once, sandboxed."""
-    errors: list[dict] = []
+    errors: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(
         prefix="scan-customizations-dynamic-home-",
         ignore_cleanup_errors=True,
@@ -443,6 +446,25 @@ def capture_dynamic_session_files(
     return file_entries, errors
 
 
+def _plugin_rule_entries(root: Path, plugin_sources: list[PluginSource]) -> list[dict[str, Any]]:
+    """Measure the bodies of always-applied plugin rules; Copilot loads only the body.
+
+    A plugin can arrive both from settings and from an installed-plugin scan,
+    so each rule file is counted once, by resolved path.
+    """
+    entries: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for source in plugin_sources:
+        aliases = ((source.payload_root, f"plugin:{source.origin}"),)
+        for path, body in always_apply_rules(source.payload_root):
+            key = path.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append({"path": _display_path(path, root, aliases), **_text_metrics(body)})
+    return sorted(entries, key=lambda entry: str(entry["path"]))
+
+
 def build_context_budget(
     root: Path,
     plugin_sources: list[PluginSource] | None = None,
@@ -450,7 +472,7 @@ def build_context_budget(
     home: Path | None = None,
     owned_agent_roots: tuple[Path, ...] = (),
     capture_dynamic: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Build a counts-only context inventory."""
     sources = plugin_sources or []
     home = home or Path.home()
@@ -472,18 +494,16 @@ def build_context_budget(
         aliases=plugin_aliases,
     )
     context_hooks, prompt_hooks, other_hooks = _hook_registrations(root, sources, home)
-    static_entries = repo_always_entries + repo_conditional_entries + personal_entries + custom_entries
-    dynamic_entries: list[dict] = []
-    dynamic_errors: list[dict] = []
+    rule_entries = _plugin_rule_entries(root, sources)
+    static_entries = (
+        repo_always_entries + repo_conditional_entries + personal_entries + custom_entries + rule_entries
+    )
+    dynamic_entries: list[dict[str, Any]] = []
+    dynamic_errors: list[dict[str, Any]] = []
     if capture_dynamic:
         dynamic_entries, dynamic_errors = capture_dynamic_session_files(root, sources, home)
     known_totals_entries = static_entries + metadata_entries + dynamic_entries
-    try:
-        delivery_budget = instruction_delivery_inventory(root, repo_always)
-    except ValueError as exc:
-        delivery_budget = {"validation_errors": [{"error": str(exc)}]}
     return {
-        "instruction_delivery": delivery_budget,
         "token_estimate": {
             "heuristic": "ceil(unicode_characters / 4)",
             "characters_per_token": TOKEN_HEURISTIC_CHARS,
@@ -494,6 +514,7 @@ def build_context_budget(
             "repository_conditional_instruction_files": repo_conditional_entries,
             "personal_copilot_files": personal_entries,
             "custom_instruction_dir_files": custom_entries,
+            "plugin_always_apply_rule_files": rule_entries,
         },
         "metadata_upper_bounds": {
             "totals": _sum_metrics(metadata_entries),
@@ -526,7 +547,7 @@ def build_context_budget(
     }
 
 
-def _print_context_budget(budget: dict) -> None:
+def _print_context_budget(budget: dict[str, Any]) -> None:
     static = budget["static_instruction_payloads"]
     metadata = budget["metadata_upper_bounds"]
     dynamic = budget.get("dynamic_session_files")
@@ -539,6 +560,7 @@ def _print_context_budget(budget: dict) -> None:
         ("Nested repo instructions", len(static["repository_conditional_instruction_files"]), _sum_metrics(static["repository_conditional_instruction_files"])),
         ("Personal Copilot", len(static["personal_copilot_files"]), _sum_metrics(static["personal_copilot_files"])),
         ("Custom instruction dirs", len(static["custom_instruction_dir_files"]), _sum_metrics(static["custom_instruction_dir_files"])),
+        ("Plugin always-apply rules", len(static["plugin_always_apply_rule_files"]), _sum_metrics(static["plugin_always_apply_rule_files"])),
         ("Metadata upper bound", len(metadata["files"]), metadata["totals"]),
     ):
         print(

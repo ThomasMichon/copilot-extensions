@@ -5,8 +5,9 @@
   attribute fleet-wide CPU/GPU/RAM/disk/network activity back to the fabric that
   caused it
 - **Scope:** leaf (concrete cross-cutting capability)
-- **Status:** Active
-- **Last revised:** 2026-10-22
+- **Status:** Superseded
+- **Last revised:** 2026-12-12
+- **Supersedes / superseded by:** Superseded by [`visions/telemetry/README.md`](../telemetry/README.md) (consolidated as Layer 1 process/operation provenance inside the unified 4-layer telemetry architecture; see [`docs/COMPATIBILITY.md`](../../docs/COMPATIBILITY.md)).
 - **Reality docs:** [`plugins/agent-dispatch/src/agent_dispatch/telemetry.py`](../../plugins/agent-dispatch/src/agent_dispatch/telemetry.py) ·
   [`plugins/agent-bridge/src/agent_bridge/telemetry.py`](../../plugins/agent-bridge/src/agent_bridge/telemetry.py)
   — the existing generic telemetry seam (fail-open sink registration, the

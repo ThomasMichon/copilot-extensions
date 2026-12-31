@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 import hashlib
 import json
 import sqlite3
@@ -20,7 +19,12 @@ if TYPE_CHECKING:
 def stopped_event(record: HostRecord, native: str, created: float) -> str:
     # Bind the retry to this session incarnation and the exact locked record.
     # Do not put its endpoint or attachment credentials in observable history.
-    identity = json.dumps([native, created, asdict(record)], sort_keys=True, separators=(",", ":"))
+    from .session_host.host_record_v2 import record_wire
+
+    # The v1 row (no v2 fields), so the settlement of a v1 launch is unchanged.
+    row = record_wire(record)
+    row.pop("launch_secret", None)
+    identity = json.dumps([native, created, row], sort_keys=True, separators=(",", ":"))
     return json.dumps({"status": "stopped", "trigger": "host_exit",
                        "settlement": hashlib.sha256(identity.encode()).hexdigest()}, sort_keys=True)
 
@@ -29,6 +33,14 @@ class Completion(NamedTuple):
     reason: str
     timestamp: float
     event_id: int
+
+
+def matches_stopped_receipt(conn: sqlite3.Connection, sid: str, receipt: str, updated_at: float) -> bool:
+    last = conn.execute(
+        "SELECT data_json,timestamp FROM events WHERE session_id=? AND event_type='session_state_changed' "
+        "ORDER BY event_id DESC LIMIT 1", (sid,),
+    ).fetchone()
+    return last is not None and (last["data_json"], last["timestamp"]) == (receipt, updated_at)
 
 
 def reconcile_idle(db: Database, conn: sqlite3.Connection, sid: str, completion: Completion) -> bool:

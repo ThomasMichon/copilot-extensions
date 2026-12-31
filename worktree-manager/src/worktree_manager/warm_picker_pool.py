@@ -14,8 +14,10 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from agent_procutil import no_window_kwargs
+from agent_procutil._daemon_instance_owner import mkdir_private
 from agent_remote_driver.mux_observation_types import Observation
 from zdd.diagnostics import process_start_time
 
@@ -62,7 +64,8 @@ class WarmPickerPool:
         self._accepting = True
         self._last_spawn = 0.0
 
-    def _mux(self, *args: str) -> subprocess.CompletedProcess:
+    def _mux(self, *args: str) -> subprocess.CompletedProcess[str]:
+        assert self.mux is not None
         return subprocess.run(
             [self.mux, *self.mux_args, *args], stdin=subprocess.DEVNULL, capture_output=True,
             text=True, timeout=3, env=scrub_session_credentials(dict(os.environ)),
@@ -70,7 +73,7 @@ class WarmPickerPool:
         )
 
     def _alive(self, slot: Slot) -> bool:
-        if not mux_discovery.passive_cli_supported(self.mux):
+        if not self.mux or not mux_discovery.passive_cli_supported(self.mux):
             return self._native_observation(slot).presence()
         return self._mux("has-session", "-t", slot.session).returncode == 0
 
@@ -87,7 +90,7 @@ class WarmPickerPool:
     def _incarnation(self, slot: Slot) -> str | None:
         from .mux_discovery import _valid_native_incarnation
 
-        if not mux_discovery.passive_cli_supported(self.mux):
+        if not self.mux or not mux_discovery.passive_cli_supported(self.mux):
             observed = self._native_observation(slot)
             return observed.incarnation if observed.presence() else None
         result = self._mux("display-message", "-p", "-t", slot.session, "#{session_id}:#{session_created}")
@@ -102,7 +105,8 @@ class WarmPickerPool:
             pid = ready["pid"]
             context = ready.get("context")
             valid_context = (
-                isinstance(context, dict)
+                self.context is not None
+                and isinstance(context, dict)
                 and set(context) == {*CONTEXT_KEYS, "environment_sha256"}
                 and all(context.get(key) == self.context[key] for key in CONTEXT_KEYS)
                 and isinstance(context.get("environment_sha256"), str)
@@ -146,7 +150,7 @@ class WarmPickerPool:
             "worktree_manager.warm_picker_worker", str(directory),
             str(os.getpid()), str(self.owner_start),
         )
-        directory.mkdir(parents=True, mode=0o700)
+        mkdir_private(directory, parents=True)
         slot = Slot(directory, "picker-" + identifier, time.monotonic())
         if os.name == "nt":
             powershell = shutil.which("pwsh")
@@ -166,6 +170,7 @@ class WarmPickerPool:
             nesting = {"TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION",
                        "PSMUX_CLAUDE_TEAMMATE_MODE"}
             environment = {key: value for key, value in environment.items() if key.upper() not in nesting}
+        assert self.mux is not None
         self._slots.append(slot)
         result = subprocess.run(
             [self.mux, *self.mux_args, "new-session", "-d", "-s", slot.session, "--", *command],
@@ -227,7 +232,7 @@ class WarmPickerPool:
                 self._last_spawn = now
                 self._spawn()
 
-    def acquire(self, payload: dict) -> dict:
+    def acquire(self, payload: dict[str, Any]) -> dict[str, Any]:
         from .runtime_identity import route_version
 
         if self.owner_start is None:

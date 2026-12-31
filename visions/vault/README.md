@@ -3,7 +3,7 @@
 - **Subject:** Portable credential lifecycle and authentication transaction authority
 - **Scope:** leaf (cross-cutting service)
 - **Status:** Active
-- **Last revised:** 2026-11-15
+- **Last revised:** 2026-12-17
 - **Reality docs:** [agent-vault](../../plugins/agent-vault/README.md),
   [credential relay](../../libs/credential-relay/README.md)
 
@@ -77,6 +77,16 @@ retrieval may perform its normal refresh; a cache-only or guaranteed
 noninteractive promise requires explicit provider support, not an assumption
 about the tool's name.
 
+Short-lived minted provider tokens (such as Azure CLI AAD access tokens) are
+cached across processes by Vault whenever practical so separate caller
+processes reuse still-valid tokens instead of repeating expensive provider CLI
+cold starts. Cached tokens are keyed by provider, resource/audience, and
+provider profile state (so account or subscription changes invalidate prior
+entries automatically), bounded by both token expiry margin and a hard TTL
+ceiling, protected at rest (DPAPI on Windows, owner-private storage on POSIX),
+coalesced single-flight when served by the resident Vault service, and
+invalidated immediately on provider authentication rejection.
+
 ### durable-client-independent-transactions
 
 Headless clients can submit authentication-required requests without opening
@@ -144,6 +154,13 @@ Disconnected local authority can continue its own authorized work. Work owned
 elsewhere remains visibly unavailable or pending; disconnection does not create
 a competing durable owner or justify serving stale, expired or revoked access.
 
+User-interactive machines host `agent-vault` credential relays that supply
+authenticated provider tokens on the operator's behalf, while non-interactive
+hosts and every fleet container carry a lightweight `agent-vault` Gateway
+client to request short-lived, scope-bound tokens on demand through the
+Gateway. Declarative fleet configuration selects the relay installation profile
+and service lifecycle through the ordinary update pipeline.
+
 ### optional-user-owned-artifact-carrier
 
 An explicitly selected [user-state carrier](../user-state-carriers/README.md),
@@ -152,6 +169,31 @@ artifacts across authorized machines. Transport never acquires credential
 lifecycle authority, unlock material or the right to merge conflicting Vault
 state. Reusing that provider for health or preferences does not disclose
 credentials or make those capabilities depend on Vault availability.
+
+### footprint-registry-and-multi-repo-scope
+
+Vault resolves registered repositories from the active suite footprint registry
+rather than retired legacy roots, and scopes commands cleanly by command class:
+
+- **Aggregate fleet/cache commands** (cache population, status, inspection,
+  verification, diagnostics, and context inspection) scope narrowly when invoked
+  inside a repository checkout, via a project-scoped wrapper (`<repo> vault`),
+  or with an explicit project selector, and otherwise sweep all opted-in
+  registered repositories (with an explicit all-projects override when invoked
+  from inside a checkout). Multi-repo sweeps resolve each repository's declared
+  targets against its own root and group execution by backing vault so each
+  distinct store unlocks at most once.
+- **Single-entry commands** (entry reads and mutations, excluding the aggregate
+  fleet/cache operations above) require one unambiguous vault context: explicit
+  project, wrapper, or vault selector first; then current repository context
+  (for repository-scoped invocations); then a unique opted-in registered
+  repository; then a configured machine default vault. Repository-independent
+  callers — including machine-hoisted MCP definitions with no owning repository
+  — bypass ambient checkout CWD so an incidental working directory never
+  substitutes another repository's vault for the machine default. When no
+  selector, owning context, or machine default uniquely resolves a backing
+  vault across multiple opted-in repositories, single-entry commands fail
+  closed rather than guessing.
 
 ## Behaviors
 

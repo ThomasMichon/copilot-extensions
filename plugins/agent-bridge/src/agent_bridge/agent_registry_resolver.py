@@ -16,6 +16,7 @@ from machine_transport import AmbiguousMachineError, find_machine_entry
 from .agent_registry_common import (
     AgentConfig,
     AmbiguousAgentError,
+    coalesced_provider_refresh,
     parse_worktree_capability,
 )
 from .agent_registry_discovery import DiscoveryResult, _ProviderDiscoveryMixin
@@ -28,6 +29,7 @@ from .hosting_policy import (
 from .provider_sources import ProviderManifest
 from .remote_acp_catalog import RemoteAcpCatalog, reconcile_remote_rows
 from .remote_acp_config import is_remote_address
+from .ssh_command_guard import refuse_unless_codespace
 from .topology import MachineConfig, SshEnvironment
 from .transport import PluginRef, SpawnTarget
 
@@ -46,10 +48,14 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         topology_warnings: list[str] | None = None,
         local_execution_space: str | None = None,
         resolved_local_identity: tuple[str | None, str] | None = None,
+        inventory_sources: dict[str, AgentConfig] | None = None,
+        repository_inventory_unavailable: bool = False,
     ) -> None:
         from . import agent_registry as compat
 
         self._agents = agents
+        self.inventory_sources = dict(inventory_sources or {})
+        self.repository_inventory_unavailable = repository_inventory_unavailable
         self.remote_acp_catalog: RemoteAcpCatalog | None = None
         self._machines = machines
         self._topology_errors = list(topology_errors or [])
@@ -58,6 +64,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         self._last_incomplete_namespaces: list[str] = []
         self._provider_scan_ts: float = 0.0
         self._provider_scan_ttl: float = 10.0
+        self._provider_refresh_state: Any = None
         self._provider_entries: dict[str, ProviderManifest] = {}
         self._provider_manifests: dict[str, ProviderManifest] = {}
         self._provider_namespaces: set[str] = set()
@@ -289,6 +296,9 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
             )
         return self._resolve_static(agent_name)
 
+    async def refresh_provider_resolvers_async(self, *, force: bool = False) -> DiscoveryResult:
+        return await coalesced_provider_refresh(self, force=force)
+
     async def resolve_async(
         self, agent_name: str, sender_repo: str | None = None,
         *, activate: bool = False, allow_elevation: bool = True,
@@ -299,19 +309,14 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         resolver: NamespaceResolver | None
         if is_remote_address(agent_name):
             return await asyncio.to_thread(self._resolve_remote, agent_name, sender_repo)
-        self.refresh_provider_resolvers()
+        await self.refresh_provider_resolvers_async()
         ns = self._parse_namespaced_agent(agent_name)
         if ns:
             prefix, name = ns
             if prefix == "admin" and not allow_elevation:
                 raise ValueError("This request does not support elevated targets")
             resolver = self._namespace_resolvers[prefix]
-            log.info(
-                "Resolving namespaced agent %s:%s via %s resolver",
-                prefix,
-                name,
-                prefix,
-            )
+            log.info("Resolving namespaced agent %s:%s via %s resolver", prefix, name, prefix)
             reference = await self._require_namespace_hosting(prefix, name, activate=activate)
             if reference is not None:
                 return reference
@@ -673,6 +678,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
             )
 
         if config.spawn_command:
+            refuse_unless_codespace(config.spawn_command, config.codespace, agent=agent_name)
             return SpawnTarget(
                 type="command",
                 spawn_command=config.spawn_command,
@@ -865,6 +871,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
             "auto_discovered": config.auto_discovered,
             "derived": config.derived,
             "provider": config.provider,
+            "worktree_discovery": bool(config.worktree_discovery),
             "supports_worktrees": parse_worktree_capability(config.supports_worktrees),
         }
 
@@ -947,9 +954,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
         go through :class:`AgentRosterCache` (e.g. the daemon's own
         pre-topology-ready placeholder resolver, or a test that exercises
         the resolver directly)."""
-        outcome = await asyncio.to_thread(self._scan_provider_report, force=False)
-        if not isinstance(outcome, DiscoveryResult):
-            self._apply_provider_report(*outcome)
+        await self.refresh_provider_resolvers_async()
         catalog = self.remote_acp_catalog
         remote_report = getattr(catalog, "contribution_report", None)
         result = (

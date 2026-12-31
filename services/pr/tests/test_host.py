@@ -271,6 +271,20 @@ def test_passive_readiness_refuses_stale_future_malformed_and_oversize(tmp_path:
     assert main(["ready", "--status", str(path)]) == 1
 
 
+def test_ready_cli_does_not_load_service_owners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for module in ("hosting", "local_client", "filtered_client", "evaluation_client", "http_master"):
+        monkeypatch.setitem(sys.modules, f"agent_pull_requests_service.{module}", None)
+    path = tmp_path / "status.json"
+    instant = int(time.time())
+    hosting._publish(path, {
+        "schema": "agent-pull-requests.service-status", "version": 1,
+        "ready": True, "observed_at": instant, "expires_at": instant + 3,
+    })
+    assert main(["ready", "--status", str(path)]) == 0
+
+
 def test_passive_reader_does_not_stop_writer_on_windows_replace_sharing(tmp_path: Path) -> None:
     path = tmp_path / "status.json"
     value = {

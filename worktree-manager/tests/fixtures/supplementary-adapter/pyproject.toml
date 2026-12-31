@@ -1,0 +1,21 @@
+# Thin Python packaging adapter for a non-Python application (test fixture).
+# The wheel carries prebuilt, content-addressed artifacts as package data; the
+# setup callback verifies them and delegates to the application's own lifecycle.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hello-native"
+version = "1.0"
+requires-python = ">=3.10"
+
+[project.scripts]
+hello-native = "hello_native_adapter:main"
+
+[tool.setuptools.package-data]
+hello_native_adapter = ["artifacts/*"]
+
+[tool.copilot-extensions.application]
+setup = ["--adapter-setup"]
+start = []

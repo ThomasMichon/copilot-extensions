@@ -62,10 +62,11 @@ from . import (
     tracking,
     tracking_claims,
     tracking_session_registry,
+    venv_reclaim,
 )
 from .config import Config, RepoConfig
-from .checkout_data import preservation_reason
-from .finalize_lock import FinalizeLock
+from .checkout_data import preservation_hint, preservation_reason
+from .finalize_lock import FinalizeLock as FinalizeLock
 from .finalize_support import authority_fenced_write as _authority_fenced_write
 from .finalize_support import dry_run_finalize_preview as _dry_run_finalize_preview
 from .finalize_support import rollback_finalizing_freeze as _rollback_finalizing_freeze
@@ -685,9 +686,7 @@ def _reconcile_merged_pointers(
                 "rev-parse", upstream, cwd=anchor, check=False
             ).stdout.strip()
             if up_sha:
-                git_ops.git(
-                    "branch", "-f", branch, up_sha, cwd=anchor, check=False
-                )
+                git_ops.force_branch(branch, up_sha, cwd=anchor)
     except Exception:
         pass
 
@@ -771,7 +770,7 @@ def _push_changes_pr(
 
     from .pr_publication_labels import validate_scope
     validate_scope(repo.pr, pushed_pr)
-    if not feature:
+    if not feature or pushed_pr is None:
         output.err("PR mode: no tracked PR feature branch to update.")
         return False
     from . import pr_publish
@@ -781,18 +780,12 @@ def _push_changes_pr(
         return False
     push_to = push_target.remote
 
-    # Revalidate recorded head names too: set-pr or legacy records can predate
-    # create-pr's attribution guard and must not republish a leaking branch.
-    from .providers.attribution import BranchLeakError, validate_effective_head
-    try:
-        # Physical metadata and execution owners are independently private.
-        validate_effective_head(
-            feature, worktree_id=worktree_id,
-            machine=(config.machine, record.machine, record.execution_machine),
-            source_attribution=repo.pr.source_attribution,
-        )
-    except BranchLeakError as exc:
-        output.err(str(exc))
+    from . import identity_marker
+    preflight_err = identity_marker.preflight_push_attribution(
+        worktree_id, feature, config, record, pushed_pr,
+    )
+    if preflight_err:
+        output.err(preflight_err)
         return False
 
     if not git_ops.is_clean(cwd=worktree_path):
@@ -839,7 +832,10 @@ def _push_changes_pr(
             tracking_session_registry.record_repo_fetch_confirmed(record.repo)
 
         if on_wt:
-            git_ops.git("branch", "-f", feature, "HEAD", cwd=worktree_path, check=False)
+            refused = git_ops.force_branch(feature, "HEAD", cwd=worktree_path, config=config)
+            if refused:
+                output.err(f"{refused} Nothing was pushed.")
+                return False
 
         # push-changes always updates an already-published PR head -- lease
         # the push against its LAST-OBSERVED tip, never a live re-query
@@ -916,10 +912,8 @@ def _resolve_content_ref(
 
 
 def _pr_finalize_precondition(
-    record: tracking.WorktreeRecord,
-    repo: RepoConfig,
-    worktree_path: str,
-    anchor: str,
+    record: tracking.WorktreeRecord, repo: RepoConfig, worktree_path: str,
+    anchor: str, *, upstream_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, str | None]:
     """Check whether a PR-mode worktree's work is safely upstream.
 
@@ -946,9 +940,8 @@ def _pr_finalize_precondition(
     #     checkout ref (#4400), or the PR merged with nothing beyond its head.
     from . import finalize_landing
     from . import finalize_open_pr_gate as fopg
-    content_ref = fopg.resolve_precondition_ref(
-        feature, record.worktree_id, worktree_path, cwd=cwd)
-    landed, why, evidence = finalize_landing.pr_content_landed(record, repo, content_ref, cwd=cwd)
+    content_ref = fopg.resolve_precondition_ref(feature, record.worktree_id, worktree_path, cwd=cwd)
+    landed, why, evidence = finalize_landing.pr_content_landed(record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides, live_checkout=bool(worktree_path and Path(worktree_path).exists()))
     if landed is not None:
         return landed, why
     evidence_note = f"\n{finalize_landing.describe(evidence)}" if evidence else ""
@@ -956,21 +949,12 @@ def _pr_finalize_precondition(
     # (3) DETACHED mode only: "code is upstream in an OPEN PR" (feature branch on
     #     the remote) is an early ok. keep-alive never consults the feature
     #     branch -- it tracks only alignment with origin/<default>.
-    if strategy == "detach" and feature and git_ops.remote_branch_exists(remote, feature, cwd=cwd):
-        local = git_ops.git("rev-parse", feature, cwd=cwd, check=False)
-        remote_ref = git_ops.git("rev-parse", f"{remote}/{feature}", cwd=cwd, check=False)
-        if local.returncode == 0 and remote_ref.returncode == 0:
-            ahead = git_ops.git(
-                "rev-list", "--count", f"{remote}/{feature}..{feature}",
-                cwd=cwd, check=False,
-            )
-            if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
-                return False, (
-                    f"Feature branch '{feature}' has unpushed commits. Run "
-                    f"'agent-worktrees push-changes' to update the PR branch, "
-                    f"then finalize."
-                )
-        return True, None
+    if strategy == "detach":
+        detach_result = finalize_landing.detach_feature_ready(
+            remote, feature, content_ref, cwd=cwd, upstream_overrides=upstream_overrides,
+        )
+        if detach_result is not None:
+            return detach_result
 
     # (4) Not upstream. Guide by mode -- never point at a (possibly deleted)
     #     feature branch as the fix.
@@ -1072,7 +1056,7 @@ def _settle_current_session_claim(
                 ensure_monitor=(
                     _smr._ensure_status_monitor if _smr._status_monitor_enabled() else None
                 ),
-                min_version=3,
+                min_version=6,
             )
         if result.get("error") == "rejected":
             raise ExecutionSpaceError(result["message"])
@@ -1188,6 +1172,15 @@ def _worktree_branch(
     return f"worktree/{worktree_id}"
 
 
+def _hydration_hold(record: tracking.WorktreeRecord | None, worktree_path: str, worktree_id: str) -> bool:
+    from .checkout_hydration_catalog import is_dehydrated, is_dehydrated_checkout
+
+    if (record is not None and is_dehydrated(record)) or is_dehydrated_checkout(worktree_path):
+        output.err(f"Worktree {worktree_id} is dehydrated; rehydrate it before finalizing.")
+        return True
+    return False
+
+
 @repository_identity_scope()
 def validate_and_finalize(
     worktree_id: str,
@@ -1256,6 +1249,10 @@ def validate_and_finalize(
         except Exception as exc:
             output.err(f"Cannot finalize {worktree_id}: {exc}")
             return False
+    # A dehydrated checkout is held, not finalizable: refuse before any
+    # abandonment publication, obligation re-homing or ledger freeze.
+    if _hydration_hold(record, worktree_path, worktree_id):
+        return False
     branch = _worktree_branch(record, worktree_id)
     checkout_managed = record is None or record.checkout_managed
 
@@ -1326,17 +1323,21 @@ def validate_and_finalize(
     _advise_other_live_sessions(record, current_session_ref)
     # pr-merge-obligation-gate defense 2: refresh the tracked PR(s) against
     # the provider right before the obligation gate reads the local ledger
-    # (the same shared `_reconcile_active_pr` create-pr/pr-ready/pr-status/
-    # the Picker's sweep/pr-reconcile all use), so an out-of-band `set-pr`
+    # (the same observation `_reconcile_active_pr` makes for create-pr/pr-ready/
+    # pr-status/the Picker's sweep/pr-reconcile), so an out-of-band `set-pr`
     # (no provider read) gets its first real confirmation here. Best-effort:
     # degrades to local state, never blocking on the reconcile itself.
-    if record is not None and repo.pr.enabled:
-        from . import pr_ops as _pr_ops
+    if record is not None and (repo.pr.enabled or record.prs):
+        from . import pr_provider_observation as _observation
+
+        # Git and provider reads stay outside the record lock; the fenced write
+        # only persists each answer against its PR's unchanged authority.
+        observed = _observation.observe_active_prs(record, config)
 
         def reconcile(fresh: tracking.WorktreeRecord) -> None:
             if record_guard is not None:
                 record_guard(fresh)
-            _pr_ops._reconcile_active_pr(fresh, config, best_effort=True)
+            _observation.persist_active_prs(fresh, observed, best_effort=True)
 
         fresh = _authority_fenced_write(yaml_path, config, reconcile)
         record = fresh if fresh is not None else record
@@ -1364,11 +1365,14 @@ def validate_and_finalize(
     except ValueError as exc:
         output.err(str(exc))
         return False
+    upstream_overrides: dict[str, str] = {}
+    used_fetch_head = False
     if not local_only:
         print(f"Fetching from {repo.remote}...")
-        git_ops.fetch(repo.remote, cwd=anchor)
-    if not local_only and record and record.repo:
-        tracking_session_registry.record_repo_fetch_confirmed(record.repo)
+        resolved, upstream_overrides, used_fetch_head = finalize_landing.resolve_finalize_fetch(repo, record, pr_mode=pr_mode, worktree_path=worktree_path, anchor=anchor, wt_exists=wt_exists, upstream=upstream)
+        if resolved is None:
+            return False
+        upstream = resolved
 
     if local_only and (err := finalize_local.content_error(repo, worktree_path, branch, upstream)):
         output.err(err)
@@ -1389,7 +1393,7 @@ def validate_and_finalize(
         # a still-open PR (short of --force-open-pr). `detach` allows an
         # early ok once pushed; other strategies require a genuine merge
         # AND live content not exceeding that merged head.
-        ok, err = _pr_finalize_precondition(record, repo, worktree_path, anchor)
+        ok, err = _pr_finalize_precondition(record, repo, worktree_path, anchor, upstream_overrides=upstream_overrides)
         if not ok:
             output.err(err or "PR finalize precondition not met.")
             return False
@@ -1531,6 +1535,8 @@ def validate_and_finalize(
                         "refused until acceptance or decline/cancel resolves them."
                     )
                     return False
+                if _hydration_hold(record, worktree_path, worktree_id):
+                    return False
                 if unsettled and not abandon:
                     output.err(
                         f"Worktree {worktree_id} acquired {len(unsettled)} "
@@ -1584,21 +1590,27 @@ def validate_and_finalize(
             if not finalize_obligations.assert_producers_settled(record, worktree_id, emit_error=output.err):
                 _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
                 return False
+        if _hydration_hold(record, worktree_path, worktree_id):
+            _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
+            return False
         inside_worktree = git_ops.is_cwd_inside(worktree_path)
-        has_live_session = _has_live_session(record)
+        has_live_session = False if retain_checkout or inside_worktree else _has_live_session(record)
         from . import prune
         paired_pending = bool(
-            record is not None and record.is_paired
-            and prune.default_paired_sibling_final(record) is not True
+            record is not None and any((record.pair_id, record.pair_role, record.pair_ref, record.pair_kind))
+            and (
+                record.pair_kind != "anchor" or record.pair_role != "harness"
+                or prune.default_paired_sibling_final(record) is not True
+            )
         )
 
         # PR mode (#4400 round 16): re-validate BEFORE reconciliation --
         # its rebase can itself drop a just-landed EMPTY race commit,
         # narrowing that window.
+        recheck_fn = (lambda r, rp, wp, a: _pr_finalize_precondition(r, rp, wp, a, upstream_overrides=upstream_overrides)) if upstream_overrides else _pr_finalize_precondition
         if pr_mode and record is not None:
             from . import finalize_open_pr_gate
-            err = finalize_open_pr_gate.pr_precondition_recheck(
-                record, repo, worktree_path, anchor, precondition_fn=_pr_finalize_precondition)
+            err = finalize_open_pr_gate.pr_precondition_recheck(record, repo, worktree_path, anchor, precondition_fn=recheck_fn)
             if err:
                 output.err(err)
                 _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
@@ -1607,7 +1619,7 @@ def validate_and_finalize(
         # Reconcile local branch pointers with origin now that the content is
         # verified upstream, so a merged-but-not-yet-cleaned worktree stops
         # rendering as diverged in the picker (#1106).
-        if not local_only:
+        if not local_only and not used_fetch_head:
             _reconcile_merged_pointers(repo, worktree_path, anchor, branch)
         from .finalized_checkout import optional_snapshot
         finalized_identity = optional_snapshot(worktree_path) if Path(worktree_path).exists() else None
@@ -1616,16 +1628,12 @@ def validate_and_finalize(
             and not paired_pending and Path(worktree_path).exists()
         )
         data_blocker = preservation_reason(worktree_path) if removal_candidate else None
-        process_blocker = (
-            procs.checkout_retirement_blocker(worktree_path)
-            if removal_candidate and not data_blocker else None
-        )
+        process_blocker = procs.checkout_retirement_blocker(worktree_path) if removal_candidate and not data_blocker else None
+        data_blocker = data_blocker or (venv_reclaim.data_blocker(worktree_path) if removal_candidate and not process_blocker else None)
         # Recheck after inspection for both retained finalization and removal.
         # External writers can still race this check without a filesystem fence.
         if pr_mode and record is not None:
-            err = finalize_open_pr_gate.pr_precondition_recheck(
-                record, repo, worktree_path, anchor,
-                precondition_fn=_pr_finalize_precondition)
+            err = finalize_open_pr_gate.pr_precondition_recheck(record, repo, worktree_path, anchor, precondition_fn=recheck_fn)
             if err:
                 output.err(err)
                 _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
@@ -1668,9 +1676,9 @@ def validate_and_finalize(
                 )
             elif paired_pending and not inside_worktree and not has_live_session:
                 output.info(
-                    "Leaving the checkout and branch in place until BOTH paired "
-                    "worktrees are finalized. Finalize the sibling, then use "
-                    "normal cleanup; unknown sibling state remains a hold."
+                    "Leaving the paired checkout and branch in place. Finalize both "
+                    "members, then use cleanup --worktree-id <harness-id> --paired. "
+                    "Both members must be admitted together with no executing harness."
                 )
             else:
                 output.info(
@@ -1699,9 +1707,11 @@ def validate_and_finalize(
             )
         else:
             print("Removing worktree...")
+            if venv_blocker := venv_reclaim.predelete_blocker(worktree_path):
+                raise ValueError(venv_blocker)
             if not git_ops.remove_worktree(anchor, worktree_path):
                 output.warn("Could not remove worktree via git -- forcing directory removal.")
-            if reason := preservation_reason(worktree_path):
+            if reason := preservation_hint(worktree_path):
                 raise ValueError(reason)
 
             if local_only and branch == repo.default_branch:
@@ -1750,9 +1760,9 @@ def validate_and_finalize(
             wt_dir = Path(worktree_path)
             if wt_dir.exists():
                 for attempt in range(4):
-                    if reason := preservation_reason(wt_dir):
+                    if reason := preservation_hint(wt_dir):
                         raise ValueError(reason)
-                    shutil.rmtree(wt_dir, ignore_errors=True)
+                    venv_reclaim.rmtree_best_effort(wt_dir)
                     if not wt_dir.exists():
                         break
                     time.sleep(0.25 * (attempt + 1))
@@ -1779,6 +1789,8 @@ def validate_and_finalize(
             # Release settled outbound resources; children keep their prune gates.
             released = tracking_claims.release_all_resources(record, save=False)
             tracking.update_status(record, "finalized")
+            from . import claim_history as _finalized_history
+            _finalized_history.record_worktree_finalized(tracking.format_claim_ref(record.execution_machine, record.repo, worktree_id), worktree_id=worktree_id, machine=record.execution_machine, project=record.repo, worktree_path=str(worktree_path), branch=str(branch or ""))
             # Warn about (never auto-release) any real CodeSpace claim(s) this worktree still holds
             # in agent-codespaces' own lease store -- distinct from (and a necessary complement to)
             # the bookkeeping-only ledger release just above, which only clears THIS repo's own

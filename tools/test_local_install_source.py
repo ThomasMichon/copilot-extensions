@@ -13,8 +13,9 @@ import sys
 import tarfile
 import tempfile
 import time
+import zipfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -36,6 +37,7 @@ preparation_process: ModuleType = vars(local)["preparation_process"]
 if TYPE_CHECKING:
     from typing import Mapping, Protocol, TypedDict
     from build_toolchain_lock import ToolchainLock
+    from installer_engine import FrozenInputs
     from standalone_python_artifacts import ArtifactBuilder
     from install_source import ProjectSource
     from installer_dependency_policy import RetainedUVInstall
@@ -317,6 +319,19 @@ print(json.dumps(provider._application_export_paths(Path(sys.argv[2]), ("agent-c
     assert "plugins/agent-containers" in json.loads(result.stdout)
 
 
+@pytest.mark.parametrize("published", [False, True], ids=["source", "published"])
+def test_published_export_retains_the_process_ownership_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    for relative in ("plugins/agent-containers", "libs/agent-procutil"):
+        (tmp_path / relative).mkdir(parents=True)
+        (tmp_path / relative / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    monkeypatch.setattr(local, "_build_input_roots", lambda source, selected, builder: ())
+    selected = local._application_export_paths(tmp_path, ("agent-containers",), published=published)
+    assert ("libs/agent-procutil" in selected) is published
+    assert "plugins/agent-containers/pyproject.toml" in selected
+
+
 @pytest.mark.parametrize("platform", ["nt", "posix"])
 def test_extraction_preserves_modes_without_repeating_parent_or_writable_windows_chmod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str,
@@ -539,6 +554,114 @@ def test_source_materializes_declared_project_assets_and_libraries(repository: t
     assert cast('Callable[[Path], list[str]]', getattr(getattr(materialization, 'uer'), 'materialized_local_source_problems'))(payload) == []
 
 
+@pytest.mark.parametrize("option", ["no-projects", "no-main"])
+def test_published_applications_require_one_composed_selected_source(
+    repository: tuple[Path, str], tmp_path: Path, option: str,
+) -> None:
+    repo, main = repository
+    options: dict[str, dict[str, Any]] = {
+        "no-projects": {"projects": None},
+        "no-main": {"projects": ("example",)},
+    }
+    arguments = options[option]
+    with pytest.raises(ValueError, match="published applications require explicit projects"):
+        local.compose(
+            repo, main, None if option == "no-main" else main, tmp_path / "refused",
+            published_applications=True, **arguments,
+        )
+    assert not (tmp_path / "refused").exists()
+
+
+def test_finalized_main_adopts_its_own_published_applications_without_a_promotion_binding(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_runtime_promotion as promotion_owner
+    import materialize_source_applications as applications
+
+    repo, _seed = repository
+    project = repo / "plugins" / "first"
+    project.mkdir(parents=True)
+    (project / "pyproject.toml").write_text('[project]\nname = "first"\nversion = "1.0"\n')
+    preparation._git(repo, "add", ".")
+    preparation._git(
+        repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "-m", "Finalized Main",
+    )
+    main = preparation._git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(
+        promotion_owner, "compose", lambda *_a, **_k: pytest.fail("Main is not recomposed"),
+    )
+    bindings: list[bool] = []
+
+    def adopt(root: Path, project: Path, *, source_commit: str, source_tree: str, bound: bool) -> str:
+        assert source_commit == main
+        bindings.append(bound)
+        return project.name
+
+    monkeypatch.setattr(applications, "adopt_published", adopt)
+    local.compose(
+        repo, main, main, tmp_path / "prepared", projects=("first",),
+        finalized_main=True, published_applications=True,
+    )
+    assert bindings == [False]
+
+
+def test_published_applications_replace_each_selected_project_of_the_composed_source(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_runtime_promotion as promotion_owner
+    import materialize_source_applications as applications
+
+    repo, main = repository
+    for relative in ("plugins/first", "plugins/second"):
+        directory = repo / relative
+        directory.mkdir(parents=True)
+        (directory / "pyproject.toml").write_text(
+            f'[project]\nname = "{directory.name}"\nversion = "1.0"\n',
+        )
+    preparation._git(repo, "add", ".")
+    preparation._git(
+        repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "-m", "Two selected projects",
+    )
+    commit = preparation._git(repo, "rev-parse", "HEAD")
+    tree = preparation._git(repo, "rev-parse", f"{commit}^{{tree}}")
+    monkeypatch.setattr(
+        promotion_owner, "compose",
+        lambda *_args, **_kwargs: SimpleNamespace(tree=commit, export_paths=None),
+    )
+    adopted: list[tuple[Path, str, str, bool]] = []
+
+    def adopt(
+        root: Path, project: Path, *, source_commit: str, source_tree: str, bound: bool,
+    ) -> str | None:
+        adopted.append((project.relative_to(root), source_commit, source_tree, bound))
+        return None if project.name == "second" else project.name
+
+    monkeypatch.setattr(applications, "adopt_published", adopt)
+    with pytest.raises(ValueError, match="project second is not a declared application"):
+        local.compose(
+            repo, commit, main, tmp_path / "prepared", projects=("first", "second"),
+            published_applications=True,
+        )
+    assert adopted == [
+        (Path("plugins/first"), commit, tree, True), (Path("plugins/second"), commit, tree, True),
+    ]
+
+
+def test_selected_project_paths_must_pair_with_the_selected_projects(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, main = repository
+    monkeypatch.setattr(local, "selected_project_paths", lambda *_args, **_kwargs: ("plugins/first",))
+    with pytest.raises(ValueError, match="do not match the selected projects"):
+        local.compose(
+            repo, main, main, tmp_path / "refused", projects=("first", "second"),
+            published_applications=True,
+        )
+    assert not (tmp_path / "refused").exists()
+
+
 @pytest.fixture
 def repository(tmp_path: Path) -> tuple[Path, str]:
     repository = tmp_path / "repository"
@@ -687,14 +810,14 @@ def test_native_archive_writes_owned_file_without_captured_binary(
     deadline = time.monotonic() + 30
 
     def run(argv: list[str], **options: Any) -> subprocess.CompletedProcess[bytes]:
-        output = next(argument.removeprefix("--output=") for argument in argv
-                      if argument.startswith("--output="))
-        assert Path(output).is_absolute()
-        assert Path(output).samefile(archive)
-        assert "stdout" not in options and options["capture_output"] is True
+        assert not any(argument.startswith("--output=") for argument in argv)
+        stream = options["stdout"]
+        assert stream is not None
+        assert os.path.samestat(os.fstat(stream.fileno()), archive.lstat())
+        assert "capture_output" not in options
         assert options["deadline"] == deadline
         result = original(argv, **options)
-        assert not result.stdout
+        assert result.stdout is None
         observed.append(result.returncode)
         return cast("subprocess.CompletedProcess[bytes]", result)
 
@@ -755,7 +878,10 @@ def test_source_staging_uses_private_creation_and_cleans_failed_preparation(
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX group permissions; Windows uses native DACL checks")
 @pytest.mark.parametrize("shared", ["parent", "ancestor"])
-def test_native_archive_refuses_replacement_capable_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: str) -> None:
+def test_native_archive_refuses_replacement_capable_directories(
+    repository: tuple[Path, str], tmp_path: Path, shared: str,
+) -> None:
+    repo, commit = repository
     root = tmp_path / "shared"
     root.mkdir(mode=0o700)
     parent = root / "output"
@@ -764,12 +890,64 @@ def test_native_archive_refuses_replacement_capable_directories(tmp_path: Path, 
     victim.write_bytes(b"untouched")
     archive = parent / "source.tar"
     archive.symlink_to(victim)
-    (parent if shared == "parent" else root).chmod(0o770)
-    monkeypatch.setattr(preparation, "_git",
-                        lambda *_a, **_kw: pytest.fail("replacement-capable path reached Git"))
-    with pytest.raises(PermissionError, match="another user's writes"):
-        preparation._archive(tmp_path, "unused", archive)
-    assert victim.read_bytes() == b"untouched" and archive.is_symlink()
+    (parent if shared == "parent" else root).chmod(0o775)
+    try:
+        # Exclusive creation still refuses existing symlinks and leaves their target untouched.
+        with pytest.raises(FileExistsError):
+            preparation._archive(repo, commit, archive)
+        assert victim.read_bytes() == b"untouched" and archive.is_symlink()
+
+        # Creating a fresh archive under owner-configured permissive parent/ancestor modes succeeds.
+        fresh_archive = parent / "fresh.tar"
+        preparation._archive(repo, commit, fresh_archive)
+        assert fresh_archive.is_file()
+    finally:
+        (parent if shared == "parent" else root).chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink substitution test")
+@pytest.mark.parametrize("use_deadline", [False, True])
+def test_native_archive_streams_to_open_descriptor_when_path_is_substituted_at_launch(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_deadline: bool,
+) -> None:
+    repo, commit = repository
+    parent = tmp_path / "shared"
+    parent.mkdir(mode=0o700)
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"untouched")
+    archive = parent / "source.tar"
+    parent.chmod(0o775)
+    substituted = [False]
+    try:
+        if use_deadline:
+            original = preparation_process.run
+
+            def run_with_swap(argv: list[str], **options: Any) -> subprocess.CompletedProcess[bytes]:
+                if not substituted[0]:
+                    substituted[0] = True
+                    archive.unlink()
+                    archive.symlink_to(victim)
+                return cast("subprocess.CompletedProcess[bytes]", original(argv, **options))
+
+            monkeypatch.setattr(preparation_process, "run", run_with_swap)
+            preparation._archive(repo, commit, archive, deadline=time.monotonic() + 30)
+        else:
+            original_sub = subprocess.run
+
+            def sub_with_swap(argv: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
+                if not substituted[0]:
+                    substituted[0] = True
+                    archive.unlink()
+                    archive.symlink_to(victim)
+                return original_sub(argv, **options)
+
+            monkeypatch.setattr(subprocess, "run", sub_with_swap)
+            preparation._archive(repo, commit, archive)
+        assert substituted[0] is True
+        assert archive.is_symlink()
+        assert victim.read_bytes() == b"untouched"
+    finally:
+        parent.chmod(0o700)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX umask; Windows uses private directory creation")
@@ -972,7 +1150,7 @@ def test_local_source_can_retain_explicit_existing_provenance_without_a_remote(r
 
 
 @pytest.mark.parametrize("deep", [False, True])
-@pytest.mark.parametrize("remaining", [None, 60, 240])
+@pytest.mark.parametrize("remaining", [None, 60, 720])
 @pytest.mark.parametrize(("borrow", "retain_toolchain"), [(False, False), (True, False), (True, True)])
 def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep: bool, remaining: None | int, borrow: bool, retain_toolchain: bool,
@@ -985,6 +1163,7 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
 
     if deep and os.name != "nt":
         pytest.skip("Windows extended-length paths")
+    monkeypatch.delenv(local.WHEEL_BUILD_TIMEOUT_ENV, raising=False)
     base_python = str(tmp_path / "stable-base-python")
     monkeypatch.setattr(sys, "_base_executable", base_python)
     if os.name == "nt":
@@ -998,6 +1177,7 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
     (source / "unselected-only.txt").write_text("not a build input")
     for relative in (
         "libs/versioned-runtime", "libs/installer-engine", "libs/agent-procutil/src/agent_procutil",
+        "fleet-manager/src/fleet_manager",
     ):
         resource = source / relative
         resource.mkdir(parents=True)
@@ -1020,7 +1200,7 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
             else ".marketplace/example-worker" if key == "example-worker" else "plugins/" + component
         )
         payload = source / relative
-        payload.mkdir(parents=True)
+        payload.mkdir(parents=True, exist_ok=True)
         name = (
             "copilot-extensions-worktree-manager" if component == "worktree-manager"
             else "agent-index-engine" if component == "index-engine" else component
@@ -1122,9 +1302,11 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
         if remaining is not None:
             assert call["uv"] == str(uv)
             assert time.monotonic() < call["deadline"] <= deadline
-            assert call["deadline"] <= time.monotonic() + 180
+            assert call["deadline"] <= time.monotonic() + local.DEFAULT_WHEEL_BUILD_TIMEOUT_S
             if remaining == 60:
                 assert call["deadline"] == deadline
+            elif remaining == 720:
+                assert call["deadline"] > time.monotonic() + 180
         else:
             assert set(call) == {"toolchain"}
     if os.name == "nt":
@@ -1143,6 +1325,26 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
         assert identity is not None
         assert identity.document() == project["source"]
         assert project["artifact"]["version"] == version
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (None, local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("900", 900.0),
+    ("0", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("-15", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("nan", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("inf", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+    ("not-a-number", local.DEFAULT_WHEEL_BUILD_TIMEOUT_S),
+])
+def test_wheel_build_timeout_override_validates_and_defaults(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: float,
+) -> None:
+    if raw is None:
+        monkeypatch.delenv(local.WHEEL_BUILD_TIMEOUT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(local.WHEEL_BUILD_TIMEOUT_ENV, raw)
+    assert local._wheel_build_timeout_s() == expected
 
 
 def test_suite_build_expired_deadline_refuses_before_source_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1572,7 +1774,8 @@ def test_complete_application_reuse_revalidates_outputs_without_constructing(
         elif fault == "unreadable-config":
             open_file = Path.open
             def unavailable(path: Path, *args: Any, **kwargs: Any) -> Any:
-                if path == config:
+                # Windows retained paths use the extended `\\?\` spelling, which never equals `config`.
+                if os.path.normcase(str(path).removeprefix("\\\\?\\")) == os.path.normcase(str(config)):
                     raise PermissionError("fixture configuration is unreadable")
                 return open_file(path, *args, **kwargs)
             monkeypatch.setattr(Path, "open", unavailable)
@@ -2543,9 +2746,15 @@ def prepare_native_source_inputs(tmp_path: Path, request: pytest.FixtureRequest)
         "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_source.py",
         "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py",
         "versioned_runtime_construction.py", "versioned_runtime_publication.py",
+        "versioned_runtime_cache.py",
     ):
         if not standalone:
             shutil.copyfile(root / "libs" / "versioned-runtime" / name, scripts / name)
+    if not standalone:
+        shutil.copyfile(
+            root / "libs" / "installation-context" / "daemon_instance_runtime.pyz",
+            scripts / "daemon_instance_runtime.pyz",
+        )
     if not standalone and (not isinstance(options, dict) or options.get("legacy_bootstrap", True)):
         shutil.copyfile(
             root / "libs" / "installer-engine" / "runtime_launcher.py",
@@ -2892,6 +3101,87 @@ def test_native_profile_with_only_associated_wheels_does_not_acquire_registry_in
     assert not (output / "acquisition.json").exists()
 
 
+@pytest.mark.parametrize("changed", [None, "application-wheel", "unselected-wheel"])
+def test_ordinary_profile_retains_unselected_optional_wheels_only_in_snapshot(
+    native_source: tuple[ModuleType, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, changed: str | None,
+) -> None:
+    native: ModuleType = importlib.import_module("local_install_profile")
+    from wheel_input_fixture import wheel_bytes as untyped_wheel_bytes
+
+    wheel_bytes = cast(Callable[..., bytes], untyped_wheel_bytes)
+    source, snapshot = native_source
+    selected = source.select_project(snapshot, "demo-app")
+    assert not selected.closed_wheel_source
+    profile = source._read(snapshot / selected.project["profile"])
+    wheels = {row["name"]: dict(row) for row in profile["wheels"]}
+    directory = snapshot / selected.project["wheels"]
+    app = directory / wheels["demo-app"]["filename"]
+    with zipfile.ZipFile(app) as archive:
+        metadata = archive.read("demo_app-1.0.0.dist-info/METADATA")
+        body = archive.read("demo_app/__init__.py")
+    app.write_bytes(wheel_bytes(
+        name="demo_app", prefix="demo_app-1.0.0.dist-info/",
+        metadata=metadata.rstrip() + (
+            b'\nProvides-Extra: bootstrap\nRequires-Dist: agent-procutil; extra == "bootstrap"\n\n'
+        ),
+        extra={"demo_app/__init__.py": body},
+    ))
+    wheels["demo-app"]["sha256"] = "sha256:" + hashlib.sha256(app.read_bytes()).hexdigest()
+    optional = directory / "agent_procutil-1.0.0-py3-none-any.whl"
+    optional.write_bytes(wheel_bytes(
+        name="agent_procutil", prefix="agent_procutil-1.0.0.dist-info/",
+        metadata=b"Metadata-Version: 2.4\nName: agent-procutil\nVersion: 1.0.0\n\n",
+    ))
+    wheels["agent-procutil"] = {
+        "name": "agent-procutil", "version": "1.0.0", "filename": optional.name,
+        "sha256": "sha256:" + hashlib.sha256(optional.read_bytes()).hexdigest(),
+    }
+    selected.project["artifact"]["wheels"] = list(wheels.values())
+    monkeypatch.setattr(native, "_profile_feed", lambda *a, **kw: (
+        {"policyId": "fixture-policy"}, SimpleNamespace(policy_id="fixture-acquisition"),
+    ))
+    original_lock = native._lock_application
+
+    def lock(application: Path, **options: Any) -> None:
+        original_lock(application, **options)
+        if changed is not None:
+            path = (
+                application / "wheels" / app.name if changed == "application-wheel"
+                else application.parent.parent / "wheels" / "demo-app" / optional.name
+            )
+            before = path.stat()
+            content = path.read_bytes()
+            path.write_bytes(bytes((content[0] ^ 1,)) + content[1:])
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    monkeypatch.setattr(native, "_lock_application", lock)
+    output = tmp_path / "optional-profile"
+    output.mkdir()
+
+    def prepare() -> Path:
+        return cast(Path, native._prepare_profile(
+            snapshot, selected, wheels,
+            {"files": [], "target": profile["target"], "roots": profile["roots"]},
+            output, cast("RetainedUVInstall", None), [], uv=_required_executable("uv"),
+            download_origins=(), deadline=time.monotonic() + 120,
+        ))
+
+    if changed is not None:
+        with pytest.raises((ValueError, RuntimeError), match="changed|digest"):
+            prepare()
+        return
+    prepared = prepare()
+    observed = source.select_project(prepared, "demo-app")
+    assert (prepared / observed.project["wheels"] / optional.name).is_file()
+    application = prepared / observed.project["application"]
+    assert {path.name for path in (application / "wheels").iterdir()} == {app.name}
+    assert (application / "uv.lock").is_file()
+    with source.project_inputs(prepared, "demo-app") as (_, inputs):
+        assert len(inputs.distributions) == 1
+        inputs.verify()
+
+
 def test_associated_application_supplies_the_acquisition_process_owner(native_source: tuple[ModuleType, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import installer_wheel_acquisition
     native: ModuleType = importlib.import_module("local_install_profile")
@@ -2948,6 +3238,38 @@ def test_native_profile_selection_refuses_unassociated_wheels(native_source: tup
         selected.project["artifact"]["wheels"][0]["sha256"] = "sha256:" + "0" * 64
         with pytest.raises(ValueError, match="differs from its source association"):
             source.native_selection(selected, inputs)
+
+
+def test_application_constructor_facts_share_one_fresh_source_read(
+    native_source: tuple[ModuleType, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, snapshot = native_source
+    with source.project_inputs(snapshot, "demo-app") as (selected, inputs):
+        original: Callable[..., str] = source.engine._construction_hash
+        observations: list[str] = []
+
+        def construction_hash(*args: Any, **kwargs: Any) -> str:
+            result = original(*args, **kwargs)
+            observations.append(result)
+            return result
+
+        monkeypatch.setattr(source.engine, "_construction_hash", construction_hash)
+        first = source.application_inputs(selected, inputs)
+        assert observations == [first["source_hash"]]
+        assert first["payload_hash"] == source.engine._wheel_construction_hash(
+            first["source_hash"], inputs,
+        )
+        package_file = next((selected.payload / "src").rglob("*.py"))
+        original_bytes = package_file.read_bytes()
+        package_file.write_bytes(original_bytes + b"\nCHANGED = True\n")
+        second = source.application_inputs(selected, inputs)
+        assert len(observations) == 2
+        assert second["source_hash"] != first["source_hash"]
+        assert second["payload_hash"] != first["payload_hash"]
+        package_file.write_bytes(original_bytes)
+        selected.project["artifact"]["wheels"][0]["sha256"] = "sha256:" + "0" * 64
+        with pytest.raises(ValueError, match="differs from its source association"):
+            source.application_inputs(selected, inputs)
 
 
 @pytest.mark.parametrize("failure", [
@@ -3312,6 +3634,72 @@ def test_application_cli_refuses_invalid_modes_before_source_access(monkeypatch:
 
 
 @pytest.fixture
+def embedded_procutil_source(tmp_path: Path) -> SimpleNamespace:
+    def project(directory: Path, name: str) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "pyproject.toml").write_text(
+            f'[project]\nname = "{name}"\nversion = "1.0"\n', encoding="utf-8", newline="\n",
+        )
+
+    snapshot = tmp_path / "snapshot"
+    library = snapshot / "source" / "libs" / "agent-procutil"
+    payload = snapshot / "source" / "demo-app"
+    project(payload, "demo-app")
+    for root in (library / "src" / "agent_procutil", payload / "src" / "agent_procutil"):
+        root.mkdir(parents=True)
+        (root / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
+    (payload / "src" / "agent_procutil" / "LICENSE").write_text("license\n", encoding="utf-8", newline="\n")
+    declared = snapshot / "declared"
+    project(declared, "agent-procutil")
+    return SimpleNamespace(snapshot=snapshot, library=library, payload=payload, declared=declared)
+
+
+def test_embedded_procutil_root_is_built_from_the_shipped_copy_only_when_it_matches_the_closure(
+    embedded_procutil_source: SimpleNamespace,
+) -> None:
+    from installer_source_build import frozen_procutil
+
+    native: ModuleType = importlib.import_module("local_install_profile")
+    source = embedded_procutil_source
+    selected = SimpleNamespace(payload=source.payload)
+    roots = {source.payload}
+    with ExitStack() as owner:
+        (root,) = native._embedded_procutil(owner, source.snapshot, selected, roots)
+        assert frozen_procutil(cast("FrozenInputs", SimpleNamespace(packages=(root,)))).VALUE == 1
+        assert not (root / "src" / "agent_procutil" / "LICENSE").exists()
+        (source.library / "src" / "agent_procutil" / "LICENSE.txt").write_text("another\n", encoding="utf-8")
+        assert len(native._embedded_procutil(owner, source.snapshot, selected, roots)) == 1
+        (source.library / "src" / "agent_procutil" / "LICENSE.txt").unlink()
+        assert native._embedded_procutil(owner, source.snapshot, selected, {source.payload, source.declared}) == ()
+        (source.payload / "src" / "agent_procutil" / "__init__.py").write_text("VALUE = 2\n", encoding="utf-8")
+        with pytest.raises(native.ProfileError, match="differs from the selected source closure"):
+            native._embedded_procutil(owner, source.snapshot, selected, roots)
+        (source.payload / "src" / "agent_procutil" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (source.payload / "src" / "agent_procutil" / "extra.py").write_text("", encoding="utf-8")
+        with pytest.raises(native.ProfileError, match="differs from the selected source closure"):
+            native._embedded_procutil(owner, source.snapshot, selected, roots)
+        shutil.rmtree(source.payload / "src" / "agent_procutil")
+        assert native._embedded_procutil(owner, source.snapshot, selected, roots) == ()
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("metadata", [None, "not toml [", "[tool.demo]\n", "[project]\nversion = '1'\n"])
+def test_embedded_procutil_fails_closed_on_a_package_root_without_a_project_name(
+    embedded_procutil_source: SimpleNamespace, tmp_path: Path, metadata: str | None,
+) -> None:
+    native: ModuleType = importlib.import_module("local_install_profile")
+    source = embedded_procutil_source
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    if metadata is not None:
+        (bare / "pyproject.toml").write_text(metadata, encoding="utf-8", newline="\n")
+    with ExitStack() as owner, pytest.raises(native.ProfileError, match="no readable project name"):
+        native._embedded_procutil(
+            owner, source.snapshot, SimpleNamespace(payload=source.payload), {source.payload, bare},
+        )
+
+
+@pytest.fixture
 def application_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     import importlib.util
 
@@ -3548,6 +3936,33 @@ def test_application_adapter_requires_explicit_repair_for_changed_callbacks(appl
     assert json.loads((repaired / "application.json").read_text()) == declaration
 
 
+@pytest.mark.parametrize("unrelated_change", [False, True])
+def test_containers_rollback_repairs_only_removed_noop_start(
+    application_adapter: SimpleNamespace, unrelated_change: bool,
+) -> None:
+    fixture = application_adapter
+    old_path = fixture.old / "application.json"
+    incoming_path = fixture.application / "application.json"
+    installed = json.loads(old_path.read_text())
+    installed.update(name="agent-containers", commands=["agent-containers"], start=["__source-start"])
+    declaration = {**installed, "start": []}
+    if unrelated_change:
+        declaration["setup"] = ["--changed"]
+    old_path.write_text(json.dumps(installed))
+    incoming_path.write_text(json.dumps(declaration))
+
+    if unrelated_change:
+        with pytest.raises(fixture.source.engine.ContentRepairRequired, match="distinct repair generation"):
+            fixture.install(component="agent-containers")
+        assert fixture.children == []
+    else:
+        selected = Path(fixture.install(component="agent-containers")["slot"])
+        assert selected.name.startswith(fixture.old.name + ".repair.")
+        assert fixture.children == [selected.name]
+        assert json.loads((selected / "application.json").read_text()) == declaration
+    assert json.loads(old_path.read_text()) == installed
+
+
 @pytest.mark.parametrize("damage", ["health", "content", "missing", "malformed", "different"])
 def test_application_adapter_automatically_repairs_only_preexecution_incumbent_damage(
     application_adapter: SimpleNamespace, damage: str,
@@ -3678,6 +4093,158 @@ def test_application_adapter_refuses_incomplete_or_changed_inputs_before_constru
             expected_hash=selection["payload_hash"],
         )
     assert not (tmp_path / "runtime").exists()
+
+
+@pytest.mark.parametrize("native_source", [{"entry": True}], indirect=True)
+def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
+    native_source: tuple[ModuleType, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, snapshot = native_source
+    with source.project_inputs(snapshot, "demo-app") as (selected, inputs):
+        selection = source.native_selection(selected, inputs)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("UV_PYTHON", sys.executable)
+    monkeypatch.setenv("UV_PYTHON_DOWNLOADS", "never")
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    root = tmp_path / "app"
+    legacy = root / "versions" / "0.9"
+    old_python = legacy / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    old_python.parent.mkdir(parents=True)
+    old_python.write_bytes(b"incumbent")
+    (legacy / ".install-complete.json").write_text(json.dumps({
+        "version": "0.9", "completed_at": "2026-01-01T00:00:00Z", "pid": 42,
+    }))
+    selectors = (root / "current-version", root / "last-known-good")
+    for path in selectors:
+        path.write_bytes(b"0.9\n")
+    version = selection["runtime_version"]
+    options = dict(
+        uv=Path(_required_executable("uv")), base_python=Path(sys.executable),
+        health_module="demo_app", expected_version=version, expected_hash=selection["payload_hash"],
+    )
+    collision = tmp_path / "collision"
+    existing = collision / "versions" / version
+    existing.mkdir(parents=True)
+    (existing / "preserved").write_bytes(b"existing generation")
+    with pytest.raises(ValueError, match="full-name application slot"):
+        source.install_application(snapshot, "demo-app", selected.payload, collision, short_stage=True, **options)
+    assert (existing / "preserved").read_bytes() == b"existing generation"
+    assert list(existing.parent.iterdir()) == [existing]
+    assert source.main([
+        "--install-source", str(snapshot), "--component", "demo-app", "--payload", str(selected.payload),
+        "--stage-short-application", "--root", str(root), "--uv", str(options["uv"]),
+        "--base-python", sys.executable, "--health-module", "demo_app",
+        "--expected-runtime-version", version, "--expected-payload-hash", str(options["expected_hash"]),
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    slot = Path(result["slot"])
+    assert result == {"state": "staged", "slot": str(slot), "version": version}
+    assert slot.parent == legacy.parent and re.fullmatch(r"~s-[0-9a-f]{24}", slot.name)
+    assert not (legacy.parent / version).exists()
+    runtime = source.engine.runtime
+    assert runtime._read_version_dir(root, version) == slot
+    receipt = slot / ".install-complete.json"
+    before = receipt.read_bytes()
+    assert json.loads(before)["version"] == version
+    assert source.install_application(snapshot, "demo-app", selected.payload, root, short_stage=True, **options) == result
+    assert receipt.read_bytes() == before
+    with pytest.raises(ValueError, match="short application candidate already owns"):
+        source.install_application(snapshot, "demo-app", selected.payload, root, **options)
+    assert all(path.read_bytes() == b"0.9\n" for path in selectors)
+    assert old_python.read_bytes() == b"incumbent" and runtime.resolve_python(root) == old_python
+    assert not any((root / name).exists() for name in ("setup.json", "started.json", ".startup-attempt"))
+    assert not (slot / "install-success.json").exists()
+    assert not (home / ".local" / "bin").exists()
+
+    bootstrap = slot / ".runtime-bootstrap"
+    python = runtime._slot_python_at(slot)
+    assert python is not None
+    with pytest.raises(FileNotFoundError, match="ordinary runtime slot not installed"):
+        runtime.activate(root, version, link_free=True)
+    unpublished_bin = tmp_path / "unpublished-bin"
+    refused = subprocess.run(
+        [str(python), "-I", "-B", str(slot / "install.py"), "--global-bin", str(unpublished_bin)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert refused.returncode != 0, refused.stdout
+    assert "regular install requires an owned version-slot layout" in refused.stderr
+    assert all(path.read_bytes() == b"0.9\n" for path in selectors)
+    assert receipt.read_bytes() == before and not unpublished_bin.exists()
+    assert not any((root / name).exists() for name in ("setup.json", "started.json", ".startup-attempt"))
+    assert not (slot / "install-success.json").exists()
+
+    identity = (
+        (bootstrap / "runtime-generation").read_text(encoding="ascii").strip()
+        + ":" + hashlib.sha256(before).hexdigest()
+    )
+    probe = tmp_path / "retained-app-probe.py"
+    probe.write_text("from demo_app import main\nraise SystemExit(main())\n", encoding="utf-8")
+    argv = [
+        str(python), "-I", "-S", "-B", str(bootstrap / "runtime_launcher.py"),
+        "--runtime-identity", identity, str(probe),
+    ]
+
+    def launch(command: list[str] = argv) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    staged = launch()
+    assert staged.returncode != 0 and "must already be the current generation" in staged.stderr
+    selectors[0].write_text(version + "\n", encoding="ascii")
+    selected_launch = launch()
+    assert selected_launch.returncode == 0, selected_launch.stderr
+    assert selected_launch.stdout == "prepared application ready\n"
+    foreign = launch([sys.executable, *argv[1:]])
+    assert foreign.returncode != 0 and "requires its own interpreter" in foreign.stderr
+    launcher = importlib.import_module("runtime_launcher")
+    with monkeypatch.context() as simulated:
+        simulated.setattr(sys, "executable", str(tmp_path / "other-environment" / python.parent.name / python.name))
+        simulated.setattr(Path, "samefile", lambda *_args: True)
+        with pytest.raises(RuntimeError, match="requires its own interpreter"):
+            launcher._require_short_environment(runtime, slot, python)
+    unpinned = launch(argv[:5] + argv[7:])
+    assert unpinned.returncode != 0 and "requires a selected build identity" in unpinned.stderr
+    owner = slot / ".runtime-slot-ownership.json"
+    owner.rename(slot / ".fixture-missing-ownership")
+    unbound = launch()
+    assert unbound.returncode != 0 and not unbound.stdout
+
+    failed_root = tmp_path / "failed-app"
+
+    def fail_build(_inputs: object, candidate: Path, *_args: object, **_kwargs: object) -> Path:
+        (candidate / "partial-build").write_bytes(b"retain this incomplete candidate")
+        raise RuntimeError("fixture construction stopped")
+
+    monkeypatch.setattr(source.engine, "_construct", fail_build)
+    with pytest.raises(RuntimeError, match="fixture construction stopped"):
+        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+    partial = failed_root / "versions" / slot.name
+    with pytest.raises(source.engine.HealthRepairRequired):
+        source.install_application(snapshot, "demo-app", selected.payload, failed_root, short_stage=True, **options)
+    assert (partial / "partial-build").read_bytes() == b"retain this incomplete candidate"
+    assert not (partial / ".install-complete.json").exists()
+    assert not any((failed_root / name).exists() for name in ("current-version", "last-known-good"))
+
+
+def test_short_application_budget_counts_windows_working_directory_and_payload_paths(
+    application_adapter: SimpleNamespace,
+) -> None:
+    from pathlib import PureWindowsPath
+    from installer_engine_short_slot import check_windows_paths
+
+    check_windows_paths(PureWindowsPath("C:/applications") / ("x" * 190))
+    with pytest.raises(ValueError, match="limit 259"):
+        check_windows_paths(PureWindowsPath("C:/applications") / ("x" * 230))
+    with pytest.raises(ValueError, match="limit 258"):
+        check_windows_paths(PureWindowsPath("C:/applications") / ("\U0001f600" * 128))
 
 
 @pytest.mark.parametrize(

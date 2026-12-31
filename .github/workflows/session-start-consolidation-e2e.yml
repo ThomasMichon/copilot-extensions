@@ -1,0 +1,79 @@
+# Path-gated, scheduled, and manual end-to-end regression suite for
+# sessionStart hook consolidation (#15366). Keeps subprocess / shell E2E tests
+# out of required unit-only PR CI while protecting against regressions on both
+# Linux and Windows.
+name: Session-start consolidation E2E
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/session-start-consolidation-e2e.yml
+      - .github/plugin/marketplace.json
+      - plugins/*/hooks.json
+      - plugins/agent-vault/src/agent_vault/repo_discovery.py
+      - plugins/agent-vault/src/agent_vault/config.py
+      - plugins/agent-vault/src/agent_vault/configuration.py
+      - plugins/agent-vault/src/agent_vault/cache_targets.py
+      - plugins/agent-vault/scripts/runtime-activation.py
+      - plugins/agent-bridge/src/agent_bridge/_plugin_provider_discovery.py
+      - plugins/agent-bridge/src/agent_bridge/provider_sources.py
+      - plugins/agent-bridge/src/agent_bridge/cold_store_sources.py
+      - plugins/agent-dispatch/src/agent_dispatch/_registrar_plugin_cache.py
+      - plugins/agent-dispatch/src/agent_dispatch/registrar_registry.py
+      - libs/payload-invocation/templates/posix-shim.tmpl
+      - libs/payload-invocation/templates/powershell-shim.tmpl
+      - tools/check-install-contract.py
+      - tools/test_session_start_consolidation_e2e.py
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch: {}
+
+concurrency:
+  group: session-start-consolidation-e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-linux:
+    name: session-start consolidation E2E (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: 0.12.6
+          enable-cache: true
+      - name: Install seasoned E2E dependencies
+        run: python tools/seasoned_uv.py --uv uv -- --system pyyaml pydantic
+      - name: Run session-start consolidation E2E regression suite
+        run: python tools/test_session_start_consolidation_e2e.py
+  e2e-windows:
+    name: session-start consolidation E2E (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: 0.12.6
+          enable-cache: true
+      - name: Install seasoned E2E dependencies
+        run: python tools/seasoned_uv.py --uv uv -- --system pyyaml pydantic
+      - name: Run session-start consolidation E2E regression suite
+        run: python tools/test_session_start_consolidation_e2e.py

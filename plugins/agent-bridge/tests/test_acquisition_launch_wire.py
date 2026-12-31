@@ -7,34 +7,38 @@ import contextlib
 import copy
 import json
 import os
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 from agent_procutil._interpreter import physical_executable
+from test_acquisition_runtime import req
+from test_acquisition_runtime import rig as rig
+from test_runtime_custody import close, installation
 from zdd.diagnostics import process_start_time
 
 from agent_bridge import session_manager as core
 from agent_bridge.acp_client import AcpClient
 from agent_bridge.acquisition_contract import AcquisitionRefused
 from agent_bridge.acquisition_launch_owner import AcquisitionFrontend
-from agent_bridge.models import SessionStatus
+from agent_bridge.local_launch_owner import LocalLaunchOwner
 from agent_bridge.runtime_custody import RuntimeCustodyError, RuntimeProducer
 from agent_bridge.session_host.host_index import HostIndex
 from agent_bridge.session_host_connection import _SessionHostConnectionMixin
 from agent_bridge.session_manager import Session, SessionManager
 from agent_bridge.session_prompts import _SessionPromptMixin
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
-from test_acquisition_runtime import req, rig as rig
-from test_runtime_custody import close, installation
 
 
 async def assert_direct_lifecycle_refused(client: AcpClient, cwd: str) -> None:
     owner = client._acquisition_launch
     assert owner is not None
-    native = client.acp_session_id
+    native = cast(str, client.acp_session_id)
     for candidate in (None, copy.copy(owner)):
         with pytest.raises(RuntimeCustodyError):
             await client.new_session(cwd, acquisition_launch=candidate)
@@ -57,11 +61,12 @@ async def assert_direct_lifecycle_refused(client: AcpClient, cwd: str) -> None:
     ("new", "shutdown-active-reaper"),
 ])
 async def test_acquisition_launch_real_local_host_and_original_sdk_delivery(
-    rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str, mode: str,
+    rig: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str, mode: str,
 ) -> None:
     identity = installation(rig.db)
     epoch = rig.db.initialize_runtime_epoch(identity)
-    producer = RuntimeProducer("synthetic-frontend", os.getpid(), process_start_time(os.getpid()))
+    start = cast(str, process_start_time(os.getpid()))
+    producer = RuntimeProducer("synthetic-frontend", os.getpid(), start)
     admission = rig.db.enroll_runtime_producer(identity, epoch.epoch, producer)
     frontend = AcquisitionFrontend.capture(rig.runtime, identity, admission)
     if mode == "live-drop-reply":
@@ -72,24 +77,28 @@ async def test_acquisition_launch_real_local_host_and_original_sdk_delivery(
         )
     audit = tmp_path / "received.jsonl"
     peer = Path(__file__).parent / "fixtures" / "acquisition_launch_peer.py"
-    handles, captures = [], []
-    from agent_bridge.session_host import spawner
+    handles: list[Any] = []
+    captures: list[Any] = []
     from agent_remote_driver.session_host import launcher
+
+    from agent_bridge.session_host import spawner
 
     original_launch = spawner.launch_session_host
     original_tail_capture = launcher._CrashTailCapture
 
-    def capture_tail(*args, **kwargs):
+    def capture_tail(*args: Any, **kwargs: Any) -> Any:
         capture = original_tail_capture(*args, **kwargs)
         captures.append(capture)
         return capture
 
-    def record_launch(*args, **kwargs):
+    def record_launch(*args: Any, **kwargs: Any) -> Any:
         handle = original_launch(*args, **kwargs, state_dir=tmp_path / "host-state")
         handles.append(handle)
         return handle
 
-    async def resolve(target, **_kwargs):
+    async def resolve(
+        target: SpawnTarget, **_kwargs: Any,
+    ) -> tuple[list[str], str | None, dict[str, str]]:
         interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
         assert interpreter is not None
         return (
@@ -114,7 +123,9 @@ async def test_acquisition_launch_real_local_host_and_original_sdk_delivery(
 
         original_capture = AcquisitionHostTransport.capture
 
-        def close_before_capture(cls, launch, session):
+        def close_before_capture(
+            cls: type[AcquisitionHostTransport], launch: LocalLaunchOwner, session: Session,
+        ) -> AcquisitionHostTransport:
             close(rig.db, identity, producer)
             return original_capture(launch, session)
 
@@ -219,7 +230,7 @@ async def test_acquisition_launch_real_local_host_and_original_sdk_delivery(
                 detach_spy.assert_awaited_once_with(False)
                 await asyncio.sleep(0.4)
                 assert handles[0].proc.poll() is None
-                argv = handles[0].proc.args
+                argv = cast(list[str], handles[0].proc.args)
                 assert float(argv[argv.index("--active-reap-seconds") + 1]) == 0
                 assert float(argv[argv.index("--unexpected-reap-seconds") + 1]) == 0
                 stored = rig.db.get_session(session.session_id)
@@ -229,6 +240,7 @@ async def test_acquisition_launch_real_local_host_and_original_sdk_delivery(
                 successor = SessionManager(rig.db)
                 successor._host_index = rig.manager._host_index
                 retained = successor.get_session(session.session_id)
+                assert retained is not None
                 assert retained.client is None and not retained.background_recovery_enabled
                 attach = AsyncMock(side_effect=AssertionError("must not reattach"))
                 monkeypatch.setattr(successor, "_reattach_one", attach)
@@ -250,7 +262,7 @@ async def test_acquisition_launch_real_local_host_and_original_sdk_delivery(
             else [f"session/{kind}", "session/prompt"]
         )
         assert len(handles) == 1
-        host_argv = handles[0].proc.args
+        host_argv = cast(list[str], handles[0].proc.args)
         assert host_argv[1:3] == ["-I", "-S"]
         assert any(Path(arg).suffix == ".pyz" for arg in host_argv)
         assert "agent_bridge.session_host" not in host_argv
