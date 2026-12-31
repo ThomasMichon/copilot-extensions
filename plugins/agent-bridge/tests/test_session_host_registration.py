@@ -154,8 +154,9 @@ def test_a_malformed_dir_token_is_unreadable_not_replaced(home: Path, capsys: Ca
     assert (_session(home) / reg.DIR_TOKEN).read_text() == "not-a-token"
 
 
-def test_list_on_an_absent_session_creates_nothing(home: Path, capsys: Cap) -> None:
-    status, reply = _cli(["--list-registrations", "--session", _SID], capsys)
+@pytest.mark.parametrize("options", [[], ["--require-complete"]])
+def test_list_on_an_absent_session_creates_nothing(home: Path, capsys: Cap, options: list[str]) -> None:
+    status, reply = _cli(["--list-registrations", "--session", _SID, *options], capsys)
     assert status == 0 and reply["contract"] == reg.REGISTRATION_LIST
     assert reply["hints"] == [] and reply["claims"] == []
     assert reply["instance"]["dir_token"] is None
@@ -207,12 +208,30 @@ def test_list_skips_what_prepare_reports_as_unreadable(
     assert status == 0 and set(listed) == {"contract", "version", "instance", "hints", "claims"}
     assert listed["hints"] == [_hint()]
     assert listed["claims"] == [{"launch_id": _LAUNCH, "body": {"kind": "fence", "token": _TOKEN}}]
+    status, refused = _cli(["--list-registrations", "--session", _SID, "--require-complete"], capsys)
+    assert (status, refused["error"]) == (2, "bad-registration")
     status, prepared = _cli(["--prepare-launch", "--session", _SID], capsys)
     assert status == 0 and prepared["complete"] is True
     assert (prepared["hints"], prepared["claims"]) == (listed["hints"], listed["claims"])
     unreadable = [*skipped, *(stem * 32 for stem in "bcdef")]
     assert prepared["unreadable"] == sorted(unreadable)
     assert _files(home) == before
+
+
+def test_strict_list_refuses_an_unpublished_same_boot_host(home: Path, capsys: Cap) -> None:
+    _, prepared = _cli(["--prepare-launch", "--session", _SID], capsys)
+    instance = prepared["instance"]
+    with reg.session_dir(_SID, create=False) as dirfd:
+        assert dirfd is not None
+        assert reg.create_claim(dirfd, _LAUNCH, {
+            "kind": "host", "host_pid": 4242, "host_start_ticks": 123456, "host_sid": 4242,
+            "boot_id": instance["boot_id"], "pidns": instance["pidns"], "init_start": instance["init_start"],
+        })
+    argv = ["--list-registrations", "--session", _SID]
+    status, permissive = _cli(argv, capsys)
+    assert status == 0 and not permissive["hints"] and permissive["claims"]
+    status, strict = _cli([*argv, "--require-complete"], capsys)
+    assert (status, strict["error"]) == (2, "bad-registration")
 
 
 @pytest.mark.parametrize("name", [

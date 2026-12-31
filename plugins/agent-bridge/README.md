@@ -728,7 +728,7 @@ native Linux/Windows private-channel capture, passive readiness and preparation
 attestation proofs;
 `-k 'runtime_controls and not real'` is its focused protocol smoke selection.
 
-The explicit hosted connection readback checks a newly opened data forward
+The explicit hosted connection readback checks a newly owned private Unix data forward
 against the original generated SSH profile, authenticated Host incarnation,
 attachment epoch and ACK cursor. A Host that does not opt into attachment
 evidence remains unsupported for readback; existing v2 launches and callers
@@ -737,6 +737,10 @@ on the original streams before returning to that owner. It never replaces
 the incumbent forward, answers or replays a callback, or publishes hosted
 waiters through the ordinary observation API. This is data-route readback,
 not independent far-side frontend placement evidence or production handback.
+Readback never acquires or closes a custom TCP forward. If session deletion is
+refused, readback can resume once the prior probes finish draining and the same
+venue still owns the session. A keyed end must prove complete registration
+discovery before treating an empty listing as Host absence.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

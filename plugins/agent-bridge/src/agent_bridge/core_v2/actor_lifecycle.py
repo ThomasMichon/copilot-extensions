@@ -21,6 +21,10 @@ if TYPE_CHECKING:
     from .actor import SessionActor
 
 
+class _EndListingUnavailable(TransportUnavailableError):
+    """The original stop was not admitted; its bound key may be retried."""
+
+
 class _SessionActorLifecycleMixin:
     """Stop, detach, conditional idle-stop, and shutdown operations for ``SessionActor``."""
 
@@ -37,7 +41,7 @@ class _SessionActorLifecycleMixin:
         actor._require_unbound_end()
         if not (actor._confirmed_stopped or actor.last_reattach_absent or actor.snapshot().state is SessionState.STOPPED):
             raise TransportUnavailableError("session-end-target-unconfirmed")
-        if await actor._transport.list_registrations(actor.session_id):
+        if await actor._list_end_registrations():
             raise TransportUnavailableError("session-end-target-unconfirmed")
         actor._require_unbound_end()
         if remember:
@@ -56,7 +60,7 @@ class _SessionActorLifecycleMixin:
 
         async with actor._stop_lock:
             verify()
-            if await actor._transport.list_registrations(actor.session_id):
+            if await actor._list_end_registrations():
                 raise TransportUnavailableError("session-end-launch-changed")
             verify()
             actor._launch_id, actor._state = None, SessionState.STOPPED
@@ -153,6 +157,7 @@ class _SessionActorLifecycleMixin:
                     if if_idle and actor.has_pending_work():
                         raise SessionBusyError(actor.session_id, [])
                     admit()
+                    actor._preserve_end_ownership = True
                     actor._stop_generation += 1
                     actor._state = SessionState.STOPPED
                     snap = await actor._stop_locked(end_registration=(reg,))
@@ -168,7 +173,8 @@ class _SessionActorLifecycleMixin:
                     actor._stop_settled_event.set()
 
         res = await coordinator.run(
-            scope=scope, dedup_key=dedup_key, kind="stop", payload={}, fn=run, defer_on=(SessionBusyError,),
+            scope=scope, dedup_key=dedup_key, kind="stop", payload={}, fn=run,
+            defer_on=(SessionBusyError, _EndListingUnavailable),
         )
         if res.record.status is OperationStatus.FAILED:
             raise RuntimeError(res.record.error or "stop failed")
@@ -190,7 +196,10 @@ class _SessionActorLifecycleMixin:
                 actor._require_unbound_end()
 
         verify()
-        regs = await actor._transport.list_registrations(actor.session_id)
+        try:
+            regs = await actor._list_end_registrations()
+        except (TransportUnavailableError, OSError) as exc:
+            raise _EndListingUnavailable(str(exc)) from exc
         verify()
         if regs and (
             len(regs) != 1 or launch_id is None or regs[0].session_id != actor.session_id
@@ -198,7 +207,14 @@ class _SessionActorLifecycleMixin:
             or (actor._registration is not None and actor._registration != regs[0])
         ):
             raise TransportUnavailableError("session-end-launch-changed" if launch_id is not None else "session-end-target-unconfirmed")
-        return regs[0] if regs else None
+        return regs[0] if regs else actor._registration
+
+    async def _list_end_registrations(self) -> list[HostRegistration]:
+        actor = cast("SessionActor", self)
+        strict = getattr(actor._transport, "list_registrations_for_end", None)
+        if callable(strict):
+            return cast(list[HostRegistration], await strict(actor.session_id))
+        return await actor._transport.list_registrations(actor.session_id)
 
     async def detach(self, *, cancel_turn: bool = False, force_cancel: bool = False) -> SessionSnapshot:
         """Detach locally and transition to ``STOPPED`` without reaping the Host."""
@@ -238,6 +254,7 @@ class _SessionActorLifecycleMixin:
         dedup_key: str | None = None,
         retry_failed: bool = False,
         extra_busy_check: Callable[[], bool] | None = None,
+        preserve_ownership: bool = False,
     ) -> SessionSnapshot:
         """Atomically verify no running, queued, or pending work exists, then stop."""
         from agent_bridge.session_manager import SessionBusyError
@@ -247,6 +264,7 @@ class _SessionActorLifecycleMixin:
             raise RuntimeError(f"SessionActor {actor.session_id!r} is shutting down")
         if actor.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
             raise SessionBusyError(actor.session_id, [])
+        actor._preserve_end_ownership = preserve_ownership
 
         actor._active_stops += 1
         actor._stop_settled_event.clear()
@@ -257,6 +275,7 @@ class _SessionActorLifecycleMixin:
                     async with actor._stop_lock:
                         if actor.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
                             raise SessionBusyError(actor.session_id, [])
+                        actor._preserve_end_ownership = preserve_ownership
                         actor._stop_generation += 1
                         actor._state = SessionState.STOPPED
                         snap = await actor._stop_locked()
@@ -285,6 +304,7 @@ class _SessionActorLifecycleMixin:
                         else:
                             if actor.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
                                 raise SessionBusyError(actor.session_id, [])
+                            actor._preserve_end_ownership = preserve_ownership
                             actor._stop_generation += 1
                             actor._state = SessionState.STOPPED
                             snap = await actor._stop_locked()
@@ -347,7 +367,11 @@ class _SessionActorLifecycleMixin:
                 preferred_launch_id=actor._launch_id,
             )
         if reg is not None:
-            stopped = await actor._transport.stop_host(reg)
+            exact_stop = getattr(actor._transport, "stop_exact_host", None)
+            if end_registration is not None and callable(exact_stop):
+                stopped = await exact_stop(reg)
+            else:
+                stopped = await actor._transport.stop_host(reg)
             if not stopped:
                 actor._registration = reg
                 actor._launch_id = reg.launch_id

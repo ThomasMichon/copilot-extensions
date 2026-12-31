@@ -144,7 +144,7 @@ async def test_keyed_idle_absence_guard_refuses_a_later_host(tmp_path: Path, pen
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [False, True])
-@pytest.mark.parametrize("change", ["different-host", "late-busy"])
+@pytest.mark.parametrize("change", ["different-host", "late-busy", "unavailable-list"])
 async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending: bool, change: str) -> None:
     from agent_bridge.core_v2.actor import SessionState
     from agent_bridge.core_v2.engine import SessionEngine
@@ -193,16 +193,22 @@ async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending
             with pytest.raises(RuntimeError, match="session-end-launch-changed"):
                 await stopping
             assert transport.registrations == [later]
-        else:
+        elif change == "late-busy":
             busy = True
             finish_read.set()
             with pytest.raises(SessionBusyError, match="pending_interaction"):
                 await stopping
             assert transport.registrations == [original]
+        else:
+            transport.unavailable_listings = 1
+            finish_read.set()
+            with pytest.raises(TransportUnavailableError, match="ssh disconnected"):
+                await stopping
+            assert transport.registrations == [original]
         assert not effects and not transport.stops
         assert actor.snapshot().state is SessionState.DISCONNECTED
         assert actor.snapshot().launch_id == original.launch_id
-        if change == "late-busy":
+        if change != "different-host":
             receipt = engine._store.get(scope=scope, dedup_key=key)
             assert receipt is not None and receipt.status is OperationStatus.PENDING
             busy = False
@@ -211,6 +217,38 @@ async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending
     finally:
         finish_read.set()
         await asyncio.gather(stopping, return_exceptions=True)
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.engine import SessionEngine
+    from agent_bridge.core_v2.reconciler import RegistrationReconciler
+    from test_core_v2_actor import _FakeDriver, _FakeVenueTransport, _SECRET_A, _extract_driver
+
+    transport = _FakeVenueTransport()
+
+    async def attach(*_args: object) -> _FakeDriver:
+        return _FakeDriver()
+
+    engine = SessionEngine(
+        tmp_path / "engine.db", driver_factory=_extract_driver, reconciler=RegistrationReconciler(attach_fn=attach),
+    )
+    actor = engine.register_session(session_id="known-end", transport=transport, secret_hex=_SECRET_A)
+    try:
+        connected = await actor.ensure()
+        assert connected.launch_id is not None and actor.driver is not None
+        assert len(transport.registrations) == 1
+
+        async def empty(_session_id: str) -> list[HostRegistration]:
+            return []
+
+        monkeypatch.setattr(transport, "list_registrations", empty)
+        snap = await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
+        assert snap.state is SessionState.STOPPED and transport.stops == 1 and not transport.registrations
+    finally:
         await engine.shutdown()
 
 
@@ -240,13 +278,14 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
     class Forward:
         calls = 0
+        cancelled = 0
 
         async def establish(self) -> int:
             self.calls += 1
             return port
 
         async def cancel(self) -> None:
-            pass
+            self.cancelled += 1
 
     incumbent_forward = Forward()
     venue = DriverRemoteVenueTransport(
@@ -386,6 +425,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             return 0, "", ""
 
         class Candidate:
+            cleanup_pending = False
+
             async def establish(self) -> int:
                 nonlocal opened, relay
                 opened += 1
@@ -435,6 +476,18 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 await relay.wait_closed()
                 await asyncio.wait_for(relay_done.wait(), 2)
 
+        class FixtureProbe(ForwardTunnel):
+            def __init__(self) -> None:
+                self.forward = Candidate()
+                super().__init__(self.forward, "127.0.0.1", 0)
+
+            async def establish(self) -> None:
+                try:
+                    self.local_port = await self.forward.establish()
+                except BaseException:
+                    await self.close()
+                    raise
+
         original_inspection = server._inspection_snapshot
 
         def inspection() -> dict[str, object]:
@@ -444,17 +497,23 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
         monkeypatch.setattr(server, "_inspection_snapshot", inspection)
         if not case.startswith("unix-"):
-            monkeypatch.setattr(
-                selected_venue, "_forward_factory",
-                lambda *_: incumbent_forward if case == "same-forward-object" else Candidate(),
-            )
+            monkeypatch.setattr(mesh_profile, "_new_private_tunnel", lambda *_: FixtureProbe())
+        if case == "same-forward-object":
+            class SharedForward:
+                async def establish(self) -> int:
+                    return await incumbent_forward.establish()
+
+                async def cancel(self) -> None:
+                    await incumbent_forward.cancel()
+
+            monkeypatch.setattr(venue, "_forward_factory", lambda *_: SharedForward())
         monkeypatch.setattr(readback, "_read_owner_export", export)
         monkeypatch.setattr(selected_mesh, "run", verify)
         if case in ("queued-export", "retire-queued-export"):
             loop = asyncio.get_running_loop()
             loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
             pool_busy = loop.run_in_executor(None, pool_release.wait, 4)
-        if case in ("same", "unix-same"):
+        if case in ("same", "unix-same", "same-forward-object"):
             result = await readback.readback_hosted_connection(venue, driver, Deadline(3))
             found = client.current_requests.hosted_waiter(client)
             assert found is not None and result.occurrence == found[1] and found[0] is waiter
@@ -597,6 +656,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             )
             actor_model = cast(_SessionActorLifecycleMixin, actor)
             actor._require_unbound_end = lambda: _SessionActorLifecycleMixin._require_unbound_end(actor_model)
+            actor._list_end_registrations = lambda: _SessionActorLifecycleMixin._list_end_registrations(actor_model)
             actor._verify_unbound_end_absence = (
                 lambda **options: _SessionActorLifecycleMixin._verify_unbound_end_absence(actor_model, **options)
             )
@@ -698,8 +758,12 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         await ending
                     assert facade._transports[sid] is venue and not cleanup_done.is_set()
                     assert record.state is SessionState.STOPPED and not record.background_recovery_enabled
+                    with pytest.raises(ConnectionError):
+                        await venue._readback_cleanup.within(asyncio.sleep(0), .1)
                     finish_cleanup.set()
-                    await mesh_profile.retire_venue_readbacks(venue)
+                    async with mesh_profile.drain_venue_readbacks(venue):
+                        pass
+                    assert await venue._readback_cleanup.within(asyncio.sleep(0, result=True), .1)
                     snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "replacement-launch", 0, 0, None)
                     record.state, record.launch_id = snapshot.state, snapshot.launch_id
                     deletes: list[tuple[str, bool]] = []
@@ -936,9 +1000,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     monkeypatch.setattr(facade._registry, "list_all", lambda: [record], raising=False)
                     monkeypatch.setattr(facade._registry, "get", lambda _: record, raising=False)
 
-                    async def stop_for_reaper(*, dedup_key: str | None, extra_busy_check: Callable[[], bool]) -> SessionSnapshot:
+                    async def stop_for_reaper(
+                        *, dedup_key: str | None, extra_busy_check: Callable[[], bool], preserve_ownership: bool,
+                    ) -> SessionSnapshot:
                         nonlocal snapshot
-                        assert dedup_key is None and not extra_busy_check()
+                        assert dedup_key is None and preserve_ownership and not extra_busy_check()
                         actor.driver, snapshot = None, stopped
                         return stopped
 
@@ -983,10 +1049,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         expected = 0 if case in (
             "unknown", "changed-profile", "missing-profile", "foreign-owner", "slow-export",
             "cancelled-budget", "expired-budget", "queued-export", "retire-queued-export", "no-attachment-epoch",
-            "same-forward-object", "rebound-client",
+            "rebound-client",
         ) else 2 if case == "cleanup-retry" else 1
-        assert opened == expected and verified == expected + int(case in ("cleanup-retry", "same-forward-object"))
+        assert opened == expected and verified == expected + int(case == "cleanup-retry")
         assert incumbent_forward.calls == int(not case.startswith("unix-"))
+        assert incumbent_forward.cancelled == int(case.startswith("retire-"))
         assert closed == opened - int(
             case.startswith("unix-"),
         )

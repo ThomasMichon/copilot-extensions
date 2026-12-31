@@ -537,10 +537,18 @@ def prepare_launch(session_id: str) -> dict[str, object]:
     }
 
 
-def list_registrations(session_id: str) -> dict[str, object]:
+def list_registrations(session_id: str, *, require_complete: bool = False) -> dict[str, object]:
     with session_dir(session_id, create=False) as dirfd:
         instance = instance_check(dirfd)
         found = scan(dirfd, session_id) if dirfd is not None else Scan([], [], [], True)
+    if require_complete:
+        published = {entry["launch_id"] for entry in found.hints}
+        if not found.complete or found.unreadable or any(
+            claim["launch_id"] not in published and isinstance(body := claim["body"], dict)
+            and body["kind"] == "host" and body["boot_id"] == instance["boot_id"]
+            for claim in found.claims
+        ):
+            raise RegistrationError("bad-registration")
     # Rediscovery skips what it cannot read (design section 5.4).
     return {
         "contract": REGISTRATION_LIST, "version": VERSION,
@@ -613,6 +621,8 @@ def _dispatch(argv: list[str]) -> dict[str, object]:
     parser = _Parser(add_help=False, allow_abbrev=False)
     if command != "--identity":
         parser.add_argument("--session", required=True, type=_matching(_SID))
+    if command == "--list-registrations":
+        parser.add_argument("--require-complete", action="store_true")
     if command == "--fence-launch":
         for flag, pattern in (
             ("--launch-id", _HEX32), ("--token", _HEX32), ("--boot-id", _UUID),
@@ -626,7 +636,7 @@ def _dispatch(argv: list[str]) -> dict[str, object]:
     if command == "--prepare-launch":
         return prepare_launch(args.session)
     if command == "--list-registrations":
-        return list_registrations(args.session)
+        return list_registrations(args.session, require_complete=args.require_complete)
     recorded = {
         "boot_id": args.boot_id, "pidns": args.pidns,
         "init_start": args.init_start, "dir_token": args.dir_token,

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,8 @@ KEY = "generated_mesh_profile"
 IDENTITY_KEY = "generated_mesh_identity"
 
 if TYPE_CHECKING:
+    from ssh_manager import SSHConfig
+
     from .driver_transport import DriverRemoteVenueTransport
 
 
@@ -62,22 +65,25 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
 
 
 def start_readback_retirement(owner: DriverRemoteVenueTransport) -> asyncio.Task[None]:
-    async def settle() -> None:
-        for sid in {sid for sid, _ in owner._retained_readback_tunnels.values()}:
-            await retry_readback_forwards(owner, sid)
-        if owner._retained_readback_tunnels:
-            raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
-
-    return owner._readback_cleanup.start_retirement(settle)
+    return owner._readback_cleanup.start_retirement(lambda: _settle_readbacks(owner))
 
 
-async def retire_venue_readbacks(owner: DriverRemoteVenueTransport) -> None:
+async def _settle_readbacks(owner: DriverRemoteVenueTransport) -> None:
+    for sid in {sid for sid, _ in owner._retained_readback_tunnels.values()}:
+        await retry_readback_forwards(owner, sid)
+    if owner._retained_readback_tunnels:
+        raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
+
+
+@contextlib.asynccontextmanager
+async def drain_venue_readbacks(owner: DriverRemoteVenueTransport) -> AsyncIterator[Callable[[], None]]:
     from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
 
-    task = start_readback_retirement(owner)
-    if not (await asyncio.wait({task}, timeout=CLOSE_TIMEOUT))[0]:
-        raise TransportUnavailableError("hosted-forward-cleanup-pending")
-    task.result()
+    with owner._readback_cleanup.draining(lambda: _settle_readbacks(owner)) as (task, commit):
+        if not (await asyncio.wait({task}, timeout=CLOSE_TIMEOUT))[0]:
+            raise TransportUnavailableError("hosted-forward-cleanup-pending")
+        task.result()
+        yield commit
 
 
 class GeneratedForwardUnavailable(TransportUnavailableError):
@@ -117,6 +123,12 @@ class ForwardReadback:
     deadline: Deadline = field(repr=False)
 
 
+def _new_private_tunnel(config: SSHConfig, port: int) -> UnixForwardTunnel:
+    from ssh_manager import PrivateUnixForward
+
+    return UnixForwardTunnel(PrivateUnixForward(config, port))
+
+
 async def establish_owned_forward(
     owner: DriverRemoteVenueTransport, reg: HostRegistration, *, readback: ForwardReadback | None = None,
 ) -> TunnelHandle:
@@ -125,12 +137,11 @@ async def establish_owned_forward(
 
     transport = owner._transport
     generated = bool(getattr(transport, "requires_forward_identity", False))
-    if readback is not None and not generated:
-        raise TransportUnavailableError("hosted-forward-unqualified")
+    if readback is not None:
+        if not generated or os.name != "posix":
+            raise TransportUnavailableError("hosted-forward-unqualified")
     remote_port = reg.remote_port
-    use_private = owner._forward_factory is None and os.name == "posix"
-    if readback is not None and owner._forward_factory is None and not use_private:
-        raise TransportUnavailableError("hosted-forward-unqualified")
+    use_private = readback is not None or (owner._forward_factory is None and os.name == "posix")
     tunnel: ForwardTunnel | UnixForwardTunnel
 
     def retain_forward(tunnel: TunnelHandle) -> Callable[[], None]:
@@ -156,16 +167,13 @@ async def establish_owned_forward(
                 await ensure()
         config = transport.ssh_config()
         if use_private:
-            from ssh_manager import PrivateUnixForward
-
-            private = PrivateUnixForward(config, remote_port)
-            tunnel = UnixForwardTunnel(private)
+            tunnel = _new_private_tunnel(config, remote_port)
             if generated:
                 tunnel.on_close = retain_forward(tunnel)
             try:
                 await tunnel.establish()
             except BaseException:
-                if private.cleanup_pending:
+                if tunnel.forward.cleanup_pending:
                     if readback is None:
                         owner._retain_tunnel(reg.session_id, tunnel)
                 elif tunnel.on_close is not None:
@@ -177,20 +185,9 @@ async def establish_owned_forward(
                 factory(config, remote_port) if factory is not None
                 else create_tcp_forward(config, remote_port, owner._boundary == "ssh")
             )
-            if readback is not None and isinstance(readback.incumbent, ForwardTunnel) and forward is readback.incumbent._forward:
-                raise TransportUnavailableError("hosted-forward-not-independent")
-            if readback is None:
-                tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
-                if generated:
-                    tunnel.on_close = retain_forward(tunnel)
-            else:
-                tunnel = ForwardTunnel(forward, "127.0.0.1", 0)
+            tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
+            if generated:
                 tunnel.on_close = retain_forward(tunnel)
-                try:
-                    tunnel.local_port = int(await forward.establish())
-                except BaseException:
-                    await close_readback_forward(owner, reg.session_id, tunnel)
-                    raise
     except Exception as exc:
         if readback is not None and type(exc) is TransportUnavailableError:
             raise

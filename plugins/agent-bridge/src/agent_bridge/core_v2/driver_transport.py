@@ -160,9 +160,12 @@ def _registrations_from_listing(
     listing: far_side_v2.Listing,
     *,
     session_id: str,
+    require_complete: bool = False,
 ) -> list[HostRegistration]:
     raw_boot = listing.instance.get("boot_id")
     current_boot = raw_boot if isinstance(raw_boot, str) and raw_boot.strip() else None
+    if require_complete and current_boot is None:
+        raise TransportUnavailableError("registration-list-instance-unreadable")
     registrations: list[HostRegistration] = []
     for hint in listing.hints:
         reg = registration_from_driver_hint(
@@ -171,6 +174,8 @@ def _registrations_from_listing(
             instance=listing.instance,
         )
         if reg is None:
+            if require_complete:
+                raise TransportUnavailableError("registration-list-bad-registration")
             continue
         if current_boot is not None and reg.boot_id != current_boot:
             continue
@@ -795,10 +800,13 @@ class DriverRemoteVenueTransport:
             if verdict != "DEAD"
         ]
 
-    async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id, require_complete=True)
+
+    async def list_registrations(self, session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:
         bundle = await self._ensure_bundle()
         try:
-            command = far_side_v2.list_command(bundle, session_id)
+            command = far_side_v2.list_command(bundle, session_id, require_complete=require_complete)
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid list arguments: {exc.code}") from None
         rc, out, _err = await self._run_remote(command, timeout=self._list_timeout_s)
@@ -813,7 +821,7 @@ class DriverRemoteVenueTransport:
                 await self._invalidate_bundle(bundle)
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
-        regs = _registrations_from_listing(listing, session_id=session_id)
+        regs = _registrations_from_listing(listing, session_id=session_id, require_complete=require_complete)
         return await self._filter_live_remote_registrations(regs)
 
     async def _open_forward(self, reg: HostRegistration) -> TunnelHandle:
@@ -919,7 +927,10 @@ class DriverRemoteVenueTransport:
             protocol_version=2,
         )
 
-    async def stop_host(self, reg: HostRegistration) -> bool:
+    async def stop_exact_host(self, reg: HostRegistration) -> bool:
+        return await self.stop_host(reg, require_identity=True)
+
+    async def stop_host(self, reg: HostRegistration, *, require_identity: bool = False) -> bool:
         if not await self._settle_unclosed_tunnels(reg.session_id):
             raise TransportUnavailableError("pending-tunnel-cleanup")
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
@@ -953,7 +964,7 @@ class DriverRemoteVenueTransport:
             if complete:
                 self._secrets.pop((reg.session_id, reg.launch_id), None)
                 return closed
-            if unavailable:
+            if unavailable and not require_identity:
                 regs = await self.list_registrations(reg.session_id)
                 if select_registration(
                     regs,
@@ -965,6 +976,8 @@ class DriverRemoteVenueTransport:
                 return False
             return False
 
+        if require_identity:
+            return False
         regs = await self.list_registrations(reg.session_id)
         if select_registration(
             regs,

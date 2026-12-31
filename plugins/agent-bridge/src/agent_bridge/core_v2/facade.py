@@ -847,6 +847,7 @@ class CoreV2SessionFacade(
                     assert dedup_key is not None
                     snap = await self._stop_exact_end(sid, actor, dedup_key, force=force)
                 else:
+                    actor._preserve_end_ownership = _require_end_stop
                     snap = await actor.stop(dedup_key=dedup_key)
                 if _require_end_stop:
                     self._require_stopped_end_snapshot(snap, actor)
@@ -967,7 +968,9 @@ class CoreV2SessionFacade(
                     if dedup_key is not None:
                         snap = await self._stop_exact_end(sid, actor, dedup_key, force=False, check_idle=check_idle)
                     else:
-                        snap = await actor.stop_if_idle(dedup_key=None, extra_busy_check=stop_busy_check)
+                        snap = await actor.stop_if_idle(
+                            dedup_key=None, extra_busy_check=stop_busy_check, preserve_ownership=True,
+                        )
                     self._require_stopped_end_snapshot(snap, actor)
                     self._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
                     return await self._retire_ended_session(

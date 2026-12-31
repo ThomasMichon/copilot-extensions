@@ -14,8 +14,9 @@ settles. A cleanup task is never dropped, and its outcome is always retrieved
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, TypeVar
 
 log = logging.getLogger("agent-bridge.session-host.deferred-cleanup")
@@ -52,6 +53,7 @@ class DeferredCleanup:
         self._active: set[asyncio.Future[Any]] = set()
         self._retirement: asyncio.Task[None] | None = None
         self._retiring = False
+        self._drains = 0
 
     @property
     def pending(self) -> int:
@@ -68,7 +70,7 @@ class DeferredCleanup:
         task = asyncio.ensure_future(awaitable)
         self._active.add(task)
         try:
-            if self._retiring:
+            if self._retiring or self._drains or (self._retirement is not None and not self._retirement.done()):
                 raise ConnectionError("Session Host transport has closed")
             done, _pending = await asyncio.wait({task}, timeout=max(timeout, 0.0))
         except BaseException:
@@ -109,11 +111,27 @@ class DeferredCleanup:
 
     def start_retirement(self, cleanup: Callable[[], Awaitable[None]]) -> asyncio.Task[None]:
         """Start or reuse one finalizer after all operations using the resource."""
+        existing = self._retirement
+        if self._retiring and existing is not None and existing.done() and not existing.cancelled() and existing.exception() is None:
+            return existing
         self._retiring = True
-        if self._retirement is None or (
-            self._retirement.done()
-            and (self._retirement.cancelled() or self._retirement.exception() is not None)
-        ):
+        return self._start_drain(cleanup)
+
+    @contextlib.contextmanager
+    def draining(self, cleanup: Callable[[], Awaitable[None]]) -> Iterator[tuple[asyncio.Task[None], Callable[[], None]]]:
+        """Pause admission while draining; commit only after the owner has retired."""
+        self._drains += 1
+
+        def commit() -> None:
+            self._retiring = True
+
+        try:
+            yield self._start_drain(cleanup), commit
+        finally:
+            self._drains -= 1
+
+    def _start_drain(self, cleanup: Callable[[], Awaitable[None]]) -> asyncio.Task[None]:
+        if self._retirement is None or self._retirement.done():
             tasks = self._active | self._tasks
             for task in self._active:
                 task.cancel()

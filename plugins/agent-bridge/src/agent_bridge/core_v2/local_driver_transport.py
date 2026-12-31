@@ -353,15 +353,18 @@ class LocalDriverVenueTransport:
     async def is_target_awake(self) -> bool | None:
         return True
 
-    async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id, require_complete=True)
+
+    async def list_registrations(self, session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:
         try:
             far_side_v2.list_command("bundle.pyz", session_id)
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid session_id: {exc.code}") from None
-        rc, out, _err = await self._run_bundle(
-            ["--list-registrations", f"--session={session_id}"],
-            timeout=self._list_timeout_s,
-        )
+        args = ["--list-registrations", f"--session={session_id}"]
+        if require_complete:
+            args.append("--require-complete")
+        rc, out, _err = await self._run_bundle(args, timeout=self._list_timeout_s)
         try:
             listing = far_side_v2.parse_list(rc, out, session_id=session_id)
         except far_side_v2.FarSideRefusal as refusal:
@@ -371,7 +374,7 @@ class LocalDriverVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
-        regs = _registrations_from_listing(listing, session_id=session_id)
+        regs = _registrations_from_listing(listing, session_id=session_id, require_complete=require_complete)
         return _filter_live_local_registrations(regs)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:

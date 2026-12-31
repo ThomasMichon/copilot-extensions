@@ -126,6 +126,7 @@ class _FacadeNativeCompatMixin:
                 try:
                     snap = await asyncio.wait_for(
                         actor.stop_if_idle(
+                            preserve_ownership=True,
                             extra_busy_check=lambda: (
                                 facade._has_active_turn_task(sid)
                                 or facade._registry.count_pending_prompts(sid) > 0

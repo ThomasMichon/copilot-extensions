@@ -282,7 +282,7 @@ class _FacadeResumeMixin:
     ) -> CoreV2SessionView:
         """Only remove the exact stopped session after its owned probe cleanup."""
         from .driver_transport import DriverRemoteVenueTransport
-        from .mesh_profile import retire_venue_readbacks
+        from .mesh_profile import drain_venue_readbacks, start_readback_retirement
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
@@ -305,15 +305,20 @@ class _FacadeResumeMixin:
         if verify_absence or type(transport) is DriverRemoteVenueTransport:
             with self._stopping_scope(sid):
                 try:
-                    if type(transport) is DriverRemoteVenueTransport:
-                        await retire_venue_readbacks(transport)
-                    if verify_absence:
-                        if actor is None:
-                            raise TransportUnavailableError("session-end-target-unconfirmed")
-                        await actor._verify_unbound_end_absence(remember=False)
-                    require_stopped_launch()
-                    return facade._remove_ended_session(sid, snap, native=native)
+                    draining = drain_venue_readbacks(transport) if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
+                    async with draining as commit:
+                        if verify_absence:
+                            if actor is None:
+                                raise TransportUnavailableError("session-end-target-unconfirmed")
+                            await actor._verify_unbound_end_absence(remember=False)
+                        require_stopped_launch()
+                        result = facade._remove_ended_session(sid, snap, native=native)
+                        if commit is not None:
+                            commit()
+                        return result
                 except BaseException:
+                    if type(transport) is DriverRemoteVenueTransport and facade._transports.get(sid) is not transport:
+                        start_readback_retirement(transport)
                     self._cancel_queued_resume(sid)
                     raise
         return facade._remove_ended_session(sid, snap, native=native)

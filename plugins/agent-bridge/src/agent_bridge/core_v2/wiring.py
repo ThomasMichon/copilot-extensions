@@ -64,7 +64,10 @@ def create_core_v2_facade(
 
             async def _handle_exit() -> None:
                 await actor.on_child_exit(exit_code)
-                facade._sync_record(actor.snapshot(), background_recovery_enabled=False)
+                facade._sync_record(
+                    actor.snapshot(), background_recovery_enabled=False,
+                    preserve_ownership=actor._preserve_end_ownership,
+                )
                 facade._event_log_for(sid).append(
                     "session_state_changed",
                     {

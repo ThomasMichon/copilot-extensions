@@ -573,6 +573,10 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
             original = registry.get(sid)
             assert original is not None and original.launch_id == transport.registrations[sid].launch_id
             assert not resumed.resume_queued and transport.launch_calls == 1 and not transport.stop_calls
+            assert db.reserve_worktree_ownership("ordinary-stop-worktree", sid, now=time.time())
+            with facade._exact_end_fence_scope(sid):
+                await facade.stop_session(sid, reap_host=True)
+            assert db.get_worktree_ownership("ordinary-stop-worktree") is None
             return
         resuming = asyncio.create_task(facade.resume_session(sid, drain=False))
         entered_policy = asyncio.create_task(policy_entered.wait())

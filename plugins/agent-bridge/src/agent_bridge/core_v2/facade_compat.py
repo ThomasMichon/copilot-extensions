@@ -126,11 +126,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if callable(update_status):
             with contextlib.suppress(Exception):
                 update_status(session_id, status, now)
-        end_in_progress = bool(facade.__dict__.get("_exact_end_fence_counts", {}).get(session_id))
-        if (
-            status == "stopped" and not preserve_ownership and not end_in_progress
-            and callable(getattr(db, "release_worktree_ownership", None))
-        ):
+        if status == "stopped" and not preserve_ownership and callable(getattr(db, "release_worktree_ownership", None)):
             with contextlib.suppress(Exception):
                 db.release_worktree_ownership(session_id=session_id)
         eff_native = acp_session_id or (record.acp_session_id if record is not None else None)

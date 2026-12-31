@@ -110,6 +110,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._stop_settled_event = asyncio.Event()
         self._stop_settled_event.set()
         self._confirmed_stopped = False
+        self._preserve_end_ownership = False
         self._reattached_host = False
         self._last_reattach_absent = False
         self._closing = False
@@ -175,6 +176,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         )
 
     def _bind_connected(self, connected: ConnectedHost, *, reattached: bool = False) -> None:
+        self._preserve_end_ownership = False
         self._connected = connected
         self._registration = connected.registration
         self._launch_id = connected.registration.launch_id

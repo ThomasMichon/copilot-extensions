@@ -531,10 +531,11 @@ def prepare_command(bundle: str, session_id: str) -> str:
     return _bundle_command(bundle, ["--prepare-launch", f"--session={_session(session_id)}"])
 
 
-def list_command(bundle: str, session_id: str) -> str:
-    return _bundle_command(
-        bundle, ["--list-registrations", f"--session={_session(session_id)}"],
-    )
+def list_command(bundle: str, session_id: str, *, require_complete: bool = False) -> str:
+    args = ["--list-registrations", f"--session={_session(session_id)}"]
+    if require_complete:
+        args.append("--require-complete")
+    return _bundle_command(bundle, args)
 
 
 def identity_command(bundle: str) -> str:
