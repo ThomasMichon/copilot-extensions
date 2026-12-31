@@ -50,7 +50,7 @@ with closing(connect(path, PeerIdentity(int(sys.argv[2]), sys.argv[3], sys.argv[
 
 @pytest.mark.parametrize("case", [
     "match", "other-peer", "wire-target", "stale-route", "foreign-receipt", "remote", "cancel",
-    "delayed-receipt", "route-during-receipt",
+    "delayed-receipt", "route-during-receipt", "rejected-receipt",
 ])
 def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks(
     captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch, case: str,
@@ -75,9 +75,16 @@ def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks
         message = app.state.db.enqueue_live_message(
             "other-owner" if case == "foreign-receipt" else session_id, "fixture", "private body", time.time(),
         )
+        if case == "rejected-receipt":
+            app.state.db.execute_write(
+                "UPDATE live_messages SET disposition_json=? WHERE id=?",
+                (json.dumps({"state": "rejected"}), message),
+            )
         if case != "foreign-receipt":
             before = app.state.db.live_message_receipt(session_id, message)
             assert before is not None
+            if case == "rejected-receipt":
+                assert before["stage"] == "rejected" and before["sdk_accepted_at"] is None
         directory = origins.config_root / "controls"
         directory.mkdir(mode=0o700)
         address = directory / "continuity.sock"

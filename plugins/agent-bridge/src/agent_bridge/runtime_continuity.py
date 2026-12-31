@@ -134,7 +134,7 @@ def _read_receipt(sample: ContinuitySample, read: ContinuityRead, deadline: Dead
             conn.set_progress_handler(expired, 32)
             row = conn.execute(
                 "SELECT delivered_at, consumed_at FROM live_messages WHERE id=? AND session_id=? "
-                "AND kind NOT LIKE 'control:%'",
+                "AND kind NOT LIKE 'control:%' AND disposition_json IS NULL",
                 (read.message_id, read.session.session_id),
             ).fetchone()
         deadline.remaining()
