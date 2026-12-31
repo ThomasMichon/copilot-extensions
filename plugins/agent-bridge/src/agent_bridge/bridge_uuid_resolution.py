@@ -381,6 +381,7 @@ async def resolve_uuid_inventory(
         name: value for name, value in unavailable.items()
     }
     remote_missing_retained = False
+    remote_raw_evidence: dict[str, dict[str, Any]] = {}
     for remote_host in remote_routes:
         evidence = remote_observed.get(remote_host, {})
         sources_hosts[remote_host] = {
@@ -411,6 +412,25 @@ async def resolve_uuid_inventory(
             and evidence.get("complete_strict") is not False
         )
         if host_ok:
+            raw_copy = {
+                **evidence,
+                "sources": {
+                    name: (
+                        {
+                            **val,
+                            **(
+                                {"sources": {k: dict(v) if isinstance(v, dict) else v for k, v in val["sources"].items()}}
+                                if isinstance(val.get("sources"), dict)
+                                else {}
+                            ),
+                        }
+                        if isinstance(val, dict)
+                        else val
+                    )
+                    for name, val in (evidence.get("sources") or {}).items()
+                },
+            }
+            remote_raw_evidence[remote_host] = raw_copy
             fresh, strict_fresh = round_.refresh_host(remote_host, evidence)
             host_ok = bool(fresh and strict_fresh is not False)
         remote_strict = remote_strict and host_ok
@@ -435,13 +455,28 @@ async def resolve_uuid_inventory(
         fresh_local_report = await inventory(
             request, local_only=True, include_retained_managed=True,
         )
+        refreshed_strict = bool(
+            fresh_local_report.get("complete_strict", fresh_local_report.get("complete"))
+        )
         if fresh_local_report.get("source_freshness_version") == 1:
             local_key = str(fresh_local_report.get("host") or "__local__")
             round_.started[local_key] = refreshed_started
             round_.observe_answer(local_key)
-            round_.refresh_host(local_key, fresh_local_report)
+            local_fresh, local_strict_fresh = round_.refresh_host(local_key, fresh_local_report)
+            refreshed_strict = bool(
+                refreshed_strict and local_fresh and local_strict_fresh is not False
+            )
+        local_strict = refreshed_strict
         local_report = fresh_local_report
         observations[0] = (local_report.get("host"), True, local_report)
+        if remote_strict:
+            for remote_host, raw_ev in remote_raw_evidence.items():
+                rechecked = {**raw_ev, "sources": dict(raw_ev.get("sources") or {})}
+                fresh, strict_fresh = round_.refresh_host(remote_host, rechecked)
+                sources_hosts[remote_host] = {
+                    k: v for k, v in rechecked.items() if k != "bridges"
+                }
+                remote_strict = remote_strict and bool(fresh and strict_fresh is not False)
 
     sources: dict[str, Any] = {
         "local": local_report.get("sources", {}),

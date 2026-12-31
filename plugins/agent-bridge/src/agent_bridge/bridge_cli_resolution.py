@@ -94,7 +94,7 @@ def reject_explicit_project_fallback_replay(
     ):
         return
     if release_token is not None:
-        ledger.release_uncommitted(scope, clean_key, release_token)
+        ledger.release_uncommitted(scope, clean_key, release_token, preserve_identity=True)
     try:
         select_identity(args, core, routing)
     except SendRefused as refused:

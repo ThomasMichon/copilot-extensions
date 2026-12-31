@@ -706,6 +706,57 @@ async def test_inferred_cwd_project_resolves_projectless_local_managed_id_across
         assert race_injected is True
         assert json.loads(capsys.readouterr().out)["reason"] == "bridge_inventory_incomplete"
 
+        # Uncertain-outcome variant: explicit --project retry acquires a reservation via
+        # retry_via_receiver after a concurrent inferred-project send leaves an uncertain
+        # outcome; refusing must release with preserve_identity=True so the original
+        # pinned admission identity stays intact for a later inferred-project retry.
+        uncertain_scope_holder: list[str] = []
+
+        def acquire_simulating_uncertain_retry(
+            self: BridgeKeyLedger,
+            scope: str,
+            key: str,
+            request_fingerprint: str,
+            *,
+            reconcile_fn: Any = None,
+        ) -> tuple[str | None, dict[str, Any] | None]:
+            if key == "k-uncertain" and not uncertain_scope_holder:
+                uncertain_scope_holder.append(scope)
+                tok, _ = orig_acquire(self, scope, key, request_fingerprint)
+                assert tok is not None
+                self.record_admission_identity(
+                    scope,
+                    key,
+                    tok,
+                    {
+                        "kind": "bridge",
+                        "bridge_row": {
+                            "session_id": UUID_LOCAL,
+                            "managed_session_id": "mgd-a1b2c3d4",
+                            "project": None,
+                        },
+                        "projectless_managed_fallback": True,
+                    },
+                )
+                return tok, None
+            return orig_acquire(self, scope, key, request_fingerprint, reconcile_fn=reconcile_fn)
+
+        monkeypatch.setattr(
+            BridgeKeyLedger, "acquire_or_wait", acquire_simulating_uncertain_retry,
+        )
+        with pytest.raises(SystemExit) as uncertain_refused:
+            cli.main([
+                "--project", "harness-repo", "--json", "send",
+                "mgd-a1b2c3d4", "uncertain prompt", "--key", "k-uncertain",
+            ])
+        assert uncertain_refused.value.code == 69
+        assert uncertain_scope_holder
+        assert json.loads(capsys.readouterr().out)["reason"] == "bridge_inventory_incomplete"
+        preserved = BridgeKeyLedger().get_admission_identity(uncertain_scope_holder[0], "k-uncertain")
+        assert preserved is not None
+        assert preserved.get("projectless_managed_fallback") is True
+        assert (preserved.get("bridge_row") or {}).get("managed_session_id") == "mgd-a1b2c3d4"
+
 
 def test_projectless_managed_fallback_refuses_collisions_and_non_managed_handles(
     monkeypatch: pytest.MonkeyPatch,
@@ -954,3 +1005,56 @@ async def test_uuid_resolution_refreshes_local_owner_after_15s_remote_timeout(
         await resolve_uuid_inventory(req, UUID_LOCAL)
     assert local_calls == 2
     assert (died.value.status, died.value.reason) == (503, "bridge_inventory_incomplete")
+
+    # 3. When all remote peers are healthy and the second local read restores full local
+    #    completeness, recompute complete_strict=True so both passive and active local matches
+    #    report complete=True, complete_strict=True (and fail closed if remote expires meanwhile).
+    async def healthy_slow_remote(_req: Any, hosts: list[str], **_kw: Any) -> dict[str, dict[str, Any]]:
+        assert hosts == ["host-b"]
+        clock[0] += 16.0
+        return {
+            "host-b": {
+                "version": 1,
+                "identity_version": 3,
+                "availability": "available",
+                "complete": True,
+                "complete_strict": True,
+                "identity_complete": True,
+                "retained_complete": True,
+                "source_freshness_version": 1,
+                "freshness_sample_offset_s": 0.0,
+                "sources": _local_sources(),
+                "bridges": [],
+            }
+        }
+
+    monkeypatch.setattr(bridge_fleet_inventory, "_observe_hosts", healthy_slow_remote)
+    for row_kind in (
+        _bridge_row(UUID_LOCAL, status="retained", live=None, sources=["worktrees"]),
+        _bridge_row(UUID_LOCAL, registered_id=UUID_LOCAL, live=True),
+    ):
+        local_calls = 0
+
+        async def restoring_local(
+            _req: Any, _row: dict[str, Any] = row_kind, **_kw: Any,
+        ) -> dict[str, Any]:
+            nonlocal local_calls
+            local_calls += 1
+            return {
+                "version": 1,
+                "identity_version": 3,
+                "host": "host-a",
+                "complete": True,
+                "complete_strict": True,
+                "source_freshness_version": 1,
+                "freshness_sample_offset_s": 0.0,
+                "sources": {**_local_sources(), "extension": _ext_snap()},
+                "bridges": [_row],
+            }
+
+        monkeypatch.setattr(bridge_inventory, "inventory", restoring_local)
+        restored = await resolve_uuid_inventory(req, UUID_LOCAL)
+        assert local_calls == 2
+        assert restored["local"] is True
+        assert restored["complete"] is True
+        assert restored["complete_strict"] is True
