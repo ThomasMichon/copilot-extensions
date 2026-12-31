@@ -726,6 +726,16 @@ adapter, not established by initial singleton activation. Native foreground
 and singleton proofs are component evidence, not full cutover or
 production-lifetime acceptance; automatic activation remains disabled.
 
+On Linux, `serve_continuity_read` binds a private Unix listener for one
+owner-selected native peer, session and message receipt. The request cannot
+select another session or invoke lifecycle controls. On the owning app loop
+it records the exact routed receiver, original session/durable ID and receipt
+stage, and actual local ACP callback occurrence identities. Partial or unknown
+callback state, including unsupported SSH/host transports, refuses rather than
+returning an empty continuity proof. Cancellation closes only the bound socket;
+the read does not answer callbacks or access credentials. This is observation
+of one owner, not a transfer receipt or a writer or rollback authorization.
+
 [Native Session Host attachment](docs/private-host-attachment.md) describes the
 separate opt-in host-owned capture, original-frontend exit custody, fixed-size
 TCP staging ticket and freshly granted cursor-preserving activation component.

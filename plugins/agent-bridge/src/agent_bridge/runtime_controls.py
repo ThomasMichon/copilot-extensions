@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+from pathlib import Path
 
 from fastapi import FastAPI
 from zdd import diagnostics
@@ -15,6 +16,7 @@ from zdd.routing import Endpoint
 from . import __version__
 from .effective_runtime import RuntimeOrigins, ServingRuntimeCapture
 from .install_paths import effective_config_dir, install_dir
+from .runtime_continuity import ContinuityRead, observe_owner
 from .runtime_transfer import PendingRuntime
 
 
@@ -157,6 +159,14 @@ class RuntimeControls:
             config_identity=self.identity(), deadline=deadline,
         )
 
+    def continuity_root(self) -> Path:
+        self._check()
+        return self._origins.config_root
+
+    def observe_continuity(self, read: ContinuityRead, deadline: Deadline) -> dict[str, object]:
+        """Read only bound continuity evidence, not captured authentication or writer state."""
+        return observe_owner(self._app, self.continuity_root(), read, self.endpoint(), deadline)
+
     def execute(
         self, channel: GuardedChannel, request: dict[str, object],
     ) -> dict[str, object]:
@@ -229,6 +239,7 @@ class RuntimeControls:
         if (
             not self._app.state.session_manager.is_draining
             or not self._app.state.session_manager._drain_private
+            or self._server is None
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
         self._server.should_exit = True
