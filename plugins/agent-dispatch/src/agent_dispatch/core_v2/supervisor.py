@@ -64,7 +64,8 @@ log = logging.getLogger("agent-dispatch.core-v2.supervisor")
 _LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected", "stopping"})
 _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
-DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS = 60.0 if sys.platform == "win32" else 20.0
+DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS = 180.0 if sys.platform == "win32" else 20.0
+DEFAULT_DEHYDRATION_CYCLE_BUDGET_SECONDS = 120.0 if sys.platform == "win32" else 15.0
 DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS = 3600.0
 
 
@@ -116,7 +117,7 @@ class SupervisorV2(
         workspace_key_cleanup_budget_seconds: float | None = None,
         suspended_dehydrate_after_seconds: float | None = DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS,
         max_dehydrations_per_cycle: int = 1,
-        dehydration_cycle_budget_seconds: float = 15.0,
+        dehydration_cycle_budget_seconds: float | None = None,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         if max_concurrent < 1:
@@ -169,7 +170,11 @@ class SupervisorV2(
         self._init_dehydration_state(
             suspended_dehydrate_after_seconds=suspended_dehydrate_after_seconds,
             max_dehydrations_per_cycle=max_dehydrations_per_cycle,
-            dehydration_cycle_budget_seconds=dehydration_cycle_budget_seconds,
+            dehydration_cycle_budget_seconds=(
+                DEFAULT_DEHYDRATION_CYCLE_BUDGET_SECONDS
+                if dehydration_cycle_budget_seconds is None
+                else float(dehydration_cycle_budget_seconds)
+            ),
         )
         self._mono_clock: Callable[[], float] = monotonic_clock or time.monotonic
         self._ws_key_cleanup_failures: dict[str, int] = {}

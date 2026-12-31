@@ -1,0 +1,9 @@
+{
+  "comment": "Use 180s release timeout for worktree finalization, paired cleanup, dehydration, and rehydration, and raise Windows cleanup/dehydration cycle budgets",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

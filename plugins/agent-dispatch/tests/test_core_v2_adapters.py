@@ -2412,3 +2412,98 @@ def test_legacy_not_dehydrated_verifies_checkout_dir_and_partial_paired_cleanup_
     assert calls == [("cleanup-paired", "my-project", "wt-partial")]
 
 
+def test_worktrees_lifecycle_operations_use_release_timeout_and_respect_budget(
+    tmp_path: Path,
+) -> None:
+    """finalize, cleanup --paired, dehydrate, and rehydrate use _RELEASE_TIMEOUT_S (180s),
+    respect caller timeout_budget_s, and leave read-only record lookups on _DEFAULT_TIMEOUT_S."""
+    from agent_dispatch.core_v2.worktree_adapter import (
+        _DEFAULT_TIMEOUT_S,
+        _RELEASE_TIMEOUT_S,
+        WorktreesWorkspaceAuthority,
+    )
+
+    seen: list[tuple[str, float]] = []
+
+    def _runner(argv: Sequence[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+        if "record" in argv:
+            seen.append(("record", timeout_s))
+            wt_id = argv[argv.index("--worktree-id") + 1]
+            if wt_id == "wt-pair":
+                wt_obj = {
+                    "id": wt_id,
+                    "status": "active",
+                    "local_pair": {
+                        "verified": True,
+                        "project": "knowledge-repo",
+                        "worktree_id": "wt-pair-k",
+                    },
+                }
+            else:
+                wt_obj = {"id": wt_id, "status": "active"}
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"worktree": wt_obj}), "")
+        if "finalize" in argv:
+            seen.append(("finalize", timeout_s))
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"success": True, "status": "finalized"}), ""
+            )
+        if "cleanup" in argv:
+            seen.append(("cleanup-paired", timeout_s))
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"ok": True, "removed": True}), ""
+            )
+        if "dehydrate" in argv and "--capabilities" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({"automatic_paired_dehydrate": True, "paired_rehydrate": True}),
+                "",
+            )
+        if "dehydrate" in argv:
+            seen.append(("dehydrate", timeout_s))
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({"complete": True, "paired": {"complete": True}}),
+                "",
+            )
+        if "rehydrate" in argv:
+            seen.append(("rehydrate", timeout_s))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"already": False}), "")
+        return subprocess.CompletedProcess(argv, 1, "", "unexpected")
+
+    auth = WorktreesWorkspaceAuthority(launch_prefix=["agent-worktrees"], runner=_runner)
+    assert _RELEASE_TIMEOUT_S > _DEFAULT_TIMEOUT_S
+    assert auth.release_workspace("wt-pair", task_id="t1", repo="my-project") is True
+    assert auth.dehydrate_workspace("wt-pair", task_id="t1", repo="my-project") is True
+    assert auth.rehydrate_workspace("wt-pair", task_id="t1", repo="my-project") is True
+
+    by_op: dict[str, list[float]] = {}
+    for op, timeout_s in seen:
+        by_op.setdefault(op, []).append(timeout_s)
+    assert by_op["record"] and all(t == _DEFAULT_TIMEOUT_S for t in by_op["record"])
+    assert by_op["finalize"] == [_RELEASE_TIMEOUT_S, _RELEASE_TIMEOUT_S]
+    assert by_op["cleanup-paired"] == [_RELEASE_TIMEOUT_S]
+    assert by_op["dehydrate"] == [_RELEASE_TIMEOUT_S]
+    assert by_op["rehydrate"] == [_RELEASE_TIMEOUT_S]
+
+    # Caller timeout_budget_s still caps lifecycle subprocesses below _RELEASE_TIMEOUT_S.
+    seen.clear()
+    assert (
+        auth.dehydrate_workspace(
+            "wt-pair", task_id="t2", repo="my-project", timeout_budget_s=95.0,
+        )
+        is True
+    )
+    assert any(op == "dehydrate" and t <= 95.0 and t > _DEFAULT_TIMEOUT_S for op, t in seen)
+
+    # Explicit release_timeout_s overrides the default lifecycle timeout.
+    seen.clear()
+    custom = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"], runner=_runner, release_timeout_s=240.0,
+    )
+    assert custom.rehydrate_workspace("wt-pair", task_id="t3", repo="my-project") is True
+    assert any(op == "rehydrate" and t == 240.0 for op, t in seen)
+
+
+

@@ -1,0 +1,9 @@
+{
+  "comment": "Invoke standalone app-slot claim providers directly via their verified slot Python and raise Windows claim-status callback timeout to 30s",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
