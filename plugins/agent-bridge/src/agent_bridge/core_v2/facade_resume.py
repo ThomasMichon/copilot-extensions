@@ -128,7 +128,8 @@ class _FacadeResumeMixin:
 
         def require_known_launch(launch_id: str | None, actor: SessionActor | None) -> None:
             if require_known_target and launch_id is None and not (
-                actor is not None and (actor._confirmed_stopped or actor.last_reattach_absent) and actor.snapshot().launch_id is None
+                actor is not None and actor.snapshot().launch_id is None
+                and (actor._confirmed_stopped or actor.last_reattach_absent or actor.snapshot().state is SessionState.STOPPED)
                 and not self._is_starting(sid, actor=actor)
             ):
                 raise TransportUnavailableError("session-end-target-unconfirmed")
@@ -137,8 +138,16 @@ class _FacadeResumeMixin:
             if not claim:
                 return None
             record = facade._require_record(sid)
-            require_known_launch(record.launch_id, facade._engine.get_actor(sid))
+            actor = facade._engine.get_actor(sid)
+            if require_known_target and record.launch_id is None:
+                if actor is None and record.state is SessionState.STOPPED and not record.background_recovery_enabled:
+                    actor = await facade._ensure_actor_for_record(record)
+                require_known_launch(None, actor)
+                if actor is not None:
+                    await actor._verify_unbound_end_absence(remember=False)
             lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+            if facade._require_record(sid).launch_id != record.launch_id or self._is_starting(sid):
+                raise TransportUnavailableError("session-end-launch-changed")
             binding = await coordinator._run_store(
                 store.bind_end_target, scope=binding_scope, dedup_key=dedup_key,
                 target={"launch_id": record.launch_id, "lineage": lineage, "created_at": record.created_at},
@@ -179,6 +188,19 @@ class _FacadeResumeMixin:
 
         if record.launch_id not in (target, None) or (record.launch_id is None and record.state is not SessionState.STOPPED):
             raise TransportUnavailableError("session-end-launch-changed")
+        if record.launch_id is not None:
+            if actor is None:
+                actor = await facade._ensure_actor_for_record(record)
+                current = actor.snapshot()
+            if current is not None and current.launch_id == target:
+                assert target is not None
+                current = await actor._reconcile_ended_launch(target)
+                latest_lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+                if (
+                    latest_lineage != lineage or facade._engine.get_actor(sid) is not actor or self._is_starting(sid, actor=actor)
+                    or self._stop_seqs().get(sid, 0) != stop_sequence or facade._require_record(sid).launch_id != target
+                ):
+                    raise TransportUnavailableError("session-end-launch-changed")
         stopped = current or SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, record.last_acked, 0, None)
         self._require_stopped_end_snapshot(stopped, actor)
         return stopped

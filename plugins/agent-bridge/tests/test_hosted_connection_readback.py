@@ -23,6 +23,7 @@ from zdd.private_protocol import Deadline
 from agent_bridge.acp_client import AcpClient
 from agent_bridge.core_v2 import hosted_connection_readback as readback, mesh_profile
 from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
+from agent_bridge.core_v2.actor_lifecycle import _SessionActorLifecycleMixin
 from agent_bridge.core_v2.actor_types import SessionSnapshot, SessionState
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, ForwardTunnel
 from agent_bridge.core_v2.operations import AsyncOperationCoordinator, OperationStore
@@ -497,7 +498,13 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             actor = SimpleNamespace(
                 session_id=sid, snapshot=lambda: snapshot, is_stopping=False, is_starting=False,
                 driver=None, _confirmed_stopped=False,
+                _registration=None, _driver=None, _launch_id=registration.launch_id, _ensure_lock=asyncio.Lock(),
                 last_reattach_absent=False,
+            )
+            actor_model = cast(_SessionActorLifecycleMixin, actor)
+            actor._require_unbound_end = lambda: _SessionActorLifecycleMixin._require_unbound_end(actor_model)
+            actor._verify_unbound_end_absence = (
+                lambda **options: _SessionActorLifecycleMixin._verify_unbound_end_absence(actor_model, **options)
             )
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
@@ -657,8 +664,21 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(SessionBusyError):
                         await facade.end_session_if_idle(sid, dedup_key="end-request")
                     assert admitted_queue == ["retained admitted turn"] and facade._transports[sid] is venue
+                    actor._launch_id, actor._state = registration.launch_id, SessionState.DISCONNECTED
+                    actor.snapshot = lambda: SessionSnapshot(sid, venue.venue_id, actor._state, actor._launch_id, 0, 0, None)
+                    actor._stop_lock = asyncio.Lock()
+                    actor._reconcile_ended_launch = lambda launch: _SessionActorLifecycleMixin._reconcile_ended_launch(
+                        cast(_SessionActorLifecycleMixin, actor), launch,
+                    )
+
+                    async def absent(_sid: str) -> list[HostRegistration]:
+                        return []
+
+                    actor._transport = SimpleNamespace(list_registrations=absent)
                     with pytest.raises(RemovalReached):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
+                    assert actor._launch_id is None and actor._state is SessionState.STOPPED
+                    actor.snapshot = lambda: snapshot
                     assert record.state is SessionState.STOPPED and record.launch_id is None
                     monkeypatch.setattr(facade, "_flush_meta_patches_sync", lambda: None, raising=False)
                     with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
@@ -673,9 +693,18 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert facade._transports[sid] is venue and deletes == [(sid, True)]
+                    actor._confirmed_stopped = False
+                    assert await facade._require_current_end_replay(
+                        sid, "fresh-confirmed-absence", require_known_target=True,
+                    ) is None
+                    absent_binding = store.get(scope=target_scope, dedup_key="fresh-confirmed-absence")
+                    assert absent_binding is not None and absent_binding.result == {
+                        "launch_id": None, "lineage": "replacement-launch", "created_at": record.created_at,
+                    }
 
                     actor._confirmed_stopped = False
                     record.state = SessionState.DISCONNECTED
+                    snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.DISCONNECTED, None, 0, 0, None)
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="unknown-launch")
                     assert store.get(scope=target_scope, dedup_key="unknown-launch") is None
@@ -688,9 +717,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="unknown-launch")
                     assert admitted_queue == ["retained admitted turn"] and facade._transports[sid] is venue
-                    from agent_bridge.core_v2.actor_lifecycle import _SessionActorLifecycleMixin
-
                     actor._confirmed_stopped = True
+                    snapshot = stopped
                     actor._registration, actor._driver, actor._launch_id = None, None, None
                     actor._ensure_lock = asyncio.Lock()
                     later = HostRegistration(sid, "later-unbound-launch", 51000, 2000)
@@ -701,11 +729,6 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         return [later]
 
                     actor._transport = SimpleNamespace(list_registrations=list_later)
-                    actor_model = cast(_SessionActorLifecycleMixin, actor)
-                    actor._require_unbound_end = lambda: _SessionActorLifecycleMixin._require_unbound_end(actor_model)
-                    actor._verify_unbound_end_absence = (
-                        lambda **options: _SessionActorLifecycleMixin._verify_unbound_end_absence(actor_model, **options)
-                    )
                     managed_queue.append("later managed prompt")
                     legacy_queue.append("later legacy prompt")
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):

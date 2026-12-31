@@ -35,13 +35,33 @@ class _SessionActorLifecycleMixin:
     async def _verify_unbound_end_absence(self, *, remember: bool = True) -> None:
         actor = cast("SessionActor", self)
         actor._require_unbound_end()
-        if not (actor._confirmed_stopped or actor.last_reattach_absent):
+        if not (actor._confirmed_stopped or actor.last_reattach_absent or actor.snapshot().state is SessionState.STOPPED):
             raise TransportUnavailableError("session-end-target-unconfirmed")
         if await actor._transport.list_registrations(actor.session_id):
             raise TransportUnavailableError("session-end-target-unconfirmed")
         actor._require_unbound_end()
         if remember:
             actor._confirmed_stopped = True
+
+    async def _reconcile_ended_launch(self, launch_id: str) -> SessionSnapshot:
+        """Recover a stopped launch witness without adopting or stopping a replacement."""
+        actor = cast("SessionActor", self)
+
+        def verify() -> None:
+            if (
+                actor._launch_id != launch_id or actor._registration is not None or actor._driver is not None
+                or actor.is_starting or actor.is_stopping
+            ):
+                raise TransportUnavailableError("session-end-launch-changed")
+
+        async with actor._stop_lock:
+            verify()
+            if await actor._transport.list_registrations(actor.session_id):
+                raise TransportUnavailableError("session-end-launch-changed")
+            verify()
+            actor._launch_id, actor._state = None, SessionState.STOPPED
+            actor._confirmed_stopped = True
+            return actor.snapshot()
 
     async def stop(
         self, *, dedup_key: str | None = None, retry_failed: bool = False, require_absent: bool = False,

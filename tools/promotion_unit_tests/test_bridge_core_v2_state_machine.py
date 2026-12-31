@@ -290,6 +290,51 @@ def test_operation_coordinator_deduplicates_converges_and_rejects_payload_mismat
     _run(scenario())
 
 
+@pytest.mark.parametrize("pending", [False, True])
+def test_keyed_idle_absence_does_not_stop_a_later_host(tmp_path: Path, pending: bool) -> None:
+    async def scenario() -> None:
+        engine = _mod("agent_bridge.core_v2.engine").SessionEngine(tmp_path / "engine.db", driver_factory=_FakeDriver)
+        sid, key = "conditional-absent-end", "old-end-key"
+        transport = _FakeTransport()
+        try:
+            actor = engine.register_session(session_id=sid, transport=transport, secret_hex="a" * 64)
+            assert await actor.try_reattach(passive=True) is None and actor.last_reattach_absent
+            if pending:
+                engine._store.acquire(scope=f"session:{sid}", dedup_key=key, kind="stop", payload={})
+            later = await transport.launch(session_id=sid, launch_id="b" * 32, secret_hex="a" * 64)
+            with pytest.raises(RuntimeError, match="session-end-target-unconfirmed"):
+                await actor.stop_if_idle(dedup_key=key, require_absent=True)
+            assert transport.live_regs == [later] and transport.stop_count == 0
+        finally:
+            await engine.shutdown()
+
+    _run(scenario())
+
+
+def test_reconcile_completed_end_after_actor_restart_never_stops_replacement(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        state = _mod("agent_bridge.core_v2.actor_types").SessionState
+        engine = _mod("agent_bridge.core_v2.engine").SessionEngine(tmp_path / "engine.db", driver_factory=_FakeDriver)
+        sid, original = "restored-ended-session", "a" * 32
+        transport = _FakeTransport()
+        try:
+            actor = engine.register_session(
+                session_id=sid, transport=transport, secret_hex="a" * 64,
+                launch_id=original, initial_state=state.DISCONNECTED,
+            )
+            later = await transport.launch(session_id=sid, launch_id="b" * 32, secret_hex="a" * 64)
+            with pytest.raises(RuntimeError, match="session-end-launch-changed"):
+                await actor._reconcile_ended_launch(original)
+            assert actor.snapshot().launch_id == original and transport.live_regs == [later]
+            transport.live_regs.clear()
+            stopped = await actor._reconcile_ended_launch(original)
+            assert stopped.state is state.STOPPED and stopped.launch_id is None and transport.stop_count == 0
+        finally:
+            await engine.shutdown()
+
+    _run(scenario())
+
+
 def test_session_actor_four_state_transitions_fifo_order_and_idempotent_stop(tmp_path: Path) -> None:
     actor_types = _mod("agent_bridge.core_v2.actor_types")
     engine_mod = _mod("agent_bridge.core_v2.engine")
