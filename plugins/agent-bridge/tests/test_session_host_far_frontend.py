@@ -36,16 +36,14 @@ from test_session_host_launch_v2 import (
 )
 
 _FRONTEND = """
-import os, signal, sys
+import os, signal, sys, time
 from contextlib import closing
 from pathlib import Path
 from zdd.diagnostics import process_start_time
 from zdd.private_protocol import Deadline, PeerIdentity, read_frame, write_frame
 from zdd.private_unix import connect
-mode, address, sid, launch = sys.argv[1:]
+mode, trigger, address, sid, launch = sys.argv[1:]
 parent = os.getppid()
-if mode == "before-shutdown":
-    signal.signal(signal.SIGUSR1, lambda *_: sys.exit(17))
 if mode == "foreign-peer":
     helper = os.fork()
     if helper:
@@ -61,6 +59,10 @@ with closing(connect(Path(address), PeerIdentity(parent, process_start_time(pare
     write_frame(channel, wire, deadline)
     if read_frame(channel, deadline) != {"placed": True}:
         raise SystemExit(2)
+if mode == "before-shutdown":
+    while not Path(trigger).is_file():
+        time.sleep(.01)
+    raise SystemExit(17)
 signal.pause()
 """
 
@@ -70,7 +72,9 @@ from pathlib import Path
 from agent_remote_driver.session_host import host_registration, host_shutdown, launch_v2, launch_v2_host
 from agent_remote_driver.session_host.far_frontend import FrontendPlacement
 launch_v2_host.run_child = functools.partial(
-    launch_v2_host.run_child, frontend=FrontendPlacement((sys.executable, "-c", sys.argv[1], sys.argv[2])),
+    launch_v2_host.run_child, frontend=FrontendPlacement((
+        sys.executable, "-c", sys.argv[1], sys.argv[2], str(Path.home() / "frontend-exit"),
+    )),
 )
 if sys.argv[2] in ("before-shutdown", "during-shutdown"):
     native_spawn, native_reap = asyncio.create_subprocess_exec, host_shutdown.reap_child
@@ -116,6 +120,17 @@ except launch_v2.reg.RegistrationError as error:
 """
 
 
+def _owned_ready(response: object, launch: str) -> dict[str, Any] | None:
+    if (
+        type(response) is dict and response.get("launch_id") == launch
+        and type(response.get("host_pid")) is int and response["host_pid"] > 1
+        and response.get("host_sid") == response["host_pid"] and response["host_pid"] != os.getpid()
+        and type(response.get("host_start_ticks")) is int
+    ):
+        return response
+    return None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [
     "exact", "foreign-launch", "foreign-peer", "claim-continuity", "before-shutdown", "during-shutdown",
@@ -148,6 +163,7 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
                 env=_env(home), input=stdin, capture_output=True, timeout=15, start_new_session=True,
             )
             response = json.loads(done.stdout)
+            launched = _owned_ready(response, _LAUNCH)
             if stale_inode is None:
                 assert not stale.exists()
             else:
@@ -160,7 +176,7 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
                 assert claim is not None and _wait_gone(int(str(claim["host_pid"])))
                 return
             assert done.returncode == 0
-            launched = response
+            assert launched is not None
             proxy: list[int] = []
 
             def check_frontend(ready: dict[str, Any], _: str, snapshot: dict[str, Any]) -> None:
@@ -175,7 +191,7 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
                         time.sleep(.01)
                     assert (home / "frontend-audit.scanned").exists()
                 if mode == "before-shutdown":
-                    os.kill(proxy[0], signal.SIGUSR1)
+                    (home / "frontend-exit").touch()
                     assert _wait_gone(proxy[0])
 
             _, outcome = await _inspect_and_terminate(launched, key, before_stop=check_frontend)
@@ -216,7 +232,9 @@ async def test_long_valid_session_component_does_not_limit_native_socket(
         held = launch_v2_host._acquire(dirfd, _LAUNCH, request.recorded, subreaper=lambda: True)
         try:
             placed = await place_frontend(
-                dirfd, request, held, FrontendPlacement((sys.executable, "-c", _FRONTEND, "exact")), spawn,
+                dirfd, request, held,
+                FrontendPlacement((sys.executable, "-c", _FRONTEND, "exact", str(home / "frontend-exit"))),
+                spawn,
             )
             placed.close()
             assert len(endpoints) == 1 and not endpoints[0].parent.exists()
@@ -273,6 +291,7 @@ def test_native_frontend_opt_in_cannot_enroll_an_incumbent(
     with reg.session_dir(_SID, create=False) as dirfd:
         assert dirfd is not None
         held = launch_v2_host._acquire(dirfd, _LAUNCH, instance, subreaper=lambda: True)
+        launched = None
         try:
             session = _session(home)
             original_claim = (session / f"{_LAUNCH}.claim").read_bytes()
@@ -281,9 +300,12 @@ def test_native_frontend_opt_in_cannot_enroll_an_incumbent(
                  *_launch_args(instance, _workspace(tmp_path), _OTHER)[1:]],
                 env=_env(home), input=stdin, capture_output=True, timeout=15, start_new_session=True,
             )
-            assert done.returncode == 2 and json.loads(done.stdout) == {"error": "busy"}
+            response = json.loads(done.stdout)
+            launched = _owned_ready(response, _OTHER)
+            assert done.returncode == 2 and response == {"error": "busy"}
             assert (session / f"{_LAUNCH}.claim").read_bytes() == original_claim
             assert not (session / f"{_OTHER}.claim").exists()
             assert not (session / "frontend.sock").exists()
         finally:
+            _kill_host(launched)
             os.close(held.lock)
