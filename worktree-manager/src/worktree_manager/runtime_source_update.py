@@ -645,8 +645,18 @@ def prepare_suite(
                 deadline=deadline,
                 environment=environment,
             )
-        all_runtimes_current = bool(prepared_names) and all(
-            name in reusable_apps for name in prepared_names
+        if (
+            _on_profile_new_footprint()
+            and selected_footprint is None
+            and effective.channel == "main"
+            and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
+        ):
+            with _preparation_heartbeat("sync-main-marketplace"):
+                payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
+        all_runtimes_current = (
+            payload_marketplace is not None
+            and bool(prepared_names)
+            and all(name in reusable_apps for name in prepared_names)
         )
         if not all_runtimes_current:
             skip_unchanged = [
@@ -667,14 +677,6 @@ def prepare_suite(
                 )
             except ValueError as error:
                 raise SuitePreparationError(str(error)) from error
-        if (
-            _on_profile_new_footprint()
-            and selected_footprint is None
-            and effective.channel == "main"
-            and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
-        ):
-            with _preparation_heartbeat("sync-main-marketplace"):
-                payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
     if all_runtimes_current:
         return PreparedSuite(
             list(arguments),

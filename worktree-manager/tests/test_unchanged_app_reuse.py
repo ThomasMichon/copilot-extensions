@@ -741,3 +741,19 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
         assert suite_override.all_runtimes_current is False
         assert prepared_calls == [("agent-bridge", "agent-vault", "agent-worktrees")]
 
+    # 6. Application-only exact-source no-op without payload_marketplace retains agent-worktrees
+    #    in --runtime-sources for post-runtime integration while still skipping unchanged apps.
+    monkeypatch.setattr(
+        runtime_source_update, "configured_source",
+        lambda: RuntimeSource("exact", repo=str(repo), ref=c1),
+    )
+    monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory_no_bridge)
+    prepared_calls.clear()
+    resolved_exact = ResolvedSource(RuntimeSource("exact", repo=str(repo), ref=c1), repo, c1, t1, c1, main_head=c1)
+    suite_exact = runtime_source_update.prepare_suite(None, ["--auto"], runtime_source=resolved_exact)
+    assert suite_exact.all_runtimes_current is False
+    assert suite_exact.payload_marketplace is None
+    assert prepared_calls == [("agent-worktrees",)]
+    assert "--skip-modules" in suite_exact.arguments and "agent-vault" in suite_exact.arguments
+    assert "--runtime-sources" in suite_exact.arguments
+
