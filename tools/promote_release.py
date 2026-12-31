@@ -529,6 +529,8 @@ def promote(
     check (alongside the pipeline state file), so a baseline update alone
     -- with no real `dev` content change -- never forces a vacuous
     promotion."""
+    if not Path(__file__).with_name("promotion_frozen_candidate.py").is_file():
+        raise PromotionError("Release publication requires the reviewed release toolkit")
     dev_head = _rev_parse(dev_ref, cwd=repo)
     if expected_candidate_sha is not None and frozen_candidate_dir is None:
         raise PromotionError("an expected candidate SHA requires the frozen-candidate path")
@@ -584,12 +586,12 @@ def promote(
             raise PromotionError("a frozen candidate cannot be recomposed")
         if expected_candidate_sha is None:
             raise PromotionError("frozen publication requires the admitted composition SHA")
-        return cast(dict[str, Any], publish_frozen(
+        return publish_frozen(
             frozen_candidate_dir, repo=repo, dev_head=dev_head, main_head=main_head,
             promotion_time=promotion_time, python_artifacts_dir=python_artifacts_dir,
             push=push, candidate_branch=candidate_branch,
             candidate_sha=expected_candidate_sha,
-        ))
+        )
     scratch = add_scratch_worktree(dev_head, repo=repo)
     try:
         summary = consume_pending_changes(

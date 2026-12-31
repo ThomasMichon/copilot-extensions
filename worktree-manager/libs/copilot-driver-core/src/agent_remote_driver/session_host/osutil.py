@@ -164,12 +164,29 @@ def set_pdeathsig(sig: int | None = None) -> None:
         os._exit(1)
 
 
-def child_preexec() -> Callable[[], None] | None:
+def child_preexec(*, required_parent: int | None = None) -> Callable[[], None] | None:
     """Return a ``preexec_fn`` that arms :func:`set_pdeathsig` (POSIX only).
 
     ``None`` on Windows, where ``preexec_fn`` is unsupported (the host's
     kill-on-close job covers the same "child dies with host" guarantee there).
+    Strict Linux callers provide ``required_parent`` to refuse when binding
+    fails or the caller has already lost that parent, even to a subreaper.
     """
+    if required_parent is not None:
+        if sys.platform != "linux" or os.getpid() != required_parent:
+            raise RuntimeError("Required Linux parent is not the spawning process")
+        import ctypes
+        import signal
+
+        control = ctypes.CDLL("libc.so.6", use_errno=True).prctl
+        death_signal = int(signal.SIGKILL)
+
+        def bind_exact_parent() -> None:
+            if control(1, death_signal, 0, 0, 0) != 0 or os.getppid() != required_parent:
+                os._exit(1)
+
+        return bind_exact_parent
+
     if sys.platform == "win32":
         return None
 

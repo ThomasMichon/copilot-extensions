@@ -647,6 +647,41 @@ def evaluate_serving_identity(
         client_matches_selected=client_matches_selected,
     )
 
+    from .adoption_diagnostics import evaluate_adoption, inspect_relaunch_selection
+
+    relaunch_selection = inspect_relaunch_selection(
+        install_root=resolved_root if resolved_root is not None else install_root,
+        is_local=is_local,
+    )
+    adoption_error: str | None = None
+    if forwarded:
+        adoption_live_state = "forwarded"
+    elif not daemon_version:
+        adoption_live_state = "unknown"
+    elif info.get("ready") is not True:
+        adoption_live_state = "unknown"
+        adoption_error = "serving_not_ready"
+    elif info.get("draining") is True:
+        adoption_live_state = "unknown"
+        adoption_error = "serving_draining"
+    elif slot_role != "active" or routed_cmp["status"] != "match":
+        adoption_live_state = "unknown"
+        adoption_error = "routed_active_unverified"
+    else:
+        adoption_live_state = "serving"
+    adoption = evaluate_adoption(
+        relaunch=relaunch_selection,
+        live_state=adoption_live_state,
+        live_version=daemon_version,
+        comparison_relation=selected_cmp["relation"],
+        error=adoption_error,
+        owner_action=(
+            return_path.get("command")
+            if isinstance(return_path, dict) and isinstance(return_path.get("command"), str)
+            else None
+        ),
+    )
+
     return {
         "schema": "agent-bridge.serving-identity",
         "version": 1,
@@ -676,6 +711,8 @@ def evaluate_serving_identity(
             "client": client_cmp,
             "protocol": protocol_cmp,
         },
+        "relaunch_selection": relaunch_selection,
+        "adoption": adoption,
         "return_path": return_path,
     }
 

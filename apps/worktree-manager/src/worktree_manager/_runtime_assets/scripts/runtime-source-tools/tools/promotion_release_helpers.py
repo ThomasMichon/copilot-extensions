@@ -8,6 +8,7 @@ from typing import Any
 from promotion_unit_contract import UnitEvidenceError, verify_sources
 from release_controller_contract import helper_implementations
 from release_helper_loaders import dynamic_loads
+from release_native_paths import CONTEXT, RUNTIME
 
 ENTRYPOINTS = (
     "promotion_frozen_candidate", "promote_release", "publish_python_artifacts",
@@ -32,6 +33,25 @@ BUILD_DECISIONS = {
 BUILD_ORIGINS = {
     "plugins/agent-containers/scripts/standalone_build.py": "libs/versioned-runtime/standalone_build.py",
 }
+# These paths are supplied by packaged layouts, not by the reviewed source tree.
+_PACKAGED_ONLY_ORIGINS = {
+    RUNTIME + "versioned_runtime_source.py": (RUNTIME + "_versioned_runtime.py",),
+    RUNTIME + "versioned_runtime_construction.py": (
+        RUNTIME + CONTEXT.removeprefix("libs/") + "installation_context.py",
+        RUNTIME + "installer_engine_footprint.py",
+    ),
+}
+
+
+def _reject_packaged_origin_shadows(root: Path, relative: str) -> None:
+    for alternate in _PACKAGED_ONLY_ORIGINS.get(relative, ()):
+        try:
+            (root / alternate).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise UnitEvidenceError(f"cannot inspect packaged-only release implementation: {alternate}") from error
+        raise UnitEvidenceError(f"packaged-only release implementation shadows qualified source: {alternate}")
 
 
 def _registered_execs(tree: ast.Module, relative: str) -> set[ast.Call]:
@@ -111,6 +131,7 @@ def _helper_closure_with_trees(
             or not path.resolve().is_relative_to(root.resolve())
         ):
             raise UnitEvidenceError(f"missing or indirect release implementation: {relative}")
+        _reject_packaged_origin_shadows(root, relative)
         sources.add(relative)
         try:
             tree = ast.parse(path.read_bytes(), filename=relative)

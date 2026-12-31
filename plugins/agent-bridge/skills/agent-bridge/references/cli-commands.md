@@ -783,6 +783,18 @@ the same single JSON document passively.
 - `comparisons`: independent `selected`, `routed_active`, `client`, and
   `protocol` verdicts so an incomparable CLI or non-local host never obscures
   proven facts.
+- `relaunch_selection`: read-only summary of installed slot selection
+  (`current-version`, `.install-complete.json`, `install-success.json`,
+  interpreter) and, on Windows `install-footprint=new`, the authoritative
+  `HKCU\...\Run\copilot-extensions-agent-bridge` entry (pointing to
+  `worktree-manager footprint convergence --inspect-windows-autostart --json`
+  for full Task Scheduler and canonical script verification).
+- `adoption`: distinct adoption verdict (`current`, `deferred`, `forwarded`, or
+  `unknown`) carrying `install_valid`, `reason`, and a non-forcing
+  `owner_action`, so a valid install with a still-serving predecessor is
+  reported as `deferred` rather than a failed install. For offline/inactive or
+  full probe evidence without starting the daemon, run
+  `agent-bridge deploy --reconcile-serving --probe-serving --probe-adoption --json`.
 - `return_path`: `null` on `"match"` / `"unknown"`; on `"mismatch"`, points to
   the documented owner path without executing it — `agent-bridge service restart`
   only when the executing CLI matches the local selected slot, or

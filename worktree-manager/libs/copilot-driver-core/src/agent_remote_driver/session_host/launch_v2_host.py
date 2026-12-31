@@ -48,6 +48,8 @@ class _DaemonDecorator(Protocol):
     def __call__(self, function: _CallableT, /) -> _CallableT: ...
 
 if TYPE_CHECKING:
+    from .far_frontend import FrontendPlacement, PlacedFrontend
+
     daemon_entrypoint = cast(Callable[..., _DaemonDecorator], daemon_entrypoint)
 
 _LOCK_OPEN = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -152,7 +154,10 @@ def _admit(request: LaunchRequest) -> None:
         raise reg.RegistrationError("policy-refused") from None
 
 
-def run_child(dirfd: int, request: LaunchRequest, secret: str, write_fd: int) -> int:
+def run_child(
+    dirfd: int, request: LaunchRequest, secret: str, write_fd: int, *,
+    frontend: FrontendPlacement | None = None,
+) -> int:
     """Run the Host in the forked child; return its exit status."""
     reply = _Reply(write_fd)
     try:
@@ -160,7 +165,7 @@ def run_child(dirfd: int, request: LaunchRequest, secret: str, write_fd: int) ->
         os.environ[LAUNCH_ENV] = request.launch_id
         _admit(request)
         held = _acquire(dirfd, request.launch_id, request.recorded)
-        asyncio.run(run_v2_host(dirfd, request, secret, held, reply))
+        asyncio.run(run_v2_host(dirfd, request, secret, held, reply, frontend=frontend))
         return 0
     except reg.RegistrationError as error:
         reply.error(error.code)
@@ -224,6 +229,7 @@ class _Started:
     def __init__(self) -> None:
         self.child: Any = None
         self.host: SessionHost | None = None
+        self.frontend: PlacedFrontend | None = None
         self.held: list[Any] = []
         self.unheld = False
 
@@ -311,7 +317,7 @@ class _TermGuard:
 @daemon_entrypoint("agent-bridge-session-host", source=__file__, purpose="production")
 async def run_v2_host(
     dirfd: int, request: LaunchRequest, secret: str,
-    held: Held, reply: _Reply,
+    held: Held, reply: _Reply, *, frontend: FrontendPlacement | None = None,
 ) -> None:
     """Start copilot, serve, register, reply; run until shutdown finishes.
 
@@ -323,7 +329,7 @@ async def run_v2_host(
     guard = _TermGuard()
     guard.install()
     try:
-        await _serve(dirfd, request, secret, held, reply, started, guard)
+        await _serve(dirfd, request, secret, held, reply, started, guard, frontend=frontend)
     except BaseException as error:
         guard.teardown()
         code = error.code if isinstance(error, reg.RegistrationError) else "host-failed"
@@ -331,15 +337,19 @@ async def run_v2_host(
         raise
     finally:
         guard.remove()
+        if started.frontend is not None:
+            started.frontend.close()
 
 
 async def _serve(
     dirfd: int, request: LaunchRequest, secret: str, held: Held,
-    reply: _Reply, started: _Started, guard: _TermGuard,
+    reply: _Reply, started: _Started, guard: _TermGuard, *, frontend: FrontendPlacement | None = None,
 ) -> None:
     cwd, policy_context = request.cwd, request.policy_context
     child_argv = request.child_argv
     startup_context = os.environ.get(_STARTUP_ENV)
+    if frontend is not None and startup_context is not None:
+        raise reg.RegistrationError("frontend-mode-refused")
     startup = StartupAdmissionClient(startup_context) if startup_context is not None else None
     effective_env = dict(os.environ)
 
@@ -351,6 +361,13 @@ async def _serve(
     try:
         from ..preference_attestation import SHELL_MARKER
 
+        if frontend is not None:
+            from .far_frontend import place_frontend
+
+            admit_execution()
+            started.frontend = await place_frontend(
+                dirfd, request, held, frontend, started.holding(asyncio.create_subprocess_exec),
+            )
         spawn = started.holding(functools.partial(
             _spawn_child, policy_context=policy_context, before_exec=admit_execution,
         ))
@@ -371,14 +388,26 @@ async def _serve(
             startup.close()
     child, launch_id = started.child, request.launch_id
     publication = _Publication(dirfd, launch_id)
+    held_frontend_children = (
+        tuple(process for process in started.held if process is not child) if frontend is not None else ()
+    )
     host = started.host = SessionHost(
         child, preference_receipt=receipt, lifetime_policy="acp",
         v2_auth=HostAuth(bytes.fromhex(secret), request.session_id, launch_id),
         drain_complete=publication.release,
     )
+    if held_frontend_children:
+        shutdown = host.v2_shutdown
+        if shutdown is None:
+            raise HostFailed()
+        shutdown.own_additional_children(held_frontend_children)
     uninstall_stop: Callable[[], None] | None = None
     try:
         port = await host.serve(port=0)
+        if started.frontend is not None:
+            from zdd.private_protocol import Deadline
+
+            started.frontend.receipt(Deadline(1))
         publication.publish(
             host, session_id=request.session_id, port=port,
             host_pid=held.host_pid, host_start_ticks=held.host_start_ticks,
@@ -404,6 +433,8 @@ async def _serve(
             uninstall_stop()
     await host.close()
     await reap_child(child)
+    for process in held_frontend_children:
+        await reap_child(process)
     await finish_stderr_capture(child)
 
 
