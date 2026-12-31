@@ -205,6 +205,10 @@ PROTECTED_GLOBALS = {
 }
 _READ_HELPERS = {name for _, name in REGIONS} | {"lru_cache"}
 _REFLECTIVE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
+_REFLECTIVE_MEMBERS = {
+    "__bases__", "__class__", "__closure__", "__code__", "__delattr__", "__dict__",
+    "__func__", "__getattribute__", "__globals__", "__mro__", "__setattr__",
+}
 _TYPE_CHECKS = {"isinstance": "builtins.isinstance", "issubclass": "builtins.issubclass"}
 
 
@@ -221,10 +225,6 @@ def native_binding_allowed(
 ) -> bool:
     if isinstance(node, (ast.Global, ast.Nonlocal)):
         return PROTECTED_GLOBALS.isdisjoint(node.names)
-    if isinstance(node, ast.Attribute) and node.attr == "__class__" or (
-        isinstance(node, ast.Constant) and node.value == "__class__"
-    ):
-        return False
     if node not in region and not _read_helper_access_allowed(node, parents, path):
         return False
     if not isinstance(node, ast.Name) or node.id not in {"globals", "locals", "vars", "__builtins__"}:
@@ -248,12 +248,26 @@ def _read_helper(node: ast.AST) -> bool:
 
 
 def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], path: str) -> bool:
+    if isinstance(node, ast.Attribute):
+        if node.attr in _REFLECTIVE_MEMBERS:
+            return False
+        if node.attr in PROTECTED_GLOBALS and not isinstance(node.ctx, ast.Load):
+            return False
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in _REFLECTIVE_MEMBERS:
+        return False
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and _read_helper(node):
         parent = parents.get(node)
-        if isinstance(parent, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
-            return False
-        if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.Return)):
-            return False
+        if isinstance(parent, ast.Call) and parent.func is node:
+            return True
+        if path == _PRIMITIVE and node.id == "_runtime_component" and isinstance(parent, ast.keyword):
+            # The component callback has its own receiver and call-site check.
+            return parent.arg == "component"
+        return (
+            path == RUNTIME + "versioned_runtime_fingerprint.py"
+            and node.id in {"native_path", "fingerprint_entries"} and isinstance(parent, ast.arguments)
+            and isinstance(function := parents.get(parent), ast.FunctionDef) and function.name == "fingerprint_source"
+            and any(arg.arg == "_" + node.id and value is node for arg, value in zip(parent.kwonlyargs, parent.kw_defaults))
+        )
     if isinstance(node, ast.Attribute) and _read_helper(node.value):
         return isinstance(node.ctx, ast.Load) and not node.attr.startswith("__")
     if (
@@ -262,6 +276,11 @@ def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], 
     ):
         receiver, member = node.args[:2]
         if _read_helper(receiver):
+            return False
+        if (
+            node.func.id in {"setattr", "delattr"} and isinstance(member, ast.Constant)
+            and isinstance(member.value, str) and member.value in PROTECTED_GLOBALS
+        ):
             return False
         if path in {_SOURCE, _PRIMITIVE, _CONSTRUCTION}:
             return isinstance(member, ast.Constant) and isinstance(member.value, str)

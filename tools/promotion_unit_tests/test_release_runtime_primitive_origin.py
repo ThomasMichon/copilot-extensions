@@ -61,6 +61,8 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
 @pytest.mark.parametrize(("relative", "before", "after"), [
     (RUNTIME + "versioned_runtime_source.py", '"_versioned_runtime.py"', '"../foreign.py"'),
     (RUNTIME + "versioned_runtime_source.py", "from pathlib import Path", "from pathlib import PurePath as Path"),
+    (RUNTIME + "versioned_runtime_source.py", "from functools import lru_cache",
+     "import functools\nfunctools.lru_cache = fixture_cache\nfrom functools import lru_cache"),
     (RUNTIME + "versioned_runtime_source.py", "\n    return module\n", "\n    return unrelated\n"),
     (RUNTIME + "versioned_runtime.py", 'name + ".py"', '"/tmp/foreign.py"'),
     (RUNTIME + "versioned_runtime.py", "read_source.read_bytes()", "unqualified.read_bytes()"),
@@ -151,7 +153,7 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     source = (ROOT / relative).read_text(encoding="utf-8")
     with pytest.raises(
         UnitEvidenceError,
-        match="canonical native component owner|native component receiver|attribute is mutated|accessed indirectly",
+        match="canonical native component owner|native component receiver|attribute is mutated|accessed indirectly|native global namespace",
     ):
         dynamic_loads(ast.parse(source + "\n" + extension), relative)
 
@@ -222,6 +224,9 @@ def test_native_loader_rejects_class_recovery_from_stored_paths(body: str) -> No
     (RUNTIME + "versioned_runtime_construction.py", "metadata = getattr(native_path, '__name__')"),
     (RUNTIME + "versioned_runtime_construction.py", "reader = native_path"),
     (RUNTIME + "versioned_runtime_construction.py", "readers = (native_path,)"),
+    (RUNTIME + "versioned_runtime_construction.py", "inspect_value(native_path)"),
+    (RUNTIME + "versioned_runtime_construction.py", "p = Path()\nmetadata = p.with_name.__func__"),
+    (RUNTIME + "versioned_runtime_source.py", "runtime = _runtime()\nruntime.Path = fixture_path"),
     (RUNTIME + "versioned_runtime_source.py", "reader = getattr(_runtime(), requested_member)"),
 ])
 def test_native_loader_rejects_unqualified_read_helper_reflection(relative: str, body: str) -> None:
