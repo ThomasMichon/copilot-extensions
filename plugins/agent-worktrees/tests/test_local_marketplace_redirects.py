@@ -628,7 +628,7 @@ def test_paired_operator_directory_requires_untracked_ignored_settings(tmp_path:
 
 @pytest.mark.parametrize("change", ["removed-exclude", "negation", "tracked"])
 def test_unchanged_paired_projection_rechecks_git_protection(
-    tmp_path: Path, suite: Path, change: str,
+    tmp_path: Path, suite: Path, change: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
     harness.mkdir()
@@ -636,7 +636,22 @@ def test_unchanged_paired_projection_rechecks_git_protection(
     _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
     _policy(knowledge)
     _drop_in(suite, _directory(tmp_path / "catalog"))
-    assert knowledge_plugins.compose(harness, knowledge)["changed"] is True
+    calls: list[str] = []
+    run = subprocess.run
+
+    def count_git(args: Any, *pos: Any, **kw: Any) -> Any:
+        if isinstance(args, (list, tuple)) and args and Path(args[0]).stem.lower() == "git":
+            calls.append(args[3] if args[1:3] == ["-C", str(harness)] else str(args))
+        return run(args, *pos, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", count_git)
+        assert knowledge_plugins.compose(harness, knowledge)["changed"] is True
+        assert calls == ["rev-parse", "ls-files", "check-ignore", "check-ignore"]
+        calls.clear()
+        assert knowledge_plugins.compose(harness, knowledge)["changed"] is False
+        assert calls == []
+
     before = (harness / LOCAL).read_bytes()
     ignore = ["git", "-C", str(harness), "check-ignore", "--quiet", LOCAL.as_posix()]
     if change == "tracked":
@@ -650,7 +665,13 @@ def test_unchanged_paired_projection_rechecks_git_protection(
     else:
         (harness / ".git" / "info" / "exclude").unlink()
         assert subprocess.run(ignore, check=False, timeout=10).returncode == 1
-        assert knowledge_plugins.compose(harness, knowledge)["changed"] is False
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "run", count_git)
+            assert knowledge_plugins.compose(harness, knowledge)["changed"] is False
+            assert calls == ["rev-parse", "ls-files", "check-ignore", "check-ignore"]
+            calls.clear()
+            assert knowledge_plugins.compose(harness, knowledge)["changed"] is False
+            assert calls == []
         subprocess.run(ignore, check=True, timeout=10)
     assert (harness / LOCAL).read_bytes() == before
 

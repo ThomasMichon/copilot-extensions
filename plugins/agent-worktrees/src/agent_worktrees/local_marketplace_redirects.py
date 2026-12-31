@@ -1,4 +1,4 @@
-"""Versioned redirect inputs shared by checkout sync and standalone composition."""
+"""Marketplace redirects for Worktrees and Manager."""
 
 from __future__ import annotations
 
@@ -22,12 +22,13 @@ POLICY_REL = Path(".copilot-extensions", "agent-worktrees", "marketplace-redirec
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _REPO = re.compile(r"[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+")
 _SETTINGS_LOCAL = ".github/copilot/settings.local.json"
+_EXCLUDE_RULE = "/" + _SETTINGS_LOCAL
 _REPARSE_POINT = 0x400
+_Stamp = tuple[int, ...] | None
+_git_safety: dict[Path, tuple[tuple[Path, ...], tuple[_Stamp, ...]]] = {}
 
 
 class MarketplaceRedirectError(ValueError):
-    """A rejected policy or local source, with a machine-readable reason."""
-
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
@@ -50,7 +51,7 @@ class Redirect:
 
 
 class LocalMarketplaceResolver:
-    """Resolve each requested local source once during one settings operation."""
+    """Resolve each source once per operation."""
 
     def __init__(self, suite_root: Path) -> None:
         self._suite_root = suite_root
@@ -101,7 +102,6 @@ def _unique_json(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_local_marketplace(suite_root: Path, source_id: str) -> LocalMarketplace:
-    """Resolve one installer-owned drop-in without rewriting any metadata."""
     if not _is_id(source_id):
         raise MarketplaceRedirectError("invalid_local_source", f"Invalid local source ID: {source_id!r}")
     registry = suite_root / REGISTRY_DIR
@@ -153,7 +153,7 @@ def load_redirect_policy(
     checkout: Path,
     read_yaml: Callable[[Path], Any] | None,
 ) -> dict[str, Redirect]:
-    """Read portable rules by normalized GitHub repo, using the caller's YAML reader."""
+    """Index portable rules by GitHub repository."""
     path = checkout / POLICY_REL
     try:
         path.lstat()
@@ -213,10 +213,34 @@ def matching_redirect(definition: dict[str, Any], rules: Mapping[str, Redirect])
     return rules.get(repo.lower()) if isinstance(repo, str) else None
 
 
+def _stamp(path: Path) -> _Stamp:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)) or (
+        getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+    ):
+        raise ValueError(f"nonordinary Git evidence: {path}")
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _stamps(paths: tuple[Path, ...]) -> tuple[_Stamp, ...] | None:
+    try:
+        for path in paths:
+            _stamp(path.parent)
+        return tuple(_stamp(path) for path in paths)
+    except (OSError, ValueError):
+        return None
+
+
 def ensure_composed_settings_safe(checkout: Path, *, require_ignored: bool) -> None:
-    """Keep projected paths out of Git and refuse tracked settings on retirement."""
     if not os.path.lexists(checkout / ".git"):
         return
+    cached = _git_safety.get(checkout)
+    if cached is not None and _stamps(cached[0]) == cached[1]:
+        return
+    _git_safety.pop(checkout, None)
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
 
     def git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -227,27 +251,60 @@ def ensure_composed_settings_safe(checkout: Path, *, require_ignored: bool) -> N
         )
 
     try:
+        paths: tuple[Path, ...] = ()
+        before: tuple[_Stamp, ...] | None = None
+        if require_ignored:
+            dirs = git("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--shared-index-path")
+            locations = dirs.stdout.splitlines()
+            if dirs.returncode != 0 or len(locations) not in (2, 3):
+                raise ValueError("cannot locate the Git directories")
+            git_dir, common = map(Path, locations[:2])
+            if not git_dir.is_absolute() or not common.is_absolute():
+                raise ValueError("Git directories are not absolute")
+            exclude = common / "info" / "exclude"
+            # A split index also depends on a shared index; do not cache it.
+            if len(locations) == 2:
+                paths = (checkout / ".git", git_dir / "commondir", git_dir / "index",
+                         checkout / ".gitignore", checkout / ".github" / ".gitignore",
+                         checkout / ".github" / "copilot" / ".gitignore", exclude)
+                before = _stamps(paths)
         if git("ls-files", "--error-unmatch", "--", _SETTINGS_LOCAL).returncode != 1:
             raise ValueError(f"{_SETTINGS_LOCAL} must be untracked")
         if not require_ignored:
             return
         ignored = git("check-ignore", "-q", "--", _SETTINGS_LOCAL).returncode
-        if ignored == 0:
-            return
-        if ignored != 1:
+        if ignored == 1:
+            append_git_exclude_rule(common, _EXCLUDE_RULE, ValueError)
+            if before is not None:
+                after = _stamps(paths)
+                before = after if after is not None and before[:-1] == after[:-1] else None
+            if git("check-ignore", "-q", "--", _SETTINGS_LOCAL).returncode != 0:
+                raise ValueError(f"{_SETTINGS_LOCAL} must be ignored")
+        elif ignored != 0:
             raise ValueError(f"cannot check Git ignore state for {_SETTINGS_LOCAL}")
-        common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
-        if common.returncode != 0:
-            raise ValueError("cannot locate the Git common directory")
-        append_git_exclude_rule(Path(common.stdout.rstrip("\r\n")), "/" + _SETTINGS_LOCAL, ValueError)
-        if git("check-ignore", "-q", "--", _SETTINGS_LOCAL).returncode != 0:
-            raise ValueError(f"{_SETTINGS_LOCAL} must be ignored")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise MarketplaceRedirectError("unsafe_settings_path", str(exc)) from exc
 
+    # Do not rely on global excludes, or cache a result that may hinge on negation.
+    if before is not None:
+        try:
+            if any(stamp is not None and stamp[3] > 65536 for stamp in before[3:]):
+                return
+            ignores = [path.read_text(encoding="utf-8-sig").splitlines() if stamp else []
+                       for path, stamp in zip(paths[3:], before[3:])]
+            local_rule = _EXCLUDE_RULE in ignores[-1] and not any(
+                line.lstrip().startswith("!") for lines in ignores for line in lines
+            )
+        except (OSError, UnicodeError):
+            local_rule = False
+        if local_rule and _stamps(paths) == before:
+            if len(_git_safety) >= 256:
+                _git_safety.clear()
+            _git_safety[checkout] = paths, before
+
 
 def append_git_exclude_rule(common_dir: Path, rule: str, error_cls: type[Exception]) -> None:
-    """Append one local ignore rule without following linked exclude paths."""
+    """Append a rule without following links."""
     info_dir = common_dir / "info"
     exclude_path = info_dir / "exclude"
     for candidate, expected in ((common_dir, stat.S_ISDIR), (info_dir, stat.S_ISDIR), (exclude_path, stat.S_ISREG)):

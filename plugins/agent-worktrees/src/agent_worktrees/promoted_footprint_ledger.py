@@ -32,7 +32,7 @@ class PromotedFootprintOverlayError(RuntimeError):
 
 
 def default_suite_root() -> Path:
-    """Return the default suite state root (strictly outside ``~/.copilot``)."""
+    """Keep suite state outside ``~/.copilot``."""
     return Path.home() / ".copilot-extensions"
 
 
@@ -48,7 +48,6 @@ def _effective_default_suite_root() -> Path:
 
 
 def ledger_path(suite_root: Path | None = None) -> Path:
-    """Return the ownership ledger path under ``~/.copilot-extensions/agent-worktrees``."""
     base = _effective_default_suite_root() if suite_root is None else Path(suite_root)
     return base / "agent-worktrees" / LEDGER_FILE_NAME
 
@@ -58,7 +57,7 @@ def _normalize_key(path: Path) -> str:
 
 
 def redirect_key_prefix(settings_path: Path) -> str:
-    # Legacy keys are absolute paths. Quote the path to delimit it from the alias.
+    # Quote legacy absolute paths to separate the alias.
     return f"redirect:{json.dumps(_normalize_key(settings_path))}:"
 
 
@@ -292,7 +291,7 @@ def is_ledger_owned_marketplace(
     suite_root: Path | None = None,
     lock_factory: Callable[[Path], AbstractContextManager[Any]] | None = None,
 ) -> bool:
-    """True when ``settings_local_path``'s ``marketplace`` entry matches our ledger record."""
+    """Check exact ledger ownership."""
     if marketplace != PROMOTED_MARKETPLACE_NAME or current_value is None:
         return False
     from . import knowledge_overlay as overlay
