@@ -372,26 +372,101 @@ def _reflection_unavailable_reason(snap: ReflectionSnapshot | None) -> str:
     return f"reflection_{snap.state}"
 
 
+def _build_route_maps(
+    resolver: Any,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build (alias_cf -> canonical_route, route_cf -> machine_key_cf) maps.
+
+    Single-environment machines collapse their machine key and environment alias
+    onto one canonical route (the machine key, matching ``declared_sources``).
+    Multi-environment machines preserve each environment alias as a distinct
+    execution route while mapping every alias back to its machine key for
+    machine-wide exclusions.
+    """
+    alias_to_canonical: dict[str, str] = {}
+    route_to_machine_cf: dict[str, str] = {}
+    machines = getattr(resolver, "machines", {})
+    if not isinstance(machines, dict):
+        return alias_to_canonical, route_to_machine_cf
+    for key, machine in machines.items():
+        if not isinstance(key, str) or not key:
+            continue
+        key_cf = key.casefold()
+        envs = list(getattr(machine, "ssh_environments", ()))
+        aliases = [
+            alias for env in envs
+            if isinstance(alias := getattr(env, "alias", None), str) and alias
+        ]
+        if len(envs) <= 1:
+            alias_to_canonical[key_cf] = key
+            route_to_machine_cf[key_cf] = key_cf
+            for alias in aliases:
+                alias_cf = alias.casefold()
+                alias_to_canonical[alias_cf] = key
+                route_to_machine_cf[alias_cf] = key_cf
+        else:
+            route_to_machine_cf[key_cf] = key_cf
+            for alias in aliases:
+                alias_cf = alias.casefold()
+                alias_to_canonical[alias_cf] = alias
+                route_to_machine_cf[alias_cf] = key_cf
+    return alias_to_canonical, route_to_machine_cf
+
+
+def _canonical_route(name: str, alias_to_canonical: dict[str, str]) -> str:
+    return alias_to_canonical.get(name.casefold(), name)
+
+
+def _is_route_excluded(
+    route_name: str,
+    exclusions_cf: set[str],
+    alias_to_canonical: dict[str, str],
+    route_to_machine_cf: dict[str, str],
+) -> bool:
+    if not exclusions_cf:
+        return False
+    raw_cf = route_name.casefold()
+    canon_cf = _canonical_route(route_name, alias_to_canonical).casefold()
+    machine_cf = route_to_machine_cf.get(raw_cf) or route_to_machine_cf.get(canon_cf)
+    if raw_cf in exclusions_cf or canon_cf in exclusions_cf:
+        return True
+    if machine_cf is not None and machine_cf in exclusions_cf:
+        return True
+    return any(
+        _canonical_route(ex, alias_to_canonical).casefold() == canon_cf
+        for ex in exclusions_cf
+    )
+
+
 def _group_reflected(
     snap: ReflectionSnapshot | None,
+    *,
+    alias_to_canonical: dict[str, str] | None = None,
 ) -> tuple[dict[str, list[ReflectedSpokeState]], dict[str, str]]:
     by_route_cf: dict[str, list[ReflectedSpokeState]] = {}
     canonical: dict[str, str] = {}
     if snap is None or snap.state != "ready":
         return by_route_cf, canonical
+    maps = alias_to_canonical or {}
     for entry in sorted(snap.spokes, key=lambda s: s.spoke_id):
-        route_cf = entry.route_host.casefold()
-        canonical.setdefault(route_cf, entry.route_host)
+        route_key = _canonical_route(entry.route_host, maps)
+        route_cf = route_key.casefold()
+        canonical.setdefault(route_cf, route_key)
         by_route_cf.setdefault(route_cf, []).append(entry)
     return by_route_cf, canonical
 
 
-def _dedupe_explicit_hosts(resolver: Any, hosts: list[str]) -> tuple[list[str], list[str]]:
+def _dedupe_explicit_hosts(
+    resolver: Any,
+    hosts: list[str],
+    alias_to_canonical: dict[str, str],
+) -> tuple[list[str], list[str]]:
     """Deduplicate explicit hosts by canonical execution route (case-insensitive).
 
-    Equivalent spellings of the local execution route (case variants or a single-
-    environment machine key and its alias) collapse to one local read, while
-    distinct same-machine environments (e.g. Windows + WSL) stay separate.
+    Equivalent spellings of a local or single-environment execution route (case
+    variants or a single-environment machine key and its alias) collapse to one
+    read, while distinct same-machine environments (e.g. Windows + WSL) stay
+    separate.
     """
     local_targets: list[str] = []
     remote_targets: list[str] = []
@@ -404,10 +479,11 @@ def _dedupe_explicit_hosts(resolver: Any, hosts: list[str]) -> tuple[list[str], 
                 local_targets.append(host)
                 seen_local = True
         else:
-            cf = host.casefold()
+            canon = _canonical_route(host, alias_to_canonical)
+            cf = canon.casefold()
             if cf not in seen_remote_cf:
                 seen_remote_cf.add(cf)
-                remote_targets.append(host)
+                remote_targets.append(canon)
     return local_targets, remote_targets
 
 
@@ -423,13 +499,11 @@ async def reflected_declared_fleet_inventory(
     state = request.app.state
     resolver = state.resolver
     cache: FederationReflectionCache | None = getattr(state, "federation_reflection", None)
-    initial_snap = cache.snapshot() if cache is not None else None
+    alias_to_canonical, route_to_machine_cf = _build_route_maps(resolver)
 
-    extra_known: set[str] = set()
-    if initial_snap is not None:
-        for entry in initial_snap.spokes:
-            extra_known.add(entry.route_host.casefold())
-            extra_known.add(entry.spoke_id.casefold())
+    extra_known: set[str] | frozenset[str] = (
+        cache.known_route_names() if (cache is not None and excluded) else frozenset()
+    )
 
     routes, unavailable, providers = declared_sources(
         state, excluded, require_ssh_ready=False, extra_known_names=extra_known,
@@ -451,7 +525,7 @@ async def reflected_declared_fleet_inventory(
 
     local_targets: list[str] = []
     for route in routes:
-        seen_routes_cf.add(route.casefold())
+        seen_routes_cf.add(_canonical_route(route, alias_to_canonical).casefold())
         if is_local_route(resolver, route):
             local_targets.append(route)
         else:
@@ -469,24 +543,25 @@ async def reflected_declared_fleet_inventory(
 
     # Re-read reflection cache AFTER local I/O so disconnect/expiry during local wait is seen!
     snap = cache.snapshot() if cache is not None else None
-    by_route_cf, canonical = _group_reflected(snap)
+    by_route_cf, canonical = _group_reflected(snap, alias_to_canonical=alias_to_canonical)
 
     for name, info in list(unavailable.items()):
         reason = info.get("reason")
+        canon_cf = _canonical_route(name, alias_to_canonical).casefold()
         if name == "topology":
             topology = info
         elif reason == "excluded":
             excluded_list.append(name)
-            seen_routes_cf.add(name.casefold())
-        elif reason == "provider_bridge_route_unavailable" and name.casefold() in by_route_cf:
+            seen_routes_cf.add(canon_cf)
+        elif reason == "provider_bridge_route_unavailable" and canon_cf in by_route_cf:
             remote_targets.append(name)
-            seen_routes_cf.add(name.casefold())
+            seen_routes_cf.add(canon_cf)
         else:
             unreachable[name] = {
                 "reason": reason or "inventory_unavailable",
                 "last_seen": None,
             }
-            seen_routes_cf.add(name.casefold())
+            seen_routes_cf.add(canon_cf)
 
     for host, obs in zip(local_targets, local_results, strict=True):
         local_hosts.add(host)
@@ -498,8 +573,9 @@ async def reflected_declared_fleet_inventory(
                 "last_seen": None,
             }
         # Detect any unexcluded remote spoke falsely claiming our own local execution route.
+        local_canon_cf = _canonical_route(host, alias_to_canonical).casefold()
         remote_claimants = [
-            s for s in by_route_cf.get(host.casefold(), ())
+            s for s in by_route_cf.get(local_canon_cf, ())
             if s.status == "connected" and s.spoke_id.casefold() not in exclusions_cf
         ]
         if remote_claimants:
@@ -526,7 +602,12 @@ async def reflected_declared_fleet_inventory(
             remaining_spokes = [
                 s for s in group if s.spoke_id.casefold() not in exclusions_cf
             ]
-            if route_cf in exclusions_cf or not remaining_spokes:
+            if (
+                _is_route_excluded(
+                    host_key, exclusions_cf, alias_to_canonical, route_to_machine_cf,
+                )
+                or not remaining_spokes
+            ):
                 excluded_list.append(host_key)
                 seen_routes_cf.add(route_cf)
                 continue
@@ -542,10 +623,15 @@ async def reflected_declared_fleet_inventory(
     )
     now_mono = snap.now_mono if snap is not None else time.monotonic()
     for host in sorted(dict.fromkeys(remote_targets)):
+        if _is_route_excluded(
+            host, exclusions_cf, alias_to_canonical, route_to_machine_cf,
+        ):
+            excluded_list.append(host)
+            continue
         if unready_reason is not None:
             unreachable[host] = {"reason": unready_reason, "last_seen": None}
             continue
-        matched_group = by_route_cf.get(host.casefold())
+        matched_group = by_route_cf.get(_canonical_route(host, alias_to_canonical).casefold())
         if not matched_group:
             unreachable[host] = {"reason": "spoke_not_enrolled", "last_seen": None}
             continue
@@ -602,7 +688,10 @@ async def reflected_fleet_inventory(
         raise ValueError(f"select between 1 and {MAX_HOSTS} Bridge hosts")
     state = request.app.state
     resolver = state.resolver
-    local_targets, remote_targets = _dedupe_explicit_hosts(resolver, hosts)
+    alias_to_canonical, _route_to_machine_cf = _build_route_maps(resolver)
+    local_targets, remote_targets = _dedupe_explicit_hosts(
+        resolver, hosts, alias_to_canonical,
+    )
     cache: FederationReflectionCache | None = getattr(state, "federation_reflection", None)
     local_coverage = CoverageRound(state)
 
@@ -633,7 +722,7 @@ async def reflected_fleet_inventory(
 
     # Capture reflection snapshot AFTER local I/O so disconnect/expiry during await is observed.
     snap = cache.snapshot() if cache is not None else None
-    by_route_cf, _canonical = _group_reflected(snap)
+    by_route_cf, _canonical = _group_reflected(snap, alias_to_canonical=alias_to_canonical)
     unready_reason = (
         None if (snap is not None and snap.state == "ready")
         else _reflection_unavailable_reason(snap)
@@ -643,7 +732,7 @@ async def reflected_fleet_inventory(
         if unready_reason is not None:
             unreachable[host] = {"reason": unready_reason, "last_seen": None}
             continue
-        group = by_route_cf.get(host.casefold())
+        group = by_route_cf.get(_canonical_route(host, alias_to_canonical).casefold())
         if not group:
             unreachable[host] = {"reason": "spoke_not_enrolled", "last_seen": None}
             continue

@@ -289,11 +289,22 @@ class FederationReflectionCache:
             if (
                 existing is None
                 or existing.status != "connected"
-                or existing.report is None
                 or (frame.epoch is not None and existing.epoch != frame.epoch)
                 or frame.revision is None
                 or frame.revision <= existing.revision
             ):
+                return False
+            if existing.report is None:
+                if existing.error_reason == "bridge_inventory_oversized":
+                    existing.revision = frame.revision
+                    existing.base_elapsed_s = min(
+                        _MAX_SAFE_AGE_S, max(0.0, float(frame.elapsed_s or 0.0)),
+                    )
+                    existing.received_mono = now_mono
+                    if frame.last_seen is not None:
+                        existing.last_seen = frame.last_seen
+                    existing.expired_sources.clear()
+                    return True
                 return False
             provided_ages = frame.source_ages or {}
             required_ages = set(extract_source_ages(existing.report))
@@ -332,6 +343,15 @@ class FederationReflectionCache:
         if isinstance(frame, FleetReflectionDeltaFrame):
             return self.apply_delta(frame)
         return False
+
+    def known_route_names(self) -> set[str]:
+        """Return casefolded route_host and spoke_id names without copying reports."""
+        with self._lock:
+            names: set[str] = set()
+            for entry in self._spokes.values():
+                names.add(entry.route_host.casefold())
+                names.add(entry.spoke_id.casefold())
+            return names
 
     def snapshot(self, *, now_mono: float | None = None) -> ReflectionSnapshot:
         mono = time.monotonic() if now_mono is None else now_mono

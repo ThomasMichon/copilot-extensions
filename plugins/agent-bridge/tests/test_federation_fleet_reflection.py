@@ -1178,6 +1178,140 @@ async def test_review_hardening_chunking_disconnect_revalidation_dedup_and_age_s
     assert lo_legacy["complete"] is False
 
 
+@pytest.mark.asyncio
+async def test_oversized_spoke_renewal_route_alias_canonicalization_and_single_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Oversized spoke renewal preserves unavailable status without wiping healthy spoke!
+    resync_calls: list[tuple[str | None, int]] = []
+    cache = FederationReflectionCache(
+        local_spoke_id="spoke-a",
+        on_resync_needed=lambda hub_epoch, last_seq: resync_calls.append((hub_epoch, last_seq)),
+    )
+    cache.on_connected(
+        HelloAckFrame(
+            hub_id="hub-1",
+            hub_epoch="he-1",
+            capabilities={FLEET_BRIDGE_REFLECTION: FLEET_BRIDGE_REFLECTION_VERSION},
+        ),
+        transport_mode="ws",
+    )
+    healthy_report = _fresh_local_report(
+        host="box-b-linux",
+        machine="box-b",
+        bridges=[_bridge_row(handle="wt-b1", machine="box-b")],
+    )
+    assert cache.apply_snapshot(
+        FleetReflectionSnapshotFrame(
+            hub_id="hub-1",
+            hub_epoch="he-1",
+            seq=1,
+            spokes=[
+                ReflectedSpokeEntry(
+                    spoke_id="spoke-big",
+                    route_host="box-big",
+                    epoch="ep-big",
+                    status="connected",
+                    bridge_inventory_supported=True,
+                    revision=1,
+                    elapsed_s=0.1,
+                    report=None,
+                    error_reason="bridge_inventory_oversized",
+                ),
+                ReflectedSpokeEntry(
+                    spoke_id="spoke-b",
+                    route_host="box-b-linux",
+                    epoch="ep-b",
+                    status="connected",
+                    bridge_inventory_supported=True,
+                    revision=1,
+                    elapsed_s=0.1,
+                    report=healthy_report,
+                ),
+            ],
+        ),
+        now_mono=500.0,
+    ) is True
+
+    # Lease renewal for oversized spoke must NOT wipe cache or trigger resync!
+    assert cache.apply_delta(
+        FleetReflectionDeltaFrame(
+            hub_id="hub-1",
+            hub_epoch="he-1",
+            seq=2,
+            action="lease_renew",
+            spoke_id="spoke-big",
+            epoch="ep-big",
+            revision=2,
+            elapsed_s=0.2,
+            source_ages={"managed": 0.1},
+        ),
+        now_mono=505.0,
+    ) is True
+    assert resync_calls == []
+    snap_after = cache.snapshot(now_mono=505.5)
+    assert snap_after.state == "ready"
+    by_id = {s.spoke_id: s for s in snap_after.spokes}
+    assert by_id["spoke-big"].revision == 2
+    assert by_id["spoke-big"].report is None
+    assert by_id["spoke-big"].error_reason == "bridge_inventory_oversized"
+    assert by_id["spoke-b"].report is not None
+
+    # 2. Single-environment machine `box-b` with alias `box-b-linux` canonicalizes cleanly
+    #    for enrollment, machine-wide exclusion, and explicit host dedup, and only copies once!
+    box_a = _make_machine("box-a", ssh_ready=True, environments=(("windows", "box-a"),))
+    box_b = _make_machine("box-b", ssh_ready=False, environments=(("linux", "box-b-linux"),))
+    resolver = _make_resolver(
+        local_key="box-a",
+        local_platform="windows",
+        machines={"box-a": box_a, "box-b": box_b},
+    )
+    local_report = _fresh_local_report(
+        host="box-a", machine="box-a", bridges=[_bridge_row(handle="wt-a", machine="box-a")],
+    )
+
+    async def _local(_req: Any, **_kw: Any) -> dict[str, Any]:
+        return local_report
+
+    monkeypatch.setattr("agent_bridge.bridge_fleet_reflection.inventory", _local)
+
+    snapshot_calls = 0
+    orig_snapshot = cache.snapshot
+
+    def _counting_snapshot(*, now_mono: float | None = None) -> Any:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return orig_snapshot(now_mono=now_mono)
+
+    monkeypatch.setattr(cache, "snapshot", _counting_snapshot)
+    req = _make_request(resolver=resolver, reflection=cache)
+
+    # Without exclusions: box-b-linux resolves to declared box-b (no unenrolled box-b!), 1 copy!
+    snapshot_calls = 0
+    rep = await declared_fleet_inventory(req, [], coverage=True, transport="federation")
+    assert snapshot_calls == 1
+    assert "box-b" not in rep["unreachable_hosts"]
+    assert "box-b" in rep["sources"]["hosts"]
+    assert "box-b-linux" not in rep["sources"]["hosts"]
+    assert ("box-b", "wt-b1") in {
+        (row["route"]["host"], row["handle"]) for row in rep["bridges"]
+    }
+
+    # Excluding machine key `box-b` also excludes its alias `box-b-linux`, still only 1 copy!
+    snapshot_calls = 0
+    excl = await declared_fleet_inventory(req, ["box-b"], coverage=True, transport="federation")
+    assert snapshot_calls == 1
+    assert "box-b" in excl["excluded_hosts"]
+    assert all(row["handle"] != "wt-b1" for row in excl["bridges"])
+
+    # Explicit host selection `["box-b", "box-b-linux"]` collapses to one remote route!
+    explicit = await fleet_inventory(
+        req, ["box-b", "box-b-linux"], coverage=True, transport="federation",
+    )
+    assert len(explicit["bridges"]) == 1
+    assert explicit["fleet_summary"]["reachable_count"] == 1
+
+
 # ---------------------------------------------------------------------------
 # 5. End-to-End Real Loopback WebSocket Reflection + <200 ms Warm Latency
 # ---------------------------------------------------------------------------
