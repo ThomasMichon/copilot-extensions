@@ -1135,6 +1135,108 @@ async def test_failed_background_reattach_retries_only_through_readmission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_adoption", [False, True])
+async def test_gated_reattach_stream_loss_returns_to_shared_admission(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_adoption: bool,
+) -> None:
+    from agent_bridge.core_v2 import wiring
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "passive-reattach-stream-lost"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    db = Database(tmp_path / "bridge.db")
+    drops: list[Callable[[], None]] = []
+    after: CoreV2SessionFacade
+
+    async def disconnected() -> None:
+        while True:
+            actor = after.engine.get_actor(sid)
+            if actor is not None and actor.driver is None and not actor._passive_cleanup_active:
+                return
+            await asyncio.sleep(0)
+
+    class DroppedDriver(_FakeDriver):
+        def __init__(
+            self, connected: Any, _config: object, *, on_transport_lost: Callable[[], None], **_kwargs: Any,
+        ) -> None:
+            super().__init__(connected, after._registry)
+            self.drop = on_transport_lost
+            drops.append(self.drop)
+
+        async def connect(self, *, adopt: bool = False) -> str:
+            assert adopt
+            if during_adoption:
+                self.drop()
+                await asyncio.wait_for(disconnected(), 1)
+                raise OSError("fixture: adopted ACP stream closed")
+            return await super().connect(adopt=adopt)
+
+    monkeypatch.setattr(wiring, "AcpSessionDriver", DroppedDriver)
+    after = wiring.create_core_v2_facade(
+        legacy_manager=SessionManager(db, defer_rehydrate=True),
+        db_path=tmp_path / "registry.db", enabled=True, transport_factory=lambda *_: transport,
+    )
+    monkeypatch.setattr(after.engine._reconciler, "_attach_fn", _fake_attach)
+    try:
+        assert await after.reattach_session_hosts() == int(not during_adoption)
+        assert len(drops) == 1
+        if not during_adoption:
+            drops[0]()
+            await asyncio.wait_for(disconnected(), 1)
+        actor = after.engine.get_actor(sid)
+        assert actor is not None and actor._reconnect_task is None and sid in after._reattach_pending
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]], tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.session_lineage import retained_launch_birth
+
+    class LostLaunchReply(_FakeTransport):
+        async def launch(self, **kwargs: Any) -> HostRegistration:
+            sid, launch_id = kwargs["session_id"], kwargs["launch_id"]
+            row = before._registry._conn.execute(
+                "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+            ).fetchone()
+            assert row is not None and row["launch_id"] == launch_id
+            await super().launch(**kwargs)
+            raise TransportUnavailableError("fixture: launched Host reply was lost")
+
+    transport = LostLaunchReply()
+    sid = "new-owned-host-with-lost-launch-reply"
+    before, db = reopen_facade(transport)
+    try:
+        with pytest.raises(TransportUnavailableError, match="launched Host reply was lost"):
+            await before.start_session(session_id=sid, cwd=str(tmp_path))
+        original = transport.registrations[sid]
+        assert retained_launch_birth(before._registry, before._require_record(sid), original.launch_id) is None
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        await after.resume_session(sid)
+        record = after._require_record(sid)
+        birth = retained_launch_birth(after._registry, record, original.launch_id)
+        assert birth == replace(original, remote_port=0)
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("owned_origin", [False, True])
 async def test_first_successful_reattach_retains_birth_only_for_an_owned_new_launch(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

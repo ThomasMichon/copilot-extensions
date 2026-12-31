@@ -53,10 +53,12 @@ def create_core_v2_facade(
 
         def _on_transport_lost() -> None:
             if actor is not None:
+                async def disconnect_current() -> None:
+                    if actor._connected is connected:
+                        await actor.on_disconnect("acp-transport-lost")
+
                 with contextlib.suppress(RuntimeError):
-                    asyncio.get_running_loop().create_task(
-                        actor.on_disconnect("acp-transport-lost")
-                    )
+                    asyncio.get_running_loop().create_task(disconnect_current())
 
         def _on_child_exit(exit_code: int) -> None:
             if actor is None:

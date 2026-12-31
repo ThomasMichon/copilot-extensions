@@ -38,6 +38,11 @@ def mark_startup_reattach_pending(facade: CoreV2SessionFacade) -> None:
         facade._reattach_pending.add(record.session_id)
 
 
+def mark_passive_retry(facade: CoreV2SessionFacade, actor: SessionActor) -> None:
+    if not facade._closed and facade._engine.get_actor(actor.session_id) is actor:
+        facade._reattach_pending.add(actor.session_id)
+
+
 def sync_effective_state(facade: CoreV2SessionFacade, snap: Any) -> SessionState:
     """Preserve durable ``RUNNING`` while adopted, and record launch bindings on change."""
     existing = facade._registry.get(snap.session_id)

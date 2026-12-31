@@ -68,18 +68,20 @@ def configure_end_launch_birth(
     actor.set_end_retirement_hold(record.exact_end_phase is not None)
     sid, created, venue = record.session_id, record.created_at, record.venue_id
 
-    def own_launch(launch_id: str) -> None:
+    def own_launch(launch_id: str) -> bool:
         try:
             with registry._lock:
-                registry._conn.execute(
+                inserted = registry._conn.execute(
                     "INSERT INTO v2_owned_launch_origins SELECT ?, ?, ?, ? "
                     "WHERE EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=? AND created_at=? AND venue_id=?) "
                     "ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id, "
                     "created_at=excluded.created_at, venue_id=excluded.venue_id",
                     (sid, launch_id, created, venue, sid, created, venue),
                 )
+            return inserted.rowcount == 1
         except sqlite3.Error:
             log.warning("Owned launch origin could not be retained", exc_info=True)
+            return False
 
     def remember(reg: HostRegistration) -> None:
         if (

@@ -118,7 +118,10 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._end_retirement_held = False
         self._verified_launch_birth: HostRegistration | None = None
         self._remember_launch_birth: Callable[[HostRegistration], None] | None = None
-        self._record_launch_origin: Callable[[str], None] | None = None
+        self._record_launch_origin: Callable[[str], bool] | None = None
+        self._on_passive_retry: Callable[[], None] | None = None
+        self._admission_gated_retry = False
+        self._passive_cleanup_active = False
         self._end_retirement_released = asyncio.Event()
         self._end_retirement_released.set()
         self._end_local_teardown_receipt: tuple[str, str, str | None] | None = None
@@ -206,12 +209,15 @@ class SessionActor(_SessionActorLifecycleMixin):
             last_acked=last_acked,
         )
 
-    def _bind_connected(self, connected: ConnectedHost, *, reattached: bool = False) -> None:
+    def _bind_connected(
+        self, connected: ConnectedHost, *, reattached: bool = False, admission_gated: bool = False,
+    ) -> None:
         self._preserve_end_ownership = False
         self._connected = connected
         self._registration = connected.registration
         self._launch_id = connected.registration.launch_id
         self._reattached_host = reattached
+        self._admission_gated_retry = admission_gated
         self._last_reattach_absent = False
         self._driver = self._driver_factory(connected)
         self._last_error = None
@@ -415,6 +421,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 or self._stopping
                 or self._end_retirement_held
                 or self._active_detaches > 0
+                or self._passive_cleanup_active
                 or self._confirmed_stopped
                 or self._stop_generation != admitted_gen
                 or self._detach_generation != admitted_detach_gen
@@ -444,6 +451,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                 SessionState.RUNNING,
             ):
                 return self.snapshot()
+            if self._admission_gated_retry and (self._connected is not None or self._driver is not None):
+                await self._close_local_connection()
             reconcile = await self._reconciler.reconcile_once(
                 self._target(),
                 self._transport,
@@ -467,7 +476,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 if self._connected is not None:
                     await reconcile.connected.close()
                     return self.snapshot()
-                self._bind_connected(reconcile.connected, reattached=True)
+                self._bind_connected(reconcile.connected, reattached=True, admission_gated=not background_retry)
                 return self.snapshot()
             if reconcile.outcome is ReconcileOutcome.ABSENT:
                 self._last_reattach_absent = True
@@ -574,6 +583,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                 return self.snapshot()
 
             new_launch_id = secrets.token_hex(16)
+            if self._record_launch_origin is not None and not self._record_launch_origin(new_launch_id):
+                raise TransportUnavailableError("launch-origin-unconfirmed")
             self._launch_id = new_launch_id
             self._registration = None
             self._last_acked = 0
@@ -585,8 +596,6 @@ class SessionActor(_SessionActorLifecycleMixin):
                     launch_id=new_launch_id,
                     secret_hex=self._secret_hex,
                 )
-                if self._record_launch_origin is not None and reg.session_id == self.session_id and reg.launch_id == new_launch_id:
-                    self._record_launch_origin(new_launch_id)
             finally:
                 if self._in_flight_launch is launch_done:
                     self._in_flight_launch = None
@@ -773,10 +782,19 @@ class SessionActor(_SessionActorLifecycleMixin):
         Closes the broken local tunnel, transitions to ``DISCONNECTED``, and
         starts a single coalesced background ``RegistrationReconciler`` loop.
         """
-        if self._closing or self._stopping or self._state is SessionState.STOPPED:
+        if self._closing or self._stopping or self._state is SessionState.STOPPED or self._passive_cleanup_active:
             return
         self._last_error = reason
         self._state = SessionState.DISCONNECTED
+        if self._admission_gated_retry:
+            self._passive_cleanup_active = True
+            try:
+                await self._close_local_connection()
+            finally:
+                self._passive_cleanup_active = False
+                if self._on_passive_retry is not None and self._state is SessionState.DISCONNECTED:
+                    self._on_passive_retry()
+            return
         await self._close_local_connection()
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.create_task(self._reconnect_loop())
