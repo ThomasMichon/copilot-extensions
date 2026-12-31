@@ -487,6 +487,8 @@ class LocalDriverVenueTransport:
                 f"Local launch preparation failed: {exc}"
             ) from exc
 
+    launch_dispatch_guard = True
+
     async def launch(
         self,
         *,

@@ -178,6 +178,18 @@ class VenueTransport(Protocol):
         ...
 
 
+@runtime_checkable
+class DispatchGuardedLaunch(Protocol):
+    """A venue that can defer launch admission until its actual dispatch boundary."""
+
+    launch_dispatch_guard: bool
+
+    async def launch(
+        self, *, session_id: str, launch_id: str, secret_hex: str,
+        before_dispatch: Callable[[], Awaitable[None]],
+    ) -> HostRegistration: ...
+
+
 def _as_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None

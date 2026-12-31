@@ -17,7 +17,8 @@ from .actor_types import (
     invoke_driver_interrupt,
 )
 from .operations import OperationStatus, payload_hash
-from .transports import HostRegistration, LaunchOriginUnconfirmed, TransportUnavailableError, select_registration
+from .transports import DispatchGuardedLaunch, HostRegistration, LaunchOriginUnconfirmed, TransportUnavailableError
+from .transports import select_registration
 
 if TYPE_CHECKING:
     from agent_bridge.session_host.far_side_client import StopDispatch
@@ -866,9 +867,6 @@ class _SessionActorLifecycleMixin:
     async def _launch_with_origin(self, launch_id: str, stop_gen: int, detach_gen: int) -> HostRegistration:
         from agent_bridge.committed_cleanup import run_held
 
-        from .driver_transport import DriverRemoteVenueTransport
-        from .local_driver_transport import LocalDriverVenueTransport
-
         actor = cast("SessionActor", self)
 
         def stale() -> bool:
@@ -895,8 +893,9 @@ class _SessionActorLifecycleMixin:
             actor._launch_id, actor._registration, actor._last_acked = launch_id, None, 0
 
         transport = actor._transport
-        if type(transport) is DriverRemoteVenueTransport or type(transport) is LocalDriverVenueTransport:
-            return await transport.launch(
+        if isinstance(transport, DispatchGuardedLaunch) and transport.launch_dispatch_guard:
+            guarded = cast(DispatchGuardedLaunch, transport)
+            return await guarded.launch(
                 session_id=actor.session_id, launch_id=launch_id, secret_hex=actor._secret_hex,
                 before_dispatch=before_dispatch,
             )

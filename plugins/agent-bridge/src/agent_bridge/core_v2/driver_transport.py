@@ -794,6 +794,8 @@ class DriverRemoteVenueTransport:
         await self.ensure_relays()
         return await self._open_forward(reg)
 
+    launch_dispatch_guard = True
+
     async def launch(
         self,
         *,

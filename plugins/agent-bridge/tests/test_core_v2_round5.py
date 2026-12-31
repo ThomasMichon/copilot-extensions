@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -637,6 +637,7 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
                 launch_id: str,
                 secret_hex: str,
                 env: Mapping[str, str] | None = None,
+                before_dispatch: Callable[[], Awaitable[None]] | None = None,
             ) -> HostRegistration:
                 cached = self._prepared_once
                 self._prepared_once = None
@@ -644,6 +645,8 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
                     argv, _ = cached
                 else:
                     argv, _ = await self._resolve_launch_inputs({"COPILOT_PATH": str(custom_copilot)})
+                if before_dispatch is not None:
+                    await before_dispatch()
                 launched_argvs.append(argv)
                 reg = HostRegistration(
                     session_id=session_id,
