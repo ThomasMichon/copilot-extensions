@@ -10,11 +10,13 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, TextIO
 
 import psutil  # type: ignore[import-untyped]
-from agent_procutil.owned_process import run_caller_owned
+from agent_procutil.owned_budget import OwnedExecutionBudget
+from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from agent_remote_driver.mux_creation import is_psmux
 
 from . import locks, procs, sessions
@@ -35,7 +37,11 @@ _EVENTS = _BOUNDARIES | {
 }
 
 
-def _panes(mux: str, names: set[str]) -> list[str]:
+class _IncompletePaneRead(RuntimeError):
+    """No more native reads may run in this batch."""
+
+
+def _panes(mux: str, names: set[str], *, deadline: float | None = None) -> list[str]:
     if is_psmux(mux):
         from agent_remote_driver.mux_observation import observe_psmux_many
 
@@ -45,6 +51,12 @@ def _panes(mux: str, names: set[str]) -> list[str]:
             if result.status == "present" and name in names
             for pane in result.panes if not pane.dead and pane.pid is not None
         ]
+    if (
+        sys.platform not in ("linux", "darwin")
+        or deadline is None or not math.isfinite(deadline) or not 0 < deadline - time.monotonic() <= 2.5
+    ):
+        raise _IncompletePaneRead("enclosing-scope-unavailable")
+    budget = OwnedExecutionBudget(deadline, cleanup_reserve=0.2)
     predicates = [f"#{{==:#{{session_name}},{name}}}" for name in sorted(names)]
     where = predicates.pop()
     for other in predicates:
@@ -54,9 +66,13 @@ def _panes(mux: str, names: set[str]) -> list[str]:
             [mux, "list-panes", "-a", "-f", where, "-F",
              "#{session_name}|#{pane_id}|#{pane_pid}|#{session_id}:#{session_created}|#{pane_dead}"],
             timeout=0.55, max_stdout_bytes=128 * 1024, max_stderr_bytes=4096,
+            budget=budget, borrow_parent_scope=True,
         )
+    except OwnedCleanupError as error:
+        # The enclosing caller, not this short-lived worker, settles the group.
+        raise _IncompletePaneRead("enclosing-cleanup-required") from error
     except (OSError, RuntimeError, subprocess.SubprocessError):
-        return []
+        raise _IncompletePaneRead("pane-read-incomplete") from None
     if result.returncode:
         return []
     return [line.rpartition("|")[0] for line in result.stdout.splitlines()
@@ -216,7 +232,14 @@ def _binding(
     return {**result, "worktree_id": worktree}
 
 
-def read_batch(stream: TextIO) -> dict[str, Any]:
+def read_batch(stream: TextIO, *, deadline: float | None = None) -> dict[str, Any]:
+    try:
+        return _read_batch(stream, deadline=deadline)
+    except _IncompletePaneRead as error:
+        return {"version": 1, "rows": [], "incomplete": str(error)}
+
+
+def _read_batch(stream: TextIO, *, deadline: float | None) -> dict[str, Any]:
     candidates = json.loads(stream.read(_MAX_INPUT + 1))
     if not isinstance(candidates, list) or not 1 <= len(candidates) <= _MAX_ROWS:
         raise ValueError("invalid mux activity candidate batch")
@@ -239,7 +262,7 @@ def read_batch(stream: TextIO) -> dict[str, Any]:
     if not names:
         return {"version": 1, "rows": []}
     mux = sessions._mux_bin()
-    initial = _panes(mux, names)
+    initial = _panes(mux, names, deadline=deadline)
     root = sessions._session_state_dir()
     rows = []
     for (native, worktree), prior in requests.items():
@@ -254,7 +277,7 @@ def read_batch(stream: TextIO) -> dict[str, Any]:
             rows.append((native, worktree, path, binding, *tail))
 
     verified = []
-    current = _panes(mux, names) if rows else []
+    current = _panes(mux, names, deadline=deadline) if rows else []
     for native, worktree, path, binding, fingerprint, events in rows:
         try:
             if _fingerprint(path.lstat()) != fingerprint:

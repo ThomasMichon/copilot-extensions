@@ -199,7 +199,10 @@ selected Worktrees owner without provisioning, reads
 metadata from exact live pane/process bindings, and checks those bindings
 again after the transcript read. A small freshness window and failure backoff
 limit repeat work; an unavailable or older owner leaves the mux evidence
-unknown. No pane is woken, attached, or fed input.
+unknown. POSIX tmux probes use the enclosing caller's native process scope
+and deadline. An incomplete probe supplies no turn evidence, and if that
+scope has not settled, the observer retains the original cleanup owner and
+starts no replacement probe. No pane is woken, attached, or fed input.
 
 `--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
 routes and retains provider-venue coverage without starting discovery or

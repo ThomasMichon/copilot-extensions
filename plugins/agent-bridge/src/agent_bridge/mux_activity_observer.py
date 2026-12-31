@@ -9,10 +9,12 @@ from dataclasses import dataclass
 import json
 import re
 import subprocess
+import sys
 import time
 from typing import Any
 
 import psutil
+from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from agent_remote_driver.session_host.osutil import process_start_time
 
@@ -82,11 +84,15 @@ def _read_owner(requests: list[dict[str, Any]]) -> object:
     selection = _agent_worktrees_runtime_selection(allow_path_fallback=False)
     if selection is None:
         return None
+    flags = ["session-binding", "--activity-batch-stdin"]
+    budget = OwnedExecutionBudget.from_timeout(2.5, cleanup_reserve=0.6)
+    if sys.platform in ("linux", "darwin"):
+        flags.extend(["--activity-borrow-deadline", str(budget.execution_deadline)])
     result = run_caller_owned(
-        [*selection[0], "session-binding", "--activity-batch-stdin"],
+        [*selection[0], *flags],
         env={**_agent_worktrees_environment(), "AGENT_WORKTREES_NO_SELFPROVISION": "1"},
         input_text=json.dumps(requests, separators=(",", ":")),
-        timeout=2.0, max_stdout_bytes=2 * 1024 * 1024, max_stderr_bytes=16 * 1024,
+        timeout=2.0, budget=budget, max_stdout_bytes=2 * 1024 * 1024, max_stderr_bytes=16 * 1024,
     )
     return json.loads(result.stdout) if result.returncode == 0 else None
 
@@ -199,6 +205,7 @@ class LocalMuxActivityObserver:
             ])
             if (
                 not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1
+                or "incomplete" in raw
                 or not isinstance(rows := raw.get("rows"), list) or len(rows) > len(requests)
             ):
                 return None
