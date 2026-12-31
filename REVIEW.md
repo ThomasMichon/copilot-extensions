@@ -26,6 +26,19 @@ specifically when reviewing a pull request, not a replacement for them.
 
 ## Directives for the automatic code-review agent
 
+- **Review the outcome, not a task list.** Start with the intent and
+  acceptance boundary in [CONTRIBUTING.md](CONTRIBUTING.md#self-review-against-reviewmd-before-opening-a-pr).
+  On the first pass trace the actual caller, changed behavior and tests,
+  including the relevant failure path. Group concrete findings by cause
+  across affected callers in this pass. Give the location, trigger, impact
+  and smallest useful correction or proof. Don't expand a bounded change
+  into unrelated redesign work.
+- **Continue the conversation.** Check all prior threads against the current
+  head, then focus on the delta and affected callers. Use the same thread
+  for the same cause and remedy where supported. Distinguish a regression
+  from a previously missed defect and report either when material. Separate
+  fixed, still blocking, newly blocking and optional items. **No new findings
+  does not mean no open blockers.** Apply the existing verdict rules below.
 - **Installer fixes and efforts retain the replacement goal.** Apply
   [authoritative runtime replacement](visions/installer/README.md#authoritative-runtime-replacement)
   and CONTRIBUTING.md's Contract impact assessment to bug fixes, plans and
@@ -495,9 +508,9 @@ specifically when reviewing a pull request, not a replacement for them.
   that reappears unchanged in the overview, round after round, is worth
   more suspicion than confidence: before re-listing it, actually re-read the
   current file/lines the finding names and confirm the described pattern
-  still exists there. If the code has moved, been rewritten, or a
-  regression test now proves the described failure mode no longer
-  reproduces, mark the finding resolved — do not carry it forward solely
+  still exists there. If the code has moved or been rewritten, trace the
+  current path. Mark the finding resolved when the evidence shows the
+  failure no longer applies — do not carry it forward solely
   because an earlier round raised it and nothing has explicitly said
   "fixed." A finding that is wrong about current code erodes trust in every
   other finding in the same review just as much as a missed real one would.
