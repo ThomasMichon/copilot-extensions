@@ -1,0 +1,9 @@
+{
+  "comment": "Document Hub-to-Spoke fleet reflection enrollment, verification, and rollback procedures in federation-hub-auth.md",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

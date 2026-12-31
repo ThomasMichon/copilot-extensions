@@ -375,3 +375,235 @@ def test_unconfirmed_bridge_child_cleanup_preserves_custody(
         turns.annotate_list([row], Namespace())
     assert error.value is retained and error.value.job is job
     assert not set(_FIELDS).intersection(row)
+
+
+def test_observe_reads_local_bridge_loopback_http_without_spawning_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import threading
+
+    received: list[tuple[str, str | None]] = []
+    report = {
+        "version": 1,
+        "complete": True,
+        "sources": {"hosts": {"lab-wsl": {"availability": "available"}}},
+        "bridges": [
+            _bridge_row(
+                "lab-wsl", "head", route={"host": "lab-wsl"}, status="live", control="live",
+                turn_state="busy", turn_state_source="mux",
+            )
+        ],
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:  # noqa: N802
+            received.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/health":
+                payload = json.dumps({
+                    "service": "agent-bridge",
+                    "protocol_version": 53,
+                    "min_protocol_version": 1,
+                    "capabilities": {
+                        "bridge_inventory": 3,
+                        "bridge_fleet": 1,
+                        "bridge_fleet_transport": 1,
+                    },
+                    "federation": {
+                        "enabled": True,
+                        "connected": True,
+                        "fleet_bridge_reflection": {"enabled": True, "state": "ready"},
+                    },
+                }).encode("utf-8")
+            else:
+                payload = json.dumps({
+                    **report,
+                    "federation_feed": {"state": "ready", "ssh_probes": 0},
+                }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        (tmp_path / "active.json").write_text(
+            json.dumps({"active": {"bind": "127.0.0.1", "port": port, "pid": 123, "generation": 1}}),
+            encoding="utf-8",
+        )
+        (tmp_path / "auth.yaml").write_text('token: "loopback-test-tok"\n', encoding="utf-8")
+        monkeypatch.setattr(
+            turns,
+            "_selected_bridge",
+            lambda _budget: (
+                ["should-not-run"],
+                {"AGENT_BRIDGE_NO_ENSURE": "1", "AGENT_BRIDGE_CONFIG_DIR": str(tmp_path)},
+            ),
+        )
+
+        def forbid_spawn(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+            raise AssertionError("subprocess fallback must not run when loopback HTTP succeeds")
+
+        monkeypatch.setattr(turns, "run_caller_owned", forbid_spawn)
+
+        row = _roster_row("lab-wsl", "wsl", "head")
+        turns.annotate_fleet([{
+            "reachable": True, "worktrees": [row], fleet.PROBE_STARTED_KEY: time.monotonic(),
+            "projection": {"quality": "current", "freshness": {"refreshed_age_s": 0, "bound_s": 60}},
+        }], "example", 2.0)
+
+        assert _fields(row) == ("busy", _STAMP, 0, "mux")
+        assert len(received) == 2
+        assert received[0][0] == "/health"
+        assert received[1][0] == "/api/v1/bridges?project=example&fleet=true&transport=federation"
+        assert received[1][1] == "Bear" + "er loopback-test-tok"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_observe_falls_back_on_non_loopback_bind_unconfirmed_rows_and_http_budget_overrun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import threading
+
+    # 1) Non-loopback bind is rejected without sending the bearer token.
+    (tmp_path / "active.json").write_text(
+        json.dumps({"active": {"bind": "0.0.0.0", "port": 9280, "pid": 123, "generation": 1}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "auth.yaml").write_text('token: "secret-tok"\n', encoding="utf-8")
+    assert turns._loopback_bridge_endpoint({"AGENT_BRIDGE_CONFIG_DIR": str(tmp_path)}) is None
+
+    # 2) Unconfirmed row, trickling body overrun, and unenrolled fleet all fall back cleanly with budget left.
+    mode = {"kind": "unconfirmed"}
+    bridge_paths: list[str] = []
+
+    class _FallbackHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/health":
+                caps: dict[str, int] = {"bridge_inventory": 3, "bridge_fleet": 1, "bridge_fleet_transport": 1}
+                health_body: dict[str, Any] = {
+                    "service": "agent-bridge",
+                    "protocol_version": 53,
+                    "min_protocol_version": 1,
+                    "capabilities": caps,
+                }
+                if mode["kind"] == "old_protocol":
+                    health_body["protocol_version"] = 43
+                elif mode["kind"] == "future_protocol":
+                    health_body["protocol_version"] = 54
+                    health_body["min_protocol_version"] = 54
+                elif mode["kind"] == "missing_protocol":
+                    health_body.pop("protocol_version")
+                payload = json.dumps(health_body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            bridge_paths.append(self.path)
+            if mode["kind"] == "trickle":
+                # Trickle 1 byte every 25ms for >1s to prove total wall-clock deadline aborts read.
+                body = b'{"version":1,"complete":true,"sources":{},"bridges":[]}' + (b" " * 100)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    for idx in range(len(body)):
+                        self.wfile.write(body[idx:idx + 1])
+                        self.wfile.flush()
+                        time.sleep(0.025)
+                except OSError:
+                    pass
+                return
+            payload = json.dumps({
+                "version": 1, "complete": True, "sources": {},
+                "bridges": [_bridge_row("lab-wsl", "head")],  # missing status & control
+            }).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FallbackHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        (tmp_path / "active.json").write_text(
+            json.dumps({"active": {"bind": "127.0.0.1", "port": port, "pid": 123, "generation": 1}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            turns,
+            "_selected_bridge",
+            lambda _budget: (
+                ["selected"],
+                {"AGENT_BRIDGE_NO_ENSURE": "1", "AGENT_BRIDGE_CONFIG_DIR": str(tmp_path)},
+            ),
+        )
+        fallback_calls: list[tuple[list[str], float]] = []
+
+        def fake_spawn(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            fallback_calls.append((argv, kw["budget"].deadline - time.monotonic()))
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"version": 1, "sources": {"hosts": {"lab-wsl": {"availability": "available"}}}, "bridges": [_bridge_row("lab-wsl", "head", route={"host": "lab-wsl"})]}), "",
+            )
+
+        monkeypatch.setattr(turns, "run_caller_owned", fake_spawn)
+
+        row1 = _roster_row("lab-wsl", "wsl", "head")
+        turns.annotate_list([row1], Namespace(), deadline=time.monotonic() + 2.0)
+        assert _fields(row1) == ("idle", _STAMP, 0, "registration")
+
+        mode["kind"] = "trickle"
+        row2 = _roster_row("lab-wsl", "wsl", "head")
+        turns.annotate_list([row2], Namespace(), deadline=time.monotonic() + 1.0)
+        assert _fields(row2) == ("idle", _STAMP, 0, "registration")
+        assert len(fallback_calls) == 2
+        assert fallback_calls[1][1] > 0.25
+
+        # Unenrolled daemon advertising both capabilities must NOT hit /api/v1/bridges on fleet=True.
+        mode["kind"] = "unenrolled"
+        paths_before = len(bridge_paths)
+        row3 = _roster_row("lab-wsl", "wsl", "head")
+        turns.annotate_fleet([{
+            "reachable": True, "worktrees": [row3], fleet.PROBE_STARTED_KEY: time.monotonic(),
+            "projection": {"quality": "current", "freshness": {"refreshed_age_s": 0, "bound_s": 60}},
+        }], "example", 2.0)
+        assert _fields(row3) == ("idle", _STAMP, 0, "registration")
+        assert len(bridge_paths) == paths_before
+
+        # Missing or incompatible HTTP protocol metadata must fall back before requesting inventory.
+        for proto_mode in ("old_protocol", "future_protocol", "missing_protocol"):
+            mode["kind"] = proto_mode
+            paths_before = len(bridge_paths)
+            row_p = _roster_row("lab-wsl", "wsl", "head")
+            turns.annotate_list([row_p], Namespace(), deadline=time.monotonic() + 2.0)
+            assert _fields(row_p) == ("idle", _STAMP, 0, "registration")
+            assert len(bridge_paths) == paths_before
+    finally:
+        server.shutdown()
+        server.server_close()
