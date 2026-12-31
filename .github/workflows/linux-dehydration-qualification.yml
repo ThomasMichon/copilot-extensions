@@ -1,0 +1,160 @@
+name: Linux dehydration concurrent-resume qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-dehydration-qualification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-dehydration-concurrent-resume:
+    name: Native Linux tmux + Bridge dehydration concurrent resume
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
+          enable-cache: true
+      - name: Verify exact source and native Linux tmux
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq tmux
+          fi
+          tmux -V
+          echo "TMUX_TEST_BIN=$(command -v tmux)" >> "$GITHUB_ENV"
+      - name: Prepare pinned native Copilot CLI on this disposable runner only
+        env:
+          COPILOT_ASSET_URL: https://github.com/github/copilot-cli/releases/download/v1.0.105/copilot-linux-x64.tar.gz
+          COPILOT_ASSET_SHA256: aba1f06f27bc0447656647f76e0a4cf58b4b2a341c75ff04a750982b6aeb6bd2
+        shell: python
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          import tarfile
+          import urllib.request
+
+          root = Path(os.environ["RUNNER_TEMP"]) / (
+              "dehyd-linux-copilot-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+          )
+          root.mkdir(parents=True, exist_ok=True)
+          archive = root / "copilot.tar.gz"
+          with urllib.request.urlopen(os.environ["COPILOT_ASSET_URL"], timeout=60) as source:
+              with archive.open("wb") as target:
+                  shutil.copyfileobj(source, target)
+          if hashlib.sha256(archive.read_bytes()).hexdigest() != os.environ["COPILOT_ASSET_SHA256"]:
+              raise SystemExit("Native client digest mismatch")
+          target = root / "copilot"
+          with tarfile.open(archive) as contents:
+              members = [member for member in contents if member.isfile() and Path(member.name).name == "copilot"]
+              if len(members) != 1:
+                  raise SystemExit("Expected one native client executable")
+              with contents.extractfile(members[0]) as source, target.open("xb") as output:
+                  shutil.copyfileobj(source, output)
+          target.chmod(0o700)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"COPILOT_NATIVE_TEST_EXECUTABLE={target}\n")
+      - name: Prepare installed agent-worktrees runtime and agent-bridge consumer venv
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+
+          repo = Path.cwd()
+          sys.path.insert(0, str(repo / "tools"))
+          from plugin_test_cache import ordinary_cache_root
+          from plugin_test_resources import venv_root
+
+          subprocess.run(
+              [sys.executable, str(repo / "tools" / "run-plugin-tests.py"), "agent-bridge", "--prepare-only"],
+              check=True,
+          )
+          bridge_env = ordinary_cache_root(venv_root(repo) / "agent-bridge")
+          bridge_python = bridge_env / "bin" / "python"
+          if not bridge_python.is_file():
+              raise SystemExit(f"Prepared agent-bridge python missing at {bridge_python}")
+
+          uv = shutil.which("uv")
+          if not uv:
+              raise SystemExit("uv is required to construct the installed agent-worktrees runtime")
+          native_home = Path(os.environ["RUNNER_TEMP"]) / (
+              "dehyd-linux-home-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+          )
+          aw_root = native_home / ".agent-worktrees"
+          aw_root.mkdir(parents=True, exist_ok=True)
+          result_path = native_home / "installed.json"
+          plugin_dir = repo / "plugins" / "agent-worktrees"
+          install_env = dict(os.environ)
+          install_env["HOME"] = str(native_home)
+          install_env["AGENT_HOME"] = str(native_home)
+          install_env["AGENT_WORKTREES_STATUS_MONITOR"] = "0"
+          subprocess.run(
+              [
+                  sys.executable, "-I", "-B", str(plugin_dir / "scripts" / "runtime_install.py"),
+                  "--root", str(aw_root), "--plugin", str(plugin_dir), "--payload", str(plugin_dir),
+                  "--base-python", sys.executable, "--result", str(result_path), "--uv", uv,
+              ],
+              check=True, env=install_env, cwd=repo,
+          )
+          installed = json.loads(result_path.read_text(encoding="utf-8"))
+          runtime_python = Path(installed["runtime_python"])
+          console = runtime_python.with_name("agent-worktrees")
+          if not console.is_file():
+              raise SystemExit(f"Installed agent-worktrees console script missing at {console}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"COPILOT_DRIVER_BRIDGE_PYTHON={bridge_python}\n")
+              output.write(f"AGENT_WORKTREES_NATIVE_ROOT={aw_root}\n")
+              output.write(f"AGENT_WORKTREES_NATIVE_CONSOLE={console}\n")
+      - name: Qualify native Linux tmux + Bridge concurrent resume on dehydrated worktree
+        env:
+          COPILOT_DRIVER_HEADED_MUX_E2E: "1"
+          PYTEST_ADDOPTS: "-s -vv"
+        run: >-
+          python tools/run-plugin-tests.py agent-worktrees
+          --test-file tests/native/test_dehydration_concurrent_resume_posix_native.py
+          --allow-explicit-tiers
+          --timeout 240 --plugin-timeout 300 --test-timeout 240
+          --junit-dir "${{ runner.temp }}/linux-dehydration-resume-${{ github.run_id }}"
+      - name: Qualify Worktree Manager hydration controls on Linux
+        run: >-
+          python tools/run-plugin-tests.py worktree-manager
+          --test-file tests/test_hydration_controls.py
+          --timeout 120 --plugin-timeout 180 --test-timeout 60
+          --junit-dir "${{ runner.temp }}/linux-dehydration-tui-${{ github.run_id }}"
+      - name: Retain Linux dehydration concurrent-resume qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-dehydration-concurrent-resume
+          path: |
+            ${{ runner.temp }}/linux-dehydration-resume-${{ github.run_id }}
+            ${{ runner.temp }}/linux-dehydration-tui-${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 7
