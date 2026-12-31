@@ -402,10 +402,10 @@ class Shutdown:
         self, child: _Child, *, stop_accepting: Callable[[], None],
         terminate: Callable[[], Awaitable[None]],
         drain_complete: Callable[[], None] | None,
-        additional_children: tuple[asyncio.subprocess.Process, ...] = (),
     ) -> None:
         self._child = child
-        self._additional_children = additional_children
+        self._additional_children: tuple[asyncio.subprocess.Process, ...] = ()
+        self._watching = False
         self._stop_accepting = stop_accepting
         self._terminate = terminate
         self._drain_complete = drain_complete
@@ -418,6 +418,12 @@ class Shutdown:
         self._lapsed = False
         self._failure: str | None = None
         self.finished = asyncio.Event()
+
+    def own_additional_children(self, children: tuple[asyncio.subprocess.Process, ...]) -> None:
+        """Bind the registrar's other process objects before starting shutdown or its watcher."""
+        if self._watching or self._task is not None or self._additional_children:
+            raise RuntimeError("The Session Host shutdown owner is already bound")
+        self._additional_children = children
 
     @property
     def deadline(self) -> float | None:
@@ -584,6 +590,7 @@ class Shutdown:
 
     async def watch(self) -> None:
         """Reap exited orphans, and notice a copilot exit its stdout hid."""
+        self._watching = True
         loop = asyncio.get_running_loop()
         next_fallback_scan = 0.0
         while self._task is None:

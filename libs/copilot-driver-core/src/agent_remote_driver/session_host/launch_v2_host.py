@@ -388,13 +388,19 @@ async def _serve(
             startup.close()
     child, launch_id = started.child, request.launch_id
     publication = _Publication(dirfd, launch_id)
-    held_frontend_children = tuple(process for process in started.held if process is not child) if frontend else ()
+    held_frontend_children = (
+        tuple(process for process in started.held if process is not child) if frontend is not None else ()
+    )
     host = started.host = SessionHost(
         child, preference_receipt=receipt, lifetime_policy="acp",
         v2_auth=HostAuth(bytes.fromhex(secret), request.session_id, launch_id),
         drain_complete=publication.release,
-        v2_additional_children=held_frontend_children,
     )
+    if held_frontend_children:
+        shutdown = host.v2_shutdown
+        if shutdown is None:
+            raise HostFailed()
+        shutdown.own_additional_children(held_frontend_children)
     uninstall_stop: Callable[[], None] | None = None
     try:
         port = await host.serve(port=0)
