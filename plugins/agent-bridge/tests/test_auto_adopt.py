@@ -314,6 +314,28 @@ def test_compute_backoff_delay_saturates_without_overflow() -> None:
 def test_launch_bridge_daemon_marks_pre_spawn_prep_errors_retryable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_bridge.service_process_cli import _launch_bridge_daemon
+
+    # Cross-platform pre-spawn preparation failure (makedirs before spawn_daemon).
+    def _fail_makedirs(*_a: Any, **_k: Any) -> None:
+        raise OSError("install root read-only")
+
+    monkeypatch.setattr(os, "makedirs", _fail_makedirs)
+    with pytest.raises(OSError, match="install root read-only") as exc_info:
+        _launch_bridge_daemon(
+            [sys.executable, "-m", "agent_bridge"],
+            display="test",
+            contained_last_resort=False,
+            root_dir=tmp_path,
+        )
+    assert getattr(exc_info.value, "process_created", None) is False
+    assert auto_adopt._spawn_error_is_settled_no_effect(exc_info.value) is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows direct_python preparation branch")
+def test_launch_bridge_daemon_marks_windows_direct_python_error_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_procutil
 
     from agent_bridge.service_process_cli import _launch_bridge_daemon
@@ -330,9 +352,8 @@ def test_launch_bridge_daemon_marks_pre_spawn_prep_errors_retryable(
             contained_last_resort=False,
             root_dir=tmp_path,
         )
-    if os.name == "nt":
-        assert getattr(exc_info.value, "process_created", None) is False
-        assert auto_adopt._spawn_error_is_settled_no_effect(exc_info.value) is True
+    assert getattr(exc_info.value, "process_created", None) is False
+    assert auto_adopt._spawn_error_is_settled_no_effect(exc_info.value) is True
 
 
 def test_source_self_retire_ready_defers_during_active_cutover_breadcrumb(
@@ -606,13 +627,28 @@ def test_evaluate_blocks_on_maintenance_fence_footprint_update_breadcrumb_lock_c
     assert ev.state == "ready"
     fence.unlink()
 
-    # 4. update-in-progress
-    (root / "update-in-progress").write_text("1", encoding="utf-8")
+    # 4. update-in-progress (future epoch blocks, malformed blocks, expired ignored)
+    marker = root / "update-in-progress"
+    marker.write_text(str(int(time.time()) + 1200), encoding="utf-8")
     ev = evaluate_auto_adopt_candidate(
         running_version="1.99.0", install_root=root, config_root=root, platform_name="win32",
     )
     assert (ev.state, ev.reason) == ("deferred", "update_in_progress")
-    (root / "update-in-progress").unlink()
+
+    marker.write_text("not-an-epoch", encoding="utf-8")
+    ev = evaluate_auto_adopt_candidate(
+        running_version="1.99.0", install_root=root, config_root=root, platform_name="win32",
+    )
+    assert (ev.state, ev.reason) == ("deferred", "update_in_progress")
+
+    # Expired marker is ignored without deleting it.
+    marker.write_text("1", encoding="utf-8")
+    ev = evaluate_auto_adopt_candidate(
+        running_version="1.99.0", install_root=root, config_root=root, platform_name="win32",
+    )
+    assert ev.state == "ready"
+    assert marker.exists()
+    marker.unlink()
 
     # 5. Retained cutover.json breadcrumb
     breadcrumb.write_breadcrumb(
@@ -1047,6 +1083,72 @@ def _terminate_verified_windows_pid(pid: int, process_start_time: str) -> None:
                 k32.WaitForSingleObject(handle, 5000)
     finally:
         k32.CloseHandle(handle)
+
+
+def test_terminate_verified_windows_pid_identity_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct safety tests for birth-verified PID termination helper."""
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    class _FakeKernel32:
+        def __init__(self, *, wait_result: int = 0x102) -> None:
+            self.opened: list[int] = []
+            self.terminated: list[int] = []
+            self.closed: list[int] = []
+            self.wait_result = wait_result
+
+        def OpenProcess(self, _access: int, _inherit: bool, pid: int) -> int:
+            self.opened.append(pid)
+            return 777
+
+        def WaitForSingleObject(self, _handle: int, timeout: int) -> int:
+            return self.wait_result if timeout == 0 else _WAIT_OBJECT_0
+
+        def TerminateProcess(self, handle: int, _code: int) -> int:
+            self.terminated.append(handle)
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            self.closed.append(handle)
+            return 1
+
+    # 1. Live matching identity -> terminates and closes handle.
+    k_live = _FakeKernel32(wait_result=0x102)
+    monkeypatch.setattr(sys.modules[__name__], "_win_kernel32", lambda: k_live)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "111")
+    _terminate_verified_windows_pid(4242, "111")
+    assert k_live.opened == [4242]
+    assert k_live.terminated == [777]
+    assert k_live.closed == [777]
+
+    # 2. Initial birth mismatch -> refuses without opening handle or terminating.
+    k_mismatch = _FakeKernel32()
+    monkeypatch.setattr(sys.modules[__name__], "_win_kernel32", lambda: k_mismatch)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "222")
+    _terminate_verified_windows_pid(4242, "111")
+    assert k_mismatch.opened == []
+    assert k_mismatch.terminated == []
+    assert k_mismatch.closed == []
+
+    # 3. Birth change after OpenProcess -> refuses termination, still closes handle.
+    k_raced = _FakeKernel32()
+    births = iter(["111", "999"])
+    monkeypatch.setattr(sys.modules[__name__], "_win_kernel32", lambda: k_raced)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: next(births))
+    _terminate_verified_windows_pid(4242, "111")
+    assert k_raced.opened == [4242]
+    assert k_raced.terminated == []
+    assert k_raced.closed == [777]
+
+    # 4. Already-exited handle -> skips TerminateProcess, still closes handle.
+    k_exited = _FakeKernel32(wait_result=_WAIT_OBJECT_0)
+    monkeypatch.setattr(sys.modules[__name__], "_win_kernel32", lambda: k_exited)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "111")
+    _terminate_verified_windows_pid(4242, "111")
+    assert k_exited.opened == [4242]
+    assert k_exited.terminated == []
+    assert k_exited.closed == [777]
 
 
 def _current_site_packages_paths() -> list[str]:

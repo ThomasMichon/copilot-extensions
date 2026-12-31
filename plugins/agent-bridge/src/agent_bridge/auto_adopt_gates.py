@@ -296,6 +296,26 @@ def _footprint_fence_blocks(directory: Path, *, now: float | None = None) -> boo
     return current_ts < expiry and _pid_alive(owner_pid)
 
 
+def _update_marker_blocks(directory: Path, *, now: float | None = None) -> bool:
+    """Honor the single-epoch-expiry ``update-in-progress`` contract (fail-closed on malformed)."""
+    marker = directory / "update-in-progress"
+    if not os.path.lexists(marker):
+        return False
+    if not _is_ordinary_file(marker):
+        return True
+    try:
+        if marker.stat().st_size > 256:
+            return True
+        raw = marker.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        return True
+    if not _FENCE_DIGITS_RE.fullmatch(raw):
+        return True
+    expiry = int(raw)
+    current_ts = time.time() if now is None else now
+    return current_ts < expiry
+
+
 def _read_strict_current_version(install_root: Path) -> tuple[str | None, str | None]:
     """Return ``(version, error_reason)`` for ``current-version``."""
     marker = install_root / "current-version"
@@ -473,7 +493,7 @@ def _check_host_guards(
             return "blocked", "footprint_migration_fence"
 
     for marker_dir in (install_root, config_root):
-        if os.path.lexists(marker_dir / "update-in-progress"):
+        if _update_marker_blocks(marker_dir):
             return "deferred", "update_in_progress"
 
     if check_breadcrumb and os.path.lexists(breadcrumb.breadcrumb_path(config_root)):
