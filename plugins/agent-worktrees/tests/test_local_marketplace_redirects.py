@@ -626,6 +626,35 @@ def test_paired_operator_directory_requires_untracked_ignored_settings(tmp_path:
         assert settings["enabledPlugins"] == {"keep@other": True}
 
 
+@pytest.mark.parametrize("change", ["removed-exclude", "negation", "tracked"])
+def test_unchanged_paired_projection_rechecks_git_protection(
+    tmp_path: Path, suite: Path, change: str,
+) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(harness)], check=True, timeout=10)
+    _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(knowledge)
+    _drop_in(suite, _directory(tmp_path / "catalog"))
+    assert knowledge_plugins.compose(harness, knowledge)["changed"] is True
+    before = (harness / LOCAL).read_bytes()
+    ignore = ["git", "-C", str(harness), "check-ignore", "--quiet", LOCAL.as_posix()]
+    if change == "tracked":
+        subprocess.run(["git", "-C", str(harness), "add", "-f", "--", LOCAL.as_posix()], check=True, timeout=10)
+        with pytest.raises(knowledge_plugins.KnowledgePluginError, match="must be untracked"):
+            knowledge_plugins.compose(harness, knowledge)
+    elif change == "negation":
+        (harness / ".gitignore").write_text(f"!/{LOCAL.as_posix()}\n", encoding="utf-8")
+        with pytest.raises(knowledge_plugins.KnowledgePluginError, match="must be ignored"):
+            knowledge_plugins.compose(harness, knowledge)
+    else:
+        (harness / ".git" / "info" / "exclude").unlink()
+        assert subprocess.run(ignore, check=False, timeout=10).returncode == 1
+        assert knowledge_plugins.compose(harness, knowledge)["changed"] is False
+        subprocess.run(ignore, check=True, timeout=10)
+    assert (harness / LOCAL).read_bytes() == before
+
+
 def _write_malformed_ledger(suite: Path) -> None:
     path = ledger.ledger_path(suite)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -721,6 +750,51 @@ def test_anchor_pair_admission_blocks_only_required_failures(
         with pytest.raises(local_cache_refresh.RequiredMarketplaceRedirectError, match=expected):
             worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
     assert bool(composed) is (failure != "anchor-sync")
+
+
+@pytest.mark.parametrize(("required", "phase"), [
+    (True, "tracked"), (True, "negation"), (False, "negation"),
+])
+def test_anchor_pair_admission_classifies_harness_failures_after_source_resolution(
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, required: bool, phase: str,
+) -> None:
+    checkout, knowledge = tmp_path / "worktree", tmp_path / "knowledge"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, timeout=10)
+    _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(knowledge, on_missing="fail" if required else "preserve-remote")
+    _drop_in(suite, _directory(tmp_path / "catalog"))
+    _write(checkout / LOCAL, {"enabledPlugins": {"keep@other": True}})
+    before = (checkout / LOCAL).read_bytes()
+    if phase == "tracked":
+        subprocess.run(["git", "-C", str(checkout), "add", "-f", "--", LOCAL.as_posix()], check=True, timeout=10)
+    else:
+        (checkout / ".gitignore").write_text(f"!/{LOCAL.as_posix()}\n", encoding="utf-8")
+    record = tracking.WorktreeRecord(
+        worktree_id="wt", branch="worktree/wt", worktree_path=str(checkout), repo="demo",
+        machine="local", platform="windows", status="active", started_at="2026-01-01T00:00:00Z",
+        last_resumed_at="", resume_count=0, title="", completed_at=None, pair_id="pair",
+        pair_kind="anchor", pair_role="harness", pair_ref="local/records/knowledge",
+    )
+    cfg = config.Config(
+        machine="local", platform="windows", srcroot=str(tmp_path), repo_name="demo", knowledge_repo="records",
+    )
+    monkeypatch.setattr(state_root, "resolve_state_root", lambda *_a, **_kw: state_root.StateRoot(
+        path=str(knowledge), source="knowledge_repo", repo="records", stateless=True,
+        requires_external=True, bound=True, error=None,
+    ))
+    monkeypatch.setattr(worktree_trust, "ensure_record_trusted", lambda *_a: True)
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_kw: None)
+    monkeypatch.setattr(knowledge_overlay_refresh, "is_local_admitted_record", lambda *_a: True)
+
+    if required:
+        expected = "Refusing to modify tracked" if phase == "tracked" else "must be ignored"
+        with pytest.raises(local_cache_refresh.RequiredMarketplaceRedirectError, match=expected):
+            worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
+    else:
+        worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
+    assert (knowledge / LOCAL).is_file()
+    assert (checkout / LOCAL).read_bytes() == before
 
 
 @pytest.mark.parametrize(("deferred", "fault"), [

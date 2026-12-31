@@ -383,13 +383,15 @@ def test_missing_required_marketplace_cannot_return_a_launch(
 
 
 @pytest.mark.parametrize(("deferred", "phase"), [
-    (False, "anchor"), (True, "anchor"), (True, "composition"),
+    (False, "anchor"), (True, "anchor"), (True, "composition"), (True, "tracked-projection"),
 ])
 def test_new_anchor_pair_cannot_launch_when_a_required_redirect_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
     deferred: bool, phase: str,
 ) -> None:
-    from agent_worktrees import knowledge_plugins, local_marketplace_redirects, promoted_footprint_overlay
+    import subprocess
+
+    from agent_worktrees import knowledge_plugins, local_cache_refresh, local_marketplace_redirects, promoted_footprint_overlay
     from agent_worktrees import repos, resolve_cli, tracking
     from test_resolve_seed_delivery import _args
 
@@ -412,7 +414,7 @@ def test_new_anchor_pair_cannot_launch_when_a_required_redirect_fails(
         "id": "suite-local",
         "match": {"source": "github", "repo": "example-org/example-suite"},
         "target": {"local_source_id": "suite-local"},
-        "on_missing": "fail" if phase == "anchor" else "preserve-remote",
+        "on_missing": "preserve-remote" if phase == "composition" else "fail",
     }]}), encoding="utf-8")
     monkeypatch.setattr(state_root, "resolve_state_root", lambda *_a, **_kw: state_root.StateRoot(
         path=str(anchor), source="knowledge_repo", repo="records", stateless=True,
@@ -428,6 +430,30 @@ def test_new_anchor_pair_cannot_launch_when_a_required_redirect_fails(
             ])
 
         monkeypatch.setattr(knowledge_plugins, "compose_from_pair", fail_composition)
+    if phase == "tracked-projection":
+        catalog = tmp_path / "catalog" / ".claude-plugin" / "marketplace.json"
+        catalog.parent.mkdir(parents=True)
+        catalog.write_text(json.dumps({"name": "suite", "plugins": []}), encoding="utf-8")
+        drop_in = tmp_path / "suite" / local_marketplace_redirects.REGISTRY_DIR / "suite-local.json"
+        drop_in.parent.mkdir(parents=True)
+        drop_in.write_text(json.dumps({
+            "schemaVersion": 1, "id": "suite-local", "path": str(catalog.parent.parent),
+            "owner": {"installer": "example", "suiteId": "example-suite"},
+            "updatedAt": "2026-01-01T00:00:00Z",
+        }), encoding="utf-8")
+
+        def create_tracked_checkout(_anchor: str, path: str, *_a: Any, **_kw: Any) -> None:
+            checkout = Path(path)
+            checkout.mkdir(parents=True)
+            subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, timeout=10)
+            relative = ".github/copilot/settings.local.json"
+            local = checkout / relative
+            local.parent.mkdir(parents=True)
+            local.write_text('{"enabledPlugins":{"keep@other":true}}', encoding="utf-8")
+            subprocess.run(["git", "-C", str(checkout), "add", "-f", "--", relative], check=True, timeout=10)
+
+        monkeypatch.setattr(git_ops, "create_worktree", create_tracked_checkout)
+        monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_kw: None)
 
     assert resolve_cli.cmd_resolve(resolver_args(
         new_worktree=True, worktree_id=None, seed="New task", defer_projections=deferred,
@@ -435,7 +461,13 @@ def test_new_anchor_pair_cannot_launch_when_a_required_redirect_fails(
     payload = json.loads(capfd.readouterr().out)
     assert payload["created"] is True
     assert payload["recovery"]["repeat_new"] is False
-    expected = "is not registered" if phase == "anchor" else "required anchor composition failed"
+    expected = {
+        "anchor": "is not registered",
+        "composition": "required anchor composition failed",
+        "tracked-projection": "must be untracked",
+    }[phase]
     assert expected in payload["error"]
     assert "launch" not in payload
     assert len(tracking.list_records(records)) == 1
+    if phase == "tracked-projection":
+        assert (anchor / ".github" / "copilot" / "settings.local.json").is_file()
