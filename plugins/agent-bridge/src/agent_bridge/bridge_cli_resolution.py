@@ -76,6 +76,8 @@ def reject_explicit_project_fallback_replay(
     core: Any,
     routing: Any,
     select_identity: Any,
+    *,
+    release_token: str | None = None,
 ) -> None:
     """Block explicit --project retries from replaying an inferred-project projectless pin."""
     import json
@@ -91,6 +93,8 @@ def reject_explicit_project_fallback_replay(
         and prior_identity.get("projectless_managed_fallback") is True
     ):
         return
+    if release_token is not None:
+        ledger.release_uncommitted(scope, clean_key, release_token)
     try:
         select_identity(args, core, routing)
     except SendRefused as refused:

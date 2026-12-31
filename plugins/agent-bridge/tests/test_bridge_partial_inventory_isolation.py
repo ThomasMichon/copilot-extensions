@@ -654,6 +654,58 @@ async def test_inferred_cwd_project_resolves_projectless_local_managed_id_across
         assert keyed_unknown.value.code == 69
         assert json.loads(capsys.readouterr().out)["reason"] == "bridge_inventory_incomplete"
 
+        # Synchronized race: explicit --project retry passes pre-acquire check while a
+        # concurrent inferred-project send holds the reservation, then completes with a
+        # projectless_managed_fallback pin before acquire_or_wait returns; explicit retry
+        # must still refuse and never replay the projectless receipt.
+        from agent_bridge._bridge_key_ledger import BridgeKeyLedger
+
+        orig_acquire = BridgeKeyLedger.acquire_or_wait
+        race_injected = False
+
+        def acquire_simulating_concurrent_inferred_commit(
+            self: BridgeKeyLedger,
+            scope: str,
+            key: str,
+            request_fingerprint: str,
+            *,
+            reconcile_fn: Any = None,
+        ) -> tuple[str | None, dict[str, Any] | None]:
+            nonlocal race_injected
+            if key == "k-race" and not race_injected:
+                race_injected = True
+                tok, _ = orig_acquire(self, scope, key, request_fingerprint)
+                assert tok is not None
+                self.record_admission_identity(
+                    scope,
+                    key,
+                    tok,
+                    {
+                        "kind": "bridge",
+                        "bridge_row": {
+                            "session_id": UUID_LOCAL,
+                            "managed_session_id": "mgd-a1b2c3d4",
+                            "project": None,
+                        },
+                        "projectless_managed_fallback": True,
+                    },
+                )
+                self.complete(scope, key, tok, {"outcome": "queued", "session_id": "mgd-a1b2c3d4"})
+                return None, {"outcome": "queued", "session_id": "mgd-a1b2c3d4"}
+            return orig_acquire(self, scope, key, request_fingerprint, reconcile_fn=reconcile_fn)
+
+        monkeypatch.setattr(
+            BridgeKeyLedger, "acquire_or_wait", acquire_simulating_concurrent_inferred_commit,
+        )
+        with pytest.raises(SystemExit) as race_refused:
+            cli.main([
+                "--project", "harness-repo", "--json", "send",
+                "mgd-a1b2c3d4", "race prompt", "--key", "k-race",
+            ])
+        assert race_refused.value.code == 69
+        assert race_injected is True
+        assert json.loads(capsys.readouterr().out)["reason"] == "bridge_inventory_incomplete"
+
 
 def test_projectless_managed_fallback_refuses_collisions_and_non_managed_handles(
     monkeypatch: pytest.MonkeyPatch,
@@ -814,3 +866,91 @@ async def test_explicit_healthy_host_send_and_read_ignore_degraded_optional_name
     selected = bridge_inventory.select_bridge(report, "peer-wt")
     assert selected["bridge"]["session_id"] == UUID_REMOTE
     assert selected["bridge"]["route"]["host"] == "healthy-peer"
+
+
+@pytest.mark.asyncio
+async def test_uuid_resolution_refreshes_local_owner_after_15s_remote_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as time_mod
+
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    monkeypatch.setattr(time_mod, "monotonic", fake_monotonic)
+
+    local_env = SimpleNamespace(name="linux", alias="host-a")
+    remote_env = SimpleNamespace(name="linux", alias="host-b")
+    resolver = SimpleNamespace(
+        _local_machine=SimpleNamespace(key="host-a", ssh_environments=(local_env,)),
+        _local_platform="linux",
+        machines={
+            "host-a": SimpleNamespace(key="host-a", ssh_environments=(local_env,), ssh_ready=True),
+            "host-b": SimpleNamespace(key="host-b", ssh_environments=(remote_env,), ssh_ready=True),
+        },
+        topology_errors=(),
+        namespace_resolvers={},
+    )
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(resolver=resolver)))
+
+    async def delayed_timeout(_req: Any, hosts: list[str], **_kw: Any) -> dict[str, dict[str, Any]]:
+        assert hosts == ["host-b"]
+        # Advance clock by 16s so the initial 15s extension observation expires during wait.
+        clock[0] += 16.0
+        return {
+            "host-b": {
+                "availability": "unavailable",
+                "reason": "remote_operation_timeout",
+                "complete": False,
+            }
+        }
+
+    monkeypatch.setattr(bridge_fleet_inventory, "_observe_hosts", delayed_timeout)
+
+    def _ext_snap() -> dict[str, Any]:
+        return {
+            "availability": "available",
+            "state": "within_budget",
+            "health": "healthy",
+            "age_seconds": 1.0,
+            "budget_s": 15.0,
+        }
+
+    local_calls = 0
+    still_live = True
+
+    async def local_inv(_req: Any, **_kw: Any) -> dict[str, Any]:
+        nonlocal local_calls
+        local_calls += 1
+        row_live = True if (local_calls == 1 or still_live) else False
+        return {
+            "version": 1,
+            "identity_version": 3,
+            "host": "host-a",
+            "complete": True,
+            "complete_strict": True,
+            "source_freshness_version": 1,
+            "freshness_sample_offset_s": 0.0,
+            "sources": {**_local_sources(), "extension": _ext_snap()},
+            "bridges": [_bridge_row(UUID_LOCAL, registered_id=UUID_LOCAL, live=row_live)],
+        }
+
+    monkeypatch.setattr(bridge_inventory, "inventory", local_inv)
+
+    # 1. Owner is still running after the 16s remote timeout -> fresh local re-read resolves cleanly.
+    resolved = await resolve_uuid_inventory(req, UUID_LOCAL)
+    assert local_calls == 2
+    assert resolved["local"] is True
+    assert resolved["bridge"]["session_id"] == UUID_LOCAL
+    assert resolved["complete"] is False
+    assert resolved["complete_strict"] is False
+
+    # 2. If the owner died during the 16s remote timeout, fresh re-read fails closed with 503.
+    local_calls = 0
+    still_live = False
+    with pytest.raises(BridgeSelectionError) as died:
+        await resolve_uuid_inventory(req, UUID_LOCAL)
+    assert local_calls == 2
+    assert (died.value.status, died.value.reason) == (503, "bridge_inventory_incomplete")

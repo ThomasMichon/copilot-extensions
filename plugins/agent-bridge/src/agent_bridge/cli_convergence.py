@@ -736,6 +736,16 @@ def run_converged_send(
     except (ValueError, RuntimeError) as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         sys.exit(2)
+    reject_explicit_project_fallback_replay(
+        ledger,
+        scope,
+        clean_key,
+        args,
+        core,
+        routing,
+        _select_send_admission_identity,
+        release_token=token if replay is None else None,
+    )
     if replay is not None:
         if getattr(args, "json", False):
             print(json.dumps(replay, indent=2, sort_keys=True))

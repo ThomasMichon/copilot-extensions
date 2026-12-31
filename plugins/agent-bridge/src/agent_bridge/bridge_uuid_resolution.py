@@ -415,6 +415,34 @@ async def resolve_uuid_inventory(
             host_ok = bool(fresh and strict_fresh is not False)
         remote_strict = remote_strict and host_ok
 
+    if (
+        remote_routes
+        and not (local_strict and remote_strict)
+        and not remote_missing_retained
+        and local_report.get("source_freshness_version") == 1
+        and any(
+            isinstance(row, dict) and row_matches_uuid(row, session_uuid)
+            for row in local_report.get("bridges", [])
+        )
+        and not any(
+            isinstance(row, dict)
+            and row_matches_uuid(row, session_uuid)
+            and _active_local_owner_confirmed(row, session_uuid, local_report.get("sources"))
+            for row in local_report.get("bridges", [])
+        )
+    ):
+        refreshed_started = time.monotonic()
+        fresh_local_report = await inventory(
+            request, local_only=True, include_retained_managed=True,
+        )
+        if fresh_local_report.get("source_freshness_version") == 1:
+            local_key = str(fresh_local_report.get("host") or "__local__")
+            round_.started[local_key] = refreshed_started
+            round_.observe_answer(local_key)
+            round_.refresh_host(local_key, fresh_local_report)
+        local_report = fresh_local_report
+        observations[0] = (local_report.get("host"), True, local_report)
+
     sources: dict[str, Any] = {
         "local": local_report.get("sources", {}),
         "hosts": sources_hosts,
