@@ -360,8 +360,9 @@ async def test_cancelled_venue_close_still_settles_forward_and_private_copy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails_late", [False, True])
 async def test_venue_close_retries_forward_failure_after_its_deadline(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fails_late: bool,
 ) -> None:
     profile = GeneratedHostProfile(_ALIAS, "a" * 64, _ORIGINAL)
     owner = build_venue_transport("fixture-session", {
@@ -389,7 +390,8 @@ async def test_venue_close_retries_forward_failure_after_its_deadline(
         if calls == 1:
             entered.set()
             await release.wait()
-            raise OSError("fixture close failed after deadline")
+            if fails_late:
+                raise OSError("fixture close failed after deadline")
 
     forward = SimpleNamespace(establish=AsyncMock(return_value=40500), cancel=cancel)
     monkeypatch.setattr(remote, "ensure_route", AsyncMock())
@@ -398,22 +400,26 @@ async def test_venue_close_retries_forward_failure_after_its_deadline(
     await owner.open_tunnel(reg)
     close_remote = remote.aclose
 
-    async def bounded_close() -> None:
-        await close_remote(timeout=.01 if calls < 1 else 1)
+    async def bounded_close() -> bool:
+        return await close_remote(timeout=.01 if calls < 1 else 1)
 
     monkeypatch.setattr(remote, "aclose", bounded_close)
     try:
-        await owner.aclose()
+        with pytest.raises(TransportUnavailableError, match="generated-forward-cleanup-pending"):
+            await owner.aclose()
         await asyncio.wait_for(entered.wait(), 1)
         assert copy.is_file() and owner._close_task is not None and owner._close_task.done()
         retirement = remote._cleanup._retirement
         assert retirement is not None and not retirement.done()
         release.set()
-        with pytest.raises(OSError, match="fixture close failed"):
+        if fails_late:
+            with pytest.raises(OSError, match="fixture close failed"):
+                await asyncio.wait_for(asyncio.shield(retirement), 1)
+            assert copy.is_file()
+        else:
             await asyncio.wait_for(asyncio.shield(retirement), 1)
-        assert copy.is_file()
         await owner.aclose()
-        assert calls == 2 and not copy.parent.exists()
+        assert calls == (2 if fails_late else 1) and not copy.parent.exists()
     finally:
         release.set()
         await close_remote()

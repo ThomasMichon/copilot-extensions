@@ -44,7 +44,8 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
             async with lock:
                 pass
         await close()
-        await transport.aclose()
+        if await transport.aclose() is False:
+            raise TransportUnavailableError("generated-forward-cleanup-pending")
 
     from agent_bridge.session_host.deferred_cleanup import retain_cleanup
 

@@ -578,16 +578,16 @@ class MeshSshTransport:
         self._forwards.add(close)
         return lambda: self._forwards.discard(close)
 
-    async def aclose(self, timeout: float = CLOSE_TIMEOUT) -> None:
+    async def aclose(self, timeout: float = CLOSE_TIMEOUT) -> bool:
         """Finish cleanup that operations abandoned at their deadline.
 
-        Bounded by ``timeout``; cleanup still running afterwards stays
-        referenced until it settles. The transport's ControlMaster is left to
-        ssh-manager, as before.
+        Return whether cleanup settled within ``timeout``. Unfinished cleanup
+        stays referenced until it settles. The transport's ControlMaster is
+        left to ssh-manager, as before.
         """
         if self._generated is None:
             await self._cleanup.aclose(timeout)
-            return
+            return self._cleanup.pending == 0
         generated = self._generated
 
         async def settle() -> None:
@@ -595,7 +595,7 @@ class MeshSshTransport:
                 await close()
             await asyncio.to_thread(generated.close)
 
-        await self._cleanup.retire(settle, timeout)
+        return await self._cleanup.retire(settle, timeout)
 
     async def _bounded(
         self, what: str, timeout: float, body: Callable[[float], Awaitable[_T]],
