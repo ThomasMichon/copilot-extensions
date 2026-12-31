@@ -62,7 +62,7 @@ from .coordinator_status import _slot_descriptor, register_status_routes
 from .coordinator_tasks import register_task_routes
 from .coordinator_worktree_status import register_worktree_status_routes
 from .coordinator_worktree_steering import register_worktree_steering_routes
-from .coordinator_writer_stores import CoordinatorWriterStores, coordinator_side_stores
+from .coordinator_writer_stores import CoordinatorStoreAccess, coordinator_side_stores
 from .events import EventBus
 from .lease import FencingGuard
 from .loop_governance import LoopGovernance
@@ -164,7 +164,7 @@ def create_app(
     periodic_relevance_interval: float = 0.0,
     consumer_telemetry: Any = LEGACY,
     local_control_ipc: bool = False,
-    native_writers: CoordinatorWriterStores | None = None,
+    native_writers: CoordinatorStoreAccess | None = None,
 ) -> FastAPI:
     """Build the coordinator app over an existing :class:`TaskQueue`.
 

@@ -18,6 +18,7 @@ from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_ui
 from zdd.private_protocol import Deadline, PeerIdentity
 
 from .coordinator_writer_stores import CoordinatorWriterStores
+from .native_writer_witness import NativeWriterWitness
 from .queue_writer_epoch import QueueWriterEpoch, WriterEpochTransferUnconfirmed
 
 
@@ -118,6 +119,10 @@ class BoundCoordinatorTransfer:
                 verify_peer()
                 deadline.remaining()
                 self._publication_started = True
+                NativeWriterWitness(
+                    self.started_at, old, active, self.owner, self.request.predecessor_generation,
+                    self.request.successor_generation, self.identities,
+                ).publish(root)
 
             self.writers.transfer_to(
                 self.identities, generation=self.request.successor_generation,

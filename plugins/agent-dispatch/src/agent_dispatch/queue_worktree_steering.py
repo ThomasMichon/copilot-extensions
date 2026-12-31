@@ -21,7 +21,7 @@ from typing import Any
 
 from .identity import canonicalize_remote
 from .queue_records import TaskError
-from .queue_writer_epoch import QueueWriterEpoch
+from .queue_writer_epoch import QueueWriterAccess
 from .side_store_connection import open_side_store
 from .steering import SteeringError, build_card, validate_steer_fields
 from .steering_fields import field_list_problem
@@ -327,7 +327,7 @@ def _validate_card(card: dict[str, Any], ts: float) -> dict[str, Any]:
 class WorktreeSteerStore:
     """WAL-backed SQLite store for worktree-level at-most-one steering cards."""
 
-    def __init__(self, db_path: str | Path, *, writer_epoch: QueueWriterEpoch | None = None) -> None:
+    def __init__(self, db_path: str | Path, *, writer_epoch: QueueWriterAccess | None = None) -> None:
         self.db_path = Path(db_path)
         self._writer_epoch = writer_epoch
         self._migrate()

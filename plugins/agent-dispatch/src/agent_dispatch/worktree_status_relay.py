@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping, SupportsFloat, SupportsIndex, cast
 
 from .queue_common import worker_id_for
-from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+from .queue_writer_epoch import QueueWriterAccess, WriterEpochRefused
 from .side_store_connection import open_side_store
 
 log = logging.getLogger("agent-dispatch.worktree-status-relay")
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS worktree_status_relay (
 class WorktreeStatusRelayStore:
     """Small WAL-backed relay keyed by canonical ``(repo, worktree_id)``."""
 
-    def __init__(self, db_path: str | Path, *, writer_epoch: QueueWriterEpoch | None = None) -> None:
+    def __init__(self, db_path: str | Path, *, writer_epoch: QueueWriterAccess | None = None) -> None:
         self.db_path = Path(db_path)
         self._writer_epoch = writer_epoch
         self._migrate()
