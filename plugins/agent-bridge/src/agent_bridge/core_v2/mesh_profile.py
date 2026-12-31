@@ -64,6 +64,24 @@ def owns_generated_forward(owner: DriverRemoteVenueTransport, tunnel: TunnelHand
     return entry is not None and entry[0] is owner._transport and entry[1] is tunnel and entry[2] is reg
 
 
+async def close_readback_forward(owner: DriverRemoteVenueTransport, sid: str, tunnel: TunnelHandle) -> bool:
+    owner._retained_readback_tunnels[id(tunnel)] = tunnel
+    return await owner._close_or_retain(sid, tunnel)
+
+
+async def retry_readback_forwards(owner: DriverRemoteVenueTransport, sid: str) -> bool:
+    bucket = owner._unclosed_tunnels.get(sid, [])
+    for tunnel in tuple(bucket):
+        if owner._retained_readback_tunnels.get(id(tunnel)) is not tunnel:
+            continue
+        if not await close_readback_forward(owner, sid, tunnel):
+            return False
+        bucket[:] = [held for held in bucket if held is not tunnel]
+    if not bucket:
+        owner._unclosed_tunnels.pop(sid, None)
+    return not bucket
+
+
 @dataclass(frozen=True)
 class ForwardReadback:
     incumbent: TunnelHandle = field(repr=False)
@@ -92,6 +110,7 @@ async def establish_owned_forward(
 
         def closed() -> None:
             owner._admitted_generated_forwards.pop(id(tunnel), None)
+            owner._retained_readback_tunnels.pop(id(tunnel), None)
             release()
 
         return closed
@@ -113,6 +132,8 @@ async def establish_owned_forward(
                 await tunnel.establish()
             except BaseException:
                 if private.cleanup_pending:
+                    if readback is not None:
+                        owner._retained_readback_tunnels[id(tunnel)] = tunnel
                     owner._retain_tunnel(reg.session_id, tunnel)
                 elif tunnel.on_close is not None:
                     tunnel.on_close()
@@ -151,12 +172,15 @@ async def establish_owned_forward(
             owner._admitted_generated_forwards[id(tunnel)] = (transport, tunnel, reg)
         except BaseException:
             if not aliases_incumbent:
-                await owner._close_or_retain(reg.session_id, tunnel)
+                if readback is None:
+                    await owner._close_or_retain(reg.session_id, tunnel)
+                else:
+                    await close_readback_forward(owner, reg.session_id, tunnel)
             raise
     return tunnel
 
 
-def _read_owner_export(alias: str) -> dict[str, Any]:
+def _read_owner_export(alias: str, *, timeout: float = 8.0) -> dict[str, Any]:
     from ssh_manager.generated_profile import GeneratedHostProfile
 
     executable = shutil.which("agent-ssh")
@@ -166,7 +190,7 @@ def _read_owner_export(alias: str) -> dict[str, Any]:
         result = subprocess.run(
             [executable, "export-generated-profile", alias, "--json"],
             env={**os.environ, "AGENT_SSH_NO_SELFPROVISION": "1"},
-            capture_output=True, check=True, timeout=8.0,
+            capture_output=True, check=True, timeout=min(timeout, 8.0),
         )
         profile = GeneratedHostProfile.from_payload(json.loads(result.stdout), alias)
     except (OSError, ValueError, subprocess.SubprocessError):

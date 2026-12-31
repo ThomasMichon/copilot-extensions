@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ssh_manager.generated_profile import GeneratedHostProfile
-from zdd.private_protocol import Deadline
+from zdd.private_protocol import Deadline, PrivateIPCError, Refusal
 
 from ..acp_client import AcpClient
 from ..acp_current_requests import PendingOccurrence
@@ -18,7 +18,10 @@ from ..session_host.ssh_destination import SshDestinationError, SshTransportErro
 from ..session_host.ssh_transport import MeshSshTransport
 from .acp_driver import AcpSessionDriver
 from .driver_transport import DriverRemoteVenueTransport
-from .mesh_profile import ForwardReadback, _read_owner_export, establish_owned_forward, owns_generated_forward
+from .mesh_profile import (
+    ForwardReadback, _read_owner_export, close_readback_forward, establish_owned_forward, owns_generated_forward,
+    retry_readback_forwards,
+)
 from .reconciler import ConnectedHost
 from .transports import HostRegistration, TransportUnavailableError, TunnelHandle
 
@@ -102,9 +105,16 @@ def _require_same(driver: AcpSessionDriver, original: _Incumbent) -> None:
 
 async def _export_resolution(mesh: MeshSshTransport, deadline: Deadline) -> GeneratedHostProfile:
     try:
-        payload = await asyncio.wait_for(
-            asyncio.to_thread(_read_owner_export, mesh.host_alias), deadline.remaining(),
+        timeout = deadline.remaining()
+        payload, interrupted = await run_held(
+            lambda: asyncio.to_thread(_read_owner_export, mesh.host_alias, timeout=timeout),
+            "hosted-readback-export",
         )
+        if interrupted:
+            raise asyncio.CancelledError
+        deadline.remaining()
+        if payload is None:
+            raise TransportUnavailableError("hosted-forward-resolution-changed")
         return GeneratedHostProfile.from_payload(payload, mesh.host_alias)
     except (TransportUnavailableError, ValueError):
         raise TransportUnavailableError("hosted-forward-resolution-changed") from None
@@ -135,7 +145,8 @@ async def readback_hosted_connection(
         lock = transport._borrow_cleanup_lock(registration.session_id)
         try:
             async with lock:
-                if transport._closing or transport._unclosed_tunnels.get(registration.session_id):
+                deadline.remaining()
+                if transport._closing or not await retry_readback_forwards(transport, registration.session_id):
                     raise TransportUnavailableError("hosted-forward-unqualified")
                 profile = await _export_resolution(mesh, deadline)
                 try:
@@ -149,7 +160,7 @@ async def readback_hosted_connection(
                     raise TransportUnavailableError("hosted-forward-unqualified")
                 candidate = await establish_owned_forward(transport, registration, readback=probe)
                 closed, interrupted = await run_held(
-                    lambda: transport._close_or_retain(registration.session_id, candidate), "hosted-readback",
+                    lambda: close_readback_forward(transport, registration.session_id, candidate), "hosted-readback",
                 )
                 if interrupted:
                     raise asyncio.CancelledError
@@ -167,8 +178,13 @@ async def readback_hosted_connection(
         finally:
             transport._release_cleanup_lock(registration.session_id)
 
-    timeout = deadline.remaining()
     try:
+        timeout = deadline.remaining()
         return await transport._readback_cleanup.within(attempt(), timeout)
     except (TimeoutError, asyncio.TimeoutError):
         raise TransportUnavailableError("hosted-forward-deadline") from None
+    except PrivateIPCError as error:
+        if error.reason not in (Refusal.DEADLINE, Refusal.CANCELLED):
+            raise
+        message = "hosted-forward-cancelled" if error.reason is Refusal.CANCELLED else "hosted-forward-deadline"
+        raise TransportUnavailableError(message) from None

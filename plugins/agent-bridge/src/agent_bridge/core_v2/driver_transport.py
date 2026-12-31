@@ -423,6 +423,7 @@ class DriverRemoteVenueTransport:
         self._secrets: dict[tuple[str, str], str] = {}
         self._admitted_generated_forwards: dict[int, tuple[object, TunnelHandle, HostRegistration]] = {}
         self._readback_cleanup = DeferredCleanup()
+        self._retained_readback_tunnels: dict[int, TunnelHandle] = {}
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None

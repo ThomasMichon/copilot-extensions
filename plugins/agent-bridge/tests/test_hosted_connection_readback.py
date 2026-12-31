@@ -6,12 +6,14 @@ import asyncio
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 from agent_remote_driver.session_host.host import SessionHost
 from agent_remote_driver.session_host.host_custody import boot_id, process_start_ticks
 from ssh_manager.generated_profile import GeneratedHostProfile
+from ssh_manager import private_forward
 from zdd.private_protocol import Deadline
 
 from agent_bridge.acp_client import AcpClient
@@ -19,10 +21,11 @@ from agent_bridge.core_v2 import hosted_connection_readback as readback, mesh_pr
 from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, ForwardTunnel
 from agent_bridge.core_v2.reconciler import ConnectedHost
-from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
+from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TransportUnavailableError, tunnel_dial
 from agent_bridge.session_host import far_side_client
 from agent_bridge.session_host.ssh_transport import MeshSshTransport
 from test_session_host_v2_auth import _auth, _expected
+from test_private_ssh_forward import _ALIAS, _Runner, runner as runner
 
 pytestmark = [
     pytest.mark.portfolio_tier("T2"),
@@ -65,10 +68,11 @@ _PROFILE = (
 @pytest.mark.parametrize("case", [
     "same", "unknown", "changed-profile", "late-profile", "missing-profile", "foreign-owner",
     "same-endpoint", "changed-host", "changed-cursor", "lost-owner",
-    "changed-waiter", "slow-establishment", "slow-cleanup",
+    "changed-waiter", "slow-establishment", "slow-cleanup", "slow-export", "cleanup-retry",
+    "cancelled-budget", "expired-budget", "unix-same", "unix-refusal",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: _Runner, case: str,
 ) -> None:
     profile = GeneratedHostProfile("mesh-fixture", "a" * 64, _PROFILE)
     mesh = MeshSshTransport("mesh-fixture", generated=profile)
@@ -89,7 +93,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             pass
 
     venue = DriverRemoteVenueTransport(
-        mesh, venue_id="fixture", child_argv=(sys.executable,), forward_factory=lambda *_: Forward(),
+        mesh, venue_id="fixture", child_argv=(sys.executable,),
+        forward_factory=None if case.startswith("unix-") else lambda *_: Forward(),
     )
     venue.register_secret(auth.sid, auth.launch_id, auth.key.hex())
     mesh._identity = ("/fixture", "a" * 32)
@@ -115,14 +120,53 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     cleanup_started = asyncio.Event()
     finish_cleanup = asyncio.Event()
     cleanup_done = asyncio.Event()
+    export_release = threading.Event()
+    export_started = threading.Event()
+    budget_cancel = threading.Event()
+    fail_close = case == "cleanup-retry"
     generation = server._inspection_generation
+
+    async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer_reader, peer_writer = await asyncio.open_connection("127.0.0.1", port)
+
+        async def pump(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
+            while data := await source.read(65536):
+                target.write(data)
+                await target.drain()
+
+        tasks = [asyncio.create_task(pump(reader, peer_writer)), asyncio.create_task(pump(peer_reader, writer))]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            writer.close()
+            peer_writer.close()
+            await asyncio.gather(writer.wait_closed(), peer_writer.wait_closed(), return_exceptions=True)
+            relay_done.set()
+
+    async def unix_spawn(*args: str, **kwargs: object) -> object:
+        nonlocal opened
+        assert args[-1] == "mesh-fixture"
+        if runner.processes:
+            opened += 1
+            if case == "unix-refusal":
+                server._ack_cursor += 1
+        runner.handler = proxy
+        return await runner.spawn(*args[:-1], _ALIAS, **kwargs)
+
+    if case.startswith("unix-"):
+        monkeypatch.setattr(private_forward, "create_ssh_subprocess", unix_spawn)
+
     try:
-        attachment = await far_side_client.open_attach("127.0.0.1", port, auth, _expected(port), last_acked=0)
         registration = HostRegistration(
             auth.sid, auth.launch_id, port, os.getpid(),
             int(process_start_ticks(os.getpid())), boot_id(),
         )
         incumbent = await mesh_profile.establish_owned_forward(venue, registration)
+        host, local_port = tunnel_dial(incumbent)
+        attachment = await far_side_client.open_attach(host, local_port, auth, _expected(port), last_acked=0)
         connected = ConnectedHost(registration, incumbent, attachment)
         driver = AcpSessionDriver(
             connected, AcpDriverConfig(str(tmp_path), acp_session_id="synthetic-session", auto_approve=False),
@@ -147,28 +191,12 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         waiter = client._pending_permission_future
         assert client.current_requests.snapshot(client).availability == "unknown"
 
-        async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            peer_reader, peer_writer = await asyncio.open_connection("127.0.0.1", port)
-
-            async def pump(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
-                while data := await source.read(65536):
-                    target.write(data)
-                    await target.drain()
-
-            tasks = [asyncio.create_task(pump(reader, peer_writer)), asyncio.create_task(pump(peer_reader, writer))]
-            try:
-                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                writer.close()
-                peer_writer.close()
-                await asyncio.gather(writer.wait_closed(), peer_writer.wait_closed(), return_exceptions=True)
-                relay_done.set()
-
-        def export(alias: str) -> dict[str, object]:
+        def export(alias: str, *, timeout: float) -> dict[str, object]:
             assert alias == selected_mesh.host_alias
+            if case == "slow-export":
+                assert 0 < timeout <= .4
+                export_started.set()
+                assert export_release.wait(3)
             if case == "missing-profile":
                 raise TransportUnavailableError("missing fixture profile")
             return (GeneratedHostProfile("mesh-fixture", "b" * 64, _PROFILE)
@@ -208,7 +236,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 return int(relay.sockets[0].getsockname()[1])
 
             async def cancel(self) -> None:
-                nonlocal closed
+                nonlocal closed, fail_close
+                if fail_close:
+                    fail_close = False
+                    raise OSError("fixture: candidate close refused")
                 if case == "slow-cleanup":
                     cleanup_started.set()
                     await finish_cleanup.wait()
@@ -227,10 +258,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             return original_inspection()
 
         monkeypatch.setattr(server, "_inspection_snapshot", inspection)
-        monkeypatch.setattr(selected_venue, "_forward_factory", lambda *_: Candidate())
+        if not case.startswith("unix-"):
+            monkeypatch.setattr(selected_venue, "_forward_factory", lambda *_: Candidate())
         monkeypatch.setattr(readback, "_read_owner_export", export)
         monkeypatch.setattr(selected_mesh, "run", verify)
-        if case == "same":
+        if case in ("same", "unix-same"):
             result = await readback.readback_hosted_connection(venue, driver, Deadline(3))
             found = client.current_requests.hosted_waiter(client)
             assert found is not None and result.occurrence == found[1] and found[0] is waiter
@@ -239,8 +271,15 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         else:
             with pytest.raises(TransportUnavailableError, match="hosted-"):
                 budget = .4 if case.startswith("slow-") else 3.0
-                await asyncio.wait_for(readback.readback_hosted_connection(selected_venue, driver, Deadline(budget)), 1.5)
-        if case.startswith("slow-"):
+                if case == "cancelled-budget":
+                    budget_cancel.set()
+                if case == "expired-budget":
+                    budget = .00001
+                deadline = Deadline(budget, cancelled=budget_cancel)
+                if case == "expired-budget":
+                    await asyncio.sleep(.01)
+                await asyncio.wait_for(readback.readback_hosted_connection(selected_venue, driver, deadline), 1.5)
+        if case in ("slow-establishment", "slow-cleanup"):
             await asyncio.wait_for(cleanup_started.wait(), 2)
             remaining_lock = venue._cleanup_locks[registration.session_id][0]
             assert remaining_lock.locked()
@@ -249,8 +288,43 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             await asyncio.wait_for(cleanup_done.wait(), 2)
             async with remaining_lock:
                 pass
-        assert opened == verified == int(case not in ("unknown", "changed-profile", "missing-profile", "foreign-owner"))
-        assert closed == opened - int(case in ("same-endpoint", "slow-establishment"))
+        if case == "slow-export":
+            assert export_started.is_set() and venue._cleanup_locks[registration.session_id][0].locked()
+            assert venue._readback_cleanup.pending == 1
+            remaining_lock = venue._cleanup_locks[registration.session_id][0]
+            export_release.set()
+            async with remaining_lock:
+                pass
+        if case == "cleanup-retry":
+            assert len(venue._unclosed_tunnels[registration.session_id]) == 1 and closed == 0
+
+            class Unrelated(DirectTunnel):
+                async def close(self) -> None:
+                    pytest.fail("readback attempted to close an unrelated retained forward")
+
+            unrelated = Unrelated("127.0.0.1", port)
+            venue._retain_tunnel(registration.session_id, unrelated)
+            try:
+                with pytest.raises(TransportUnavailableError, match="hosted-forward-unqualified"):
+                    await readback.readback_hosted_connection(venue, driver, Deadline(3))
+                assert venue._unclosed_tunnels[registration.session_id] == [unrelated] and closed == 1
+            finally:
+                venue._unclosed_tunnels.pop(registration.session_id, None)
+            result = await readback.readback_hosted_connection(venue, driver, Deadline(3))
+            assert result.last_acked == server.ack_cursor != 0
+            assert not venue._unclosed_tunnels and not venue._retained_readback_tunnels
+        if case.startswith("unix-"):
+            assert len(runner.processes) == 2
+            assert runner.processes[0].path.is_socket() and not runner.processes[1].path.exists()
+            assert runner.processes[0].returncode is None and runner.processes[1].returncode == 0
+        expected = 0 if case in (
+            "unknown", "changed-profile", "missing-profile", "foreign-owner", "slow-export",
+            "cancelled-budget", "expired-budget",
+        ) else 2 if case == "cleanup-retry" else 1
+        assert opened == verified == expected
+        assert closed == opened - int(
+            case in ("same-endpoint", "slow-establishment") or case.startswith("unix-"),
+        )
         assert inspected == opened - int(case in ("same-endpoint", "changed-host", "slow-establishment"))
         assert driver.acp_client is client and driver._connected is connected
         assert connected.tunnel is incumbent and connected.attachment is attachment
@@ -264,6 +338,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert [json.loads(line)["id"] for line in replies.read_text().splitlines()] == ["original-permission"]
     finally:
         finish_cleanup.set()
+        export_release.set()
         server._inspection_generation = generation
         if relay is not None:
             relay.close()
