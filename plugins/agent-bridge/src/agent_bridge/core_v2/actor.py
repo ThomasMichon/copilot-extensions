@@ -26,7 +26,6 @@ from .actor_types import (
     SessionState as SessionState,
     SessionStoppedError as SessionStoppedError,
     _QueuedPrompt,
-    close_driver_or_connected,
     invoke_driver_interrupt,
     invoke_driver_turn,
 )
@@ -103,7 +102,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._reconnect_task: asyncio.Task[None] | None = None
         self._reconnect_probe: asyncio.Task[ReconcileResult] | None = None
         self._paused_reconnect_probe: asyncio.Task[ReconcileResult] | None = None
-        self._unclosed_reconnects: dict[int, ConnectedHost] = {}
+        self._unclosed_reconnects: dict[int, tuple[ConnectedHost, SessionDriver | None]] = {}
         self._ensure_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
         self._stop_generation = 0
@@ -212,8 +211,8 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._ensure_drain_running()
 
     async def _close_local_connection(self) -> None:
-        for orphan in tuple(self._unclosed_reconnects.values()):
-            await self._close_reconnect_result(orphan)
+        for orphan, driver in tuple(self._unclosed_reconnects.values()):
+            await self._close_reconnect_result(orphan, driver)
         driver = self._driver
         connected = self._connected
         self._reattached_host = False
@@ -769,12 +768,20 @@ class SessionActor(_SessionActorLifecycleMixin):
             or self._stop_generation != gen
         )
 
-    async def _close_reconnect_result(self, connected: ConnectedHost) -> None:
-        self._unclosed_reconnects[id(connected)] = connected
+    async def _close_reconnect_result(
+        self, connected: ConnectedHost, driver: SessionDriver | None = None,
+    ) -> None:
+        key = id(connected)
+        self._unclosed_reconnects[key] = (connected, driver)
+        if callable(close := getattr(driver, "close", None)):
+            await close()
+        self._unclosed_reconnects[key] = (connected, None)
         await connected.close()
-        self._unclosed_reconnects.pop(id(connected), None)
+        self._unclosed_reconnects.pop(key, None)
 
     async def _reconnect_loop(self) -> None:
+        from agent_bridge.committed_cleanup import run_held
+
         gen = self._stop_generation
         backoff = self._reconnect_initial_backoff_s
         while not self._reconnect_aborted(gen):
@@ -796,8 +803,6 @@ class SessionActor(_SessionActorLifecycleMixin):
             except asyncio.CancelledError:
                 if probe.done() and not probe.cancelled() and probe.exception() is None:
                     if (orphan := probe.result().connected) is not None:
-                        from agent_bridge.committed_cleanup import run_held
-
                         await run_held(lambda: self._close_reconnect_result(orphan), "reconnect-custody")
                 raise
             finally:
@@ -818,36 +823,42 @@ class SessionActor(_SessionActorLifecycleMixin):
                     await self._close_reconnect_result(result.connected)
                 continue
             if result.outcome is ReconcileOutcome.RECONNECTED and result.connected is not None:
+                connected = result.connected
                 if self._connected is not None:
-                    await self._close_reconnect_result(result.connected)
+                    await self._close_reconnect_result(connected)
                     return
                 self._reattached_host = True
-                driver = self._driver_factory(result.connected)
-                connect_fn = getattr(driver, "connect", None)
-                if callable(connect_fn):
-                    try:
+                driver: SessionDriver | None = None
+                try:
+                    driver = self._driver_factory(connected)
+                    connect_fn = getattr(driver, "connect", None)
+                    if callable(connect_fn):
                         if "adopt" in inspect.signature(connect_fn).parameters:
                             await connect_fn(adopt=True)
                         else:
                             await connect_fn()
-                    except Exception as exc:
-                        self._reattached_host = False
-                        self._last_error = f"adopt-failed:{exc}"
-                        await close_driver_or_connected(driver, result.connected)
-                        backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
-                        await self._sleep_fn(backoff)
-                        continue
+                except asyncio.CancelledError:
+                    self._reattached_host = False
+                    await run_held(lambda: self._close_reconnect_result(connected, driver), "reconnect-adoption")
+                    raise
+                except Exception as exc:
+                    self._reattached_host = False
+                    self._last_error = f"adopt-failed:{exc}"
+                    await self._close_reconnect_result(connected, driver)
+                    backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
+                    await self._sleep_fn(backoff)
+                    continue
                 held = self._end_retirement_held
                 if held or self._reconnect_aborted(gen) or self._connected is not None:
                     if self._connected is None:
                         self._reattached_host = False
-                    await close_driver_or_connected(driver, result.connected)
+                    await self._close_reconnect_result(connected, driver)
                     if held and self._connected is None:
                         continue
                     return
-                self._connected = result.connected
-                self._registration = result.connected.registration
-                self._launch_id = result.connected.registration.launch_id
+                self._connected = connected
+                self._registration = connected.registration
+                self._launch_id = connected.registration.launch_id
                 self._driver = driver
                 self._last_error = None
                 self._confirmed_stopped = False

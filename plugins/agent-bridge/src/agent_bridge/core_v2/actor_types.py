@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import time
@@ -54,17 +53,6 @@ class SessionSubscriberState:
         if ts > self.last_activity_at:
             self.last_activity_at = ts
         return self.last_activity_at
-
-
-async def close_driver_or_connected(driver: Any, connected: ConnectedHost) -> None:
-    """Close ``driver`` if it provides ``close()``, else close ``connected``."""
-    close_fn = getattr(driver, "close", None)
-    if callable(close_fn):
-        with contextlib.suppress(Exception):
-            await close_fn()
-    else:
-        with contextlib.suppress(Exception):
-            await connected.close()
 
 
 async def cancel_and_drain(tasks: set[asyncio.Task[Any]]) -> None:

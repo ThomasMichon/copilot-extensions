@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from test_core_v2_driver_transport import _FakeRemoteTransport, _list_json
 from test_core_v2_end_retirement import reopen_facade as _reopen_facade
-from test_core_v2_routes import _FakeTransport, _FakeTunnel, _running_incumbent
+from test_core_v2_routes import _FakeDriver, _FakeTransport, _FakeTunnel, _running_incumbent
 
 from agent_bridge.core_v2.actor import SessionActor, SessionState
 from agent_bridge.core_v2.end_retirement import persist_fence
@@ -318,11 +318,69 @@ async def test_reconnect_cancellation_closes_a_probe_result_not_yet_adopted(
         close_client.assert_awaited_once()
         close_tunnel.assert_awaited_once()
         if close_failure:
-            assert actor._unclosed_reconnects == {id(connected): connected}
+            assert actor._unclosed_reconnects == {id(connected): (connected, None)}
             await actor._close_local_connection()
             assert close_tunnel.await_count == 2 and close_client.await_count == 1
         assert not actor._unclosed_reconnects
     finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_failure", [False, True])
+async def test_stop_joins_reconnect_adoption_and_settles_its_forward(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, close_failure: bool,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    adopting, close_started, finish_close = (asyncio.Event() for _ in range(3))
+    sid = "held-adoption"
+    ending: asyncio.Task[Any] | None = None
+    close_calls = 0
+    candidates: list[ConnectedHost] = []
+
+    class HeldDriver(_FakeDriver):
+        async def connect(self, *, adopt: bool = False) -> str:
+            assert adopt
+            adopting.set()
+            await asyncio.Event().wait()
+            raise AssertionError("an uncommitted adoption escaped")
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            if close_calls == 1:
+                close_started.set()
+                await finish_close.wait()
+                if close_failure:
+                    raise OSError("fixture: adoption close refused")
+            await super().close()
+
+    def driver_factory(connected: ConnectedHost) -> HeldDriver:
+        candidates.append(connected)
+        return HeldDriver(connected, facade._registry)
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        monkeypatch.setattr(actor, "_driver_factory", driver_factory)
+        await actor.on_disconnect()
+        await asyncio.wait_for(adopting.wait(), 2)
+        assert len(candidates) == 1 and actor.driver is None
+        ending = asyncio.create_task(actor.stop())
+        await asyncio.wait_for(close_started.wait(), 2)
+        assert not ending.done() and transport.stop_calls == 0
+        finish_close.set()
+        assert (await asyncio.wait_for(ending, 2)).state is SessionState.STOPPED
+        assert close_calls == (2 if close_failure else 1)
+        assert candidates[0]._client_closed and candidates[0]._tunnel_closed
+        assert transport.stop_calls == 1 and not actor._unclosed_reconnects
+    finally:
+        finish_close.set()
+        if ending is not None:
+            await asyncio.gather(ending, return_exceptions=True)
         await facade.shutdown_core_v2()
         db.close()
 
