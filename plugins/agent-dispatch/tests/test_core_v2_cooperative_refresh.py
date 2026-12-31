@@ -26,6 +26,7 @@ from agent_dispatch.core_v2.supervisor_types import BridgeSessionRef, BridgeSess
 from agent_dispatch.core_v2.worktree_adapter import WorktreesWorkspaceAuthority
 from agent_dispatch.monitors import CooldownMonitor, MonitorKind, UpdateMonitor, is_resolved
 from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, advance_writer_epoch
 
 
 class _FakeRefreshBridge:
@@ -601,24 +602,28 @@ def test_supervisor_restart_across_park_sync_resume_is_idempotent(tmp_path: Path
     store.close()
 
 
+def _refresh_queue(db_path: Path, epoch_backed: bool) -> tuple[TaskQueue, QueueWriterEpoch | None]:
+    from agent_dispatch.epoch_task_queue import EpochTaskQueue
+
+    queue = TaskQueue(db_path)
+    if not epoch_backed:
+        return queue, None
+    queue.close()
+    if sys.platform != "linux":
+        pytest.skip("Linux queue writer epoch custody")
+    advance_writer_epoch(db_path, previous=None, successor=1)
+    epoch = QueueWriterEpoch(db_path, 1)
+    return EpochTaskQueue(epoch), epoch
+
+
 @pytest.mark.parametrize("epoch_backed", [False, True])
 def test_coordinator_http_refresh_and_suspend_for_update_routes(tmp_path: Path, epoch_backed: bool) -> None:
     from fastapi.testclient import TestClient
 
     from agent_dispatch.coordinator import create_app
-    from agent_dispatch.epoch_task_queue import EpochTaskQueue
-    from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, advance_writer_epoch
 
     db_path = tmp_path / "coord.db"
-    queue = TaskQueue(db_path)
-    epoch = None
-    if epoch_backed:
-        queue.close()
-        if sys.platform != "linux":
-            pytest.skip("Linux queue writer epoch custody")
-        advance_writer_epoch(db_path, previous=None, successor=1)
-        epoch = QueueWriterEpoch(db_path, 1)
-        queue = EpochTaskQueue(epoch)
+    queue, epoch = _refresh_queue(db_path, epoch_backed)
     app = create_app(queue)
     client = TestClient(app)
 
@@ -704,8 +709,9 @@ def test_refresh_dry_run_is_side_effect_free(tmp_path: Path) -> None:
     store.close()
 
 
+@pytest.mark.parametrize("epoch_backed", [False, True])
 def test_task_scoped_worker_can_acknowledge_suspend_for_update_and_not_ordinary_suspend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, epoch_backed: bool,
 ) -> None:
     import argparse
     from fastapi.testclient import TestClient
@@ -716,11 +722,11 @@ def test_task_scoped_worker_can_acknowledge_suspend_for_update_and_not_ordinary_
     from agent_dispatch.task_worker_cli import TaskWorker, run_task_worker
 
     db_path = tmp_path / "scoped.db"
-    queue = TaskQueue(db_path)
+    queue, writer_epoch = _refresh_queue(db_path, epoch_backed)
     app = create_app(queue, token="shared-secret", control_token="control-secret")
     client = TestClient(app)
 
-    store = TaskStoreV2(db_path)
+    store = TaskStoreV2(db_path, writer_epoch=writer_epoch)
     bridge = _FakeRefreshBridge()
     sup = SupervisorV2(
         store=store, bridge=bridge, workspaces=_FakeRefreshWorkspaces(),
@@ -809,7 +815,18 @@ def test_task_scoped_worker_can_acknowledge_suspend_for_update_and_not_ordinary_
     )
     assert rc == 0
     assert called == [(task_id, "scoped-r1")]
+    if writer_epoch is not None:
+        advance_writer_epoch(db_path, previous=1, successor=2)
+        refused = client.post(
+            f"/tasks/{task_id}/suspend-for-update",
+            json={"worker_id": q_task.owner, "refresh_id": req.request_id},
+            headers={TASK_SCOPE_HEADER: scoped_token},
+        )
+        assert refused.status_code == 409
+        assert refused.json()["detail"] == "coordinator writer epoch unavailable"
+    client.close()
     store.close()
+    queue.close()
 
 
 def test_matching_nudge_pending_delivery_settled_on_ack_and_unrelated_rejected(tmp_path: Path) -> None:
