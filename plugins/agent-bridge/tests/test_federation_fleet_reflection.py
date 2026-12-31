@@ -1450,6 +1450,80 @@ async def test_blocked_ws_teardown_clears_reflection_cache_immediately() -> None
         await runtime.stop()
 
 
+@pytest.mark.asyncio
+async def test_broker_byte_budget_resync_and_shared_immutable_payload() -> None:
+    """Per-subscriber byte cap triggers resync and subscribers share one serialized entry."""
+    store = FederationHubStore(hub_id="hub-bytes")
+    broker = FederationHubReflectionBroker(
+        store,
+        max_pending_deltas=64,
+        max_pending_bytes=2500,
+        max_snapshot_frame_bytes=2400,
+        send_timeout_s=2.0,
+    )
+    store.set_reflection_broker(broker)
+    _register_spoke(store, spoke_id="spoke-r1", route_host="box-r1")
+    _register_spoke(store, spoke_id="spoke-r2", route_host="box-r2")
+    _register_spoke(store, spoke_id="spoke-src", route_host="box-src")
+
+    # 1. Two subscribers receive shallow envelopes referencing the SAME shared entry dict.
+    got1: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    got2: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def _send1(payload: dict[str, Any]) -> None:
+        await got1.put(payload)
+
+    async def _send2(payload: dict[str, Any]) -> None:
+        await got2.put(payload)
+
+    broker.subscribe("spoke-r1", conn=object(), send_json=_send1)
+    broker.subscribe("spoke-r2", conn=object(), send_json=_send2)
+    await asyncio.wait_for(got1.get(), timeout=2.0)
+    await asyncio.wait_for(got2.get(), timeout=2.0)
+
+    rep = _fresh_local_report(
+        host="box-src", machine="box-src",
+        bridges=[_bridge_row(handle="wt-s1", machine="box-src")],
+    )
+    assert _push_report(store, spoke_id="spoke-src", epoch="ep-1", revision=1, report=rep)
+    d1 = await asyncio.wait_for(got1.get(), timeout=2.0)
+    d2 = await asyncio.wait_for(got2.get(), timeout=2.0)
+    assert d1["entry"]["report"] is d2["entry"]["report"]
+
+    # 2. Exceeding max_pending_bytes (< max_pending_deltas) collapses queue into snapshot resync!
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    byte_frames: list[dict[str, Any]] = []
+    resynced = asyncio.Event()
+
+    async def _send_gated(payload: dict[str, Any]) -> None:
+        byte_frames.append(payload)
+        if len(byte_frames) == 1:
+            entered.set()
+            await gate.wait()
+            return
+        if payload["type"] == "fleet_reflection_snapshot" and len(byte_frames) >= 2:
+            resynced.set()
+
+    _register_spoke(store, spoke_id="spoke-r3", route_host="box-r3")
+    broker.subscribe("spoke-r3", conn=object(), send_json=_send_gated)
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    # Push 3 upserts (well under max_pending_deltas=64, but exceeding max_pending_bytes=2500).
+    for rev in (2, 3, 4):
+        assert _push_report(
+            store, spoke_id="spoke-src", epoch="ep-1", revision=rev,
+            report=_fresh_local_report(
+                host="box-src", machine="box-src",
+                bridges=[_bridge_row(handle=f"wt-s{rev}", machine="box-src")],
+            ),
+        )
+    gate.set()
+    await asyncio.wait_for(resynced.wait(), timeout=2.0)
+    snaps = [f for f in byte_frames if f["type"] == "fleet_reflection_snapshot"]
+    assert len(snaps) >= 2
+    broker.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # 5. End-to-End Real Loopback WebSocket Reflection + <200 ms Warm Latency
 # ---------------------------------------------------------------------------
