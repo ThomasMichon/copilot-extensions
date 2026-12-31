@@ -578,8 +578,7 @@ class ConnectionManager:
                 await _terminate_process_tree(proc, redact=redact)
                 raise
             finally:
-                if proc in info.child_processes and proc.returncode is not None:
-                    info.child_processes.remove(proc)
+                info.release_settled(proc)
 
             result = CommandResult(
                 stdout=stdout_bytes.decode(errors="replace").rstrip(),
@@ -773,8 +772,8 @@ class ConnectionManager:
         """Close a stdio channel by EOF, then reap its isolated SSH tree."""
         await hangup_stdio(proc, grace, terminate_ssh_process_tree)
         info = self._connections.get(host)
-        if proc.returncode is not None and info is not None and proc in info.child_processes:
-            info.child_processes.remove(proc)
+        if info is not None:
+            info.release_settled(proc)
 
     async def acquire_carrier(
         self,

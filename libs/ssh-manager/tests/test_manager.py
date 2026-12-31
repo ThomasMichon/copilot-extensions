@@ -734,6 +734,40 @@ class TestConnectionManagerDirect:
             await manager.disconnect("test-host", require_exit=True)
 
     @pytest.mark.asyncio
+    async def test_direct_retirement_waits_for_exited_childs_registered_cleanup(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import connection_info, manager as manager_module
+        from ssh_manager.process import register_process_cleanup, run_process_cleanup
+
+        manager = ConnectionManager(platform=win_platform)
+        info = await manager.ensure_connected("test-host", source)
+        closing, release = asyncio.Event(), asyncio.Event()
+        process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"fixture", b"")))
+        child = cast(asyncio.subprocess.Process, process)
+
+        async def close_proxy() -> None:
+            closing.set()
+            await release.wait()
+
+        register_process_cleanup(child, close_proxy)
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        monkeypatch.setattr(connection_info, "_CONFIRM_CLEANUP_TIMEOUT", .05, raising=False)
+        try:
+            assert (await manager.exec_command("test-host", "fixture")).ok
+            assert info.child_processes == [child]
+            with pytest.raises(TimeoutError, match="SSH child cleanup is pending"):
+                await manager.disconnect("test-host", require_exit=True)
+            assert closing.is_set() and info.child_processes == [child]
+            release.set()
+            await manager.disconnect("test-host", require_exit=True)
+            assert not info.child_processes
+        finally:
+            release.set()
+            await run_process_cleanup(child)
+            await manager.disconnect("test-host", require_exit=True)
+
+    @pytest.mark.asyncio
     async def test_confirmed_disconnect_retries_cancelled_stdio_cleanup(
         self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

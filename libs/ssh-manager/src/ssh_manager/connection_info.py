@@ -15,6 +15,9 @@ from typing import TypedDict
 from .config_sources import SSHConfig
 from .manager_redaction import terminate_to_completion
 from .platform import PlatformInfo
+from .process import process_cleanup_pending, run_process_cleanup
+
+_CONFIRM_CLEANUP_TIMEOUT = .25
 
 
 InputWithdrawal = Callable[[], Awaitable[None]]
@@ -59,11 +62,17 @@ class ConnectionInfo:
     async def spawn_owned(self, launch: Awaitable[asyncio.subprocess.Process]) -> asyncio.subprocess.Process:
         self.pending_spawns += 1
         try:
+            for child in tuple(self.child_processes):
+                self.release_settled(child)
             process = await launch
             self.child_processes.append(process)
             return process
         finally:
             self.pending_spawns -= 1
+
+    def release_settled(self, child: asyncio.subprocess.Process) -> None:
+        if child.returncode is not None and not process_cleanup_pending(child) and child in self.child_processes:
+            self.child_processes.remove(child)
 
 
 async def hangup_stdio(
@@ -212,6 +221,8 @@ class DirectConnectionRetirement:
                 await terminate(child)
             if child.returncode is None:
                 raise TimeoutError("SSH child exit was not confirmed")
-            if child in info.child_processes:
-                info.child_processes.remove(child)
+            await run_process_cleanup(child, timeout=_CONFIRM_CLEANUP_TIMEOUT)
+            if process_cleanup_pending(child):
+                raise TimeoutError("SSH child cleanup is pending")
+            info.release_settled(child)
         del self.pending[host]
