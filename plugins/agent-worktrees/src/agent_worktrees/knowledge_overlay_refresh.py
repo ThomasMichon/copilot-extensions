@@ -314,7 +314,9 @@ def refresh_paired_overlays(
     with snapshot_reuse():
         repo_names = _discover_tracked_repo_names()
 
-        def _discover_repo(repo_name: str) -> list[tuple[str, Path, tracking.WorktreeRecord, cfg.Config]]:
+        def _discover_repo(
+            repo_name: str, *, emit_heartbeat: bool = False,
+        ) -> list[tuple[str, Path, tracking.WorktreeRecord, cfg.Config]]:
             found: list[tuple[str, Path, tracking.WorktreeRecord, cfg.Config]] = []
             try:
                 records = tracking.list_records(
@@ -328,6 +330,8 @@ def refresh_paired_overlays(
             config_loaded = False
             local_seen: set[str] = set()
             for record in records:
+                if emit_heartbeat:
+                    _maybe_heartbeat(f"{len(found)} queued")
                 if record.pair_role == "knowledge" or not record.worktree_path:
                     continue
                 if record.status in {"finalizing", "complete", "completed", "finalized", "archived"}:
@@ -354,8 +358,8 @@ def refresh_paired_overlays(
                 found.append((harness_key, harness_path, record, project_config))
             return found
 
-        if len(repo_names) <= 1 or load_config_cached is not _DEFAULT_LOAD_CONFIG_CACHED:
-            repo_groups = [_discover_repo(rn) for rn in repo_names]
+        if not repo_names or load_config_cached is not _DEFAULT_LOAD_CONFIG_CACHED:
+            repo_groups = [_discover_repo(rn, emit_heartbeat=True) for rn in repo_names]
         else:
             repo_groups = [[] for _ in repo_names]
             d_workers = min(4, len(repo_names))

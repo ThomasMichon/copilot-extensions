@@ -706,7 +706,7 @@ def run_overlay_sync_batch(
     use_parallel: bool,
     capture_ledger: bool,
     batch_trust: bool,
-    on_heartbeat: Callable[[int, int], None],
+    on_heartbeat: Callable[[int, int], Any],
     max_workers: int = 8,
     heartbeat_interval: float = 15.0,
 ) -> tuple[
