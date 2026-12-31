@@ -863,44 +863,14 @@ def cmd_conclude_disposable(args: argparse.Namespace) -> int:
                 return 0
             raise
         if getattr(args, "remove", False) and result.get("managed_gc_eligible"):
-            report = _core_helper("sweep_managed_worktrees", reap_cli.sweep_managed_worktrees)(
-                min_idle_secs=0,
-                config=config,
-                tracking_path=yaml_path.parent,
-                worktree_ids={record.worktree_id},
-            )
-            removed = next(
-                (entry for entry in report["removed"] if entry.get("id") == record.worktree_id),
-                None,
-            )
-            if removed is None:
-                if not yaml_path.exists():
-                    result.update(
-                        action="already-removed",
-                        reason="managed-gc-already-removed",
-                        managed_gc_eligible=False,
-                    )
-                    output._json_output(result)
-                    return 0
-                skipped = next(
-                    (
-                        entry
-                        for entry in report["skipped"]
-                        if entry.get("id") == record.worktree_id
-                    ),
-                    None,
-                )
-                reason = (
-                    skipped.get("reason")
-                    if isinstance(skipped, dict)
-                    else "worktree was not selected"
-                )
-                raise RuntimeError(f"managed teardown skipped: {reason}")
-            result.update(
-                action="removed",
-                reason="managed-gc-removed",
-                managed_gc_eligible=False,
-                removal=removed,
+            from . import _terminal_pair_teardown
+
+            result = _terminal_pair_teardown.teardown_disposable_worktree(
+                yaml_path,
+                record,
+                config,
+                result,
+                sweep_fn=_core_helper("sweep_managed_worktrees", reap_cli.sweep_managed_worktrees),
             )
     except Exception as exc:
         return output._json_error(str(exc))

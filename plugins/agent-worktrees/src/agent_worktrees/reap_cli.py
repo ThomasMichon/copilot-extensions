@@ -407,8 +407,8 @@ def _remove_managed_worktree(
             return False, ["tracking/launch-seed removal was not confirmed"]
     except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:
         return False, [f"launch-seed remove failed: {exc}"]
-    disposition_history.remove(rec.worktree_id)
-    handoff_trace.remove_trace(cfg.active_project(), rec.worktree_id)
+    disposition_history.remove(rec.worktree_id, tracking_path=tracking_path)
+    handoff_trace.remove_trace(rec.repo or cfg.active_project(), rec.worktree_id)
     return True, warns
 
 

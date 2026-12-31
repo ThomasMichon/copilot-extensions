@@ -10,10 +10,11 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import yaml
 
-from . import tracking
+from . import config as cfg, tracking
 
 _PAIR_FIELDS = ("pair_id", "pair_role", "pair_ref", "pair_kind")
 
@@ -22,16 +23,17 @@ def receipt_path(path: Path) -> Path:
     return path.with_suffix(".terminal-pair.json")
 
 
-def _document(path: Path) -> dict:
+def _document(path: Path) -> dict[str, Any]:
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError("terminal pair record is not a mapping")
     return document
 
 
-def _document_digest(document: dict) -> str:
+def _document_digest(document: dict[str, Any]) -> str:
     document = {name: value for name, value in document.items() if name not in _PAIR_FIELDS}
-    pending, visited = [document], set()
+    pending: list[Any] = [document]
+    visited: set[int] = set()
     while pending:
         value = pending.pop()
         if not isinstance(value, (dict, list, tuple)) or id(value) in visited:
@@ -50,7 +52,7 @@ def _digest(path: Path) -> str:
     return _document_digest(_document(path))
 
 
-def primary_identity(record):
+def primary_identity(record: tracking.WorktreeRecord) -> dict[str, Any]:
     return {
         "repo": record.repo,
         "worktree_id": record.worktree_id, "worktree_path": record.worktree_path,
@@ -59,7 +61,7 @@ def primary_identity(record):
     }
 
 
-def identity_matches(left: dict, right: dict) -> bool:
+def identity_matches(left: dict[str, Any], right: dict[str, Any]) -> bool:
     """Compare retained receipt subjects while ignoring obsolete naming snapshots."""
     names = {"machine", "platform", "machine_identity_version", "environment", "execution_machine"}
     return (
@@ -69,7 +71,7 @@ def identity_matches(left: dict, right: dict) -> bool:
     )
 
 
-def _supported_pair(pair) -> bool:
+def _supported_pair(pair: object) -> bool:
     return (
         isinstance(pair, dict) and set(pair) == set(_PAIR_FIELDS)
         and all(isinstance(pair[name], str) and pair[name].strip() for name in _PAIR_FIELDS)
@@ -78,7 +80,7 @@ def _supported_pair(pair) -> bool:
     )
 
 
-def reciprocal_identity_valid(primary: dict, sibling: dict) -> bool:
+def reciprocal_identity_valid(primary: dict[str, Any], sibling: dict[str, Any]) -> bool:
     """One reciprocal identity predicate for conclusion and retained GC proof."""
     try:
         left, right = primary["pair"], sibling["pair"]
@@ -105,7 +107,13 @@ def reciprocal_identity_valid(primary: dict, sibling: dict) -> bool:
         return False
 
 
-def publish(record, sibling, sibling_path: Path, *, primary_path: Path | None = None) -> None:
+def publish(
+    record: tracking.WorktreeRecord,
+    sibling: tracking.WorktreeRecord,
+    sibling_path: Path,
+    *,
+    primary_path: Path | None = None,
+) -> None:
     """Caller holds both records' locks and has saved the primed reciprocal sibling."""
     receipt = {
         "version": 1, "primary": primary_identity(record),
@@ -126,6 +134,135 @@ def publish(record, sibling, sibling_path: Path, *, primary_path: Path | None = 
         )
 
 
+def _sibling_is_retired(other_path: Path, receipt: dict[str, Any]) -> bool:
+    """Whether an artifact-retaining sibling was durably retired to an archived
+    tombstone matching this exact primary receipt."""
+    try:
+        other_path.lstat()
+        if other_path.is_symlink():
+            return False
+        document = _document(other_path)
+        if any(name in document for name in _PAIR_FIELDS):
+            return False
+        retired = tracking.load_record(other_path)
+        if _document(other_path) != document:
+            return False
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return False
+    from .retirement_safety import retains_artifact_metadata
+
+    if (
+        retired.status != "archived"
+        or not retired.reaped_at
+        or retired.kind not in tracking.MANAGED_KINDS
+        or retired.resolved_origin != "delegate"
+        or not retired.owner
+        or retired.owner != receipt.get("owner")
+        or not retains_artifact_metadata(retired)
+    ):
+        return False
+    expected_sibling = receipt.get("sibling")
+    if not isinstance(expected_sibling, dict):
+        return False
+    identity = primary_identity(retired)
+    identity["pair"] = expected_sibling.get("pair")
+    return identity_matches(identity, expected_sibling)
+
+
+def _inspect_primary_receipt(
+    primary_path: Path,
+    receipt: dict[str, Any],
+) -> tuple[str | None, tuple[str, str, Path, dict[str, Any]] | None]:
+    expected = receipt["primary"]
+    document = _document(primary_path)
+    if any(name in document for name in _PAIR_FIELDS):
+        return "terminal-pair-discharge-pending", None
+    current = tracking.load_record(primary_path)
+    identity = primary_identity(current)
+    identity["pair"] = expected["pair"]
+    other_name = receipt["sibling_record_path"]
+    if (receipt["version"] != 1 or not _supported_pair(expected["pair"])
+            or not reciprocal_identity_valid(expected, receipt["sibling"])
+            or not identity_matches(identity, expected) or _document(primary_path) != document
+            or current.kind not in tracking.MANAGED_KINDS
+            or current.status not in {"complete", "finalized"}
+            or current.resolved_origin != "delegate"
+            or not current.owner or current.owner != receipt["owner"]
+            or not isinstance(other_name, str) or not other_name.strip()):
+        return "terminal-pair-primary-changed", None
+    other_path = Path(other_name)
+    sibling_id = receipt["sibling"]["worktree_id"]
+    sibling_repo = receipt["sibling"]["repo"]
+    if (not other_path.is_absolute() or other_path.is_symlink()
+            or other_path.name != sibling_id + ".yaml"):
+        return "terminal-pair-sibling-unverified", None
+    receipt_missing = False
+    try:
+        receipt_path(other_path).lstat()
+    except FileNotFoundError:
+        receipt_missing = True
+    except OSError:
+        return "terminal-pair-sibling-gc-pending", None
+    if receipt_missing:
+        try:
+            other_path.lstat()
+        except FileNotFoundError:
+            return None, None
+        except OSError:
+            return "terminal-pair-sibling-gc-pending", None
+    if _sibling_is_retired(other_path, receipt):
+        return None, None
+    return "terminal-pair-sibling-gc-pending", (sibling_repo, sibling_id, other_path, expected)
+
+
+def pending_sibling_target(primary_path: Path) -> tuple[str, str, Path] | None:
+    """Return ``(sibling_repo, sibling_id, sibling_path)`` only when the
+    primary receipt and the live sibling's reciprocal receipt both verify this
+    exact pair at the sibling's canonical project tracking path."""
+    path = receipt_path(primary_path)
+    try:
+        path.lstat()
+        if path.is_symlink():
+            return None
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict) or receipt.get("receipt_role") != "primary":
+            return None
+        reason, target = _inspect_primary_receipt(primary_path, receipt)
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return None
+    if reason != "terminal-pair-sibling-gc-pending" or target is None:
+        return None
+    sibling_repo, sibling_id, other_path, expected = target
+    try:
+        canonical_expected = (
+            cfg.project_dir(sibling_repo) / "worktrees" / f"{sibling_id}.yaml"
+        ).resolve(strict=False)
+        if other_path.resolve(strict=False) != canonical_expected:
+            return None
+        sibling_stat = other_path.lstat()
+        sibling_receipt_path = receipt_path(other_path)
+        sibling_receipt_stat = sibling_receipt_path.lstat()
+        if other_path.is_symlink() or sibling_receipt_path.is_symlink():
+            return None
+        if not sibling_stat or not sibling_receipt_stat:
+            return None
+        sibling_receipt = json.loads(sibling_receipt_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(sibling_receipt, dict)
+            or "receipt_role" in sibling_receipt
+            or not isinstance(sibling_receipt.get("primary_record_path"), str)
+            or Path(sibling_receipt["primary_record_path"]).resolve(strict=False)
+            != primary_path.resolve(strict=False)
+            or not identity_matches(sibling_receipt.get("primary", {}), expected)
+        ):
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if gc_preservation_reason(other_path) is not None:
+        return None
+    return sibling_repo, sibling_id, other_path
+
+
 def gc_preservation_reason(sibling_path: Path) -> str | None:
     """A receipt is collectible only after its exact primary unlink is durable."""
     path = receipt_path(sibling_path)
@@ -141,34 +278,8 @@ def gc_preservation_reason(sibling_path: Path) -> str | None:
         receipt = json.loads(path.read_text(encoding="utf-8"))
         expected = receipt["primary"]
         if receipt.get("receipt_role") == "primary":
-            document = _document(sibling_path)
-            if any(name in document for name in _PAIR_FIELDS):
-                return "terminal-pair-discharge-pending"
-            current = tracking.load_record(sibling_path)
-            identity = primary_identity(current)
-            identity["pair"] = expected["pair"]
-            other_name = receipt["sibling_record_path"]
-            if (receipt["version"] != 1 or not _supported_pair(expected["pair"])
-                    or not reciprocal_identity_valid(expected, receipt["sibling"])
-                    or not identity_matches(identity, expected) or _document(sibling_path) != document
-                    or current.kind not in tracking.MANAGED_KINDS
-                    or current.status not in {"complete", "finalized"}
-                    or current.resolved_origin != "delegate"
-                    or not current.owner or current.owner != receipt["owner"]
-                    or not isinstance(other_name, str) or not other_name.strip()):
-                return "terminal-pair-primary-changed"
-            other_path = Path(other_name)
-            if (not other_path.is_absolute() or other_path.is_symlink()
-                    or other_path.name != receipt["sibling"]["worktree_id"] + ".yaml"):
-                return "terminal-pair-sibling-unverified"
-            try:
-                receipt_path(other_path).lstat()
-            except FileNotFoundError:
-                try:
-                    other_path.lstat()
-                except FileNotFoundError:
-                    return None
-            return "terminal-pair-sibling-gc-pending"
+            reason, _target = _inspect_primary_receipt(sibling_path, receipt)
+            return reason
         if "receipt_role" in receipt:
             return "terminal-pair-receipt-unverified"
         primary_name = receipt.get("primary_record_path")
@@ -207,7 +318,11 @@ def gc_preservation_reason(sibling_path: Path) -> str | None:
         return "terminal-pair-receipt-unverified"
 
 
-def reciprocal_snapshot(record, sibling, sibling_path: Path):
+def reciprocal_snapshot(
+    record: tracking.WorktreeRecord,
+    sibling: tracking.WorktreeRecord,
+    sibling_path: Path,
+) -> tracking.WorktreeRecord | None:
     """Return retained reciprocal evidence only for an exact interrupted unlink."""
     if any(getattr(sibling, name) for name in _PAIR_FIELDS):
         return None
