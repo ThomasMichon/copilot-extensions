@@ -695,10 +695,6 @@ async def test_mesh_end_drain_joins_unwinding_command_and_can_roll_back(permanen
             await finish.wait()
             raise
 
-    async def wait_for_profile_close() -> None:
-        while path.exists():
-            await asyncio.sleep(.005)
-
     try:
         with pytest.raises(TimeoutError):
             await mesh._cleanup.within(command(), .02)
@@ -719,15 +715,66 @@ async def test_mesh_end_drain_joins_unwinding_command_and_can_roll_back(permanen
         with pytest.raises(RuntimeError, match="fixture deletion failed"):
             async with drain_venue_mesh_commands(venue, timeout=1):
                 raise RuntimeError("fixture deletion failed")
-        assert path.is_file()
+        assert not path.exists()
+        restored_name = mesh.ssh_config().config_file
+        assert restored_name is not None
+        restored = Path(restored_name)
+        assert restored.read_bytes() == profile.data
         assert await mesh._cleanup.within(asyncio.sleep(0, result=True), 1)
 
         async with drain_venue_mesh_commands(venue, timeout=1) as commit:
             assert commit is not None
+            assert not restored.exists()
             commit()
-        await asyncio.wait_for(wait_for_profile_close(), 1)
     finally:
         finish.set()
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mesh_profile_close_refusal_is_retryable_without_changing_original_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2.mesh_profile import drain_venue_mesh_commands
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64,
+        b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    original = mesh._generated
+    assert original is not None
+    filename = mesh.ssh_config().config_file
+    assert filename is not None
+    old_path = Path(filename)
+    close = original.close
+    attempts = 0
+
+    def close_once_refused() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("fixture: private profile still held")
+        close()
+
+    monkeypatch.setattr(original, "close", close_once_refused)
+    try:
+        with pytest.raises(OSError, match="private profile still held"):
+            async with drain_venue_mesh_commands(venue, timeout=1):
+                pytest.fail("placement release must wait for profile cleanup")
+        assert old_path.is_file()
+        active = mesh.ssh_config().config_file
+        assert active is not None and Path(active).read_bytes() == profile.data
+        assert Path(active) != old_path and mesh._retained_profile_cleanup == [original]
+        async with drain_venue_mesh_commands(venue, timeout=1) as commit:
+            assert commit is not None
+            assert not old_path.exists() and not Path(active).exists() and attempts == 2
+            commit()
+    finally:
         await venue.aclose()
 
 

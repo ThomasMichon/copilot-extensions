@@ -324,8 +324,12 @@ async def inspect_adopted_hosts_due(
 
     async def _retry_reattach_pending(sid: str, rec: Any) -> tuple[bool | None, Any, Any]:
         from agent_bridge.placement_resume import v2_resume_placement_guard
+        from .end_startup import startup_end_candidates
 
         try:
+            preparations = await startup_end_candidates(facade, [rec], timeout=eff_budget)
+            if preparations is None or sid in preparations:
+                return None, None, None
             if await asyncio.to_thread(facade._end_assignment_held, sid):
                 return None, None, None
             eff_actor = await facade._ensure_actor_for_record(rec)

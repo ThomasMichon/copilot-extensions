@@ -61,6 +61,10 @@ class DeferredCleanup:
         """Abandoned operations whose cleanup has not finished yet."""
         return len(self._tasks)
 
+    @property
+    def admission_blocked(self) -> bool:
+        return bool(self._retiring or self._drains or (self._drain is not None and not self._drain.done()))
+
     async def within(self, awaitable: Awaitable[_T], timeout: float) -> _T:
         """``await awaitable`` for at most ``timeout`` seconds.
 
@@ -71,7 +75,7 @@ class DeferredCleanup:
         task = asyncio.ensure_future(awaitable)
         self._active.add(task)
         try:
-            if self._retiring or self._drains or (self._drain is not None and not self._drain.done()):
+            if self.admission_blocked:
                 raise ConnectionError("Session Host transport has closed")
             done, _pending = await asyncio.wait({task}, timeout=max(timeout, 0.0))
         except BaseException:

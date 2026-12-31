@@ -186,7 +186,10 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         if facade._closed or facade._is_draining():
             return
-        if facade._is_stopping(session_id) or facade._is_starting(session_id):
+        if (
+            facade._is_stopping(session_id) or facade._is_starting(session_id)
+            or facade._end_assignment_held(session_id)
+        ):
             return
         has_work = (
             facade._registry.peek_next_admitted_turn(session_id) is not None
@@ -257,7 +260,7 @@ class _FacadePromptsMixin:
                             next_delay = min(max(delay * 2.0, 0.25), 5.0)
                             facade._schedule_pending_drain(session_id, delay=next_delay)
                             return
-                        if facade._closed or facade._is_draining():
+                        if facade._closed or facade._is_draining() or facade._end_assignment_held(session_id):
                             return
                         if admitted is not None:
                             facade._start_turn_task(

@@ -648,9 +648,9 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 gen_before = facade._turn_generations.get(sid, 0)
                 need_recovery = False
                 async with facade._turn_lock_for(sid):
-                    facade._reconcile_pending_receipt_turns(sid)
-                    if facade._closed or facade._is_draining():
+                    if facade._closed or facade._is_draining() or facade._end_assignment_held(sid):
                         return
+                    facade._reconcile_pending_receipt_turns(sid)
                     if sid in facade._handoffs_in_progress:
                         next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
                         facade._schedule_managed_message_drain(sid, delay=next_delay)
@@ -706,8 +706,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         need_recovery = True
                         rec_acp_sid = fresh.acp_session_id
 
-                # Perform slow host recovery OUTSIDE _turn_lock_for(sid) so concurrent interrupts
-                # can bump _turn_generations immediately, then recheck generation before admission.
+                # Recover outside the turn lock; recheck the interrupt generation before admission.
                 if need_recovery:
                     try:
                         snap = await actor.ensure()
@@ -726,7 +725,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 async with facade._turn_lock_for(sid):
                     if facade._turn_generations.get(sid, 0) != gen_before:
                         return
-                    if facade._closed or facade._is_draining():
+                    if facade._closed or facade._is_draining() or facade._end_assignment_held(sid):
                         return
                     if sid in facade._handoffs_in_progress:
                         next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
@@ -754,6 +753,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         facade._schedule_managed_message_drain(sid, delay=next_delay)
                         return
                     if facade._closed or facade._is_draining() or facade._turn_generations.get(sid, 0) != gen_before:
+                        return
+                    if facade._end_assignment_held(sid):
                         return
                     if sid in facade._handoffs_in_progress:
                         next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)

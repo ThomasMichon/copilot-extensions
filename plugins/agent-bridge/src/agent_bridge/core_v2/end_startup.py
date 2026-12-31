@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from agent_bridge.committed_cleanup import run_held
 
 from .end_retirement import end_stop_scope, persist_fence, read_fence
-from .operations import OperationRecord, OperationStatus
+from .operations import OperationRecord, OperationStatus, OperationStore
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
@@ -85,19 +85,19 @@ def _finish_transferred(
 async def retry_transferred_end(
     facade: CoreV2SessionFacade, sid: str, receipt: tuple[str, str],
 ) -> str | None:
-    """Finish only this process's previously verified startup cleanup."""
-    from .stop_forward_custody import capture_stop_preparer
+    """Finish cleanup of this exact unsent preparation, taking over only proven orphans."""
 
     def finish() -> str | None:
         store = facade._engine._coordinator._store
         op = store.get(scope=receipt[0], dedup_key=receipt[1])
         payload = op.result if op is not None else None
-        birth = capture_stop_preparer()
         if (
             op is None or op.kind != "end-stop" or op.status is not OperationStatus.PENDING
-            or payload is None or payload.get("recovery") is not True or "attempted" in payload
-            or birth is None or payload.get("preparer") != birth or type(owner := payload.get("preparing")) is not str
+            or payload is None or "attempted" in payload
         ):
+            return None
+        owner = _claim_dead_preparation(store, op)
+        if owner is None:
             return None
         try:
             if _finish_transferred(facade, sid, op, owner):
@@ -114,42 +114,43 @@ async def retry_transferred_end(
     return result
 
 
+def _claim_dead_preparation(store: OperationStore, op: OperationRecord) -> str | None:
+    from .stop_forward_custody import (
+        capture_stop_preparer, stop_forward_absent, stop_preparer_absent, stop_preparer_boot_changed,
+    )
+
+    payload = op.result
+    if (
+        payload is None or type(owner := payload.get("preparing")) is not str
+        or "attempted" in payload
+    ):
+        return None
+    birth = capture_stop_preparer()
+    if birth is not None and payload.get("recovery") is True and payload.get("preparer") == birth:
+        return owner
+    if not stop_preparer_absent(payload.get("preparer")):
+        return None
+    forward_settled = payload.get("recovery") is True and payload.get("forward_settled") is True
+    if payload.get("forward_pending") and not forward_settled:
+        forward = payload.get("forward")
+        pending = (
+            not stop_preparer_boot_changed(payload.get("preparer"))
+            if forward is None else not stop_forward_absent(forward)
+        )
+        if pending:
+            return None
+    replacement = uuid.uuid4().hex
+    if birth is None or not store.transfer_unsent_end_preparation(
+        scope=op.scope, dedup_key=op.dedup_key, owner=owner, replacement=replacement,
+        expected=payload, birth=birth,
+    ):
+        return None
+    return replacement
+
+
 async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord | None:
     db = facade._legacy_db()
     coordinator = facade._engine._coordinator
-
-    def claim_dead_preparation(op: OperationRecord) -> str | None:
-        from .stop_forward_custody import (
-            capture_stop_preparer, stop_forward_absent, stop_preparer_absent, stop_preparer_boot_changed,
-        )
-
-        payload = op.result
-        if (
-            payload is None or type(owner := payload.get("preparing")) is not str
-            or "attempted" in payload
-        ):
-            return None
-        birth = capture_stop_preparer()
-        if birth is not None and payload.get("recovery") is True and payload.get("preparer") == birth:
-            return owner
-        if not stop_preparer_absent(payload.get("preparer")):
-            return None
-        forward_settled = payload.get("recovery") is True and payload.get("forward_settled") is True
-        if payload.get("forward_pending") and not forward_settled:
-            forward = payload.get("forward")
-            pending = (
-                not stop_preparer_boot_changed(payload.get("preparer"))
-                if forward is None else not stop_forward_absent(forward)
-            )
-            if pending:
-                return None
-        replacement = uuid.uuid4().hex
-        if birth is None or not coordinator._store.transfer_unsent_end_preparation(
-            scope=op.scope, dedup_key=op.dedup_key, owner=owner, replacement=replacement,
-            expected=payload, birth=birth,
-        ):
-            return None
-        return replacement
 
     def reopen_if_undispatched() -> CoreV2SessionRecord | None:
         fence = read_fence(facade._registry, sid)
@@ -161,7 +162,7 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
             if db is not None and db.exact_end_worktree_held(sid):
                 return None
             for orphan in coordinator._store.read_end_preparations(scope, alternate):
-                replacement = claim_dead_preparation(orphan)
+                replacement = _claim_dead_preparation(coordinator._store, orphan)
                 if replacement is None or not _finish_transferred(facade, sid, orphan, replacement):
                     return None
             return current
@@ -180,7 +181,7 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
                         if not current.venue_id.startswith("local"):
                             return current
                     else:
-                        replacement = claim_dead_preparation(op)
+                        replacement = _claim_dead_preparation(coordinator._store, op)
                         if replacement is None:
                             return current
                         if _finish_transferred(facade, sid, op, replacement):

@@ -744,6 +744,7 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_reboot: bool,
 ) -> None:
     from agent_bridge.core_v2 import stop_forward_custody
+    from agent_bridge.core_v2.operations import end_binding_scope
 
     transport = _FakeTransport("ssh:fixture")
     before, db = reopen_facade(transport)
@@ -757,6 +758,11 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
         await before.start_session(session_id=sid, cwd=str(tmp_path))
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
         store = before.engine._store
+        record = before._require_record(sid)
+        store.bind_end_target(
+            scope=end_binding_scope(scope), dedup_key=key,
+            target={"launch_id": record.launch_id, "lineage": record.launch_id, "created_at": record.created_at},
+        )
         store.acquire(
             scope=scope, dedup_key=key, kind="end-stop",
             payload={"launch_id": before._require_record(sid).launch_id},
@@ -785,6 +791,9 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
         assert await after.reattach_session_hosts() == 0
         assert db.exact_end_worktree_held(sid)
         gone = True
+        with pytest.raises(TransportUnavailableError, match="unsent-cleanup-complete"):
+            await after.end_session(sid, force=True, dedup_key=key)
+        assert transport.stop_calls == 0 and not db.exact_end_worktree_held(sid)
         assert await after.reattach_session_hosts() == 1
         assert not db.exact_end_worktree_held(sid)
         receipt = store.get(scope=scope, dedup_key=key)
@@ -970,8 +979,10 @@ async def test_transferred_startup_preparation_retries_cleanup_in_the_same_proce
 @pytest.mark.parametrize("gap", ["before-fence", "after-withdrawal"])
 async def test_restart_reclaims_fenceless_preparation_only_after_its_process_exits(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, gap: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: str,
 ) -> None:
+    from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
+
     transport = _FakeTransport()
     before, db = reopen_facade(transport)
     sid, key = "fenceless-preparation", "key"
@@ -1014,8 +1025,13 @@ os._exit(0)
             db.close()
         after, db = reopen_facade(transport)
         try:
+            after.mark_startup_reattach_pending()
             assert after._require_record(sid).exact_end_phase is None
             assert await after.reattach_session_hosts() == 0
+            opened = AsyncMock(wraps=transport.open_tunnel)
+            monkeypatch.setattr(transport, "open_tunnel", opened)
+            assert await inspect_adopted_hosts_due(after, budget_seconds=.3) == []
+            opened.assert_not_awaited()
             receipt = after.engine._store.get(scope=scope, dedup_key=key)
             assert receipt is not None and receipt.result is not None
             assert receipt.result["preparing"] == "old"
@@ -1032,6 +1048,38 @@ os._exit(0)
         if child is not None and child.returncode is None and child.stdin is not None:
             child.stdin.close()
             await asyncio.wait_for(child.wait(), 3)
+
+
+@pytest.mark.asyncio
+async def test_retirement_hold_does_not_consume_either_queued_input(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    class LostReply(_FakeTransport):
+        async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Any) -> bool:
+            await before_dispatch()
+            return False
+
+    transport = LostReply()
+    facade, db = reopen_facade(transport)
+    sid = "held-durable-input"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        facade._registry.enqueue_pending_prompt(sid, "v2 queued", caller_id=None)
+        db.enqueue_prompt(sid, "managed queued", time.time())
+        with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
+            await facade.end_session(sid, force=True, dedup_key="original")
+        assert db.exact_end_worktree_held(sid)
+        facade._schedule_pending_drain(sid)
+        await asyncio.gather(*facade._drain_tasks)
+        await facade.kick_managed_messages(sid)
+        assert facade._registry.count_pending_prompts(sid) == 1
+        assert db.count_pending_prompts(sid) == 1
+        assert facade._require_record(sid).turn_count == 0
+        assert not facade._has_active_turn_task(sid)
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
 
 
 @pytest.mark.asyncio

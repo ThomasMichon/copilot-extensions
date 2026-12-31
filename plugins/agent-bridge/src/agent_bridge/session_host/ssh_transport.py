@@ -185,6 +185,8 @@ class MeshSshTransport:
         self._expected = parse_destination(expected_destination) if rebuilt else None
         self._selected_generated = generated
         self._generated: RetainedGeneratedProfile | None = None
+        self._profile_needs_restore = False
+        self._retained_profile_cleanup: list[RetainedGeneratedProfile] = []
         self._generated_identity = generated_identity
         self._source: PinnedProfileSource | RetainedGeneratedProfile
         if generated is not None:
@@ -270,6 +272,7 @@ class MeshSshTransport:
         connection reaches another machine. A failed verification stores
         nothing, so the next caller verifies afresh.
         """
+        self._restore_generated_profile()
         if self._identity is None:
             async with self._establish_lock:
                 if self._identity is None:
@@ -533,6 +536,7 @@ class MeshSshTransport:
         alias, and the pinned ``HostName``/``Port``/``User``/``HostKeyAlias``
         options win.
         """
+        self._restore_generated_profile()
         if self._generated is not None:
             return self._generated.ssh_config(forwarding=True)
         return self._config
@@ -578,6 +582,31 @@ class MeshSshTransport:
         self._forwards.add(close)
         return lambda: self._forwards.discard(close)
 
+    def _restore_generated_profile(self) -> None:
+        if not self._profile_needs_restore:
+            return
+        if self._cleanup.admission_blocked:
+            raise SshTransportError("the mesh SSH profile is retiring")
+        assert self._selected_generated is not None
+        restored = RetainedGeneratedProfile(self._selected_generated)
+        try:
+            config = restored.ssh_config(forwarding=True)
+        except BaseException:
+            restored.close()
+            raise
+        self._generated = self._source = restored
+        self._config, self._key = config, _transport_key(config)
+        self._profile_needs_restore = False
+
+    async def close_generated_profile_for_end(self) -> None:
+        """Close scratch copies; only the same immutable profile can be restored on retry."""
+        if self._generated is not None and not self._profile_needs_restore:
+            self._retained_profile_cleanup.append(self._generated)
+            self._profile_needs_restore = True
+        for profile in tuple(self._retained_profile_cleanup):
+            await asyncio.to_thread(profile.close)
+            self._retained_profile_cleanup.remove(profile)
+
     async def aclose(
         self, timeout: float = CLOSE_TIMEOUT, *, before_profile_close: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
@@ -590,14 +619,12 @@ class MeshSshTransport:
         if self._generated is None:
             await self._cleanup.aclose(timeout)
             return self._cleanup.pending == 0
-        generated = self._generated
-
         async def settle() -> None:
             for close in tuple(self._forwards):
                 await close()
             if before_profile_close is not None:
                 await before_profile_close()
-            await asyncio.to_thread(generated.close)
+            await self.close_generated_profile_for_end()
 
         return await self._cleanup.retire(settle, timeout)
 

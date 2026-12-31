@@ -112,7 +112,6 @@ async def settle_unsent_mesh_commands(owner: DriverRemoteVenueTransport) -> bool
 async def drain_venue_mesh_commands(
     owner: DriverRemoteVenueTransport, *, timeout: float,
 ) -> AsyncIterator[Callable[[], None] | None]:
-    from agent_bridge.session_host.deferred_cleanup import retain_cleanup
     from agent_bridge.session_host.ssh_transport import MeshSshTransport
 
     transport = owner._transport
@@ -123,18 +122,14 @@ async def drain_venue_mesh_commands(
     async def settle() -> None:
         for close in tuple(transport._forwards):
             await close()
+        await transport.close_generated_profile_for_end()
 
     with transport._cleanup.draining(settle) as (task, commit):
         if not (await asyncio.wait({task}, timeout=timeout))[0]:
             raise TransportUnavailableError("hosted-ssh-cleanup-pending")
         task.result()
 
-        def finish() -> None:
-            commit()
-            if transport._generated is not None:
-                retain_cleanup(asyncio.create_task(transport.aclose()))
-
-        yield finish
+        yield commit
 
 
 class GeneratedForwardUnavailable(TransportUnavailableError):
