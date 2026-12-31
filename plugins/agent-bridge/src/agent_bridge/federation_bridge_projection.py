@@ -6,7 +6,7 @@ import copy
 import json
 import math
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -37,7 +37,7 @@ class BridgeInventoryState:
     received_at: float | None = None
     last_valid_at: float | None = None
     error_reason: str | None = None
-    expired: bool = False
+    expired_sources: set[str] = field(default_factory=set)
 
 
 class BridgeInventoryPublication(BaseModel):
@@ -320,16 +320,16 @@ def _normalize_spoke_observation(
     return normalized, elapsed_s
 
 
-def is_bridge_inventory_expired(state: BridgeInventoryState, now_mono: float) -> bool:
-    """True when retained bridge inventory has aged past an authoritative source budget."""
+def expired_bridge_inventory_sources(state: BridgeInventoryState, now_mono: float) -> set[str]:
+    """Return source keys whose freshness budget has expired as of *now_mono*."""
     report = state.report
     if report is None or state.received_mono is None:
-        return False
+        return set()
     if report.get("source_freshness_version") != 1:
-        return False
+        return set()
     sources = report.get("sources")
     if not isinstance(sources, dict):
-        return False
+        return set()
     elapsed_s = max(0.0, state.sample_elapsed_s) + max(0.0, now_mono - state.received_mono)
 
     def _exceeded(src: object) -> bool:
@@ -347,16 +347,16 @@ def is_bridge_inventory_expired(state: BridgeInventoryState, now_mono: float) ->
             return float(age) + elapsed_s >= float(budget)
         return False
 
+    expired: set[str] = set()
     for name in _REQUIRED_SNAPSHOTS:
         if _exceeded(sources.get(name)):
-            return True
+            expired.add(name)
     worktrees = sources.get("worktrees")
     if isinstance(worktrees, dict) and isinstance(children := worktrees.get("sources"), dict):
-        for child in children.values():
-            if isinstance(child, dict) and child.get("authoritative") is not False:
-                if _exceeded(child):
-                    return True
-    return False
+        for child_name, child in children.items():
+            if _exceeded(child):
+                expired.add(f"worktrees.{child_name}")
+    return expired
 
 
 def spoke_route_host(spoke: SpokeRecord) -> str:
@@ -605,9 +605,9 @@ __all__ = [
     "BridgeInventoryPublication",
     "BridgeInventoryState",
     "apply_source_ages",
+    "expired_bridge_inventory_sources",
     "extract_source_ages",
     "extract_source_timestamps",
-    "is_bridge_inventory_expired",
     "normalize_semantic_report",
     "project_hub_bridges_report",
     "spoke_route_host",
