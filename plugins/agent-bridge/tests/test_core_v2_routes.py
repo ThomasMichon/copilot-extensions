@@ -704,9 +704,11 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("replacement", [False, True])
 async def test_unkeyed_nonidle_end_retains_worktree_before_host_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, replacement: bool,
 ) -> None:
+    from agent_bridge.core_v2.transports import TransportUnavailableError
     from agent_bridge.db import Database
     from agent_bridge.session_manager import SessionManager
 
@@ -716,6 +718,7 @@ async def test_unkeyed_nonidle_end_retains_worktree_before_host_dispatch(
     db = Database(tmp_path / "bridge.db")
     registry = SessionRegistryStore(tmp_path / "registry.db")
     inside_dispatch, release_dispatch = asyncio.Event(), asyncio.Event()
+    inside_cleanup, release_cleanup = asyncio.Event(), asyncio.Event()
     ending: asyncio.Task[Any] | None = None
 
     class HeldTransport(_FakeTransport):
@@ -726,6 +729,12 @@ async def test_unkeyed_nonidle_end_retains_worktree_before_host_dispatch(
             inside_dispatch.set()
             await release_dispatch.wait()
             return await self.stop_host(reg)
+
+    class HeldForward(DirectTunnel):
+        async def close(self) -> None:
+            inside_cleanup.set()
+            await release_cleanup.wait()
+            await super().close()
 
     transport = HeldTransport()
     engine = SessionEngine(
@@ -739,6 +748,8 @@ async def test_unkeyed_nonidle_end_retains_worktree_before_host_dispatch(
     try:
         sid = (await facade.start_session(session_id="unkeyed-end-dispatch", cwd=str(tmp_path))).session_id
         assert db.reserve_worktree_ownership("unkeyed-end-worktree", sid, now=time.time())
+        if replacement:
+            engine._reconciler._retain_tunnel(sid, HeldForward("127.0.0.1", 1))
         if native:
             ending = asyncio.create_task(facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=False))
         else:
@@ -748,11 +759,25 @@ async def test_unkeyed_nonidle_end_retains_worktree_before_host_dispatch(
         assert db.exact_end_worktree_held(sid)
         assert not db.reserve_worktree_ownership("unkeyed-end-worktree", "unrelated-fixture", now=time.time(), reclaim=True)
         release_dispatch.set()
-        await asyncio.wait_for(ending, 2)
-        assert transport.stop_calls == 1
-        assert db.get_session(sid) is None and db.get_worktree_ownership("unkeyed-end-worktree") is None
+        if replacement:
+            await asyncio.wait_for(inside_cleanup.wait(), 2)
+            assert sid not in transport.registrations and transport.stop_calls == 1
+            latest = HostRegistration(sid, "different-launch", 41010, 50010)
+            transport.registrations[sid] = latest
+            release_cleanup.set()
+            error = RuntimeError if native else TransportUnavailableError
+            match = "native_end_unconfirmed" if native else "session-end-target-unconfirmed"
+            with pytest.raises(error, match=match):
+                await asyncio.wait_for(ending, 2)
+            assert transport.registrations[sid] == latest and transport.stop_calls == 1
+            assert db.get_session(sid) is not None and db.get_worktree_ownership("unkeyed-end-worktree") is not None
+        else:
+            await asyncio.wait_for(ending, 2)
+            assert transport.stop_calls == 1
+            assert db.get_session(sid) is None and db.get_worktree_ownership("unkeyed-end-worktree") is None
     finally:
         release_dispatch.set()
+        release_cleanup.set()
         if ending is not None:
             await asyncio.gather(ending, return_exceptions=True)
         await facade.shutdown_core_v2()

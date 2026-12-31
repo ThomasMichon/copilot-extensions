@@ -170,7 +170,8 @@ class _FacadeNativeCompatMixin:
                 )
 
             await facade._retire_ended_session(
-                sid, snap, native=True, remaining=lambda: _remaining(RuntimeError, "native_end_unconfirmed"),
+                sid, snap, native=True, verify_absence=not if_idle,
+                remaining=lambda: _remaining(RuntimeError, "native_end_unconfirmed"),
             )
         finally:
             if acquired:

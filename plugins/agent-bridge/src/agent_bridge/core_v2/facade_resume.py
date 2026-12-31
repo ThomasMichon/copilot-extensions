@@ -434,7 +434,7 @@ class _FacadeResumeMixin:
                         if verify_absence:
                             if actor is None:
                                 raise TransportUnavailableError("session-end-target-unconfirmed")
-                            await actor._verify_unbound_end_absence(remember=False)
+                            await asyncio.wait_for(actor._verify_unbound_end_absence(remember=False), cleanup_budget())
                         require_stopped_launch()
                         cleanup_budget()
                         result = facade._remove_ended_session(sid, snap, native=native)

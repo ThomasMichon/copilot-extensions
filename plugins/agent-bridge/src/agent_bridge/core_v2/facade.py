@@ -915,7 +915,7 @@ class CoreV2SessionFacade(
                 if actor_after is not None
                 else SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, 0, 0, None)
             )
-            return await self._retire_ended_session(sid, snap, verify_absence=dedup_key is not None)
+            return await self._retire_ended_session(sid, snap, verify_absence=True)
 
     async def end_session_if_idle(
         self,
