@@ -862,7 +862,7 @@ def _compose_locked(
 
     changed = _write_composed_overlay(
         output_path, existing, result, previous_marketplaces,
-        projecting_directory=bool(redirected.keys() & managed_marketplaces.keys()),
+        projecting_directory=any(_is_local_marketplace(value) for value in managed_marketplaces.values()),
     )
 
     return {

@@ -1,3 +1,4 @@
+import argparse
 from dataclasses import replace
 import json
 import os
@@ -9,7 +10,8 @@ import pytest
 
 from plugin_resolve import PromotedMarketplaceOverride
 
-from agent_worktrees import knowledge_overlay, knowledge_plugins
+from agent_worktrees import config, knowledge_overlay, knowledge_overlay_refresh, knowledge_plugins
+from agent_worktrees import local_cache_refresh, resolve_launch_cli, tracking, worktree_trust
 from agent_worktrees import local_marketplace_redirects as redirect
 from agent_worktrees import promoted_footprint_overlay as overlay
 from agent_worktrees import promoted_footprint_ledger as ledger
@@ -540,6 +542,89 @@ def test_paired_opt_out_excludes_operator_directory_at_portable_alias(tmp_path: 
     settings = _read(harness / LOCAL)
     assert "suite" not in settings.get("extraKnownMarketplaces", {})
     assert "tool@suite" not in settings.get("enabledPlugins", {})
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_paired_operator_directory_requires_untracked_ignored_settings(tmp_path: Path, tracked: bool) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(harness)], check=True, timeout=10)
+    _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(knowledge)
+    directory = _directory(knowledge / "operator")
+    _write(knowledge / LOCAL, {"extraKnownMarketplaces": {
+        "suite": {"source": {"source": "directory", "path": "./operator"}},
+    }})
+    _write(harness / LOCAL, {"enabledPlugins": {"keep@other": True}})
+    before = (harness / LOCAL).read_bytes()
+    if tracked:
+        subprocess.run(["git", "-C", str(harness), "add", "-f", "--", LOCAL.as_posix()], check=True, timeout=10)
+        with pytest.raises(knowledge_plugins.KnowledgePluginError, match="must be untracked"):
+            knowledge_plugins.compose(harness, knowledge)
+        assert (harness / LOCAL).read_bytes() == before
+    else:
+        ignore = ["git", "-C", str(harness), "check-ignore", "--quiet", LOCAL.as_posix()]
+        assert subprocess.run(ignore, check=False, timeout=10).returncode == 1
+        knowledge_plugins.compose(harness, knowledge)
+        subprocess.run(ignore, check=True, timeout=10)
+        settings = _read(harness / LOCAL)
+        assert settings["extraKnownMarketplaces"]["suite"]["source"]["path"] == directory.resolve().as_posix()
+        assert settings["enabledPlugins"] == {"keep@other": True}
+
+
+@pytest.mark.parametrize(("paired", "required"), [(False, True), (True, True), (False, False)])
+def test_required_redirect_controls_existing_worktree_launch(
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, paired: bool, required: bool,
+) -> None:
+    checkout = tmp_path / "worktree"
+    checkout.mkdir()
+    knowledge = tmp_path / "knowledge" if paired else checkout
+    _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(knowledge, on_missing="fail" if required else "preserve-remote")
+    record = tracking.WorktreeRecord(
+        worktree_id="wt", branch="worktree/wt", worktree_path=str(checkout), repo="demo",
+        machine="local", platform="windows", status="active", started_at="2026-01-01T00:00:00Z",
+        last_resumed_at="", resume_count=0, title="", completed_at=None,
+    )
+    cfg = config.Config(machine="local", platform="windows", srcroot=str(tmp_path), repo_name="demo")
+    monkeypatch.setattr(worktree_trust, "ensure_record_trusted", lambda *_a: True)
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_kw: None)
+    monkeypatch.setattr(overlay, "_resolve_local_pair_worktree", lambda *_a: knowledge if paired else None)
+    composed: list[str] = []
+    monkeypatch.setattr(knowledge_overlay_refresh, "compose_for_record_best_effort",
+                        lambda *_a: composed.append(record.worktree_id))
+
+    if required:
+        with pytest.raises(local_cache_refresh.RequiredMarketplaceRedirectError, match="is not registered"):
+            worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
+        assert not composed
+    else:
+        worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
+        assert composed == [record.worktree_id]
+    assert not (knowledge / LOCAL).exists()
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_required_redirect_blocks_base_launch_even_with_deferred_projections(
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool,
+) -> None:
+    import agent_killswitch
+
+    checkout = tmp_path / "anchor"
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(checkout, on_missing="fail")
+    monkeypatch.setattr(agent_killswitch, "breakglass_active", lambda: False)
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        local_cache_refresh, "refresh_local_cache",
+        lambda *_a, **_kw: pytest.fail("refresh must not continue after a required redirect failure"),
+    )
+    cfg = config.Config(machine="local", platform="windows", srcroot=str(tmp_path), repo_name="demo")
+    args = argparse.Namespace(dry_run=False, defer_projections=deferred)
+
+    error = resolve_launch_cli.prepare_base_admitted_launch(str(checkout), args, cfg)
+    assert error == f"Local source {LOCAL_ID!r} is not registered"
+    assert not (checkout / LOCAL).exists()
 
 
 @pytest.mark.parametrize("pin", [{"ref": "stable"}, {"sha": "a" * 40}])
