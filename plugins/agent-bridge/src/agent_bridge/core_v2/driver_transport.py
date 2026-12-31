@@ -29,7 +29,7 @@ from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 
 from .transports import (
-    REMOTE_PID_OBSERVER as _FILTER_LIVE_PIDS_SCRIPT,
+    REMOTE_PID_OBSERVER,
     HostRegistration,
     TransportUnavailableError,
     TunnelHandle,
@@ -165,7 +165,7 @@ def _registrations_from_listing(
 ) -> list[HostRegistration]:
     raw_boot = listing.instance.get("boot_id")
     current_boot = raw_boot if isinstance(raw_boot, str) and raw_boot.strip() else None
-    if require_complete and current_boot is None:
+    if require_complete and (current_boot is None or not listing.instance.get("pidns")):
         raise TransportUnavailableError("registration-list-instance-unreadable")
     registrations: list[HostRegistration] = []
     for hint in listing.hints:
@@ -756,7 +756,7 @@ class DriverRemoteVenueTransport:
             + (f":{reg.boot_id}:{reg.pidns}" if pin_instance else "")
             for reg in registrations
         ]
-        cmd = _python_inline_cmd(_FILTER_LIVE_PIDS_SCRIPT, *specs)
+        cmd = _python_inline_cmd(REMOTE_PID_OBSERVER, *specs)
         try:
             rc, out, _err = await self._run_remote(cmd, timeout=self._list_timeout_s)
         except TransportUnavailableError:
@@ -795,7 +795,7 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
         regs = _registrations_from_listing(listing, session_id=session_id, require_complete=require_complete)
-        return await self._filter_live_remote_registrations(regs)
+        return await self._filter_live_remote_registrations(regs, pin_instance=require_complete)
 
     async def _open_forward(self, reg: HostRegistration) -> TunnelHandle:
         lock = self._borrow_cleanup_lock(reg.session_id)

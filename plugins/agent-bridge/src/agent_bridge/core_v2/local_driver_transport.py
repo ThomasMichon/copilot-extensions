@@ -387,6 +387,13 @@ class LocalDriverVenueTransport:
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
         regs = _registrations_from_listing(listing, session_id=session_id, require_complete=require_complete)
+        if require_complete:
+            try:
+                pidns = os.readlink("/proc/self/ns/pid")
+            except OSError as exc:
+                raise TransportUnavailableError("registration-list-instance-unreadable") from exc
+            if listing.instance["boot_id"] != _read_local_boot_id() or listing.instance["pidns"] != pidns:
+                raise TransportUnavailableError("registration-list-instance-changed")
         return _filter_live_local_registrations(regs)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:

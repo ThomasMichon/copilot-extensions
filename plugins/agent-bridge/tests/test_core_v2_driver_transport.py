@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shlex
 import signal
 import sys
 import time
@@ -18,7 +19,6 @@ import pytest
 
 from agent_bridge.core_v2.actor import SessionEngine, SessionState
 from agent_bridge.core_v2.driver_transport import (
-    _FILTER_LIVE_PIDS_SCRIPT,
     DriverRemoteVenueTransport,
     ForwardTunnel,
     _build_verified_local_bundle,
@@ -40,6 +40,7 @@ from agent_bridge.core_v2.reconciler import (
     SessionHostTarget,
 )
 from agent_bridge.core_v2.transports import (
+    REMOTE_PID_OBSERVER,
     HostRegistration,
     TransportUnavailableError,
 )
@@ -492,6 +493,51 @@ async def test_list_registrations_filters_previous_boot_hints_remote_and_local(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the local procfs observer")
+@pytest.mark.parametrize("namespace_present", [True, False])
+async def test_strict_listing_never_filters_live_hints_using_a_different_namespace(
+    monkeypatch: pytest.MonkeyPatch, namespace_present: bool,
+) -> None:
+    boot = _read_local_boot_id()
+    ticks = _read_proc_start_ticks(os.getpid())
+    assert boot is not None and ticks is not None
+    own_namespace = os.readlink("/proc/self/ns/pid")
+    other_namespace = "pid:[1]" if own_namespace != "pid:[1]" else "pid:[2]"
+    hint = _sample_hint(launch_id=_LAUNCH_ID, boot_id=boot, host_pid=os.getpid(), host_start_ticks=ticks + 1)
+    reply = json.loads(_list_json(hints=[hint], instance_boot_id=boot))
+    reply["instance"]["pidns"] = other_namespace if namespace_present else None
+    venue = DriverRemoteVenueTransport(_FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"])
+    inspected = False
+
+    async def bundle() -> str:
+        return "fixture.pyz"
+
+    async def run(command: str, *, timeout: float) -> tuple[int, str, str]:
+        nonlocal inspected
+        args = shlex.split(command)
+        if "--list-registrations" in args:
+            assert "--require-complete" in args
+            return 0, json.dumps(reply), ""
+        inspected = True
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, *args[1:], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        assert proc.returncode is not None
+        return proc.returncode, out.decode(), err.decode()
+
+    monkeypatch.setattr(venue, "_ensure_bundle", bundle)
+    monkeypatch.setattr(venue, "_run_remote", run)
+    if namespace_present:
+        assert [reg.launch_id for reg in await venue.list_registrations_for_end("sess-1")] == [_LAUNCH_ID]
+        assert inspected
+    else:
+        with pytest.raises(TransportUnavailableError, match="instance-unreadable"):
+            await venue.list_registrations_for_end("sess-1")
+        assert not inspected
+
+
+@pytest.mark.asyncio
 async def test_same_boot_dead_and_reused_pids_filtered_remote_and_local(
     tmp_path: Path,
 ) -> None:
@@ -871,9 +917,9 @@ async def test_zombie_process_classified_dead_in_remote_script_and_local_probe()
         assert _filter_live_local_registrations([zombie_reg]) == []
         assert await _stop_local_pid_verified(zombie_reg, wait_s=0.1) is True
 
-        # 2. Remote _FILTER_LIVE_PIDS_SCRIPT classifies the real zombie PID as DEAD.
+        # 2. The remote observer classifies the real zombie PID as DEAD.
         res = subprocess.run(  # noqa: S603 -- constant inline probe script
-            [sys.executable, "-I", "-S", "-c", _FILTER_LIVE_PIDS_SCRIPT, f"{proc.pid}:{ticks}"],
+            [sys.executable, "-I", "-S", "-c", REMOTE_PID_OBSERVER, f"{proc.pid}:{ticks}"],
             capture_output=True,
             text=True,
             timeout=10,
