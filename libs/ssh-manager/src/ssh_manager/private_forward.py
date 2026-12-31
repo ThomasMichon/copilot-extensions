@@ -78,6 +78,11 @@ class PrivateUnixForward:
             return None
         return owner.process.pid, owner.native_pid
 
+    def socket_directory_witness(self) -> dict[str, object]:
+        if self._lease is None or self._lease.caller_owned is None:
+            raise ConnectionError("Private SSH forward custody is unavailable")
+        return self._lease.directory_witness()
+
     @redacted_exit("private local forward establish")
     async def establish(
         self, *, before_exec: Callable[[int, int], Awaitable[None]] | None = None,

@@ -210,15 +210,20 @@ async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
         await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
 
-async def recover_startup_end_fences(facade: CoreV2SessionFacade, *, timeout: float = 1.0) -> bool:
-    """Revisit exact-end custody after a proved predecessor exit, without attaching Hosts."""
+async def recover_startup_end_fences(
+    facade: CoreV2SessionFacade, *, timeout: float = 1.0, split_only: bool = False,
+) -> bool:
+    """Revisit exact-end custody without attaching Hosts."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     records = facade._registry.list_all()
-    preparations = await startup_end_candidates(facade, records, timeout=timeout)
-    if preparations is None:
-        return False
-    candidates = [rec for rec in records if rec.exact_end_phase is not None or rec.session_id in preparations]
+    if split_only:
+        candidates = [rec for rec in records if rec.exact_end_phase == "deleting"]
+    else:
+        preparations = await startup_end_candidates(facade, records, timeout=timeout)
+        if preparations is None:
+            return False
+        candidates = [rec for rec in records if rec.exact_end_phase is not None or rec.session_id in preparations]
     results = await asyncio.gather(*(
         wait_startup_end_record(facade, rec, timeout=deadline - loop.time()) for rec in candidates
     ), return_exceptions=True)

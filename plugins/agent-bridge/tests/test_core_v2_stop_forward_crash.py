@@ -133,7 +133,7 @@ async def owner():
         )
 
         async def gated(guardian, native):
-            proof = capture_stop_forward_births(guardian, native)
+            proof = capture_stop_forward_births(guardian, native, directory=forward.socket_directory_witness())
             assert await asyncio.to_thread(
                 store.retain_end_forward, scope=scope, dedup_key=key, owner=label, forward=proof,
             )
@@ -183,6 +183,7 @@ async def test_same_boot_startup_recovers_a_crash_before_the_gated_forward_execu
                 assert asyncio.get_running_loop().time() < deadline
                 await asyncio.sleep(.025)
             assert not (Path(sockets) / "forward-ran").exists()
+            assert not list(Path(sockets).glob("sf-*"))
         finally:
             await before.shutdown_core_v2()
             db.close()
@@ -256,6 +257,9 @@ async def test_crashed_bridge_stop_forward_settles_before_releasing_assignment(
             assert owner.stderr is not None
             pytest.fail((await owner.stderr.read()).decode("utf-8", errors="replace"))
         witness = cast("dict[str, object]", json.loads(line))
+        directory = cast("dict[str, object]", witness["directory"])
+        socket_dir = Path(cast(str, directory["path"]))
+        assert (socket_dir / "s").is_socket()
         assert not stop_forward_absent(witness)
 
         class LostReply(_FakeTransport):
@@ -295,12 +299,16 @@ async def test_crashed_bridge_stop_forward_settles_before_releasing_assignment(
             owner.kill()
             await asyncio.wait_for(owner.wait(), 2)
             limit = asyncio.get_running_loop().time() + 8
-            while not stop_forward_absent(witness):
+            processes = {key: value for key, value in witness.items() if key != "directory"}
+            while not stop_forward_absent(processes):
                 if asyncio.get_running_loop().time() >= limit:
                     pytest.fail("control forward survived owner loss")
                 await asyncio.sleep(.025)
+            changed = {**directory, "ino": cast(int, directory["ino"]) + 1}
+            assert not stop_forward_absent({**witness, "directory": changed})
+            assert socket_dir.is_dir()
             assert (await after.end_session(sid)).status.value == "ended"
-            assert db.get_worktree_ownership("retained") is None and transport.stop_calls == 1
+            assert not socket_dir.exists() and db.get_worktree_ownership("retained") is None and transport.stop_calls == 1
         finally:
             await after.shutdown_core_v2()
             db.close()

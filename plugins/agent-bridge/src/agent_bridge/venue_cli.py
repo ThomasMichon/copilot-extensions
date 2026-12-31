@@ -555,11 +555,14 @@ def _cmd_deploy(
     def run_cutover(held_lock: CutoverLock | None = None) -> CutoverResult:
         nonlocal ordinary_predecessor, unconfirmed_previous
         if serving is None:
-            healing = routing.reap_stale_active(config_dir(), service="agent-bridge")
-            if str(healing.get("reason", "")).startswith("error:"):
-                return CutoverResult(ok=False, error=f"routing reconciliation failed: {healing['reason']}")
-            table = routing.read_table(config_dir(), strict=True) or {}
-            routing._validate_endpoint_rows(table)
+            import sqlite3
+            from .routing_state import repair_ordinary_deploy_route
+
+            try:
+                table = repair_ordinary_deploy_route(Path(config_dir()), Path(cfg.db_path).expanduser())
+                routing._validate_endpoint_rows(table)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                return CutoverResult(ok=False, error=f"routing reconciliation refused ({type(exc).__name__})")
             raw = table.get("active")
             ordinary_predecessor = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
             if ordinary_predecessor is None and isinstance(table.get("previous"), dict):

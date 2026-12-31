@@ -290,6 +290,25 @@ def _retirement_publication_refusal(
     return None
 
 
+def repair_ordinary_deploy_route(root: Path, database: Path) -> dict[str, Any]:
+    """Keep the original writer row intact until guarded publication if custody is retained."""
+    import time
+    from zdd import routing
+    from .db_end_retirement import source_retirement_admission
+
+    try:
+        database.stat()
+    except FileNotFoundError:
+        return routing.read_table(root, strict=True) or {}
+    with source_retirement_admission(database) as held:
+        with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
+            if not held():
+                healing = routing._reap_stale_active_unlocked(root, service="agent-bridge")
+                if str(healing.get("reason", "")).startswith("error:"):
+                    raise RuntimeError(f"routing reconciliation failed: {healing['reason']}")
+            return routing.read_table(root, strict=True) or {}
+
+
 class RetirementPublicationRouting:
     """Keep the assignment admission across ordinary deploy's guarded routing write."""
 

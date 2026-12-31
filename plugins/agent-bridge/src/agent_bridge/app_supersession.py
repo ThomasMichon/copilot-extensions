@@ -224,7 +224,7 @@ async def source_self_retire_ready(
 
 
 async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, owner: Endpoint) -> bool:
-    """Follow ordinary publication's deferred exact-end pass after native exit and owner proof."""
+    """Revisit retirement recovery after proving the active owner and predecessor state."""
     from .config import config_dir
     from .core_v2.end_startup import recover_startup_end_fences
     from .core_v2.facade import CoreV2SessionFacade
@@ -235,18 +235,30 @@ async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, 
     if (
         not full_pass or getattr(app.state, "independent_runtime_start", False)
         or not isinstance(manager, CoreV2SessionFacade)
-        or not isinstance(expected, Endpoint) or expected.pid is None or not expected.process_start_time
-        or getattr(app.state, "exact_end_exit_recovery", None) == expected
+    ):
+        return full_pass
+    recovered_for = getattr(app.state, "exact_end_exit_recovery", None)
+    if expected is not None and (
+        not isinstance(expected, Endpoint) or expected.pid is None or not expected.process_start_time
+        or recovered_for == expected
     ):
         return full_pass
     try:
-        if not await asyncio.to_thread(process_exit.observe_original_exit, expected.pid, expected.process_start_time):
+        if expected is not None and not await asyncio.to_thread(
+            process_exit.observe_original_exit, expected.pid, expected.process_start_time,
+        ):
             return full_pass
         table = await asyncio.to_thread(routing.read_table, config_dir(), strict=True)
         if (
             table is None or table.get("active") != owner.to_dict() or getattr(app.state, "shutting_down", False)
-            or manager.is_draining or getattr(app.state, "exact_end_exit_recovery", None) == expected
+            or manager.is_draining
         ):
+            return full_pass
+        if expected is None:
+            if table.get("previous") is None:
+                await recover_startup_end_fences(manager, split_only=True)
+            return full_pass
+        if getattr(app.state, "exact_end_exit_recovery", None) == expected:
             return full_pass
         app.state.exact_end_exit_recovery = expected
         try:

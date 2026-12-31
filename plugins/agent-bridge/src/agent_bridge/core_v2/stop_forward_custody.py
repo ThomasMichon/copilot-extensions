@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 import psutil
@@ -16,7 +17,10 @@ import psutil
 from agent_procutil._interactive_groups import SessionCensus
 
 from .local_driver_transport import _probe_proc_start_ticks, _ProcTicksState, _read_local_boot_id
-from .transports import TransportUnavailableError, TunnelHandle, UnixForwardTunnel
+from .transports import HostRegistration, TransportUnavailableError, TunnelHandle, UnixForwardTunnel
+
+if TYPE_CHECKING:
+    from .driver_transport import DriverRemoteVenueTransport
 
 _PORTABLE_MACHINE_LOCK = threading.Lock()
 _portable_machine: str | None = None
@@ -37,6 +41,13 @@ def require_original_ssh_venue(transport: object) -> None:
 
     if isinstance(transport, MeshSshTransport) and not original_venue_is_pinned(transport):
         raise TransportUnavailableError("session-end-original-venue-unverified")
+
+
+async def known_stop_absence(owner: DriverRemoteVenueTransport, reg: HostRegistration) -> bool | None:
+    """Return no verdict while a stop may still be needed; reuse any pinned census."""
+    if not reg.pidns or not await owner.confirm_end_absence(reg.session_id, reg):
+        return None
+    return original_venue_is_pinned(owner._transport) or not await owner.list_registrations_for_end(reg.session_id)
 
 
 def _namespace() -> str | None:
@@ -168,13 +179,15 @@ def reattach_owner_absent(evidence: object) -> bool:
 
 
 def capture_stop_forward(tunnel: TunnelHandle) -> dict[str, object]:
-    ids = tunnel.forward.owned_process_ids() if isinstance(tunnel, UnixForwardTunnel) else None
+    if not isinstance(tunnel, UnixForwardTunnel):
+        raise TransportUnavailableError("stop-forward-custody-unavailable")
+    ids = tunnel.forward.owned_process_ids()
     if ids is None:
         raise TransportUnavailableError("stop-forward-custody-unavailable")
-    return capture_stop_forward_births(*ids)
+    return capture_stop_forward_births(*ids, directory=tunnel.forward.socket_directory_witness())
 
 
-def capture_stop_forward_births(guardian: int, native: int) -> dict[str, object]:
+def capture_stop_forward_births(guardian: int, native: int, *, directory: dict[str, object]) -> dict[str, object]:
     boot, namespace = _read_local_boot_id(), _namespace()
     getsid = getattr(os, "getsid", None)
     if boot is None or namespace is None or getsid is None:
@@ -191,11 +204,14 @@ def capture_stop_forward_births(guardian: int, native: int) -> dict[str, object]
         except OSError as exc:
             raise TransportUnavailableError("stop-forward-session-unavailable") from exc
         processes.append([pid, ticks])
-    return {"boot": boot, "pidns": namespace, "session": session, "processes": processes}
+    return {"boot": boot, "pidns": namespace, "session": session, "processes": processes, "directory": directory}
 
 
 def stop_forward_absent(witness: object) -> bool:
-    if not isinstance(witness, dict) or set(witness) != {"boot", "pidns", "session", "processes"}:
+    from ssh_manager.local_endpoint import settle_private_socket_directory
+
+    fields = {"boot", "pidns", "session", "processes"}
+    if not isinstance(witness, dict) or set(witness) not in (fields, fields | {"directory"}):
         return False
     boot, namespace, processes = witness["boot"], witness["pidns"], witness["processes"]
     current_boot = _read_local_boot_id()
@@ -209,9 +225,13 @@ def stop_forward_absent(witness: object) -> bool:
     session = witness["session"]
     if type(session) is not int or session != processes[0][0]:
         return False
+
+    def directory_settled() -> bool:
+        return "directory" not in witness or settle_private_socket_directory(witness["directory"])
+
     try:
         if UUID(current_boot) != UUID(boot):
-            return True
+            return directory_settled()
     except ValueError:
         return False
     if _namespace() != namespace:
@@ -224,6 +244,6 @@ def stop_forward_absent(witness: object) -> bool:
             return False
     try:
         census = SessionCensus(session)
-        return not census.groups() and not census.groups()
+        return not census.groups() and not census.groups() and directory_settled()
     except (OSError, RuntimeError, ValueError):
         return False

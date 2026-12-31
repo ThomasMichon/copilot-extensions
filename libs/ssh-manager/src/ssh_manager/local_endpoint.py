@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import stat
 import tempfile
 from collections.abc import Callable
@@ -45,22 +46,26 @@ def _directory_id(st: os.stat_result) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
+def _trusted_root(root: Path) -> bool:
+    if len(os.fsencode(root / "sf-xxxxxxxx" / _SOCKET_NAME)) > _MAX_ADDRESS_BYTES:
+        return False
+    if any(character in str(root) for character in ":\\\n\r"):
+        return False
+    for path in (root, *root.parents):
+        st = path.stat()
+        if (
+            not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, _uid())
+            or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX)
+        ):
+            return False
+    return True
+
+
 def _trusted_temporary_root() -> Path:
     for candidate in (Path(tempfile.gettempdir()), Path("/tmp")):
         try:
             root = candidate.resolve(strict=True)
-            if len(os.fsencode(root / "sf-xxxxxxxx" / _SOCKET_NAME)) > _MAX_ADDRESS_BYTES:
-                continue
-            if any(character in str(root) for character in ":\\\n\r"):
-                continue
-            for path in (root, *root.parents):
-                st = path.stat()
-                if (
-                    not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, _uid())
-                    or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX)
-                ):
-                    break
-            else:
+            if _trusted_root(root):
                 return root
         except (OSError, RuntimeError):
             continue
@@ -98,6 +103,10 @@ class _SocketLease:
     @property
     def path(self) -> Path:
         return self.directory / _SOCKET_NAME
+
+    def directory_witness(self) -> dict[str, object]:
+        self.check_directory()
+        return {"path": str(self.directory), "dev": self.birth[0], "ino": self.birth[1]}
 
     def check_directory(self) -> None:
         current = self.directory.lstat()
@@ -143,6 +152,43 @@ class _SocketLease:
             os.unlink(_SOCKET_NAME, dir_fd=self.fd)
         self.directory.rmdir()
         os.close(self.fd)
+
+
+def settle_private_socket_directory(witness: object) -> bool:
+    """Dispose only a verified lease after its owning process session is proven gone."""
+    if not isinstance(witness, dict) or set(witness) != {"path", "dev", "ino"}:
+        return False
+    path, dev, ino = witness["path"], witness["dev"], witness["ino"]
+    if type(path) is not str or type(dev) is not int or type(ino) is not int or dev < 0 or ino <= 0:
+        return False
+    directory = Path(path)
+    if not directory.is_absolute() or re.fullmatch(r"sf-[a-z0-9_]{8}", directory.name) is None:
+        return False
+    directory_flag, nofollow_flag = getattr(os, "O_DIRECTORY", None), getattr(os, "O_NOFOLLOW", None)
+    if not isinstance(directory_flag, int) or not isinstance(nofollow_flag, int):
+        return False
+    root = directory.parent
+    fd = None
+    try:
+        if root.resolve(strict=True) != root or not _trusted_root(root):
+            return False
+        try:
+            fd = os.open(directory, os.O_RDONLY | directory_flag | nofollow_flag)
+        except FileNotFoundError:
+            return True
+        owned = os.fstat(fd)
+        if not _directory_is_owned(owned) or _directory_id(owned) != (dev, ino):
+            return False
+        if any(name != _SOCKET_NAME for name in os.listdir(fd)):
+            return False
+        _SocketLease(directory, fd, (dev, ino)).dispose(settled_process=True)
+        fd = None
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 @dataclass(frozen=True)

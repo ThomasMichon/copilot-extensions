@@ -506,6 +506,8 @@ class _FacadeResumeMixin:
                 self._cancel_queued_resume(sid)
                 if native and isinstance(exc, (TransportUnavailableError, PrivateIPCError, TimeoutError)):
                     raise RuntimeError("native_end_unconfirmed") from exc
+                if isinstance(exc, TimeoutError):
+                    raise TransportUnavailableError("session-end-cleanup-deadline") from exc
                 raise
 
     def _remove_ended_session(self, sid: str, snap: SessionSnapshot, *, native: bool = False) -> CoreV2SessionView:

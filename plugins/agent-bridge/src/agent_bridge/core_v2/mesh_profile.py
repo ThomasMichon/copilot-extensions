@@ -182,7 +182,7 @@ def _new_private_tunnel(config: SSHConfig, port: int, *, caller_owned: bool = Fa
 async def establish_owned_forward(
     owner: DriverRemoteVenueTransport, reg: HostRegistration, *,
     readback: ForwardReadback | None = None, caller_owned: bool = False,
-    before_exec: Callable[[int, int], Awaitable[None]] | None = None,
+    before_exec: Callable[[int, int, dict[str, object]], Awaitable[None]] | None = None,
 ) -> TunnelHandle:
     """Establish and authenticate a route while the caller holds its session lock."""
     from .driver_transport import ForwardTunnel
@@ -227,7 +227,13 @@ async def establish_owned_forward(
                 tunnel.on_close = retain_forward(tunnel)
             try:
                 if before_exec is not None:
-                    await tunnel.establish(before_exec=before_exec)
+                    callback = before_exec
+                    socket_forward = tunnel.forward
+
+                    async def publish_forward(guardian: int, native: int) -> None:
+                        await callback(guardian, native, socket_forward.socket_directory_witness())
+
+                    await tunnel.establish(before_exec=publish_forward)
                 else:
                     await tunnel.establish()
             except BaseException:

@@ -625,11 +625,14 @@ async def test_verified_remote_reboot_requires_pinned_venue_and_strict_empty_cen
     transport = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
     hints = [_sample_hint(session_id=reg.session_id, launch_id=_LAUNCH_ID, boot_id=current_boot)] if claim else []
     list_reply = _list_json(hints=hints, instance_boot_id=current_boot)
+    censuses = 0
 
     async def run(command: str, *, timeout: float) -> tuple[int, str, str]:
+        nonlocal censuses
         args = shlex.split(command)
         if "--list-registrations" in args:
             assert "--require-complete" in args
+            censuses += 1
             return 0, list_reply, ""
         proc = await asyncio.create_subprocess_exec(
             sys.executable, *args[1:], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -645,7 +648,13 @@ async def test_verified_remote_reboot_requires_pinned_venue_and_strict_empty_cen
     monkeypatch.setattr(transport, "_ensure_bundle", cached_observer)
     monkeypatch.setattr(transport, "_run_remote", run)
     try:
-        assert await transport.confirm_end_absence(reg.session_id, reg) is confirmed
+        if confirmed:
+            dispatch = AsyncMock(side_effect=AssertionError("confirmed absence must not signal"))
+            assert await transport.stop_exact_host(reg, before_dispatch=dispatch)
+            dispatch.assert_not_awaited()
+            assert censuses == 1
+        else:
+            assert not await transport.confirm_end_absence(reg.session_id, reg)
     finally:
         await transport.aclose()
 

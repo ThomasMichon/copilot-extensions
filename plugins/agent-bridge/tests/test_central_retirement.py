@@ -14,6 +14,7 @@ import textwrap
 import time
 from types import ModuleType, SimpleNamespace
 from typing import Any, Protocol
+from unittest.mock import Mock
 import urllib.request
 
 import pytest
@@ -111,6 +112,46 @@ def test_unresponsive_predecessor_is_forced_through_native_central_pin(generatio
     ]
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained: bool,
+) -> None:
+    from agent_bridge.db import Database
+    from agent_bridge.routing_state import RetirementPublicationRouting, repair_ordinary_deploy_route
+
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    path = tmp_path / "bridge.db"
+    older = routing.publish_active(tmp_path, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+    crashed, _ = routing.publish_active_with_previous(
+        tmp_path, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
+    )
+    monkeypatch.setattr(routing, "_listening", lambda _host, port: port == older.port)
+    monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid == older.pid)
+    observe = Mock(side_effect=lambda pid, birth: (pid, birth) == (crashed.pid, crashed.process_start_time))
+    monkeypatch.setattr(process_exit, "observe_original_exit", observe)
+    db = Database(path)
+    try:
+        db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
+        if retained:
+            assert db.retain_worktree_for_exact_end("held")
+        observed = repair_ordinary_deploy_route(tmp_path, path)
+        if not retained:
+            assert observed["active"]["pid"] == older.pid
+            return
+        assert observed["active"] == crashed.to_dict()
+        assert observed["previous"] == older.to_dict()
+        active, prior = RetirementPublicationRouting(routing, tmp_path, path).publish_active_with_previous_guarded(
+            tmp_path, bind="127.0.0.1", port=31002, pid=302, process_start_time="302",
+            expected_active=crashed, demote_existing=True,
+        )
+        observe.assert_called_once_with(crashed.pid, crashed.process_start_time)
+        assert prior == crashed
+        assert (routing.read_table(tmp_path) or {})["active"] == active.to_dict()
+        assert db.exact_end_worktree_held("held")
+    finally:
+        db.close()
+
+
 def test_source_fallback_refuses_retirement_hold_committed_during_native_wait(
     generations: Generations, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -134,6 +175,7 @@ def test_source_fallback_refuses_retirement_hold_committed_during_native_wait(
         assert outcome["exit_confirmed"] is False
         assert outcome["detail"] == "exact retirement keeps predecessor active"
         assert ("terminate-central", 5.0) not in calls
+        assert "request-central" not in calls
         assert db.exact_end_worktree_held("held")
     finally:
         db.close()

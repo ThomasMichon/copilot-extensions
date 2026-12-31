@@ -248,6 +248,39 @@ async def test_failed_registry_commit_never_reopens_a_legacy_deleted_end(
 
 
 @pytest.mark.asyncio
+async def test_delete_cleanup_deadline_returns_retryable_conflict_without_repeating_stop(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI, HTTPException, Request
+
+    from agent_bridge.routes.sessions import end_session as delete_route
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "delete-cleanup-deadline"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        app = FastAPI()
+        app.state.session_manager = facade
+        request = Request({"type": "http", "app": app})
+        with monkeypatch.context() as patch:
+            patch.setattr(actor, "_verify_unbound_end_absence", AsyncMock(side_effect=TimeoutError))
+            with pytest.raises(HTTPException) as exc:
+                await delete_route(sid, request, force=True)
+        assert exc.value.status_code == 409 and exc.value.detail == "session-end-cleanup-deadline"
+        assert db.exact_end_worktree_held(sid) and transport.stop_calls == 1
+        await delete_route(sid, request, force=True)
+        assert facade._registry.is_ended(sid) and transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("native", [False, True])
 async def test_unkeyed_idle_end_refuses_incomplete_discovery_before_dispatch(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -1842,9 +1875,10 @@ async def test_absence_only_preparation_without_an_assignment_is_reclaimable(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("defer_first", [False, True])
-async def test_ordinary_startup_revisits_split_deletion_only_after_native_exit(
+@pytest.mark.parametrize("has_predecessor", [False, True])
+async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_first: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_first: bool, has_predecessor: bool,
 ) -> None:
     import sqlite3
 
@@ -1882,8 +1916,9 @@ async def test_ordinary_startup_revisits_split_deletion_only_after_native_exit(
         route.mkdir()
         monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(route))
         monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
-        previous = routing.publish_active(
-            route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300",
+        previous = (
+            routing.publish_active(route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+            if has_predecessor else None
         )
         successor, _ = routing.publish_active_with_previous(
             route, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
@@ -1891,6 +1926,7 @@ async def test_ordinary_startup_revisits_split_deletion_only_after_native_exit(
         exited = False
 
         def proof(pid: int, birth: str) -> bool:
+            assert has_predecessor
             assert (pid, birth) == (300, "300")
             return exited
 
@@ -1900,8 +1936,10 @@ async def test_ordinary_startup_revisits_split_deletion_only_after_native_exit(
         app.state.ready = True
         app.state.session_manager = after
         app.state.cold_predecessor = previous
-        await bridge_app._recover_owned_cold(app, successor)
-        assert after.exact_end_cutover_blocked()
+        app.state.cold_recovery_ready = not has_predecessor
+        if has_predecessor:
+            await bridge_app._recover_owned_cold(app, successor)
+            assert after.exact_end_cutover_blocked()
         exited = True
         await bridge_app._recover_owned_cold(app, successor)
         if defer_first:

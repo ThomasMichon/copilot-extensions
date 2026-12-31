@@ -775,7 +775,7 @@ class DriverRemoteVenueTransport:
 
     async def _open_forward(
         self, reg: HostRegistration, *, caller_owned: bool = False,
-        before_exec: Callable[[int, int], Awaitable[None]] | None = None,
+        before_exec: Callable[[int, int, dict[str, object]], Awaitable[None]] | None = None,
     ) -> TunnelHandle:
         lock = self._borrow_cleanup_lock(reg.session_id)
         try:
@@ -916,17 +916,17 @@ class DriverRemoteVenueTransport:
         self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch | None = None,
         forward_custody: Callable[[dict[str, object] | None], Awaitable[None]] | None = None,
     ) -> bool:
+        from .stop_forward_custody import known_stop_absence
         require_identity = before_dispatch is not None
         if not await self._settle_unclosed_tunnels(reg.session_id):
             raise TransportUnavailableError("pending-tunnel-cleanup")
         if require_identity:
             if reg.boot_id is None or reg.host_start_ticks is None:
                 return False
-            if reg.pidns and await self.confirm_end_absence(reg.session_id, reg):
-                if await self.list_registrations_for_end(reg.session_id):
-                    return False
-                self._secrets.pop((reg.session_id, reg.launch_id), None)
-                return True
+            if (absent := await known_stop_absence(self, reg)) is not None:
+                if absent:
+                    self._secrets.pop((reg.session_id, reg.launch_id), None)
+                return absent
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
             from .mesh_profile import GeneratedForwardUnavailable
@@ -940,8 +940,8 @@ class DriverRemoteVenueTransport:
             complete = False
             try:
                 if caller_owned and forward_custody is not None:
-                    async def store_gated_births(guardian: int, native: int) -> None:
-                        witness = capture_stop_forward_births(guardian, native)
+                    async def store_gated_births(guardian: int, native: int, directory: dict[str, object]) -> None:
+                        witness = capture_stop_forward_births(guardian, native, directory=directory)
                         await forward_custody(witness)
                         self._stop_forward_witnesses[reg.session_id] = witness
 
