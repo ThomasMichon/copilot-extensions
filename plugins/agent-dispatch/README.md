@@ -949,6 +949,8 @@ config switch.
 For the opt-in Linux native handoff, a receiver can use `EpochTaskQueue` with an
 explicit writer epoch for the existing database inode. Ordinary, pooled, and
 re-entrant handles borrow that epoch until their SQLite operation closes.
+An unfinished cursor is finalized before releasing the checkout, including
+an autocommit statement with unconsumed `RETURNING` rows.
 The owner cannot advance it while an operation is admitted, and a stale
 receiver cannot use a cached handle or write through background queue cleanup.
 Task creation holds admission through any post-commit payload spill and its

@@ -114,6 +114,41 @@ def test_epoch_cannot_authorize_a_replacement_database(tmp_path: Path) -> None:
         advance_writer_epoch(database, previous=1, successor=2)
 
 
+@pytest.mark.parametrize("release", ["context", "close"])
+def test_unconsumed_returning_cannot_write_after_pooled_checkout_release(
+    tmp_path: Path, release: str,
+) -> None:
+    database = tmp_path / "tasks.db"
+    seed = TaskQueue(database)
+    seed.create("first", repo="example.invalid/fixture/queue", now=100)
+    seed.create("second", repo="example.invalid/fixture/queue", now=100)
+    seed.close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    queue = EpochTaskQueue(QueueWriterEpoch(database, 1), reuse_connections=True)
+    try:
+        if release == "context":
+            with queue._connect() as conn:
+                cursor = conn.execute("UPDATE tasks SET updated_at=200 RETURNING updated_at")
+                assert cursor.fetchone()[0] == 200 and not conn.in_transaction
+        else:
+            conn = queue._connect()
+            cursor = conn.cursor()
+            cursor.execute("UPDATE tasks SET updated_at=200 RETURNING updated_at")
+            assert cursor.fetchone()[0] == 200 and not conn.in_transaction
+            conn.close()
+        advance_writer_epoch(database, previous=1, successor=2)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed cursor"):
+            cursor.fetchall()
+        successor = EpochTaskQueue(QueueWriterEpoch(database, 2))
+        try:
+            with successor._connect() as conn:
+                assert [row[0] for row in conn.execute("SELECT updated_at FROM tasks")] == [200, 200]
+        finally:
+            successor.close()
+    finally:
+        queue.close()
+
+
 def test_unkeyed_create_holds_epoch_through_postcommit_spill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -193,3 +228,33 @@ def test_visible_epoch_does_not_authorize_checkout_when_sync_fails(
             EpochTaskQueue(QueueWriterEpoch(database, 1))
     admitted = EpochTaskQueue(QueueWriterEpoch(database, 1))
     admitted.close()
+
+
+def test_epoch_checkout_durability_work_stays_constant_with_pool_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "tasks.db"
+    ordinary = TaskQueue(database, reuse_connections=True)
+    advance_writer_epoch(database, previous=None, successor=1)
+    guarded = EpochTaskQueue(QueueWriterEpoch(database, 1), reuse_connections=True)
+    sync = os.fsync
+    work: list[bool] = []
+
+    def observe_sync(fd: int) -> None:
+        work.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", observe_sync)
+    try:
+        with ordinary._connect() as conn:
+            conn.execute("SELECT COUNT(*) FROM tasks").fetchone()
+        assert work == []
+        with guarded._connect() as first:
+            first.execute("SELECT COUNT(*) FROM tasks").fetchone()
+        with guarded._connect() as second:
+            assert second is first
+            second.execute("SELECT COUNT(*) FROM tasks").fetchone()
+        assert work == [False, True, False, True]
+    finally:
+        ordinary.close()
+        guarded.close()

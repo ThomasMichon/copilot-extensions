@@ -6,11 +6,15 @@ import os
 import sqlite3
 import threading
 from types import TracebackType
-from typing import Any, Literal
+from collections.abc import Callable
+from typing import Any, Literal, TypeVar, overload
+from weakref import WeakSet
 
 from .queue import TaskQueue, _ClosingConnection, _PooledConnection
 from .queue_common import CreationOutcome, Task
 from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+
+_Cursor = TypeVar("_Cursor", bound=sqlite3.Cursor)
 
 
 class _EpochConnection(sqlite3.Connection):
@@ -21,6 +25,34 @@ class _EpochConnection(sqlite3.Connection):
         self._epoch_lock = threading.Lock()
         self._epoch_fd: int | None = None
         self._epoch_owner: tuple[int, threading.Thread] | None = None
+        self._cursors: WeakSet[sqlite3.Cursor] = WeakSet()
+
+    @overload
+    def cursor(self, factory: None = None) -> sqlite3.Cursor: ...
+
+    @overload
+    def cursor(self, factory: Callable[[sqlite3.Connection], _Cursor]) -> _Cursor: ...
+
+    def cursor(self, factory: Callable[[sqlite3.Connection], sqlite3.Cursor] | None = None) -> sqlite3.Cursor:
+        cursor = super().cursor() if factory is None else super().cursor(factory)
+        self._cursors.add(cursor)
+        return cursor
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
+        return self.cursor().executemany(sql, parameters)
+
+    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        return self.cursor().executescript(sql_script)
+
+    def finish_cursors(self) -> None:
+        # RETURNING statements can still commit during finalization even when
+        # SQLite reports that no explicit transaction is active.
+        for cursor in tuple(self._cursors):
+            cursor.close()
+            self._cursors.discard(cursor)
 
     def bind_epoch(self, fd: int) -> None:
         with self._epoch_lock:
@@ -44,16 +76,25 @@ class _EpochConnection(sqlite3.Connection):
                 os.close(fd)
 
     def close(self) -> None:
+        self.finish_cursors()
         super().close()
         self.release_epoch()
 
 
 class _EpochClosingConnection(_ClosingConnection, _EpochConnection):
-    pass
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
+        self.finish_cursors()
+        return super().__exit__(exc_type, exc_value, traceback)
 
 
 class _EpochPooledConnection(_PooledConnection, _EpochConnection):
     def close(self) -> None:
+        self.finish_cursors()
         try:
             super().close()
         finally:
@@ -65,6 +106,7 @@ class _EpochPooledConnection(_PooledConnection, _EpochConnection):
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> Literal[False]:
+        self.finish_cursors()
         try:
             return super().__exit__(exc_type, exc_value, traceback)
         finally:
