@@ -1,0 +1,9 @@
+{
+  "comment": "Trim useful-autonomy.mdc phrasing to restore agent-conduct-guidance within the 9,558-byte rules ratchet after #17952",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    }
+  ]
+}
