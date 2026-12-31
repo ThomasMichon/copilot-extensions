@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from .bridge_fleet_inventory import validate_report
+from .federation_bridge_projection import validate_bridge_inventory_report
 from .federation_wire import CollectionStatus
 
 if TYPE_CHECKING:
@@ -201,7 +201,7 @@ async def local_bridge_inventory(
     started = time.monotonic()
     raw = await _local_get_json(client, "/api/v1/bridges?local_only=true")
     finished = time.monotonic()
-    report = validate_report(raw)
+    report = validate_bridge_inventory_report(raw)
     elapsed = max(0.0, finished - started)
     offset = report.get("freshness_sample_offset_s")
     if isinstance(offset, (int, float)) and not isinstance(offset, bool):

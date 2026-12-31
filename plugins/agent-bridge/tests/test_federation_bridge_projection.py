@@ -1618,6 +1618,72 @@ def test_huge_int_age_does_not_abort_reap_and_legacy_vs_coverage_http_modes() ->
     assert cov["fleet_summary"]["unreachable_count"] == 2
 
 
+@pytest.mark.asyncio
+async def test_malformed_local_change_triggers_invalidation_instead_of_advancing_baseline() -> None:
+    import httpx
+    from agent_bridge.federation_bridge_publisher import BridgeInventoryPublisher
+    from agent_bridge.federation_spoke_client import FederationSpokeClient
+
+    local_app = FastAPI()
+    malformed_row = _bridge_row(handle="wt-bad-local", machine="box-loc")
+    malformed_row["sources"] = None
+    state_holder: dict[str, Any] = {
+        "report": _fresh_local_report(
+            host="box-loc",
+            machine="box-loc",
+            bridges=[_bridge_row(handle="wt-ok-local", machine="box-loc")],
+        )
+    }
+
+    @local_app.get("/api/v1/bridges")
+    async def _bridges(local_only: bool = False) -> dict[str, Any]:
+        assert local_only is True
+        return dict(state_holder["report"])
+
+    async def _noop_rpc(_req: Any) -> Any:
+        raise AssertionError("unexpected rpc")
+
+    spoke_client = FederationSpokeClient(
+        FederationSpokeConfig(
+            endpoint="https://hub.example/agent-bridge-hub",
+            token="spoke-secret",  # noqa: S106
+            spoke_id="spoke-loc",
+        ),
+        spoke_id="spoke-loc",
+        epoch="ep-loc",
+        rpc_handler=_noop_rpc,
+    )
+    spoke_client._connected_event.set()
+    store = FederationHubStore(hub_id="hub-loc")
+    _register_capable_spoke(store, spoke_id="spoke-loc", epoch="ep-loc", machine="box-loc", route_host="box-loc")
+
+    pub = BridgeInventoryPublisher(spoke_client, renew_interval_s=0.01)
+    pub.attach(enabled=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=local_app), base_url="http://local"
+    ) as asgi:
+        # 1. Valid baseline uploaded and retained on Hub.
+        await pub.sync(asgi, generation=1, current_generation=lambda: 1, force_full=False)
+        f1 = parse_wire_frame(spoke_client._prepare_outbound(spoke_client._outbound.get_nowait()))
+        assert isinstance(f1, StateDeltaFrame) and f1.action == "upsert"
+        assert store.apply_delta(f1)
+        assert store.project_bridges_fleet()["complete"] is True
+
+        # 2. Malformed change (sources: null) must invalidate on Hub instead of advancing baseline.
+        state_holder["report"] = _fresh_local_report(
+            host="box-loc",
+            machine="box-loc",
+            bridges=[malformed_row],
+        )
+        await pub.sync(asgi, generation=1, current_generation=lambda: 1, force_full=False)
+        f2 = parse_wire_frame(spoke_client._prepare_outbound(spoke_client._outbound.get_nowait()))
+        assert isinstance(f2, StateDeltaFrame) and f2.action == "remove"
+        assert store.apply_delta(f2)
+        assert pub._prev_semantic is None
+        assert store.project_bridges_fleet()["complete"] is False
+
+
+
 
 
 
