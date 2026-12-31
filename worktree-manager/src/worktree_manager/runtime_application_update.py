@@ -205,24 +205,25 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
 
                     if cached_root is not None:
                         try:
-                            expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                            expected_commit, expected_tree, acquired_footprint = _prepare_from_acquire(
                                 cached_root, compact=False,
                             )
                         except SourceAcquisitionError:
                             # Preserve the cached checkout untouched and retry via a clean disposable clone.
-                            expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                            expected_commit, expected_tree, acquired_footprint = _prepare_from_acquire(
                                 acquisition_root, compact=True,
                             )
                     else:
-                        expected_commit, expected_tree, footprint = _prepare_from_acquire(
+                        expected_commit, expected_tree, acquired_footprint = _prepare_from_acquire(
                             acquisition_root, compact=True,
                         )
-                    if footprint is None:
+                    if acquired_footprint is None:
                         return self_install.SelfUpdateResult(
                             action="already-current",
                             previous=previous,
                             version=previous,
                         )
+                    footprint = acquired_footprint
                 applications = application_footprints.plan(
                     footprint, root.parent, selected=("worktree-manager",),
                 )

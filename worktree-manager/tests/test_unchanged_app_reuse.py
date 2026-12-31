@@ -1,6 +1,7 @@
 """Tests for verified unchanged-application reuse fast path (Slice 4c / #17736)."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 import os
 from pathlib import Path
@@ -222,7 +223,7 @@ def test_manager_self_update_reuses_healthy_slot_without_prepare_footprint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from contextlib import contextmanager
-    from worktree_manager import self_install
+    from worktree_manager import promoted_footprint, self_install
 
     repo, c1, t1, _c2, _t2 = _init_repo(tmp_path)
     apps = tmp_path / "apps"
@@ -231,11 +232,11 @@ def test_manager_self_update_reuses_healthy_slot_without_prepare_footprint(
     resolved = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, t1, c1, main_head=c1)
 
     @contextmanager
-    def _fake_acquire(*_a: Any, **_kw: Any):
+    def _fake_acquire(*_a: Any, **_kw: Any) -> Iterator[ResolvedSource]:
         yield resolved
 
     @contextmanager
-    def _no_override(*_a: Any, **_kw: Any):
+    def _no_override(*_a: Any, **_kw: Any) -> Iterator[None]:
         yield None
 
     prepare_called = {"n": 0}
@@ -248,7 +249,7 @@ def test_manager_self_update_reuses_healthy_slot_without_prepare_footprint(
     monkeypatch.setattr(runtime_application_update, "resolve_leased_promoted_override", _no_override)
     monkeypatch.setattr(runtime_application_update, "prepare_footprint", _fail_if_called)
     monkeypatch.setattr(runtime_application_update, "preparer", lambda: tmp_path / "prep.py")
-    monkeypatch.setattr(runtime_application_update.promoted_footprint, "validate_promoted_commit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *_a, **_kw: None)
     monkeypatch.setattr(self_install, "_binstubs_are_stale", lambda **_kw: False)
     monkeypatch.setattr(reuse, "_default_is_complete", lambda _r, _v, _h: True)
 
@@ -358,8 +359,12 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
         return {name: output / name / "snapshot" for name in names}
 
     @contextmanager
-    def _no_override(*_a: Any, **_kw: Any):
+    def _no_override(*_a: Any, **_kw: Any) -> Iterator[None]:
         yield None
+
+    def _fake_sync_marketplace(resolved: ResolvedSource, **_kw: Any) -> Path:
+        synced_commits.append(resolved.commit)
+        return tmp_path / "mp"
 
     monkeypatch.setattr(runtime_source_update, "configured_source", lambda: RuntimeSource("main", repo=str(repo)))
     monkeypatch.setattr(runtime_source_update, "_on_profile_new_footprint", lambda: True)
@@ -370,10 +375,7 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["agent-worktrees"])
     monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory)
     monkeypatch.setattr(main_marketplace, "has_interrupted_mirror", lambda: False)
-    monkeypatch.setattr(
-        main_marketplace, "sync_main_marketplace",
-        lambda resolved, **_kw: (synced_commits.append(resolved.commit), tmp_path / "mp")[1],
-    )
+    monkeypatch.setattr(main_marketplace, "sync_main_marketplace", _fake_sync_marketplace)
     monkeypatch.setattr(reuse, "_default_is_complete", lambda _r, _v, _h: True)
 
     # 1. Incremental update (c1 -> c2, only agent-bridge changed): prepares ONLY agent-bridge & agent-worktrees,
