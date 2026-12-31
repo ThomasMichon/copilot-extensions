@@ -176,7 +176,11 @@ qualifying or recovering authority; no mandatory schema or sibling is required.
 
 Reuse within current scope across ordinary revisions and bounded retries.
 Explicit pins, single attempts, budgets, expiry, revocation and holds remain
-binding; unknown effects need owner-led reconciliation, not replay. A plan or
+binding; unknown effects need diagnostic evidence capture and owner-led
+reconciliation before any retry -- not blind replay that destroys failure
+evidence or duplicates an unverified write. Once failure evidence is preserved
+and the prior attempt is confirmed not still active, proceed with supported
+recovery or bounded retry rather than stopping at a log entry. A plan or
 receipt is not permission. Carry references, limits and current changes through
 every checkpoint/handoff, and continue independent authorized work rather than
 asking another generic continue-or-pause question. Prepare a pending decision

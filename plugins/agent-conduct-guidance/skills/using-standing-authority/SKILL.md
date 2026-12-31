@@ -59,8 +59,13 @@ and CI still apply to the rebased head, including any fresh review the push
 triggers.
 
 Preserve authored content and other owners' work (including commits someone else
-pushed to the branch), required review and CI, and explicit holds. Unknown prior
-effects need reconciliation, not replay. Ask for intent-changing conflicts or
+pushed to the branch), required review and CI, and explicit holds. When a prior
+operation failed or its outcome is uncertain, capture diagnostic evidence (logs,
+stderr, exit status, process/custody state) and reconcile through its owner
+before restarting or retrying so recovery does not destroy what went wrong or
+duplicate an unverified non-idempotent write; once evidence is preserved and
+the prior run is confirmed not still active, proceed with supported recovery or
+a bounded retry rather than logging and stopping. Ask for intent-changing conflicts or
 missing authority for destructive discard, deployment, access changes or
 unrelated service repair; ordinary PR maintenance does not waive those
 boundaries. Branches and PRs the agent did not create stay with their owners.
@@ -138,8 +143,13 @@ of the granted scope and binds whoever drafted it. So do not invent an expiry:
 draft options valid until the task completes, revocation or a hold, and add a
 time window only when a real constraint requires one.
 Record actual use when the grant limits repetitions; do not reset it at a new
-session, branch or handoff. Unknown admission/outcome requires the existing
-owner's observation/idempotency recovery, not blind replay.
+session, branch or handoff. When a prior attempt failed or its outcome is
+uncertain, capture diagnostic evidence (logs, stderr, exit status,
+process/custody state) and verify via the existing owner that it is not still
+running or already committed before retrying or restarting -- avoiding blind
+replay means preserving failure evidence and not duplicating an unverified
+non-idempotent write, not refusing supported restarts or bounded retries once
+evidence is captured.
 An operation outside the selector, a changed owner/information flow or increased
 blast radius needs the affected scope decision unless already covered.
 

@@ -151,15 +151,23 @@ installer.
 
 Only the lifecycle owner may perform its authorized bounded central-service
 cutover. Session hosts, keepers, session-owned processes and foreground clients
-are not central-service retirement targets. No broad name-based kills,
-unrequested restart, forced update or reboot to clear an error.
+are not central-service retirement targets. Before restarting a failed service
+or retrying a failed update, capture diagnostic evidence (logs, stderr, exit
+status, process/PID and custody state) so recovery does not destroy what went
+wrong the first time. Once evidence is preserved and the prior run is confirmed
+not still active, execute the supported restart, repair, or bounded retry
+within granted authority rather than logging the failure and stopping (still no
+broad name-based kills, unrequested all-agent-terminating restarts, forced
+updates or reboots without explicit authority).
 Preserve automatic-update inhibition and operator holds within their actual
 scope; automatic-only inhibition does not suppress an authorized explicit
 manual update. Real user revocation or a target exclusion still does.
 
 Persist intent and returned identities before proceeding. Reconcile unknown
-effects with the original owner before any retry; a timeout is not proof the
-update failed. Verify the selected environment before advancing the cohort.
+effects and capture diagnostic logs/state with the original owner before any
+retry; a timeout is not proof the update failed, and once failure evidence is
+preserved and clear custody is confirmed, run the supported recovery or bounded
+retry rather than stopping at a log entry. Verify the selected environment before advancing the cohort.
 A partial failure pauses cohort advancement, not permitted diagnosis or repair.
 Retain the failed lane's obligations; do not claim fleet-wide success.
 
