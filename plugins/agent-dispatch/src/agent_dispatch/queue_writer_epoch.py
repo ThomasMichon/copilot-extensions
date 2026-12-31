@@ -7,8 +7,8 @@ import re
 import stat
 import sys
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,6 +17,10 @@ from .queue_records import TaskError
 
 class WriterEpochRefused(TaskError):
     """The queue cannot establish the expected writer generation."""
+
+
+class WriterEpochTransferUnconfirmed(WriterEpochRefused):
+    """Some enrolled writer markers may have changed; never replay blindly."""
 
 
 def _lock_file(database: Path) -> Path:
@@ -154,6 +158,41 @@ def advance_writer_epoch(database: Path, *, previous: int | None, successor: int
         raise WriterEpochRefused("queue writer epoch publication is unconfirmed") from None
     finally:
         os.close(fd)
+
+
+def advance_enrolled_writer_epochs(
+    databases: tuple[tuple[Path, tuple[int, int]], ...], *, previous: int, successor: int,
+    before_publication: Callable[[], None],
+) -> None:
+    """Exclude every old checkout before publishing any member of an existing set."""
+    if sys.platform != "linux" or (
+        type(previous) is not int or type(successor) is not int or not 1 <= previous < successor < 10**19
+        or not databases or len({identity for _, identity in databases}) != len(databases)
+        or len({path for path, _ in databases}) != len(databases)
+    ):
+        raise WriterEpochRefused("writer transfer requires distinct enrolled databases and a newer epoch")
+    staged: list[tuple[Path, tuple[int, int]]] = []
+    with ExitStack() as stack:
+        try:
+            for path, identity in sorted(databases):
+                lock = _lock_file(path)
+                state = lock.with_suffix("")
+                fd = _open_lock(lock, shared=False)
+                stack.callback(os.close, fd)
+                if (
+                    _database_identity(path) != identity or os.pread(fd, 2, 0) != b"A"
+                    or _read(state) != (previous, identity)
+                ):
+                    raise WriterEpochRefused("writer transfer predecessor custody changed")
+                staged.append((state, identity))
+        except OSError:
+            raise WriterEpochRefused("writer transfer predecessor custody is unavailable") from None
+        before_publication()
+        try:
+            for state, identity in staged:
+                _publish(state, successor, identity)
+        except OSError:
+            raise WriterEpochTransferUnconfirmed("writer transfer publication is unconfirmed") from None
 
 
 @contextmanager
