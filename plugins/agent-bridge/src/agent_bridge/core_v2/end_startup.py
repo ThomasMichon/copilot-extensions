@@ -134,7 +134,8 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
             return owner
         if not stop_preparer_absent(payload.get("preparer")):
             return None
-        if payload.get("forward_pending"):
+        forward_settled = payload.get("recovery") is True and payload.get("forward_settled") is True
+        if payload.get("forward_pending") and not forward_settled:
             forward = payload.get("forward")
             pending = (
                 not stop_preparer_boot_changed(payload.get("preparer"))

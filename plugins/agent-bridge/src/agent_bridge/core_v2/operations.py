@@ -372,9 +372,11 @@ class OperationStore:
         self, *, scope: str, dedup_key: str, owner: str, replacement: str, expected: dict[str, Any],
         birth: dict[str, object] | None = None,
     ) -> bool:
+        """Transfer after absence is verified, keeping that proof across recovery owners."""
         return self._write_end_result(
             "UPDATE v2_operations SET result_json=json_set(result_json,"
-            "'$.preparing',?,'$.preparer',json(?),'$.recovery',json('true')), updated_at=? "
+            "'$.preparing',?,'$.preparer',json(?),'$.recovery',json('true'),"
+            "'$.forward_settled',json('true')), updated_at=? "
             "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
             "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
             "AND json(result_json)=json(?)",

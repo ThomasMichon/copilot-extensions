@@ -819,6 +819,90 @@ async def test_exact_stop_refuses_untrackable_preparer_before_retaining_assignme
 
 
 @pytest.mark.asyncio
+async def test_same_boot_successor_reuses_forward_absence_proven_by_prior_recovery(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.stop_forward_custody import capture_stop_preparer
+
+    transport = _FakeTransport("ssh:fixture")
+    before, db = reopen_facade(transport)
+    sid, key, owner = "forward-proof-survives", "key", "prior-boot"
+    scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+    birth = capture_stop_preparer()
+    assert birth is not None
+    before_boot = {**birth, "boot": "4aea35ef-e38b-4416-be87-c3a28020fd10"}
+    assert birth["boot"] != before_boot["boot"]
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        store = before.engine._store
+        store.acquire(
+            scope=scope, dedup_key=key, kind="end-stop",
+            payload={"launch_id": before._require_record(sid).launch_id},
+        )
+        assert store.reserve_end_preparation(
+            scope=scope, alternate=alternate, dedup_key=key, owner=owner, birth=before_boot,
+        )
+        assert store.retain_end_forward(scope=scope, dedup_key=key, owner=owner, forward=None)
+        assert before._retain_end_worktree(sid, receipt=(scope, key))
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    script = """
+import asyncio
+import os
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+from agent_bridge.core_v2.end_startup import _prepare
+from agent_bridge.core_v2.operations import AsyncOperationCoordinator, OperationStore
+from agent_bridge.core_v2.session_view import SessionRegistryStore
+from agent_bridge.db import Database
+
+root, sid = Path(sys.argv[1]), sys.argv[2]
+db = Database(root / "bridge.db")
+db.withdraw_exact_end_worktree_hold = lambda *_args: os._exit(0)
+facade = SimpleNamespace(
+    _closed=False, _end_turn_scope=lambda _sid: nullcontext(), _legacy_db=lambda: db,
+    _engine=SimpleNamespace(_coordinator=AsyncOperationCoordinator(OperationStore(root / "ops.db"))),
+    _registry=SessionRegistryStore(root / "registry.db"),
+)
+asyncio.run(_prepare(facade, sid))
+raise AssertionError("startup never reached the transferred hold withdrawal")
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, str(tmp_path), sid, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, error = await asyncio.wait_for(child.communicate(), 5)
+        assert child.returncode == 0, error.decode()
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+
+    after, db = reopen_facade(transport)
+    try:
+        transferred = after.engine._store.get(scope=scope, dedup_key=key)
+        assert transferred is not None and transferred.result is not None
+        payload = transferred.result
+        assert payload["preparing"] != owner and payload["preparer"]["boot"] == birth["boot"]
+        assert payload["forward_pending"] and payload["forward"] is None
+        assert payload["forward_settled"] is True and db.exact_end_worktree_held(sid)
+        assert await after.reattach_session_hosts() == 1
+        assert not db.exact_end_worktree_held(sid) and transport.stop_calls == 0
+        receipt = after.engine._store.get(scope=scope, dedup_key=key)
+        assert receipt is not None and receipt.result is None
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fails_at", ["withdraw", "clear"])
 async def test_transferred_startup_preparation_retries_cleanup_in_the_same_process(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
