@@ -281,7 +281,7 @@ class LocalForward:
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
-    def job_process_id(self) -> int | None:
+    def single_job_process_id(self) -> int | None:
         if self._require_job and self._proc is not None and self._proc.returncode is None:
             return self._proc.pid
         return None
@@ -313,7 +313,7 @@ class LocalForward:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                **({"require_job": True} if self._require_job else {}),
+                **({"require_job": True, "single_job_only": True} if self._require_job else {}),
                 **redaction_kwargs(self._redact),
             )
             self._proc = proc

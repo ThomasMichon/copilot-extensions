@@ -764,6 +764,8 @@ off when a Host claim cannot be cleared. Native idle end keeps the assignment
 if a subscriber arrives during final cleanup. Linux SSH stop forwards are
 caller-owned; recovery verifies that their recorded local process scope is
 gone before releasing placement after a crash.
+Windows exact stops require a direct Job-owned SSH forward; brokered proxy
+forwards with separate process custody refuse before dispatch.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

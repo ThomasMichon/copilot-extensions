@@ -675,6 +675,7 @@ async def test_windows_stop_forward_requires_job_and_observes_saved_root_identit
     await forward.establish()
     awaited = spawn.await_args
     assert awaited is not None and awaited.kwargs["require_job"] is True
+    assert awaited.kwargs["single_job_only"] is True
     birth = Mock(return_value="133802969600000000")
     gone_native = Mock(return_value=gone)
     monkeypatch.setattr(diagnostics, "process_start_time", birth)
@@ -683,6 +684,44 @@ async def test_windows_stop_forward_requires_job_and_observes_saved_root_identit
     assert stop_forward_custody.stop_forward_absent(witness) is gone
     birth.assert_called_once_with(4321)
     gone_native.assert_called_once_with(4321, "133802969600000000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("jump", [False, True])
+async def test_exact_windows_forward_refuses_separate_proxy_custody_before_launch(
+    monkeypatch: pytest.MonkeyPatch, jump: bool,
+) -> None:
+    from ssh_manager import SSHConfig, proxy
+    from ssh_manager.proxy_jump import JumpRoute
+
+    monkeypatch.setattr(proxy, "_is_windows", lambda: True)
+    ssh = AsyncMock(side_effect=AssertionError("must not start SSH"))
+    broker = Mock(side_effect=AssertionError("must not start a proxy broker"))
+    monkeypatch.setattr(proxy, "_spawn_owned", ssh)
+    monkeypatch.setattr(proxy, "_ProxyBroker", broker)
+    config = SSHConfig(host_alias="fixture", proxy_command=None if jump else "fixture-proxy")
+    route = cast(JumpRoute, SimpleNamespace()) if jump else None
+    with pytest.raises(ValueError, match="separate process custody"):
+        await proxy._create_prepared_ssh(
+            ("ssh", "fixture"), config, route, {}, require_job=True, single_job_only=True,
+        )
+    ssh.assert_not_awaited()
+    broker.assert_not_called()
+
+
+def test_root_exit_cannot_settle_an_unqualified_broker_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zdd import process_exit
+
+    from agent_bridge.core_v2 import stop_forward_custody
+
+    root_pid, proxy_pid, birth = 4321, 4322, "133802969600000000"
+    absent = Mock(side_effect=lambda pid, _: pid == root_pid)
+    monkeypatch.setattr(stop_forward_custody, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(process_exit, "observe_original_exit", absent)
+    assert absent(root_pid, birth) and not absent(proxy_pid, birth)
+    absent.reset_mock()
+    assert not stop_forward_custody.stop_forward_absent({"windows_job": [root_pid, birth]})
+    absent.assert_not_called()
 
 
 @pytest.mark.asyncio
