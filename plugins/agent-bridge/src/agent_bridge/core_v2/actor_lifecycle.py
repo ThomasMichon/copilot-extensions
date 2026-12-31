@@ -164,6 +164,7 @@ class _SessionActorLifecycleMixin:
         scope = end_stop_scope(actor.session_id, internal=internal)
         alternate = end_stop_scope(actor.session_id, internal=not internal)
         payload = {"launch_id": launch_id}
+        local_receipt = (scope, dedup_key, launch_id) if dedup_key is not None else None
         idle_driver = actor.driver if if_idle else None
         idle_client = getattr(idle_driver, "acp_client", None)
         idle_connection = getattr(idle_client, "_connection", None)
@@ -305,11 +306,16 @@ class _SessionActorLifecycleMixin:
                             if not dispatched:
                                 check_target(sends_stop=False)
                                 begin_dispatch()
-                            if on_stop is not None:
+                            if on_stop is not None and (
+                                local_receipt is None or actor._end_local_teardown_receipt != local_receipt
+                            ):
                                 try:
                                     on_stop()
                                 except Exception as exc:
                                     raise _EndStopUnconfirmed("session-end-teardown-unconfirmed") from exc
+                                # Durable queue deletions are idempotent under the hold.
+                                # The live turn generation belongs to this actor only.
+                                actor._end_local_teardown_receipt = local_receipt
 
                         check_target(sends_stop=reg is not None)
                         if retain_assignment is not None:

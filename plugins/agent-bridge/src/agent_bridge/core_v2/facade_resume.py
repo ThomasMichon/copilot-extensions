@@ -697,12 +697,12 @@ class _FacadeResumeMixin:
             cleared = facade._registry.clear_pending_prompts(sid) + facade._clear_legacy_managed_queue(sid)
             if cleared:
                 facade._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
-        facade._turn_generations[sid] = facade._turn_generations.get(sid, 0) + 1
         handle = facade._turn_handles.get(sid)
         if handle is not None and (cancel_turn or not handle.dispatched):
-            handle.interrupted = True
             if not handle.dispatched:
                 facade._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+            handle.interrupted = True
+        facade._turn_generations[sid] = facade._turn_generations.get(sid, 0) + 1
 
     @contextlib.contextmanager
     def _starting_scope(

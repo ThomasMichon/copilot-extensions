@@ -113,6 +113,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._confirmed_stopped = False
         self._preserve_end_ownership = False
         self._end_retirement_held = False
+        self._end_local_teardown_receipt: tuple[str, str, str | None] | None = None
         self._reattached_host = False
         self._last_reattach_absent = False
         self._closing = False

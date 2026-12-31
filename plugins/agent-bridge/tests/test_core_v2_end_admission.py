@@ -254,8 +254,9 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
 
 
 @pytest.mark.asyncio
-async def test_confirmed_stop_retries_failed_queue_cleanup_without_redispatch(
-    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("failure_at", ["queue", "close"])
+async def test_confirmed_stop_retries_incomplete_local_cleanup_without_redispatch(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: str,
 ) -> None:
     class Census(_FakeTransport):
         async def confirm_end_absence(self, sid: str, original: HostRegistration) -> bool:
@@ -267,25 +268,42 @@ async def test_confirmed_stop_retries_failed_queue_cleanup_without_redispatch(
     try:
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        close = actor._close_local_connection
         admit = facade._admit_stop_turn
-        fail_once = True
+        initial_generation = facade._turn_generations.get(sid, 0)
+        generations: list[int] = []
+        pending_failure = True
 
         def finish_queue(*args: Any, **kwargs: Any) -> None:
-            nonlocal fail_once
+            nonlocal pending_failure
             assert transport.stop_calls == 1
-            if fail_once:
-                fail_once = False
+            if pending_failure and failure_at == "queue":
+                pending_failure = False
                 raise OSError("fixture: queue unavailable")
             admit(*args, **kwargs)
+            generations.append(facade._turn_generations[sid])
+
+        async def close_connection() -> None:
+            nonlocal pending_failure
+            if pending_failure and failure_at == "close":
+                pending_failure = False
+                raise OSError("fixture: close unavailable")
+            await close()
 
         monkeypatch.setattr(facade, "_admit_stop_turn", finish_queue)
-        with pytest.raises(TransportUnavailableError, match="teardown-unconfirmed"):
+        monkeypatch.setattr(actor, "_close_local_connection", close_connection)
+        error = "teardown-unconfirmed" if failure_at == "queue" else "close unavailable"
+        with pytest.raises(TransportUnavailableError, match=error):
             await facade.end_session(sid, force=True, dedup_key=key)
+        assert generations == ([] if failure_at == "queue" else [initial_generation + 1])
         receipt = facade.engine._store.get(scope=f"session:{sid}", dedup_key=key)
         assert receipt is not None and receipt.status.value == "pending" and receipt.result
         assert db.exact_end_worktree_held(sid)
         ended = await facade.end_session(sid, force=True, dedup_key=key)
         assert ended.status.value == "ended" and transport.stop_calls == 1
+        assert generations == [initial_generation + 1]
         assert not db.exact_end_worktree_held(sid)
     finally:
         await facade.shutdown_core_v2()
