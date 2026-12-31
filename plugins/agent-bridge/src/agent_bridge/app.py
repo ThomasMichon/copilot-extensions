@@ -845,7 +845,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
             from .config import config_dir
             from .self_retire import (
-                cutover_transition_owns_retirement,
                 initial_self_retire_status,
                 retire_check,
             )
@@ -883,21 +882,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     status["confirms"] = 0
                     continue
                 try:
-                    cutover_defer = await asyncio.to_thread(
-                        cutover_transition_owns_retirement, config_dir(),
+                    superseded, ready, why = await asyncio.to_thread(
+                        retire_check, config_dir(), my_pid, my_gen,
+                        lambda: _count_active_sessions(mgr, served_view(db)),
                     )
-                    if cutover_defer is not None:
-                        superseded, ready, why = False, False, cutover_defer
-                    else:
-                        superseded, ready, why = await asyncio.to_thread(
-                            retire_check, config_dir(), my_pid, my_gen,
-                            lambda: _count_active_sessions(mgr, served_view(db)),
-                        )
-                        if superseded or getattr(app.state, "source_retire_drain", None):
-                            handoff_ready = await source_self_retire_ready(app, my_gen)
-                            if handoff_ready is not None:
-                                ready = handoff_ready
-                                why = "Ready Source successor; outgoing host-preserving drain"
+                    if superseded or getattr(app.state, "source_retire_drain", None):
+                        handoff_ready = await source_self_retire_ready(app, my_gen)
+                        if handoff_ready is not None:
+                            ready = handoff_ready
+                            why = "Ready Source successor; outgoing host-preserving drain"
                     status["superseded"] = superseded
                 except Exception:
                     status.update(superseded=False, confirms=0)
@@ -927,29 +920,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             _sr_confirmations, _sr_poll,
         )
 
-    from .auto_adopt import (
-        auto_adopt_settings,
-        default_auto_adopt_status,
-        run_auto_adopt_loop,
-    )
-
-    _aa_settings = auto_adopt_settings()
-    app.state.auto_adopt_status = default_auto_adopt_status(
-        enabled=_aa_settings.enabled,
-        reason=None if _aa_settings.enabled else ("subdaemon" if is_subdaemon() else "disabled"),
-    )
-    auto_adopt_task: asyncio.Task[None] | None = None
-    if _aa_settings.enabled:
-        auto_adopt_task = asyncio.create_task(
-            run_auto_adopt_loop(app, governance, settings=_aa_settings),
-            name="bridge-auto-adopt",
-        )
-        log.info(
-            "Automatic slot adoption watcher armed (initial_delay=%.1fs, poll=%.1fs)",
-            _aa_settings.initial_delay_seconds,
-            _aa_settings.poll_seconds,
-        )
-
     app.state.status_runtime.start()
     try:
         yield
@@ -957,12 +927,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await app.state.status_runtime.close()
 
     app.state.shutting_down = True
-    # Shutdown: stop the automatic slot-adoption watcher without disturbing any
-    # detached helper that may be driving this graceful cutover.
-    if auto_adopt_task is not None:
-        auto_adopt_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await auto_adopt_task
     # Shutdown: retract our routing-table claim so clients fall back (or follow
     # a successor that already flipped the table). Done first so no new client
     # is routed to us while we tear sessions down.

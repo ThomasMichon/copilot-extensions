@@ -1,4 +1,4 @@
-"""Bridge service-owned automatic graceful adoption of newly selected slots.
+"""Bridge service-owned automatic graceful adoption watcher and launcher.
 
 Install publication (writing a complete slot, ``install-success.json``, and
 ``current-version``) remains independent of live serving cutover. The active
@@ -12,11 +12,8 @@ incumbent identity.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-import re
-import stat
 import sys
 import time
 import uuid
@@ -25,35 +22,51 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from zdd import breadcrumb, cutover_lock, diagnostics, routing
-
-from . import __version__
-from .adoption_diagnostics import (
-    _COMPLETE_RE,
-    _MAX_RECEIPT_BYTES,
-    _VERSION_RE,
-    _is_ordinary_dir,
-    _is_ordinary_file,
-    _read_footprint_selector,
-    _resolve_inspection_root,
-    _resolve_slot_dir,
+from .auto_adopt_gates import (
+    AutoAdoptEvaluation,
+    AutoAdoptPlan,
+    _pid_alive,
+    check_auto_adopt_selection_fast,
+    evaluate_auto_adopt_candidate,
+    is_valid_request_path,
+    read_auto_adopt_request,
+    read_last_auto_adopt_outcome,
+    revalidate_auto_adopt_request,
+    sanitize_auto_adopt_reason,
+    write_auto_adopt_outcome,
+    write_auto_adopt_request,
 )
-from .config import config_dir
-from .daemon_skew import _compare_versions, _executing_in_selected_slot
 from .elevated import is_subdaemon
-from .install_paths import (
-    CONFIG_DIR_ENV,
-    INSTALL_DIR_ENV,
-    normalized_path,
-    uses_application_install_dir,
-    uses_legacy_install_dir,
-)
-from .routing_state import active_route_is_forward
+from .install_paths import CONFIG_DIR_ENV, INSTALL_DIR_ENV
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from .loop_governance import LoopGovernance
+
+__all__ = [
+    "AutoAdoptEvaluation",
+    "AutoAdoptPlan",
+    "AutoAdoptSettings",
+    "PreSpawnError",
+    "_pid_alive",
+    "arm_auto_adopt",
+    "auto_adopt_settings",
+    "check_auto_adopt_selection_fast",
+    "compute_backoff_delay",
+    "default_auto_adopt_status",
+    "evaluate_auto_adopt_candidate",
+    "is_valid_request_path",
+    "read_auto_adopt_request",
+    "read_last_auto_adopt_outcome",
+    "revalidate_auto_adopt_request",
+    "run_auto_adopt_loop",
+    "sanitize_auto_adopt_reason",
+    "snapshot_auto_adopt_status",
+    "spawn_auto_adopt_reconcile",
+    "write_auto_adopt_outcome",
+    "write_auto_adopt_request",
+]
 
 log = logging.getLogger("agent-bridge")
 
@@ -67,46 +80,6 @@ _BACKOFF_MAX_ENV = "AGENT_BRIDGE_AUTO_ADOPT_BACKOFF_MAX_SECONDS"
 
 _FALSY = frozenset({"0", "false", "no", "off"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
-_MAX_CONTROL_BYTES = 16 * 1024
-_MAX_OUTCOME_BYTES = 16 * 1024
-_REQUEST_PREFIX = "auto-adopt-request-"
-_REQUEST_FILENAME_RE = re.compile(r"^auto-adopt-request-[0-9a-f]{32}\.json$")
-_LAST_OUTCOME_FILENAME = "auto-adopt-last.json"
-_ALLOWED_OUTCOME_REASONS = frozenset({
-    "cutover_lock_held",
-    "cutover_failed",
-    "drain_timeout",
-    "footprint_migration_fence",
-    "footprint_not_new",
-    "health_timeout",
-    "helper_deferred",
-    "helper_not_in_selected_slot",
-    "helper_version_mismatch",
-    "incumbent_changed",
-    "install_receipt_invalid",
-    "install_receipt_missing",
-    "install_root_mismatch",
-    "config_root_mismatch",
-    "maintenance_active",
-    "no_serving_incumbent",
-    "publication_refused",
-    "revalidation_failed",
-    "rollback_completed",
-    "selection_changed",
-    "slot_dir_changed",
-    "slot_incomplete",
-    "slot_interpreter_missing",
-    "slot_invalid",
-    "slot_missing_or_invalid",
-    "target_slot_unsupported",
-    "update_in_progress",
-    "retained_cutover_breadcrumb",
-    "relation_current",
-    "relation_newer",
-    "relation_profile_unconfirmed",
-    "relation_incomparable",
-    "relation_different",
-})
 _SCRUBBED_PYTHON_ENV = frozenset({
     "PYTHONHOME",
     "PYTHONPATH",
@@ -115,7 +88,7 @@ _SCRUBBED_PYTHON_ENV = frozenset({
     "UV_PROJECT_ENVIRONMENT",
     "__PYVENV_LAUNCHER__",
 })
-_FENCE_DIGITS_RE = re.compile(r"^\d+$")
+_MAX_BACKOFF_EXPONENT = 30
 
 
 @dataclass(frozen=True)
@@ -129,25 +102,10 @@ class AutoAdoptSettings:
     backoff_max_seconds: float
 
 
-@dataclass(frozen=True)
-class AutoAdoptPlan:
-    install_root: Path
-    config_root: Path
-    target_version: str
-    slot_dir: Path
-    slot_python: Path
-    incumbent_pid: int
-    incumbent_process_start_time: str
-    incumbent_generation: int
-    incumbent_version: str
+class PreSpawnError(RuntimeError):
+    """Error raised before child process creation was attempted."""
 
-
-@dataclass(frozen=True)
-class AutoAdoptEvaluation:
-    state: str
-    reason: str | None
-    target_version: str | None = None
-    plan: AutoAdoptPlan | None = None
+    process_created = False
 
 
 def _env_float(
@@ -193,31 +151,17 @@ def auto_adopt_settings() -> AutoAdoptSettings:
     )
 
 
-def sanitize_auto_adopt_reason(raw: str | None, *, rolled_back: bool = False) -> str:
-    """Map raw cutover/helper errors to allowlisted opaque codes safe for `/health`."""
-    if not raw:
-        return "rollback_completed" if rolled_back else "cutover_failed"
-    text = raw.strip()
-    if text in _ALLOWED_OUTCOME_REASONS:
-        return text
-    lower = text.lower()
-    if "drain" in lower:
-        return "drain_timeout"
-    if "health" in lower:
-        return "health_timeout"
-    if "lock" in lower:
-        return "cutover_lock_held"
-    if "refus" in lower or "publish" in lower or "publication" in lower:
-        return "publication_refused"
-    if "breadcrumb" in lower:
-        return "retained_cutover_breadcrumb"
-    return "rollback_completed" if rolled_back else "cutover_failed"
-
-
-class PreSpawnError(RuntimeError):
-    """Error raised before child process creation was attempted."""
-
-    process_created = False
+def compute_backoff_delay(base: float, maximum: float, failure_count: int) -> float:
+    """Saturating exponential backoff that never overflows float on large failure counts."""
+    safe_base = max(0.0, float(base))
+    safe_max = max(safe_base, float(maximum))
+    if failure_count <= 1:
+        return min(safe_max, safe_base)
+    exponent = min(_MAX_BACKOFF_EXPONENT, failure_count - 1)
+    factor = 1 << exponent
+    if safe_base > 0.0 and factor >= safe_max / safe_base:
+        return safe_max
+    return min(safe_max, safe_base * factor)
 
 
 def _utc_iso(ts: float | None = None) -> str:
@@ -245,547 +189,11 @@ def default_auto_adopt_status(
     }
 
 
-def read_last_auto_adopt_outcome(config_root: Path) -> dict[str, Any] | None:
-    path = config_root / _LAST_OUTCOME_FILENAME
-    if not _is_ordinary_file(path):
-        return None
-    try:
-        if path.stat().st_size > _MAX_OUTCOME_BYTES:
-            return None
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    if parsed.get("reason") is not None:
-        parsed = dict(parsed)
-        parsed["reason"] = sanitize_auto_adopt_reason(
-            str(parsed["reason"]), rolled_back=bool(parsed.get("rolled_back", False)),
-        )
-    return parsed
-
-
 def snapshot_auto_adopt_status(app_state: Any, config_root: Path) -> dict[str, Any]:
     raw = getattr(app_state, "auto_adopt_status", None)
     status = dict(raw) if isinstance(raw, dict) else default_auto_adopt_status()
     status["last_completed"] = read_last_auto_adopt_outcome(config_root)
     return status
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    data = json.dumps(payload, sort_keys=True)
-    try:
-        with tmp.open("w", encoding="utf-8") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-
-
-def write_auto_adopt_outcome(config_root: Path, payload: dict[str, Any]) -> None:
-    try:
-        _atomic_write_json(config_root / _LAST_OUTCOME_FILENAME, payload)
-    except OSError:
-        log.debug("Failed to persist auto-adopt outcome", exc_info=True)
-
-
-def write_auto_adopt_request(plan: AutoAdoptPlan, *, attempt_id: str) -> Path:
-    req_path = plan.config_root / f"{_REQUEST_PREFIX}{attempt_id}.json"
-    payload = {
-        "schema_version": 1,
-        "attempt_id": attempt_id,
-        "install_root": str(plan.install_root.resolve()),
-        "config_root": str(plan.config_root.resolve()),
-        "target_version": plan.target_version,
-        "expected_slot_dir": str(plan.slot_dir.resolve()),
-        "incumbent_pid": plan.incumbent_pid,
-        "incumbent_process_start_time": plan.incumbent_process_start_time,
-        "incumbent_generation": plan.incumbent_generation,
-        "incumbent_version": plan.incumbent_version,
-    }
-    _atomic_write_json(req_path, payload)
-    return req_path
-
-
-def is_valid_request_path(path: Path, expected_config_root: Path) -> bool:
-    """True only when *path* is an ordinary request file directly inside *expected_config_root*."""
-    if not _REQUEST_FILENAME_RE.fullmatch(path.name):
-        return False
-    if not _is_ordinary_file(path):
-        return False
-    try:
-        return normalized_path(path.parent.resolve()) == normalized_path(
-            expected_config_root.resolve()
-        )
-    except OSError:
-        return False
-
-
-def read_auto_adopt_request(path: Path) -> dict[str, Any]:
-    if not _is_ordinary_file(path):
-        raise ValueError("auto-adopt request file is missing or non-ordinary")
-    if path.stat().st_size > _MAX_CONTROL_BYTES:
-        raise ValueError("auto-adopt request file is oversized")
-    parsed = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(parsed, dict) or parsed.get("schema_version") != 1:
-        raise ValueError("auto-adopt request schema is invalid")
-    for key in (
-        "attempt_id",
-        "install_root",
-        "config_root",
-        "target_version",
-        "expected_slot_dir",
-        "incumbent_process_start_time",
-        "incumbent_version",
-    ):
-        val = parsed.get(key)
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"auto-adopt request missing {key}")
-    for key in ("incumbent_pid", "incumbent_generation"):
-        val = parsed.get(key)
-        if type(val) is not int or val <= 0:
-            raise ValueError(f"auto-adopt request invalid {key}")
-    for key in ("install_root", "config_root", "expected_slot_dir"):
-        if not Path(parsed[key]).is_absolute():
-            raise ValueError(f"auto-adopt request {key} must be absolute")
-    return parsed
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        return bool(diagnostics._pid_alive(pid))
-    except Exception:
-        # Fail closed: if liveness cannot be observed safely (never calling
-        # os.kill(pid, 0) on Windows, which calls TerminateProcess), treat the
-        # fence owner as alive so migration fences are never bypassed.
-        log.debug("zdd.diagnostics._pid_alive unavailable for pid %d", pid, exc_info=True)
-        return True
-
-
-def _suite_root_for(install_root: Path) -> Path | None:
-    if uses_application_install_dir(install_root):
-        return install_root.parent.parent
-    if uses_legacy_install_dir(install_root):
-        return Path.home() / ".copilot-extensions"
-    return None
-
-
-def _maintenance_blocks(directory: Path) -> bool:
-    if os.path.lexists(directory / "maintenance"):
-        return True
-    maint_json = directory / "maintenance.json"
-    if not os.path.lexists(maint_json):
-        return False
-    if not _is_ordinary_file(maint_json):
-        return True
-    try:
-        if maint_json.stat().st_size > _MAX_CONTROL_BYTES:
-            return True
-        parsed = json.loads(maint_json.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return True
-    if not isinstance(parsed, dict):
-        return True
-    if parsed.get("version") != 1:
-        return True
-    status = parsed.get("status")
-    schema = parsed.get("schema")
-    if status == "active" or schema == "copilot-extensions.installation-maintenance":
-        return True
-    if status not in ("complete", "completed", "inactive", "cleared"):
-        return True
-    return False
-
-
-def _footprint_fence_blocks(directory: Path, *, now: float | None = None) -> bool:
-    fence = directory / "footprint-migration" / "fence"
-    if not os.path.lexists(fence):
-        return False
-    if not _is_ordinary_file(fence):
-        return True
-    try:
-        if fence.stat().st_size > _MAX_CONTROL_BYTES:
-            return True
-        parts = fence.read_text(encoding="utf-8").split()
-    except (OSError, UnicodeError):
-        return True
-    if (
-        len(parts) != 3
-        or not _FENCE_DIGITS_RE.fullmatch(parts[0])
-        or not _FENCE_DIGITS_RE.fullmatch(parts[1])
-    ):
-        return True
-    owner_pid = int(parts[0])
-    expiry = int(parts[1])
-    current_ts = time.time() if now is None else now
-    if current_ts < expiry and _pid_alive(owner_pid):
-        return True
-    return False
-
-
-def _read_strict_current_version(install_root: Path) -> tuple[str | None, str | None]:
-    """Return ``(version, error_reason)`` for ``current-version``."""
-    marker = install_root / "current-version"
-    if not os.path.lexists(marker):
-        return None, "no_selected_version"
-    if not _is_ordinary_file(marker):
-        return None, "selector_invalid"
-    try:
-        if marker.stat().st_size > 256:
-            return None, "selector_invalid"
-        value = marker.read_text(encoding="utf-8-sig").strip()
-    except (OSError, UnicodeError):
-        return None, "selector_unreadable"
-    if not value or _VERSION_RE.fullmatch(value) is None:
-        return None, "selector_invalid"
-    return value, None
-
-
-def _slot_site_packages_dirs(slot: Path) -> list[Path]:
-    """Return candidate ``site-packages`` directories inside *slot*."""
-    dirs: list[Path] = []
-    for base in (slot / ".venv", slot):
-        win_sp = base / "Lib" / "site-packages"
-        if win_sp.is_dir():
-            dirs.append(win_sp)
-        lib_dir = base / "lib"
-        if lib_dir.is_dir():
-            try:
-                for entry in sorted(lib_dir.iterdir()):
-                    sp = entry / "site-packages"
-                    if sp.is_dir():
-                        dirs.append(sp)
-            except OSError:
-                continue
-    return dirs
-
-
-def _slot_supports_auto_adopt_request(slot: Path) -> bool:
-    """True only when the selected slot's ``agent_bridge.venue_cli`` supports pinned requests.
-
-    Historical builds at the same base package version can pass ``different_build``
-    while predating ``--auto-adopt-request``. Inspect the slot's installed
-    ``venue_cli.py`` (or ``.pth``-referenced source tree) read-only without
-    spawning a child process; fail closed when support cannot be confirmed.
-    """
-    candidates: list[Path] = []
-    for sp in _slot_site_packages_dirs(slot):
-        direct = sp / "agent_bridge" / "venue_cli.py"
-        if direct.is_file():
-            candidates.append(direct)
-        try:
-            for pth in sorted(sp.glob("*.pth")):
-                if not pth.is_file():
-                    continue
-                for line in pth.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    raw = line.strip()
-                    if not raw or raw.startswith("#") or raw.startswith("import "):
-                        continue
-                    target = Path(raw)
-                    if not target.is_absolute():
-                        target = sp / target
-                    cand = target / "agent_bridge" / "venue_cli.py"
-                    if cand.is_file():
-                        candidates.append(cand)
-        except OSError:
-            continue
-    for venue_cli_path in candidates:
-        try:
-            if "--auto-adopt-request" in venue_cli_path.read_text(
-                encoding="utf-8", errors="ignore",
-            ):
-                return True
-        except OSError:
-            continue
-    return False
-
-
-def _verify_complete_slot(
-    install_root: Path,
-    version: str,
-    *,
-    platform_name: str | None = None,
-) -> tuple[Path | None, Path | None, str | None]:
-    """Verify slot completeness, receipt (app-footprint), and interpreter."""
-    plat = platform_name or sys.platform
-    is_app = uses_application_install_dir(install_root)
-    allow_short = not (plat == "win32" and is_app)
-    slot = _resolve_slot_dir(install_root, version, allow_short_slot=allow_short)
-    if slot is None or not _is_ordinary_dir(slot):
-        return None, None, "slot_missing_or_invalid"
-
-    complete_path = slot / ".install-complete.json"
-    if not _is_ordinary_file(complete_path):
-        return None, None, "slot_incomplete"
-    try:
-        if complete_path.stat().st_size > _MAX_CONTROL_BYTES:
-            return None, None, "slot_incomplete"
-        raw_complete = complete_path.read_text(encoding="utf-8")
-        if _COMPLETE_RE.fullmatch(raw_complete) is None:
-            return None, None, "slot_incomplete"
-        parsed_complete = json.loads(raw_complete)
-        if not isinstance(parsed_complete, dict) or parsed_complete.get("version") != version:
-            return None, None, "slot_incomplete"
-    except (OSError, UnicodeError, ValueError):
-        return None, None, "slot_incomplete"
-
-    if is_app:
-        receipt_path = slot / "install-success.json"
-        if not _is_ordinary_file(receipt_path):
-            return None, None, "install_receipt_missing"
-        try:
-            if receipt_path.stat().st_size > _MAX_RECEIPT_BYTES:
-                return None, None, "install_receipt_invalid"
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if (
-                not isinstance(receipt, dict)
-                or receipt.get("state") != "installed"
-                or receipt.get("version") != version
-            ):
-                return None, None, "install_receipt_invalid"
-        except (OSError, UnicodeError, ValueError):
-            return None, None, "install_receipt_invalid"
-
-    rel_py = ("Scripts", "python.exe") if plat == "win32" else ("bin", "python")
-    candidates = (slot.joinpath(".venv", *rel_py), slot.joinpath(*rel_py))
-    slot_python: Path | None = None
-    for candidate in candidates:
-        if plat == "win32":
-            if _is_ordinary_file(candidate):
-                slot_python = candidate
-                break
-        else:
-            if candidate.is_file():
-                try:
-                    if not stat.S_ISDIR(candidate.stat().st_mode):
-                        slot_python = candidate
-                        break
-                except OSError:
-                    continue
-    if slot_python is None:
-        return None, None, "slot_interpreter_missing"
-    if not _slot_supports_auto_adopt_request(slot):
-        return None, None, "target_slot_unsupported"
-    return slot, slot_python, None
-
-
-def _check_host_guards(
-    install_root: Path,
-    config_root: Path,
-    *,
-    platform_name: str | None = None,
-    check_lock: bool = True,
-    check_breadcrumb: bool = True,
-) -> tuple[str, str] | None:
-    """Return ``(state, reason)`` if any host/installer guard blocks cutover."""
-    plat = platform_name or sys.platform
-    is_app = uses_application_install_dir(install_root)
-    suite_root = _suite_root_for(install_root)
-
-    if is_app and suite_root is not None:
-        selector = _read_footprint_selector(suite_root)
-        if plat == "win32":
-            if selector != "new":
-                return "blocked", "footprint_not_new"
-        elif selector not in ("new", "absent"):
-            return "blocked", "footprint_not_new"
-
-    maint_dirs: list[Path] = []
-    for candidate in (suite_root, install_root, config_root):
-        if candidate is not None and candidate not in maint_dirs:
-            maint_dirs.append(candidate)
-    for directory in maint_dirs:
-        if _maintenance_blocks(directory):
-            return "blocked", "maintenance_active"
-
-    fence_dirs: list[Path] = []
-    for candidate in (suite_root, install_root):
-        if candidate is not None and candidate not in fence_dirs:
-            fence_dirs.append(candidate)
-    for directory in fence_dirs:
-        if _footprint_fence_blocks(directory):
-            return "blocked", "footprint_migration_fence"
-
-    for marker_dir in (install_root, config_root):
-        if os.path.lexists(marker_dir / "update-in-progress"):
-            return "deferred", "update_in_progress"
-
-    if check_breadcrumb and os.path.lexists(breadcrumb.breadcrumb_path(config_root)):
-        return "deferred", "retained_cutover_breadcrumb"
-
-    if check_lock and cutover_lock.lock_path(config_root).exists():
-        probe = cutover_lock.CutoverLock(config_root)
-        try:
-            probe.acquire(timeout=0.0)
-        except cutover_lock.CutoverLockedError:
-            return "deferred", "cutover_lock_held"
-        except OSError:
-            return "deferred", "cutover_lock_unreadable"
-        else:
-            probe.release()
-
-    return None
-
-
-def evaluate_auto_adopt_candidate(
-    *,
-    running_version: str | None = None,
-    install_root: Path | None = None,
-    config_root: Path | None = None,
-    my_pid: int | None = None,
-    platform_name: str | None = None,
-) -> AutoAdoptEvaluation:
-    """Evaluate all synchronous fail-closed pre-conditions for auto-adoption."""
-    plat = platform_name or sys.platform
-    pid = os.getpid() if my_pid is None else my_pid
-    current_ver = __version__ if running_version is None else running_version
-
-    # 1. Root guard FIRST before touching routing or config files.
-    root = _resolve_inspection_root(install_root)
-    if root is None or not _is_ordinary_dir(root):
-        return AutoAdoptEvaluation("idle", "install_root_unavailable")
-
-    cfg_root = Path(config_dir()) if config_root is None else config_root
-    if not _is_ordinary_dir(cfg_root):
-        return AutoAdoptEvaluation("deferred", "config_root_unavailable")
-
-    # 2. Live routing table ownership check (also admits promoted --passive).
-    try:
-        table = routing.read_table(cfg_root, strict=True)
-    except Exception:
-        return AutoAdoptEvaluation("deferred", "routing_table_unreadable")
-    if not isinstance(table, dict):
-        return AutoAdoptEvaluation("idle", "not_active_owner")
-    active = table.get("active")
-    if active_route_is_forward(active):
-        return AutoAdoptEvaluation("deferred", "forwarded_route")
-    if not isinstance(active, dict) or active.get("pid") != pid:
-        return AutoAdoptEvaluation("idle", "not_active_owner")
-    generation = active.get("generation")
-    recorded_start = active.get("process_start_time")
-    if (
-        type(generation) is not int
-        or generation <= 0
-        or not isinstance(recorded_start, str)
-        or not recorded_start
-    ):
-        return AutoAdoptEvaluation("deferred", "incumbent_identity_unverified")
-    try:
-        actual_start = diagnostics.process_start_time(pid)
-    except Exception:
-        actual_start = None
-    if not actual_start or actual_start != recorded_start:
-        return AutoAdoptEvaluation("deferred", "incumbent_identity_unverified")
-
-    # 3. Strict current-version selector and version relation check.
-    selected_ver, selector_err = _read_strict_current_version(root)
-    if selector_err is not None or selected_ver is None:
-        state = "idle" if selector_err == "no_selected_version" else "blocked"
-        return AutoAdoptEvaluation(state, selector_err)
-
-    relation = _compare_versions(current_ver, selected_ver)
-    if relation == "current":
-        return AutoAdoptEvaluation("idle", "current", target_version=selected_ver)
-    if relation == "newer":
-        return AutoAdoptEvaluation(
-            "deferred", "serving_newer_than_selected", target_version=selected_ver,
-        )
-    if relation == "profile_unconfirmed":
-        return AutoAdoptEvaluation("deferred", "profile_unconfirmed", target_version=selected_ver)
-    if relation not in ("older", "different_build"):
-        return AutoAdoptEvaluation("deferred", "version_incomparable", target_version=selected_ver)
-
-    if _executing_in_selected_slot(root, selected_ver):
-        return AutoAdoptEvaluation(
-            "idle", "executing_in_selected_slot", target_version=selected_ver,
-        )
-
-    # 4. Host / installer / lock / breadcrumb guards.
-    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
-        return AutoAdoptEvaluation(
-            "deferred", "context_governed_install", target_version=selected_ver,
-        )
-    blocked = _check_host_guards(
-        root, cfg_root, platform_name=plat, check_lock=True, check_breadcrumb=True,
-    )
-    if blocked is not None:
-        return AutoAdoptEvaluation(blocked[0], blocked[1], target_version=selected_ver)
-
-    # 5. Strict complete-slot + receipt + non-reparse interpreter check.
-    slot_dir, slot_python, slot_err = _verify_complete_slot(root, selected_ver, platform_name=plat)
-    if slot_err is not None or slot_dir is None or slot_python is None:
-        return AutoAdoptEvaluation("deferred", slot_err, target_version=selected_ver)
-
-    return AutoAdoptEvaluation(
-        state="ready",
-        reason=None,
-        target_version=selected_ver,
-        plan=AutoAdoptPlan(
-            install_root=root.resolve(),
-            config_root=cfg_root.resolve(),
-            target_version=selected_ver,
-            slot_dir=slot_dir.resolve(),
-            # Preserve the slot venv entry-point path without resolving POSIX
-            # symlinks (which would collapse `.venv/bin/python` to base Python).
-            slot_python=Path(os.path.abspath(slot_python)),
-            incumbent_pid=pid,
-            incumbent_process_start_time=actual_start,
-            incumbent_generation=generation,
-            incumbent_version=current_ver,
-        ),
-    )
-
-
-def revalidate_auto_adopt_request(
-    req: dict[str, Any],
-    *,
-    running_version: str,
-    install_root: Path,
-    config_root: Path,
-    check_breadcrumb: bool = True,
-    platform_name: str | None = None,
-) -> tuple[bool, str | None]:
-    """Revalidate pinned selection & forward-admission guards inside the helper."""
-    plat = platform_name or sys.platform
-    if normalized_path(install_root) != normalized_path(Path(req["install_root"])):
-        return False, "install_root_mismatch"
-    if normalized_path(config_root) != normalized_path(Path(req["config_root"])):
-        return False, "config_root_mismatch"
-    target_version = str(req["target_version"])
-    if _compare_versions(running_version, target_version) != "current":
-        return False, "helper_version_mismatch"
-    if not _executing_in_selected_slot(install_root, target_version):
-        return False, "helper_not_in_selected_slot"
-    selected_ver, selector_err = _read_strict_current_version(install_root)
-    if selector_err is not None or selected_ver != target_version:
-        return False, "selection_changed"
-    blocked = _check_host_guards(
-        install_root,
-        config_root,
-        platform_name=plat,
-        check_lock=False,
-        check_breadcrumb=check_breadcrumb,
-    )
-    if blocked is not None:
-        return False, blocked[1]
-    slot_dir, _slot_python, slot_err = _verify_complete_slot(
-        install_root, target_version, platform_name=plat,
-    )
-    if slot_err is not None or slot_dir is None:
-        return False, slot_err or "slot_invalid"
-    if normalized_path(slot_dir.resolve()) != normalized_path(Path(req["expected_slot_dir"])):
-        return False, "slot_dir_changed"
-    return True, None
 
 
 def _build_child_env(plan: AutoAdoptPlan) -> dict[str, str]:
@@ -794,7 +202,6 @@ def _build_child_env(plan: AutoAdoptPlan) -> dict[str, str]:
         for key, value in os.environ.items()
         if key.upper() not in _SCRUBBED_PYTHON_ENV
     }
-    # Do not pass stale incumbent installation-context receipts across slots.
     env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
     env[INSTALL_DIR_ENV] = str(plan.install_root)
     env[CONFIG_DIR_ENV] = str(plan.config_root)
@@ -868,6 +275,29 @@ def spawn_auto_adopt_reconcile(
         raise
 
 
+def arm_auto_adopt(
+    app: FastAPI, governance: LoopGovernance | None,
+) -> asyncio.Task[None] | None:
+    """Initialize `/health` status and schedule the watcher task if enabled."""
+    cfg = auto_adopt_settings()
+    app.state.auto_adopt_status = default_auto_adopt_status(
+        enabled=cfg.enabled,
+        reason=None if cfg.enabled else ("subdaemon" if is_subdaemon() else "disabled"),
+    )
+    if not cfg.enabled:
+        return None
+    task = asyncio.create_task(
+        run_auto_adopt_loop(app, governance, settings=cfg),
+        name="bridge-auto-adopt",
+    )
+    log.info(
+        "Automatic slot adoption watcher armed (initial_delay=%.1fs, poll=%.1fs)",
+        cfg.initial_delay_seconds,
+        cfg.poll_seconds,
+    )
+    return task
+
+
 async def _governance_blocks_auto_adopt(governance: LoopGovernance | None) -> bool:
     if governance is None:
         return False
@@ -910,8 +340,6 @@ async def run_auto_adopt_loop(
                 if getattr(server, "should_exit", False):
                     return
 
-                # 1. Single-flight in-flight tracking: never launch a second
-                # helper while a prior launch is running or uncertain.
                 if uncertain_blocked:
                     status.update(
                         state="blocked",
@@ -932,7 +360,6 @@ async def run_auto_adopt_loop(
                         )
                         await asyncio.sleep(min(0.5, cfg.poll_seconds))
                         continue
-                    # Child exited while we are still alive.
                     completed_outcome = (
                         await asyncio.to_thread(read_last_auto_adopt_outcome, active_config_root)
                         if active_config_root is not None
@@ -975,18 +402,16 @@ async def run_auto_adopt_loop(
                     else:
                         backoff_target = target
                         failure_count = 1
-                    delay = min(
-                        cfg.backoff_max_seconds,
-                        cfg.backoff_base_seconds * (2 ** max(0, failure_count - 1)),
+                    delay = compute_backoff_delay(
+                        cfg.backoff_base_seconds, cfg.backoff_max_seconds, failure_count,
                     )
                     next_allowed_monotonic = time.monotonic() + delay
-                    next_iso = _utc_iso(time.time() + delay)
                     status.update(
                         state="backoff",
                         target_version=target,
                         last_outcome=outcome_label,
                         last_reason=reason,
-                        next_attempt_at=next_iso,
+                        next_attempt_at=_utc_iso(time.time() + delay),
                     )
                     log.warning(
                         "Auto-adopt attempt for %s settled without replacing incumbent "
@@ -996,7 +421,6 @@ async def run_auto_adopt_loop(
                     await asyncio.sleep(min(cfg.poll_seconds, delay))
                     continue
 
-                # 2. Live daemon readiness / draining gate.
                 mgr = getattr(app.state, "session_manager", None)
                 if not getattr(app.state, "ready", False):
                     status.update(
@@ -1011,10 +435,8 @@ async def run_auto_adopt_loop(
                     await asyncio.sleep(cfg.poll_seconds)
                     continue
 
-                # 3. Fail-closed filesystem, routing, slot & host guards off-loop.
                 evaluation = await asyncio.to_thread(evaluate_auto_adopt_candidate)
                 if evaluation.state != "ready" or evaluation.plan is None:
-                    # Clear settled backoff once the installed selection converges.
                     if evaluation.reason in (
                         "current",
                         "no_selected_version",
@@ -1033,8 +455,6 @@ async def run_auto_adopt_loop(
                     continue
 
                 plan = evaluation.plan
-
-                # 4. LoopGovernance check off-loop.
                 if await _governance_blocks_auto_adopt(governance):
                     status.update(
                         state="deferred",
@@ -1045,7 +465,6 @@ async def run_auto_adopt_loop(
                     await asyncio.sleep(cfg.poll_seconds)
                     continue
 
-                # 5. Per-target settled backoff (new target resets settled backoff).
                 if backoff_target != plan.target_version:
                     backoff_target = plan.target_version
                     failure_count = 0
@@ -1061,7 +480,6 @@ async def run_auto_adopt_loop(
                     await asyncio.sleep(min(cfg.poll_seconds, remaining))
                     continue
 
-                # 6. Initiate detached slot-Python cutover pinned to this selection + incumbent.
                 attempt_id = uuid.uuid4().hex
                 attempt_at = _utc_iso()
                 status["attempt_count"] = int(status.get("attempt_count", 0)) + 1
@@ -1106,9 +524,8 @@ async def run_auto_adopt_loop(
                         )
                     else:
                         failure_count += 1
-                        delay = min(
-                            cfg.backoff_max_seconds,
-                            cfg.backoff_base_seconds * (2 ** max(0, failure_count - 1)),
+                        delay = compute_backoff_delay(
+                            cfg.backoff_base_seconds, cfg.backoff_max_seconds, failure_count,
                         )
                         next_allowed_monotonic = time.monotonic() + delay
                         status.update(
@@ -1140,7 +557,4 @@ async def run_auto_adopt_loop(
                 )
                 await asyncio.sleep(cfg.poll_seconds)
     except asyncio.CancelledError:
-        # Never terminate an in-flight detached helper on shutdown: during a
-        # successful cutover, that helper is the process retiring us.
         return
-

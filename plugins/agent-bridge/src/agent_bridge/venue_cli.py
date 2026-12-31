@@ -195,6 +195,20 @@ def _cmd_deploy(
     from .config import config_dir, load_config, load_or_create_auth_token
     from .routing_state import active_route_is_forward
 
+    if getattr(args, "auto_adopt_request", None) and (
+        not getattr(args, "reconcile_serving", False)
+        or getattr(args, "probe_serving", False)
+        or getattr(args, "probe_native_owner", False)
+        or getattr(args, "probe_adoption", False)
+        or getattr(args, "require_live_predecessor", False)
+        or getattr(args, "force", False)
+        or getattr(args, "recover", False)
+        or conditional is not None
+    ):
+        raise ValueError(
+            "auto-adopt request requires --reconcile-serving without conflicting flags"
+        )
+
     if getattr(args, "probe_native_owner", False) and (
         not getattr(args, "probe_serving", False)
         or not getattr(args, "reconcile_serving", False)
@@ -452,19 +466,16 @@ def _cmd_deploy(
         except Exception as exc:
             return f"successor identity changed before publication ({type(exc).__name__})"
         if auto_adopt_request is not None:
-            from .auto_adopt import revalidate_auto_adopt_request
+            from .auto_adopt_gates import check_auto_adopt_selection_fast
             from .install_paths import install_dir
 
-            inst_root = install_dir().resolve()
-            ok_valid, defer_reason = revalidate_auto_adopt_request(
-                auto_adopt_request,
-                running_version=__version__,
-                install_root=inst_root,
-                config_root=Path(config_dir()).resolve(),
-                check_breadcrumb=False,
+            # Bounded O(1) selector recheck under routing lock; full slot/receipt
+            # verification already ran under the outer publication lease.
+            fast_err = check_auto_adopt_selection_fast(
+                install_dir().resolve(), str(auto_adopt_request["target_version"]),
             )
-            if not ok_valid:
-                return f"auto-adopt forward admission refused ({defer_reason})"
+            if fast_err is not None:
+                return f"auto-adopt forward admission refused ({fast_err})"
         return None
 
     def verify_predecessor_for_rollback() -> None:
@@ -499,10 +510,13 @@ def _cmd_deploy(
                 unconfirmed_previous = table["previous"]
         routing_adapter: Any = routing
         if auto_adopt_request is not None:
+            from .auto_adopt_gates import revalidate_auto_adopt_request
             from .install_paths import install_dir
             from .source_start import _publication_lease_for
 
             inst_root = install_dir().resolve()
+            cfg_root = Path(config_dir()).resolve()
+            req_snapshot = auto_adopt_request
 
             class _LeasedRoutingProxy:
                 """Hold installer publication lease outside routing lock on forward publish only."""
@@ -517,6 +531,17 @@ def _cmd_deploy(
                 ) -> Any:
                     if not successor_published:
                         with _publication_lease_for(inst_root):
+                            ok_valid, defer_reason = revalidate_auto_adopt_request(
+                                req_snapshot,
+                                running_version=__version__,
+                                install_root=inst_root,
+                                config_root=cfg_root,
+                                check_breadcrumb=False,
+                            )
+                            if not ok_valid:
+                                raise routing.ActivePublicationRefused(
+                                    f"auto-adopt forward admission refused ({defer_reason})"
+                                )
                             return routing.publish_active_with_previous_guarded(
                                 *p_args, **p_kwargs,
                             )

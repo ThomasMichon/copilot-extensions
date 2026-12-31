@@ -284,6 +284,78 @@ def test_spawn_retains_request_on_uncertain_error_and_retries_confirmed_preadmis
     asyncio.run(_exercise())
 
 
+def test_deploy_rejects_auto_adopt_request_without_reconcile_serving() -> None:
+    import argparse
+
+    from agent_bridge.venue_cli import _cmd_deploy
+
+    args = argparse.Namespace(
+        auto_adopt_request="auto-adopt-request-" + "a" * 32 + ".json",
+        reconcile_serving=False,
+        probe_serving=False,
+        probe_native_owner=False,
+        probe_adoption=False,
+        require_live_predecessor=False,
+        force=False,
+        recover=False,
+        json=True,
+    )
+    with pytest.raises(ValueError, match="requires --reconcile-serving"):
+        _cmd_deploy(args)
+
+
+def test_compute_backoff_delay_saturates_without_overflow() -> None:
+    assert auto_adopt.compute_backoff_delay(30.0, 900.0, 1) == 30.0
+    assert auto_adopt.compute_backoff_delay(30.0, 900.0, 2) == 60.0
+    assert auto_adopt.compute_backoff_delay(30.0, 900.0, 10) == 900.0
+    assert auto_adopt.compute_backoff_delay(30.0, 900.0, 2000) == 900.0
+
+
+def test_launch_bridge_daemon_marks_pre_spawn_prep_errors_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_procutil
+
+    from agent_bridge.service_process_cli import _launch_bridge_daemon
+
+    def _fail_direct_python(_exe: str) -> tuple[str, dict[str, str]]:
+        raise RuntimeError("base python.exe unavailable")
+
+    monkeypatch.setattr(agent_procutil, "direct_python", _fail_direct_python)
+    fake_py = str(tmp_path / "python.exe")
+    with pytest.raises(RuntimeError, match=r"base python\.exe unavailable") as exc_info:
+        _launch_bridge_daemon(
+            [fake_py, "-m", "agent_bridge"],
+            display="test",
+            contained_last_resort=False,
+            root_dir=tmp_path,
+        )
+    if os.name == "nt":
+        assert getattr(exc_info.value, "process_created", None) is False
+        assert auto_adopt._spawn_error_is_settled_no_effect(exc_info.value) is True
+
+
+def test_source_self_retire_ready_defers_during_active_cutover_breadcrumb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_bridge.config as cfg_mod
+    from agent_bridge.app_supersession import source_self_retire_ready
+
+    monkeypatch.setattr(cfg_mod, "config_dir", lambda: tmp_path)
+    breadcrumb.write_breadcrumb(
+        tmp_path, state="flipped", old={"bind": "127.0.0.1", "port": 1}, new_port=2,
+    )
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            session_manager=SimpleNamespace(
+                drain_status=lambda: {"draining": False, "source": None, "since": None},
+            ),
+        )
+    )
+    result = asyncio.run(source_self_retire_ready(cast(Any, app), 1))
+    assert result is False
+
+
 def test_reason_sanitization_never_exposes_session_ids(tmp_path: Path) -> None:
     raw = "old daemon failed to drain (busy=['private-session-id-99'])"
     assert auto_adopt.sanitize_auto_adopt_reason(raw, rolled_back=True) == "drain_timeout"
@@ -908,7 +980,9 @@ def test_pinned_auto_adopt_request_defers_under_lock_if_selection_changed(
     req = auto_adopt.read_auto_adopt_request(req_path)
 
     # Simulate executing inside slot 1.99.1, then selection changes before cutover.
-    monkeypatch.setattr(auto_adopt, "_executing_in_selected_slot", lambda *_a, **_k: True)
+    import agent_bridge.auto_adopt_gates as auto_adopt_gates
+
+    monkeypatch.setattr(auto_adopt_gates, "_executing_in_selected_slot", lambda *_a, **_k: True)
     ok, reason = revalidate_auto_adopt_request(
         req,
         running_version="1.99.1",
