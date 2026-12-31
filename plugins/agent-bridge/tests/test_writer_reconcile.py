@@ -16,6 +16,7 @@ from agent_bridge import serving_reconcile, venue_cli, writer_reconcile
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 
 _REAL_PENDING_PASSIVE_SCANNER = writer_reconcile._pending_passive_process_exists
+_REAL_PORT_IS_LISTENING = writer_reconcile._port_is_listening
 
 
 @pytest.fixture(autouse=True)
@@ -1442,5 +1443,19 @@ def test_reconcile_writer_retry_after_fence_failure_rechecks_late_receipt_port_a
         with pytest.raises(writer_reconcile.WriterReconcileError, match=f"{field} marker"):
             writer_reconcile.reconcile_writer(tmp_path)
         assert (tmp_path / "cutover.json").exists()
+
+
+def test_port_is_listening_distinguishes_bound_and_unbound_loopback_ports() -> None:
+    """Real loopback socket regression: Windows takes ~2s to deliver WSAECONNREFUSED (10061)
+    on an unbound loopback port; the default timeout must observe refusal rather than timing
+    out and falsely classifying a free port as occupied."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = int(srv.getsockname()[1])
+        assert _REAL_PORT_IS_LISTENING("127.0.0.1", port) is True
+    assert _REAL_PORT_IS_LISTENING("127.0.0.1", port) is False
 
 
