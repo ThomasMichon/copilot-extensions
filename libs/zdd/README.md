@@ -453,13 +453,10 @@ unavailable; it does not allocate another port. The owner
 provides a bounded `NativeContinuity` read for the exact endpoint pair and a
 receiver-fenced writer transfer. The sole writer must be the incumbent before
 activation and the exact successor afterwards, before retirement, and at
-completion. Rollback may restore the incumbent route only after the owner
-observes it as the sole writer with continuity preserved. Unknown transfer
-state retains the recovery record and both endpoints for owner-led recovery.
-Even before publication, the generic rollback does not terminate a native
-candidate. A writer observation is not a guard across a later signal.
-Disposal requires an owner-fenced operation; until then the candidate and
-its recovery evidence remain intact.
+completion. Generic native rollback keeps both processes, the current route
+and its recovery record intact. A writer observation is not a guard across a
+later route change, undrain or signal. Restoration and disposal require a
+receiver-owned operation that checks writer custody at the mutation boundary.
 
 The continuity read is not generic health or a boolean returned by the transfer
 itself. The application owner must derive it from its actual writer ownership

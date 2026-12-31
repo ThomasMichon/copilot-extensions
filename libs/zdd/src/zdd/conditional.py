@@ -417,16 +417,13 @@ class PreparedCutover:
         preserve a nonterminal breadcrumb for owner-led recovery. A failed repair
         is never converted to success merely because some endpoint is healthy.
         """
+        if self.snapshot.native_activation is not None:
+            result.serving_endpoint = None
+            result.steps.append("rollback pending: native generations retained for owner-fenced recovery")
+            return
         restored = None
         if flipped:
             try:
-                native = self.snapshot.native_activation
-                if native is not None:
-                    if self.new is None:
-                        raise CutoverError("native successor custody is unavailable")
-                    _captured_call(
-                        "native restoration verification", native.verify_writers, self.old, self.new, writer=self.old,
-                    )
                 if not self.matches(self.old, require_ready=False):
                     raise CutoverError("predecessor configuration/identity no longer verified")
                 restored, _ = routing.publish_active_with_previous_guarded(
@@ -470,9 +467,6 @@ class PreparedCutover:
             result.steps.append("rollback: restored verified predecessor")
             result.steps.append("rollback pending: promoted successor retained for safe drain")
             log.error("Conditional cutover retains promoted successor and its admitted work")
-            return
-        if self.snapshot.native_activation is not None:
-            result.steps.append("rollback pending: native successor retained for owner-fenced disposal")
             return
         try:
             if self.new is None or self.new.pid is None:

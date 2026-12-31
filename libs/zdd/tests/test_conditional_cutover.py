@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import pytest
 
@@ -236,7 +236,7 @@ def two_phase(
 @pytest.mark.parametrize("condition", [
     "ready", "stage-open", "old-invocation", "old-process-not-exited", "same-port", "occupied-port",
     "pre-successor-writer", "pre-dual-writer", "pre-unavailable", "stale-disposal-proof",
-    "refused-transfer", "dual-writer", "lost-continuity", "changed-before-retire",
+    "refused-transfer", "stale-restore-proof", "dual-writer", "lost-continuity", "changed-before-retire",
 ])
 def test_native_activation_binds_fresh_invocation_and_fences_writers(
     case: Case, monkeypatch: pytest.MonkeyPatch, condition: str, reserved_port: socket.socket,
@@ -295,6 +295,16 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
 
         monkeypatch.setattr(routing, "publish_active_with_previous_guarded", refuse_publication)
         monkeypatch.setattr(routing, "routing_lock", change_writer_on_lock)
+    if condition == "stale-restore-proof":
+        publish = routing.publish_active_with_previous_guarded
+
+        def finish_transfer_during_restore(*args: Any, **kwargs: Any) -> tuple[Endpoint, Endpoint | None]:
+            nonlocal writers
+            if kwargs.get("pid") == old.pid:
+                writers = (candidate,)
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(routing, "publish_active_with_previous_guarded", finish_transfer_during_restore)
 
     def observe(incumbent: Endpoint, successor: Endpoint, timeout: float) -> NativeContinuity:
         assert incumbent == old and successor.pid == candidate.pid and 0 < timeout <= 3
@@ -304,7 +314,7 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
 
     def transfer(endpoint: Endpoint) -> None:
         nonlocal writers, continuity
-        if condition == "refused-transfer":
+        if condition in ("refused-transfer", "stale-restore-proof"):
             events.append("transfer-refused")
             raise RuntimeError("native writer transfer refused")
         activate(endpoint)
@@ -337,8 +347,9 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
         assert events == ["spawn", "prepare", "activate", "drain", "shutdown", "relay"]
     else:
         assert not result.ok and "shutdown" not in events
-        if condition in ("dual-writer", "lost-continuity", "changed-before-retire"):
+        if condition in ("refused-transfer", "stale-restore-proof", "dual-writer", "lost-continuity", "changed-before-retire"):
             assert active.pid == candidate.pid and "undrain" not in events and not handle.exited
+            assert result.serving_endpoint is None
             assert breadcrumb.read_breadcrumb(root) is not None
         else:
             assert active.pid == predecessor.pid and "activate" not in events
@@ -349,8 +360,8 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
             assert breadcrumb.read_breadcrumb(root) is not None
         if condition == "stale-disposal-proof":
             assert "fixture publication refused" in (result.error or "")
-        if condition == "refused-transfer":
-            assert events[-2:] == ["transfer-refused", "undrain"]
+        if condition in ("refused-transfer", "stale-restore-proof"):
+            assert events[-1] == "transfer-refused"
 
 @pytest.fixture
 def reserved_port() -> Iterator[socket.socket]:
