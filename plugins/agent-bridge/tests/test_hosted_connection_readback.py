@@ -24,6 +24,7 @@ from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, Fo
 from agent_bridge.core_v2.reconciler import ConnectedHost
 from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TransportUnavailableError, tunnel_dial
 from agent_bridge.session_host import far_side_client
+from agent_bridge.session_host import deferred_cleanup
 from agent_bridge.session_host.ssh_transport import MeshSshTransport
 from test_session_host_v2_auth import _auth, _expected
 from test_private_ssh_forward import _ALIAS, _Runner, runner as runner
@@ -72,6 +73,7 @@ _PROFILE = (
     "changed-waiter", "slow-establishment", "slow-cleanup", "slow-export", "cleanup-retry",
     "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export",
     "no-attachment-epoch", "detached-frontend", "replaced-frontend", "same-forward-object", "retire-queued-export",
+    "retire-slow-tcp-probe",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: _Runner, case: str,
@@ -131,7 +133,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     budget_cancel = threading.Event()
     pool_release = threading.Event()
     pool_busy: asyncio.Future[bool] | None = None
-    fail_close = case == "cleanup-retry"
+    fail_close = case in ("cleanup-retry", "retire-slow-tcp-probe")
+    close_calls = 0
     generation = server._inspection_generation
     original_front = None
 
@@ -252,16 +255,17 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 return int(relay.sockets[0].getsockname()[1])
 
             async def cancel(self) -> None:
-                nonlocal closed, fail_close
+                nonlocal closed, fail_close, close_calls
+                close_calls += 1
                 if fail_close:
                     fail_close = False
                     raise OSError("fixture: candidate close refused")
-                if case == "slow-cleanup":
+                if case in ("slow-cleanup", "retire-slow-tcp-probe"):
                     cleanup_started.set()
                     await finish_cleanup.wait()
                     cleanup_done.set()
                 closed += 1
-                if case == "same-endpoint":
+                if case in ("same-endpoint", "slow-establishment"):
                     return
                 assert relay is not None
                 relay.close()
@@ -343,6 +347,18 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             await asyncio.get_running_loop().run_in_executor(None, lambda: None)
             async with venue._readback_export_lock:
                 assert not export_started.is_set()
+        if case == "retire-slow-tcp-probe":
+            assert close_calls == 1 and len(venue._retained_readback_tunnels) == 1
+            monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .04)
+            await asyncio.wait_for(venue.aclose(), 1)
+            assert cleanup_started.is_set() and not cleanup_done.is_set() and close_calls == 2
+            await asyncio.wait_for(venue.aclose(), 1)
+            assert close_calls == 2
+            finish_cleanup.set()
+            await asyncio.wait_for(cleanup_done.wait(), 1)
+            assert venue._readback_cleanup._retirement is not None
+            await asyncio.wait_for(asyncio.shield(venue._readback_cleanup._retirement), 1)
+            assert close_calls == 2 and not venue._retained_readback_tunnels
         if case == "cleanup-retry":
             assert not venue._unclosed_tunnels and len(venue._retained_readback_tunnels) == 1 and closed == 0
 
@@ -373,7 +389,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         assert opened == expected and verified == expected + int(case in ("cleanup-retry", "same-forward-object"))
         assert incumbent_forward.calls == int(not case.startswith("unix-"))
         assert closed == opened - int(
-            case == "slow-establishment" or case.startswith("unix-"),
+            case.startswith("unix-"),
         )
         assert inspected == opened - int(case in ("same-endpoint", "changed-host", "slow-establishment"))
         assert driver.acp_client is client and driver._connected is connected

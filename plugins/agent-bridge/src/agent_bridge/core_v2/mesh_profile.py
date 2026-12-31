@@ -119,14 +119,20 @@ async def establish_owned_forward(
     tunnel: ForwardTunnel | UnixForwardTunnel
 
     def retain_forward(tunnel: TunnelHandle) -> Callable[[], None]:
+        if readback is not None:
+            owner._retained_readback_tunnels[id(tunnel)] = (reg.session_id, tunnel)
+
+            def close_probe() -> None:
+                owner._retained_readback_tunnels.pop(id(tunnel), None)
+
+            return close_probe
         release: Callable[[], None] = transport.hold_forward(tunnel.close)
 
-        def closed() -> None:
+        def close_ordinary() -> None:
             owner._admitted_generated_forwards.pop(id(tunnel), None)
-            owner._retained_readback_tunnels.pop(id(tunnel), None)
             release()
 
-        return closed
+        return close_ordinary
 
     try:
         for name in ("ensure_gh_env", "ensure_route"):
@@ -147,8 +153,6 @@ async def establish_owned_forward(
                 if private.cleanup_pending:
                     if readback is None:
                         owner._retain_tunnel(reg.session_id, tunnel)
-                    else:
-                        owner._retained_readback_tunnels[id(tunnel)] = (reg.session_id, tunnel)
                 elif tunnel.on_close is not None:
                     tunnel.on_close()
                 raise
@@ -160,9 +164,18 @@ async def establish_owned_forward(
             )
             if readback is not None and isinstance(readback.incumbent, ForwardTunnel) and forward is readback.incumbent._forward:
                 raise TransportUnavailableError("hosted-forward-not-independent")
-            tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
-            if generated:
+            if readback is None:
+                tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
+                if generated:
+                    tunnel.on_close = retain_forward(tunnel)
+            else:
+                tunnel = ForwardTunnel(forward, "127.0.0.1", 0)
                 tunnel.on_close = retain_forward(tunnel)
+                try:
+                    tunnel.local_port = int(await forward.establish())
+                except BaseException:
+                    await close_readback_forward(owner, reg.session_id, tunnel)
+                    raise
     except Exception as exc:
         if readback is not None and type(exc) is TransportUnavailableError:
             raise
@@ -182,7 +195,8 @@ async def establish_owned_forward(
             )
             if owner._closing or owner._transport is not transport:
                 raise TransportUnavailableError("forward-owner-closing")
-            owner._admitted_generated_forwards[id(tunnel)] = (transport, tunnel, reg)
+            if readback is None:
+                owner._admitted_generated_forwards[id(tunnel)] = (transport, tunnel, reg)
         except BaseException:
             if readback is None:
                 await owner._close_or_retain(reg.session_id, tunnel)
