@@ -627,6 +627,8 @@ class TestConnectionManagerDirect:
             await asyncio.wait_for(blocked.wait(), 2)
             await asyncio.wait_for(termination.wait(), 2)
             assert process in owner.child_processes and not running.done()
+            with pytest.raises(TimeoutError, match="SSH command input cleanup is pending"):
+                await asyncio.wait_for(manager.disconnect("test-host", require_exit=True), 1)
             release.set()
             with pytest.raises(GuardedInputUnavailable):
                 await running

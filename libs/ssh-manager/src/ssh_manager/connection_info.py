@@ -29,8 +29,8 @@ class GuardedInputUnavailable(RuntimeError):
     """The owned helper could not receive input before any write was attempted."""
 
 
-class GuardedInputDeadline(GuardedInputUnavailable):
-    """Admission expired before input and cleanup of the owned child was attempted."""
+class GuardedInputCleanupStarted(GuardedInputUnavailable):
+    """Admission failed before input and cleanup of the owned child was attempted."""
 
 
 @dataclass
@@ -50,6 +50,7 @@ class ConnectionInfo:
     env: dict[str, str] | None = None
     session_forwards_confirmed: bool = False
     pending_spawns: int = 0
+    pending_input_cleanup: int = 0
 
     @property
     def multiplexed(self) -> bool:
@@ -83,7 +84,7 @@ async def hangup_stdio(
 
 
 async def write_guarded_input(
-    proc: asyncio.subprocess.Process, data: bytes | None, lock: asyncio.Lock,
+    info: ConnectionInfo, proc: asyncio.subprocess.Process, data: bytes | None, lock: asyncio.Lock,
     is_current: Callable[[], bool], admit: BeforeInput,
     deadline: float | None, abort: Callable[[], Awaitable[None]],
 ) -> None:
@@ -100,27 +101,61 @@ async def write_guarded_input(
             await asyncio.wait_for(lock.acquire(), timeout=remaining_timeout(deadline))
         except TimeoutError:
             raise GuardedInputUnavailable("SSH input admission deadline expired") from None
+    gate: asyncio.Future[InputWithdrawal | None] | None = None
+    withdrawal: InputWithdrawal | None = None
     try:
-        if not is_current():
-            raise RuntimeError("SSH connection retired before command input")
-        if data is not None:
-            require_input_pipe()
-        if deadline is None:
-            withdrawal = await admit()
-        else:
-            withdrawal = await _admit_before_deadline(admit, abort, deadline)
-        if data is not None:
-            try:
+        try:
+            if not is_current():
+                raise RuntimeError("SSH connection retired before command input")
+            if data is not None:
+                require_input_pipe()
+            if deadline is None:
+                withdrawal = await admit()
+            else:
+                if remaining_timeout(deadline) == 0:
+                    raise GuardedInputUnavailable("SSH input admission deadline expired")
+                gate = asyncio.ensure_future(admit())
+                done, _ = await asyncio.wait({gate}, timeout=remaining_timeout(deadline))
+                if not done or remaining_timeout(deadline) == 0:
+                    raise GuardedInputUnavailable("SSH input admission deadline expired")
+                withdrawal = gate.result()
+            if data is not None:
                 pipe = require_input_pipe()
-            except GuardedInputUnavailable:
-                if withdrawal is not None:
-                    await withdrawal()
-                raise
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                pipe.write(data)
-            pipe.close()
-    finally:
-        lock.release()
+                gate, withdrawal = None, None
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    pipe.write(data)
+                pipe.close()
+        except (asyncio.CancelledError, GuardedInputUnavailable):
+            if gate is not None or withdrawal is not None:
+                info.pending_input_cleanup += 1
+            raise
+        finally:
+            lock.release()
+    except (asyncio.CancelledError, GuardedInputUnavailable) as exc:
+        if gate is None and withdrawal is None:
+            raise
+
+        async def settle_no_write() -> None:
+            if gate is not None:
+                gate.cancel()
+            try:
+                await abort()
+            finally:
+                completed = withdrawal
+                if gate is not None:
+                    result, = await asyncio.gather(gate, return_exceptions=True)
+                    completed = result if callable(result) else None
+                if completed is not None:
+                    await completed()
+
+        try:
+            # The input decision is irrevocable; no host lock is needed to settle its cleanup.
+            await terminate_to_completion(settle_no_write)
+        finally:
+            info.pending_input_cleanup -= 1
+        if isinstance(exc, GuardedInputUnavailable):
+            raise GuardedInputCleanupStarted(str(exc)) from None
+        raise
 
 
 def remaining_timeout(deadline: float | None) -> float | None:
@@ -131,43 +166,6 @@ async def capture_before_deadline(
     capture: Awaitable[tuple[bytes, bytes]], deadline: float | None, timeout: float | None,
 ) -> tuple[bytes, bytes]:
     return await asyncio.wait_for(capture, timeout=timeout if deadline is None else remaining_timeout(deadline))
-
-
-async def _admit_before_deadline(
-    admit: BeforeInput, abort: Callable[[], Awaitable[None]], deadline: float,
-) -> InputWithdrawal | None:
-    if remaining_timeout(deadline) == 0:
-        raise GuardedInputUnavailable("SSH input admission deadline expired")
-
-    async def cancel_admission(task: asyncio.Future[InputWithdrawal | None]) -> None:
-        task.cancel()
-
-        async def settle_no_write() -> None:
-            try:
-                await abort()
-            finally:
-                # The callback may have returned a reservation before the waiter was cancelled.
-                withdrawal, = await asyncio.gather(task, return_exceptions=True)
-                if callable(withdrawal):
-                    await withdrawal()
-
-        await terminate_to_completion(settle_no_write)
-
-    task = asyncio.ensure_future(admit())
-    try:
-        done, _ = await asyncio.wait({task}, timeout=remaining_timeout(deadline))
-    except asyncio.CancelledError:
-        await cancel_admission(task)
-        raise
-    if not done:
-        await cancel_admission(task)
-        raise GuardedInputDeadline("SSH input admission deadline expired")
-    withdrawal = task.result()
-    if remaining_timeout(deadline) == 0:
-        if withdrawal is not None:
-            await withdrawal()
-        raise GuardedInputUnavailable("SSH input admission deadline expired")
-    return withdrawal
 
 
 def carrier_transport_identity(info: ConnectionInfo) -> str:
@@ -207,6 +205,8 @@ class DirectConnectionRetirement:
             self.pending[host] = active.pop(host)
         if info.pending_spawns:
             raise TimeoutError("SSH child spawn is pending")
+        if info.pending_input_cleanup:
+            raise TimeoutError("SSH command input cleanup is pending")
         for child in tuple(info.child_processes):
             if child.returncode is None:
                 await terminate(child)

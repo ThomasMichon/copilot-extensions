@@ -33,7 +33,7 @@ from .confirmed_forwards import (
 )
 from .connection_info import ConnectionInfo as ConnectionInfo
 from .connection_info import DirectConnectionRetirement, carrier_transport_identity as _carrier_transport_identity
-from .connection_info import BeforeInput, GuardedInputDeadline, capture_before_deadline, hangup_stdio, write_guarded_input
+from .connection_info import BeforeInput, GuardedInputCleanupStarted, capture_before_deadline, hangup_stdio, write_guarded_input
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .manager_redaction import (
     HostPolicy,
@@ -551,7 +551,7 @@ class ConnectionManager:
             try:
                 if before_input is not None:
                     await write_guarded_input(
-                        proc, input_bytes, await self._get_lock(host), lambda: self._connections.get(host) is info,
+                        info, proc, input_bytes, await self._get_lock(host), lambda: self._connections.get(host) is info,
                         before_input, deadline, functools.partial(_terminate_process_tree, proc, redact=redact),
                     )
                     input_bytes = None
@@ -565,7 +565,7 @@ class ConnectionManager:
                         proc, input_bytes=input_bytes, on_output=on_output,
                     )
                 stdout_bytes, stderr_bytes = await capture_before_deadline(capture, deadline, timeout)
-            except GuardedInputDeadline:
+            except GuardedInputCleanupStarted:
                 raise
             except (TimeoutError, asyncio.TimeoutError):
                 await _terminate_process_tree(proc, redact=redact)
