@@ -273,18 +273,27 @@ def test_marker_publication_never_overwrites_a_newer_route_owner(
 
 
 def test_startup_failure_restores_previous_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge.runtime_version import RUNNING_VERSION_FILE, write_running_version
+    from zdd import diagnostics
+
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv(
         "AGENT_WORKTREES_PROJECTS_YAML",
         str(tmp_path / "nonexistent-projects.yaml"),
     )
-    routing.publish_active(
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    monkeypatch.setattr(routing, "_listening", lambda _host, port: port == 43001)
+    incumbent_pid = os.getpid() + 1
+    incumbent = routing.publish_active(
         tmp_path,
         bind="127.0.0.1",
         port=43001,
-        pid=os.getpid(),
+        pid=incumbent_pid,
         version="old",
     )
+    write_running_version(tmp_path, pid=incumbent_pid, version="old", generation_id="incumbent-generation")
+    marker = tmp_path / RUNNING_VERSION_FILE
+    original_marker = marker.read_bytes()
 
     def fail_resolver(cfg: ServiceConfig) -> None:
         raise RuntimeError("resolver failed")
@@ -300,8 +309,9 @@ def test_startup_failure_restores_previous_route(tmp_path: Path, monkeypatch: py
             pass
 
     table = _table(tmp_path)
-    assert table["active"]["port"] == 43001
-    assert table["active"]["pid"] == os.getpid()
+    assert table["active"]["port"] == incumbent.port
+    assert table["active"]["pid"] == incumbent.pid
+    assert marker.read_bytes() == original_marker
 
 
 def test_cmd_start_refuses_forward_published_during_publication(

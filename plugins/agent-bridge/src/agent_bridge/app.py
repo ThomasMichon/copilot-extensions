@@ -270,13 +270,18 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "Cannot start agent-bridge without publishing its active endpoint"
             ) from exc
 
-    # A passive candidate stages its ID; an elevated sub-daemon never owns the shared marker.
-    if not is_subdaemon():
-        await asyncio.to_thread(
-            record_startup_version, mgr, published=published_endpoint,
-            stage=defer_sessions or independent_source,
-            write_without_generation=getattr(cfg, "enable_credential_relay", True),
-        )
+    stage_version = defer_sessions or independent_source
+    records_version = not is_subdaemon()
+
+    async def _record_startup_marker() -> None:
+        if records_version:
+            await asyncio.to_thread(
+                record_startup_version, mgr, published=published_endpoint, stage=stage_version,
+                write_without_generation=getattr(cfg, "enable_credential_relay", True),
+            )
+
+    if stage_version:
+        await _record_startup_marker()
 
     app.state.cold_recovery_ready = previous_endpoint is None and not independent_source
     app.state.relay_predecessor = previous_endpoint
@@ -386,6 +391,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     "agent-bridge ready (port=%s, db=%s, sessions=%d)",
                     cfg.port, db_path, session_count,
                 )
+                if not stage_version:
+                    await _record_startup_marker()
                 app.state.ready = True
                 return
             except asyncio.CancelledError:
