@@ -530,7 +530,7 @@ def verify_cutover_relay(endpoint: routing.Endpoint, *, health_timeout: float) -
         return health
 
     health = read_health(max(0.05, min(2.0, health_timeout)))
-    reason = relay_degraded_reason(health) if health is not None else None
+    reason = "health_unverified" if health is None else relay_degraded_reason(health)
     return wait_for_relay(reason, read_health, deadline=deadline) if reason is not None else None
 
 

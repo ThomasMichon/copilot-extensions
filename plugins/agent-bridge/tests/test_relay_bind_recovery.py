@@ -510,3 +510,62 @@ def test_deploy_records_post_cutover_relay_outcome_without_rollback(
         assert payload["degraded"] is True
         assert payload["degraded_reason"] == outcome["reason"] == "credential_relay_unavailable"
         assert result.steps[-1].startswith("credential relay degraded:")
+
+
+@pytest.mark.parametrize("initial", ["none", "slot_mismatch"])
+@pytest.mark.parametrize("recovers", [False, True])
+def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: str, recovers: bool,
+) -> None:
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    endpoint = publish(tmp_path)
+    monkeypatch.setattr(cli, "_active_endpoint_is_forward", lambda: False)
+    monkeypatch.setattr(cli, "_reap_abandoned_passive", lambda *_: {})
+    monkeypatch.setattr(cli, "_reconcile_service_marker", lambda *_: None)
+    output: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "_json_out", output.append)
+    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture")
+    monkeypatch.setattr(breadcrumb, "recover_stale_cutover", lambda *_a, **_kw: {})
+    result = cutover.CutoverResult(ok=True, committed=True, new_port=endpoint.port)
+    monkeypatch.setattr(cutover, "CutoverOrchestrator", lambda *_a, **_kw: SimpleNamespace(
+        run=lambda **_: result,
+    ))
+    client = Mock()
+    client._request.return_value = {}
+    from agent_bridge import client as bridge_client
+
+    monkeypatch.setattr(bridge_client, "BridgeClient", lambda *_a, **_kw: client)
+    mismatched_health = {
+        **live_health(endpoint),
+        "credential_relay_ready": True,
+        "slot": {"pid": (endpoint.pid or 0) + 999, "role": "active", "active": endpoint.to_dict()},
+    }
+    calls = 0
+
+    def read_health(_port: int, *, host: str, timeout: float) -> dict[str, Any] | None:
+        nonlocal calls
+        calls += 1
+        assert host == endpoint.client_host and 0 < timeout <= 0.6
+        if calls == 1 or not recovers:
+            return None if initial == "none" else mismatched_health
+        return {**live_health(endpoint), "credential_relay_ready": True}
+
+    monkeypatch.setattr(cli, "_service_health_on_port", read_health)
+    args = Namespace(json=True, health_timeout=0.6, drain_timeout=1, force=False)
+    with pytest.raises(SystemExit) as exc:
+        venue_cli._cmd_deploy(args, auto_adopt_request={
+            "attempt_id": "fixture", "config_root": str(tmp_path), "target_version": __version__,
+            "incumbent_pid": 101,
+        })
+    assert calls >= 2
+    assert exc.value.code == (0 if recovers else 1)
+    payload, = output
+    assert payload["ok"] is recovers and payload["rolled_back"] is False
+    outcome = auto_adopt.read_last_auto_adopt_outcome(tmp_path)
+    assert outcome is not None and outcome["outcome"] == ("succeeded" if recovers else "degraded")
+    if not recovers:
+        assert payload["degraded"] is True
+        assert payload["degraded_reason"] == "credential_relay_unavailable"
+        assert "health_unverified" in result.steps[-1]
+
