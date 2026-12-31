@@ -120,6 +120,10 @@ def test_reap_one_fetches_only_default_branch_not_unrelated_remote_branches(
     """cleanup --worktree-id refreshes origin/main without fetching unrelated
     remote branches on large repositories."""
     anchor, wt_path, _config, _tracking_dir = _init_repo_with_extra_remote_branches(tmp_path, monkeypatch)
+    bare = tmp_path / "origin.git"
+    before_main = _git(anchor, "rev-parse", "refs/remotes/origin/main")
+    remote_main = _git(bare, "--git-dir", str(bare), "rev-parse", "refs/heads/main")
+    assert before_main != remote_main
     confirmed: list[str] = []
 
     monkeypatch.setattr(tracking, "record_repo_fetch_confirmed", confirmed.append)
@@ -136,8 +140,9 @@ def test_reap_one_fetches_only_default_branch_not_unrelated_remote_branches(
     assert not wt_path.exists()
     assert confirmed == ["demo"]
 
-    # origin/main was updated to include landed.txt, while unrelated branches
-    # were NOT fetched into refs/remotes/origin/*.
+    # origin/main actually advanced to the bare remote's new main tip, while
+    # unrelated branches were NOT fetched into refs/remotes/origin/*.
+    assert _git(anchor, "rev-parse", "refs/remotes/origin/main") == remote_main
     remote_refs = _git(anchor, "for-each-ref", "--format=%(refname)", "refs/remotes/origin").splitlines()
     assert "refs/remotes/origin/main" in remote_refs
     assert "refs/remotes/origin/other-feature-1" not in remote_refs
@@ -241,3 +246,79 @@ def test_fetch_cleanup_upstream_supports_legacy_two_arg_stub_and_local_only_repo
     monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd: False)
     assert cleanup_reap.fetch_cleanup_upstream(repo) is None
     assert called == []
+
+
+def test_cleanup_fetch_confirms_only_repositories_backed_by_fetched_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When config defines multiple anchors, fetching the default anchor marks
+    only repositories backed by that anchor fresh, leaving unfetched anchors stale."""
+    anchor_a = tmp_path / "anchor-a"
+    anchor_b = tmp_path / "anchor-b"
+    anchor_a.mkdir()
+    anchor_b.mkdir()
+    repo_a = cfg.RepoConfig(
+        anchor=str(anchor_a),
+        worktree_root=str(tmp_path / "wt-a"),
+        default_branch="main",
+        remote="origin",
+    )
+    repo_b = cfg.RepoConfig(
+        anchor=str(anchor_b),
+        worktree_root=str(tmp_path / "wt-b"),
+        default_branch="main",
+        remote="origin",
+    )
+    config = cfg.Config(
+        srcroot=str(tmp_path),
+        machine=cfg.detect_machine(),
+        platform=cfg.detect_platform(),
+        repo_name="repo-a",
+        repos={"repo-a": repo_a, "repo-a-alias": repo_a, "repo-b": repo_b},
+    )
+    confirmed: list[str] = []
+    monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd: True)
+    monkeypatch.setattr(git_ops, "fetch", lambda _r, **_k: None)
+    monkeypatch.setattr(tracking, "record_repo_fetch_confirmed", confirmed.append)
+
+    err = cleanup_reap.fetch_cleanup_upstream(
+        repo_a,
+        config=config,
+        repo_names=["repo-a", "repo-a-alias", "repo-b"],
+    )
+    assert err is None
+    assert confirmed == ["repo-a", "repo-a-alias"]
+    assert "repo-b" not in confirmed
+
+    # Single-record reap_one on a record belonging to unfetched repo-b must NOT
+    # mark repo-b fresh when only repo-a's anchor was fetched.
+    confirmed.clear()
+    project_root = tmp_path / "projects" / "repo-a"
+    tracking_dir = project_root / "worktrees"
+    tracking_dir.mkdir(parents=True)
+    monkeypatch.setattr(cfg, "project_dir", lambda _p=None: project_root)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: tracking_dir)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: config)
+    monkeypatch.setattr(cfg, "active_project", lambda: "repo-a")
+    rec_b = tracking.create_new_record(
+        "wt-other-repo",
+        "worktree/wt-other-repo",
+        str(tmp_path / "wt-b" / "wt-other-repo"),
+        "repo-b",
+        config.machine,
+        config.platform,
+        tracking_dir,
+    )
+    tracking.save_record(rec_b, tracking_dir / "wt-other-repo.yaml")
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: {})
+    monkeypatch.setattr(
+        sessions,
+        "scan_sessions_fast",
+        lambda _recs: sessions.SessionContext(active_sessions={}, turn_count={}),
+    )
+    monkeypatch.setattr(git_ops, "is_branch_merged", lambda *_a, **_k: False)
+    result = cli.reap_one("wt-other-repo")
+    assert result["removed"] is False
+    assert confirmed == []
+

@@ -25,9 +25,32 @@ def _fetch_accepts_branch(fetch_fn: Callable[..., Any]) -> bool:
     )
 
 
+def _fetched_repo_names(
+    repo: cfg.RepoConfig,
+    config: cfg.Config | None,
+    repo_names: Iterable[str],
+) -> list[str]:
+    if config is None:
+        return list(dict.fromkeys(r for r in repo_names if r))
+    configured_repos = getattr(config, "repos", None) or {}
+    default_repo_name = getattr(config, "repo_name", "")
+    default_keys = {default_repo_name} | {
+        name for name, cfg_repo in configured_repos.items()
+        if cfg_repo is repo or cfg_repo == repo
+    }
+    return list(
+        dict.fromkeys(
+            name
+            for name in repo_names
+            if name and (name in default_keys or name not in configured_repos)
+        )
+    )
+
+
 def fetch_cleanup_upstream(
     repo: cfg.RepoConfig,
     *,
+    config: cfg.Config | None = None,
     repo_names: Iterable[str] = (),
 ) -> str | None:
     """Refresh only ``repo.default_branch`` on ``repo.anchor`` for cleanup checks.
@@ -45,7 +68,7 @@ def fetch_cleanup_upstream(
     except git_ops.GitError as exc:
         return f"fetch from '{repo.remote}' failed: {exc}"
     record_confirmed = cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))
-    for name in dict.fromkeys(r for r in repo_names if r):
+    for name in _fetched_repo_names(repo, config, repo_names):
         record_confirmed(name)
     return None
 

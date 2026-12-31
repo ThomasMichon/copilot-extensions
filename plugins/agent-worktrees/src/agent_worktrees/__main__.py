@@ -4562,7 +4562,9 @@ def reap_one(
         )
 
     from . import cleanup_reap
-    if fetch_err := cleanup_reap.fetch_cleanup_upstream(repo, repo_names=(rec.repo,) if rec.repo else ()):
+    if fetch_err := cleanup_reap.fetch_cleanup_upstream(
+        repo, config=config, repo_names=(rec.repo,) if rec.repo else (),
+    ):
         return _result({"ok": False, "removed": False, "skipped": False, "reason": fetch_err})
     upstream = f"{repo.remote}/{repo.default_branch}"
 

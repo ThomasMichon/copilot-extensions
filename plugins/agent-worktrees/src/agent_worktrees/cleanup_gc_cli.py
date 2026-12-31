@@ -450,7 +450,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
     # Fetch default branch once for accurate classification (local-only repos skip).
     from . import cleanup_reap
-    if fetch_err := cleanup_reap.fetch_cleanup_upstream(repo, repo_names={r.repo for r in records if r.repo}):
+    if fetch_err := cleanup_reap.fetch_cleanup_upstream(repo, config=config, repo_names={r.repo for r in records if r.repo}):
         output.err(f"Cleanup aborted: {fetch_err}")
         return 1
     upstream = f"{repo.remote}/{repo.default_branch}"

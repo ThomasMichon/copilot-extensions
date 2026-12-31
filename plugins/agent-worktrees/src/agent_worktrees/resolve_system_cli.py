@@ -107,7 +107,7 @@ def _system_cleanup(config: cfg.Config) -> int | None:
         return None
 
     from . import cleanup_reap
-    if fetch_err := cleanup_reap.fetch_cleanup_upstream(repo, repo_names={r.repo for r in records if r.repo}):
+    if fetch_err := cleanup_reap.fetch_cleanup_upstream(repo, config=config, repo_names={r.repo for r in records if r.repo}):
         _system_pause(f"Cleanup aborted: {fetch_err}")
         return None
     upstream = f"{repo.remote}/{repo.default_branch}"
@@ -220,7 +220,7 @@ def _system_update(config: cfg.Config) -> int | None:
 
     from . import cleanup_reap
     try:
-        cleanup_reap.fetch_cleanup_upstream(repo, repo_names={r.repo for r in records if r.repo})
+        cleanup_reap.fetch_cleanup_upstream(repo, config=config, repo_names={r.repo for r in records if r.repo})
     except Exception:
         pass
 
