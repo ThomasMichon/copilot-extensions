@@ -57,6 +57,7 @@ async def list_bridges(
     active: bool = False,
     fleet: bool = False, excluded_hosts: str | None = None, archived: bool = False,
     coverage: bool = False, activity_focus: str | None = None,
+    transport: Literal["auto", "federation", "ssh"] = "auto",
 ) -> dict[str, Any]:
     from .bridge_inventory import inventory
     from .bridge_fleet_inventory import declared_fleet_inventory, fleet_inventory
@@ -73,6 +74,8 @@ async def list_bridges(
         scope["active"] = True
     if fleet and (hosts is not None or local_only) or excluded_hosts is not None and not fleet:
         raise HTTPException(400, detail="fleet conflicts with explicit hosts/local_only; exclusions require fleet")
+    if transport != "auto" and not (fleet or hosts is not None):
+        raise HTTPException(400, detail="transport requires fleet or explicit hosts")
     if include_retained_managed or archived:
         if hosts is not None or fleet:
             raise HTTPException(400, detail="retained managed expansion is a local coordinator lookup")
@@ -83,7 +86,7 @@ async def list_bridges(
         try:
             return await declared_fleet_inventory(
                 request, excluded_hosts.split(",") if excluded_hosts is not None else [],
-                coverage=coverage, **scope,
+                coverage=coverage, transport=transport, **scope,
             )
         except (ValueError, RemoteBridgeError) as error:
             raise HTTPException(400, detail=str(error)) from error
@@ -91,7 +94,9 @@ async def list_bridges(
         if local_only:
             raise HTTPException(400, detail="local_only cannot select remote hosts")
         try:
-            return await fleet_inventory(request, hosts.split(","), coverage=coverage, **scope)
+            return await fleet_inventory(
+                request, hosts.split(","), coverage=coverage, transport=transport, **scope,
+            )
         except (ValueError, RemoteBridgeError) as error:
             raise HTTPException(400, detail=str(error)) from error
     return await inventory(request, local_only=local_only, **scope)

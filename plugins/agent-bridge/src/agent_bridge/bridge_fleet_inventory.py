@@ -403,10 +403,15 @@ def _report(
 
 async def fleet_inventory(
     request: Any, hosts: list[str], *, coverage: bool = False,
-    activity_focus: str | None = None, **scope: Any,
+    activity_focus: str | None = None, transport: str = "auto", **scope: Any,
 ) -> dict[str, Any]:
     from .bridge_fleet_coverage import CoverageRound
+    from .bridge_fleet_reflection import reflected_fleet_inventory, should_use_reflection
 
+    if should_use_reflection(request, transport):
+        return await reflected_fleet_inventory(
+            request, hosts, coverage=coverage, activity_focus=activity_focus, **scope,
+        )
     if not hosts or len(hosts) > MAX_HOSTS:
         raise ValueError(f"select between 1 and {MAX_HOSTS} Bridge hosts")
     round_ = CoverageRound(request.app.state)
@@ -417,11 +422,19 @@ async def fleet_inventory(
 
 async def declared_fleet_inventory(
     request: Any, excluded: list[str], *, coverage: bool = False,
-    activity_focus: str | None = None, **scope: Any,
+    activity_focus: str | None = None, transport: str = "auto", **scope: Any,
 ) -> dict[str, Any]:
     from .bridge_declared_fleet import declared_sources
     from .bridge_fleet_coverage import CoverageRound
+    from .bridge_fleet_reflection import (
+        reflected_declared_fleet_inventory,
+        should_use_reflection,
+    )
 
+    if should_use_reflection(request, transport):
+        return await reflected_declared_fleet_inventory(
+            request, excluded, coverage=coverage, activity_focus=activity_focus, **scope,
+        )
     hosts, unavailable, providers = declared_sources(request.app.state, excluded)
     round_ = CoverageRound(request.app.state)
     focus: dict[str, Any] = {"activity_focus": activity_focus} if activity_focus is not None else {}

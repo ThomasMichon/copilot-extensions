@@ -42,6 +42,7 @@ def create_hub_app(config: FederationHubConfig | None = None) -> FastAPI:
     from .federation_config import FederationHubConfig
     from .federation_hub_bridges_route import bridges_router
     from .federation_hub_ingress import ingress_router
+    from .federation_hub_reflection import FederationHubReflectionBroker
     from .federation_hub_routes import router as hub_router
     from .federation_hub_rpc import FederationRpcRouter
     from .federation_store import FederationHubStore
@@ -56,6 +57,8 @@ def create_hub_app(config: FederationHubConfig | None = None) -> FastAPI:
         max_events_per_session=cfg.max_events_per_session,
         max_fleet_events=cfg.max_fleet_events,
     )
+    reflection = FederationHubReflectionBroker(store)
+    store.set_reflection_broker(reflection)
     rpc = FederationRpcRouter(default_timeout_s=cfg.rpc_timeout_s)
 
     @asynccontextmanager
@@ -79,6 +82,7 @@ def create_hub_app(config: FederationHubConfig | None = None) -> FastAPI:
             reap_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reap_task
+            reflection.shutdown()
             rpc.shutdown()
 
     app = FastAPI(
@@ -90,6 +94,7 @@ def create_hub_app(config: FederationHubConfig | None = None) -> FastAPI:
     app.state.hub_config = cfg
     app.state.hub_store = store
     app.state.hub_rpc = rpc
+    app.state.hub_reflection = reflection
     app.state.shutting_down = False
     app.include_router(ingress_router)
     app.include_router(hub_router)
@@ -133,6 +138,10 @@ def _cmd_hub(args: argparse.Namespace) -> None:
         "heartbeat_timeout_s": args.heartbeat_timeout,
         "disconnect_evict_s": args.disconnect_evict,
     }
+    if getattr(args, "reflection_spokes", None):
+        overrides["reflection_spokes"] = list(args.reflection_spokes)
+    if getattr(args, "reflection_allow_all_spokes", False):
+        overrides["reflection_allow_all_spokes"] = True
     if args.allow_insecure_no_auth:
         overrides["allow_insecure_no_auth"] = True
     if getattr(args, "credentials_stdin", False):
