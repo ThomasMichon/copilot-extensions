@@ -66,7 +66,13 @@ async def _server(
     handle: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
 ) -> AsyncIterator[int]:
     """A loopback listener standing in for a forward whose far end misbehaves."""
-    server = await asyncio.start_server(handle, _LOOPBACK, 0)
+    async def close_after_reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await handle(reader, writer)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(close_after_reply, _LOOPBACK, 0)
     try:
         yield server.sockets[0].getsockname()[1]
     finally:

@@ -746,9 +746,12 @@ venue still owns the session. A `core_v2` end must prove complete registration
 discovery before treating an empty listing as Host absence; a peer without
 that read-only capability cannot qualify the end. An idle end does not
 reattach a live Host to create an ACP observer. Before stop
-admission a retry can continue only against the original launch. After an
-unconfirmed stop it checks absence and settles cleanup without sending another
-stop. A retained current Host claim or hint cannot prove absence from PID
+admission a retry can continue only against the original launch and lineage.
+The assignment is held before the terminate handshake. When the witness write
+exhausts the handshake budget before queue admission, the unsent attempt
+remains retryable and queued work is left alone. After an unconfirmed dispatch,
+a retry checks absence and settles cleanup without sending another stop. A
+retained current Host claim or hint cannot prove absence from PID
 death alone. A retry cannot inherit a replacement. Regular and native exact
 end recheck strict registration absence after retained-forward cleanup, then
 fence the V2 record durably before releasing the assignment in the legacy
@@ -756,6 +759,10 @@ deletion transaction. If that commit succeeds but V2 removal does not, restart
 completes the V2 retirement without reattaching or stopping a Host.
 While retirement is unresolved, the current writer refuses cutover, and a
 previous reader cannot rebuild the held venue or move its worktree assignment.
+Startup can defer a slow retirement check without unlocking its worker or
+allowing a retry to race the assignment hold. Remote recovery can revalidate
+the previously verified observer recorded in the fence after a bundle upgrade;
+it never stages an observer during strict discovery.
 Same-key retries, ordinary DELETE retries, native exact-end retries and
 zero-turn sweeps reconcile an attempted stop through read-only absence checks
 even when restart marked the session for reattachment. Switching caller keys

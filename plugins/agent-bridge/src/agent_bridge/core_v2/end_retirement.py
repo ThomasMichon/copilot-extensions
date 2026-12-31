@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
+
+from .end_observer import ObserverBundle
 
 if TYPE_CHECKING:
     from .session_view import SessionRegistryStore
@@ -22,6 +24,7 @@ class EndFence:
     phase: str
     revision: int
     receipt: tuple[str, str] | None
+    observer: ObserverBundle | None = None
 
 
 class UnqualifiedEndFence(ValueError):
@@ -47,7 +50,9 @@ def _decode(raw: str) -> tuple[dict[str, Any], EndFence | None]:
     if meta.get("target") != _UNSUPPORTED_TARGET:
         return meta, None
     fence = meta.pop(_FENCE, None)
-    if not isinstance(fence, dict) or set(fence) != {"phase", "revision", "receipt", "target"}:
+    if not isinstance(fence, dict) or set(fence) - {"observer"} != {
+        "phase", "revision", "receipt", "target",
+    }:
         raise UnqualifiedEndFence("Invalid exact-end retirement fence")
     phase, revision, receipt = fence["phase"], fence["revision"], fence.get("receipt")
     if (
@@ -61,7 +66,11 @@ def _decode(raw: str) -> tuple[dict[str, Any], EndFence | None]:
         raise UnqualifiedEndFence("Invalid exact-end retirement fence")
     meta["target"] = fence["target"]
     owner = (receipt[0], receipt[1]) if receipt is not None else None
-    return meta, EndFence(phase, revision, owner)
+    try:
+        observer = ObserverBundle.decode(fence["observer"]) if "observer" in fence else None
+    except ValueError as exc:
+        raise UnqualifiedEndFence("Invalid exact-end retirement observer") from exc
+    return meta, EndFence(phase, revision, owner, observer)
 
 
 def decode_metadata(raw: str) -> tuple[dict[str, Any], str | None]:
@@ -83,6 +92,7 @@ def read_fence(store: SessionRegistryStore, session_id: str) -> EndFence | None:
 def persist_fence(
     store: SessionRegistryStore, session_id: str, phase: str | None, *,
     receipt: tuple[str, str] | None = None, expected_revision: int | None = None,
+    observer: ObserverBundle | None = None,
 ) -> int:
     with store._lock:
         conn = store._conn
@@ -102,6 +112,7 @@ def persist_fence(
                 raise RuntimeError("Retirement fence belongs to another stop")
             if old is not None:
                 receipt = old.receipt
+                observer = old.observer
             if existing != phase and existing != "deleting" and (
                 expected_revision is None
                 or (old is not None and old.revision == expected_revision)
@@ -112,6 +123,8 @@ def persist_fence(
                         "phase": phase, "target": meta.get("target"),
                         "revision": revision, "receipt": receipt,
                     }
+                    if observer is not None:
+                        meta[_FENCE]["observer"] = asdict(observer)
                     meta["target"] = _UNSUPPORTED_TARGET
                 conn.execute(
                     "UPDATE v2_sessions SET metadata_json=? WHERE session_id=?",

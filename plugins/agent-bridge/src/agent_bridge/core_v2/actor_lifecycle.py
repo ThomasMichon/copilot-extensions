@@ -19,6 +19,8 @@ from .operations import OperationStatus, payload_hash
 from .transports import HostRegistration, TransportUnavailableError, select_registration
 
 if TYPE_CHECKING:
+    from agent_bridge.session_host.far_side_client import StopDispatch
+
     from .actor import SessionActor
 
 
@@ -172,8 +174,9 @@ class _SessionActorLifecycleMixin:
             admit()
 
         async def run(*, recover_pending: bool = False) -> dict[str, Any]:
-            actor._active_stops += 1
+            actor._pending_exact_stops += 1
             actor._stop_settled_event.clear()
+            dispatched = False
             try:
                 async with actor._stop_lock:
                     attempted: HostRegistration | None = None
@@ -204,7 +207,6 @@ class _SessionActorLifecycleMixin:
                         if reg is not None and other_completed:
                             raise _EndStopUnconfirmed("session-end-conflicts-with-completed-stop")
                     verify_admission()
-                    dispatched = False
                     incumbent = actor.driver
                     client = getattr(incumbent, "acp_client", None)
                     connection = getattr(client, "_connection", None)
@@ -233,72 +235,59 @@ class _SessionActorLifecycleMixin:
                     if reg is not None:
                         check_incumbent()
 
-                    async def admit_teardown(*, sends_stop: bool) -> None:
-                        nonlocal dispatched
-                        if sends_stop:
+                    new_hold = 0
+                    witness_started = False
+
+                    async def write_witness(registration: dict[str, Any] | None) -> bool:
+                        assert dedup_key is not None
+                        observe = getattr(actor._transport, "stop_forward_witness", None)
+                        forward = observe(actor.session_id) if registration is not None and callable(observe) else None
+                        await coordinator._run_store(
+                            coordinator._store.set_end_stop_attempted, scope=scope, dedup_key=dedup_key,
+                            registration=registration, **({"forward": forward} if forward is not None else {}),
+                        )
+                        return True
+
+                    def check_target(*, sends_stop: bool) -> None:
+                        if actor._launch_id not in (launch_id, None):
+                            raise TransportUnavailableError("session-end-launch-changed")
+                        if (
+                            actor._closing or actor._active_detaches or actor._ensure_lock.locked()
+                            or actor.is_starting or actor._in_flight_launch is not None
+                        ):
+                            raise SessionBusyError(actor.session_id, ["lifecycle_in_progress"])
+                        if sends_stop and reg is not None:
+                            if actor._launch_id != reg.launch_id:
+                                raise TransportUnavailableError("session-end-launch-changed")
                             check_incumbent()
                         verify_admission()
-                        key = dedup_key if sends_stop else None
-                        mark = coordinator._store.set_end_stop_attempted
-                        new_hold = 0
-                        witness_started = False
 
-                        async def write_witness(registration: dict[str, Any] | None) -> bool:
-                            assert key is not None
-                            observe = getattr(actor._transport, "stop_forward_witness", None)
-                            forward = observe(actor.session_id) if registration is not None and callable(observe) else None
-                            await coordinator._run_store(
-                                mark, scope=scope, dedup_key=key, registration=registration,
-                                **({"forward": forward} if forward is not None else {}),
+                    async def admit_teardown(*, sends_stop: bool, preauth_deadline: float | None = None) -> None:
+                        nonlocal dispatched, witness_started
+
+                        def check_dispatch() -> None:
+                            check_target(sends_stop=sends_stop)
+                            if preauth_deadline is not None and asyncio.get_running_loop().time() >= preauth_deadline:
+                                raise _EndStopUnconfirmed("session-end-handshake-expired")
+
+                        check_dispatch()
+                        if sends_stop and dedup_key is not None and reg is not None:
+                            witness_started = True
+                            recorded, interrupted = await run_held(
+                                lambda: write_witness(asdict(reg)), "exact-stop-witness",
                             )
-                            return True
-
-                        try:
-                            if retain_assignment is not None:
-                                held, interrupted = await run_held(retain_assignment, "exact-end-assignment")
-                                new_hold = held or 0
-                                if interrupted:
-                                    raise asyncio.CancelledError
-                                if held is None:
-                                    raise _EndStopUnconfirmed("session-end-assignment-unconfirmed")
-                            if key is not None and reg is not None:
-                                witness_started = True
-                                recorded, interrupted = await run_held(
-                                    lambda: write_witness(asdict(reg)), "exact-stop-witness",
-                                )
-                                if interrupted:
-                                    raise asyncio.CancelledError
-                                if recorded is not True:
-                                    raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
-                            if actor._launch_id not in (launch_id, None) or actor._ensure_lock.locked():
-                                raise TransportUnavailableError("session-end-launch-changed")
-                            if sends_stop and reg is not None:
-                                if actor._launch_id != reg.launch_id:
-                                    raise TransportUnavailableError("session-end-launch-changed")
-                                check_incumbent()
-                            verify_admission()
-                            if on_stop is not None and attempted is None:
-                                try:
-                                    on_stop()
-                                except Exception as exc:
-                                    raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
-                            verify_admission()
-                        except BaseException:
-                            interrupted = False
-                            if witness_started:
-                                cleared, interrupted = await run_held(
-                                    lambda: write_witness(None), "exact-stop-witness-withdrawal",
-                                )
-                                if cleared is not True:
-                                    if interrupted:
-                                        raise asyncio.CancelledError
-                                    raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
-                            if new_hold and attempted is None and withdraw_assignment is not None:
-                                await run_held(lambda: withdraw_assignment(new_hold), "exact-end-assignment-withdrawal")
                             if interrupted:
                                 raise asyncio.CancelledError
-                            raise
+                            if recorded is not True:
+                                raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
+                        check_dispatch()
+                        if on_stop is not None and attempted is None:
+                            try:
+                                on_stop()
+                            except Exception as exc:
+                                raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
                         dispatched = True
+                        actor._active_stops += 1
                         actor._preserve_end_ownership = True
                         actor._stop_generation += 1
                         actor._state = SessionState.STOPPED
@@ -309,12 +298,40 @@ class _SessionActorLifecycleMixin:
                             if not dispatched:
                                 await admit_teardown(sends_stop=False)
 
+                        check_target(sends_stop=reg is not None)
+                        if retain_assignment is not None:
+                            held, interrupted = await run_held(retain_assignment, "exact-end-assignment")
+                            new_hold = held or 0
+                            if interrupted:
+                                raise asyncio.CancelledError
+                            if held is None:
+                                raise _EndStopUnconfirmed("session-end-assignment-unconfirmed")
+                        check_target(sends_stop=reg is not None)
                         snap = await actor._stop_locked(
                             end_registration=(reg,),
-                            before_dispatch=lambda: admit_teardown(sends_stop=True),
+                            before_dispatch=lambda deadline=None: admit_teardown(sends_stop=True, preauth_deadline=deadline),
                             before_local_teardown=finish_without_dispatch,
                         )
-                    except Exception as exc:
+                    except BaseException as exc:
+                        if not dispatched:
+                            interrupted = False
+                            if witness_started:
+                                cleared, interrupted = await run_held(
+                                    lambda: write_witness(None), "exact-stop-witness-withdrawal",
+                                )
+                                if cleared is not True:
+                                    if interrupted:
+                                        raise asyncio.CancelledError
+                                    raise _EndStopUnconfirmed("session-end-witness-unconfirmed") from exc
+                            if new_hold and attempted is None and withdraw_assignment is not None:
+                                _, hold_interrupted = await run_held(
+                                    lambda: withdraw_assignment(new_hold), "exact-end-assignment-withdrawal",
+                                )
+                                interrupted |= hold_interrupted
+                            if interrupted:
+                                raise asyncio.CancelledError
+                        if not isinstance(exc, Exception):
+                            raise
                         if dispatched or attempted is not None or isinstance(exc, (TransportUnavailableError, OSError)):
                             raise _EndStopUnconfirmed(str(exc)) from exc
                         raise
@@ -326,7 +343,9 @@ class _SessionActorLifecycleMixin:
                         )
                     return result
             finally:
-                actor._active_stops -= 1
+                actor._pending_exact_stops -= 1
+                if dispatched:
+                    actor._active_stops -= 1
                 if not actor.is_stopping:
                     actor._stop_settled_event.set()
 
@@ -375,19 +394,21 @@ class _SessionActorLifecycleMixin:
                 raise TransportUnavailableError("session-end-launch-changed")
 
         verify()
-        if await actor._list_end_registrations():
-            raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
-        confirm = getattr(actor._transport, "confirm_end_absence", None)
-        if callable(confirm):
-            if not await confirm(actor.session_id, original):
+        try:
+            if await actor._list_end_registrations():
                 raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
-        else:
-            raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
-        if forward is not None:
-            from .stop_forward_custody import stop_forward_absent
+            verify_absence = getattr(actor._transport, "confirm_end_absence", None)
+            if not callable(verify_absence) or not await verify_absence(actor.session_id, original):
+                raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
+            if forward is not None:
+                from .stop_forward_custody import stop_forward_absent
 
-            if not await asyncio.to_thread(stop_forward_absent, forward):
-                raise _EndStopUnconfirmed("hosted-stop-forward-cleanup-pending")
+                if not await asyncio.to_thread(stop_forward_absent, forward):
+                    raise _EndStopUnconfirmed("hosted-stop-forward-cleanup-pending")
+        except _EndStopUnconfirmed:
+            raise
+        except (TransportUnavailableError, OSError) as exc:
+            raise _EndListingUnavailable(str(exc)) from exc
         verify()
 
     async def _verify_end_target(
@@ -597,7 +618,7 @@ class _SessionActorLifecycleMixin:
 
     async def _stop_locked(
         self, *, end_registration: tuple[HostRegistration | None] | None = None,
-        before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        before_dispatch: StopDispatch | None = None,
         before_local_teardown: Callable[[], Awaitable[None]] | None = None,
     ) -> SessionSnapshot:
         actor = cast("SessionActor", self)
@@ -629,6 +650,7 @@ class _SessionActorLifecycleMixin:
             )
         if reg is not None:
             exact_stop = getattr(actor._transport, "stop_exact_host", None)
+            generation = actor._stop_generation
             try:
                 if before_dispatch is not None and callable(exact_stop):
                     stopped = await exact_stop(reg, before_dispatch=before_dispatch)
@@ -637,14 +659,15 @@ class _SessionActorLifecycleMixin:
                         await before_dispatch()
                     stopped = await actor._transport.stop_host(reg)
             except BaseException:
-                if end_registration is not None:
+                if end_registration is not None and actor._stop_generation != generation:
                     actor._registration = reg
                     actor._confirmed_stopped = False
                 raise
             if not stopped:
-                actor._registration = reg
-                actor._launch_id = reg.launch_id
-                actor._confirmed_stopped = False
+                if end_registration is None or actor._stop_generation != generation:
+                    actor._registration = reg
+                    actor._launch_id = reg.launch_id
+                    actor._confirmed_stopped = False
                 raise TransportUnavailableError(
                     f"SessionHost stop was not confirmed for launch {reg.launch_id}"
                 )

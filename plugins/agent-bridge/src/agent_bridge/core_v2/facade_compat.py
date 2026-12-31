@@ -106,6 +106,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             return False
 
     def _retain_end_worktree(self, session_id: str, *, receipt: tuple[str, str] | None = None) -> int:
+        from .driver_transport import DriverRemoteVenueTransport
         from .end_retirement import persist_fence, read_fence
 
         facade = cast("CoreV2SessionFacade", self)
@@ -116,7 +117,9 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 return 0
             facade._ensure_db_session_row(db, record, session_id)
             newly_fenced = read_fence(facade._registry, session_id) is None
-            revision = persist_fence(facade._registry, session_id, "stopping", receipt=receipt)
+            transport = facade._transports.get(session_id)
+            observer = transport.end_observer if isinstance(transport, DriverRemoteVenueTransport) else None
+            revision = persist_fence(facade._registry, session_id, "stopping", receipt=receipt, observer=observer)
             try:
                 return int(db.retain_worktree_for_exact_end(session_id, revision=revision))
             except Exception:

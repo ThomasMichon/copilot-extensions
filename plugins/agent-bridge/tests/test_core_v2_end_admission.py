@@ -1,0 +1,363 @@
+"""Exact retirement keeps its admission and custody boundaries across races."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import shlex
+import sys
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import Mock
+
+import pytest
+from test_core_v2_driver_transport import _FakeRemoteTransport, _list_json
+from test_core_v2_end_retirement import reopen_facade as _reopen_facade
+from test_core_v2_routes import _FakeTransport, _running_incumbent
+
+from agent_bridge.core_v2.actor import SessionState
+from agent_bridge.core_v2.end_retirement import persist_fence
+from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
+from agent_bridge.session_host import far_side_client
+
+reopen_facade = _reopen_facade
+
+
+@pytest.mark.asyncio
+async def test_exact_admission_never_enables_ordinary_reap_for_inflight_ensure(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    entered, finish_ensure, checking, finish_check = (asyncio.Event() for _ in range(4))
+    tasks: list[asyncio.Task[Any]] = []
+    try:
+        sid = "ensure-during-exact"
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        await actor._close_local_connection()
+        actor._state = SessionState.DISCONNECTED
+        reconcile = actor._reconciler.reconcile_once
+        run_store = actor._coordinator._run_store
+        store = actor._coordinator._store
+
+        async def hold_ensure(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            await finish_ensure.wait()
+            return await reconcile(*args, **kwargs)
+
+        async def refuse_exact(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            if fn == store.competing_end_witnesses:
+                checking.set()
+                await finish_check.wait()
+                raise TransportUnavailableError("fixture refused admission")
+            return await run_store(fn, *args, **kwargs)
+
+        monkeypatch.setattr(actor._reconciler, "reconcile_once", hold_ensure)
+        monkeypatch.setattr(actor._coordinator, "_run_store", refuse_exact)
+        tasks.append(ensuring := asyncio.create_task(actor.ensure()))
+        await asyncio.wait_for(entered.wait(), 2)
+        tasks.append(ending := asyncio.create_task(actor._stop_for_end(
+            dedup_key=None, launch_id=actor.snapshot().launch_id, admit=lambda: None,
+        )))
+        await asyncio.wait_for(checking.wait(), 2)
+        assert actor.is_stopping
+        finish_ensure.set()
+        assert (await asyncio.wait_for(ensuring, 2)).state is SessionState.IDLE
+        finish_check.set()
+        with pytest.raises(TransportUnavailableError, match="refused admission"):
+            await ending
+        assert transport.stop_calls == 0 and sid in transport.registrations
+    finally:
+        finish_ensure.set()
+        finish_check.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_key_cannot_follow_resume_during_stop_receipt_lookup(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    try:
+        sid = "replace-during-exact"
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        original = transport.registrations[sid]
+        attempt = facade._end_stop_attempt
+
+        async def replace_after_replay(*args: Any, **kwargs: Any) -> str | None:
+            result = await attempt(*args, **kwargs)
+            if not facade._is_stopping(sid):
+                replacement = replace(original, launch_id="replacement")
+                transport.registrations[sid] = replacement
+                actor._registration, actor._launch_id = replacement, replacement.launch_id
+                facade._sync_record(actor.snapshot())
+            return cast(str | None, result)
+
+        monkeypatch.setattr(facade, "_end_stop_attempt", replace_after_replay)
+        with pytest.raises(TransportUnavailableError, match="launch-changed"):
+            await facade.end_session(sid, force=True, dedup_key="old-end")
+        assert facade.engine._store.get(scope=f"session:{sid}", dedup_key="old-end") is None
+        assert transport.stop_calls == 0 and sid in transport.registrations
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_read", ["listing", "absence"])
+async def test_cached_absence_error_allows_same_end_key_to_retry(
+    reopen_facade: Any, tmp_path: Path, failing_read: str,
+) -> None:
+    class FlakyCensus(_FakeTransport):
+        reads = 0
+        failing = False
+
+        async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+            self.reads += 1
+            if self.failing and failing_read == "listing" and self.reads == 2:
+                raise OSError("fixture: unreadable census")
+            return await super().list_registrations_for_end(session_id)
+
+        async def confirm_end_absence(self, _sid: str, original: HostRegistration) -> bool:
+            if self.failing and failing_read == "absence":
+                raise TransportUnavailableError("fixture: unreadable absence")
+            return original.session_id not in self.registrations
+
+    transport = FlakyCensus()
+    facade, db = reopen_facade(transport)
+    try:
+        sid = "cached-census"
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        transport.registrations.pop(sid)
+        await actor.on_child_exit(0)
+        facade._sync_record(actor.snapshot(), background_recovery_enabled=False)
+        transport.failing = True
+        with pytest.raises(TransportUnavailableError, match="unreadable"):
+            await facade.end_session_if_idle(sid, dedup_key="retry-me")
+        receipt = facade.engine._store.get(scope=f"session:{sid}", dedup_key="retry-me")
+        assert receipt is not None and receipt.status.value == "pending" and receipt.result is None
+        transport.failing = False
+        ended = await facade.end_session_if_idle(sid, dedup_key="retry-me")
+        assert ended.status.value == "ended"
+        assert transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_attempt(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver.session_host import host_auth
+    from agent_remote_driver.session_host.host import SessionHost
+    from test_far_side_client import _LOOPBACK, _auth, _expected
+    from test_session_host import _as_child, _FakeChild
+    from test_session_host_v2_shutdown import _subreaper
+
+    _subreaper(monkeypatch, set())
+    child = _FakeChild()
+    server = SessionHost(_as_child(child), v2_auth=_auth())
+    port = await server.serve(port=0)
+    deadline: float | None = None
+    delay_witness = True
+
+    class AuthenticatedStop(_FakeTransport):
+        async def stop_exact_host(
+            self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch,
+        ) -> bool:
+            assert db.exact_end_worktree_held(reg.session_id)
+
+            async def dispatch(when: float | None = None) -> None:
+                nonlocal deadline
+                deadline = when
+                await before_dispatch(when)
+
+            result = await far_side_client.terminate(
+                _LOOPBACK, port, _auth(), _expected(port), exact_dispatch=dispatch,
+            )
+            assert result == ("complete", 0)
+            return await self.stop_host(reg)
+
+    transport = AuthenticatedStop()
+    facade, db = reopen_facade(transport)
+    coordinator = facade.engine._coordinator
+    run_store = coordinator._run_store
+    mark = coordinator._store.set_end_stop_attempted
+
+    async def write_late(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await run_store(fn, *args, **kwargs)
+        if delay_witness and fn == mark and kwargs["registration"] is not None:
+            assert deadline is not None
+            await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()) + .02)
+        return result
+
+    try:
+        sid = "terminate-deadline"
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and actor.driver is not None
+        admit = Mock(wraps=facade._admit_stop_turn)
+        monkeypatch.setattr(facade, "_admit_stop_turn", admit)
+        monkeypatch.setattr(coordinator, "_run_store", write_late)
+        monkeypatch.setattr(host_auth, "PREAUTH_DEADLINE_S", .35)
+        async with _running_incumbent() as incumbent:
+            cast(Any, actor.driver).acp_client = incumbent
+            with pytest.raises(TransportUnavailableError, match="handshake-expired"):
+                await facade.end_session(sid, dedup_key="same-key")
+            admit.assert_not_called()
+            receipt = coordinator._store.get(scope=f"session:{sid}", dedup_key="same-key")
+            assert receipt is not None and receipt.status.value == "pending"
+            assert receipt.result is None
+            assert not db.exact_end_worktree_held(sid)
+            assert not child.killed and transport.stop_calls == 0
+            assert sid in transport.registrations
+            delay_witness = False
+            monkeypatch.setattr(host_auth, "PREAUTH_DEADLINE_S", 5)
+            assert (await facade.end_session(sid, dedup_key="same-key")).status.value == "ended"
+            admit.assert_called_once()
+            assert transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_timeout_keeps_cleanup_locked_against_retry_and_shutdown(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.end_startup import wait_startup_end_record
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    entered, unblock = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    withdraw = db.withdraw_exact_end_worktree_hold
+    teardown = None
+
+    def blocked_withdraw(sid: str, revision: int) -> Any:
+        loop.call_soon_threadsafe(entered.set)
+        if not unblock.wait(3):
+            raise TimeoutError("fixture worker not released")
+        return withdraw(sid, revision)
+
+    try:
+        sid = "retirement-worker"
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        record = facade._require_record(sid)
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        scope, key = f"session:{sid}", "retirement"
+        facade.engine._store.acquire(
+            scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": record.launch_id},
+        )
+        revision = persist_fence(facade._registry, sid, "stopping", receipt=(scope, key))
+        assert db.retain_worktree_for_exact_end(sid, revision=revision)
+        monkeypatch.setattr(db, "withdraw_exact_end_worktree_hold", blocked_withdraw)
+        with pytest.raises(TimeoutError):
+            await wait_startup_end_record(facade, facade._require_record(sid), timeout=.15)
+        assert entered.is_set() and facade._turn_lock_for(sid).locked()
+        assert facade.__dict__["_exact_end_fence_counts"][sid] == 1
+        shutdown = Mock(wraps=facade.engine.shutdown)
+        monkeypatch.setattr(facade.engine, "shutdown", shutdown)
+        teardown = asyncio.create_task(facade.shutdown_core_v2())
+        await asyncio.sleep(.01)
+        shutdown.assert_not_called()
+        assert db.exact_end_worktree_held(sid)
+        unblock.set()
+        await asyncio.wait_for(teardown, 2)
+        assert not db.exact_end_worktree_held(sid) and transport.stop_calls == 0
+        assert not facade._turn_lock_for(sid).locked()
+    finally:
+        unblock.set()
+        if teardown is None:
+            await facade.shutdown_core_v2()
+        else:
+            await asyncio.gather(teardown, return_exceptions=True)
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_reuses_verified_observer_without_installing_after_bundle_upgrade(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+    from agent_bridge.core_v2.end_observer import ObserverBundle
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    old = cache / "session-host-old.pyz"
+    old_bytes = b"fixture observer"
+    old.write_bytes(old_bytes)
+    old.chmod(0o600)
+    next_bundle = tmp_path / "session-host-new.pyz"
+    next_bundle.write_bytes(b"upgraded fixture observer")
+    observer = ObserverBundle(old.name, len(old_bytes), hashlib.sha256(old_bytes).hexdigest())
+    sid, venue_id = "previous-observer", "fixture"
+    before, db = reopen_facade(_FakeTransport(venue_id))
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        persist_fence(
+            before._registry, sid, "stopping",
+            receipt=(f"session:{sid}", "key"), observer=observer,
+        )
+        persist_fence(before._registry, sid, "deleting")
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    remote = _FakeRemoteTransport(boundary="container")
+    venue = DriverRemoteVenueTransport(
+        remote, venue_id=venue_id, child_argv=["copilot"],
+        bundle_builder=lambda: (next_bundle, "unused"),
+    )
+    listed: list[str] = []
+
+    async def run(command: str, *, timeout: float) -> tuple[int, str, str]:
+        args = shlex.split(command)
+        if "--list-registrations" in args:
+            assert "--require-complete" in args
+            listed.append(args[args.index("--list-registrations") - 1])
+            return 0, _list_json(hints=[]), ""
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, *args[1:],
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        assert proc.returncode is not None
+        return proc.returncode, out.decode(), err.decode()
+
+    async def cache_dir() -> str:
+        return str(cache)
+
+    install = Mock(side_effect=AssertionError("strict discovery cannot stage an observer"))
+    monkeypatch.setattr(venue, "_install_remote_bundle", install)
+    monkeypatch.setattr(venue, "_run_remote", run)
+    monkeypatch.setattr(venue, "_resolve_remote_dir", cache_dir)
+    facade, db = reopen_facade(venue)
+    try:
+        await facade._ensure_actor_for_record(facade._require_record(sid))
+        assert await venue.list_registrations_for_end(sid) == []
+        assert listed == [str(old)]
+        old.write_bytes(b"different bytes")
+        with pytest.raises(
+            TransportUnavailableError, match="preprovisioned-remote-observer-unavailable",
+        ):
+            await venue.list_registrations_for_end(sid)
+        assert listed == [str(old)]
+        install.assert_not_called()
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()

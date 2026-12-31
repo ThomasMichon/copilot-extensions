@@ -15,7 +15,7 @@ import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from agent_remote_driver.session_host import host_auth, host_shutdown, inspection
 from agent_remote_driver.session_host import protocol as proto
@@ -48,6 +48,10 @@ _SNAPSHOT_KEYS = (
 )
 
 _T = TypeVar("_T")
+
+
+class StopDispatch(Protocol):
+    def __call__(self, deadline: float | None = None, /) -> Awaitable[None]: ...
 
 
 def parse_pong(
@@ -288,16 +292,29 @@ async def terminate(
     connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, timeout: float = TERMINATE_TIMEOUT_S,
     before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    exact_dispatch: StopDispatch | None = None,
 ) -> tuple[str, int]:
     """Ask the Host to shut down; return its MAC-verified ``(status, remaining)``.
 
     Only ``("complete", 0)`` reports a full drain. Any failure, including a
     close without ``X``, raises :class:`FarSideError` and proves nothing.
     """
+    dispatch = before_dispatch
+    if exact_dispatch is not None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + min(timeout, host_auth.PREAUTH_DEADLINE_S)
+
+        async def dispatch_exact() -> None:
+            await exact_dispatch(deadline)
+            if loop.time() >= deadline:
+                raise host_auth.HandshakeError("terminate preauthentication deadline elapsed")
+
+        dispatch = dispatch_exact
+
     async def body(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     ) -> tuple[str, int]:
-        return await host_auth.client_terminate(reader, writer, auth, expected, before_dispatch=before_dispatch)
+        return await host_auth.client_terminate(reader, writer, auth, expected, before_dispatch=dispatch)
 
     return await _exchange(
         connect_host, connect_port, host_auth.MAX_PREAUTH_FRAME + 5, timeout, body,

@@ -540,62 +540,6 @@ class _FacadeResumeMixin:
         facade._adopted_hosts.discard(sid)
         facade._reattach_pending.discard(sid)
 
-    async def _recover_deleted_end_retirement(self, record: CoreV2SessionRecord) -> bool:
-        if record.exact_end_phase != "deleting":
-            return False
-        facade = cast("CoreV2SessionFacade", self)
-        db = facade._legacy_db()
-        sid = record.session_id
-        async with self._end_turn_scope(sid):
-            current = facade._registry.get(sid)
-            if current is None:
-                return True
-            if current.exact_end_phase != "deleting" or db is None or db.get_session(sid) is not None:
-                return False
-            self._complete_end_retirement(sid)
-            return True
-
-    async def _prepare_startup_end_record(self, record: CoreV2SessionRecord) -> CoreV2SessionRecord | None:
-        if record.exact_end_phase == "unqualified":
-            log.warning("Unqualified exact end retirement for %s", record.session_id)
-            return None
-        try:
-            return await self._reconcile_startup_end_record(record)
-        except Exception:
-            log.warning("Exact end recovery deferred for %s", record.session_id, exc_info=True)
-            return None
-
-    async def _reconcile_startup_end_record(self, record: CoreV2SessionRecord) -> CoreV2SessionRecord | None:
-        from .end_retirement import end_stop_scope, persist_fence, read_fence
-        from .operations import OperationStatus
-
-        if await self._recover_deleted_end_retirement(record):
-            return None
-        if record.exact_end_phase != "stopping":
-            return record
-        facade = cast("CoreV2SessionFacade", self)
-        sid = record.session_id
-        db = facade._legacy_db()
-        coordinator = facade._engine._coordinator
-
-        def reopen_if_undispatched() -> CoreV2SessionRecord | None:
-            fence = read_fence(facade._registry, sid)
-            if fence is not None and fence.phase == "stopping" and fence.receipt is not None and db is not None:
-                scope, key = fence.receipt
-                if scope not in {end_stop_scope(sid, internal=False), end_stop_scope(sid, internal=True)}:
-                    return facade._registry.get(sid)
-                op = coordinator._store.get(scope=scope, dedup_key=key)
-                if op is not None and op.kind == "end-stop" and op.status is OperationStatus.PENDING and op.result is None:
-                    db.withdraw_exact_end_worktree_hold(sid, fence.revision)
-                    if not db.exact_end_worktree_held(sid):
-                        persist_fence(facade._registry, sid, None, expected_revision=fence.revision)
-            return facade._registry.get(sid)
-
-        async with self._end_turn_scope(sid):
-            if coordinator.has_pending_end_stop():
-                return facade._registry.get(sid)
-            return await asyncio.to_thread(reopen_if_undispatched)
-
     async def _stop_exact_end(
         self, sid: str, actor: SessionActor, dedup_key: str | None, *, force: bool,
         check_idle: Callable[[], None] | None = None, absence_only: bool = False, internal: bool = False,
@@ -604,25 +548,52 @@ class _FacadeResumeMixin:
         from agent_bridge.session_manager import SessionBusyError
         from .actor_lifecycle import _EndStopUnconfirmed
         from .end_retirement import end_stop_scope
+        from .operations import OperationStatus, end_binding_scope
+        from .session_lineage import last_launch
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
         record = facade._require_record(sid)
-        record_launch_id, created_at = record.launch_id, record.created_at
         receipt = (end_stop_scope(sid, internal=internal), dedup_key) if dedup_key is not None else None
         sequence = self._stop_seqs().get(sid, 0)
+        launch_id, created_at = record.launch_id, record.created_at
+        lineage = last_launch(facade._registry, sid)
+        if receipt is not None:
+            coordinator = facade._engine._coordinator
+            binding = await coordinator._run_store(
+                coordinator._store.get, scope=end_binding_scope(receipt[0]), dedup_key=receipt[1],
+            )
+            target = binding.result if binding is not None else None
+            if (
+                binding is None or binding.kind != "end-target" or binding.status is not OperationStatus.SUCCEEDED
+                or type(target) is not dict or set(target) != {"launch_id", "lineage", "created_at"}
+                or (target["launch_id"] is not None and type(target["launch_id"]) is not str)
+            ):
+                raise TransportUnavailableError("session-end-target-unconfirmed")
+            launch_id, lineage, created_at = target["launch_id"], target["lineage"], target["created_at"]
         attempted_launch = await self._end_stop_attempt(sid, dedup_key, internal=internal)
-        launch_id = record_launch_id if record_launch_id is not None else attempted_launch
+        if attempted_launch is not None and attempted_launch != launch_id:
+            raise TransportUnavailableError("session-end-launch-changed")
+
+        def verify_binding() -> None:
+            with facade._registry._lock:
+                current = facade._require_record(sid)
+                current_lineage = last_launch(facade._registry, sid)
+            already_stopped = (
+                attempted_launch is not None and current.launch_id is None and current.state is SessionState.STOPPED
+                and not current.background_recovery_enabled
+            )
+            if (
+                facade._engine.get_actor(sid) is not actor or current.created_at != created_at
+                or current_lineage != lineage or (current.launch_id != launch_id and not already_stopped)
+                or self._stop_seqs().get(sid, 0) != sequence
+            ):
+                raise TransportUnavailableError("session-end-launch-changed")
 
         def admit() -> None:
             if deadline is not None and attempted_launch is None and asyncio.get_running_loop().time() >= deadline:
                 raise _EndStopUnconfirmed("native_end_unconfirmed")
-            current = facade._require_record(sid)
-            if (
-                facade._engine.get_actor(sid) is not actor or current.created_at != created_at
-                or current.launch_id != record_launch_id or self._stop_seqs().get(sid, 0) != sequence
-            ):
-                raise TransportUnavailableError("session-end-launch-changed")
+            verify_binding()
             if sequence in (self._starting_entries().get(sid) or ()):
                 raise SessionBusyError(sid, ["starting"])
             if facade._is_draining():
@@ -642,6 +613,7 @@ class _FacadeResumeMixin:
                         raise SessionBusyError(sid, busy)
         on_stop = None if check_idle is not None else lambda: self._admit_stop_turn(sid, cancel_turn=True, ending=True)
 
+        verify_binding()
         return await actor._stop_for_end(
             dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
             absence_only=absence_only or (check_idle is not None and actor.driver is None),

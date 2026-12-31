@@ -104,6 +104,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._stop_lock = asyncio.Lock()
         self._stop_generation = 0
         self._active_stops = 0
+        self._pending_exact_stops = 0
         self._detach_generation = 0
         self._active_detaches = 0
         self._active_ensures = 0
@@ -122,7 +123,7 @@ class SessionActor(_SessionActorLifecycleMixin):
 
     @property
     def is_stopping(self) -> bool:
-        return self._active_stops > 0 or self._active_detaches > 0
+        return self._stopping or self._pending_exact_stops > 0 or self._active_detaches > 0
 
     @property
     def is_starting(self) -> bool:

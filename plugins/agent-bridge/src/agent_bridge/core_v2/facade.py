@@ -374,6 +374,8 @@ class CoreV2SessionFacade(
             transport = self._transports.get(record.session_id)
             if transport is None:
                 transport = self._transport_factory(record.session_id, dict(record.metadata))
+                from .end_observer import restore_observer
+                restore_observer(self._registry, record, transport)
                 register_secret = getattr(transport, "register_secret", None)
                 if callable(register_secret) and record.launch_id is not None:
                     register_secret(record.session_id, record.launch_id, record.secret_hex)

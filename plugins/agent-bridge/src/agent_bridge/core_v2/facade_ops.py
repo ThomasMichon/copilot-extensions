@@ -563,8 +563,9 @@ class _FacadeOpsMixin:
             sid = record.session_id
             try:
                 if record.exact_end_phase is not None and claim_hosts and recover_cold:
-                    record = await asyncio.wait_for(
-                        facade._prepare_startup_end_record(record), max(0, min(1.0, deadline - _monotonic())),
+                    from .end_startup import wait_startup_end_record
+                    record = await wait_startup_end_record(
+                        facade, record, timeout=min(1.0, deadline - _monotonic()),
                     )
                     if record is None:
                         return False
@@ -949,6 +950,7 @@ class _FacadeOpsMixin:
         facade._closed = True
         errors: list[BaseException] = []
         from agent_bridge.queued_resume import cancel_all_queued_resumes
+        from .end_startup import drain_startup_end_workers
 
         await cancel_all_queued_resumes(facade._legacy)
         for drain_task in list(facade._drain_tasks):
@@ -963,6 +965,7 @@ class _FacadeOpsMixin:
         if facade._turn_tasks:
             await asyncio.gather(*facade._turn_tasks.values(), return_exceptions=True)
             facade._turn_tasks.clear()
+        await drain_startup_end_workers(facade)
         flush_task = facade._meta_flush_task
         if flush_task is not None and not flush_task.done():
             flush_task.cancel()

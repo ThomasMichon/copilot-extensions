@@ -18,7 +18,7 @@ import secrets
 import shlex
 import stat
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,6 +28,7 @@ from remote_login_shell import is_posix_login_shell, wrap_login_shell
 from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 
+from .end_observer import ObserverBundle, ensure_bundle
 from .transports import (
     REMOTE_PID_OBSERVER,
     HostRegistration,
@@ -291,7 +292,7 @@ async def _terminate_via_protocol(
     secret_hex: str,
     *,
     timeout: float,
-    before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    before_dispatch: far_side_client.StopDispatch | None = None,
 ) -> bool:
     if reg.host_start_ticks is None or reg.boot_id is None:
         return False
@@ -304,7 +305,7 @@ async def _terminate_via_protocol(
     )
     kwargs: dict[str, Any] = {"timeout": timeout}
     if before_dispatch is not None:
-        kwargs["before_dispatch"] = before_dispatch
+        kwargs["exact_dispatch"] = before_dispatch
     status, remaining = await far_side_client.terminate(connect_host, connect_port, auth, expected, **kwargs)
     return status == "complete" and remaining == 0
 
@@ -394,6 +395,7 @@ class DriverRemoteVenueTransport:
         self._terminate_timeout_s = terminate_timeout_s
         self._bundle_lock = asyncio.Lock()
         self._remote_bundle_path: str | None = None
+        self.end_observer: ObserverBundle | None = None
         self._secrets: dict[tuple[str, str], str] = {}
         self._stop_forward_witnesses: dict[str, dict[str, object]] = {}
         self._admitted_generated_forwards: dict[int, tuple[object, TunnelHandle, HostRegistration]] = {}
@@ -682,33 +684,7 @@ class DriverRemoteVenueTransport:
         return f"{remote_dir}/{local_path.name}"
 
     async def _ensure_bundle(self, *, read_only: bool = False) -> str:
-        if read_only:
-            from .stop_forward_custody import require_original_ssh_venue
-            require_original_ssh_venue(self._transport)
-        async with self._bundle_lock:
-            if self._remote_bundle_path is not None:
-                return self._remote_bundle_path
-            try:
-                local_path, _sha = await asyncio.to_thread(self._bundle_builder)
-                size, digest = await asyncio.to_thread(_file_size_and_sha256, local_path)
-            except Exception as exc:
-                raise TransportUnavailableError(
-                    f"driver bundle build failed ({type(exc).__name__})"
-                ) from exc
-            remote_dir = await self._resolve_remote_dir()
-            verdict = await self._verify_remote_bundle(remote_dir, local_path.name, size, digest)
-            if verdict == "DIR_UNSAFE":
-                raise TransportUnavailableError("remote bundle cache directory failed ownership/permission check")
-            if verdict == "MATCH":
-                remote_bundle = f"{remote_dir}/{local_path.name}"
-            elif read_only:
-                raise TransportUnavailableError("preprovisioned-remote-observer-unavailable")
-            else:
-                remote_bundle = await self._install_remote_bundle(
-                    local_path, remote_dir, size, digest
-                )
-            self._remote_bundle_path = remote_bundle
-            return remote_bundle
+        return await ensure_bundle(self, read_only=read_only)
 
     async def _invalidate_bundle(self, expected: str) -> None:
         async with self._bundle_lock:
@@ -900,7 +876,7 @@ class DriverRemoteVenueTransport:
             protocol_version=2,
         )
 
-    async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
+    async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch) -> bool:
         return await self.stop_host(reg, before_dispatch=before_dispatch)
 
     def stop_forward_witness(self, session_id: str) -> dict[str, object] | None:
@@ -921,7 +897,7 @@ class DriverRemoteVenueTransport:
         return not reboot or not await self.list_registrations_for_end(session_id)
 
     async def stop_host(
-        self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch | None = None,
     ) -> bool:
         require_identity = before_dispatch is not None
         if not await self._settle_unclosed_tunnels(reg.session_id):
