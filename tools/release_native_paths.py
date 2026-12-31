@@ -14,7 +14,12 @@ _PRIMITIVE = RUNTIME + "versioned_runtime.py"
 _CONSTRUCTION = RUNTIME + "versioned_runtime_construction.py"
 _PUBLICATION = RUNTIME + "versioned_runtime_publication.py"
 _INSTALLATION = CONTEXT + "installation_context.py"
-RUNTIME_CACHE_INIT = '_runtime_components = globals().get("_retained_runtime_components", {})'
+NATIVE_CACHE_INITS = {
+    _PRIMITIVE: ("_runtime_components", '_runtime_components = globals().get("_retained_runtime_components", {})'),
+    _CONSTRUCTION: ("_cached_identity_component", "_cached_identity_component: ModuleType | None = None"),
+    _PUBLICATION: ("_leases", "_leases: Any = None"),
+}
+COMPLETE_PROVIDERS = {"_runtime", "_runtime_component", "_identity_component", "lease_component"}
 _WINDOWS_PATH = r'''
 value = os.path.abspath(PATH)
 if not value.startswith("\\\\?\\"):
@@ -125,15 +130,20 @@ return cast(str, component.fingerprint_entries(
         + '    return _runtime_components[name]\n',
     ),
     (_CONSTRUCTION, "_identity_component"): (
-        'source = Path(__file__).with_name("versioned_runtime_identity.py")\n'
-        + _loader('__name__ + "_identity"', "source", "module",
-                  'FileNotFoundError(f"Runtime identity component is unavailable: {source}")',
-                  read="native_path(source)"),
         '''
+global _cached_identity_component
 loader = getattr(runtime, "_runtime_component", None)
 if callable(loader):
     return loader("versioned_runtime_identity")
-''',
+if _cached_identity_component is None:
+''' + indent(
+            'source = Path(__file__).with_name("versioned_runtime_identity.py")\n'
+            + _loader('__name__ + "_identity"', "source", "module",
+                      'FileNotFoundError(f"Runtime identity component is unavailable: {source}")',
+                      read="native_path(source)")
+            + '_cached_identity_component = module\n',
+            "    ",
+        ) + 'return _cached_identity_component\n',
     ),
     (_CONSTRUCTION, "native_path"): (r'''
 value = os.path.abspath(path)
@@ -155,10 +165,14 @@ if not source.is_file():
             'RuntimeError("cell construction requires the canonical receipt validator")',
         ),
     ),
-    (_PUBLICATION, "lease_component"): (_loader(
-        '__name__ + "_leases"', 'Path(__file__).with_name("versioned_runtime_leases.py")', "_leases",
-        'PublicationProofError("Publication lease component is unavailable")', register=False,
-    ),),
+    (_PUBLICATION, "lease_component"): (
+        'global _leases\nif _leases is None:\n'
+        + indent(_loader(
+            '__name__ + "_leases"', 'Path(__file__).with_name("versioned_runtime_leases.py")', "_leases",
+            'PublicationProofError("Publication lease component is unavailable")', register=False,
+        ), "    ")
+        + 'return _leases\n',
+    ),
     (_INSTALLATION, "_load_fragments"): ('''
 fragment_dir = _fragment_directory(Path(__file__))
 for fragment_name in _FRAGMENT_FILES:
@@ -227,7 +241,7 @@ PROTECTED_GLOBALS = {
     "__file__", "Path", "cast", "_FRAGMENT_FILES", "_fragment_directory", "_native_fragment",
     "native_path", "_runtime", "_runtime_component", "_runtime_components", "_short_slot_reader",
     "os", "sys", "stat", "pathlib", "getattr", "hasattr", "compile", "exec", "importlib", "runpy", "type",
-    "isinstance", "issubclass", *RETAINED_PROVIDER_GLOBALS,
+    "isinstance", "issubclass", *RETAINED_PROVIDER_GLOBALS, *(name for name, _ in NATIVE_CACHE_INITS.values()),
     "functools", "lru_cache",
 }
 _READ_HELPERS = {name for _, name in REGIONS} | {"lru_cache"}
@@ -235,6 +249,7 @@ _REFLECTIVE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
 _REFLECTIVE_MEMBERS = {
     "__bases__", "__class__", "__closure__", "__code__", "__delattr__", "__dict__",
     "__func__", "__getattribute__", "__globals__", "__mro__", "__setattr__",
+    "__args__", "__origin__", "__parameters__", "__type_params__", "get_args", "get_origin",
     "_current_frames", "_getframe", "currentframe", "getouterframes", "getinnerframes",
     "f_back", "f_builtins", "f_globals", "f_locals", "gi_frame", "cr_frame", "ag_frame", "tb_frame",
 }
@@ -261,8 +276,8 @@ def native_binding_allowed(
     node: ast.AST, region: set[ast.AST], parents: dict[ast.AST, ast.AST], path: str,
 ) -> bool:
     if isinstance(node, (ast.Global, ast.Nonlocal)):
-        return PROTECTED_GLOBALS.isdisjoint(node.names)
-    if isinstance(node, ast.Name) and node.id == "_runtime_components":
+        return node in region or PROTECTED_GLOBALS.isdisjoint(node.names)
+    if isinstance(node, ast.Name) and (cache := NATIVE_CACHE_INITS.get(path)) and node.id == cache[0]:
         return node in region
     if node not in region and not _read_helper_access_allowed(node, parents, path):
         return False
@@ -417,9 +432,32 @@ def _parser_bindings(
         if len(writes) != 1 or not any(
             isinstance(node, ast.Assign) and node.targets == writes
             and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == constructor
+            and _parser_constructor_options(node.value, key, name)
             for node in nodes
         ):
             return False
+    return True
+
+
+def _parser_constructor_options(call: ast.Call, key: tuple[str, str], binding: str) -> bool:
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "add_parser":
+        if len(call.args) != 1 or not (
+            isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)
+            or key == (_SOURCE, "add_runtime_cli_commands") and binding == "parser"
+            and isinstance(call.args[0], ast.Name) and call.args[0].id == "command"
+        ):
+            return False
+    elif call.args:
+        return False
+    for keyword in call.keywords:
+        value = keyword.value
+        if keyword.arg == "description" and isinstance(value, ast.Name) and value.id == "__doc__":
+            continue
+        if keyword.arg in {"prog", "dest", "help"} and isinstance(value, ast.Constant) and isinstance(value.value, str):
+            continue
+        if keyword.arg == "required" and isinstance(value, ast.Constant) and isinstance(value.value, bool):
+            continue
+        return False
     return True
 
 

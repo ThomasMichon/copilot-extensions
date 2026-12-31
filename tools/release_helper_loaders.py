@@ -11,8 +11,9 @@ from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
-    COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS,
-    RETAINED_PROVIDER_GLOBALS, RUNTIME, RUNTIME_CACHE_INIT, SLOT_OWNERSHIP, indirect_component_reference,
+    COMPLETE_PROVIDERS, COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, NATIVE_CACHE_INITS, ORIGINS,
+    PATH_PARAMETERS, READ_GLOBALS, REGIONS, RETAINED_PROVIDER_GLOBALS, RUNTIME, SLOT_OWNERSHIP,
+    indirect_component_reference,
     match_native_region, native_binding_allowed, native_initial_bindings, native_namespace_allowed,
     ordinary_type_query, plain_type_reference,
 )
@@ -403,10 +404,10 @@ class _Discovery:
         return region
 
     def native_loads(self, scope: ast.AST, writes: Counter[str], aliases: dict[str, str]) -> set[ast.AST]:
-        if scope is self.tree and self.relative == RUNTIME + "versioned_runtime.py":
-            if writes["_runtime_components"] != 1:
-                self.fail(scope, "native runtime component cache is rebound")
-            return self.native_region(scope, RUNTIME_CACHE_INIT, direct=True)
+        if scope is self.tree and (cache := NATIVE_CACHE_INITS.get(self.relative)):
+            if writes[cache[0]] != 1:
+                self.fail(scope, "native provider cache is rebound")
+            return self.native_region(scope, cache[1], direct=True)
         if not isinstance(scope, ast.FunctionDef) or self.parents.get(scope) is not self.tree:
             return set()
         key = (self.relative, scope.name)
@@ -415,7 +416,7 @@ class _Discovery:
             return set()
         if any(writes[name] for name in READ_GLOBALS.get(key, ())):
             self.fail(scope, "canonical native read input is shadowed")
-        runtime_provider = scope.name in {"_runtime", "_runtime_component"}
+        runtime_provider = scope.name in COMPLETE_PROVIDERS
         region = {
             node for template in templates for node in self.native_region(scope, template, direct=runtime_provider)
         }
