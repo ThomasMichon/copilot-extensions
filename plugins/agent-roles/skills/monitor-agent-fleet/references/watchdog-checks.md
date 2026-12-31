@@ -59,6 +59,7 @@ observation. For each agent record:
 | Open obligations | Approved-but-unmerged PRs, unanswered change requests, unconsumed handoffs, unpushed commits | An obligation has no recorded owner action for longer than the charter allows |
 | Repeated state | Diagnosis, command, verdict and head across observations | The same diagnosis, command or verdict recurs on unchanged input |
 | Turn end after failure | The last result before the agent went idle | The turn ended on a reported failure with no diagnosis, next step, recorded default or handoff; a reported failure does not finish the turn |
+| Turn end on actionable gap | The last summary before the agent went idle under an active grant | The turn ended with a spectator summary narrating unmet prerequisites (older build, unverified readiness, unenrolled spoke, stale record) without executing or steering the next unblocked step or naming a real external blocker and armed waiter |
 | Prerequisite growth | New prerequisites, child PRs and detours against the parent criterion | A new prerequisite names no failed parent boundary, or depth exceeds the charter's limit |
 | Budget changes | Timeouts, caps, retry and visit limits | The agent raised its own limit, or asks to raise one without a measurement |
 | Validation weight | Validation time and selection against change size and risk | Validation time exceeds the charter's proportionality budget for a small, low-risk change |
@@ -116,6 +117,11 @@ one changed next action, one observable exit.
   finish the turn; diagnose the literal failure within scope, take the next
   discriminating step or a recorded default, or hand off with the failure
   named.
+- **Spectator summary ends the turn.** Steer: narrating unverified readiness,
+  an older serving build, or an unfinished step under an active grant does not
+  finish the turn; execute or steer the next unblocked diagnostic, update,
+  enrollment, or refresh step now (or name the exact external blocker and
+  armed waiter preventing it).
 - **Superseded agent never told.** Steer the successor or scope owner to tell
   the predecessor and release its overlapping task, claims and watches through
   their owners, following the review role's

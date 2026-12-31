@@ -86,6 +86,7 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     "own worktree's idle temp/reproducible",
     "Capture evidence, then restart/retry",
     "Never read \"no blind replay\" as a ban on recovery",
+    "No spectator summaries",
 ])
 def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str) -> None:
     assert clause in normalized_rule_body("useful-autonomy")
@@ -112,6 +113,13 @@ def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str)
         "recovery does not destroy what failed; then let the authorized owner restart an "
         "identity-verified live wedged target or run a bounded retry once no conflicting "
         "run/recovery is in flight, and route the root cause separately.",
+    ),
+    (
+        "Under an active grant, a check is still unverified, a host still serves an older build, "
+        "or a rollout step has not run yet",
+        "Treat each unmet condition as work for this turn rather than ending with a spectator "
+        "summary: run the check, diagnose the delay, execute or steer the update/enrollment now, "
+        "or name the exact external blocker and armed waiter/owner preventing execution.",
     ),
     (
         "Low-risk tooling approval is reused for a prototype that mutates personal archives",

@@ -1,0 +1,9 @@
+{
+  "comment": "Add 'No spectator summaries' (Gap -> Action Taken) guidance and 'Turn end on actionable gap' watchdog check",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}
