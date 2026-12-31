@@ -44,6 +44,8 @@ from .reconciler import (
 )
 from .transports import (
     HostRegistration,
+    LaunchOriginUnconfirmed,
+    LocalLaunchNotStarted,
     TransportUnavailableError,
     VenueTransport,
 )
@@ -121,7 +123,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._verified_launch_birth: HostRegistration | None = None
         self._remember_launch_birth: Callable[[HostRegistration], Awaitable[HostRegistration | None]] | None = None
         self._record_launch_origin: Callable[[str], Awaitable[bool]] | None = None
-        self._discard_launch_origin: Callable[[str], Awaitable[None]] | None = None
+        self._discard_launch_origin: Callable[[str], Awaitable[bool]] | None = None
         self._on_passive_retry: Callable[[], None] | None = None
         self._admission_gated_retry = False
         self._passive_cleanup_active = False
@@ -616,10 +618,28 @@ class SessionActor(_SessionActorLifecycleMixin):
                 return self.snapshot()
 
             new_launch_id = secrets.token_hex(16)
+            previous_launch = self._launch_id, self._registration, self._last_acked
             launch_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._in_flight_launch = launch_done
             try:
                 reg = await self._launch_with_origin(new_launch_id, admitted_gen, eff_detach_gen)
+            except LocalLaunchNotStarted as exc:
+                if self._launch_id != new_launch_id:
+                    raise
+                cleared, interrupted = True, False
+                if self._record_launch_origin is not None:
+                    discard = self._discard_launch_origin
+                    if discard is None:
+                        raise LaunchOriginUnconfirmed("launch-origin-unconfirmed") from exc
+                    result, interrupted = await run_held(lambda: discard(new_launch_id), "undispatched-launch")
+                    cleared = result is True
+                if cleared:
+                    self._launch_id, self._registration, self._last_acked = previous_launch
+                if interrupted:
+                    raise asyncio.CancelledError
+                if not cleared:
+                    raise LaunchOriginUnconfirmed("launch-origin-unconfirmed") from exc
+                raise
             finally:
                 if self._in_flight_launch is launch_done:
                     self._in_flight_launch = None

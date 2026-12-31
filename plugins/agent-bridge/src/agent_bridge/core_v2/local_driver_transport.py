@@ -39,6 +39,7 @@ from .driver_transport import (
 from .transports import (
     DirectTunnel,
     HostRegistration,
+    LocalLaunchNotStarted,
     TransportUnavailableError,
     TunnelHandle,
     VenueCapabilities,
@@ -324,9 +325,10 @@ class LocalDriverVenueTransport:
                 start_new_session=os.name != "nt",
             )
         except OSError as exc:
-            raise TransportUnavailableError(
-                f"local driver spawn failed ({type(exc).__name__})"
-            ) from exc
+            message = f"local driver spawn failed ({type(exc).__name__})"
+            if before_dispatch is not None and isinstance(exc, FileNotFoundError) and exc.filename == argv[0]:
+                raise LocalLaunchNotStarted(message) from exc
+            raise TransportUnavailableError(message) from exc
         try:
             out_b, err_b = await asyncio.wait_for(
                 proc.communicate(input_bytes) if input_bytes is not None else proc.communicate(),
@@ -564,14 +566,18 @@ class LocalDriverVenueTransport:
                 await before_dispatch()
             self._secrets[(session_id, launch_id)] = secret_hex
 
-        rc, out, _err = await self._run_bundle(
-            args,
-            timeout=self._launch_timeout_s,
-            input_bytes=stdin,
-            env=launch_env,
-            internal_env=internal_env,
-            before_dispatch=admit_launch,
-        )
+        try:
+            rc, out, _err = await self._run_bundle(
+                args,
+                timeout=self._launch_timeout_s,
+                input_bytes=stdin,
+                env=launch_env,
+                internal_env=internal_env,
+                before_dispatch=admit_launch,
+            )
+        except LocalLaunchNotStarted:
+            self._secrets.pop((session_id, launch_id), None)
+            raise
         boot_id = str(prepared.instance["boot_id"])
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)
         if isinstance(outcome, far_side_v2.LaunchFailure):

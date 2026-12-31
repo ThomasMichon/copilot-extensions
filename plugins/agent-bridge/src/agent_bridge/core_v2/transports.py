@@ -25,6 +25,10 @@ class LaunchOriginUnconfirmed(TransportUnavailableError):
     """Unresolved launch provenance must not release placement ownership."""
 
 
+class LocalLaunchNotStarted(TransportUnavailableError):
+    """The OS rejected execution of the named local launch helper."""
+
+
 @dataclass(frozen=True)
 class VenueCapabilities:
     """Venue-specific policy flags honored by passive reconciliation."""

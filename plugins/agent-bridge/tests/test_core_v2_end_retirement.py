@@ -1518,6 +1518,85 @@ async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ambiguous", "unsent", "discard-failed"])
+async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    import errno
+    import os
+
+    from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
+    from test_core_v2_driver_transport import _prepare_json, _ready_line
+
+    original = _FakeTransport()
+    executable = str(tmp_path / "fixture-python")
+    venue = LocalDriverVenueTransport(venue_id="fixture", child_argv=["copilot"], python_executable=executable)
+    sid = "local-launch-exec-refusal"
+    attempts: list[str] = []
+    current: CoreV2SessionFacade
+
+    def origin() -> str | None:
+        row = current._registry._conn.execute(
+            "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def response(text: str) -> Any:
+        return SimpleNamespace(communicate=AsyncMock(return_value=(text.encode(), b"")), returncode=0)
+
+    async def spawn(*argv: str, **_kwargs: Any) -> Any:
+        if "--prepare-launch" in argv:
+            return response(_prepare_json())
+        launch_id = origin()
+        assert "--launch-v2" in argv and launch_id is not None
+        assert f"--launch-id={launch_id}" in argv
+        attempts.append(launch_id)
+        if len(attempts) == 1:
+            target = str(tmp_path / "pipe") if mode == "ambiguous" else argv[0]
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), target)
+        reg = await original.launch(session_id=sid, launch_id=launch_id, secret_hex="")
+        return response(_ready_line(launch_id=launch_id, port=reg.remote_port))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(venue, "_ensure_bundle", AsyncMock(return_value=tmp_path / "driver.pyz"))
+    monkeypatch.setattr(venue, "list_registrations", original.list_registrations)
+    monkeypatch.setattr(venue, "list_registrations_for_end", original.list_registrations_for_end)
+    monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
+    current, db = reopen_facade(cast(Any, venue))
+    try:
+        record = current._registry.upsert(
+            session_id=sid, venue_id=venue.venue_id, cwd=str(tmp_path), secret_hex="00" * 32,
+        )
+        actor = await current._ensure_actor_for_record(record)
+        if mode == "discard-failed":
+            actor._discard_launch_origin = AsyncMock(side_effect=sqlite3.OperationalError("fixture: delete failed"))
+        match = "launch-origin-unconfirmed" if mode == "discard-failed" else "local driver spawn failed"
+        with pytest.raises(TransportUnavailableError, match=match):
+            await actor.ensure()
+        assert len(attempts) == 1
+        assert actor.snapshot().launch_id == (None if mode == "unsent" else attempts[0])
+    finally:
+        await current.shutdown_core_v2()
+        db.close()
+    current, db = reopen_facade(cast(Any, venue))
+    try:
+        if mode == "unsent":
+            assert origin() is None
+            await current.resume_session(sid)
+            assert len(attempts) == 2 and attempts[0] != attempts[1]
+            assert current._require_record(sid).launch_id == attempts[1]
+        else:
+            assert origin() == attempts[0]
+            with pytest.raises(TransportUnavailableError, match="session-end-launch-origin-unconfirmed"):
+                await current.end_session(sid, force=True, dedup_key="after-spawn")
+            assert len(attempts) == 1
+    finally:
+        await current.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

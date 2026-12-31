@@ -105,17 +105,17 @@ def configure_end_launch_birth(
             log.warning("Owned launch origin could not be retained", exc_info=True)
             return False
 
-    def discard_undispatched(launch_id: str) -> None:
+    def discard_undispatched(launch_id: str) -> bool:
         with closing(_open_custody_db(uri)) as conn:
             conn.execute("PRAGMA synchronous=FULL")
-            conn.execute(
+            return conn.execute(
                 "DELETE FROM v2_owned_launch_origins AS o "
                 "WHERE o.session_id=? AND o.launch_id=? AND o.created_at=? AND o.venue_id=? "
                 "AND NOT EXISTS (SELECT 1 FROM v2_launch_lineage l WHERE l.session_id=o.session_id "
                 "AND l.launch_id=o.launch_id) AND NOT EXISTS (SELECT 1 FROM v2_verified_launch_births b "
                 "WHERE b.session_id=o.session_id AND b.launch_id=o.launch_id)",
                 (sid, launch_id, created, venue),
-            )
+            ).rowcount == 1
 
     def remember(reg: HostRegistration) -> HostRegistration | None:
         if (
@@ -159,8 +159,8 @@ def configure_end_launch_birth(
     async def record_origin(launch_id: str) -> bool:
         return await coordinator._run_store(own_launch, launch_id)
 
-    async def discard_origin(launch_id: str) -> None:
-        await coordinator._run_store(discard_undispatched, launch_id)
+    async def discard_origin(launch_id: str) -> bool:
+        return await coordinator._run_store(discard_undispatched, launch_id)
 
     async def record_birth(reg: HostRegistration) -> HostRegistration | None:
         return await coordinator._run_store(remember, reg)
