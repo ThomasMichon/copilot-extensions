@@ -23,16 +23,10 @@ log = logging.getLogger(__name__)
 
 def primary_unit(root: str | Path) -> str:
     """Hash the original POSIX installer spelling, not a reconstructed Path."""
-    from .install_paths import SCOPED_SERVICE_HASH_LENGTH, legacy_install_dir
+    from .install_paths import native_systemd_suffix
 
-    def identity(path: str | Path) -> bytes:
-        return os.fsencode(path).replace(b"\\", b"/").lower()
-
-    selected = identity(root)
-    if selected == identity(legacy_install_dir()):
-        return "agent-dispatch-supervisor.service"
-    suffix = hashlib.sha256(selected).hexdigest()[:SCOPED_SERVICE_HASH_LENGTH]
-    return f"agent-dispatch-supervisor-{suffix}.service"
+    suffix = native_systemd_suffix(root)
+    return f"agent-dispatch-supervisor-{suffix}.service" if suffix else "agent-dispatch-supervisor.service"
 
 
 def serve_entry(args: Any) -> int:
