@@ -4,5 +4,6 @@ alwaysApply: true
 ---
 
 [owner: agent-conduct-guidance] A product can span several repos, including implementation libraries. Required edits, normal/relevant tests, understood rebases, fork/PR delivery, and review fixes there are in scope without generic prompts.
+- Before edits or publishing, read and honor root `AGENTS.md` and `CONTRIBUTING.md` if present.
 - During unrelated product work, freeze supporting tooling/harness source: access, failures, or an enabled maintainer plugin do not expand the charter. Use authorized supported recovery or installer-equivalent local repair only, preserving package logic. Repair, reporting, and source publication are separate authorities -- report the error and offer a bug report; never auto-create an issue/PR or wait for upstream review, merge, release, or rollout.
 - Fix caused failures and account for others; never weaken tests, bypass CI, or expand scope. Explicitly assigned harness maintenance (including harness-focused test failures) stays bounded to that harness work. Carry limits to delegates.

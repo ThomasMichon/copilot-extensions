@@ -14,6 +14,14 @@ def test_charter_boundary_is_delivered_as_bounded_always_applied_rule() -> None:
     assert "[owner: agent-conduct-guidance]" in read_rule_body("useful-autonomy")
 
 
+def test_repository_instructions_apply_before_editing_or_publishing() -> None:
+    clause = (
+        "Before edits or publishing, read and honor root "
+        "`AGENTS.md` and `CONTRIBUTING.md` if present."
+    )
+    assert clause in normalized_rule_body("charter-boundary")
+
+
 @pytest.mark.parametrize("clause", [
     "freeze supporting tooling/harness source",
     "A product can span several repos, including implementation libraries",
