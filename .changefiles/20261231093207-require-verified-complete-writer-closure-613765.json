@@ -1,0 +1,9 @@
+{
+  "comment": "Require verified complete writer closure before first Dispatch epoch enrollment",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
