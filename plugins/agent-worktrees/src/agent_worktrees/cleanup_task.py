@@ -94,6 +94,13 @@ def _decode_raw_task_ref(raw_ref: object) -> str | None:
     return raw_ref
 
 
+def _owner_plugin_id(owner: object) -> str:
+    if not isinstance(owner, str) or not owner:
+        return ""
+    plugin, sep, _marketplace = owner.partition("@")
+    return plugin if sep and plugin else owner
+
+
 def _verified_dispatch_providers() -> tuple[dict[str, claim_providers.ClaimProviderManifest] | None, str | None]:
     """Return verified agent-dispatch providers, failing closed on ambiguity or mismatch."""
     try:
@@ -104,6 +111,7 @@ def _verified_dispatch_providers() -> tuple[dict[str, claim_providers.ClaimProvi
         target = getattr(finding, "target", None)
         reason = getattr(finding, "reason", None)
         status = getattr(finding, "status", None)
+        owner = getattr(finding, "owner", None)
         status_val = getattr(status, "value", status)
         if target in _ALL_DISPATCH_NAMESPACES and (
             reason == "duplicate" or status_val == "indeterminate"
@@ -112,7 +120,9 @@ def _verified_dispatch_providers() -> tuple[dict[str, claim_providers.ClaimProvi
                 None,
                 f"ambiguous or indeterminate agent-dispatch claim provider registration for {target!r}",
             )
-        if status_val == "indeterminate" and target is None:
+        if status_val == "indeterminate" and (
+            target is None or _owner_plugin_id(owner) == "agent-dispatch"
+        ):
             return None, "claim provider activation evidence is indeterminate"
     verified: dict[str, claim_providers.ClaimProviderManifest] = {}
     for namespace in _ALL_DISPATCH_NAMESPACES:
