@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from agent_remote_driver.session_host.host_auth import HostAuth
 from agent_remote_driver.session_host.host import SessionHost
 from zdd import diagnostics, routing
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError
+from zdd.private_unix import UnixChannel, UnixListener
 from zdd.routing import Endpoint
 
 from agent_bridge.session_host.attachment_listener import serve_registered_attachment
@@ -49,6 +51,7 @@ except PrivateIPCError:
 
 @pytest.mark.parametrize("case", [
     "match", "other-grant", "cancel", "locked-timeout", "locked-cancel", "public-directory", "host-drift",
+    "queued-timeout", "queued-cancel", "repeated-cancel",
 ])
 def test_native_listener_consumes_only_its_registered_attachment_grant(
     case: str, monkeypatch: pytest.MonkeyPatch,
@@ -72,6 +75,7 @@ def test_native_listener_consumes_only_its_registered_attachment_grant(
         )
         service: asyncio.Task[None] | None = None
         holder: asyncio.Task[None] | None = None
+        busy: asyncio.Future[bool] | None = None
         release = threading.Event()
         released = threading.Event()
         attempted = threading.Event()
@@ -121,17 +125,46 @@ def test_native_listener_consumes_only_its_registered_attachment_grant(
                 monkeypatch.setattr(routing, "routing_lock", observed_lock)
                 holder = asyncio.create_task(asyncio.to_thread(hold_lock))
                 assert await asyncio.to_thread(acquired.wait, 2)
-            service = asyncio.create_task(serve_registered_attachment(
-                attachment, address, grant, timeout=1 if case == "locked-timeout" else 2,
-            ))
-            if case == "cancel":
+            if case.startswith("queued"):
+                loop = asyncio.get_running_loop()
+                loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+                busy = loop.run_in_executor(None, release.wait, 4)
+            if case == "repeated-cancel":
+                original_accept = UnixListener.accept
+
+                def observed_accept(
+                    listener: UnixListener, deadline: Deadline, *, expected: PeerIdentity | None = None,
+                ) -> UnixChannel:
+                    attempted.set()
+                    assert release.wait(3)
+                    return original_accept(listener, deadline, expected=expected)
+
+                monkeypatch.setattr(UnixListener, "accept", observed_accept)
+            timeout = {"queued-timeout": 0.25, "locked-timeout": 1.0}.get(case, 2.0)
+            service = asyncio.create_task(serve_registered_attachment(attachment, address, grant, timeout=timeout))
+            if case in ("cancel", "queued-cancel", "queued-timeout", "repeated-cancel"):
                 async def wait_for_socket() -> None:
-                    while not address.is_socket():
+                    while not address.is_socket() or (case == "repeated-cancel" and not attempted.is_set()):
                         await asyncio.sleep(.005)
                 await asyncio.wait_for(wait_for_socket(), 2)
-                service.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await service
+                if case == "repeated-cancel":
+                    service.cancel()
+                    await asyncio.sleep(0)
+                    service.cancel()
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    assert not service.done() and address.exists()
+                    release.set()
+                elif case != "queued-timeout":
+                    service.cancel()
+                ready, _ = await asyncio.wait({service}, timeout=1)
+                assert ready == {service}
+                if case == "queued-timeout":
+                    with pytest.raises(PrivateIPCError, match="deadline"):
+                        await service
+                else:
+                    with pytest.raises(asyncio.CancelledError):
+                        await service
             elif case == "locked-cancel":
                 assert child.stdin is not None
                 child.stdin.write(f"{grant}\n".encode())
@@ -159,6 +192,8 @@ def test_native_listener_consumes_only_its_registered_attachment_grant(
             assert host.child_alive and host._front is None and attachment._owner is None
         finally:
             release.set()
+            if busy is not None:
+                await busy
             if holder is not None:
                 await holder
             if service is not None and not service.done():

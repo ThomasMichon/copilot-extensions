@@ -8,13 +8,52 @@ import os
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeout
-from contextlib import closing, suppress
+from contextlib import closing
 from pathlib import Path
 
 from zdd.private_protocol import Deadline, PrivateIPCError, Refusal, read_frame, write_frame
 
 from .private_attachment import PrivateAttachment
+
+
+async def _run_exchange(exchange: Callable[[], None], deadline: Deadline, cancelled: threading.Event) -> None:
+    admission = threading.Lock()
+    started = False
+    withdrawn = False
+
+    def run() -> None:
+        nonlocal started
+        with admission:
+            if withdrawn:
+                return
+            started = True
+        exchange()
+
+    worker = asyncio.get_running_loop().run_in_executor(None, run)
+    interrupted = False
+    try:
+        ready, _ = await asyncio.wait({worker}, timeout=deadline.remaining())
+        if not ready:
+            raise PrivateIPCError(Refusal.DEADLINE)
+        worker.result()
+    finally:
+        cancelled.set()
+        with admission:
+            if not started:
+                withdrawn = True
+                worker.cancel()
+        # A queued exchange can be withdrawn; a running exchange still owns native I/O.
+        while not worker.done():
+            try:
+                await asyncio.wait({worker})
+            except asyncio.CancelledError:
+                interrupted = True
+        if not worker.cancelled():
+            worker.exception()
+        if interrupted:
+            raise asyncio.CancelledError
 
 
 async def serve_registered_attachment(
@@ -70,14 +109,7 @@ async def serve_registered_attachment(
                     channel.check_peer(deadline)
                     write_frame(channel, response, deadline)
 
-            worker = asyncio.create_task(asyncio.to_thread(exchange))
-            try:
-                await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                cancelled.set()
-                with suppress(PrivateIPCError):
-                    await worker
-                raise
+            await _run_exchange(exchange, deadline, cancelled)
     finally:
         if owner._grants.get(grant_token) is grant:
             del owner._grants[grant_token]
