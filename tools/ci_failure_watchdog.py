@@ -43,7 +43,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict, cast
 
@@ -91,7 +91,8 @@ _FAILED_TEST_RE = re.compile(
     r"^FAILED (\S+::[^\[\s]+(?:\[[^\]]*\])?)(?: - .*)?$",
     re.MULTILINE,
 )
-_TIMESTAMP_PREFIX_RE = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?", re.MULTILINE)
+_TIMESTAMP_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ?", re.MULTILINE)
+_ACTIONS_LINE_PREFIX_RE = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?", re.MULTILINE)
 # ANSI CSI sequences (colored pytest/terminal output) -- stripped immediately
 # on fetch (see `_fetch_job_log`) so every downstream consumer (regex
 # matching, excerpting, whole-job fallback hashing) always operates on plain
@@ -107,6 +108,10 @@ _JOB_ERROR_RE = re.compile(
 )
 _PROCESS_EXIT_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.?$")
 _CONSUMER_EXIT_RE = re.compile(r"^(RuntimeError: Consumer exited \d+ before [^:]+):.*$")
+_TRACEBACK_CHAIN_MARKERS = {
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:",
+}
 _VOLATILE_JOB_TEXT_RE = re.compile(
     r"\(node:\d+\)|\b(?:pid|process id)\s*[:= ]\s*\d+\b"
     r"|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
@@ -188,12 +193,14 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
     excerpt_limit = end
     command_echo = False
     for i, raw_line in enumerate(raw):
-        line = _strip_timestamps(_strip_ansi(raw_line)).strip()
+        line = _ACTIONS_LINE_PREFIX_RE.sub("", _strip_ansi(raw_line)).strip()
         if line == "Post job cleanup.":
             if diagnostic is not None or exit_status is not None:
                 end = i
                 break
             upload_start = None
+        if line in _TRACEBACK_CHAIN_MARKERS and diagnostic is not None:
+            continuation_end = i if continuation_end is None else continuation_end
         if line.startswith("##[group]Run "):
             is_upload = line.startswith("##[group]Run actions/upload-artifact@")
             if is_upload and exit_status is not None:
@@ -233,12 +240,12 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
         else:
             limit = min(end, continuation_end if continuation_end is not None else end)
             lines = "\n".join(raw[diagnostic[0] + 1:limit])
-            continuation = _strip_timestamps(_strip_ansi(lines)).strip()
+            continuation = _ACTIONS_LINE_PREFIX_RE.sub("", _strip_ansi(lines)).strip()
             head = _VOLATILE_JOB_TEXT_RE.sub("<run-id>", diagnostic[1])
             detail = _VOLATILE_JOB_TEXT_RE.sub("<run-id>", continuation)
             return excerpt, f"{head[:300]}\n{detail[:199]}" if detail else head
     else:
-        message = _strip_timestamps(_strip_ansi(excerpt))[-500:]
+        message = _ACTIONS_LINE_PREFIX_RE.sub("", _strip_ansi(excerpt))[-500:]
     return excerpt, _VOLATILE_JOB_TEXT_RE.sub("<run-id>", message)
 
 
@@ -524,6 +531,11 @@ def reverify_signature(repo: str, run_id: str, expected_signature: str) -> Failu
         for sig in build_signatures(job["name"], log_text):
             if sig.key == expected_signature:
                 return sig
+            if sig.test_id is None:
+                legacy_tail = "\n".join(log_text.splitlines()[-40:])
+                legacy_key = signature_key(job["name"], None, _strip_timestamps(legacy_tail))
+                if legacy_key == expected_signature:
+                    return replace(sig, key=legacy_key)
     raise ReverifyFailed(
         f"no reportable failed job in run {run_id} currently reproduces "
         f"signature {expected_signature!r}"

@@ -173,6 +173,29 @@ def test_whole_job_signature_distinguishes_multiline_diagnostics(watchdog: Modul
     assert first.key != other.key
 
 
+@pytest.mark.parametrize("separator", [
+    "The above exception was the direct cause of the following exception:",
+    "During handling of the above exception, another exception occurred:",
+])
+def test_whole_job_signature_uses_terminal_exception_in_a_chain(
+    watchdog: ModuleType, separator: str,
+) -> None:
+    prefix = "\n".join([
+        "Traceback (most recent call last):",
+        "ValueError: shared cause",
+        "",
+        separator,
+        "",
+        "Traceback (most recent call last):",
+        "  File \"tool.py\", line 9, in run",
+    ])
+    [first] = watchdog.build_signatures("external command", prefix + "\nRuntimeError: terminal failure A")
+    [other] = watchdog.build_signatures("external command", prefix + "\nRuntimeError: terminal failure B")
+
+    assert first.key != other.key
+    assert "RuntimeError: terminal failure A" in first.excerpt
+
+
 def test_extract_failed_test_ids_ignores_run_plugin_tests_wrapper_summary(watchdog: ModuleType) -> None:
     # tools/run-plugin-tests.py's own wrapper emits "FAILED plugins: <name>"
     # on a failed job -- it starts with "FAILED" like a real pytest summary
@@ -745,6 +768,32 @@ def test_reverify_signature_returns_the_matching_signature(watchdog: ModuleType,
     assert result.job_name == "full - agent-worktrees"
     assert result.test_id == sig.test_id
     assert result.excerpt == sig.excerpt
+
+
+def test_reverify_signature_accepts_legacy_whole_job_key(
+    watchdog: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "terminal check"
+    tail = "\n".join(f"Uploaded artifact line {i}" for i in range(42))
+    log = "\n".join([
+        "RuntimeError: Terminal closed unexpectedly",
+        "##[error]Process completed with exit code 1.",
+        "##[group]Run actions/upload-artifact@v4",
+        "##[endgroup]",
+        tail,
+    ])
+    legacy_key = watchdog.signature_key(name, None, "\n".join(tail.splitlines()[-40:]))
+    monkeypatch.setattr(watchdog, "_fetch_run_jobs", lambda repo, run_id: [
+        {"id": 1, "name": name, "conclusion": "failure"},
+    ])
+    monkeypatch.setattr(watchdog, "_fetch_job_log", lambda repo, job_id: log)
+
+    result = watchdog.reverify_signature("owner/repo", "1", legacy_key)
+
+    assert result.key == legacy_key
+    assert "Terminal closed unexpectedly" in result.excerpt
+    assert "Uploaded artifact" not in result.excerpt
+    assert watchdog.build_signatures(name, log)[0].key != legacy_key
 
 
 def test_reverify_signature_raises_when_no_job_matches(watchdog: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
