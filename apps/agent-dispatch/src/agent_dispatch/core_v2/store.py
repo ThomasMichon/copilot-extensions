@@ -22,7 +22,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-from ..queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+from ..queue_writer_epoch import QueueWriterAccess, WriterEpochRefused
 from .admission import (
     _cohort_revision_active_conn,
     has_table,
@@ -112,7 +112,7 @@ class TaskStoreV2(
 ):
     """Thread-safe SQLite store implementing ``agent-dispatch`` core_v2."""
 
-    def __init__(self, db_path: Path | str, *, writer_epoch: QueueWriterEpoch | None = None) -> None:
+    def __init__(self, db_path: Path | str, *, writer_epoch: QueueWriterAccess | None = None) -> None:
         self._db_path = Path(db_path)
         self._writer_scope: StoreWriterEpoch | None = None
         if writer_epoch is None:

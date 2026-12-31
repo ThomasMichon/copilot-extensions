@@ -7,12 +7,12 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, require_unenrolled_queue
+from .queue_writer_epoch import QueueWriterAccess, WriterEpochRefused, require_unenrolled_queue
 
 
 @contextmanager
 def open_side_store(
-    path: Path, epoch: QueueWriterEpoch | None, *, busy_timeout_ms: int,
+    path: Path, epoch: QueueWriterAccess | None, *, busy_timeout_ms: int,
 ) -> Iterator[sqlite3.Connection]:
     timeout = busy_timeout_ms / 1000
     if epoch is None:

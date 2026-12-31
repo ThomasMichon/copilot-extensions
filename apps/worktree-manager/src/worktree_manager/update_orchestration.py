@@ -608,10 +608,27 @@ def run_update_steps(
         if prepared.engine_command is not None:
             options["engine_command"] = prepared.engine_command
         try:
-            rc = ec.run_engine_passthrough(
-                project, ["update", "--no-manager", *prepared.arguments],
-                **options,
-            )
+            if prepared.all_runtimes_current:
+                run.say("All application runtimes are already current and verified healthy; running post-runtime stages")
+                phases: list[str] = []
+                if "--no-anchor-sync" not in prepared.arguments:
+                    phases.append("anchors")
+                if "--no-prune-pivots" not in prepared.arguments:
+                    phases.append("prune")
+                phases.append("integration")
+                rc = 0
+                for phase_name in phases:
+                    rc = ec.run_engine_passthrough(
+                        project, ["update", "--no-manager", *prepared.arguments, "--phase", phase_name],
+                        **options,
+                    )
+                    if rc != 0:
+                        break
+            else:
+                rc = ec.run_engine_passthrough(
+                    project, ["update", "--no-manager", *prepared.arguments],
+                    **options,
+                )
         except ec.EngineError as error:
             run.say(str(error), state="failed")
             run.record_engine_error(

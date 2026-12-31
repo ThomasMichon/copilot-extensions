@@ -4,13 +4,77 @@ from __future__ import annotations
 
 import shutil
 import time
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
+from typing import cast
 
 from . import activity, config as cfg, disposition_history, git_ops, handoff_trace
 from . import permissions, procs, tracking, venv_reclaim
 from .checkout_data import preservation_hint, preservation_reason
 from .retirement_safety import retirement_blocker, same_pair
+
+
+def _fetched_repo_names(
+    config: cfg.Config,
+    repo: cfg.RepoConfig,
+) -> tuple[str, ...]:
+    """Return the configured repository key(s) backed by *repo*."""
+    configured_repos = getattr(config, "repos", None) or {}
+    matching: set[str] = set()
+    for name, cfg_repo in configured_repos.items():
+        if name and (
+            cfg_repo is repo
+            or cfg_repo == repo
+            or (
+                getattr(cfg_repo, "anchor", None) == repo.anchor
+                and getattr(cfg_repo, "remote", None) == repo.remote
+                and getattr(cfg_repo, "default_branch", None) == repo.default_branch
+            )
+        ):
+            matching.add(name)
+
+    selected = getattr(config, "repo_name", "") or ""
+    if selected and (not configured_repos or selected in matching):
+        matching.add(selected)
+
+    return tuple(sorted(matching))
+
+
+def record_cleanup_fetch_freshness(
+    config: cfg.Config,
+    repo: cfg.RepoConfig,
+) -> None:
+    """Record confirmed fetch freshness for the configured repo(s) backed by *repo*."""
+    record_confirmed = cast(
+        Callable[[str], None],
+        getattr(tracking, "record_repo_fetch_confirmed"),
+    )
+    for repo_name in _fetched_repo_names(config, repo):
+        record_confirmed(repo_name)
+
+
+def fetch_cleanup_target(
+    config: cfg.Config,
+    repo: cfg.RepoConfig,
+    *,
+    require_remote: bool = True,
+) -> str | None:
+    """Fetch *repo*'s default branch for cleanup and record freshness on success.
+
+    Returns ``None`` when the fetch succeeded (or was skipped because no remote
+    is configured and *require_remote* is ``True``). Returns an error reason
+    when :func:`git_ops.fetch` raises :class:`git_ops.GitError`.
+    """
+    if require_remote and not git_ops.has_remote(repo.remote, cwd=repo.anchor):
+        return None
+    branch = repo.default_branch or None
+    try:
+        git_ops.fetch(repo.remote, cwd=repo.anchor, branch=branch)
+    except git_ops.GitError as exc:
+        return f"git fetch failed: {exc}"
+    if branch:
+        record_cleanup_fetch_freshness(config, repo)
+    return None
 
 
 def reap_worktree(

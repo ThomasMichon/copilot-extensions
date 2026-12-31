@@ -8,24 +8,25 @@ import socket
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zdd import breadcrumb, routing
+from zdd import routing
 from zdd.conditional import RuntimeAttestation, RuntimePreparation
-from zdd.cutover_lock import lock_path
 from zdd.diagnostics import process_start_time
 from zdd.native_activation import NativeActivation
-from zdd.native_passive import SelectedService, _holds_cutover_lock
+from zdd.native_passive import SelectedService
 from zdd.native_passive_unit import NativePreparationError, linux_uid
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 from zdd.private_unix import UnixListener, connect
 
 from . import __version__, config
 from .coordinator_writer_stores import CoordinatorWriterStores
+from .native_coordinator_handback import NativeCoordinatorBinding
+from .native_coordinator_transfer import NativeCoordinatorWriterTransfer, require_cutover_phase_locked
 from .native_passive_start import _selected_target
-from .queue_writer_epoch import QueueWriterEpoch
+from .queue_writer_epoch import QueueWriterAccess, QueueWriterEpoch
 from .source_start import behavior_identity, config_identity
 
 if TYPE_CHECKING:
@@ -57,17 +58,19 @@ class ActivatedCoordinatorSocket:
     endpoint: routing.Endpoint
     writer_stores: CoordinatorWriterStores
     database_identities: tuple[tuple[int, int], ...]
+    binding: NativeCoordinatorBinding = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "binding", NativeCoordinatorBinding(
+            self.routing_root, self.endpoint, self.writer_stores, self.database_identities,
+        ))
 
     @property
-    def writer_epoch(self) -> QueueWriterEpoch:
-        return self.writer_stores.queue
+    def writer_epoch(self) -> QueueWriterAccess:
+        return self.binding.stores.queue
 
     def owns_route(self) -> bool:
-        try:
-            table = routing.read_table(self.routing_root, strict=True) or {}
-            return bool(table.get("active") == self.endpoint.to_dict())
-        except (OSError, ValueError, RuntimeError):
-            return False
+        return self.binding.owns_route()
 
 
 @dataclass(frozen=True)
@@ -95,28 +98,11 @@ class NativeCoordinatorStart:
 
     def _verify_route(
         self, endpoint: routing.Endpoint, *, activating: bool, deadline: Deadline,
-    ) -> None:
+    ) -> str:
         root = self.activation.selected.routing_root
         old = self.activation.prepared.predecessor
         with routing.routing_lock(root, deadline=time.monotonic() + deadline.remaining()):
-            table = routing.read_table(root, strict=True) or {}
-            record = breadcrumb.read_breadcrumb(root) or {}
-            if (
-                record.get("state") != ("conditional-flipped" if activating else "conditional-started")
-                or record.get("pid") != self.owner.pid
-                or record.get("owner_process_start_time") != self.owner.start_time
-                or record.get("old") != old.to_dict()
-                or record.get("new_port") != endpoint.port
-                or record.get("new_pid") != endpoint.pid
-                or record.get("new_process_start_time") != endpoint.process_start_time
-                or table.get("active") != (endpoint if activating else old).to_dict()
-                or (activating and table.get("previous") != old.to_dict())
-                or not _holds_cutover_lock(lock_path(root), self.owner.pid)
-                or process_start_time(self.owner.pid) != self.owner.start_time
-                or old.pid is None or old.process_start_time is None
-                or process_start_time(old.pid) != old.process_start_time
-            ):
-                raise NativePreparationError("native coordinator route or cutover custody changed")
+            return require_cutover_phase_locked(root, old, endpoint, self.owner, activating=activating)
 
     @contextmanager
     def socket_after_activation(self, cfg: Config) -> Iterator[ActivatedCoordinatorSocket]:
@@ -156,16 +142,27 @@ class NativeCoordinatorStart:
                 # The same pidfd-authenticated owner must prepare and release the candidate.
                 with closing(listener.accept(deadline, expected=self.owner)) as channel:
                     request = read_frame(channel, deadline)
+                    binds_generations = "writer_generations" in request
+                    proposed = request.pop("writer_generations", None)
+                    expected = [self.predecessor_writer_generation, epoch.generation]
                     if (
                         request != _request("prepare", candidate)
                         or _endpoint_from_frame(request.get("endpoint")) != candidate
+                        or (binds_generations and (
+                            type(proposed) is not list or any(type(value) is not int for value in proposed)
+                            or proposed != expected
+                        ))
                     ):
                         raise PrivateIPCError(Refusal.PROTOCOL)
                     self._verify_route(candidate, activating=False, deadline=deadline)
                     self.activation.verify(old, candidate, unit, writer=old)
                     with predecessor_writers.checkout(identities):
-                        self._verify_route(candidate, activating=False, deadline=deadline)
-                    write_frame(channel, {"prepared": identity}, deadline)
+                        started_at = self._verify_route(candidate, activating=False, deadline=deadline)
+                    prepared: dict[str, object] = {"prepared": identity}
+                    if binds_generations:
+                        prepared["writer_generations"] = expected
+                        prepared["attempt"] = started_at
+                    write_frame(channel, prepared, deadline)
                     request = read_frame(channel, deadline)
                     active = _endpoint_from_frame(request.get("endpoint"))
                     if (
@@ -175,10 +172,12 @@ class NativeCoordinatorStart:
                     ):
                         raise PrivateIPCError(Refusal.PROTOCOL)
                     self._verify_selection()
-                    self._verify_route(active, activating=True, deadline=deadline)
+                    if self._verify_route(active, activating=True, deadline=deadline) != started_at:
+                        raise NativePreparationError("native coordinator activation attempt changed")
                     self.activation.verify(old, active, unit, writer=active)
                     with writers.checkout(identities):
-                        self._verify_route(active, activating=True, deadline=deadline)
+                        if self._verify_route(active, activating=True, deadline=deadline) != started_at:
+                            raise NativePreparationError("native coordinator activation attempt changed")
                         self._verify_selection()
                         channel.check_peer(deadline)
                         write_frame(channel, {"activation": "admitted"}, deadline)
@@ -193,8 +192,9 @@ def _request(operation: str, endpoint: routing.Endpoint) -> dict[str, object]:
 def prepare_native_coordinator(
     path: Path, endpoint: routing.Endpoint, *, cfg: Config, timeout: float,
     attest_ready: Callable[[routing.Endpoint, float], RuntimeAttestation | None],
+    writer_transfer: NativeCoordinatorWriterTransfer | None = None,
 ) -> Iterator[tuple[RuntimePreparation, NativeCoordinatorRelease]]:
-    """Supply two-phase snapshot callbacks after the owner has transferred writers."""
+    """Prepare privately, then release only after the owner transfers writers."""
     if (
         endpoint.pid is None or endpoint.process_start_time is None
         or type(timeout) not in (int, float) or not 0 < timeout <= 120
@@ -209,11 +209,28 @@ def prepare_native_coordinator(
     peer = PeerIdentity(endpoint.pid, endpoint.process_start_time, str(linux_uid()))
     deadline = Deadline(timeout)
     with closing(connect(path, peer, deadline)) as channel:
-        write_frame(channel, _request("prepare", endpoint), deadline)
-        if read_frame(channel, deadline) != {"prepared": identity}:
+        prepare_request = _request("prepare", endpoint)
+        prepared: dict[str, object] = {"prepared": identity}
+        if writer_transfer is not None:
+            generations = [writer_transfer.predecessor_generation, writer_transfer.successor_generation]
+            prepare_request["writer_generations"] = generations
+            prepared["writer_generations"] = generations
+        write_frame(channel, prepare_request, deadline)
+        report = read_frame(channel, deadline)
+        transfer = None
+        if writer_transfer is not None:
+            attempt = report.pop("attempt", None)
+            if not isinstance(attempt, str) or not attempt or report != prepared:
+                raise PrivateIPCError(Refusal.AUTHORITY)
+            transfer = writer_transfer.capture(
+                Path(cfg.db_path).expanduser(), endpoint, deadline, prepared_attempt=attempt,
+            )
+        elif report != prepared:
             raise PrivateIPCError(Refusal.AUTHORITY)
 
         def release(active: routing.Endpoint) -> None:
+            if transfer is not None:
+                transfer.publish(active, deadline, verify_peer=lambda: channel.check_peer(deadline))
             write_frame(channel, _request("activate", active), deadline)
             if read_frame(channel, deadline) != {"activation": "admitted"}:
                 raise PrivateIPCError(Refusal.AUTHORITY)

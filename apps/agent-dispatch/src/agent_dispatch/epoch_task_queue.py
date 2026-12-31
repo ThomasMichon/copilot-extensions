@@ -16,7 +16,7 @@ from weakref import WeakSet
 from .assignment_workspace import RelationshipWriter
 from .queue import TaskQueue, _ClosingConnection, _PooledConnection
 from .queue_common import CreationOutcome, Task
-from .queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused
+from .queue_writer_epoch import QueueWriterAccess, QueueWriterLease, WriterEpochRefused
 
 _Cursor = TypeVar("_Cursor", bound=sqlite3.Cursor)
 _OPEN_LEASE: ContextVar[tuple[TaskQueue | None, QueueWriterLease]] = ContextVar("queue_open_lease")
@@ -142,7 +142,7 @@ class _EpochPooledConnection(_PooledConnection, _EpochConnection):
 
 
 def open_epoch_store_connection(
-    epoch: QueueWriterEpoch, *, prepare: Callable[[QueueWriterLease], None],
+    epoch: QueueWriterAccess, *, prepare: Callable[[QueueWriterLease], None],
 ) -> _EpochConnection:
     """Open a long-lived store handle with no admitted SQLite operation outstanding."""
     lease = epoch.acquire()
@@ -165,7 +165,7 @@ def open_epoch_store_connection(
 
 
 @contextmanager
-def epoch_store_checkout(epoch: QueueWriterEpoch, *, timeout: float) -> Iterator[sqlite3.Connection]:
+def epoch_store_checkout(epoch: QueueWriterAccess, *, timeout: float) -> Iterator[sqlite3.Connection]:
     """Keep side-store writer and namespace custody until SQLite actually closes."""
     lease = epoch.acquire()
     context = _OPEN_LEASE.set((None, lease))
@@ -198,7 +198,7 @@ class EpochTaskQueue(TaskQueue):
 
     def __init__(
         self,
-        epoch: QueueWriterEpoch,
+        epoch: QueueWriterAccess,
         *,
         worker_admission: Callable[[], None] | None = None,
         relationship_writer: RelationshipWriter | None = None,
@@ -213,7 +213,7 @@ class EpochTaskQueue(TaskQueue):
         )
 
     @property
-    def writer_epoch(self) -> QueueWriterEpoch:
+    def writer_epoch(self) -> QueueWriterAccess:
         return self._writer_epoch
 
     def create(self, title: str, **kwargs: Any) -> Task | CreationOutcome:
