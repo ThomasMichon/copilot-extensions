@@ -419,6 +419,25 @@ def _parser_bindings(
     return True
 
 
+def _cli_path_options(call: ast.Call) -> bool:
+    if any(not isinstance(arg, ast.Constant) or not isinstance(arg.value, str) for arg in call.args):
+        return False
+    for keyword in call.keywords:
+        value = keyword.value
+        if keyword.arg == "type":
+            continue
+        if keyword.arg == "action" and isinstance(value, ast.Constant) and value.value == "append":
+            continue
+        if keyword.arg == "required" and isinstance(value, ast.Constant) and isinstance(value.value, bool):
+            continue
+        if keyword.arg == "help" and isinstance(value, ast.Constant) and isinstance(value.value, str):
+            continue
+        if keyword.arg == "default" and isinstance(value, ast.List) and not value.elts:
+            continue
+        return False
+    return True
+
+
 def _cli_path_argument(call: ast.Call, parents: dict[ast.AST, ast.AST], path: str) -> bool:
     if (
         not isinstance(parents.get(call), ast.Expr) or not isinstance(call.func, ast.Attribute)
@@ -434,6 +453,7 @@ def _cli_path_argument(call: ast.Call, parents: dict[ast.AST, ast.AST], path: st
     receivers = _CLI_PATH_ARGUMENTS.get(key, {})
     return (
         call.args[0].value in receivers.get(ast.unparse(call.func.value), set())
+        and _cli_path_options(call)
         and _parser_bindings(scope, parents, key)
     )
 
