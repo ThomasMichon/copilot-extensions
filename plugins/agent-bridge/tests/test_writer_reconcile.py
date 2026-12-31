@@ -1,0 +1,390 @@
+"""Tests for owner-led writer reconciliation (`agent-bridge deploy --reconcile-writer`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, Mock
+
+import pytest
+from zdd import breadcrumb, diagnostics, process_exit, publication_history
+from zdd.cutover_lock import CutoverLock
+
+from agent_bridge import serving_reconcile, venue_cli, writer_reconcile
+from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
+
+
+def _active_row(
+    *, pid: int = 1001, port: int = 53971, generation: int = 34, start: str = "134431568397396069",
+) -> dict[str, Any]:
+    return {
+        "bind": "127.0.0.1",
+        "port": port,
+        "pid": pid,
+        "version": "0.25.19-dev1",
+        "generation": generation,
+        "process_start_time": start,
+    }
+
+
+def _active_health(
+    row: dict[str, Any], *, draining: bool = False, ready: bool = True,
+) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "agent-bridge",
+        "version": row["version"],
+        "ready": ready,
+        "draining": draining,
+        "protocol_version": HTTP_PROTOCOL_VERSION,
+        "slot": {"pid": row["pid"], "role": "active", "active": row.copy()},
+    }
+
+
+def _passive_health(
+    active_row: dict[str, Any],
+    *,
+    pid: int = 2002,
+    role: str = "passive",
+    sessions_loaded: bool = False,
+) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "agent-bridge",
+        "version": active_row["version"],
+        "ready": True,
+        "draining": False,
+        "sessions_loaded": sessions_loaded,
+        "protocol_version": HTTP_PROTOCOL_VERSION,
+        "slot": {"pid": pid, "role": role, "active": active_row.copy()},
+    }
+
+
+def _write_cutover(
+    root: Path,
+    *,
+    old: dict[str, Any] | None = None,
+    new_port: int = 63248,
+    new_pid: int | None = None,
+    new_start: str | None = None,
+    state: str = "started",
+    witness: str = "cea55dc5323d4a639f47fdbc29b312d1",
+    self_retirement: bool = False,
+) -> dict[str, Any]:
+    rec: dict[str, Any] = {
+        "state": state,
+        "started_at": "2026-12-30T08:51:19+00:00",
+        "updated_at": "2026-12-30T08:52:27+00:00",
+        "pid": 99999,
+        "owner_process_start_time": "134430942714314813",
+        "old": old,
+        "new_port": new_port,
+        "new_pid": new_pid,
+        "new_process_start_time": new_start,
+        "error": "new daemon did not become healthy within 60s",
+        "publication_witness": witness,
+        "requires_writer_reconciliation": True,
+    }
+    if self_retirement:
+        rec["self_retirement"] = True
+    (root / "cutover.json").write_text(json.dumps(rec), encoding="utf-8")
+    return rec
+
+
+def _write_table(
+    root: Path,
+    active: dict[str, Any],
+    *,
+    previous: dict[str, Any] | None = None,
+    witness: str = "cea55dc5323d4a639f47fdbc29b312d1",
+) -> dict[str, Any]:
+    history_entry = {
+        k: active[k]
+        for k in ("bind", "port", "pid", "process_start_time", "generation")
+    }
+    table: dict[str, Any] = {
+        "active": active,
+        "previous": previous,
+        "publication_history": {
+            "version": 1,
+            "epoch": witness,
+            "saturated": False,
+            "entries": [history_entry],
+        },
+    }
+    (root / "active.json").write_text(json.dumps(table), encoding="utf-8")
+    return table
+
+
+def _make_ref(pid: int, start: str, *, exited_ref: list[bool]) -> MagicMock:
+    ref = MagicMock(pid=pid, start_time=start)
+    ref.__enter__.return_value = ref
+    ref.__exit__.side_effect = lambda *_a: ref.close()
+    ref.wait.side_effect = lambda _timeout=0: exited_ref[0]
+    return ref
+
+
+def test_reconcile_writer_noop_when_no_breadcrumb(tmp_path: Path) -> None:
+    res = writer_reconcile.reconcile_writer(tmp_path)
+    assert res["ok"] is True
+    assert res["reconciled"] is False
+    assert res["breadcrumb_cleared"] is False
+
+
+def test_reconcile_writer_retires_unpromoted_passive_and_unblocks_observe_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matches the stranded-passive cutover shape: new_pid=None in cutover.json,
+    matching serving-launch receipt, verified unpromoted passive on new_port."""
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+    _write_cutover(tmp_path, old=_active_row(pid=777, generation=29, start="134430818271121627"))
+    receipt = tmp_path / "serving-launch-6167ebd4f661413993094b933bd983d5.json"
+    receipt.write_text(
+        json.dumps({"launch_id": "6167ebd4f661413993094b933bd983d5", "pid": 2002, "process_start_time": "134430942830221941"}),
+        encoding="utf-8",
+    )
+
+    active_exited = [False]
+    passive_exited = [False]
+    starts = {1001: "134431568397396069", 2002: "134430942830221941"}
+
+    core = Mock()
+    core._pid_is_agent_bridge.side_effect = lambda pid: pid in (1001, 2002)
+
+    def _health(port: int, *, host: str = "127.0.0.1", require_ready: bool = True) -> dict[str, Any] | None:
+        _ = (host, require_ready)
+        if port == 53971:
+            return _active_health(active)
+        if port == 63248 and not passive_exited[0]:
+            return _passive_health(active, pid=2002)
+        return None
+
+    core._service_health_on_port.side_effect = _health
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(serving_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: starts.get(pid))
+
+    def _open_proc(pid: int, start: str, *, allow_exited: bool = False) -> MagicMock:
+        _ = allow_exited
+        if pid == 1001:
+            return _make_ref(pid, start, exited_ref=active_exited)
+        if pid == 2002:
+            return _make_ref(pid, start, exited_ref=passive_exited)
+        raise AssertionError(f"unexpected pid {pid}")
+
+    monkeypatch.setattr(process_exit, "open_process", _open_proc)
+
+    shutdown_urls: list[str] = []
+
+    class _FakeClient:
+        def __init__(self, base_url: str, token: str, **_kw: Any) -> None:
+            self.base_url = base_url
+            self.token = token
+
+        def shutdown(self) -> dict[str, Any]:
+            shutdown_urls.append(self.base_url)
+            passive_exited[0] = True
+            return {"ok": True}
+
+    monkeypatch.setattr(writer_reconcile, "BridgeClient", _FakeClient)
+
+    # Before reconciliation, observe_serving refuses because cutover.json exists.
+    with pytest.raises(serving_reconcile.ServingReconcileError, match="retained cutover evidence"):
+        with serving_reconcile.observe_serving(tmp_path):
+            pass
+
+    res = writer_reconcile.reconcile_writer(tmp_path)
+    assert res["ok"] is True
+    assert res["reconciled"] is True
+    assert res["breadcrumb_cleared"] is True
+    assert res["retired_passive"] == {
+        "pid": 2002,
+        "port": 63248,
+        "method": "shutdown",
+        "exit_confirmed": True,
+    }
+    assert res["cleaned_receipts"] == [receipt.name]
+    assert shutdown_urls == ["http://127.0.0.1:63248"]
+    assert not (tmp_path / "cutover.json").exists()
+    assert not receipt.exists()
+
+    # After reconciliation, observe_serving succeeds cleanly!
+    with serving_reconcile.observe_serving(tmp_path) as observed:
+        assert observed is not None
+        assert observed.route == active
+
+
+def test_reconcile_writer_falls_back_to_identity_bound_terminate_and_undrains_old_survivor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248)
+
+    active_exited = [False]
+    passive_exited = [False]
+    draining = [True]
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+
+    def _health(port: int, *, host: str = "127.0.0.1", require_ready: bool = True) -> dict[str, Any] | None:
+        _ = (host, require_ready)
+        if port == 53971:
+            return _active_health(active, draining=draining[0])
+        if port == 63248 and not passive_exited[0]:
+            return _passive_health(active, pid=2002)
+        return None
+
+    core._service_health_on_port.side_effect = _health
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(
+        diagnostics, "process_start_time", lambda pid: "134431568397396069" if pid == 1001 else "134430942830221941",
+    )
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(
+            pid, start, exited_ref=active_exited if pid == 1001 else passive_exited,
+        ),
+    )
+
+    class _FakeClient:
+        def __init__(self, base_url: str, token: str, **_kw: Any) -> None:
+            self.base_url = base_url
+
+        def undrain(self) -> dict[str, Any]:
+            draining[0] = False
+            return {"draining": False}
+
+        def shutdown(self) -> dict[str, Any]:
+            raise RuntimeError("shutdown endpoint timed out")
+
+    term_calls: list[tuple[int, str]] = []
+
+    def _terminate(pid: int, start: str, **_kw: Any) -> dict[str, Any]:
+        term_calls.append((pid, start))
+        passive_exited[0] = True
+        return {"killed": True, "identity_verified": True, "exit_confirmed": True}
+
+    monkeypatch.setattr(writer_reconcile, "BridgeClient", _FakeClient)
+    monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", _terminate)
+
+    res = writer_reconcile.reconcile_writer(tmp_path)
+    assert res["ok"] is True
+    assert res["undrained_active"] is True
+    assert res["retired_passive"]["method"] == "terminate"
+    assert term_calls == [(2002, "134430942830221941")]
+    assert not (tmp_path / "cutover.json").exists()
+
+
+@pytest.mark.parametrize("case", [
+    "live-orchestrator",
+    "self-retirement",
+    "publication-uncertain",
+    "corrupt-breadcrumb",
+    "live-previous",
+    "draining-non-old-active",
+    "foreign-port-listener",
+    "passive-sessions-loaded",
+    "passive-was-published",
+    "extra-live-receipt",
+    "cutover-locked",
+])
+def test_reconcile_writer_fails_closed_and_preserves_breadcrumb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    active = _active_row()
+    prev = _active_row(pid=888, port=53970, generation=33, start="134431500000000001") if case == "live-previous" else None
+    _write_table(tmp_path, active, previous=prev)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+    _write_cutover(
+        tmp_path,
+        old=_active_row(pid=777, port=53970, generation=29, start="134430818271121627"),
+        new_port=63248,
+        state="publication-uncertain" if case == "publication-uncertain" else "started",
+        self_retirement=(case == "self-retirement"),
+    )
+    if case == "corrupt-breadcrumb":
+        (tmp_path / "cutover.json").write_text("{broken", encoding="utf-8")
+    if case == "extra-live-receipt":
+        (tmp_path / "serving-launch-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json").write_text(
+            json.dumps({"launch_id": "a" * 32, "pid": 3003, "process_start_time": "134431500000000002"}),
+            encoding="utf-8",
+        )
+
+    active_exited = [False]
+    extra_exited = [False]
+    starts = {
+        1001: "134431568397396069",
+        2002: "134430942830221941",
+        3003: "134431500000000002",
+        888: "134431500000000001",
+    }
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+
+    def _health(port: int, *, host: str = "127.0.0.1", require_ready: bool = True) -> dict[str, Any] | None:
+        _ = (host, require_ready)
+        if port == 53971:
+            return _active_health(active, draining=(case == "draining-non-old-active"))
+        if port == 63248:
+            if case == "foreign-port-listener":
+                return None
+            if case == "passive-sessions-loaded":
+                return _passive_health(active, pid=2002, sessions_loaded=True)
+            if case == "passive-was-published":
+                return _passive_health(active, pid=2002, sessions_loaded=False)
+            return None
+        return None
+
+    core._service_health_on_port.side_effect = _health
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(
+        breadcrumb, "owner_exited", lambda _rec: False if case == "live-orchestrator" else True,
+    )
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: starts.get(pid))
+    monkeypatch.setattr(
+        writer_reconcile, "_port_is_listening", lambda _h, _p, **_k: case == "foreign-port-listener",
+    )
+    monkeypatch.setattr(
+        publication_history,
+        "never_published",
+        lambda *_a, **_k: case != "passive-was-published",
+    )
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(
+            pid, start, exited_ref=active_exited if pid in (1001, 888) else extra_exited,
+        ),
+    )
+
+    held: CutoverLock | None = None
+    if case == "cutover-locked":
+        held = CutoverLock(tmp_path)
+        held.acquire(timeout=0.0)
+    try:
+        with pytest.raises(writer_reconcile.WriterReconcileError):
+            writer_reconcile.reconcile_writer(tmp_path)
+        assert (tmp_path / "cutover.json").exists()
+    finally:
+        if held is not None:
+            held.release()
+
+
+def test_deploy_cli_rejects_incompatible_reconcile_writer_flag_combinations() -> None:
+    parser = argparse.ArgumentParser()
+    venue_cli.add_deploy_cutover_flags(parser, include_recover=True)
+    for extra in (["--force"], ["--recover"], ["--reconcile-serving"], ["--require-live-predecessor"]):
+        args = parser.parse_args(["--reconcile-writer", *extra])
+        with pytest.raises(ValueError, match="writer reconciliation cannot be combined"):
+            venue_cli._cmd_deploy(args)

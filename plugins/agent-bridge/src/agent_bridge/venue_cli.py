@@ -203,11 +203,33 @@ def _cmd_deploy(
         or getattr(args, "require_live_predecessor", False)
         or getattr(args, "force", False)
         or getattr(args, "recover", False)
+        or getattr(args, "reconcile_writer", False)
         or conditional is not None
     ):
         raise ValueError(
             "auto-adopt request requires --reconcile-serving without conflicting flags"
         )
+
+    if getattr(args, "reconcile_writer", False):
+        if (
+            conditional is not None
+            or serving is not None
+            or auto_adopt_request is not None
+            or getattr(args, "auto_adopt_request", None)
+            or getattr(args, "force", False)
+            or getattr(args, "recover", False)
+            or getattr(args, "reconcile_serving", False)
+            or getattr(args, "probe_serving", False)
+            or getattr(args, "require_live_predecessor", False)
+        ):
+            raise ValueError(
+                "writer reconciliation cannot be combined with force, recover, reconcile-serving, "
+                "probe-serving, require-live-predecessor, auto-adopt-request, or conditional cutover"
+            )
+        from .writer_reconcile import reconcile_writer_cli
+
+        reconcile_writer_cli(args)
+        return
 
     if getattr(args, "probe_native_owner", False) and (
         not getattr(args, "probe_serving", False)
@@ -800,7 +822,14 @@ def add_deploy_cutover_flags(
             "--require-live-predecessor", action="store_true",
             help="Installer-only graceful cutover: require a verified live local predecessor; never cold-start or force retirement.",
         )
-        parser.add_argument("--recover", action="store_true", help="Only heal a prior aborted cutover: undrain a survivor left drained by a cutover that never completed, then exit. Does not start a new cutover.")
+        parser.add_argument(
+            "--recover", action="store_true",
+            help="Only heal a prior aborted cutover: undrain a survivor left drained by a cutover that never completed, then exit. Does not start a new cutover.",
+        )
+        parser.add_argument(
+            "--reconcile-writer", action="store_true",
+            help="Owner-led reconciliation of retained stateful cutover evidence (cutover.json): verify single active writer custody, retire any verified never-promoted passive candidate, and clear cutover.json without starting a new cutover.",
+        )
         parser.add_argument(
             "--reconcile-serving", action="store_true",
             help="Installer reconcile: cut over only an adopted healthy older daemon; never cold-start, force retirement or repair stale cutovers.",
