@@ -1,9 +1,8 @@
-"""Zero-dependency reader for the promoted-footprint overlay ownership ledger.
+"""Reader for the marketplace overlay ownership ledger.
 
 Packaged alongside ``knowledge_overlay.py`` in ``worktree-manager``'s standalone
-``knowledge_composition`` runtime assets so composition can check whether a
-``copilot-extensions`` marketplace entry in ``settings.local.json`` is ledger-
-owned without importing the full ``agent_worktrees`` runtime or ``plugin_resolve``.
+``knowledge_composition`` assets so composition can identify generated marketplace
+entries without importing the full ``agent_worktrees`` runtime.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any
@@ -61,6 +60,21 @@ def ledger_path(suite_root: Path | None = None) -> Path:
 
 def _normalize_key(path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(path.resolve())))
+
+
+def redirect_key_prefix(settings_path: Path) -> str:
+    # Legacy keys are absolute paths. Quote the path to delimit it from the alias.
+    return f"redirect:{json.dumps(_normalize_key(settings_path))}:"
+
+
+def redirect_records(
+    entries: Mapping[str, dict[str, Any]], prefix: str,
+) -> dict[str, dict[str, Any]]:
+    return {
+        key[len(prefix):]: record
+        for key, record in entries.items()
+        if key.startswith(prefix) and record.get("marketplace") == key[len(prefix):]
+    }
 
 
 def _check_ordinary_file(path: Path) -> None:
@@ -234,6 +248,25 @@ def _load_ledger_unlocked(path: Path) -> dict[str, dict[str, Any]]:
         if isinstance(key, str) and isinstance(value, dict):
             entries[key] = dict(value)
     return entries
+
+
+def matching_redirect_receipts(
+    settings_path: Path, marketplaces: dict[str, Any],
+) -> set[str]:
+    """Identify exact redirected values so they are not exported as personal settings."""
+    from .knowledge_overlay import same_json_value
+
+    if not marketplaces:
+        return set()
+    path = ledger_path()
+    if not os.path.lexists(path):
+        return set()
+    records = redirect_records(_load_ledger_unlocked(path), redirect_key_prefix(settings_path))
+    return {
+        alias
+        for alias, receipt in records.items()
+        if alias in marketplaces and same_json_value(marketplaces[alias], receipt.get("value"))
+    }
 
 
 def is_ledger_owned_marketplace(

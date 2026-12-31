@@ -173,7 +173,10 @@ def compose_checkout(harness: Path, companion: Path, *, enabled: bool = True) ->
     lock = overlay._overlay_lock_target(output).with_suffix(".lock")
     with retained_sidecar_lock(lock, timeout=30):
         if enabled:
-            overlay._compose_locked(harness, companion, origin_slug=origin_slug)
+            overlay._compose_locked(
+                harness, companion, origin_slug=origin_slug,
+                read_redirect_yaml=lambda path: harness_state._read_yaml(path, strict=True),
+            )
         else:
             overlay.retire_composed_locked(output)
 

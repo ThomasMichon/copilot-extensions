@@ -239,11 +239,57 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, {str(plugin_resolve_src)!r})
 sys.path.insert(0, {str(tmp_path)!r})
-from pkg.knowledge_composition import knowledge_overlay
+from pkg.knowledge_composition import knowledge_overlay, local_marketplace_redirects
 knowledge_overlay._compose_locked(Path({str(harness)!r}), Path({str(knowledge)!r}))
 doc = json.loads(Path({str(settings_local)!r}).read_text(encoding="utf-8"))
 assert doc["enabledPlugins"]["agent-dispatch@copilot-extensions"] is True
 assert doc["extraKnownMarketplaces"]["copilot-extensions"] == {promoted_entry!r}
+knowledge = Path({str(knowledge)!r})
+settings = knowledge / ".github" / "copilot" / "settings.json"
+settings.write_text(json.dumps({{
+    "extraKnownMarketplaces": {{"example": {{"source": {{"source": "github", "repo": "example-org/example"}}}}}},
+    "enabledPlugins": {{"tool@example": True}},
+}}), encoding="utf-8")
+knowledge_overlay._compose_locked(Path({str(harness)!r}), knowledge)
+policy = knowledge / local_marketplace_redirects.POLICY_REL
+policy.parent.mkdir(parents=True)
+policy.write_text(json.dumps({{
+    "schema_version": 1,
+    "redirects": [{{
+        "id": "example-local",
+        "match": {{"source": "github", "repo": "example-org/example"}},
+        "target": {{"local_source_id": "example-local"}},
+    }}],
+}}), encoding="utf-8")
+marketplace = Path({str(tmp_path / "example-marketplace")!r})
+manifest = marketplace / ".claude-plugin" / "marketplace.json"
+manifest.parent.mkdir(parents=True)
+manifest.write_text(json.dumps({{"name": "example", "plugins": [{{"name": "tool", "source": "./plugins/tool"}}]}}), encoding="utf-8")
+def local_source(suite_root, source_id):
+    assert suite_root == Path.home() / ".copilot-extensions"
+    assert source_id == "example-local"
+    return local_marketplace_redirects.LocalMarketplace(marketplace.resolve(), {{}})
+local_marketplace_redirects.load_local_marketplace = local_source
+summary = knowledge_overlay._compose_locked(
+    Path({str(harness)!r}), knowledge,
+    read_redirect_yaml=lambda path: json.loads(path.read_text(encoding="utf-8")),
+)
+assert summary["redirect_diagnostics"] == []
+doc = json.loads(Path({str(settings_local)!r}).read_text(encoding="utf-8"))
+assert doc["extraKnownMarketplaces"]["example"] == {{"source": {{"source": "directory", "path": str(marketplace.resolve())}}}}
+assert doc["enabledPlugins"]["tool@example"] is True
+policy_doc = json.loads(policy.read_text(encoding="utf-8"))
+policy_doc["redirects"][0]["compose_to_paired_harness"] = False
+policy.write_text(json.dumps(policy_doc), encoding="utf-8")
+summary = knowledge_overlay._compose_locked(
+    Path({str(harness)!r}), knowledge,
+    read_redirect_yaml=lambda path: json.loads(path.read_text(encoding="utf-8")),
+)
+assert summary["excluded_marketplaces"] == ["example"]
+assert summary["excluded_enabled_plugins"] == ["tool@example"]
+doc = json.loads(Path({str(settings_local)!r}).read_text(encoding="utf-8"))
+assert "example" not in doc["extraKnownMarketplaces"]
+assert "tool@example" not in doc["enabledPlugins"]
 """
     env = {**os.environ, "HOME": str(fake_home), "USERPROFILE": str(fake_home)}
     result = subprocess.run(

@@ -22,6 +22,7 @@ from plugin_resolve.promoted_override import MAIN_MARKETPLACE_DIR_NAME
 
 from . import config as cfg
 from . import config_cache, git_ops, inrepo_config_source, installer, repos, tracking
+from .local_marketplace_redirects import append_git_exclude_rule as append_git_exclude_rule
 
 _TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
 _MANAGED_REPO_CLASSES = frozenset({"worktree", "knowledge"})
@@ -204,22 +205,6 @@ def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
         return has_rule
     except (OSError, UnicodeError):
         return False
-
-
-def append_git_exclude_rule(common_dir: Path, rule: str, error_cls: type[Exception]) -> None:
-    """Append ``rule`` to ``<common_dir>/info/exclude`` after symlink/reparse checks."""
-    info_dir = common_dir / "info"
-    exclude_path = info_dir / "exclude"
-    for candidate in (common_dir, info_dir, exclude_path):
-        if _is_link_or_reparse(candidate):
-            raise error_cls(f"Refusing linked Git exclude path: {candidate}")
-    info_dir.mkdir(parents=True, exist_ok=True)
-    existing_text = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
-    lines = [line.strip() for line in existing_text.splitlines()]
-    if rule not in lines:
-        prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
-        with exclude_path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(f"{prefix}{rule}\n")
 
 
 def gitignore_has_negation(checkout: Path) -> bool:

@@ -1,0 +1,358 @@
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agent_worktrees import knowledge_plugins
+from agent_worktrees import local_marketplace_redirects as redirect
+from agent_worktrees import promoted_footprint_overlay as overlay
+from agent_worktrees import promoted_footprint_ledger as ledger
+
+
+LOCAL_ID = "example-suite-local"
+REPO = "example-org/example-suite"
+SETTINGS = Path(".github", "copilot", "settings.json")
+LOCAL = SETTINGS.with_name("settings.local.json")
+
+
+def _write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _directory(root):
+    _write(root / ".claude-plugin" / "marketplace.json", {
+        "name": LOCAL_ID, "plugins": [{"name": "tool", "source": "./plugins/tool"}],
+    })
+    return root
+
+
+def _drop_in(root, directory, **changes):
+    drop_in = root / redirect.REGISTRY_DIR / f"{LOCAL_ID}.json"
+    _write(drop_in, {
+        "schemaVersion": 1, "id": LOCAL_ID, "path": str(directory),
+        "owner": {"installer": "example-installer", "suiteId": "example-suite"},
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        **changes,
+    })
+    return drop_in
+
+
+def _policy(checkout, **options):
+    # JSON documents are also YAML. The tests exercise the real policy reader.
+    _write(checkout / redirect.POLICY_REL, {"schema_version": 1, "redirects": [{
+        "id": LOCAL_ID, "match": {"source": "github", "repo": REPO},
+        "target": {"local_source_id": LOCAL_ID},
+        **options,
+    }]})
+
+
+def _remote(repo=REPO, **pins):
+    return {"source": {"source": "github", "repo": repo, **pins}}
+
+
+@pytest.fixture
+def suite(tmp_path, monkeypatch):
+    root = tmp_path / "suite"
+    monkeypatch.setattr(overlay, "default_suite_root", lambda: root)
+    from agent_worktrees import agent_policy
+
+    monkeypatch.setattr(agent_policy, "require", lambda checkout: None)
+    return root
+
+
+def _sync(checkout):
+    return overlay.sync_checkout_overlay(checkout, override=None, ensure_trust=False)
+
+
+def _link(path, target, *, directory):
+    try:
+        path.symlink_to(target, target_is_directory=directory)
+    except OSError:
+        if os.name == "nt" and directory:
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(path), str(target)],
+                check=True, capture_output=True, timeout=10,
+            )
+        else:
+            pytest.skip("File symlinks are not available")
+
+
+def test_drop_in_resolves_version_blind_path_and_preserves_additive_fields(tmp_path, suite):
+    generation = _directory(tmp_path / "generation")
+    active = tmp_path / "active"
+    _link(active, generation, directory=True)
+    drop_in = _drop_in(suite, active, additive={"value": True})
+    before = drop_in.read_bytes()
+
+    result = redirect.load_local_marketplace(suite, LOCAL_ID)
+    assert result.directory == generation.resolve()
+    assert result.metadata["additive"] == {"value": True}
+    assert drop_in.read_bytes() == before
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"id": "other-id"}, "filename stem"),
+    ({"schemaVersion": 2}, "schemaVersion"),
+    ({"path": "relative"}, "absolute"),
+])
+def test_rejects_invalid_drop_in(tmp_path, suite, changes, message):
+    _drop_in(suite, _directory(tmp_path / "generation"), **changes)
+    with pytest.raises(redirect.MarketplaceRedirectError, match=message):
+        redirect.load_local_marketplace(suite, LOCAL_ID)
+
+
+def test_rejects_missing_marketplace_manifest(tmp_path, suite):
+    target = tmp_path / "empty"
+    target.mkdir()
+    _drop_in(suite, target)
+    with pytest.raises(redirect.MarketplaceRedirectError, match="marketplace.json"):
+        redirect.load_local_marketplace(suite, LOCAL_ID)
+
+
+@pytest.mark.parametrize("linked_entry", ["registry", "drop-in"])
+def test_rejects_linked_registry_entries(tmp_path, suite, linked_entry):
+    other = tmp_path / "other"
+    target = _directory(tmp_path / "generation")
+    source = _drop_in(other, target)
+    suite.mkdir()
+    registry = suite / redirect.REGISTRY_DIR
+    if linked_entry == "registry":
+        _link(registry, source.parent, directory=True)
+    else:
+        registry.mkdir()
+        _link(registry / source.name, source, directory=False)
+    with pytest.raises(redirect.MarketplaceRedirectError, match="ordinary filesystem entry"):
+        redirect.load_local_marketplace(suite, LOCAL_ID)
+
+
+@pytest.mark.parametrize("location", [".copilot", "checkout"])
+def test_rejects_registry_inside_copilot_state_or_git_checkout(tmp_path, location):
+    root = Path.home() / location if location == ".copilot" else tmp_path / location
+    if location == "checkout":
+        (root / ".git").mkdir(parents=True)
+    _drop_in(root / "state", _directory(tmp_path / "generation"))
+    with pytest.raises(redirect.MarketplaceRedirectError, match="outside Copilot state and Git checkouts"):
+        redirect.load_local_marketplace(root / "state", LOCAL_ID)
+
+
+def test_rewrites_multiple_unpinned_aliases_and_preserves_legacy_ledger(tmp_path, suite):
+    checkout = tmp_path / "repo"
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {
+        "one": _remote(REPO.upper()), "two": _remote(),
+        "pinned-ref": _remote(ref="branch"), "pinned-sha": _remote(sha="1234"),
+        "other": _remote("example-org/other-suite"),
+    }})
+    _policy(checkout)
+    directory = _directory(tmp_path / "generation")
+    _drop_in(suite, directory)
+    legacy_entry = {"marketplace": "copilot-extensions", "value": {"source": {"source": "directory", "path": "/other"}}}
+    legacy_key = ledger._normalize_key(tmp_path / "other-repo" / LOCAL)
+    _write(ledger.ledger_path(suite), {
+        "schema": ledger.LEDGER_SCHEMA, "version": 1, "entries": {legacy_key: legacy_entry},
+    })
+
+    assert _sync(checkout)["action"] == "stamped"
+    expected = {"source": {"source": "directory", "path": str(directory.resolve())}}
+    assert _read(checkout / LOCAL) == {"extraKnownMarketplaces": {"one": expected, "two": expected}}
+    assert _sync(checkout)["action"] == "unchanged"
+    entries = _read(ledger.ledger_path(suite))["entries"]
+    assert entries[legacy_key] == legacy_entry
+    assert set(ledger.redirect_records(entries, ledger.redirect_key_prefix(checkout / LOCAL))) == {"one", "two"}
+
+
+@pytest.mark.parametrize("definition", [None, _remote("example-org/other"), _remote(ref="dev"), _remote(sha="1234")])
+def test_does_not_create_settings_for_unmatched_checkouts(tmp_path, suite, definition):
+    checkout = tmp_path / "repo"
+    if definition:
+        _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": definition}})
+    _policy(checkout, on_missing="fail")
+    assert _sync(checkout)["action"] == "no-op"
+    assert not (checkout / LOCAL).exists()
+    assert not ledger.ledger_path(suite).exists()
+
+
+def test_missing_source_and_policy_removal_retire_only_exact_owned_values(tmp_path, suite):
+    checkout = tmp_path / "repo"
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"one": _remote(), "two": _remote()}})
+    _policy(checkout)
+    drop_in = _drop_in(suite, _directory(tmp_path / "generation"))
+    _sync(checkout)
+    drop_in.unlink()
+
+    summary = _sync(checkout)
+    assert summary["action"] == "retired"
+    assert {item["code"] for item in summary["redirect_diagnostics"]} == {"missing_local_source"}
+    assert not (checkout / LOCAL).exists()
+
+    _drop_in(suite, tmp_path / "generation")
+    _sync(checkout)
+    operator = {"source": {"source": "url", "url": "https://example.com/marketplace.json"}}
+    document = _read(checkout / LOCAL)
+    document["extraKnownMarketplaces"]["one"] = operator
+    document["enabledPlugins"] = {"keep@one": False}
+    _write(checkout / LOCAL, document)
+    assert _sync(checkout)["action"] == "unchanged"
+    (checkout / redirect.POLICY_REL).unlink()
+    assert _sync(checkout)["action"] == "retired"
+    assert _read(checkout / LOCAL) == {
+        "extraKnownMarketplaces": {"one": operator}, "enabledPlugins": {"keep@one": False},
+    }
+
+
+def test_does_not_claim_unowned_value_even_when_it_matches_target(tmp_path, suite):
+    checkout = tmp_path / "repo"
+    directory = _directory(tmp_path / "generation")
+    drop_in = _drop_in(suite, directory)
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    operator = {"extraKnownMarketplaces": {"suite": {
+        "source": {"source": "directory", "path": str(directory.resolve())},
+    }}}
+    _write(checkout / LOCAL, operator)
+    _policy(checkout)
+    assert _sync(checkout)["changed"] is False
+    assert not ledger.ledger_path(suite).exists()
+    drop_in.unlink()
+    assert _sync(checkout)["changed"] is False
+    assert _read(checkout / LOCAL) == operator
+
+
+def test_redirect_takes_over_exact_retiring_promoted_receipt(tmp_path, suite):
+    checkout = tmp_path / "repo"
+    alias = "copilot-extensions"
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {alias: _remote()}})
+    _policy(checkout)
+    directory = _directory(tmp_path / "generation")
+    _drop_in(suite, directory)
+    promoted = {"source": {"source": "directory", "path": str(directory.resolve())}}
+    _write(checkout / LOCAL, {"extraKnownMarketplaces": {alias: promoted}})
+    key = ledger._normalize_key(checkout / LOCAL)
+    _write(ledger.ledger_path(suite), {
+        "schema": ledger.LEDGER_SCHEMA, "version": 1,
+        "entries": {key: {"marketplace": alias, "value": promoted}},
+    })
+    _sync(checkout)
+    assert _read(checkout / LOCAL)["extraKnownMarketplaces"][alias] == promoted
+    assert key not in _read(ledger.ledger_path(suite))["entries"]
+    (checkout / redirect.POLICY_REL).unlink()
+    assert _sync(checkout)["action"] == "retired"
+    assert not (checkout / LOCAL).exists()
+
+
+def test_fail_policy_aborts_all_writes_and_reports_structured_diagnostic(tmp_path, suite):
+    checkout = tmp_path / "repo"
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote(), "peer": _remote("example-org/peer")}})
+    _policy(checkout, on_missing="fail")
+    drop_in = _drop_in(suite, _directory(tmp_path / "generation"))
+    _sync(checkout)
+    before = (checkout / LOCAL).read_bytes()
+    ledger_before = ledger.ledger_path(suite).read_bytes()
+    drop_in.unlink()
+    policy_path = checkout / redirect.POLICY_REL
+    policy = _read(policy_path)
+    policy["redirects"].append({
+        "id": "peer", "match": {"source": "github", "repo": "example-org/peer"},
+        "target": {"local_source_id": "peer"},
+    })
+    _write(policy_path, policy)
+
+    report = overlay.refresh_managed_overlays(checkouts=[checkout], ensure_trust=False, env={})
+    assert len(report["errors"]) == 1
+    result, = report["results"]
+    assert result["action"] == "error"
+    assert result["changed"] is False
+    assert result["redirect_diagnostics"][1] == {
+        "code": "missing_local_source", "message": f"Local source {LOCAL_ID!r} is not registered",
+        "redirect_id": LOCAL_ID, "local_source_id": LOCAL_ID, "alias": "suite", "on_missing": "fail",
+    }
+    assert (checkout / LOCAL).read_bytes() == before
+    assert ledger.ledger_path(suite).read_bytes() == ledger_before
+
+
+def test_paired_composition_filters_redirect_and_retires_previous_personal_receipts(tmp_path, suite):
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    _write(knowledge / SETTINGS, {
+        "extraKnownMarketplaces": {"suite": _remote(), "other": _remote("example-org/other")},
+        "enabledPlugins": {"tool@suite": True, "disabled@suite": False, "keep@other": True},
+    })
+    assert knowledge_plugins.compose(harness, knowledge, pair_id="pair")["enabled_plugins"] == ["keep@other", "tool@suite"]
+
+    _policy(knowledge, compose_to_paired_harness=False)
+    directory = _directory(tmp_path / "generation")
+    _drop_in(suite, directory)
+    _sync(knowledge)
+    summary = knowledge_plugins.compose(harness, knowledge, pair_id="pair")
+    assert summary["excluded_marketplaces"] == ["suite"]
+    assert summary["excluded_enabled_plugins"] == ["disabled@suite", "tool@suite"]
+    actual = _read(harness / LOCAL)
+    assert actual["extraKnownMarketplaces"] == {"other": _remote("example-org/other")}
+    assert actual["enabledPlugins"] == {"keep@other": True}
+    assert actual["_agentWorktreesKnowledgePluginOverlay"]["marketplaces"] == actual["extraKnownMarketplaces"]
+    assert actual["_agentWorktreesKnowledgePluginOverlay"]["enabledPlugins"] == actual["enabledPlugins"]
+
+    _policy(knowledge)
+    summary = knowledge_plugins.compose(harness, knowledge, pair_id="pair")
+    assert summary["excluded_marketplaces"] == []
+    assert _read(harness / LOCAL)["extraKnownMarketplaces"]["suite"] == {
+        "source": {"source": "directory", "path": str(directory.resolve())},
+    }
+    assert "tool@suite" in summary["enabled_plugins"]
+
+
+def test_paired_default_uses_local_checkout_only_and_falls_back_to_remote(tmp_path, suite):
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(harness)], check=True, timeout=10)
+    _write(harness / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _write(knowledge / SETTINGS, {
+        "extraKnownMarketplaces": {"suite": _remote()},
+        "enabledPlugins": {"tool@suite": True},
+    })
+    _policy(knowledge)
+    directory = _directory(tmp_path / "generation")
+    drop_in = _drop_in(suite, directory)
+    original = (harness / SETTINGS).read_bytes()
+
+    knowledge_plugins.compose(harness, knowledge)
+    assert not (knowledge / LOCAL).exists()
+    assert (harness / SETTINGS).read_bytes() == original
+    subprocess.run(["git", "-C", str(harness), "check-ignore", "--quiet", LOCAL.as_posix()], check=True, timeout=10)
+    value = {"source": {"source": "directory", "path": str(directory.resolve())}}
+    assert _read(harness / LOCAL)["extraKnownMarketplaces"] == {"suite": value}
+    assert _read(harness / LOCAL)["enabledPlugins"] == {"tool@suite": True}
+
+    drop_in.unlink()
+    summary = knowledge_plugins.compose(harness, knowledge)
+    assert summary["redirect_diagnostics"][0]["code"] == "missing_local_source"
+    # The committed harness already supplies the remote. No local override is needed.
+    assert _read(harness / LOCAL)["extraKnownMarketplaces"] == {}
+    assert _read(harness / LOCAL)["enabledPlugins"] == {"tool@suite": True}
+
+
+def test_paired_missing_required_source_does_not_mutate_settings(tmp_path, suite):
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    _write(knowledge / SETTINGS, {
+        "extraKnownMarketplaces": {"suite": _remote()}, "enabledPlugins": {"tool@suite": True},
+    })
+    directory = _directory(tmp_path / "generation")
+    drop_in = _drop_in(suite, directory)
+    _policy(knowledge, on_missing="fail")
+    knowledge_plugins.compose(harness, knowledge)
+    before = (harness / LOCAL).read_bytes()
+    drop_in.unlink()
+    with pytest.raises(knowledge_plugins.KnowledgeRedirectError) as failure:
+        knowledge_plugins.compose(harness, knowledge)
+    assert failure.value.redirect_diagnostics[0]["code"] == "missing_local_source"
+    assert (harness / LOCAL).read_bytes() == before
+
+    _policy(knowledge)
+    knowledge_plugins.compose(harness, knowledge)
+    assert _read(harness / LOCAL)["extraKnownMarketplaces"] == {"suite": _remote()}

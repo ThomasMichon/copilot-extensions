@@ -948,6 +948,8 @@ def cmd_knowledge_dispatch(argv: list[str]) -> int:
             "sanitized": False,
             "error": str(exc),
         }
+        if isinstance(exc, knowledge_plugins.KnowledgeRedirectError):
+            summary["redirect_diagnostics"] = exc.redirect_diagnostics
         if args.json:
             print(json.dumps(summary, indent=2))
         else:

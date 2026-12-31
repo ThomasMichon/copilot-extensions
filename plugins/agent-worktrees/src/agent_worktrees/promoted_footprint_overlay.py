@@ -48,6 +48,8 @@ from . import config as cfg
 from . import git_ops, output, permissions, tracking
 from . import knowledge_overlay as overlay
 from . import knowledge_plugins as kp
+from .local_marketplace_overlay import _UNSET as _UNSET, sync_checkout_overlay as sync_checkout_overlay
+from .local_marketplace_redirects import REGISTRY_DIR
 from . import promoted_footprint_ledger as _ledger
 from ._promoted_overlay_discovery import (
     append_git_exclude_rule as _append_git_exclude_rule_impl,
@@ -74,7 +76,6 @@ from .promoted_footprint_ledger import (
 
 _SETTINGS_REL = Path(".github") / "copilot" / "settings.local.json"
 _GIT_EXCLUDE_RULE = "/.github/copilot/settings.local.json"
-_UNSET = object()
 
 
 def default_suite_root() -> Path:
@@ -341,28 +342,16 @@ def _is_tool_profile_owned_marketplace(existing: Mapping[str, Any], current: Any
     return overlay.same_json_value(tool_mps[PROMOTED_MARKETPLACE_NAME], current)
 
 
-def sync_checkout_overlay(
-    checkout_path: str | Path,
+def _sync_promoted_overlay(
+    checkout: Path,
+    resolved_override: PromotedMarketplaceOverride | None,
+    effective_suite_root: Path,
     *,
-    override: PromotedMarketplaceOverride | None | object = _UNSET,
-    suite_root: Path | None = None,
-    env: Mapping[str, str] | None = None,
-    ensure_trust: bool = True,
-    lock_timeout: float = 30.0,
-    _ledger_snapshot: Mapping[str, dict[str, Any]] | None = None,
-    _pending_ledger_writes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None,
+    ensure_trust: bool,
+    lock_timeout: float,
+    _ledger_snapshot: Mapping[str, dict[str, Any]] | None,
+    _pending_ledger_writes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None,
 ) -> dict[str, Any]:
-    """Apply, update, or retire the promoted-footprint marketplace overlay for one checkout."""
-    checkout = Path(checkout_path).resolve()
-    if not checkout.is_dir():
-        raise PromotedFootprintOverlayError(f"Checkout directory does not exist: {checkout}")
-    effective_suite_root = default_suite_root() if suite_root is None else Path(suite_root)
-    resolved_override: PromotedMarketplaceOverride | None
-    if override is _UNSET:
-        resolved_override = resolve_promoted_marketplace_override(root=effective_suite_root, env=env)
-    else:
-        resolved_override = override  # type: ignore[assignment]
-
     settings_path = checkout / _SETTINGS_REL
     ledger_file = ledger_path(effective_suite_root)
     entry_key = _normalize_key(settings_path)
@@ -592,7 +581,7 @@ def sync_checkout_overlay_best_effort(
 ) -> dict[str, Any]:
     """Dynamically repair one checkout's ``settings.local.json`` overlay without blocking launch."""
     try:
-        return sync_checkout_overlay(
+        summary = sync_checkout_overlay(
             checkout_path,
             override=override,
             suite_root=suite_root,
@@ -600,6 +589,9 @@ def sync_checkout_overlay_best_effort(
             ensure_trust=ensure_trust,
             lock_timeout=lock_timeout,
         )
+        if summary["action"] == "error":
+            print(f"[marketplace-overlay] skipped repair for {checkout_path}: {summary['error']}", file=sys.stderr)
+        return summary
     except (
         PromotedFootprintOverlayError,
         PromotedOverrideError,
@@ -711,7 +703,10 @@ def refresh_managed_overlays(
     effective_suite_root = default_suite_root() if suite_root is None else Path(suite_root)
     resolved_override = resolve_promoted_marketplace_override(root=effective_suite_root, env=env)
     # Fast-path exit: when neither override nor ledger exists, skip all project/worktree discovery.
-    if resolved_override is None and checkouts is None:
+    if (
+        resolved_override is None and checkouts is None
+        and not os.path.lexists(effective_suite_root / REGISTRY_DIR)
+    ):
         try:
             ledger_path(effective_suite_root).lstat()
         except FileNotFoundError:
@@ -779,6 +774,10 @@ def refresh_managed_overlays(
             on_heartbeat=lambda done_count, total_targets: output._human(
                 f"Refreshing promoted overlays ({done_count}/{total_targets})..."
             ),
+        )
+        errors.extend(
+            {"checkout": item["checkout"], "error": item["error"]}
+            for item in results if item["action"] == "error"
         )
 
     if batch_trust and trust_indices:

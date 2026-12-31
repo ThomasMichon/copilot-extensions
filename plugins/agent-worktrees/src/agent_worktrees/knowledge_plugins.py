@@ -22,6 +22,7 @@ from . import knowledge_overlay as overlay
 from .knowledge_overlay import (
     KnowledgePluginError as KnowledgePluginError,
     KnowledgePairIntegrityError as KnowledgePairIntegrityError,
+    KnowledgeRedirectError as KnowledgeRedirectError,
     _OVERLAY_KEY as _OVERLAY_KEY,
     _OVERLAY_VERSION as _OVERLAY_VERSION,
     _dict_setting as _dict_setting,
@@ -220,6 +221,7 @@ def compose(
             legacy_knowledge_path=legacy_knowledge_path,
             validate_tool=validate_marker,
             origin_slug=origin_slug,
+            read_redirect_yaml=lambda path: cfg._load_yaml_safe(path, strict=True),
         )
 
 

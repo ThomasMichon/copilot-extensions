@@ -1,0 +1,49 @@
+# Local marketplace source redirection
+
+Use a redirect when a checkout already declares a GitHub marketplace but should use an installed directory on this machine. A redirect never installs a marketplace, adds an undeclared marketplace, or changes the shared declaration.
+
+## Register an installed marketplace
+
+The installer owns `~/.copilot-extensions/local-marketplaces.d/<id>.json`. Put the registry outside `~/.copilot/` and outside all Git checkouts.
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "example-suite-local",
+  "path": "/path/to/local/marketplace",
+  "owner": { "installer": "example-installer", "suiteId": "example-suite" },
+  "updatedAt": "2026-01-01T00:00:00.000Z"
+}
+```
+
+The registry directory and each drop-in must be ordinary filesystem entries, not symbolic links or junctions. The filename stem must equal `id`, which matches `^[a-z0-9][a-z0-9-]{0,63}$`. The `path` must be absolute and resolve to an existing directory containing `.claude-plugin/marketplace.json`. The path itself can be a symbolic link or junction to the active generation. Version 1 accepts unknown additive fields without changing the drop-in. Other schema versions are not supported.
+
+## Opt in from a project or knowledge repository
+
+Add `.copilot-extensions/agent-worktrees/marketplace-redirects.yaml` to the checkout:
+
+```yaml
+schema_version: 1
+redirects:
+  - id: example-suite-local
+    match:
+      source: github
+      repo: example-org/example-suite
+    target:
+      local_source_id: example-suite-local
+    mode: rewrite-existing
+    compose_to_paired_harness: true
+    on_missing: preserve-remote
+```
+
+`rewrite-existing` is the default and only mode. It matches by case-insensitive `owner/repo`, not by the alias in `extraKnownMarketplaces`. It skips any explicit `sha` or `ref` and preserves overrides already in native `settings.local.json`. A policy may contain multiple rules, but rule IDs and matched repositories must be unique.
+
+With the default `compose_to_paired_harness: true`, composition resolves the matching marketplace independently on this machine and projects its directory and enabled plugins into the paired harness's untracked settings. It does not change committed harness settings. Set the option to `false` to exclude the marketplace and every plugin entry that refers to its alias. Recomposition retires previous personal entries for those aliases without changing independent harness settings or operator edits.
+
+## Refresh and fallback
+
+Checkout overlay sync applies a matching redirect during regular worktree and paired-checkout operations. To refresh a specific checkout, run `agent-worktrees refresh-promoted-overlays --checkout <path> --json`. A managed sweep without `--checkout` discovers checkouts when the machine has a registry, an active promoted-footprint override, or an overlay ledger to reconcile.
+
+The redirect writes only `extraKnownMarketplaces.<alias>` with the value `{ "source": { "source": "directory", "path": "<resolved-path>" } }` in `<checkout>/.github/copilot/settings.local.json`. The settings file is not tracked by Git. Ownership is stored per settings file and alias in the existing `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json` ledger. An active promoted-footprint override retains precedence for its own alias.
+
+If a source is missing or invalid, `preserve-remote` reports the reason. Direct sync retires only an exact tool-owned override and removes `settings.local.json` if that leaves it empty. Paired composition falls back to the portable GitHub declaration. Use `on_missing: fail` to report a checkout or composition failure with structured diagnostics and no settings changes. An invalid policy is a failure, not an instruction to retire existing settings. Fix or remove invalid drop-ins in the installer-owned registry; the reconciler never changes them.
