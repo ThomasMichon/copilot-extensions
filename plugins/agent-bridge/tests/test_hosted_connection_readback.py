@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -69,7 +70,7 @@ _PROFILE = (
     "same", "unknown", "changed-profile", "late-profile", "missing-profile", "foreign-owner",
     "same-endpoint", "changed-host", "changed-cursor", "lost-owner",
     "changed-waiter", "slow-establishment", "slow-cleanup", "slow-export", "cleanup-retry",
-    "cancelled-budget", "expired-budget", "unix-same", "unix-refusal",
+    "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: _Runner, case: str,
@@ -123,6 +124,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     export_release = threading.Event()
     export_started = threading.Event()
     budget_cancel = threading.Event()
+    pool_release = threading.Event()
+    pool_busy: asyncio.Future[bool] | None = None
     fail_close = case == "cleanup-retry"
     generation = server._inspection_generation
 
@@ -193,7 +196,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
         def export(alias: str, *, timeout: float) -> dict[str, object]:
             assert alias == selected_mesh.host_alias
-            if case == "slow-export":
+            if case == "queued-export":
+                pytest.fail("queued export ran after the original deadline")
+            if case == "slow-export" or (case == "slow-final-export" and opened):
                 assert 0 < timeout <= .4
                 export_started.set()
                 assert export_release.wait(3)
@@ -262,6 +267,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(selected_venue, "_forward_factory", lambda *_: Candidate())
         monkeypatch.setattr(readback, "_read_owner_export", export)
         monkeypatch.setattr(selected_mesh, "run", verify)
+        if case == "queued-export":
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            pool_busy = loop.run_in_executor(None, pool_release.wait, 4)
         if case in ("same", "unix-same"):
             result = await readback.readback_hosted_connection(venue, driver, Deadline(3))
             found = client.current_requests.hosted_waiter(client)
@@ -270,7 +279,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert result.last_acked == server.ack_cursor == driver.last_acked
         else:
             with pytest.raises(TransportUnavailableError, match="hosted-"):
-                budget = .4 if case.startswith("slow-") else 3.0
+                budget = .4 if case.startswith("slow-") or case == "queued-export" else 3.0
                 if case == "cancelled-budget":
                     budget_cancel.set()
                 if case == "expired-budget":
@@ -288,12 +297,23 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             await asyncio.wait_for(cleanup_done.wait(), 2)
             async with remaining_lock:
                 pass
-        if case == "slow-export":
-            assert export_started.is_set() and venue._cleanup_locks[registration.session_id][0].locked()
+        if case in ("slow-export", "slow-final-export"):
+            assert export_started.is_set() and registration.session_id not in venue._cleanup_locks
+            assert venue._readback_export_lock.locked()
             assert venue._readback_cleanup.pending == 1
-            remaining_lock = venue._cleanup_locks[registration.session_id][0]
+            free_lock = venue._borrow_cleanup_lock(registration.session_id)
+            try:
+                await asyncio.wait_for(free_lock.acquire(), .1)
+                free_lock.release()
+            finally:
+                venue._release_cleanup_lock(registration.session_id)
             export_release.set()
-            async with remaining_lock:
+            async with venue._readback_export_lock:
+                pass
+        if pool_busy is not None:
+            pool_release.set()
+            await pool_busy
+            async with venue._readback_export_lock:
                 pass
         if case == "cleanup-retry":
             assert len(venue._unclosed_tunnels[registration.session_id]) == 1 and closed == 0
@@ -319,9 +339,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert runner.processes[0].returncode is None and runner.processes[1].returncode == 0
         expected = 0 if case in (
             "unknown", "changed-profile", "missing-profile", "foreign-owner", "slow-export",
-            "cancelled-budget", "expired-budget",
+            "cancelled-budget", "expired-budget", "queued-export",
         ) else 2 if case == "cleanup-retry" else 1
-        assert opened == verified == expected
+        assert opened == expected and verified == expected + int(case == "cleanup-retry")
         assert closed == opened - int(
             case in ("same-endpoint", "slow-establishment") or case.startswith("unix-"),
         )
@@ -339,6 +359,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     finally:
         finish_cleanup.set()
         export_release.set()
+        pool_release.set()
         server._inspection_generation = generation
         if relay is not None:
             relay.close()

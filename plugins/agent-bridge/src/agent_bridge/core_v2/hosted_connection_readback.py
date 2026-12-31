@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,18 +104,41 @@ def _require_same(driver: AcpSessionDriver, original: _Incumbent) -> None:
         raise TransportUnavailableError("hosted-incumbent-changed")
 
 
-async def _export_resolution(mesh: MeshSshTransport, deadline: Deadline) -> GeneratedHostProfile:
+async def _export_resolution(
+    owner: DriverRemoteVenueTransport, mesh: MeshSshTransport, deadline: Deadline,
+) -> GeneratedHostProfile:
     try:
-        timeout = deadline.remaining()
-        payload, interrupted = await run_held(
-            lambda: asyncio.to_thread(_read_owner_export, mesh.host_alias, timeout=timeout),
-            "hosted-readback-export",
-        )
-        if interrupted:
-            raise asyncio.CancelledError
-        deadline.remaining()
-        if payload is None:
-            raise TransportUnavailableError("hosted-forward-resolution-changed")
+        async with owner._readback_export_lock:
+            admission = threading.Lock()
+            aborted = False
+            started = False
+
+            def export() -> dict[str, Any]:
+                nonlocal started
+                with admission:
+                    if aborted:
+                        raise PrivateIPCError(Refusal.CANCELLED)
+                    started = True
+                return _read_owner_export(mesh.host_alias, timeout=deadline.remaining())
+
+            deadline.remaining()
+            pending = asyncio.get_running_loop().run_in_executor(None, export)
+            try:
+                payload = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                with admission:
+                    aborted = True
+                    if not started:
+                        pending.cancel()
+                while not pending.done():
+                    try:
+                        await asyncio.wait({pending})
+                    except asyncio.CancelledError:
+                        continue
+                if not pending.cancelled():
+                    pending.exception()
+                raise
+            deadline.remaining()
         return GeneratedHostProfile.from_payload(payload, mesh.host_alias)
     except (TransportUnavailableError, ValueError):
         raise TransportUnavailableError("hosted-forward-resolution-changed") from None
@@ -141,23 +165,27 @@ async def readback_hosted_connection(
         original.tunnel, original.readback.generation, original.child_pid, original.readback.last_acked, deadline,
     )
 
+    def require_owner() -> None:
+        deadline.remaining()
+        if transport._closing or transport._transport is not mesh or not owns_generated_forward(
+            transport, original.tunnel, registration,
+        ):
+            raise TransportUnavailableError("hosted-forward-unqualified")
+        _require_same(driver, original)
+
     async def attempt() -> HostedConnectionReadback:
+        profile = await _export_resolution(transport, mesh, deadline)
+        try:
+            await mesh.verify_generated_resolution(profile, timeout=deadline.remaining())
+        except (SshDestinationError, SshTransportError):
+            raise TransportUnavailableError("hosted-forward-resolution-changed") from None
         lock = transport._borrow_cleanup_lock(registration.session_id)
         try:
             async with lock:
-                deadline.remaining()
-                if transport._closing or not await retry_readback_forwards(transport, registration.session_id):
+                require_owner()
+                if not await retry_readback_forwards(transport, registration.session_id):
                     raise TransportUnavailableError("hosted-forward-unqualified")
-                profile = await _export_resolution(mesh, deadline)
-                try:
-                    await mesh.verify_generated_resolution(profile, timeout=deadline.remaining())
-                except (SshDestinationError, SshTransportError):
-                    raise TransportUnavailableError("hosted-forward-resolution-changed") from None
-                _require_same(driver, original)
-                if transport._closing or transport._transport is not mesh or not owns_generated_forward(
-                    transport, original.tunnel, registration,
-                ):
-                    raise TransportUnavailableError("hosted-forward-unqualified")
+                require_owner()
                 candidate = await establish_owned_forward(transport, registration, readback=probe)
                 closed, interrupted = await run_held(
                     lambda: close_readback_forward(transport, registration.session_id, candidate), "hosted-readback",
@@ -166,17 +194,12 @@ async def readback_hosted_connection(
                     raise asyncio.CancelledError
                 if not closed:
                     raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
-                if await _export_resolution(mesh, deadline) != profile:
-                    raise TransportUnavailableError("hosted-forward-resolution-changed")
-                deadline.remaining()
-                if transport._closing or transport._transport is not mesh or not owns_generated_forward(
-                    transport, original.tunnel, registration,
-                ):
-                    raise TransportUnavailableError("hosted-forward-unqualified")
-                _require_same(driver, original)
-                return original.readback
         finally:
             transport._release_cleanup_lock(registration.session_id)
+        if await _export_resolution(transport, mesh, deadline) != profile:
+            raise TransportUnavailableError("hosted-forward-resolution-changed")
+        require_owner()
+        return original.readback
 
     try:
         timeout = deadline.remaining()
