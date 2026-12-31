@@ -7,8 +7,8 @@ Phase 1 of the promotion-failure-reactive-fix-agent effort
 `full`/`worktree-manager`/`guards-full-sweep` fails on a genuine `dev`
 commit. It finds the failed job(s) in the *current* run, extracts a compact
 failure signature (the failing pytest node id when one is parseable, else a
-whole-job signature keyed off the log tail), dedupes against an already-open
-tracking issue via a hidden `Signature: <hash>` anchor line (mirroring
+whole-job signature keyed off the failure diagnostic), dedupes against an
+already-open tracking issue via a hidden `Signature: <hash>` anchor line (mirroring
 `tools/module-health-watchdog.py`'s own `Module: <path>` anchor pattern), and
 either files a new issue or -- rate-limited -- comments on the existing one.
 
@@ -42,8 +42,10 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict, cast
 
 ISSUE_LABEL = "ci-failure-signature"
 DEFAULT_REPO = "ThomasMichon/copilot-extensions"
@@ -89,7 +91,7 @@ _FAILED_TEST_RE = re.compile(
     r"^FAILED (\S+::[^\[\s]+(?:\[[^\]]*\])?)(?: - .*)?$",
     re.MULTILINE,
 )
-_TIMESTAMP_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ?", re.MULTILINE)
+_TIMESTAMP_PREFIX_RE = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ?", re.MULTILINE)
 # ANSI CSI sequences (colored pytest/terminal output) -- stripped immediately
 # on fetch (see `_fetch_job_log`) so every downstream consumer (regex
 # matching, excerpting, whole-job fallback hashing) always operates on plain
@@ -100,6 +102,18 @@ _TIMESTAMP_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z ?
 # whole-job signature, losing per-test dedup for exactly the runs this fix
 # was meant to restore reporting for.
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_JOB_ERROR_RE = re.compile(
+    r"^(?:##\[error\]|::error(?: |::)|ERROR[: ]|[\w.]*(?:Error|Exception):)", re.IGNORECASE
+)
+_PROCESS_EXIT_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.?$")
+_CONSUMER_EXIT_RE = re.compile(r"^(RuntimeError: Consumer exited \d+ before [^:]+):.*$")
+_VOLATILE_JOB_TEXT_RE = re.compile(
+    r"\(node:\d+\)|\b(?:pid|process id)\s*[:= ]\s*\d+\b"
+    r"|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
+    r"|\bfv-az\d+-\d+\b"
+    r"|(?<=[\\/])(?:tmp[\w-]{6,}|ce-[0-9a-f]{8,}|pytest-\d+)(?=[\\/])",
+    re.IGNORECASE,
+)
 
 
 def _strip_ansi(text: str) -> str:
@@ -166,6 +180,51 @@ def _excerpt_around(log_text: str, needle: str, before: int = 15, after: int = 3
     return "\n".join(lines[-40:])
 
 
+def _whole_job_evidence(log_text: str) -> tuple[str, str]:
+    raw = log_text.splitlines()
+    diagnostic: tuple[int, str] | None = None
+    exit_status = upload_start = None
+    end = len(raw)
+    excerpt_limit = end
+    command_echo = False
+    for i, raw_line in enumerate(raw):
+        line = _strip_timestamps(_strip_ansi(raw_line)).strip()
+        if line == "Post job cleanup.":
+            end = i
+            break
+        if line.startswith("##[group]Run "):
+            is_upload = line.startswith("##[group]Run actions/upload-artifact@")
+            if is_upload and exit_status is not None:
+                end = i
+                break
+            if is_upload and diagnostic is not None:
+                excerpt_limit = min(excerpt_limit, i)
+            upload_start = i if is_upload else None
+            command_echo = True
+        elif line == "##[endgroup]":
+            command_echo = False
+        elif not command_echo:
+            if _PROCESS_EXIT_RE.fullmatch(line):
+                exit_status = i
+            elif _JOB_ERROR_RE.match(line):
+                diagnostic = i, line
+                excerpt_limit = end
+
+    anchor = diagnostic[0] if diagnostic is not None else exit_status
+    if anchor is None:
+        end = upload_start if upload_start is not None else end
+        start = max(0, end - 40)
+    else:
+        start, end = max(0, anchor - 15), min(end, excerpt_limit, anchor + 4)
+    excerpt = "\n".join(raw[start:end])
+    if diagnostic is not None:
+        # The installed terminal witness appends a variable console snapshot.
+        message = _CONSUMER_EXIT_RE.sub(r"\1", diagnostic[1])
+    else:
+        message = _strip_timestamps(_strip_ansi(excerpt))[-500:]
+    return excerpt, _VOLATILE_JOB_TEXT_RE.sub("<run-id>", message)
+
+
 def signature_key(job_name: str, test_id: str | None, fallback_text: str = "") -> str:
     # Always incorporate job_name, even for a parseable test id: this repo
     # vendors shared libs into multiple plugins (`full` runs each plugin as
@@ -179,14 +238,11 @@ def signature_key(job_name: str, test_id: str | None, fallback_text: str = "") -
 def build_signatures(job_name: str, log_text: str) -> list[FailureSignature]:
     """One signature per distinct failing test id in ``log_text``; if none
     are found (a non-pytest failure -- e.g. a script/tool crash in
-    ``guards-full-sweep``), a single whole-job signature keyed off the log
-    tail instead."""
+    ``guards-full-sweep``), a single whole-job signature keyed off the
+    failure diagnostic instead."""
     test_ids = extract_failed_test_ids(log_text)
     if not test_ids:
-        excerpt = "\n".join(log_text.splitlines()[-40:])
-        # Hash the timestamp-stripped excerpt (stable across runs); keep the
-        # raw, timestamped excerpt for the human-facing issue/comment body.
-        stable_basis = _strip_timestamps(excerpt)
+        excerpt, stable_basis = _whole_job_evidence(log_text)
         return [
             FailureSignature(
                 job_name=job_name,
@@ -213,22 +269,36 @@ class LookupFailed(RuntimeError):
     or silently skipping a real failure, on a transient API hiccup)."""
 
 
-def _run_gh(args: list[str]) -> subprocess.CompletedProcess:
+class _RunJob(TypedDict):
+    id: int
+    name: str
+    conclusion: str | None
+
+
+class _TrackingIssue(TypedDict):
+    number: int
+    updatedAt: str
+
+
+_GhRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
+
+
+def _run_gh(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["gh", *args], capture_output=True, text=True)
 
 
-def _fetch_run_jobs(repo: str, run_id: str, *, run_gh=None) -> list[dict]:
+def _fetch_run_jobs(repo: str, run_id: str, *, run_gh: _GhRunner | None = None) -> list[_RunJob]:
     request = run_gh or _run_gh
     out = request(["api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"])
     if out.returncode != 0:
         raise LookupFailed(out.stderr.strip() or f"gh api jobs exited {out.returncode}")
     try:
-        return json.loads(out.stdout)["jobs"]
+        return cast(list[_RunJob], json.loads(out.stdout)["jobs"])
     except (json.JSONDecodeError, KeyError) as error:
         raise LookupFailed(f"unparseable jobs response: {error}") from error
 
 
-def _fetch_job_log(repo: str, job_id: int, *, run_gh=None) -> str:
+def _fetch_job_log(repo: str, job_id: int, *, run_gh: _GhRunner | None = None) -> str:
     # `--allow-escape-sequences`: real job logs are plain text (not JSON), and
     # `gh api` (since ~2.94) refuses to print a raw non-JSON body containing
     # ANSI escape sequences without this flag -- a terminal-safety guard, not
@@ -258,7 +328,7 @@ def _fetch_job_log(repo: str, job_id: int, *, run_gh=None) -> str:
     return _strip_ansi(out.stdout)
 
 
-def _existing_issue(repo: str, key: str) -> dict | None:
+def _existing_issue(repo: str, key: str) -> _TrackingIssue | None:
     out = _run_gh(
         [
             "issue", "list",
@@ -272,13 +342,13 @@ def _existing_issue(repo: str, key: str) -> dict | None:
     if out.returncode != 0:
         raise LookupFailed(out.stderr.strip() or f"gh issue list exited {out.returncode}")
     try:
-        matches = json.loads(out.stdout or "[]")
+        matches = cast(list[_TrackingIssue], json.loads(out.stdout or "[]"))
     except json.JSONDecodeError as error:
         raise LookupFailed(f"unparseable gh issue list output: {error}") from error
     return matches[0] if matches else None
 
 
-def _last_occurrence_at(issue: dict) -> datetime:
+def _last_occurrence_at(issue: _TrackingIssue) -> datetime:
     """The most recent occurrence marker for rate-limiting.
 
     Deliberately just ``updatedAt`` (bumped by GitHub on any new comment,
@@ -292,7 +362,7 @@ def _last_occurrence_at(issue: dict) -> datetime:
     return datetime.fromisoformat(issue["updatedAt"].replace("Z", "+00:00"))
 
 
-def is_rate_limited(issue: dict, now: datetime, hours: int) -> bool:
+def is_rate_limited(issue: _TrackingIssue, now: datetime, hours: int) -> bool:
     return (now - _last_occurrence_at(issue)) < timedelta(hours=hours)
 
 
