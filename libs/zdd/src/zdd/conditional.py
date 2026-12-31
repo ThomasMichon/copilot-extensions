@@ -471,12 +471,12 @@ class PreparedCutover:
             result.steps.append("rollback pending: promoted successor retained for safe drain")
             log.error("Conditional cutover retains promoted successor and its admitted work")
             return
+        if self.snapshot.native_activation is not None:
+            result.steps.append("rollback pending: native successor retained for owner-fenced disposal")
+            return
         try:
             if self.new is None or self.new.pid is None:
                 raise CutoverError("candidate process identity unavailable; refusing disposal")
-            # Absence from the routing table does not prove a native process
-            # never acquired the writer or took custody of application work.
-            self._verify_native_writer(self.old)
             with routing.routing_lock(self.orch.config_dir, deadline=self.routing_deadline()):
                 table = routing.read_table(self.orch.config_dir, strict=True) or {}
                 active_raw = table.get("active")

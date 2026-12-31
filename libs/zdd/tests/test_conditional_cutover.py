@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -234,7 +235,7 @@ def two_phase(
 
 @pytest.mark.parametrize("condition", [
     "ready", "stage-open", "old-invocation", "old-process-not-exited", "same-port", "occupied-port",
-    "pre-successor-writer", "pre-dual-writer", "pre-unavailable",
+    "pre-successor-writer", "pre-dual-writer", "pre-unavailable", "stale-disposal-proof",
     "refused-transfer", "dual-writer", "lost-continuity", "changed-before-retire",
 ])
 def test_native_activation_binds_fresh_invocation_and_fences_writers(
@@ -273,6 +274,27 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
         "zdd.native_activation.process_exit.observe_original_exit",
         lambda pid, birth: (pid, birth) == (staged.pid, staged.start_time) and condition != "old-process-not-exited",
     )
+    if condition == "stale-disposal-proof":
+        refused = False
+        route_lock = routing.routing_lock
+
+        def refuse_publication(*_args: object, **_kwargs: object) -> tuple[Endpoint, Endpoint | None]:
+            nonlocal refused
+            refused = True
+            raise routing.ActivePublicationRefused("fixture publication refused")
+
+        @contextmanager
+        def change_writer_on_lock(config_dir: str | os.PathLike[str], *, deadline: float) -> Iterator[None]:
+            nonlocal writers
+            if refused:
+                # This would invalidate any observation taken before waiting
+                # for the generic disposal lock.
+                writers = (candidate,)
+            with route_lock(config_dir, deadline=deadline):
+                yield
+
+        monkeypatch.setattr(routing, "publish_active_with_previous_guarded", refuse_publication)
+        monkeypatch.setattr(routing, "routing_lock", change_writer_on_lock)
 
     def observe(incumbent: Endpoint, successor: Endpoint, timeout: float) -> NativeContinuity:
         assert incumbent == old and successor.pid == candidate.pid and 0 < timeout <= 3
@@ -322,9 +344,11 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
             assert active.pid == predecessor.pid and "activate" not in events
         if condition in ("stage-open", "old-process-not-exited", "same-port", "occupied-port"):
             assert "spawn" not in events
-        if condition in ("pre-successor-writer", "pre-dual-writer", "pre-unavailable"):
+        if condition in ("pre-successor-writer", "pre-dual-writer", "pre-unavailable", "stale-disposal-proof"):
             assert not handle.exited and "terminate" not in events and not result.rolled_back
             assert breadcrumb.read_breadcrumb(root) is not None
+        if condition == "stale-disposal-proof":
+            assert "fixture publication refused" in (result.error or "")
         if condition == "refused-transfer":
             assert events[-2:] == ["transfer-refused", "undrain"]
 

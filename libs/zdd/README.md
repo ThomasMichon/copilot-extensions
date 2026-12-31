@@ -456,8 +456,10 @@ activation and the exact successor afterwards, before retirement, and at
 completion. Rollback may restore the incumbent route only after the owner
 observes it as the sole writer with continuity preserved. Unknown transfer
 state retains the recovery record and both endpoints for owner-led recovery.
-Even before publication, disposal requires the exact incumbent-writer and
-continuity proof; never being routed does not prove a candidate did no work.
+Even before publication, the generic rollback does not terminate a native
+candidate. A writer observation is not a guard across a later signal.
+Disposal requires an owner-fenced operation; until then the candidate and
+its recovery evidence remain intact.
 
 The continuity read is not generic health or a boolean returned by the transfer
 itself. The application owner must derive it from its actual writer ownership
