@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from ..overrides import load_overrides, overridden_off_ids
 from ..queue_common import machine_matches
 from ..queue_execution_handoff import closed_execution
 from ..queue_producer_fences import ProducerFenceMixin
+from ..queue_writer_epoch import QueueWriterAccess, WriterEpochRefused
 from ..supervisor_pool_allocator import allocation_enabled, instance_allocation_enabled
 from .models import TaskRecordV2, build_label_filter_sql
 
@@ -101,16 +103,18 @@ def no_governed_relationship_sql(conn: sqlite3.Connection, table_alias: str = "t
     return "".join(parts)
 
 
-def _ensure_pre_marker_v2_migrated(path: Path) -> None:
+def _ensure_pre_marker_v2_migrated(path: Path, writer_epoch: QueueWriterAccess | None = None) -> None:
     """Upgrade a pre-marker V2 DB so ``core_v2_managed`` is backfilled before engine selection."""
     from ..queue_writer_epoch import require_unenrolled_queue
 
-    require_unenrolled_queue(path)
+    if writer_epoch is None:
+        require_unenrolled_queue(path)
     if not path.exists():
         return
-    conn = open_legacy_connection(path)
-    conn.row_factory = sqlite3.Row
+    stack = ExitStack()
     try:
+        conn = _admission_connection(path, writer_epoch, stack)
+        conn.row_factory = sqlite3.Row
         if not has_table(conn, "tasks"):
             return
         task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
@@ -119,9 +123,23 @@ def _ensure_pre_marker_v2_migrated(path: Path) -> None:
 
             migrate_core_v2_schema(conn)
     except sqlite3.Error:
+        if writer_epoch is not None:
+            raise WriterEpochRefused("supervisor V2 ownership backfill is unconfirmed") from None
         return
     finally:
-        conn.close()
+        stack.close()
+
+
+def _admission_connection(
+    path: Path, writer_epoch: QueueWriterAccess | None, stack: ExitStack,
+) -> sqlite3.Connection:
+    if writer_epoch is None:
+        return stack.enter_context(closing(open_legacy_connection(path)))
+    if writer_epoch.database != path.absolute():
+        raise WriterEpochRefused("supervisor admission does not match the selected writer epoch")
+    from ..epoch_task_queue import epoch_store_checkout
+
+    return stack.enter_context(epoch_store_checkout(writer_epoch, timeout=5.0))
 
 
 def has_retained_v2_work(
@@ -589,14 +607,17 @@ def make_task_admission_filter(
     return _TaskAdmissionFilter(supervisor_id, agents=agents, instance=instance)
 
 
-def has_configured_pool_cohort(db_path: Path | str) -> bool:
+def has_configured_pool_cohort(
+    db_path: Path | str, *, writer_epoch: QueueWriterAccess | None = None,
+) -> bool:
     """Return ``True`` when ``db_path`` has a published configured pool cohort requiring allocator custody."""
     path = Path(db_path)
     if not path.exists():
         return False
-    conn = open_legacy_connection(path)
-    conn.row_factory = sqlite3.Row
+    stack = ExitStack()
     try:
+        conn = _admission_connection(path, writer_epoch, stack)
+        conn.row_factory = sqlite3.Row
         if has_table(conn, "pool_catalog_clock"):
             clock_row = conn.execute(
                 "SELECT cohort_revision FROM pool_catalog_clock WHERE singleton = 1"
@@ -615,9 +636,11 @@ def has_configured_pool_cohort(db_path: Path | str) -> bool:
                 return True
         return False
     except sqlite3.Error:
+        if writer_epoch is not None:
+            raise WriterEpochRefused("supervisor pool-cohort admission is unconfirmed") from None
         return False
     finally:
-        conn.close()
+        stack.close()
 
 
 def has_retained_legacy_work(
@@ -626,15 +649,17 @@ def has_retained_legacy_work(
     repo: str | None = None,
     labels: Sequence[str] | None = None,
     machine: str | None = None,
+    writer_epoch: QueueWriterAccess | None = None,
 ) -> bool:
     """Return ``True`` when ``db_path`` holds retained legacy-owned work in this lane's scope."""
     path = Path(db_path)
     if not path.exists():
         return False
-    _ensure_pre_marker_v2_migrated(path)
-    conn = open_legacy_connection(path)
-    conn.row_factory = sqlite3.Row
+    _ensure_pre_marker_v2_migrated(path, writer_epoch)
+    stack = ExitStack()
     try:
+        conn = _admission_connection(path, writer_epoch, stack)
+        conn.row_factory = sqlite3.Row
         if not has_table(conn, "tasks"):
             return False
         task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
@@ -695,6 +720,8 @@ def has_retained_legacy_work(
         ).fetchall()
         return any(row_machine_matches(r["target_machine"], machine) for r in rows)
     except sqlite3.Error:
+        if writer_epoch is not None:
+            raise WriterEpochRefused("supervisor retained-work admission is unconfirmed") from None
         return False
     finally:
-        conn.close()
+        stack.close()

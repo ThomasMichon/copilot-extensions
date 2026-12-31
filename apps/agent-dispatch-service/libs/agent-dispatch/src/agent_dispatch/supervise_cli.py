@@ -674,6 +674,8 @@ def _cmd_supervise(args: argparse.Namespace) -> int:
     Subcommands manage durable registrations; the bare command runs their lane.
     """
     sub = getattr(args, "supervise_command", None)
+    if sub is not None and getattr(args, "writer_epoch", None) is not None:
+        raise SystemExit("agent-dispatch supervise: --writer-epoch selects a single foreground lane")
     if sub == "serve":
         from .supervisor_native_source import serve_entry
         return serve_entry(args)
@@ -772,6 +774,8 @@ def _run_supervise(args: argparse.Namespace) -> int:
         return run_local_headless_lane_v2(
             args, repo=repo, emit=_emit, managed_scope=managed_scope
         )
+    if getattr(args, "writer_epoch", None) is not None:
+        raise SystemExit("agent-dispatch supervise: an owner-selected writer epoch requires a local headless v2 lane")
     capacity_gate = None
     redrive_fn = None
     spawn_fn: SpawnFn
