@@ -346,7 +346,7 @@ class OperationStore:
 
     def reserve_end_preparation(
         self, *, scope: str, alternate: str, dedup_key: str, owner: str,
-        birth: dict[str, object] | None = None,
+        birth: dict[str, object] | None = None, absence_only: bool = False,
     ) -> bool:
         """One process and key own exact-stop preparation for a session."""
         from agent_bridge.db_end_retirement import exact_end_writer_admission
@@ -354,10 +354,12 @@ class OperationStore:
         with exact_end_writer_admission(self.end_writer_route):
             return self._reserve_end_preparation(
                 scope=scope, alternate=alternate, dedup_key=dedup_key, owner=owner, birth=birth,
+                absence_only=absence_only,
             )
 
     def _reserve_end_preparation(
         self, *, scope: str, alternate: str, dedup_key: str, owner: str, birth: dict[str, object] | None,
+        absence_only: bool,
     ) -> bool:
         for candidate in (scope, alternate):
             if not self._settle_old_reattach(candidate):
@@ -373,7 +375,9 @@ class OperationStore:
             "(competing.status='pending' OR "
             "(competing.status='succeeded' AND competing.payload_hash=op.payload_hash)))",
             (
-                json.dumps({"preparing": owner, "preparer": birth}), time.time(),
+                json.dumps({
+                    "preparing": owner, "preparer": birth, **({"absence_only": True} if absence_only else {}),
+                }), time.time(),
                 scope, dedup_key, scope, alternate, scope, alternate,
             ),
         )
@@ -534,33 +538,20 @@ class OperationStore:
             raise RuntimeError("End stop receipt changed before dispatch")
 
     def mark_end_local_teardown(
-        self, *, scope: str, alternate: str, dedup_key: str, owner: str | None,
-        marker: dict[str, Any],
+        self, *, scope: str, dedup_key: str, owner: str, marker: dict[str, Any],
     ) -> bool:
         """Record absence-only teardown before consuming any durable queued work."""
         encoded = json.dumps(marker)
         where = " WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending'"
-        if owner is not None:
-            return self._write_end_result(
-                "UPDATE v2_operations SET result_json=json_set(result_json,'$.local_teardown',"
-                "json_extract(json(?),'$.local_teardown')), updated_at=?"
-                + where + " AND json_extract(result_json,'$.preparing')=? "
-                "AND json_type(result_json,'$.attempted') IS NULL "
-                "AND json_type(result_json,'$.local_teardown') IS NULL "
-                "AND json_type(result_json,'$.recovery') IS NULL",
-                (encoded, time.time(), scope, dedup_key, owner),
-            )
-        from agent_bridge.db_end_retirement import exact_end_writer_admission
-
-        with exact_end_writer_admission(self.end_writer_route):
-            return self._write_end_result(
-                "UPDATE v2_operations SET result_json=?, updated_at=?" + where
-                + " AND result_json IS NULL "
-                "AND NOT EXISTS (SELECT 1 FROM v2_reattach_admission WHERE scope IN (?,?)) "
-                "AND NOT EXISTS (SELECT 1 FROM v2_operations AS competing WHERE scope IN (?,?) "
-                "AND kind='end-stop' AND status='pending' AND result_json IS NOT NULL)",
-                (encoded, time.time(), scope, dedup_key, scope, alternate, scope, alternate),
-            )
+        return self._write_end_result(
+            "UPDATE v2_operations SET result_json=json_set(result_json,'$.local_teardown',"
+            "json_extract(json(?),'$.local_teardown')), updated_at=?"
+            + where + " AND json_extract(result_json,'$.preparing')=? "
+            "AND json_type(result_json,'$.attempted') IS NULL "
+            "AND json_type(result_json,'$.local_teardown') IS NULL "
+            "AND json_type(result_json,'$.recovery') IS NULL",
+            (encoded, time.time(), scope, dedup_key, owner),
+        )
 
     def recoverable_end_keys(self, keyed_scopes: dict[str, str]) -> set[str]:
         with self._lock:

@@ -1299,7 +1299,7 @@ async def test_absence_only_end_does_not_hold_assignment_if_reattach_already_won
             scope=scope, alternate=f"unkeyed-end:{sid}", owner="reader",
             birth={"pid": 1, "ticks": 1, "boot": "unqualified", "pidns": "synthetic"},
         )
-        with pytest.raises(TransportUnavailableError, match="teardown-unconfirmed"):
+        with pytest.raises(TransportUnavailableError, match="another-attempt-pending"):
             await end(sid, dedup_key=key, force=not if_idle)
         assert not db.exact_end_worktree_held(sid)
         assert facade._require_record(sid).exact_end_phase is None
@@ -1311,6 +1311,66 @@ async def test_absence_only_end_does_not_hold_assignment_if_reattach_already_won
         assert ended.status.value == "ended" and transport.stop_calls == 1
     finally:
         await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_exited", [False, True])
+async def test_absence_only_preparation_without_an_assignment_is_reclaimable(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_exited: bool,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid, key = "absence-before-assignment", "old"
+    scope = f"session:{sid}"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        await before.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        assert db.reserve_worktree_ownership("retained-before-hold", sid, now=time.time())
+        before._registry.enqueue_pending_prompt(sid, "unchanged before the assignment", caller_id=None)
+        store = before.engine._store
+
+        def fail_before_hold(*_args: Any, **_kwargs: Any) -> int:
+            reserved = store.get(scope=scope, dedup_key=key)
+            assert reserved is not None and reserved.result is not None
+            assert reserved.result["absence_only"] is True and "local_teardown" not in reserved.result
+            assert before._require_record(sid).exact_end_phase is None
+            raise OSError("fixture: assignment write did not happen")
+
+        monkeypatch.setattr(before, "_retain_end_worktree", fail_before_hold)
+        if owner_exited:
+            actor = before.engine.get_actor(sid)
+            assert actor is not None
+            monkeypatch.setattr(actor, "_clear_unsent_preparation", AsyncMock(return_value="cleanup-not-run"))
+        with pytest.raises(TransportUnavailableError, match=r"assignment-unconfirmed|cleanup-not-run"):
+            await before.end_session(sid, force=True, dedup_key=key)
+        assert not db.exact_end_worktree_held(sid)
+        assert before._registry.count_pending_prompts(sid) == 1
+        operation = store.get(scope=scope, dedup_key=key)
+        assert operation is not None
+        if owner_exited:
+            assert operation.result is not None
+            old_birth = operation.result["preparer"]
+            monkeypatch.setattr(stop_forward_custody, "reattach_owner_absent", lambda item: item == old_birth)
+        else:
+            assert operation.result is None
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        assert await after.reattach_session_hosts() == 0
+        old = after.engine._store.get(scope=scope, dedup_key=key)
+        assert old is not None and old.result is None
+        assert not db.exact_end_worktree_held(sid)
+        assert after._registry.count_pending_prompts(sid) == 1
+        ended = await after.end_session(sid, force=True, dedup_key="replacement-key")
+        assert ended.status.value == "ended" and transport.stop_calls == 1
+    finally:
+        await after.shutdown_core_v2()
         db.close()
 
 

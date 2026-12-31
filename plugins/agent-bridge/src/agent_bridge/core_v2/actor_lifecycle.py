@@ -279,7 +279,7 @@ class _SessionActorLifecycleMixin:
                         check_incumbent()
 
                     new_hold = 0
-                    owner = uuid.uuid4().hex if dedup_key is not None and reg is not None else None
+                    owner = uuid.uuid4().hex if dedup_key is not None and expected_terminal is None else None
                     reserved = False
                     forward_started = False
                     forward_scope: dict[str, object] | None = None
@@ -366,12 +366,12 @@ class _SessionActorLifecycleMixin:
 
                     async def reserve_local_teardown() -> None:
                         nonlocal expected_terminal, local_marker
-                        assert dedup_key is not None
+                        assert dedup_key is not None and owner is not None
                         marker = {"local_teardown": asdict(reg) if reg is not None else None}
                         local_marker = marker
                         marked, interrupted = await run_held(
                             lambda: coordinator._run_store(
-                                coordinator._store.mark_end_local_teardown, scope=scope, alternate=alternate,
+                                coordinator._store.mark_end_local_teardown, scope=scope,
                                 dedup_key=dedup_key, owner=owner, marker=marker,
                             ),
                             "exact-end-local-teardown",
@@ -386,7 +386,7 @@ class _SessionActorLifecycleMixin:
                         async def finish_local_teardown() -> None:
                             if not dispatched:
                                 check_target(sends_stop=False)
-                                if on_stop is not None and dedup_key is not None and expected_terminal is None:
+                                if (reg is None or on_stop is not None) and dedup_key is not None and expected_terminal is None:
                                     await reserve_local_teardown()
                                     check_target(sends_stop=False)
                                 begin_dispatch()
@@ -404,15 +404,16 @@ class _SessionActorLifecycleMixin:
 
                         check_target(sends_stop=reg is not None)
                         if owner is not None:
-                            from .stop_forward_custody import capture_stop_preparer
+                            from .stop_forward_custody import capture_reattach_owner, capture_stop_preparer
 
-                            birth = capture_stop_preparer()
+                            birth = capture_reattach_owner(actor._transport.venue_id) if reg is None else capture_stop_preparer()
                             if birth is None:
                                 raise _EndStopUnconfirmed("session-end-preparer-identity-unavailable")
                             result_reserved, interrupted = await run_held(
                                 lambda: coordinator._run_store(
                                     coordinator._store.reserve_end_preparation, scope=scope,
                                     alternate=alternate, dedup_key=dedup_key, owner=owner, birth=birth,
+                                    absence_only=reg is None,
                                 ),
                                 "exact-end-preparation",
                             )
@@ -421,8 +422,6 @@ class _SessionActorLifecycleMixin:
                                 raise asyncio.CancelledError
                             if not reserved:
                                 raise _EndStopUnconfirmed("session-end-another-attempt-pending")
-                        elif reg is None and dedup_key is not None and expected_terminal is None:
-                            await reserve_local_teardown()
                         if retain_assignment is not None:
                             async def hold_or_defer() -> int | SessionBusyError:
                                 try:

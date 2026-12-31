@@ -274,7 +274,8 @@ async def retry_transferred_end(
         fence = read_fence(facade._registry, sid)
         if fence is not None and (fence.phase != "stopping" or fence.receipt != receipt):
             return "session-end-preparation-custody-pending"
-        owner = _claim_dead_preparation(store, op)
+        current = facade._registry.get(sid)
+        owner = _claim_dead_preparation(store, op, current.venue_id if current is not None else None)
         if owner is None:
             return None
         try:
@@ -292,9 +293,10 @@ async def retry_transferred_end(
     return result
 
 
-def _claim_dead_preparation(store: OperationStore, op: OperationRecord) -> str | None:
+def _claim_dead_preparation(store: OperationStore, op: OperationRecord, venue_id: str | None) -> str | None:
     from .stop_forward_custody import (
-        capture_stop_preparer, stop_forward_absent, stop_preparer_absent, stop_preparer_boot_changed,
+        capture_reattach_owner, capture_stop_preparer, reattach_owner_absent, stop_forward_absent,
+        stop_preparer_absent, stop_preparer_boot_changed,
     )
 
     payload = op.result
@@ -303,10 +305,14 @@ def _claim_dead_preparation(store: OperationStore, op: OperationRecord) -> str |
         or "attempted" in payload or "local_teardown" in payload
     ):
         return None
-    birth = capture_stop_preparer()
+    absence_only = payload.get("absence_only") is True
+    if absence_only and (venue_id is None or payload.get("forward_pending") or "forward" in payload):
+        return None
+    birth = capture_reattach_owner(venue_id) if absence_only and venue_id is not None else capture_stop_preparer()
     if birth is not None and payload.get("recovery") is True and payload.get("preparer") == birth:
         return owner
-    if not stop_preparer_absent(payload.get("preparer")):
+    absent = reattach_owner_absent if absence_only else stop_preparer_absent
+    if not absent(payload.get("preparer")):
         return None
     forward_settled = payload.get("recovery") is True and payload.get("forward_settled") is True
     if payload.get("forward_pending") and not forward_settled:
@@ -340,7 +346,7 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
             if db is not None and db.exact_end_worktree_held(sid):
                 return None
             for orphan in coordinator._store.read_end_preparations(scope, alternate):
-                replacement = _claim_dead_preparation(coordinator._store, orphan)
+                replacement = _claim_dead_preparation(coordinator._store, orphan, current.venue_id)
                 if replacement is None or not _finish_transferred(facade, sid, orphan, replacement):
                     return None
             return current
@@ -359,7 +365,7 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
                         if not current.venue_id.startswith("local"):
                             return current
                     else:
-                        replacement = _claim_dead_preparation(coordinator._store, op)
+                        replacement = _claim_dead_preparation(coordinator._store, op, current.venue_id)
                         if replacement is None:
                             return current
                         if _finish_transferred(facade, sid, op, replacement):
