@@ -71,7 +71,10 @@ also be sitting idle, paused at a continuation limit, or stopped on an error).
 Require current core-service liveness evidence separately from busy/idle turn
 state from `agent-bridge` and `agent-worktrees`, and inspect the mux pane
 read-only for final status whenever turn state is unset, unregistered, or in
-doubt. Keep each row's `live_rest`,
+doubt. When targeting a per-session mux such as Windows `psmux`, always pass
+the explicit session name (`-t <mux_session>`) rather than a bare pane ID
+(`-t %N`, which resolves to the caller's own `%1` server pane when run from
+inside a `psmux` session). Keep each row's `live_rest`,
 `fact_provenance` and `observed_at`, and each read's `availability` and
 `projection.observed_at`, so busy, live-idle, awaiting-operator and saved work
 stay distinct. Count a paired sibling (shared `pair_id`) or a session that
