@@ -190,7 +190,8 @@ def test_receiver_packet_selects_only_its_native_fixture_and_existing_deadlines(
 @pytest.mark.parametrize("packet,native", [
     (None, False), ("bridge-http52", False), ("mcp-caller-lifetime", False),
     ("desktop-capability", False),
-    ("native-worktrees-embody", True), ("native-worktrees-copilot", True),
+    ("native-worktrees-embody", True), ("native-worktrees-dehydration-resume", True),
+    ("native-worktrees-copilot", True),
     ("native-worktrees-caller-jobs", True),
     ("native-worktrees-copilot-caller-jobs", True),
     ("native-worktrees-manager-no-mux", True),
@@ -979,7 +980,12 @@ def test_actual_provider_support_refuses_before_staging_or_creating_request_stat
         "plugins/agent-worktrees/tests/native/test_native_seed_application.py",
         "plugins/agent-worktrees/tests/native/test_manager_application_launch.py",
         "plugins/agent-worktrees/tests/native/test_headed_worktrees_copilot.py",
+        *(
+            ["plugins/agent-worktrees/tests/native/test_dehydration_concurrent_resume_native.py"]
+            if packet == "native-worktrees-dehydration-resume" else []
+        ),
     ] if packet in {
+        "native-worktrees-dehydration-resume",
         "native-worktrees-copilot", "native-worktrees-caller-jobs",
         "native-worktrees-copilot-caller-jobs", "native-worktrees-manager-no-mux",
         "native-worktrees-manager-mux",
@@ -1441,6 +1447,7 @@ def test_manual_workflow_never_adds_required_ci_or_candidate_write_credentials()
                 assert step["env"]["UV_DEFAULT_INDEX"] == (
                     "${{ (needs.admit.outputs.packet == 'manager-worktrees-source' || "
                     "needs.admit.outputs.packet == 'native-worktrees-embody' || "
+                    "needs.admit.outputs.packet == 'native-worktrees-dehydration-resume' || "
                     "needs.admit.outputs.packet == 'native-worktrees-copilot' || "
                     "needs.admit.outputs.packet == 'native-worktrees-caller-jobs' || "
                     "needs.admit.outputs.packet == 'native-worktrees-copilot-caller-jobs' || "

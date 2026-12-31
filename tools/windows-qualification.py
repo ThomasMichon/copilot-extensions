@@ -145,6 +145,10 @@ class Client:
                     "plugins/agent-worktrees/tests/native/test_manager_application_launch.py",
                     "plugins/agent-worktrees/tests/native/test_headed_worktrees_copilot.py",
                 ]
+                if selected["name"] == "native-worktrees-dehydration-resume":
+                    files.append(
+                        "plugins/agent-worktrees/tests/native/test_dehydration_concurrent_resume_native.py"
+                    )
             elif native and native[0] == "agent-remote-driver":
                 files = [
                     f"plugins/agent-remote-driver/tests/native/{native[1]}.py",

@@ -203,11 +203,40 @@ def _cmd_deploy(
         or getattr(args, "require_live_predecessor", False)
         or getattr(args, "force", False)
         or getattr(args, "recover", False)
+        or getattr(args, "reconcile_writer", False)
+        or getattr(args, "dry_run", False)
         or conditional is not None
     ):
         raise ValueError(
             "auto-adopt request requires --reconcile-serving without conflicting flags"
         )
+
+    if getattr(args, "reconcile_writer", False):
+        if (
+            conditional is not None
+            or serving is not None
+            or auto_adopt_request is not None
+            or getattr(args, "auto_adopt_request", None)
+            or getattr(args, "force", False)
+            or getattr(args, "recover", False)
+            or getattr(args, "reconcile_serving", False)
+            or getattr(args, "probe_serving", False)
+            or getattr(args, "probe_adoption", False)
+            or getattr(args, "probe_native_owner", False)
+            or getattr(args, "require_live_predecessor", False)
+        ):
+            raise ValueError(
+                "writer reconciliation cannot be combined with force, recover, reconcile-serving, "
+                "probe-serving, probe-adoption, probe-native-owner, require-live-predecessor, "
+                "auto-adopt-request, or conditional cutover"
+            )
+        from .writer_reconcile import reconcile_writer_cli
+
+        reconcile_writer_cli(args)
+        return
+
+    if getattr(args, "dry_run", False):
+        raise ValueError("--dry-run/-n on deploy requires --reconcile-writer")
 
     if getattr(args, "probe_native_owner", False) and (
         not getattr(args, "probe_serving", False)
@@ -349,7 +378,7 @@ def _cmd_deploy(
         else:
             cmd = [sys.executable, "-m", "agent_bridge", "start", "--port", str(port), "--passive"]
         if serving is not None:
-            from .serving_candidate import ServingCandidate
+            from .serving_candidate import ServingCandidate, register_pending_launch
 
             candidate = ServingCandidate(
                 Path(config_dir()), port, __version__,
@@ -361,6 +390,7 @@ def _cmd_deploy(
                 drain_timeout=args.drain_timeout,
                 before_shutdown=verify_predecessor_for_rollback,
             )
+            register_pending_launch(Path(config_dir()), candidate.launch_id)
             cmd.extend(["--serving-launch-id", candidate.launch_id])
         # A passive generation inside the deploy's Job would die with it once
         # the cutover retires the active daemon: never start it contained.
@@ -526,7 +556,7 @@ def _cmd_deploy(
             ordinary_predecessor = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
             if ordinary_predecessor is None and isinstance(table.get("previous"), dict):
                 unconfirmed_previous = table["previous"]
-        routing_adapter: Any = routing
+        routing_adapter: Any = None
         if auto_adopt_request is not None:
             from .auto_adopt_gates import revalidate_auto_adopt_request
             from .install_paths import install_dir
@@ -569,6 +599,9 @@ def _cmd_deploy(
 
             routing_adapter = _LeasedRoutingProxy()
 
+        orch_routing_kwargs: dict[str, Any] = (
+            {"routing_mod": routing_adapter} if routing_adapter is not None else {}
+        )
         orch = CutoverOrchestrator(
             config_dir(),
             bind=cfg.bind,
@@ -577,7 +610,7 @@ def _cmd_deploy(
             health_check=health_check,
             make_client=make_client,
             pick_free_port=pick_free_port,
-            routing_mod=routing_adapter,
+            **orch_routing_kwargs,
             refuse_old=refuse_serving if serving is not None else refuse_ordinary,
             expected_old=predecessor if serving is not None else ordinary_predecessor,
             on_published=(
@@ -800,7 +833,18 @@ def add_deploy_cutover_flags(
             "--require-live-predecessor", action="store_true",
             help="Installer-only graceful cutover: require a verified live local predecessor; never cold-start or force retirement.",
         )
-        parser.add_argument("--recover", action="store_true", help="Only heal a prior aborted cutover: undrain a survivor left drained by a cutover that never completed, then exit. Does not start a new cutover.")
+        parser.add_argument(
+            "--recover", action="store_true",
+            help="Only heal a prior aborted cutover: undrain a survivor left drained by a cutover that never completed, then exit. Does not start a new cutover.",
+        )
+        parser.add_argument(
+            "--reconcile-writer", action="store_true",
+            help="Owner-led reconciliation of retained stateful cutover evidence (cutover.json): verify single active writer custody, retire any verified never-promoted passive candidate, and clear cutover.json without starting a new cutover.",
+        )
+        parser.add_argument(
+            "--dry-run", "-n", action="store_true",
+            help="Preview verified writer reconciliation plan without mutating daemons, receipts, or breadcrumbs (requires --reconcile-writer).",
+        )
         parser.add_argument(
             "--reconcile-serving", action="store_true",
             help="Installer reconcile: cut over only an adopted healthy older daemon; never cold-start, force retirement or repair stale cutovers.",
