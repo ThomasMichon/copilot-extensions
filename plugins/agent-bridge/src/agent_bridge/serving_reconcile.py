@@ -521,10 +521,13 @@ def verify_cutover_relay(endpoint: routing.Endpoint, *, health_timeout: float) -
         if not isinstance(health, dict):
             return None
         slot = health.get("slot")
-        if isinstance(slot, dict) and (
-            slot.get("active") != endpoint.to_dict() or slot.get("role") != "active"
+        if (
+            not isinstance(slot, dict)
+            or slot.get("active") != endpoint.to_dict()
+            or slot.get("role") != "active"
             or slot.get("pid") != endpoint.pid
             or routing.read_active_endpoint(config_dir(), verify_listener=False) != endpoint
+            or not isinstance(health.get("credential_relay_ready"), bool)
         ):
             return None
         return health

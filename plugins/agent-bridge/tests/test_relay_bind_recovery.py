@@ -186,9 +186,19 @@ async def test_only_transient_bind_errors_retry_and_ownership_fences_publication
     if failure in {"shutdown", "reselection"}:
         with pytest.raises(RelayOwnershipLost):
             await start_credential_relay(owner, prepared_builder=builder)
-    elif failure in {"stop", "lease"}:
-        with pytest.raises(OSError, match=f"{'lock' if failure == 'lease' else 'stop'} failure"):
-            await start_credential_relay(owner, prepared_builder=builder)
+    elif failure == "lease":
+        assert await start_credential_relay(owner, prepared_builder=builder) is None
+        assert owner.state.credential_relay_error == "lease_failed:port=0:errno=10048"
+        assert not owner.state.credential_relay_ready
+        assert owner.state._relay_needs_probe is False
+    elif failure == "stop":
+        assert await start_credential_relay(owner, prepared_builder=builder) is None
+        assert owner.state.credential_relay_error == f"cleanup_failed:port={PORT}:errno=10048"
+        assert not owner.state.credential_relay_ready
+        assert owner.state._relay_needs_probe is False
+        assert owner.state._relay_activation_blocked is True
+        # Subsequent activation attempts are permanently refused after unconfirmed cleanup.
+        assert await start_credential_relay(owner, prepared_builder=builder) is None
     else:
         assert await start_credential_relay(owner, prepared_builder=builder) is None
         code = errno.EACCES if failure == "bind" else 10048
@@ -512,7 +522,7 @@ def test_deploy_records_post_cutover_relay_outcome_without_rollback(
         assert result.steps[-1].startswith("credential relay degraded:")
 
 
-@pytest.mark.parametrize("initial", ["none", "slot_mismatch"])
+@pytest.mark.parametrize("initial", ["none", "slot_mismatch", "missing_slot", "missing_relay_ready"])
 @pytest.mark.parametrize("recovers", [False, True])
 def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: str, recovers: bool,
@@ -541,6 +551,17 @@ def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfir
         "credential_relay_ready": True,
         "slot": {"pid": (endpoint.pid or 0) + 999, "role": "active", "active": endpoint.to_dict()},
     }
+    missing_slot_health = {
+        k: v for k, v in {**live_health(endpoint), "credential_relay_ready": True}.items()
+        if k != "slot"
+    }
+    missing_relay_health = dict(live_health(endpoint))
+    bad_responses: dict[str, dict[str, Any] | None] = {
+        "none": None,
+        "slot_mismatch": mismatched_health,
+        "missing_slot": missing_slot_health,
+        "missing_relay_ready": missing_relay_health,
+    }
     calls = 0
 
     def read_health(_port: int, *, host: str, timeout: float) -> dict[str, Any] | None:
@@ -548,7 +569,7 @@ def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfir
         calls += 1
         assert host == endpoint.client_host and 0 < timeout <= 0.6
         if calls == 1 or not recovers:
-            return None if initial == "none" else mismatched_health
+            return bad_responses[initial]
         return {**live_health(endpoint), "credential_relay_ready": True}
 
     monkeypatch.setattr(cli, "_service_health_on_port", read_health)
@@ -568,4 +589,86 @@ def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfir
         assert payload["degraded"] is True
         assert payload["degraded_reason"] == "credential_relay_unavailable"
         assert "health_unverified" in result.steps[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["lease", "cleanup"])
+async def test_background_readiness_records_terminal_relay_failure_without_retrying_topology(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    import credential_relay
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "absent-projects.yaml"))
+    monkeypatch.setattr(relay_state, "_live_relay_port", None)
+    monkeypatch.setattr(agent_registry, "register_credential_sources", lambda _: None)
+    resolver_calls = 0
+
+    def counting_resolver(_cfg: ServiceConfig) -> AgentResolver:
+        nonlocal resolver_calls
+        resolver_calls += 1
+        return AgentResolver({}, {})
+
+    monkeypatch.setattr(app_module, "daemon_resolver", counting_resolver)
+    endpoint = publish(tmp_path)
+    bind_calls = 0
+
+    class FailingRelay:
+        port = PORT
+        running = False
+
+        async def start(self, *, reclaim: bool) -> None:
+            nonlocal bind_calls
+            bind_calls += 1
+            raise OSError(10048, "bind occupied")
+
+        async def stop(self) -> None:
+            if failure == "cleanup":
+                raise OSError(errno.EIO, "cleanup failed")
+
+    original_lock = routing.routing_lock
+
+    @contextmanager
+    def maybe_fail_lock(root: Path, *, deadline: float) -> Iterator[None]:
+        if failure == "lease":
+            raise OSError(errno.EACCES, "lock failed")
+        with original_lock(root, deadline=deadline):
+            yield
+
+    monkeypatch.setattr(routing, "routing_lock", maybe_fail_lock)
+    monkeypatch.setattr(credential_relay, "RelayBuilder", lambda: SimpleNamespace(
+        empty=False, http_sources=HttpSourceRegistry(), build=FailingRelay,
+    ))
+    cfg = ServiceConfig(db_path=str(tmp_path / "bg.db"), enable_credential_relay=True)
+    app = app_module.create_app(config=cfg, token="fixture")
+    app.state.background_readiness = True
+    app.state.publish_on_ready = True
+    app.state.bound_port = endpoint.port
+    monkeypatch.setattr(source_start, "_publish_selected_route", lambda *_a, **_kw: (endpoint, None))
+    monkeypatch.setattr(source_start, "_check_ordinary_selection", lambda *_a, **_kw: None)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        headers={"Authorization": "Bearer " + "fixture"},
+    ) as client:
+        async def wait_ready() -> None:
+            while not app.state.ready:
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(wait_ready(), 5)
+        await asyncio.sleep(0.1)
+        assert resolver_calls == 1
+        health = (await client.get("/health")).json()
+        assert health["ready"] is True
+        assert health["credential_relay_ready"] is False
+        assert health["credential_relay_expected"] is True
+        expected_prefix = "lease_failed:" if failure == "lease" else "cleanup_failed:"
+        assert health["credential_relay_error"].startswith(expected_prefix)
+        assert app.state._relay_recovery_task is None
+        if failure == "cleanup":
+            assert app.state._relay_activation_blocked is True
+            assert bind_calls == 1
+            adopt = (await client.post("/api/v1/relay/adopt")).json()
+            assert adopt["adopted"] is False and adopt["degraded"] is True
+            assert bind_calls == 1
+
 

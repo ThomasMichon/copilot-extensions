@@ -51,18 +51,32 @@ async def start_credential_relay(
     """Register credential sources and idempotently start the shared listener."""
     from .app import _run_in_daemon_thread
     from .relay_activation import RelayOwnershipLost, observe_owner
-    from .relay_recovery import activate_relay, recovery_owner, relay_configured, relay_not_required
+    from .relay_recovery import (
+        activate_relay,
+        record_lease_failure,
+        recovery_owner,
+        relay_configured,
+        relay_not_required,
+    )
 
     run_in_daemon_thread: Callable[..., Awaitable[object]] = _run_in_daemon_thread
 
     if start_listener and not relay_configured(app):
         relay_not_required(app)
         return None
+    if start_listener and getattr(app.state, "_relay_activation_blocked", False):
+        return None
     if start_listener and getattr(app.state, "shutting_down", False):
         raise RelayOwnershipLost("relay frontend is shutting down")
-    ownership = (recovery_owner(app) or observe_owner(app)) if start_listener else None
-    if ownership is not None:
-        ownership.verify(app)
+    try:
+        ownership = (recovery_owner(app) or observe_owner(app)) if start_listener else None
+        if ownership is not None:
+            ownership.verify(app)
+    except RelayOwnershipLost:
+        raise
+    except (OSError, TimeoutError) as exc:
+        record_lease_failure(app, exc)
+        return None
     existing = getattr(app.state, "credential_relay", None)
     if start_listener and existing is not None and getattr(existing, "running", False):
         return existing

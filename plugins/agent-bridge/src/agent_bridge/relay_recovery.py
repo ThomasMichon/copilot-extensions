@@ -134,50 +134,78 @@ async def _stop_failed_listener(relay: CredentialRelayServer) -> None:
         raise cancellation
 
 
+async def _safe_stop_failed_listener(app: FastAPI, relay: CredentialRelayServer) -> bool:
+    try:
+        await _stop_failed_listener(relay)
+        return True
+    except Exception as exc:
+        app.state._relay_activation_blocked = True
+        _record_failure(app, "cleanup_failed", relay.port, exc, retry=False)
+        return False
+
+
+def record_lease_failure(app: FastAPI, exc: Exception) -> None:
+    app.state.credential_relay_expected = True
+    _record_failure(app, "lease_failed", 0, exc, retry=False)
+
+
 async def activate_relay(
     app: FastAPI, builder: RelayBuilder, ownership: RelayOwner | None, *,
     bind_retry_timeout: float, bind_retry_initial_delay: float,
 ) -> CredentialRelayServer | None:
     from .relay_state import set_live_relay_port
 
+    if getattr(app.state, "_relay_activation_blocked", False):
+        return None
     deadline = time.monotonic() + max(0.0, bind_retry_timeout)
     delay = min(0.5, max(0.0, bind_retry_initial_delay))
     while True:
-        with ownership.activation(app) if ownership is not None else contextlib.nullcontext():
-            _verify(app, None)
-            relay = builder.build()
-            try:
-                await relay.start(reclaim=False)
-            except OSError as exc:
-                await _stop_failed_listener(relay)
-                bind_error = exc
-            except BaseException:
-                await _stop_failed_listener(relay)
-                raise
-            else:
+        try:
+            with ownership.activation(app) if ownership is not None else contextlib.nullcontext():
+                _verify(app, None)
+                relay = builder.build()
                 try:
-                    _verify(app, ownership)
+                    await relay.start(reclaim=False)
+                except OSError as exc:
+                    if not await _safe_stop_failed_listener(app, relay):
+                        return None
+                    bind_error = exc
                 except BaseException:
                     await _stop_failed_listener(relay)
                     raise
-                try:
-                    set_live_relay_port(relay.port, strict=True)
-                except BaseException as exc:
-                    await _stop_failed_listener(relay)
-                    if not isinstance(exc, Exception):
-                        raise
-                    _record_failure(app, "publish_failed", relay.port, exc, retry=False)
-                    return None
-                recovered = bool(getattr(app.state, "credential_relay_error", None))
-                app.state.credential_relay = relay
-                app.state.credential_relay_ready = True
-                app.state.credential_relay_error = None
-                app.state._relay_needs_probe = False
-                if recovered:
-                    log.info("Credential relay recovered on port %d", relay.port)
                 else:
-                    log.info("Credential relay started on port %d", relay.port)
-                return relay
+                    try:
+                        _verify(app, ownership)
+                    except BaseException:
+                        if not await _safe_stop_failed_listener(app, relay):
+                            return None
+                        raise
+                    try:
+                        set_live_relay_port(relay.port, strict=True)
+                    except BaseException as exc:
+                        if not await _safe_stop_failed_listener(app, relay):
+                            if not isinstance(exc, Exception):
+                                raise
+                            return None
+                        if not isinstance(exc, Exception):
+                            raise
+                        _record_failure(app, "publish_failed", relay.port, exc, retry=False)
+                        return None
+                    recovered = bool(getattr(app.state, "credential_relay_error", None))
+                    app.state.credential_relay = relay
+                    app.state.credential_relay_ready = True
+                    app.state.credential_relay_error = None
+                    app.state._relay_needs_probe = False
+                    if recovered:
+                        log.info("Credential relay recovered on port %d", relay.port)
+                    else:
+                        log.info("Credential relay started on port %d", relay.port)
+                    return relay
+        except RelayOwnershipLost:
+            raise
+        except (OSError, TimeoutError) as exc:
+            record_lease_failure(app, exc)
+            return None
         retry = is_address_in_use(bind_error)
         remaining = deadline - time.monotonic()
         if retry and remaining > 0 and not getattr(app.state, "shutting_down", False):
