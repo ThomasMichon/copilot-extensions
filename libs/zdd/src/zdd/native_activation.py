@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import socket
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -52,6 +53,17 @@ class NativeActivation:
             or not process_exit.observe_original_exit(prepared.candidate.pid, prepared.candidate.start_time)
         ):
             raise NativePreparationError("native activation needs the exact settled preparation")
+
+    def available_port(self) -> int:
+        port = self.prepared.port
+        if type(port) is not int or not 0 < port < 65536 or port == self.prepared.predecessor.port:
+            raise NativePreparationError("native activation has no distinct prepared port")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", port))
+        except OSError:
+            raise NativePreparationError("native activation prepared port is unavailable") from None
+        return port
 
     def bind(self, predecessor: Endpoint, successor: Endpoint) -> NativeUnit:
         """A finite, released standby must not itself become the serving invocation."""

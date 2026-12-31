@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import inspect
 import os
+import socket
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -232,16 +233,17 @@ def two_phase(
 
 
 @pytest.mark.parametrize("condition", [
-    "ready", "stage-open", "old-invocation", "old-process-not-exited", "wrong-port",
+    "ready", "stage-open", "old-invocation", "old-process-not-exited", "same-port", "occupied-port",
+    "pre-successor-writer", "pre-dual-writer", "pre-unavailable",
     "refused-transfer", "dual-writer", "lost-continuity", "changed-before-retire",
 ])
 def test_native_activation_binds_fresh_invocation_and_fences_writers(
-    case: Case, monkeypatch: pytest.MonkeyPatch, condition: str,
+    case: Case, monkeypatch: pytest.MonkeyPatch, condition: str, reserved_port: socket.socket,
 ) -> None:
     if sys.platform != "linux":
         pytest.skip("native unit evidence is Linux-only")
     root, old, events, handle, _, _, _ = case
-    request, orch = two_phase(case)
+    request, _ = two_phase(case)
     inherited = present(request.capture_runtime(old))
     activate = present(inherited.activate_successor)
     name = "agent-dispatch.service"
@@ -249,14 +251,19 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
     candidate = PeerIdentity(202, "2020", "1000")
     staged = PeerIdentity(303, "3030", "1000")
     selected = SelectedService(root, root, name, "2.0.0")
-    preparation = Preparation(
-        "finite", old, 61003 if condition == "wrong-port" else 61002, staged, name, "1" * 32, 800,
-    )
+    port = old.port if condition == "same-port" else int(reserved_port.getsockname()[1])
+    if condition != "occupied-port":
+        reserved_port.close()
+    preparation = Preparation("finite", old, port, staged, name, "1" * 32, 800)
     manager = NativeUnit(
         name, "active", "running", candidate.pid, "/" + name,
         "1" * 32 if condition == "old-invocation" else "2" * 32, root / name, root,
     )
     writers: tuple[PeerIdentity, ...] = (predecessor,)
+    if condition == "pre-successor-writer":
+        writers = (candidate,)
+    if condition == "pre-dual-writer":
+        writers = (predecessor, candidate)
     continuity = True
     if condition == "stage-open":
         selected.stage.mkdir(mode=0o700)
@@ -269,6 +276,8 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
 
     def observe(incumbent: Endpoint, successor: Endpoint, timeout: float) -> NativeContinuity:
         assert incumbent == old and successor.pid == candidate.pid and 0 < timeout <= 3
+        if condition == "pre-unavailable":
+            raise RuntimeError("owner observation unavailable")
         return NativeContinuity(incumbent, successor, writers, continuity)
 
     def transfer(endpoint: Endpoint) -> None:
@@ -291,7 +300,15 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
         inherited, activate_successor=transfer, drain_predecessor=drain,
         native_activation=NativeActivation(selected, preparation, lambda *_: manager, observe),
     )
-    result = orch.run(conditional=replace(request, capture_runtime=lambda _: snapshot))
+    class NoEphemeralSocket(socket.socket):
+        def bind(self, address: object) -> None:
+            assert isinstance(address, tuple) and address == ("127.0.0.1", port)
+            super().bind(address)
+
+    monkeypatch.setattr(socket, "socket", NoEphemeralSocket)
+    result = conditional.run_conditional_cutover(
+        root, version="2.0.0", request=replace(request, capture_runtime=lambda _: snapshot),
+    )
     active = present(routing.read_active_endpoint(root, verify_listener=False))
     if condition == "ready":
         assert result.ok and result.retirement_confirmed and active.pid == candidate.pid
@@ -303,10 +320,20 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
             assert breadcrumb.read_breadcrumb(root) is not None
         else:
             assert active.pid == predecessor.pid and "activate" not in events
-        if condition in ("stage-open", "old-process-not-exited", "wrong-port"):
+        if condition in ("stage-open", "old-process-not-exited", "same-port", "occupied-port"):
             assert "spawn" not in events
+        if condition in ("pre-successor-writer", "pre-dual-writer", "pre-unavailable"):
+            assert not handle.exited and "terminate" not in events and not result.rolled_back
+            assert breadcrumb.read_breadcrumb(root) is not None
         if condition == "refused-transfer":
             assert events[-2:] == ["transfer-refused", "undrain"]
+
+@pytest.fixture
+def reserved_port() -> Iterator[socket.socket]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        yield holder
+
 
 
 def test_two_phase_preparation_is_not_readiness_before_publication(case: Case) -> None:

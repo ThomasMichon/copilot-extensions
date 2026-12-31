@@ -227,6 +227,12 @@ class PreparedCutover:
             and diagnostics.process_start_time(endpoint.pid) == endpoint.process_start_time
         )
 
+    def candidate_port(self) -> int:
+        native = self.snapshot.native_activation
+        if native is None:
+            return self.orch.pick_free_port()
+        return _captured_call("native prepared port selection", native.available_port)
+
     def spawn(self, port: int) -> _Handle:
         native = self.snapshot.native_activation
         if native is not None:
@@ -468,6 +474,9 @@ class PreparedCutover:
         try:
             if self.new is None or self.new.pid is None:
                 raise CutoverError("candidate process identity unavailable; refusing disposal")
+            # Absence from the routing table does not prove a native process
+            # never acquired the writer or took custody of application work.
+            self._verify_native_writer(self.old)
             with routing.routing_lock(self.orch.config_dir, deadline=self.routing_deadline()):
                 table = routing.read_table(self.orch.config_dir, strict=True) or {}
                 active_raw = table.get("active")
