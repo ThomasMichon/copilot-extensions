@@ -51,7 +51,7 @@ _T = TypeVar("_T")
 
 
 class StopDispatch(Protocol):
-    def __call__(self, deadline: float | None = None, /) -> Awaitable[None]: ...
+    def __call__(self, deadline: float | None = None, /) -> Awaitable[Callable[[], None] | None]: ...
 
 
 def parse_pong(
@@ -305,9 +305,12 @@ async def terminate(
         deadline = loop.time() + min(timeout, host_auth.PREAUTH_DEADLINE_S)
 
         async def dispatch_exact() -> None:
-            await exact_dispatch(deadline)
+            begin = await exact_dispatch(deadline)
             if loop.time() >= deadline:
                 raise host_auth.HandshakeError("terminate preauthentication deadline elapsed")
+            if begin is None:
+                raise host_auth.HandshakeError("terminate dispatch was not admitted")
+            begin()
 
         dispatch = dispatch_exact
 

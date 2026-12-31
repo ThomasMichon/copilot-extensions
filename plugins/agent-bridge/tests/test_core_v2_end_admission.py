@@ -8,6 +8,7 @@ import shlex
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -21,7 +22,7 @@ from test_core_v2_routes import _FakeTransport, _running_incumbent
 from agent_bridge.core_v2.actor import SessionState
 from agent_bridge.core_v2.end_retirement import persist_fence
 from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
-from agent_bridge.session_host import far_side_client
+from agent_bridge.session_host import far_side_client, far_side_v2
 
 reopen_facade = _reopen_facade
 
@@ -158,8 +159,9 @@ async def test_cached_absence_error_allows_same_end_key_to_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", ["witness", "before_prove"])
 async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_attempt(
-    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall_at: str,
 ) -> None:
     from agent_remote_driver.session_host import host_auth
     from agent_remote_driver.session_host.host import SessionHost
@@ -172,7 +174,11 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
     server = SessionHost(_as_child(child), v2_auth=_auth())
     port = await server.serve(port=0)
     deadline: float | None = None
-    delay_witness = True
+    stalled = True
+
+    async def cross_cutoff() -> None:
+        assert deadline is not None
+        await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()) + .02)
 
     class AuthenticatedStop(_FakeTransport):
         async def stop_exact_host(
@@ -180,14 +186,20 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
         ) -> bool:
             assert db.exact_end_worktree_held(reg.session_id)
 
-            async def dispatch(when: float | None = None) -> None:
+            async def dispatch(when: float | None = None) -> Callable[[], None] | None:
                 nonlocal deadline
                 deadline = when
-                await before_dispatch(when)
+                begin = await before_dispatch(when)
+                if stalled and stall_at == "before_prove":
+                    await cross_cutoff()
+                return begin
 
-            result = await far_side_client.terminate(
-                _LOOPBACK, port, _auth(), _expected(port), exact_dispatch=dispatch,
-            )
+            try:
+                result = await far_side_client.terminate(
+                    _LOOPBACK, port, _auth(), _expected(port), exact_dispatch=dispatch,
+                )
+            except far_side_v2.FarSideError:
+                return False
             assert result == ("complete", 0)
             return await self.stop_host(reg)
 
@@ -199,9 +211,8 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
 
     async def write_late(fn: Any, *args: Any, **kwargs: Any) -> Any:
         result = await run_store(fn, *args, **kwargs)
-        if delay_witness and fn == mark and kwargs["registration"] is not None:
-            assert deadline is not None
-            await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()) + .02)
+        if stalled and stall_at == "witness" and fn == mark and kwargs["registration"] is not None:
+            await cross_cutoff()
         return result
 
     try:
@@ -210,13 +221,20 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
         actor = facade.engine.get_actor(sid)
         assert actor is not None and actor.driver is not None
-        admit = Mock(wraps=facade._admit_stop_turn)
+        admit_stop_turn = facade._admit_stop_turn
+
+        def finish_queue(*args: Any, **kwargs: Any) -> None:
+            assert transport.stop_calls == 1
+            admit_stop_turn(*args, **kwargs)
+
+        admit = Mock(side_effect=finish_queue)
         monkeypatch.setattr(facade, "_admit_stop_turn", admit)
         monkeypatch.setattr(coordinator, "_run_store", write_late)
         monkeypatch.setattr(host_auth, "PREAUTH_DEADLINE_S", .35)
         async with _running_incumbent() as incumbent:
             cast(Any, actor.driver).acp_client = incumbent
-            with pytest.raises(TransportUnavailableError, match="handshake-expired"):
+            message = "handshake-expired" if stall_at == "witness" else "stop was not confirmed"
+            with pytest.raises(TransportUnavailableError, match=message):
                 await facade.end_session(sid, dedup_key="same-key")
             admit.assert_not_called()
             receipt = coordinator._store.get(scope=f"session:{sid}", dedup_key="same-key")
@@ -225,7 +243,7 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
             assert not db.exact_end_worktree_held(sid)
             assert not child.killed and transport.stop_calls == 0
             assert sid in transport.registrations
-            delay_witness = False
+            stalled = False
             monkeypatch.setattr(host_auth, "PREAUTH_DEADLINE_S", 5)
             assert (await facade.end_session(sid, dedup_key="same-key")).status.value == "ended"
             admit.assert_called_once()
@@ -234,6 +252,45 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
         await facade.shutdown_core_v2()
         db.close()
         await server.close()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_stop_retries_failed_queue_cleanup_without_redispatch(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Census(_FakeTransport):
+        async def confirm_end_absence(self, sid: str, original: HostRegistration) -> bool:
+            return original.session_id == sid and sid not in self.registrations
+
+    transport = Census()
+    facade, db = reopen_facade(transport)
+    sid, key = "queue-cleanup", "retry-cleanup"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        admit = facade._admit_stop_turn
+        fail_once = True
+
+        def finish_queue(*args: Any, **kwargs: Any) -> None:
+            nonlocal fail_once
+            assert transport.stop_calls == 1
+            if fail_once:
+                fail_once = False
+                raise OSError("fixture: queue unavailable")
+            admit(*args, **kwargs)
+
+        monkeypatch.setattr(facade, "_admit_stop_turn", finish_queue)
+        with pytest.raises(TransportUnavailableError, match="teardown-unconfirmed"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        receipt = facade.engine._store.get(scope=f"session:{sid}", dedup_key=key)
+        assert receipt is not None and receipt.status.value == "pending" and receipt.result
+        assert db.exact_end_worktree_held(sid)
+        ended = await facade.end_session(sid, force=True, dedup_key=key)
+        assert ended.status.value == "ended" and transport.stop_calls == 1
+        assert not db.exact_end_worktree_held(sid)
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
 
 
 @pytest.mark.asyncio

@@ -907,9 +907,9 @@ async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dis
 
         class LateActivity(_FakeTransport):
             async def stop_exact_host(
-                self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]],
+                self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch,
             ) -> bool:
-                async def on_authenticated() -> None:
+                async def on_authenticated(deadline: float | None = None) -> Callable[[], None] | None:
                     nonlocal arriving
                     if arriving:
                         arriving = False
@@ -918,10 +918,10 @@ async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dis
                             raw_input={"command": "fixture", "mode": "async"},
                             output_text="Command started in background with shellId: late",
                         )
-                    await before_dispatch()
+                    return await before_dispatch(deadline)
 
                 if await far_side_client.terminate(
-                    _LOOPBACK, port, _auth(), _expected(port), before_dispatch=on_authenticated,
+                    _LOOPBACK, port, _auth(), _expected(port), exact_dispatch=on_authenticated,
                 ) != ("complete", 0):
                     return False
                 return await self.stop_host(reg)

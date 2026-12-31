@@ -262,16 +262,26 @@ class _SessionActorLifecycleMixin:
                             check_incumbent()
                         verify_admission()
 
-                    async def admit_teardown(*, sends_stop: bool, preauth_deadline: float | None = None) -> None:
-                        nonlocal dispatched, witness_started
+                    def begin_dispatch() -> None:
+                        nonlocal dispatched
+                        dispatched = True
+                        actor._active_stops += 1
+                        actor._preserve_end_ownership = True
+                        actor._stop_generation += 1
+                        actor._state = SessionState.STOPPED
+
+                    async def prepare_dispatch(
+                        preauth_deadline: float | None = None,
+                    ) -> Callable[[], None] | None:
+                        nonlocal witness_started
 
                         def check_dispatch() -> None:
-                            check_target(sends_stop=sends_stop)
+                            check_target(sends_stop=True)
                             if preauth_deadline is not None and asyncio.get_running_loop().time() >= preauth_deadline:
                                 raise _EndStopUnconfirmed("session-end-handshake-expired")
 
                         check_dispatch()
-                        if sends_stop and dedup_key is not None and reg is not None:
+                        if dedup_key is not None and reg is not None:
                             witness_started = True
                             recorded, interrupted = await run_held(
                                 lambda: write_witness(asdict(reg)), "exact-stop-witness",
@@ -280,23 +290,26 @@ class _SessionActorLifecycleMixin:
                                 raise asyncio.CancelledError
                             if recorded is not True:
                                 raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
-                        check_dispatch()
-                        if on_stop is not None and attempted is None:
-                            try:
-                                on_stop()
-                            except Exception as exc:
-                                raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
-                        dispatched = True
-                        actor._active_stops += 1
-                        actor._preserve_end_ownership = True
-                        actor._stop_generation += 1
-                        actor._state = SessionState.STOPPED
-                        actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
+
+                        def before_prove() -> None:
+                            check_dispatch()
+                            begin_dispatch()
+
+                        if preauth_deadline is not None:
+                            return before_prove
+                        before_prove()
+                        return None
 
                     try:
-                        async def finish_without_dispatch() -> None:
+                        async def finish_local_teardown() -> None:
                             if not dispatched:
-                                await admit_teardown(sends_stop=False)
+                                check_target(sends_stop=False)
+                                begin_dispatch()
+                            if on_stop is not None:
+                                try:
+                                    on_stop()
+                                except Exception as exc:
+                                    raise _EndStopUnconfirmed("session-end-teardown-unconfirmed") from exc
 
                         check_target(sends_stop=reg is not None)
                         if retain_assignment is not None:
@@ -309,8 +322,8 @@ class _SessionActorLifecycleMixin:
                         check_target(sends_stop=reg is not None)
                         snap = await actor._stop_locked(
                             end_registration=(reg,),
-                            before_dispatch=lambda deadline=None: admit_teardown(sends_stop=True, preauth_deadline=deadline),
-                            before_local_teardown=finish_without_dispatch,
+                            before_dispatch=prepare_dispatch,
+                            before_local_teardown=finish_local_teardown,
                         )
                     except BaseException as exc:
                         if not dispatched:

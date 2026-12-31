@@ -164,21 +164,22 @@ async def test_uncleared_stop_witness_keeps_rollback_and_resume_fenced(
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
         store = facade.engine._store
         persist = store.set_end_stop_attempted
+        draining = False
 
         def persist_or_refuse_withdrawal(
             *, scope: str, dedup_key: str, registration: dict[str, object] | None,
         ) -> None:
+            nonlocal draining
             if registration is None:
                 raise OSError("fixture: witness write failed")
             persist(scope=scope, dedup_key=dedup_key, registration=registration)
-
-        def refuse_preparation(*args: object, **kwargs: object) -> None:
-            raise RuntimeError("fixture: stop preparation refused")
+            draining = True
 
         monkeypatch.setattr(store, "set_end_stop_attempted", persist_or_refuse_withdrawal)
-        monkeypatch.setattr(facade, "_admit_stop_turn", refuse_preparation)
+        monkeypatch.setattr(facade, "_is_draining", lambda: draining)
         with pytest.raises(TransportUnavailableError, match="witness-unconfirmed"):
             await facade.end_session(sid, force=True, dedup_key="refused")
+        draining = False
         receipt = store.get(scope=f"session:{sid}", dedup_key="refused")
         assert receipt is not None and receipt.status.value == "pending"
         assert receipt.result is not None

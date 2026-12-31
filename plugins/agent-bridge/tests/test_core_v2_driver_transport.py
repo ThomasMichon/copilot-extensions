@@ -701,7 +701,7 @@ async def test_exact_local_stop_never_signals_after_an_unconfirmed_authenticated
     venue.register_secret(reg.session_id, reg.launch_id, _SECRET_HEX)
     dispatched = 0
 
-    async def before_dispatch() -> None:
+    async def before_dispatch(_deadline: float | None = None) -> None:
         nonlocal dispatched
         dispatched += 1
 
@@ -729,7 +729,7 @@ async def test_exact_stop_cannot_use_pid_absence_while_registrar_still_lists_hos
     async def retained_registration(_sid: str) -> list[HostRegistration]:
         return [reg]
 
-    async def no_dispatch() -> None:
+    async def no_dispatch(_deadline: float | None = None) -> None:
         pytest.fail("the fixture must not dispatch")
 
     venue: DriverRemoteVenueTransport | LocalDriverVenueTransport

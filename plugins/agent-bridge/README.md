@@ -747,9 +747,9 @@ discovery before treating an empty listing as Host absence; a peer without
 that read-only capability cannot qualify the end. An idle end does not
 reattach a live Host to create an ACP observer. Before stop
 admission a retry can continue only against the original launch and lineage.
-The assignment is held before the terminate handshake. When the witness write
-exhausts the handshake budget before queue admission, the unsent attempt
-remains retryable and queued work is left alone. After an unconfirmed dispatch,
+The assignment is held before the terminate handshake. A cutoff before proof
+leaves the unsent attempt retryable and queued work untouched. A confirmed stop
+or verified absence permits local queue cleanup. After an unconfirmed dispatch,
 a retry checks absence and settles cleanup without sending another stop. A
 retained current Host claim or hint cannot prove absence from PID
 death alone. A retry cannot inherit a replacement. Regular and native exact
