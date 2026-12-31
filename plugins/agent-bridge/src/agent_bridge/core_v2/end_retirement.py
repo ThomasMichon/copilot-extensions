@@ -24,6 +24,10 @@ class EndFence:
     receipt: tuple[str, str] | None
 
 
+class UnqualifiedEndFence(ValueError):
+    """Unreadable retirement evidence must remain fenced, never inferred absent."""
+
+
 def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
 
@@ -31,29 +35,37 @@ def end_stop_scope(session_id: str, *, internal: bool) -> str:
 def _decode(raw: str) -> tuple[dict[str, Any], EndFence | None]:
     try:
         value = json.loads(raw)
-    except ValueError:
-        value = {}
-    meta = value if isinstance(value, dict) else {}
-    fence = meta.pop(_FENCE, None)
-    if fence is None:
+    except ValueError as exc:
+        raise UnqualifiedEndFence("Invalid exact-end retirement metadata") from exc
+    if not isinstance(value, dict):
+        raise UnqualifiedEndFence("Invalid exact-end retirement metadata")
+    meta = value
+    if _FENCE not in meta and meta.get("target") != _UNSUPPORTED_TARGET:
         return meta, None
+    fence = meta.pop(_FENCE, None)
+    if not isinstance(fence, dict) or set(fence) != {"phase", "revision", "receipt", "target"}:
+        raise UnqualifiedEndFence("Invalid exact-end retirement fence")
     phase, revision, receipt = fence["phase"], fence["revision"], fence.get("receipt")
     if (
         phase not in ("stopping", "deleting") or meta.get("target") != _UNSUPPORTED_TARGET
         or type(revision) is not int or revision <= 0
+        or (fence["target"] is not None and not isinstance(fence["target"], dict))
         or (receipt is not None and (
             type(receipt) is not list or len(receipt) != 2
             or not all(type(part) is str and part for part in receipt)
         ))
     ):
-        raise ValueError("Invalid exact-end retirement fence")
+        raise UnqualifiedEndFence("Invalid exact-end retirement fence")
     meta["target"] = fence["target"]
     owner = (receipt[0], receipt[1]) if receipt is not None else None
     return meta, EndFence(phase, revision, owner)
 
 
 def decode_metadata(raw: str) -> tuple[dict[str, Any], str | None]:
-    meta, fence = _decode(raw)
+    try:
+        meta, fence = _decode(raw)
+    except UnqualifiedEndFence:
+        return {"target": _UNSUPPORTED_TARGET.copy()}, "unqualified"
     return meta, fence.phase if fence is not None else None
 
 

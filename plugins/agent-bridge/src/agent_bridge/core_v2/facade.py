@@ -176,7 +176,7 @@ class CoreV2SessionFacade(
             return
         if get_sess(session_id) is not None:
             return
-        if record is None or record.exact_end_phase == "deleting":
+        if record is None or record.exact_end_phase in ("deleting", "unqualified"):
             return
         from .session_view import STATE_TO_STATUS, deserialize_spawn_target
 
@@ -364,6 +364,9 @@ class CoreV2SessionFacade(
         self._schedule_managed_message_drain(session_id)
 
     async def _ensure_actor_for_record(self, record: CoreV2SessionRecord) -> SessionActor:
+        if record.exact_end_phase == "unqualified":
+            from .transports import TransportUnavailableError
+            raise TransportUnavailableError("session-end-retirement-unqualified")
         async with self._register_lock:
             existing = self._engine.get_actor(record.session_id)
             if existing is not None:

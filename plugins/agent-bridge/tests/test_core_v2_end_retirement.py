@@ -800,6 +800,57 @@ async def test_startup_skips_the_failed_retirement_record_but_reattaches_an_unre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["invalid-json", "missing-revision"])
+async def test_unqualified_fence_keeps_custody_without_blocking_healthy_startup(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, damage: str,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    held, healthy = "unreadable-retirement", "healthy-startup"
+    try:
+        for sid in (held, healthy):
+            cwd = tmp_path / sid
+            cwd.mkdir()
+            await before.start_session(session_id=sid, cwd=str(cwd))
+        assert db.reserve_worktree_ownership("retained", held, now=time.time())
+        before._retain_end_worktree(held, receipt=(f"session:{held}", "original"))
+        raw = before._registry._conn.execute(
+            "SELECT metadata_json FROM v2_sessions WHERE session_id=?", (held,),
+        ).fetchone()[0]
+        damaged = raw[:-1]
+        if damage == "missing-revision":
+            payload = json.loads(raw)
+            del payload["exact_end_transport_fence"]["revision"]
+            damaged = json.dumps(payload)
+        before._registry._conn.execute(
+            "UPDATE v2_sessions SET metadata_json=? WHERE session_id=?", (damaged, held),
+        )
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    after, db = reopen_facade(transport)
+    try:
+        after.mark_startup_reattach_pending()
+        assert await after.reattach_session_hosts() == 1
+        assert after._require_record(held).exact_end_phase == "unqualified"
+        assert after.engine.get_actor(held) is None and after.engine.get_actor(healthy) is not None
+        assert db.exact_end_worktree_held(held) and after.exact_end_cutover_blocked()
+        with pytest.raises(PlacementAdmissionError, match="Finish the exact end"):
+            await after.resume_session(held)
+        with pytest.raises(ValueError, match="unqualified retirement metadata"):
+            after._registry.merge_metadata(held, {"name": "do not replace damaged evidence"})
+        retained = after._registry._conn.execute(
+            "SELECT metadata_json FROM v2_sessions WHERE session_id=?", (held,),
+        ).fetchone()[0]
+        assert retained == damaged and transport.launch_calls == 2 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_startup_does_not_begin_a_reattach_after_its_hold_lookup_exhausts_budget(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -918,11 +918,10 @@ class SessionRegistryStore:
                 if row is None:
                     self._conn.execute("COMMIT")
                     return
-                try:
-                    raw = json.loads(str(row["metadata_json"] or "{}"))
-                    meta = raw if isinstance(raw, dict) else {}
-                except ValueError:
-                    meta = {}
+                raw = str(row["metadata_json"] or "{}")
+                if decode_metadata(raw)[1] == "unqualified":
+                    raise ValueError("Cannot change unqualified retirement metadata")
+                meta = json.loads(raw)
                 meta.update(patch)
                 self._conn.execute(
                     "UPDATE v2_sessions SET metadata_json = ?, updated_at = ? WHERE session_id = ?",

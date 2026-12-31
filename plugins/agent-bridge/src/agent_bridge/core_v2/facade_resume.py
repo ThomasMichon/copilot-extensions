@@ -151,6 +151,7 @@ class _FacadeResumeMixin:
         actor = facade._engine.get_actor(sid)
         return not (
             (not after_stop and rec.state is not SessionState.IDLE)
+            or rec.exact_end_phase == "unqualified"
             or not rec.venue_id.startswith("local")
             or (rec.turn_count <= 0 or not rec.acp_session_id) != zero_turn
             or (not after_stop and now - updated < ttl)
@@ -555,6 +556,9 @@ class _FacadeResumeMixin:
             return True
 
     async def _prepare_startup_end_record(self, record: CoreV2SessionRecord) -> CoreV2SessionRecord | None:
+        if record.exact_end_phase == "unqualified":
+            log.warning("Unqualified exact end retirement for %s", record.session_id)
+            return None
         try:
             return await self._reconcile_startup_end_record(record)
         except Exception:
@@ -562,7 +566,7 @@ class _FacadeResumeMixin:
             return None
 
     async def _reconcile_startup_end_record(self, record: CoreV2SessionRecord) -> CoreV2SessionRecord | None:
-        from .end_retirement import persist_fence, read_fence
+        from .end_retirement import end_stop_scope, persist_fence, read_fence
         from .operations import OperationStatus
 
         if await self._recover_deleted_end_retirement(record):
@@ -578,6 +582,8 @@ class _FacadeResumeMixin:
             fence = read_fence(facade._registry, sid)
             if fence is not None and fence.phase == "stopping" and fence.receipt is not None and db is not None:
                 scope, key = fence.receipt
+                if scope not in {end_stop_scope(sid, internal=False), end_stop_scope(sid, internal=True)}:
+                    return facade._registry.get(sid)
                 op = coordinator._store.get(scope=scope, dedup_key=key)
                 if op is not None and op.kind == "end-stop" and op.status is OperationStatus.PENDING and op.result is None:
                     db.withdraw_exact_end_worktree_hold(sid, fence.revision)
