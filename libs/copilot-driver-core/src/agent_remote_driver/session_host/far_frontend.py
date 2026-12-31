@@ -21,6 +21,7 @@ from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusa
 from zdd.private_unix import UnixChannel, UnixListener
 
 from . import host_registration as reg
+from .osutil import child_preexec
 
 if sys.platform == "win32":  # pragma: no cover - native far-side placement is Linux-only
     raise ImportError("far frontend placement requires a Linux registrar")
@@ -190,6 +191,7 @@ async def place_frontend(
                     *selection.argv, str(endpoint), request.session_id, request.launch_id,
                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL, env={"PATH": os.defpath},
+                    preexec_fn=child_preexec(required_parent=held.host_pid),
                 ),
                 timeout=deadline.remaining(),
             )

@@ -32,7 +32,7 @@ from agent_remote_driver.session_host import launch_v2, launch_v2_host
 from agent_remote_driver.session_host.far_frontend import FrontendPlacement, place_frontend
 from test_session_host_launch_v2 import (
     _LAUNCH, _OTHER, _SID, _env, _inspect_and_terminate, _kill_host, _launch_args, _secret,
-    _session, _session_members, _wait_gone, _workspace,
+    _session, _session_members, _stat_fields, _wait_gone, _workspace,
 )
 
 _FRONTEND = """
@@ -134,7 +134,7 @@ def _owned_ready(response: object, launch: str) -> dict[str, Any] | None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [
     "exact", "foreign-launch", "foreign-peer", "claim-continuity", "before-shutdown", "during-shutdown",
-    "long-home", "stale-socket",
+    "long-home", "stale-socket", "registrar-death",
 ])
 async def test_new_native_frontend_is_owned_before_v2_host_publication(
     mode: str, monkeypatch: pytest.MonkeyPatch,
@@ -177,6 +177,21 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
                 return
             assert done.returncode == 0
             assert launched is not None
+            if mode == "registrar-death":
+                pid = launched["host_pid"]
+                descriptor = os.pidfd_open(pid)
+                try:
+                    fields = _stat_fields(pid)
+                    assert fields and fields[19] == str(launched["host_start_ticks"]) and fields[3] == str(pid)
+                    children = set(_session_members(pid)) - {pid}
+                    assert len(children) == 2
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                    assert _wait_gone(pid, 2)
+                    assert all(_wait_gone(child_pid, 2) for child_pid in children)
+                    assert (session / f"{_LAUNCH}.claim").exists()
+                finally:
+                    os.close(descriptor)
+                return
             proxy: list[int] = []
 
             def check_frontend(ready: dict[str, Any], _: str, snapshot: dict[str, Any]) -> None:

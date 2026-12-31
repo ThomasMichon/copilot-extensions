@@ -247,7 +247,8 @@ authenticates the exact process it started over a one-shot Unix listener.
 The request names the original session and launch; it conveys no identity or
 authority by itself. Refusal leaves the new launch unpublished and keeps
 ordinary v2 behavior unchanged. The frontend lives under the same Host
-lifetime owner, not the SSH invocation.
+lifetime owner, not the SSH invocation. On Linux its launch refuses unless
+the kernel binds the frontend's lifetime to that exact registrar.
 
 The placement reply acknowledges only a local native frontend. The exact
 receipt stays with the registrar; no launch credential, endpoint or
