@@ -294,7 +294,7 @@ def test_method_denials(document: dict[str, Any], methods: object) -> None:
 
 
 @pytest.mark.parametrize("capabilities", [
-    [], ["response-stream"], ["websocket"], ["http", "websocket"],
+    [], ["response-stream"], ["websocket"], ["http", "grpc"],
     ["http", "http"], "http", None, [True], [["http"]],
 ])
 def test_capability_denials(document: dict[str, Any], capabilities: object) -> None:
@@ -303,12 +303,23 @@ def test_capability_denials(document: dict[str, Any], capabilities: object) -> N
         GatewayManifest.load(document)
 
 
+def test_websocket_capability_requires_get_method(document: dict[str, Any]) -> None:
+    route(document)["capabilities"] = ["http", "websocket"]
+    route(document)["methods"] = ["POST"]
+    with pytest.raises(ManifestError, match="^invalid-capabilities$"):
+        GatewayManifest.load(document)
+    route(document)["methods"] = ["GET", "POST"]
+    manifest = GatewayManifest.load(document)
+    assert manifest.slots[1].routes[0].capabilities == ("http", "websocket")
+
+
 def test_all_methods_and_capabilities(document: dict[str, Any]) -> None:
     methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     route(document)["methods"] = methods
-    route(document)["capabilities"] = ["response-stream", "http"]
+    route(document)["capabilities"] = ["response-stream", "http", "websocket"]
     manifest = GatewayManifest.load(document)
     assert manifest.slots[1].routes[0].methods == tuple(sorted(methods))
+    assert manifest.slots[1].routes[0].capabilities == ("http", "response-stream", "websocket")
 
 
 @pytest.mark.parametrize(("field", "value"), [

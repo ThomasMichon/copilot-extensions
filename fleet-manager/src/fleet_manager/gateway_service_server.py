@@ -43,6 +43,9 @@ from .gateway_service_policy import CallerGrant
 from .gateway_controller_services import (
     PROFILE as CONTROLLER_PROFILE, ConnectedService, ControllerService, admitted_services, services,
 )
+from .gateway_service_ws import (
+    WS_HANDLER_PROFILE, checkpoint_ws, is_ws_upgrade_candidate, public_websocket,
+)
 from .machine_identity import PROFILE as MACHINE_PROFILE
 from .ledger import OperationLedger
 from .planning import PlanError
@@ -62,11 +65,12 @@ class Ticket:
     deadline: float
     caller_context: bool = False
     services: tuple[ControllerService, ...] | None = None
+    websocket: bool = False
 
     @property
     def profile(self) -> str | None:
         return CONTROLLER_PROFILE if self.services is not None else (
-            PROFILE if self.caller_context else None)
+            WS_HANDLER_PROFILE if self.websocket else (PROFILE if self.caller_context else None))
 
 
 @dataclass(frozen=True)
@@ -108,6 +112,8 @@ class ServiceRuntime:
         self.unverified = 0
         self.active = 0
         self.pending = 0
+        self.opening_ws = 0
+        self.active_ws = 0
         self.budget, self.sampled = float(CONTROL_BURST), time.monotonic()
         self.request_budget, self.request_sampled = float(REQUEST_BURST), time.monotonic()
         self.stopping = False
@@ -185,6 +191,12 @@ class ServiceRuntime:
                 except (ServicePolicyError, TransportError):
                     pending.fail("authorization-withdrawn", 403)
                     actions.append(channel.cancel(pending))
+            for tunnel in list(channel.websockets.values()):
+                try:
+                    checkpoint_ws(self, channel, tunnel)
+                except (ServicePolicyError, TransportError):
+                    tunnel.fail(1008, "authorization-withdrawn")
+                    channel.close_ws_nowait(tunnel, 1008, "authorization-withdrawn")
         await asyncio.gather(*actions)
 
     async def reload_loop(self) -> None:
@@ -431,11 +443,12 @@ class ServiceRuntime:
         machine = self.authority.machine_profile()
         caller_context = "profile" in value
         controller = value.get("profile") == CONTROLLER_PROFILE
+        ws_profile = value.get("profile") == WS_HANDLER_PROFILE
         fields = {"slot"} if machine else {"slot", "access", "proof"}
         shape(value, fields | {"profile", "services"} if controller else (
             fields | {"profile"} if caller_context else fields))
-        check(not caller_context or value["profile"] in (PROFILE, CONTROLLER_PROFILE),
-              "unsupported-profile")
+        check(not caller_context or value["profile"] in (
+            PROFILE, CONTROLLER_PROFILE, WS_HANDLER_PROFILE), "unsupported-profile")
         check(all(isinstance(v, str) for k, v in value.items() if k != "services"),
               "invalid-admission")
         offers = services(value["services"]) if controller else None
@@ -447,14 +460,19 @@ class ServiceRuntime:
             access, proof, target_uri=self.origin + request.path, slot=value["slot"],
             content_digest=hashlib.sha256(payload).hexdigest() if machine else None)
         try:
+            slot_obj = self.authority.revalidate_candidate(candidate)
             if offers is not None:
-                admitted_services(offers, self.authority.revalidate_candidate(candidate))
+                admitted_services(offers, slot_obj)
+            if ws_profile:
+                check(any("websocket" in r.capabilities for r in slot_obj.routes),
+                      "unsupported-profile")
             check(value["slot"] not in self.local_handlers, "slot-locally-owned", 409)
         except BaseException:
             self.authority.release_candidate(candidate)
             raise
         ticket = secrets.token_hex(32)
-        self.tickets[ticket] = Ticket(candidate, time.monotonic() + 30, caller_context, offers)
+        self.tickets[ticket] = Ticket(
+            candidate, time.monotonic() + 30, caller_context, offers, ws_profile)
         return web.json_response({"ticket": ticket}, headers={"Cache-Control": "no-store"})
 
     async def attach(self, request: web.Request) -> web.WebSocketResponse:
@@ -487,7 +505,7 @@ class ServiceRuntime:
             grant = self.authority.promote_service(candidate)
             candidate = None
             channel = Channel(ws, self.authority, grant, caller_context=ticket.caller_context,
-                              services=ticket.services)
+                              services=ticket.services, websocket=ticket.websocket)
             previous = self.channels.get(grant.slot)
             self.channels[grant.slot] = channel
             if previous:
@@ -523,6 +541,8 @@ class ServiceRuntime:
         return ws
 
     async def public(self, request: web.Request) -> web.StreamResponse:
+        if is_ws_upgrade_candidate(request):
+            return await public_websocket(self, request)
         path, query = target(request.raw_path)
         check("Upgrade" not in request.headers and request.method != "CONNECT",
               "unsupported-upgrade", 400)
@@ -598,7 +618,8 @@ class ServiceRuntime:
             self.checkpoint(channel, pending)
             pending.dispatched = True
             request[DISPATCHED] = True
-            await send_encoded(channel.ws, envelope)
+            await (channel.send_raw(envelope) if channel.websocket
+                   else send_encoded(channel.ws, envelope))
             first = await pending.queue.get()
             if isinstance(first, TransportError):
                 raise first
@@ -631,7 +652,9 @@ class ServiceRuntime:
                     buffered.extend(data)
                 self.checkpoint(channel, pending)
                 pending.unacknowledged = False
-                await send(channel.ws, {"type": "ack", "id": pending.id, "seq": frame["seq"]})
+                ack_frame = {"type": "ack", "id": pending.id, "seq": frame["seq"]}
+                await (channel.send_frame(ack_frame) if channel.websocket
+                       else send(channel.ws, ack_frame))
         except (TransportError, ServicePolicyError, OSError,
                 asyncio.TimeoutError, asyncio.CancelledError):
             if response is not None and response.prepared and request.transport is not None:
@@ -767,9 +790,11 @@ async def guarded(
     state = request.app[STATE]
     if state.stopping:
         return web.json_response({"error": "gateway-unavailable"}, status=503)
-    if state.active >= 128:
-        return web.json_response({"error": "request-limit"}, status=429)
-    state.active += 1
+    ws_candidate = request.path != "/_fleet/service-channel" and is_ws_upgrade_candidate(request)
+    if not ws_candidate:
+        if state.active >= 128:
+            return web.json_response({"error": "request-limit"}, status=429)
+        state.active += 1
     try:
         state.admit_request()
         check(request.secure, "tls-required", 400)
@@ -779,7 +804,7 @@ async def guarded(
               "invalid-control-query")
         check(sum(len(k) + len(v) for k, v in request.headers.items()) <= 16384,
               "header-limit", 413)
-        if request.path == "/_fleet/service-channel":
+        if request.path == "/_fleet/service-channel" or ws_candidate:
             return await handler(request)
         return await asyncio.wait_for(handler(request), DEADLINE)
     except TransportError as exc:
@@ -802,7 +827,8 @@ async def guarded(
         LOG.warning("service-request-refused code=channel-disconnected")
         return web.json_response({"error": outcome(request, "channel-disconnected")}, status=502)
     finally:
-        state.active -= 1
+        if not ws_candidate:
+            state.active -= 1
 
 
 def outcome(request: web.Request, code: str) -> str:

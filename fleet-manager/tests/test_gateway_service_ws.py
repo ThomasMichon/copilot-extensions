@@ -1,0 +1,655 @@
+"""Real-TLS WebSocket tunneling, backpressure, revocation isolation, and additive policy tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any, Self
+
+import aiohttp
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from fleet_manager import gateway_service_server as server
+from fleet_manager import gateway_service_ws as ws_mod
+from fleet_manager.gateway_bootstrap import (
+    BRIDGE_SLOT_TEMPLATE,
+    add_slot_to_policy,
+    init_gateway_bundle,
+)
+from fleet_manager.gateway_service_channel import RESPONSE_BYTES, TransportError
+from fleet_manager.gateway_service_connector import ServiceConnector, verified_tls
+from fleet_manager.gateway_service_context import parse_context
+from fleet_manager.gateway_service_handler import (
+    BoundedServiceResponse,
+    HandlerBinding,
+    ServiceRequest,
+    ServiceResponse,
+)
+from fleet_manager.gateway_service_listener import Listener
+from fleet_manager.gateway_service_ws import (
+    ReassemblyBudget,
+    ReassemblyBuffer,
+    WebSocketSession,
+)
+from fleet_manager.machine_identity import machine_headers, make_machine_proof
+from fleet_manager.planning import PlanError
+from joserfc.jwk import ECKey
+
+
+def _load_ec_jwk(pem_path: Path) -> Any:
+    private_key = serialization.load_pem_private_key(pem_path.read_bytes(), password=None)
+    assert isinstance(private_key, ec.EllipticCurvePrivateKey)
+    return ECKey.import_key(private_key)
+
+
+class _MachineGatewayRig:
+    """Real TLS Gateway running machine-key-v1 with an additive bridge WebSocket slot."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.root = tmp_path / "gw"
+        self.now = int(time.time())
+        self.bundle = init_gateway_bundle(
+            output_dir=self.root,
+            fleet="test-fleet",
+            gateway="test-gw",
+            host="127.0.0.1",
+            port=8443,
+            origin="https://127.0.0.1:8443",
+            remote=False,
+            container_tls_dir=str(self.root / "tls"),
+            now_epoch=self.now,
+        )
+        self.policy_path = Path(self.bundle["files"]["policy"])
+        self.keys_dir = Path(self.bundle["files"]["keys_dir"])
+        self.ca_path = Path(self.bundle["files"]["ca_cert"])
+        self.addition = add_slot_to_policy(
+            policy_path=self.policy_path,
+            keys_dir=self.keys_dir,
+            slot=BRIDGE_SLOT_TEMPLATE,
+            callers=[
+                ("bridge-caller", ("GET", "POST")),
+                ("spoke-a", ("GET", "POST")),
+                ("spoke-b", ("GET", "POST")),
+            ],
+            now_epoch=self.now + 1,
+        )
+        self.serving: server.Serving | None = None
+        self.origin = ""
+        self._connectors: list[tuple[ServiceConnector, asyncio.Event, asyncio.Task[None]]] = []
+
+    async def __aenter__(self) -> Self:
+        listener = Listener(
+            fleet="test-fleet",
+            gateway="test-gw",
+            host="127.0.0.1",
+            port=0,
+            origin="https://127.0.0.1:0",
+            certificate=str(self.root / "tls" / "server-cert.pem"),
+            key=str(self.root / "tls" / "server-key.pem"),
+            remote=False,
+        )
+        self.serving = await server.start(
+            listener,
+            self.policy_path,
+            reload_interval=0.1,
+            clock=lambda: int(time.time()),
+        )
+        self.origin = self.serving.origin
+        # Align policy audience to actual ephemeral test port.
+        doc = json.loads(self.policy_path.read_text(encoding="utf-8"))
+        doc["identity"]["audience"] = self.origin
+        doc["manifest"]["revision"] += 1
+        self.policy_path.write_text(json.dumps(doc), encoding="utf-8")
+        await self.state.reload()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        for _, stop, task in self._connectors:
+            stop.set()
+            task.cancel()
+        if self._connectors:
+            await asyncio.gather(*(t for _, _, t in self._connectors), return_exceptions=True)
+        if self.serving is not None:
+            await self.serving.close()
+
+    @property
+    def state(self) -> server.ServiceRuntime:
+        assert self.serving is not None
+        return self.serving.app[server.STATE]
+
+    def key(self, principal: str) -> Any:
+        return _load_ec_jwk(self.keys_dir / f"{principal}.pem")
+
+    async def attach(
+        self,
+        slot: str,
+        principal: str,
+        handler: HandlerBinding,
+    ) -> ServiceConnector:
+        connector = ServiceConnector(
+            slot=slot,
+            gateway_origin=self.origin,
+            proof_key=self.key(principal),
+            gateway_ca=str(self.ca_path),
+            handler=handler,
+            machine_principal=principal,
+            machine_audience=self.origin,
+        )
+        stop = asyncio.Event()
+        task = asyncio.create_task(connector.run(stop))
+        self._connectors.append((connector, stop, task))
+        await asyncio.wait_for(connector.connected.wait(), 5)
+        return connector
+
+    async def auth_headers(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        principal: str,
+        slot: str,
+        method: str,
+        path_and_query: str,
+        body: bytes = b"",
+    ) -> dict[str, str]:
+        async with session.get(
+            self.origin + "/_fleet/machine-challenge",
+            ssl=verified_tls(str(self.ca_path)),
+        ) as resp:
+            assert resp.status == 200
+            nonce = (await resp.json())["nonce"]
+        proof = make_machine_proof(
+            self.key(principal),
+            principal=principal,
+            audience=self.origin,
+            kind="caller",
+            resource=slot,
+            method=method,
+            target_uri=self.origin + path_and_query,
+            nonce=nonce,
+            body=body,
+        )
+        return machine_headers(principal, proof)
+
+    async def revoke_caller(self, principal: str) -> None:
+        doc = json.loads(self.policy_path.read_text(encoding="utf-8"))
+        doc["callers"] = [c for c in doc["callers"] if c["principal"] != principal]
+        doc["enrollment"]["mappings"] = [
+            m
+            for m in doc["enrollment"]["mappings"]
+            if not (m["kind"] == "caller" and m["principal"] == principal)
+        ]
+        doc["manifest"]["revision"] += 1
+        self.policy_path.write_text(json.dumps(doc), encoding="utf-8")
+        await self.state.reload()
+
+
+def test_real_tls_ws_4mib_bidirectional_custom_close_and_bridge_headers(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async def http_handler(req: ServiceRequest) -> ServiceResponse | BoundedServiceResponse:
+            return BoundedServiceResponse(
+                status=200,
+                headers=(
+                    ("content-type", "application/json"),
+                    ("x-agent-bridge-hub-epoch", "ep-123"),
+                    ("x-agent-bridge-fleet-cursor", "42"),
+                    ("x-agent-bridge-continuity", "cont-1"),
+                ),
+                body=json.dumps({
+                    "principal": req.context.principal,
+                    "target": req.target,
+                }).encode("utf-8"),
+            )
+
+        async def ws_handler(session: WebSocketSession) -> None:
+            if session.target == "/deny":
+                await session.reject(403, "authorization-denied")
+                return
+            await session.accept()
+            await session.send_text(f"hello:{session.context.principal}:{session.target}")
+            while True:
+                msg = await session.receive()
+                if msg is None:
+                    return
+                opcode, data = msg
+                if opcode == "text":
+                    text = data.decode("utf-8")
+                    if text == "close-4409":
+                        await session.close(4409, "superseded")
+                        return
+                    await session.send_text(text)
+                else:
+                    await session.send_bytes(data)
+
+        binding = HandlerBinding(
+            "test-fleet",
+            "test-gw",
+            http_handler,
+            response_limit=RESPONSE_BYTES,
+            websocket_handle=ws_handler,
+        )
+        async with _MachineGatewayRig(tmp_path) as rig:
+            await rig.attach("bridge", "fleet-bridge", binding)
+            tls = verified_tls(str(rig.ca_path))
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                # 1. HTTP round-trip preserves Bridge headers and verified principal.
+                hdrs = await rig.auth_headers(
+                    client,
+                    principal="bridge-caller",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/api/v1/bridges?fleet=true",
+                )
+                async with client.get(
+                    rig.origin + "/api/v1/bridge/api/v1/bridges?fleet=true",
+                    headers=hdrs,
+                    ssl=tls,
+                ) as resp:
+                    assert resp.status == 200
+                    assert resp.headers["X-Agent-Bridge-Hub-Epoch"] == "ep-123"
+                    assert resp.headers["X-Agent-Bridge-Fleet-Cursor"] == "42"
+                    assert resp.headers["X-Agent-Bridge-Continuity"] == "cont-1"
+                    body = await resp.json()
+                    assert body == {
+                        "principal": "bridge-caller",
+                        "target": "/api/v1/bridges?fleet=true",
+                    }
+
+                # 2. Pre-accept handler rejection returns HTTP 403 before 101.
+                deny_hdrs = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/deny",
+                )
+                with pytest.raises(aiohttp.WSServerHandshakeError) as exc_info:
+                    async with client.ws_connect(
+                        rig.origin + "/api/v1/bridge/deny",
+                        headers=deny_hdrs,
+                        ssl=tls,
+                    ):
+                        pass
+                assert exc_info.value.status == 403
+
+                # 3. 4 MiB bidirectional text + binary transfer and custom close code 4409.
+                ws_hdrs = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/api/v1/federation/ws",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/api/v1/federation/ws",
+                    headers=ws_hdrs,
+                    ssl=tls,
+                    max_msg_size=4 * 1024 * 1024 + 1,
+                    compress=0,
+                ) as ws:
+                    first = await ws.receive_str()
+                    assert first == "hello:spoke-a:/api/v1/federation/ws"
+
+                    big_text = "A" * (4 * 1024 * 1024)
+                    await ws.send_str(big_text)
+                    echoed_text = await ws.receive_str()
+                    assert len(echoed_text) == len(big_text)
+                    assert echoed_text == big_text
+
+                    big_bin = bytes(range(256)) * (4 * 1024)  # 1 MiB binary
+                    await ws.send_bytes(big_bin)
+                    echoed_bin = await ws.receive_bytes()
+                    assert echoed_bin == big_bin
+
+                    await ws.send_str("close-4409")
+                    close_msg = await ws.receive()
+                    assert close_msg.type == aiohttp.WSMsgType.CLOSE
+                    assert close_msg.data == 4409
+
+            assert rig.state.active_ws == 0
+            assert rig.state.opening_ws == 0
+
+    asyncio.run(scenario())
+
+
+def test_ws_survives_past_http_deadline_and_revocation_is_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server, "DEADLINE", 0.3)
+
+    async def scenario() -> None:
+        async def http_handler(req: ServiceRequest) -> ServiceResponse:
+            return ServiceResponse(200, (("content-type", "application/json"),), b'{"ok":true}')
+
+        async def ws_handler(session: WebSocketSession) -> None:
+            await session.accept()
+            while True:
+                msg = await session.receive()
+                if msg is None:
+                    return
+                _, data = msg
+                await session.send_text(f"echo:{data.decode('utf-8')}")
+
+        binding = HandlerBinding("test-fleet", "test-gw", http_handler, websocket_handle=ws_handler)
+        async with _MachineGatewayRig(tmp_path) as rig:
+            await rig.attach("bridge", "fleet-bridge", binding)
+            tls = verified_tls(str(rig.ca_path))
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                hdr_a = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/api/v1/federation/ws",
+                )
+                hdr_b = await rig.auth_headers(
+                    client,
+                    principal="spoke-b",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/api/v1/federation/ws",
+                )
+                async with (
+                    client.ws_connect(
+                        rig.origin + "/api/v1/bridge/api/v1/federation/ws",
+                        headers=hdr_a,
+                        ssl=tls,
+                        compress=0,
+                    ) as ws_a,
+                    client.ws_connect(
+                        rig.origin + "/api/v1/bridge/api/v1/federation/ws",
+                        headers=hdr_b,
+                        ssl=tls,
+                        compress=0,
+                    ) as ws_b,
+                ):
+                    # Survives well beyond the shortened 0.3s HTTP DEADLINE.
+                    await asyncio.sleep(0.55)
+                    await ws_a.send_str("ping-a")
+                    assert await ws_a.receive_str() == "echo:ping-a"
+                    await ws_b.send_str("ping-b")
+                    assert await ws_b.receive_str() == "echo:ping-b"
+
+                    # Revoke ONLY spoke-a; spoke-b and HTTP stay completely healthy.
+                    await rig.revoke_caller("spoke-a")
+                    closed_a = await asyncio.wait_for(ws_a.receive(), 3)
+                    assert closed_a.type in (
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSED,
+                    )
+                    if closed_a.type == aiohttp.WSMsgType.CLOSE:
+                        assert closed_a.data == 1008
+
+                    await ws_b.send_str("still-alive")
+                    assert await ws_b.receive_str() == "echo:still-alive"
+
+                    http_hdr = await rig.auth_headers(
+                        client,
+                        principal="bridge-caller",
+                        slot="bridge",
+                        method="GET",
+                        path_and_query="/api/v1/bridge/health",
+                    )
+                    async with client.get(
+                        rig.origin + "/api/v1/bridge/health",
+                        headers=http_hdr,
+                        ssl=tls,
+                    ) as resp:
+                        assert resp.status == 200
+
+    asyncio.run(scenario())
+
+
+def test_non_ws_slot_rejects_upgrade_and_profile_compatibility(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async def http_handler(req: ServiceRequest) -> ServiceResponse:
+            return ServiceResponse(200, (("content-type", "application/json"),), b'{"ok":true}')
+
+        async def ws_handler(session: WebSocketSession) -> None:
+            await session.accept()
+
+        async with _MachineGatewayRig(tmp_path) as rig:
+            # 1. WS-profile connector refused on non-websocket slot ("dispatch").
+            bad_connector = ServiceConnector(
+                slot="dispatch",
+                gateway_origin=rig.origin,
+                proof_key=rig.key("fleet-dispatch"),
+                gateway_ca=str(rig.ca_path),
+                handler=HandlerBinding(
+                    "test-fleet", "test-gw", http_handler, websocket_handle=ws_handler,
+                ),
+                machine_principal="fleet-dispatch",
+                machine_audience=rig.origin,
+            )
+            with pytest.raises(TransportError, match="gateway-admission-refused"):
+                await bad_connector.connect_once()
+
+            # 2. Legacy HTTP-only connector attaches to bridge slot; HTTP works, WS refuses 503.
+            await rig.attach(
+                "bridge",
+                "fleet-bridge",
+                HandlerBinding("test-fleet", "test-gw", http_handler),
+            )
+            tls = verified_tls(str(rig.ca_path))
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                http_hdr = await rig.auth_headers(
+                    client,
+                    principal="bridge-caller",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/health",
+                )
+                async with client.get(
+                    rig.origin + "/api/v1/bridge/health", headers=http_hdr, ssl=tls,
+                ) as resp:
+                    assert resp.status == 200
+
+                ws_hdr = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/api/v1/federation/ws",
+                )
+                with pytest.raises(aiohttp.WSServerHandshakeError) as exc_info:
+                    async with client.ws_connect(
+                        rig.origin + "/api/v1/bridge/api/v1/federation/ws",
+                        headers=ws_hdr,
+                        ssl=tls,
+                    ):
+                        pass
+                assert exc_info.value.status == 503
+
+                # 3. Non-WS slot ("dispatch") refuses Upgrade with 400 unsupported-upgrade.
+                disp_hdr = await rig.auth_headers(
+                    client,
+                    principal="fleet-client",
+                    slot="dispatch",
+                    method="GET",
+                    path_and_query="/api/v1/dispatch/tasks",
+                )
+                with pytest.raises(aiohttp.WSServerHandshakeError) as disp_exc:
+                    async with client.ws_connect(
+                        rig.origin + "/api/v1/dispatch/tasks",
+                        headers=disp_hdr,
+                        ssl=tls,
+                    ):
+                        pass
+                assert disp_exc.value.status == 400
+
+    asyncio.run(scenario())
+
+
+def test_stalled_ws_tunnel_closes_without_blocking_http_or_healthy_ws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ws_mod, "WS_STALL_TIMEOUT", 0.35)
+
+    async def scenario() -> None:
+        stalled_closed = asyncio.Event()
+
+        async def http_handler(req: ServiceRequest) -> ServiceResponse:
+            return ServiceResponse(200, (("content-type", "application/json"),), b'{"ok":true}')
+
+        async def ws_handler(session: WebSocketSession) -> None:
+            await session.accept()
+            if session.target == "/flood":
+                try:
+                    # Push > WS_WINDOW chunks while client intentionally never reads or ACKs.
+                    payload = "X" * (16384 * 12)
+                    for _ in range(5):
+                        await session.send_text(payload)
+                except TransportError:
+                    stalled_closed.set()
+                    return
+                finally:
+                    stalled_closed.set()
+                return
+            while True:
+                msg = await session.receive()
+                if msg is None:
+                    return
+                await session.send_text("ok:" + msg[1].decode("utf-8"))
+
+        binding = HandlerBinding("test-fleet", "test-gw", http_handler, websocket_handle=ws_handler)
+        async with _MachineGatewayRig(tmp_path) as rig:
+            await rig.attach("bridge", "fleet-bridge", binding)
+            tls = verified_tls(str(rig.ca_path))
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                # Open healthy WS + stalled WS (never calls receive).
+                hdr_ok = await rig.auth_headers(
+                    client,
+                    principal="spoke-b",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/healthy",
+                )
+                hdr_flood = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/flood",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/healthy", headers=hdr_ok, ssl=tls, compress=0,
+                ) as ws_ok:
+                    ws_flood = await client.ws_connect(
+                        rig.origin + "/api/v1/bridge/flood",
+                        headers=hdr_flood,
+                        ssl=tls,
+                        compress=0,
+                    )
+                    try:
+                        # Pause reading on ws_flood by pausing its transport!
+                        if ws_flood._conn and ws_flood._conn.transport:
+                            ws_flood._conn.transport.pause_reading()
+                        # Meanwhile HTTP and ws_ok keep progressing with zero stall!
+                        for i in range(5):
+                            await ws_ok.send_str(f"m{i}")
+                            assert await asyncio.wait_for(ws_ok.receive_str(), 2) == f"ok:m{i}"
+                            http_hdr = await rig.auth_headers(
+                                client,
+                                principal="bridge-caller",
+                                slot="bridge",
+                                method="GET",
+                                path_and_query="/api/v1/bridge/health",
+                            )
+                            async with client.get(
+                                rig.origin + "/api/v1/bridge/health",
+                                headers=http_hdr,
+                                ssl=tls,
+                            ) as resp:
+                                assert resp.status == 200
+                    finally:
+                        if ws_flood._conn and ws_flood._conn.transport:
+                            ws_flood._conn.transport.resume_reading()
+                        await ws_flood.close()
+                    await asyncio.wait_for(stalled_closed.wait(), 3)
+
+    asyncio.run(scenario())
+
+
+def test_reassembly_budget_caps_shared_memory_and_releases_on_clear() -> None:
+    import base64
+
+    budget = ReassemblyBudget(limit=32768)
+    buf_a = ReassemblyBuffer(budget)
+    buf_b = ReassemblyBuffer(budget)
+    chunk_16k = base64.b64encode(b"a" * 16384).decode("ascii")
+    assert buf_a.feed(
+        {"type": "ws_data", "id": "x" * 48, "seq": 1, "opcode": "binary", "data": chunk_16k, "fin": False}
+    ) is None
+    assert buf_b.feed(
+        {"type": "ws_data", "id": "y" * 48, "seq": 1, "opcode": "binary", "data": chunk_16k, "fin": False}
+    ) is None
+    assert budget.used == 32768
+    with pytest.raises(TransportError, match="ws-reassembly-limit"):
+        buf_a.feed(
+            {"type": "ws_data", "id": "x" * 48, "seq": 2, "opcode": "binary", "data": chunk_16k, "fin": True}
+        )
+    buf_b.clear()
+    assert budget.used == 16384
+    result = buf_a.feed(
+        {"type": "ws_data", "id": "x" * 48, "seq": 2, "opcode": "binary", "data": chunk_16k, "fin": True}
+    )
+    assert result is not None and len(result[1]) == 32768
+    assert budget.used == 0
+
+
+def test_additive_policy_preserves_incumbent_fingerprints_and_refuses_widening(tmp_path: Path) -> None:
+    now = 1_766_100_000
+    bundle_dir = tmp_path / "gw"
+    init_gateway_bundle(
+        output_dir=bundle_dir,
+        fleet="demo-fleet",
+        gateway="ctrl-gw",
+        now_epoch=now,
+    )
+    policy_path = bundle_dir / "config" / "policy.json"
+    keys_dir = bundle_dir / "keys"
+    before_ctx, _ = parse_context(policy_path.read_bytes(), lambda: now + 10)
+    before_slot_fps = dict(before_ctx.slot_fingerprints)
+    before_caller_fps = dict(before_ctx.caller_fingerprints)
+    before_ca = (bundle_dir / "tls" / "gateway-ca.pem").read_bytes()
+
+    # Refuses widening existing fleet-client principal.
+    with pytest.raises(PlanError, match="already exists"):
+        add_slot_to_policy(
+            policy_path=policy_path,
+            keys_dir=keys_dir,
+            slot=BRIDGE_SLOT_TEMPLATE,
+            callers=[("fleet-client", ("GET", "POST"))],
+            now_epoch=now + 20,
+        )
+
+    # Additive update adds bridge + dedicated principals with zero incumbent fingerprint drift.
+    summary = add_slot_to_policy(
+        policy_path=policy_path,
+        keys_dir=keys_dir,
+        slot=BRIDGE_SLOT_TEMPLATE,
+        callers=[
+            ("bridge-caller", ("GET", "POST")),
+            ("spoke-example1", ("GET", "POST")),
+        ],
+        now_epoch=now + 20,
+    )
+    assert summary["revision"] == 2
+    assert summary["previous_revision"] == 1
+    assert (bundle_dir / "tls" / "gateway-ca.pem").read_bytes() == before_ca
+
+    after_ctx, _ = parse_context(policy_path.read_bytes(), lambda: now + 30)
+    after_slot_fps = dict(after_ctx.slot_fingerprints)
+    after_caller_fps = dict(after_ctx.caller_fingerprints)
+    for slot_name, fp in before_slot_fps.items():
+        assert after_slot_fps[slot_name] == fp
+    for caller_name, fp in before_caller_fps.items():
+        assert after_caller_fps[caller_name] == fp
+    assert "bridge" in after_slot_fps
+    assert "bridge-caller" in after_caller_fps
+    assert "spoke-example1" in after_caller_fps
+    assert (keys_dir / "fleet-bridge.pem").is_file()
+    assert (keys_dir / "bridge-caller.pem").is_file()
+    assert (keys_dir / "spoke-example1.pem").is_file()

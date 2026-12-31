@@ -23,7 +23,7 @@ _REFERENCE = re.compile(
 _PREFIX = re.compile(r"/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*\Z")
 _RESERVED = ("/v1", "/_fleet", "/health", "/ready", "/metrics", "/status")
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
-_CAPABILITIES = frozenset({"http", "response-stream"})
+_CAPABILITIES = frozenset({"http", "response-stream", "websocket"})
 
 
 class ManifestError(ValueError):
@@ -135,8 +135,9 @@ def _route(value: object) -> RouteSpec:
     fields = _fields(value, {"prefix", "methods", "capabilities"})
     capabilities = _choices(fields["capabilities"], _CAPABILITIES, "invalid-capabilities")
     _require("http" in capabilities, "invalid-capabilities")
-    return RouteSpec(_prefix(fields["prefix"]),
-                     _choices(fields["methods"], _METHODS, "invalid-methods"), capabilities)
+    methods = _choices(fields["methods"], _METHODS, "invalid-methods")
+    _require("websocket" not in capabilities or "GET" in methods, "invalid-capabilities")
+    return RouteSpec(_prefix(fields["prefix"]), methods, capabilities)
 
 
 def _slot(value: object, roles: tuple[str, ...], sources: set[str], *,
