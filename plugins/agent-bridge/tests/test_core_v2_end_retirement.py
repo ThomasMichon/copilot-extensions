@@ -1149,6 +1149,56 @@ async def test_reattach_cannot_attach_when_preparation_wins_after_census(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("local_turn_busy", [False, True])
+async def test_startup_reconciles_pending_receipts_only_before_retirement_can_take_admission(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local_turn_busy: bool,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid, key = "receipt-release-boundary", "end-key"
+    scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        before._registry.allocate_turn_index(sid, prompt="uncommitted", dedup_key="lost", initial_status="pending_receipt")
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        store = after.engine._store
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={})
+        pending = after._registry.list_pending_receipt_turns(sid)
+        assert pending
+        observed_at_retirement = []
+        finish = store.finish_reattach_admission
+
+        def finish_then_retire(**kwargs: Any) -> bool:
+            released = finish(**kwargs)
+            if released:
+                assert store.reserve_end_preparation(
+                    scope=scope, alternate=alternate, dedup_key=key, owner="retirement",
+                )
+                persist_fence(after._registry, sid, "stopping", receipt=(scope, key))
+                observed_at_retirement.append(after._registry.list_pending_receipt_turns(sid))
+            return released
+
+        monkeypatch.setattr(store, "finish_reattach_admission", finish_then_retire)
+        async with AsyncExitStack() as stack:
+            if local_turn_busy:
+                await stack.enter_async_context(after._turn_lock_for(sid))
+            assert await after.reattach_session_hosts() == 1
+        expected = pending if local_turn_busy else []
+        assert observed_at_retirement == [expected]
+        assert after._registry.list_pending_receipt_turns(sid) == expected
+        assert after._end_assignment_held(sid)
+        assert transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("platform", "venue", "custody"), [
     ("win32", "ssh:fixture", None),
     ("darwin", "container:fixture", None),
@@ -1281,6 +1331,7 @@ async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
     loop = asyncio.get_running_loop()
     entered, release = asyncio.Event(), threading.Event()
     retain = facade._retain_end_worktree
+    normal_timeout = managed_exact_end._END_TIMEOUT_SECONDS
     ending = None
 
     def retain_after_timeout(sid: str, *, receipt: tuple[str, str] | None = None) -> int:
@@ -1317,6 +1368,7 @@ async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
         await asyncio.wait_for(settled(), 2)
         assert transport.stop_calls == 0 and sid in transport.registrations
         assert not facade.exact_end_cutover_blocked()
+        monkeypatch.setattr(managed_exact_end, "_END_TIMEOUT_SECONDS", normal_timeout)
         resumed = await facade.end_session_exact_v2(sid, f"acp-{sid}")
         assert resumed.session_id == sid and transport.stop_calls == 1
     finally:

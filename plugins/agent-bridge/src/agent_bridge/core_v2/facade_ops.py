@@ -554,7 +554,9 @@ class _FacadeOpsMixin:
         budget = max(0.0, float(remote_recovery_timeout))
         deadline = _monotonic() + budget
         records = facade._registry.list_all()
-        from .end_startup import reattach_admission, startup_end_candidates, wait_startup_end_record
+        from .end_startup import (
+            reattach_admission, reconcile_reattached_receipts, startup_end_candidates, wait_startup_end_record,
+        )
         preparations = await startup_end_candidates(facade, records, timeout=deadline - _monotonic())
         eligible_states: dict[str, SessionState] = {}
 
@@ -627,7 +629,7 @@ class _FacadeOpsMixin:
                 async with reattach_admission(facade, record, timeout=deadline - _monotonic()) as allowed:
                     if not allowed or not await _reattach_admitted(record):
                         return False
-                facade._reconcile_pending_receipt_turns(sid)
+                    await reconcile_reattached_receipts(facade, sid, timeout=deadline - _monotonic())
                 facade._schedule_pending_drain(sid)
                 facade._schedule_managed_message_drain(sid)
                 return True

@@ -127,6 +127,23 @@ async def reattach_admission(
             await asyncio.wait({worker}, timeout=max(0.0, deadline - loop.time()))
 
 
+async def reconcile_reattached_receipts(facade: CoreV2SessionFacade, sid: str, *, timeout: float) -> None:
+    """Reconcile startup receipts under both the caller's lease and the local turn lock."""
+    lock = facade._turn_lock_for(sid)
+    if timeout <= 0 or lock.locked():
+        return
+
+    async def reconcile() -> None:
+        async with lock:
+            if not facade._closed:
+                facade._reconcile_pending_receipt_turns(sid)
+
+    try:
+        await asyncio.wait_for(reconcile(), timeout)
+    except asyncio.TimeoutError:
+        pass
+
+
 async def wait_startup_end_record(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
 ) -> CoreV2SessionRecord | None:

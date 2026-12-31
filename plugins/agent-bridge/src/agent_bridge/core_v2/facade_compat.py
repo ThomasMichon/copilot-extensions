@@ -456,7 +456,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         """Promote ``pending_receipt`` reservations whose receipt committed; release uncommitted ones."""
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
-        if db is None:
+        if db is None or facade._end_assignment_held(session_id):
             return
         pending = facade._registry.list_pending_receipt_turns(session_id)
         promoted = False
