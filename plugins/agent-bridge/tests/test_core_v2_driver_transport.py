@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -561,6 +562,37 @@ async def test_exact_local_end_absence_requires_verified_reboot_or_same_namespac
     monkeypatch.setattr(local_driver_transport, "_read_local_boot_id", lambda: boot)
     monkeypatch.setattr(local_driver_transport, "os", SimpleNamespace(readlink=lambda _path: "pid:[2]"))
     assert await transport.confirm_end_absence(reg.session_id, reg) is confirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_absent", [False, True])
+async def test_windows_remote_exact_end_requires_a_recoverable_whole_job(
+    monkeypatch: pytest.MonkeyPatch, already_absent: bool,
+) -> None:
+    from agent_bridge.core_v2 import driver_transport
+
+    transport = DriverRemoteVenueTransport(
+        _FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"],
+    )
+    reg = HostRegistration(
+        "windows-job", _LAUNCH_ID, 43001, 4111,
+        host_start_ticks=200, boot_id=_BOOT_ID, pidns="pid:[1]",
+    )
+    transport.register_secret(reg.session_id, reg.launch_id, "fixture-secret")
+    monkeypatch.setattr(driver_transport, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(transport, "confirm_end_absence", AsyncMock(return_value=already_absent))
+    monkeypatch.setattr(transport, "list_registrations_for_end", AsyncMock(return_value=[]))
+    open_forward = AsyncMock(side_effect=AssertionError("must not open an unprovable Job"))
+    monkeypatch.setattr(transport, "_open_forward", open_forward)
+    dispatch = AsyncMock()
+    if already_absent:
+        assert await transport.stop_exact_host(reg, before_dispatch=dispatch)
+    else:
+        with pytest.raises(TransportUnavailableError, match="stop-forward-custody-unsupported"):
+            await transport.stop_exact_host(reg, before_dispatch=dispatch)
+    open_forward.assert_not_awaited()
+    dispatch.assert_not_awaited()
+    await transport.aclose()
 
 
 @pytest.mark.asyncio

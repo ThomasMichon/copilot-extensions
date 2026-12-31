@@ -68,12 +68,10 @@ class UnixTunnelHandle(Protocol):
 TunnelHandle = TcpTunnelHandle | UnixTunnelHandle
 
 
-def create_tcp_forward(
-    config: SSHConfig, remote_port: int, redact: bool, *, require_job: bool = False,
-) -> LocalForward:
+def create_tcp_forward(config: SSHConfig, remote_port: int, redact: bool) -> LocalForward:
     from ssh_manager import LocalForward
 
-    return LocalForward(config, remote_port, redact_diagnostics=redact, require_job=require_job)
+    return LocalForward(config, remote_port, redact_diagnostics=redact)
 
 
 def tunnel_dial(tunnel: TunnelHandle) -> tuple[str | UnixEndpoint, int | None]:

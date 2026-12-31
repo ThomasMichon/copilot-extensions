@@ -555,6 +555,13 @@ class _FacadeResumeMixin:
             return True
 
     async def _prepare_startup_end_record(self, record: CoreV2SessionRecord) -> CoreV2SessionRecord | None:
+        try:
+            return await self._reconcile_startup_end_record(record)
+        except Exception:
+            log.warning("Exact end recovery deferred for %s", record.session_id, exc_info=True)
+            return None
+
+    async def _reconcile_startup_end_record(self, record: CoreV2SessionRecord) -> CoreV2SessionRecord | None:
         from .end_retirement import persist_fence, read_fence
         from .operations import OperationStatus
 

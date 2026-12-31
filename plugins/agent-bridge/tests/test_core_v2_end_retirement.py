@@ -32,6 +32,7 @@ from agent_bridge.core_v2.transports import (
     TransportUnavailableError,
 )
 from agent_bridge.db import Database
+from agent_bridge.native_send_admission import NativeSendBusy, NativeSendPrompt
 from agent_bridge.placement_admission import PlacementAdmissionError
 from agent_bridge.runtime_controls import RuntimeControls
 from agent_bridge.session_manager import SessionBusyError, SessionManager
@@ -358,6 +359,16 @@ async def test_switching_end_routes_cannot_dispatch_around_a_pending_witness(
             )
         with pytest.raises(SessionBusyError, match="exact_end_retirement"):
             await facade.stop_session(sid, reap_host=True, force=True)
+        with pytest.raises(SessionBusyError, match="exact_end_retirement"):
+            await facade.stop_session(sid, reap_host=True, if_quiescent=True)
+        request = NativeSendPrompt(
+            invocation_key="held-native-send", expected_native_session_id=f"acp-{sid}",
+            prompt="fixture", no_resume=True,
+        )
+        with pytest.raises(NativeSendBusy, match="native_session_retiring"):
+            await facade.submit_native_bound_prompt_v2(sid, request)
+        assert facade.read_native_bound_receipt_v2(sid, request) is None
+        assert facade._require_record(sid).turn_count == 0
         assert transport.stop_calls == 1 and sid in transport.registrations
         assert db.exact_end_worktree_held(sid)
 
@@ -653,75 +664,171 @@ async def test_exact_end_settles_the_owned_forward_before_probing_its_saved_witn
         db.close()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("gone", [False, True])
-async def test_windows_stop_forward_requires_job_and_observes_saved_root_identity(
-    monkeypatch: pytest.MonkeyPatch, gone: bool,
+@pytest.mark.parametrize("kind", ["windows_job", "windows_single_job"])
+def test_root_exit_cannot_settle_an_unqualified_job(
+    monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
-    from ssh_manager import LocalForward, SSHConfig
-    from ssh_manager import forward as ssh_forward
-    from zdd import diagnostics, process_exit
-
-    from agent_bridge.core_v2 import stop_forward_custody
-    from agent_bridge.core_v2.driver_transport import ForwardTunnel
-
-    monkeypatch.setattr(ssh_forward, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(stop_forward_custody, "sys", SimpleNamespace(platform="win32"))
-    forward = LocalForward(SSHConfig(host_alias="fixture"), 10022, require_job=True)
-    spawn = AsyncMock(return_value=SimpleNamespace(pid=4321, returncode=None))
-    monkeypatch.setattr(ssh_forward, "create_ssh_subprocess", spawn)
-    monkeypatch.setattr(ssh_forward, "pick_free_local_port", lambda: 41022)
-    monkeypatch.setattr(forward, "_wait_ready", AsyncMock(return_value=True))
-    await forward.establish()
-    awaited = spawn.await_args
-    assert awaited is not None and awaited.kwargs["require_job"] is True
-    assert awaited.kwargs["single_job_only"] is True
-    birth = Mock(return_value="133802969600000000")
-    gone_native = Mock(return_value=gone)
-    monkeypatch.setattr(diagnostics, "process_start_time", birth)
-    monkeypatch.setattr(process_exit, "observe_original_exit", gone_native)
-    witness = stop_forward_custody.capture_stop_forward(ForwardTunnel(forward, "127.0.0.1", 41022))
-    assert stop_forward_custody.stop_forward_absent(witness) is gone
-    birth.assert_called_once_with(4321)
-    gone_native.assert_called_once_with(4321, "133802969600000000")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("jump", [False, True])
-async def test_exact_windows_forward_refuses_separate_proxy_custody_before_launch(
-    monkeypatch: pytest.MonkeyPatch, jump: bool,
-) -> None:
-    from ssh_manager import SSHConfig, proxy
-    from ssh_manager.proxy_jump import JumpRoute
-
-    monkeypatch.setattr(proxy, "_is_windows", lambda: True)
-    ssh = AsyncMock(side_effect=AssertionError("must not start SSH"))
-    broker = Mock(side_effect=AssertionError("must not start a proxy broker"))
-    monkeypatch.setattr(proxy, "_spawn_owned", ssh)
-    monkeypatch.setattr(proxy, "_ProxyBroker", broker)
-    config = SSHConfig(host_alias="fixture", proxy_command=None if jump else "fixture-proxy")
-    route = cast(JumpRoute, SimpleNamespace()) if jump else None
-    with pytest.raises(ValueError, match="separate process custody"):
-        await proxy._create_prepared_ssh(
-            ("ssh", "fixture"), config, route, {}, require_job=True, single_job_only=True,
-        )
-    ssh.assert_not_awaited()
-    broker.assert_not_called()
-
-
-def test_root_exit_cannot_settle_an_unqualified_broker_job(monkeypatch: pytest.MonkeyPatch) -> None:
     from zdd import process_exit
 
     from agent_bridge.core_v2 import stop_forward_custody
 
     root_pid, proxy_pid, birth = 4321, 4322, "133802969600000000"
     absent = Mock(side_effect=lambda pid, _: pid == root_pid)
-    monkeypatch.setattr(stop_forward_custody, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(process_exit, "observe_original_exit", absent)
     assert absent(root_pid, birth) and not absent(proxy_pid, birth)
     absent.reset_mock()
-    assert not stop_forward_custody.stop_forward_absent({"windows_job": [root_pid, birth]})
+    assert not stop_forward_custody.stop_forward_absent({kind: [root_pid, birth]})
     absent.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_real_zero_turn_sweep_keeps_original_idle_timestamp_through_admission(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    try:
+        session = await facade.start_session(session_id="aged-orphan", cwd=str(tmp_path))
+        sid = session.session_id
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and actor.driver is not None
+        facade.legacy_manager._idle_reap_ttl_seconds = 10
+        now = time.time()
+        facade._registry._conn.execute(
+            "UPDATE v2_sessions SET updated_at=? WHERE session_id=?", (now - 100, sid),
+        )
+        async with _running_incumbent() as incumbent:
+            cast(Any, actor.driver).acp_client = incumbent
+            assert await facade.sweep_idle_sessions(now=now) == 1
+        assert facade._registry.is_ended(sid) and transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_internal_stop_receipt_can_retry_after_extra_registration_drains(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    class Ambiguous(_FakeTransport):
+        extra: HostRegistration | None = None
+
+        async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+            registrations = await super().list_registrations_for_end(session_id)
+            return registrations + ([self.extra] if self.extra is not None else [])
+
+    transport = Ambiguous()
+    facade, db = reopen_facade(transport)
+    try:
+        session = await facade.start_session(session_id="ambiguous-original", cwd=str(tmp_path))
+        sid = session.session_id
+        transport.extra = HostRegistration(sid, "draining-extra", 42099, 50099)
+        with pytest.raises(TransportUnavailableError, match="registration-ambiguous"):
+            await facade.end_session(sid)
+        assert transport.stop_calls == 0
+        transport.extra = None
+        result = await facade.end_session(sid)
+        assert result.status.value == "ended" and transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_committed", [False, True])
+async def test_failed_legacy_hold_clears_only_the_provably_uncommitted_new_fence(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_committed: bool,
+) -> None:
+    facade, db = reopen_facade(transport := _FakeTransport())
+    try:
+        session = await facade.start_session(session_id="failed-legacy-hold", cwd=str(tmp_path))
+        sid = session.session_id
+        original_retain = db.retain_worktree_for_exact_end
+
+        def fail_around_commit(session_id: str, *, revision: int | None = None) -> int:
+            if legacy_committed:
+                original_retain(session_id, revision=revision)
+            raise OSError("fixture: legacy hold returned an error")
+
+        monkeypatch.setattr(db, "retain_worktree_for_exact_end", fail_around_commit)
+        with pytest.raises(TransportUnavailableError, match="assignment-unconfirmed"):
+            await facade.end_session(sid)
+        assert db.exact_end_worktree_held(sid) == legacy_committed
+        assert (facade._require_record(sid).exact_end_phase == "stopping") == legacy_committed
+        assert transport.stop_calls == 0 and sid in transport.registrations
+        if not legacy_committed:
+            assert (await facade.resume_session(sid, drain=False)).status.value == "idle"
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_skips_the_failed_retirement_record_but_reattaches_an_unrelated_session(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import end_retirement
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    try:
+        for sid in ("uncertain-retirement", "ordinary-startup"):
+            cwd = tmp_path / sid
+            cwd.mkdir()
+            await before.start_session(session_id=sid, cwd=str(cwd))
+        persist_fence(before._registry, "uncertain-retirement", "stopping")
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    after, db = reopen_facade(transport)
+    try:
+        monkeypatch.setattr(end_retirement, "read_fence", Mock(side_effect=OSError("fixture: read failed")))
+        after.mark_startup_reattach_pending()
+        assert await after.reattach_session_hosts() == 1
+        assert after._require_record("uncertain-retirement").exact_end_phase == "stopping"
+        assert after.engine.get_actor("uncertain-retirement") is None
+        assert after.engine.get_actor("ordinary-startup") is not None
+        assert transport.launch_calls == 2 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_does_not_begin_a_reattach_after_its_hold_lookup_exhausts_budget(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    try:
+        session = await before.start_session(session_id="lookup-takes-budget", cwd=str(tmp_path))
+        sid = session.session_id
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    after, db = reopen_facade(transport)
+    looked_up = threading.Event()
+    try:
+        def slow_lookup(_sid: str) -> bool:
+            looked_up.wait(.2)
+            return False
+
+        monkeypatch.setattr(after, "_end_assignment_held", slow_lookup)
+        monkeypatch.setattr(transport, "open_tunnel", AsyncMock(side_effect=AssertionError("too late")))
+        assert await after.reattach_session_hosts(remote_recovery_timeout=.04) == 0
+        assert after.engine.get_actor(sid) is None
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        looked_up.set()
+        await after.shutdown_core_v2()
+        db.close()
 
 
 @pytest.mark.asyncio

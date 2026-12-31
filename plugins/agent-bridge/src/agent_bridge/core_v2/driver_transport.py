@@ -937,7 +937,7 @@ class DriverRemoteVenueTransport:
             from .stop_forward_custody import capture_stop_forward
 
             caller_owned = require_identity and self._forward_factory is None
-            if caller_owned and sys.platform not in ("linux", "win32"):
+            if caller_owned and sys.platform != "linux":
                 raise TransportUnavailableError("stop-forward-custody-unsupported")
             tunnel = None
             unavailable = False

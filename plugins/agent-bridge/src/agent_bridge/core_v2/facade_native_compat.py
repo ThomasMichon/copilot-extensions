@@ -215,6 +215,14 @@ class _FacadeNativeCompatMixin:
             raise ValueError("native_admission_history_unproven")
 
         no_resume = bool(getattr(request, "no_resume", False))
+
+        def require_not_retiring() -> None:
+            current = facade._registry.get(sid)
+            if (current is not None and current.exact_end_phase is not None) or (
+                facade.__dict__.get("_exact_end_fence_counts", {}).get(sid)
+            ):
+                raise NativeSendBusy("native_session_retiring")
+
         facade._active_v2_admissions += 1
         try:
             gen_before = facade._turn_generations.get(sid, 0)
@@ -228,6 +236,7 @@ class _FacadeNativeCompatMixin:
                 saved_pre = stored_receipt(db, sid, request)
                 if saved_pre is not None:
                     return saved_pre
+                require_not_retiring()
                 require_unsettled(db, request)
                 if facade._closed or facade._is_draining():
                     raise DaemonDrainingError("turn")
@@ -246,6 +255,7 @@ class _FacadeNativeCompatMixin:
                         saved_pre2 = stored_receipt(db, sid, request)
                         if saved_pre2 is not None:
                             return saved_pre2
+                        require_not_retiring()
                         require_unsettled(db, request)
                         if facade._closed or facade._is_draining():
                             raise DaemonDrainingError("turn")
@@ -269,6 +279,7 @@ class _FacadeNativeCompatMixin:
                 saved = stored_receipt(db, sid, request)
                 if saved is not None:
                     return saved
+                require_not_retiring()
                 require_unsettled(db, request)
                 if facade._closed or facade._is_draining():
                     raise DaemonDrainingError("turn")
@@ -303,6 +314,7 @@ class _FacadeNativeCompatMixin:
                     raise ValueError(f"Session {sid} handoff is in progress")
                 if facade._turn_generations.get(sid, 0) != gen_before:
                     raise ValueError("turn_interrupted_during_recovery")
+                require_not_retiring()
 
                 # Reserve a non-executable pending_receipt turn -> commit durable receipt ->
                 # promote to admitted only after receipt commit succeeds.

@@ -972,7 +972,10 @@ class CoreV2SessionFacade(
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
                 discovered = actor.snapshot()
-                if dedup_key is not None and already_attempted is None and discovered.launch_id is not None:
+                if (
+                    dedup_key is not None and already_attempted is None
+                    and discovered.launch_id is not None and discovered.launch_id != fresh.launch_id
+                ):
                     self._sync_record(discovered, preserve_ownership=True)
                 if replay := await self._require_current_end_replay(sid, key, require_known_target=True, internal=internal):
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement)

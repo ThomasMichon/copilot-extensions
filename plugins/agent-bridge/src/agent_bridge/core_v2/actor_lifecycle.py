@@ -417,6 +417,12 @@ class _SessionActorLifecycleMixin:
         except (TransportUnavailableError, OSError) as exc:
             raise _EndListingUnavailable(str(exc)) from exc
         verify()
+        if len(regs) > 1 and launch_id is not None and any(
+            reg.session_id == actor.session_id and reg.launch_id == launch_id
+            and (actor._registration is None or actor._registration == reg)
+            for reg in regs
+        ):
+            raise _EndListingUnavailable("session-end-registration-ambiguous")
         if regs and (
             len(regs) != 1 or launch_id is None or regs[0].session_id != actor.session_id
             or regs[0].launch_id != launch_id

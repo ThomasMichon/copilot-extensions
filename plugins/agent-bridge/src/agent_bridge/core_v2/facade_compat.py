@@ -106,7 +106,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             return False
 
     def _retain_end_worktree(self, session_id: str, *, receipt: tuple[str, str] | None = None) -> int:
-        from .end_retirement import persist_fence
+        from .end_retirement import persist_fence, read_fence
 
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
@@ -115,8 +115,18 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             if record.exact_end_phase == "deleting" and db.get_session(session_id) is None:
                 return 0
             facade._ensure_db_session_row(db, record, session_id)
+            newly_fenced = read_fence(facade._registry, session_id) is None
             revision = persist_fence(facade._registry, session_id, "stopping", receipt=receipt)
-            return int(db.retain_worktree_for_exact_end(session_id, revision=revision))
+            try:
+                return int(db.retain_worktree_for_exact_end(session_id, revision=revision))
+            except Exception:
+                if newly_fenced:
+                    with contextlib.suppress(Exception):
+                        if not db.exact_end_worktree_held(session_id):
+                            persist_fence(
+                                facade._registry, session_id, None, expected_revision=revision,
+                            )
+                raise
         return 0
 
     def _sync_legacy_db_status(

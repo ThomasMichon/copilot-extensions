@@ -531,6 +531,8 @@ async def stop_session_if_quiescent(
             reason = "reattach_pending" if sid in facade._reattach_pending else "running_turn"
             raise SessionBusyError(sid, [reason])
         actor = await facade._ensure_actor_for_record(fresh)
+        if reap_host:
+            actor._require_ordinary_reap_allowed()
         snap_now = actor.snapshot()
         has_pending_queue = (
             facade._registry.count_pending_prompts(sid) > 0
@@ -564,6 +566,7 @@ async def stop_session_if_quiescent(
                 if recorded.record.status is OperationStatus.FAILED:
                     raise RuntimeError(recorded.record.error or "stop failed")
             regs = await actor._transport.list_registrations(sid)
+            actor._require_ordinary_reap_allowed()
             snap_after = actor.snapshot()
             post_reason = _transition_busy_reason()
             if post_reason is not None:

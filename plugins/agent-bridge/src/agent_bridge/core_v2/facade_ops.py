@@ -583,7 +583,7 @@ class _FacadeOpsMixin:
             sid = record.session_id
             try:
                 remaining = deadline - _monotonic()
-                if remaining <= 0.0 or await asyncio.to_thread(facade._end_assignment_held, sid):
+                if remaining <= 0.0 or await asyncio.wait_for(asyncio.to_thread(facade._end_assignment_held, sid), remaining):
                     return False
                 from agent_bridge.placement_resume import v2_resume_placement_guard
 
@@ -597,7 +597,7 @@ class _FacadeOpsMixin:
                 with guard:
                     snap = await asyncio.wait_for(
                         actor.try_reattach(passive=True),
-                        timeout=remaining,
+                        timeout=max(0.0, deadline - _monotonic()),
                     )
                     if snap is None:
                         if (

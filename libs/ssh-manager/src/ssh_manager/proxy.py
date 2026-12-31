@@ -632,8 +632,7 @@ def low_integrity_kwargs(low_integrity: object) -> dict[str, bool]:
 
 async def create_ssh_subprocess(
     *args: str, config: SSHConfig, redact_diagnostics: bool = False,
-    require_job: bool = False, single_job_only: bool = False,
-    low_integrity: bool = False, **kwargs: Any,
+    require_job: bool = False, low_integrity: bool = False, **kwargs: Any,
 ) -> asyncio.subprocess.Process:
     """Launch SSH, owning any Windows native proxy outside OpenSSH's child spawn.
 
@@ -650,9 +649,6 @@ async def create_ssh_subprocess(
     client launch then raises, and a broker connection is refused, so the
     client's proxy sees end of file. Off Windows it changes nothing.
 
-    ``single_job_only`` requires Windows Job containment and refuses routes
-    with an independently launched ProxyCommand or ProxyJump.
-
     ``low_integrity`` (default off, Windows only) launches both the SSH root
     and every brokered ProxyCommand / ProxyJump child with a privilege-reduced
     Low Mandatory Level token inside a non-breakaway kill-on-close Job
@@ -661,14 +657,12 @@ async def create_ssh_subprocess(
     """
     if type(low_integrity) is not bool:
         raise ValueError("low_integrity must be a boolean")
-    if single_job_only and (not require_job or not _is_windows()):
-        raise ValueError("Single SSH Job requires Windows Job custody")
     return await redacted_call(
         redact_diagnostics, "launch",
         _launch_ssh(
             args, config, kwargs, redact=redact_diagnostics,
-            require_job=require_job or low_integrity, low_integrity=low_integrity,
-            **({"single_job_only": True} if single_job_only else {}),
+            require_job=require_job or low_integrity,
+            low_integrity=low_integrity,
         ),
         redacted=RedactedSSHLaunchError,
     )
@@ -697,7 +691,7 @@ async def _spawn_owned(
 
 async def _launch_ssh(
     args: Sequence[str], config: SSHConfig, kwargs: dict[str, Any], *, redact: bool,
-    require_job: bool = False, low_integrity: bool = False, single_job_only: bool = False,
+    require_job: bool = False, low_integrity: bool = False,
 ) -> asyncio.subprocess.Process:
     if low_integrity and not _is_windows():
         raise NotImplementedError("low_integrity spawn is only supported on Windows")
@@ -724,14 +718,13 @@ async def _launch_ssh(
     return await _create_prepared_ssh(
         args, config, route, kwargs, redact=redact,
         **_job_policy(require_job), **_low_integrity_policy(low_integrity),
-        **({"single_job_only": True} if single_job_only else {}),
     )
 
 
 async def _create_prepared_ssh(
     args: Sequence[str], config: SSHConfig, route: JumpRoute | None,
     kwargs: dict[str, Any], *, redact: bool = False, require_job: bool = False,
-    low_integrity: bool = False, single_job_only: bool = False,
+    low_integrity: bool = False,
 ) -> asyncio.subprocess.Process:
     if low_integrity and not _is_windows():
         raise NotImplementedError("low_integrity spawn is only supported on Windows")
@@ -740,12 +733,9 @@ async def _create_prepared_ssh(
     proxy = getattr(config, "proxy_command", None)
     if not proxy and isinstance(config, SSHConfig):
         proxy = _option(config, "proxycommand")
-    brokered = route is not None or bool(proxy and proxy.casefold() != "none")
-    if single_job_only and brokered:
-        raise ValueError("Brokered SSH has separate process custody")
-    if not _is_windows() or not brokered:
+    if not _is_windows() or (route is None and (not proxy or proxy.casefold() == "none")):
         if _is_windows() and (
-            single_job_only or config.effective_config or config.proxy_command is not None
+            config.effective_config or config.proxy_command is not None
             or _option(config, "proxyjump") is not None
         ):
             args = _broker_args(args, "none")
