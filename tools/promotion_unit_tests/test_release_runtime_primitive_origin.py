@@ -73,6 +73,11 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
      '    p.add_argument("--root"'),
     (RUNTIME + "versioned_runtime.py", '    p.add_argument("--root"', '    setattr(p, "add_argument", replacement)\n'
      '    p.add_argument("--root"'),
+    (RUNTIME + "versioned_runtime.py", '    p.add_argument("--root"', '    parser_reference = p\n'
+     '    p.add_argument("--root"'),
+    (RUNTIME + "versioned_runtime_source.py", '    subparsers.choices["activate"].add_argument(',
+     '    parser_reference = subparsers.choices["activate"]\n'
+     '    subparsers.choices["activate"].add_argument('),
     (RUNTIME + "versioned_runtime.py", '\n_leases = _runtime_component("versioned_runtime_leases")',
      '\nsetattr(sys.modules[__name__], "os", replacement)\n_leases = _runtime_component("versioned_runtime_leases")'),
     (RUNTIME + "versioned_runtime_construction.py", "source = Path(__file__).resolve().parent.parent /",

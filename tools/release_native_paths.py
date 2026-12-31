@@ -354,7 +354,8 @@ _CLI_PATH_ARGUMENTS = {
 }
 _PARSER_CONSTRUCTORS = {
     (_PRIMITIVE, "main"): {
-        "p": "argparse.ArgumentParser", "sub": "p.add_subparsers", "session_parser": "sub.add_parser",
+        "p": "argparse.ArgumentParser", "sub": "p.add_subparsers",
+        "session_parser": "sub.add_parser", "ap": "sub.add_parser",
     },
     (RUNTIME + "versioned_runtime_readiness.py", "main"): {"parser": "argparse.ArgumentParser"},
     (_SOURCE, "main"): {"parser": "argparse.ArgumentParser"},
@@ -365,21 +366,45 @@ _PARSER_CONSTRUCTORS = {
 }
 
 
-def _parser_bindings(scope: ast.FunctionDef, expected: dict[str, str]) -> bool:
-    nodes = list(ast.walk(scope))
-    parser_nodes = {*expected, "subparsers"}
-    members = {"add_argument", "add_parser", "add_subparsers", "choices"}
-    for node in nodes:
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id in parser_nodes and node.attr in members and not isinstance(node.ctx, ast.Load):
-                return False
-        if (
-            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id in {"setattr", "delattr"} and len(node.args) >= 2
-            and isinstance(node.args[0], ast.Name) and node.args[0].id in parser_nodes
-            and isinstance(node.args[1], ast.Constant) and node.args[1].value in members
-        ):
+def _parser_reference(node: ast.Name, parents: dict[ast.AST, ast.AST], key: tuple[str, str]) -> bool:
+    member = parents.get(node)
+    if isinstance(member, ast.Attribute) and member.value is node:
+        if not isinstance(member.ctx, ast.Load):
             return False
+        use = parents.get(member)
+        if member.attr in {"add_argument", "add_parser", "add_subparsers", "error", "parse_args"}:
+            return isinstance(use, ast.Call) and use.func is member
+        if node.id == "subparsers" and member.attr == "choices" and isinstance(use, ast.Subscript):
+            method = parents.get(use)
+            call = parents.get(method) if isinstance(method, ast.Attribute) else None
+            return (
+                isinstance(use.ctx, ast.Load) and isinstance(use.slice, ast.Constant) and use.slice.value == "activate"
+                and isinstance(method, ast.Attribute) and method.value is use and method.attr == "add_argument"
+                and isinstance(call, ast.Call) and call.func is method
+            )
+        return False
+    return (
+        key == (_PRIMITIVE, "main") and node.id == "sub" and isinstance(member, ast.Call)
+        and bool(member.args) and member.args[0] is node
+        and ast.unparse(member.func) in {
+            "_runtime_component('versioned_runtime_source').add_runtime_cli_commands",
+            "_runtime_component('versioned_runtime_cache').add_cli",
+        }
+    )
+
+
+def _parser_bindings(
+    scope: ast.FunctionDef, parents: dict[ast.AST, ast.AST], key: tuple[str, str],
+) -> bool:
+    nodes = list(ast.walk(scope))
+    expected = _PARSER_CONSTRUCTORS[key]
+    parser_nodes = {*expected, "subparsers"}
+    if any(
+        isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in parser_nodes
+        and not _parser_reference(node, parents, key)
+        for node in nodes
+    ):
+        return False
     for name, constructor in expected.items():
         writes = [
             node for node in nodes if isinstance(node, ast.Name) and node.id == name
@@ -409,7 +434,7 @@ def _cli_path_argument(call: ast.Call, parents: dict[ast.AST, ast.AST], path: st
     receivers = _CLI_PATH_ARGUMENTS.get(key, {})
     return (
         call.args[0].value in receivers.get(ast.unparse(call.func.value), set())
-        and _parser_bindings(scope, _PARSER_CONSTRUCTORS[key])
+        and _parser_bindings(scope, parents, key)
     )
 
 
