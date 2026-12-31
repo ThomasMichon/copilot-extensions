@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .conditional import PreparedCutover
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from .routing import Endpoint
 
 
-def raw_active(owner: CutoverOrchestrator) -> dict | None:
+def raw_active(owner: CutoverOrchestrator) -> dict[str, Any] | None:
     table = owner.routing.read_table(owner.config_dir)
     active = table.get("active") if isinstance(table, dict) else None
     return active if isinstance(active, dict) else None
@@ -47,7 +47,7 @@ def routing_deadline(conditional: PreparedCutover | None, timeout: float | None)
     return time.monotonic() + timeout if timeout is not None else None
 
 
-def routing_lock_kwargs(timeout: float | None) -> dict:
+def routing_lock_kwargs(timeout: float | None) -> dict[str, float]:
     return {"lock_deadline": time.monotonic() + timeout} if timeout is not None else {}
 
 
@@ -55,7 +55,14 @@ def candidate_port(
     owner: CutoverOrchestrator, old: Endpoint | None,
     conditional: PreparedCutover | None, result: CutoverResult,
 ) -> int | None:
-    port = owner.pick_free_port()
+    from .cutover import CutoverError
+
+    try:
+        port = conditional.candidate_port() if conditional is not None else owner.pick_free_port()
+    except CutoverError as exc:
+        result.error = str(exc)
+        result.steps.append(f"refused: {result.error}")
+        return None
     if conditional and port == conditional.old.port:
         result.error = "candidate port must differ from predecessor"
     elif owner.retire_failed_predecessor is not None and old is not None:

@@ -443,6 +443,30 @@ two-phase callbacks refuse. Snapshots omitting both callbacks retain their
 existing readiness and best-effort relay sequence. No application adapter,
 listener, launcher or automatic activation is supplied by this contract.
 
+Selected Linux services can also supply `RuntimeSnapshot.native_activation`.
+`NativeActivation` binds a completed finite `Preparation` for the same
+installation, routing root, unit and generation to a new,
+independently observed invocation at the same loopback address: the preparation
+process must have exited, the retained stage must be absent, and the fresh
+MainPID, birth, cgroup and invocation must match the candidate. The conditional
+entry validates settlement and the exact prepared port before recording a new
+cutover witness. A refused attempt therefore leaves any retained preparation
+recoverable; it does not allocate another port. The owner
+provides a bounded `NativeContinuity` read for the exact endpoint pair and a
+receiver-fenced writer transfer. The sole writer must be the incumbent before
+activation and the exact successor afterwards, before retirement, and at
+completion. Generic native rollback keeps both processes, the current route
+and its recovery record intact. A writer observation is not a guard across a
+later route change, undrain or signal. Restoration and disposal require a
+receiver-owned operation that checks writer custody at the mutation boundary.
+
+The continuity read is not generic health or a boolean returned by the transfer
+itself. The application owner must derive it from its actual writer ownership
+and preserved work: Dispatch reservations and worker sessions, or Bridge
+endpoint re-resolution, transport, relay and protected in-flight callbacks.
+No Bridge or Dispatch production activation caller is selected by this
+adapter; the owner-specific controls and native qualification remain separate.
+
 `routing_lock_timeout` bounds each native `active.lock` acquisition, including
 the process-local lock. It is not a whole-attempt deadline: capture, health,
 drain and retirement are distinct operations, and a later lock acquisition

@@ -84,6 +84,7 @@ class Preparation:
     unit: str
     invocation: str
     inode: int
+    selection: SelectedService | None = None
 
 
 @dataclass(frozen=True)
@@ -809,6 +810,6 @@ def prepare_native_unit(
         lease.require_owned()
         _verify_predecessor(selected, request)
         _release_matched_request(selected, request, peer, unit, stage, deadline)
-        return Preparation(request.id, predecessor, port, peer, unit.name, unit.invocation, inode)
+        return Preparation(request.id, predecessor, port, peer, unit.name, unit.invocation, inode, selection=selected)
     except (OSError, ValueError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
         raise NativePreparationError("selected native preparation is unconfirmed; incumbent retained") from None

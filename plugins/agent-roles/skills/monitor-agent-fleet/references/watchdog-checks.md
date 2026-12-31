@@ -32,6 +32,18 @@ requires more than the original request did, such as payload and running
 service versions being equal, has added its own prerequisite. Withdraw that
 hold and record the withdrawal.
 
+**Actively unblock instead of inventing or preserving agent-authored gates.**
+Do not manufacture or enforce pre-publication peer sign-offs (such as
+cross-plugin "interface acceptance" or "custodian confirmation") on authorized
+same-repo PRs, and do not promote sub-agent caveats or private session-SQLite
+notes (`hard_gate`, `retain freeze`) into indefinite holds. Limit automatic
+withdrawal to verified invented or stale agent-authored waits that lack an
+explicit operator hold, unresolved genuine prerequisite, active-edit custody
+wait, or real repository CI, review, CODEOWNERS, or branch-protection gate:
+preserve explicit operator-set holds (lifted only by operator direction),
+unresolved prerequisites, and active-edit custody, and strip only the invented
+or stale agent-authored gate so the owner can move forward.
+
 ## Inspect per agent, from persisted state
 
 Read each agent's persisted records, not its live context window: its status
