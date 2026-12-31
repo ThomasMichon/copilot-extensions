@@ -235,6 +235,7 @@ def two_phase(
 
 @pytest.mark.parametrize("condition", [
     "ready", "stage-open", "old-invocation", "old-process-not-exited", "same-port", "occupied-port",
+    "different-root", "different-generation", "different-routing-root", "unbound-receipt",
     "pre-successor-writer", "pre-dual-writer", "pre-unavailable", "stale-disposal-proof",
     "refused-transfer", "stale-restore-proof", "dual-writer", "lost-continuity", "changed-before-retire",
 ])
@@ -255,7 +256,13 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
     port = old.port if condition == "same-port" else int(reserved_port.getsockname()[1])
     if condition != "occupied-port":
         reserved_port.close()
-    preparation = Preparation("finite", old, port, staged, name, "1" * 32, 800)
+    receipt_selection = {
+        "different-root": replace(selected, root=root / "other-install"),
+        "different-generation": replace(selected, generation="1.5.0"),
+        "different-routing-root": replace(selected, routing_root=root / "other-routing"),
+        "unbound-receipt": None,
+    }.get(condition, selected)
+    preparation = Preparation("finite", old, port, staged, name, "1" * 32, 800, selection=receipt_selection)
     manager = NativeUnit(
         name, "active", "running", candidate.pid, "/" + name,
         "1" * 32 if condition == "old-invocation" else "2" * 32, root / name, root,
@@ -353,7 +360,10 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
             assert breadcrumb.read_breadcrumb(root) is not None
         else:
             assert active.pid == predecessor.pid and "activate" not in events
-        if condition in ("stage-open", "old-process-not-exited", "same-port", "occupied-port"):
+        if condition in (
+            "stage-open", "old-process-not-exited", "same-port", "occupied-port",
+            "different-root", "different-generation", "different-routing-root", "unbound-receipt",
+        ):
             assert "spawn" not in events
             assert breadcrumb.read_breadcrumb(root) is None
         if condition == "stage-open":

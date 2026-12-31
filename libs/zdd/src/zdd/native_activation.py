@@ -46,7 +46,7 @@ class NativeActivation:
     def verify_prepared(self, predecessor: Endpoint, port: int, version: str | None) -> None:
         prepared = self.prepared
         if (
-            sys.platform != "linux" or prepared.predecessor != predecessor
+            sys.platform != "linux" or prepared.predecessor != predecessor or prepared.selection != self.selected
             or prepared.unit != self.selected.unit or prepared.port != port
             or version != self.selected.generation
             or preparation_pending(self.selected.root)

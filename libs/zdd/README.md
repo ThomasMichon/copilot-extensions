@@ -444,7 +444,8 @@ existing readiness and best-effort relay sequence. No application adapter,
 listener, launcher or automatic activation is supplied by this contract.
 
 Selected Linux services can also supply `RuntimeSnapshot.native_activation`.
-`NativeActivation` binds a completed finite `Preparation` to a new,
+`NativeActivation` binds a completed finite `Preparation` for the same
+installation, routing root, unit and generation to a new,
 independently observed invocation at the same loopback address: the preparation
 process must have exited, the retained stage must be absent, and the fresh
 MainPID, birth, cgroup and invocation must match the candidate. The conditional
