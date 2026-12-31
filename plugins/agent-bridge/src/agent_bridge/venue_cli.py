@@ -204,6 +204,7 @@ def _cmd_deploy(
         or getattr(args, "force", False)
         or getattr(args, "recover", False)
         or getattr(args, "reconcile_writer", False)
+        or getattr(args, "dry_run", False)
         or conditional is not None
     ):
         raise ValueError(
@@ -233,6 +234,9 @@ def _cmd_deploy(
 
         reconcile_writer_cli(args)
         return
+
+    if getattr(args, "dry_run", False):
+        raise ValueError("--dry-run/-n on deploy requires --reconcile-writer")
 
     if getattr(args, "probe_native_owner", False) and (
         not getattr(args, "probe_serving", False)
@@ -836,6 +840,10 @@ def add_deploy_cutover_flags(
         parser.add_argument(
             "--reconcile-writer", action="store_true",
             help="Owner-led reconciliation of retained stateful cutover evidence (cutover.json): verify single active writer custody, retire any verified never-promoted passive candidate, and clear cutover.json without starting a new cutover.",
+        )
+        parser.add_argument(
+            "--dry-run", "-n", action="store_true",
+            help="Preview verified writer reconciliation plan without mutating daemons, receipts, or breadcrumbs (requires --reconcile-writer).",
         )
         parser.add_argument(
             "--reconcile-serving", action="store_true",

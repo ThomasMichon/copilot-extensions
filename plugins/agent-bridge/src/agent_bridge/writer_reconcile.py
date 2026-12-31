@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import os
 import socket
 import sys
 import time
@@ -82,6 +83,17 @@ def _read_auth_token(root: Path) -> str:
         raise WriterReconcileError(str(exc)) from exc
 
 
+def _find_launch_receipt_names(root: Path) -> list[str]:
+    """Fast O(entries) scan for any ``serving-launch-*.json`` files under ``root``."""
+    names: list[str] = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name.startswith("serving-launch-") and entry.name.endswith(".json"):
+                names.append(entry.name)
+    names.sort()
+    return names
+
+
 def _cutover_requested_drain(record: dict[str, Any]) -> bool:
     """True only when the retained breadcrumb proves this cutover requested predecessor drain."""
     if "predecessor_drain_requested" in record:
@@ -91,7 +103,8 @@ def _cutover_requested_drain(record: dict[str, Any]) -> bool:
                 "predecessor_drain_requested marker is malformed; refusing to mutate admission"
             )
         return req
-    return record.get("state") in {"draining", "flipped"}
+    state = record.get("state")
+    return isinstance(state, str) and state in {"draining", "flipped"}
 
 
 def _port_is_listening(host: str, port: int, *, timeout: float = 1.0) -> bool:
@@ -357,7 +370,6 @@ def _probe_passive_candidate(
     new_pid_rec = record.get("new_pid")
     new_start_rec = record.get("new_process_start_time")
     witness = record.get("publication_witness")
-    receipt_by_pid = {pid: start for _path, pid, start in receipts}
 
     if type(new_port) is not int or not (0 < new_port < 65536):
         raise WriterReconcileError(
@@ -429,7 +441,11 @@ def _probe_passive_candidate(
                 raise WriterReconcileError(
                     f"passive pid {passive_pid} on port {new_port} does not match breadcrumb new_pid"
                 )
-        if passive_pid in receipt_by_pid and receipt_by_pid[passive_pid] != passive_start:
+        for _path, pid, start in receipts:
+            if pid != passive_pid or start == passive_start:
+                continue
+            if _process_confirmed_exited(pid, start):
+                continue
             raise WriterReconcileError(
                 f"passive pid {passive_pid} birth does not match its serving-launch receipt"
             )
@@ -590,30 +606,36 @@ def reconcile_writer(
     root: Path,
     *,
     shutdown_timeout: float = 10.0,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Execute owner-led writer reconciliation under ``CutoverLock`` and strict routing checks."""
+    """Execute (or preview with ``dry_run=True``) owner-led writer reconciliation."""
     core = _core()
-    try:
-        lock = CutoverLock(root)
-        lock.acquire(timeout=0.0)
-    except CutoverLockedError as exc:
-        raise WriterReconcileError(
-            "native cutover in progress; writer reconciliation refused"
-        ) from exc
-    except OSError as exc:
-        raise WriterReconcileError(
-            f"native cutover authority unavailable ({type(exc).__name__})"
-        ) from exc
+    lock: CutoverLock | None = None
+    if not dry_run:
+        try:
+            lock = CutoverLock(root)
+            lock.acquire(timeout=0.0)
+        except CutoverLockedError as exc:
+            raise WriterReconcileError(
+                "native cutover in progress; writer reconciliation refused"
+            ) from exc
+        except OSError as exc:
+            raise WriterReconcileError(
+                f"native cutover authority unavailable ({type(exc).__name__})"
+            ) from exc
 
     try:
         bpath = breadcrumb.breadcrumb_path(root)
         if not bpath.exists():
-            return {
+            res: dict[str, Any] = {
                 "ok": True,
                 "reconciled": False,
                 "reason": "no retained cutover breadcrumb",
                 "breadcrumb_cleared": False,
             }
+            if dry_run:
+                res["dry_run"] = True
+            return res
         record = breadcrumb.read_breadcrumb(root)
         if record is None:
             raise WriterReconcileError("retained cutover breadcrumb is corrupt or unreadable")
@@ -622,6 +644,8 @@ def reconcile_writer(
                 "asynchronous self-retirement cutover requires resident completion"
             )
         state = record.get("state")
+        if not isinstance(state, str):
+            raise WriterReconcileError(f"unsupported cutover breadcrumb state: {state!r}")
         if state == "publication-uncertain":
             raise WriterReconcileError(
                 "publication commit uncertain; owner audit required before clearing breadcrumb"
@@ -651,6 +675,34 @@ def reconcile_writer(
                 (passive_candidate[0], passive_candidate[1]) if passive_candidate is not None else None
             )
             _preflight_launch_receipts(receipts, active_ep, allowed_passive=allowed_passive)
+            try:
+                launch_state_preflight = read_launch_state(root)
+            except ServingReconcileError as exc:
+                raise WriterReconcileError(str(exc)) from exc
+            if dry_run:
+                if needs_undrain or passive_candidate is not None:
+                    _read_auth_token(root)
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "reconciled": False,
+                    "active": {
+                        "pid": active_ep.pid,
+                        "port": active_ep.port,
+                        "generation": active_ep.generation,
+                        "version": active_ep.version,
+                    },
+                    "planned_undrain_active": needs_undrain,
+                    "planned_retire_passive": (
+                        {"pid": passive_candidate[0], "port": passive_candidate[2]}
+                        if passive_candidate is not None
+                        else None
+                    ),
+                    "planned_clean_receipts": [path.name for path, _, _ in receipts],
+                    "planned_clear_breadcrumb": True,
+                    "launch_fence_enforced": bool(launch_state_preflight["pending_enforced"]),
+                    "breadcrumb_cleared": False,
+                }
 
             retired_passive = (
                 _retire_verified_passive(
@@ -692,9 +744,20 @@ def reconcile_writer(
             rev_before = int(launch_state_before["revision"])
             fresh_receipts = _parse_launch_receipts(root)
             cleaned_receipts = _reconcile_launch_receipts(fresh_receipts, active_ep)
+            new_port = record.get("new_port")
+            if (
+                type(new_port) is int
+                and new_port != active_ep.port
+                and _pending_passive_process_exists(new_port, active_pid=active_ep.pid)
+            ):
+                raise WriterReconcileError(
+                    f"detached passive worker for port {new_port} is still starting; "
+                    "breadcrumb retained"
+                )
 
             # Hold the short, deadline-bounded routing lock ONLY across O(1) verification,
-            # launch-revision CAS + delayed-launch fence publication, and breadcrumb clearance.
+            # launch-revision CAS + delayed-launch fence publication, late legacy-receipt
+            # recheck, and breadcrumb clearance.
             try:
                 with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
                     if routing.read_table(root, strict=True) != table:
@@ -718,6 +781,15 @@ def reconcile_writer(
                         raise WriterReconcileError(
                             f"failed to persist delayed-launch fence; breadcrumb retained: {exc}"
                         ) from exc
+                    # Re-scan for any serving-launch-*.json written AFTER fresh_receipts
+                    # (including delayed pre-change workers that bypass routing_lock and
+                    # serving-launches.revision.json) before clearing cutover.json.
+                    late_receipts = _find_launch_receipt_names(root)
+                    if late_receipts:
+                        raise WriterReconcileError(
+                            f"late serving-launch receipt ({late_receipts[0]}) appeared before "
+                            "breadcrumb clearance; breadcrumb retained"
+                        )
                     if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
                         raise WriterReconcileError(
                             "failed to clear retained cutover breadcrumb; file remains on disk"
@@ -745,15 +817,32 @@ def reconcile_writer(
             "breadcrumb_cleared": cleared,
         }
     finally:
-        lock.release()
+        if lock is not None:
+            lock.release()
 
 
 def reconcile_writer_cli(args: argparse.Namespace) -> None:
     core = _core()
+    dry_run = bool(getattr(args, "dry_run", False))
     try:
-        result = reconcile_writer(Path(config_dir()))
+        result = reconcile_writer(Path(config_dir()), dry_run=dry_run)
         if getattr(args, "json", False):
             core._json_out(result)
+        elif dry_run and not result.get("planned_clear_breadcrumb"):
+            print(f"[DRY-RUN] Writer reconciliation: {result['reason']}.")
+        elif dry_run:
+            active = result["active"]
+            passive = result.get("planned_retire_passive")
+            extra = (
+                f"; would retire passive pid={passive['pid']} port={passive['port']}"
+                if isinstance(passive, dict)
+                else ""
+            )
+            undrain_note = "; would undrain active survivor" if result.get("planned_undrain_active") else ""
+            print(
+                f"[DRY-RUN] Would reconcile retained cutover breadcrumb: active pid={active['pid']} "
+                f"port={active['port']} gen={active['generation']}{undrain_note}{extra}."
+            )
         elif not result["reconciled"]:
             print(f"[OK] Writer reconciliation: {result['reason']}.")
         else:

@@ -16,6 +16,12 @@ from agent_bridge import serving_reconcile, venue_cli, writer_reconcile
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 
 
+@pytest.fixture(autouse=True)
+def _isolate_host_pending_passive_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests independent of any real host agent-bridge passive daemons."""
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+
+
 def _active_row(
     *, pid: int = 1001, port: int = 53971, generation: int = 34, start: str = "134431568397396069",
 ) -> dict[str, Any]:
@@ -935,3 +941,246 @@ def test_deploy_cli_rejects_incompatible_reconcile_writer_flag_combinations() ->
         args = parser.parse_args(["--reconcile-writer", *extra])
         with pytest.raises(ValueError, match="writer reconciliation cannot be combined"):
             venue_cli._cmd_deploy(args)
+    for dry_flag in ("--dry-run", "-n"):
+        args = parser.parse_args([dry_flag])
+        with pytest.raises(ValueError, match="--dry-run/-n on deploy requires --reconcile-writer"):
+            venue_cli._cmd_deploy(args)
+
+
+def test_reconcile_writer_rejects_late_legacy_receipt_published_after_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed-version regression: a delayed pre-change worker publishing a receipt after final
+    inventory without updating serving-launches.revision.json or acquiring routing_lock must
+    prevent breadcrumb clearance."""
+    from agent_bridge.serving_candidate import (
+        mark_launches_reconciled_unlocked as real_mark,
+    )
+
+    active = _active_row()
+    _write_table(tmp_path, active)
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None, state="started")
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active) if port == 53971 else None
+    )
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 900.0)
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+
+    late_receipt = tmp_path / "serving-launch-99999999999999999999999999999999.json"
+
+    def _mark_with_concurrent_legacy_receipt(root: Path, expected_rev: int) -> None:
+        # Pre-change worker writes its receipt directly without touching revision state.
+        late_receipt.write_text(
+            json.dumps({
+                "launch_id": "99999999999999999999999999999999",
+                "pid": 8888,
+                "process_start_time": "134431999999999999",
+            }),
+            encoding="utf-8",
+        )
+        real_mark(root, expected_rev)
+
+    monkeypatch.setattr(
+        writer_reconcile,
+        "mark_launches_reconciled_unlocked",
+        _mark_with_concurrent_legacy_receipt,
+    )
+
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="late serving-launch receipt"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+    assert late_receipt.exists()
+
+
+def test_reconcile_writer_dry_run_previews_plan_without_mutating_state_or_daemons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`deploy --reconcile-writer --dry-run`/`-n` reports the verified reconciliation plan
+    without daemon control, termination, receipt unlinking, lock/fence writes, or clearance."""
+    active = _active_row()
+    _write_table(tmp_path, active)
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="draining")
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+    receipt = tmp_path / "serving-launch-6167ebd4f661413993094b933bd983d5.json"
+    receipt.write_text(
+        json.dumps({
+            "launch_id": "6167ebd4f661413993094b933bd983d5",
+            "pid": 2002,
+            "process_start_time": "134430942830221941",
+        }),
+        encoding="utf-8",
+    )
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._json_out.side_effect = lambda obj: print(json.dumps(obj))
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active, draining=True)
+        if port == 53971
+        else (_passive_health(active, pid=2002) if port == 63248 else None)
+    )
+    client_spy = Mock(side_effect=AssertionError("dry-run must not send HTTP control"))
+    term_spy = Mock(side_effect=AssertionError("dry-run must not terminate processes"))
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(writer_reconcile, "config_dir", lambda: tmp_path)
+    monkeypatch.setattr(writer_reconcile, "BridgeClient", client_spy)
+    monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", term_spy)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(
+        diagnostics,
+        "process_start_time",
+        lambda pid: "134431568397396069" if pid == 1001 else "134430942830221941",
+    )
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+
+    files_before = sorted(p.name for p in tmp_path.iterdir())
+    parser = argparse.ArgumentParser()
+    venue_cli.add_deploy_cutover_flags(parser, include_recover=True)
+
+    for argv in (
+        ["--reconcile-writer", "--dry-run", "--json"],
+        ["--reconcile-writer", "-n", "--json"],
+    ):
+        args = parser.parse_args(argv)
+        with pytest.raises(SystemExit) as exc_info:
+            venue_cli._cmd_deploy(args)
+        assert exc_info.value.code == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is True
+        assert payload["dry_run"] is True
+        assert payload["reconciled"] is False
+        assert payload["breadcrumb_cleared"] is False
+        assert payload["planned_undrain_active"] is True
+        assert payload["planned_retire_passive"] == {"pid": 2002, "port": 63248}
+        assert payload["planned_clean_receipts"] == [receipt.name]
+        assert payload["planned_clear_breadcrumb"] is True
+
+    # Human output mode works too and leaves disk untouched.
+    args_text = parser.parse_args(["--reconcile-writer", "-n"])
+    with pytest.raises(SystemExit) as exc_info:
+        venue_cli._cmd_deploy(args_text)
+    assert exc_info.value.code == 0
+    assert "[DRY-RUN]" in capsys.readouterr().out
+
+    client_spy.assert_not_called()
+    term_spy.assert_not_called()
+    assert sorted(p.name for p in tmp_path.iterdir()) == files_before
+    assert not (tmp_path / "serving-launches.revision.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("exited_id", "current_id"),
+    [
+        ("00000000000000000000000000000001", "ffffffffffffffffffffffffffffffff"),
+        ("ffffffffffffffffffffffffffffffff", "00000000000000000000000000000001"),
+    ],
+)
+def test_reconcile_writer_ignores_exited_reused_pid_receipt_in_both_filename_orderings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exited_id: str, current_id: str,
+) -> None:
+    """Identity-confirmed exited receipts for a reused passive PID do not cause
+    filename-order-dependent refusals when the current receipt matches."""
+    active = _active_row()
+    _write_table(tmp_path, active)
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="started")
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+
+    stale_birth = "134430000000000000"
+    current_birth = "134430942830221941"
+    stale_path = tmp_path / f"serving-launch-{exited_id}.json"
+    current_path = tmp_path / f"serving-launch-{current_id}.json"
+    stale_path.write_text(
+        json.dumps({"launch_id": exited_id, "pid": 2002, "process_start_time": stale_birth}),
+        encoding="utf-8",
+    )
+    current_path.write_text(
+        json.dumps({"launch_id": current_id, "pid": 2002, "process_start_time": current_birth}),
+        encoding="utf-8",
+    )
+
+    active_exited = [False]
+    passive_exited = [False]
+
+    class _ShutdownClient:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def shutdown(self) -> dict[str, Any]:
+            passive_exited[0] = True
+            return {"ok": True}
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active)
+        if port == 53971
+        else (_passive_health(active, pid=2002) if port == 63248 and not passive_exited[0] else None)
+    )
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(writer_reconcile, "BridgeClient", _ShutdownClient)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(
+        diagnostics,
+        "process_start_time",
+        lambda pid: "134431568397396069" if pid == 1001 else current_birth,
+    )
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(
+            pid, start, exited_ref=active_exited if pid == 1001 else passive_exited,
+        ),
+    )
+    monkeypatch.setattr(
+        process_exit,
+        "observe_original_exit",
+        lambda pid, start: (pid == 2002 and start == stale_birth)
+        or (pid == 2002 and start == current_birth and passive_exited[0]),
+    )
+
+    res = writer_reconcile.reconcile_writer(tmp_path)
+    assert res["ok"] is True
+    assert res["breadcrumb_cleared"] is True
+    assert sorted(res["cleaned_receipts"]) == sorted([stale_path.name, current_path.name])
+    assert not stale_path.exists() and not current_path.exists()
+
+
+@pytest.mark.parametrize("bad_state", [[], {}, 42, True])
+def test_reconcile_writer_cli_rejects_non_string_breadcrumb_state_as_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], bad_state: Any,
+) -> None:
+    """Malformed non-string breadcrumb states (e.g. [] or {}) must produce a structured
+    WriterReconcileError JSON refusal rather than an unhandled TypeError traceback."""
+    rec = _write_cutover(tmp_path, old=_active_row(), new_port=63248, state="started")
+    rec["state"] = bad_state
+    (tmp_path / "cutover.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    core = Mock()
+    core._json_out.side_effect = lambda obj: print(json.dumps(obj))
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(writer_reconcile, "config_dir", lambda: tmp_path)
+
+    with pytest.raises(SystemExit) as exc_info:
+        writer_reconcile.reconcile_writer_cli(argparse.Namespace(json=True))
+    assert exc_info.value.code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False
+    assert "unsupported cutover breadcrumb state" in out["error"]
+
