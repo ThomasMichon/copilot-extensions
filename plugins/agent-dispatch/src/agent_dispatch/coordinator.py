@@ -164,6 +164,7 @@ def create_app(
     periodic_relevance_interval: float = 0.0,
     consumer_telemetry: Any = LEGACY,
     local_control_ipc: bool = False,
+    native_lifecycle: bool = False,
 ) -> FastAPI:
     """Build the coordinator app over an existing :class:`TaskQueue`.
 
@@ -485,19 +486,15 @@ def create_app(
         # self-retire, and a claim mid-flight is never dropped.
         self_retire_task = None
         _sr_enabled, _sr_poll, _sr_confirmations = _self_retire_settings()
-        # Slot-ownership observability (process-slot-ownership Phase 5): a small,
-        # continuously-updated status dict `/health` renders under `"slot"` so an
-        # operator (or `agent-dispatch health`) can see this loop's own view of
-        # itself without grepping logs -- armed?, generation, confirms toward
-        # self-retire. Purely observational; never read by the loop's own logic.
+        # Native replacements leave retirement and recovery to the cutover owner.
         _app.state.self_retire_status = {
-            "enabled": _sr_enabled,
+            "enabled": _sr_enabled and not native_lifecycle,
             "armed": False,
             "generation": None,
             "superseded": False,
             "confirms": 0,
         }
-        if _sr_enabled:
+        if _sr_enabled and not native_lifecycle:
             async def _self_retire_loop() -> None:
                 import os as _os
 
@@ -604,11 +601,11 @@ def create_app(
         abandoned_passive_reap_task = None
         _apr_enabled, _apr_poll, _apr_grace = _abandoned_passive_reap_settings()
         _app.state.abandoned_passive_reap_status = {
-            "enabled": _apr_enabled,
+            "enabled": _apr_enabled and not native_lifecycle,
             "armed": False,
             "last_outcome": None,
         }
-        if _apr_enabled:
+        if _apr_enabled and not native_lifecycle:
             async def _abandoned_passive_reap_loop() -> None:
                 import os as _os
 
@@ -687,7 +684,7 @@ def create_app(
         # with ``AGENT_DISPATCH_SELF_UPDATE=0`` -- see ``_self_update_settings``.
         self_update_task = None
         _su_enabled, _su_poll, _su_confirmations, _su_cooldown = _self_update_settings()
-        if _su_enabled:
+        if _su_enabled and not native_lifecycle:
             async def _self_update_loop() -> None:
                 import os as _os
 

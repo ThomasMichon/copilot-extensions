@@ -1,0 +1,9 @@
+{
+  "comment": "Gate selected native coordinator startup on private preparation and exact writer admission",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

@@ -14,7 +14,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
 
@@ -37,6 +37,9 @@ from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, require_un
 from .registrar_discovery import RegistrarSources
 from .rendezvous import clear_endpoint, write_endpoint
 from .single_instance import SingleInstance
+
+if TYPE_CHECKING:
+    from .native_coordinator_start import ActivatedCoordinatorSocket, NativeCoordinatorStart
 
 log = logging.getLogger("agent-dispatch.server")
 
@@ -116,10 +119,13 @@ def build_app(
     replay_consumer_factory: Callable[..., Any] | None = None,
     local_control_ipc: bool = False,
     writer_epoch: QueueWriterEpoch | None = None,
+    native: ActivatedCoordinatorSocket | None = None,
 ) -> FastAPI:
     """Construct the coordinator; only a trusted embedding selects replay or an epoch."""
     cfg = cfg or _default_config()
     database = Path(cfg.db_path).expanduser()
+    if native is not None and writer_epoch is not native.writer_epoch:
+        raise WriterEpochRefused("native coordinator requires its admitted writer epoch")
     if writer_epoch is None:
         require_unenrolled_queue(database)
     elif writer_epoch.database != database.absolute():
@@ -171,7 +177,7 @@ def build_app(
         orphan_grace=cfg.orphan_grace, wake_interval=0.25,
         handoff_fallback_enabled=cfg.handoff_fallback_enabled,
         handoff_fallback_grace=cfg.handoff_fallback_grace,
-        wake_is_active=_owns_active_route,
+        wake_is_active=_owns_active_route if native is None else native.owns_route,
         replay_consumer_factory=replay_consumer_factory,
         cohort_sources=RegistrarSources(),
         pool_publication_enabled=cfg.pool_publication_enabled,
@@ -182,6 +188,7 @@ def build_app(
         ),
         consumer_telemetry=telemetry_policy,
         local_control_ipc=local_control_ipc,
+        native_lifecycle=native is not None,
     )
     from .source_start import behavior_identity, config_identity
 
@@ -419,7 +426,29 @@ def _clear_routing() -> None:
 
 
 @daemon_entrypoint("agent-dispatch-coordinator", source=__file__, purpose="production")
-def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = False) -> None:
+def serve(
+    cfg: Config | None = None, *, passive: bool = False, force: bool = False,
+    native_start: NativeCoordinatorStart | None = None,
+) -> None:
+    """Run ordinary startup, or an explicitly admitted native invocation."""
+    if native_start is None:
+        _serve(cfg, passive=passive, force=force)
+        return
+    from zdd.native_passive_unit import NativePreparationError
+
+    from .config import federation_enabled
+    from .native_coordinator_start import NativeCoordinatorStart
+
+    if type(native_start) is not NativeCoordinatorStart or cfg is None or passive or force or federation_enabled():
+        raise NativePreparationError("native coordinator cannot use ordinary startup or unmanaged federation")
+    with native_start.socket_after_activation(cfg) as native:
+        _serve(cfg, native=native)
+
+
+def _serve(
+    cfg: Config | None, *, passive: bool = False, force: bool = False,
+    native: ActivatedCoordinatorSocket | None = None,
+) -> None:
     """Bind and serve the coordinator (blocking).
 
     Stage C: the coordinator binds an **OS-assigned** ephemeral port
@@ -458,7 +487,7 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
 
     cfg = cfg or _default_config()
     start_lock: SingleInstance | None = None
-    if not passive:
+    if not passive and native is None:
         # Keyed by routing_dir() -- the directory the actual raced-over
         # resource (the zdd routing table) lives in -- not run_dir(), which
         # has an independent AGENT_DISPATCH_* override and so would not
@@ -506,7 +535,7 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                 )
     try:
         app = None
-        sock = None
+        sock = None if native is None else native.socket
         fed_runner = None
         route_published = False
         try:
@@ -533,13 +562,26 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
             except Exception as exc:
                 log.warning("could not start OS-authenticated local control IPC (%s)", exc)
                 _local_control_server = None
-        app = build_app(cfg, local_control_ipc=_local_control_server is not None)
+        if native is None:
+            app = build_app(cfg, local_control_ipc=_local_control_server is not None)
+        else:
+            lease = native.writer_epoch.acquire()
+            try:
+                if not native.owns_route():
+                    raise WriterEpochRefused("native coordinator route changed before application startup")
+                app = build_app(
+                    cfg, local_control_ipc=_local_control_server is not None,
+                    writer_epoch=native.writer_epoch, native=native,
+                )
+            finally:
+                lease.close()
         if _local_control_server is not None:
             _local_control_server.set_app(app)
         # Stage C: pre-bind the listening socket ourselves so we can capture the
         # OS-assigned port and advertise the *actual* endpoint before serving. Passing
         # the already-bound socket to uvicorn avoids a fixed-port reservation entirely.
-        sock = _bind_listen_socket(cfg.host, _server_bind_port())
+        if sock is None:
+            sock = _bind_listen_socket(cfg.host, _server_bind_port())
         bound_port = sock.getsockname()[1]
         global _wake_route_owned, _pending_discovery
         _wake_route_owned = False
@@ -547,22 +589,24 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
         # Publish the zdd routing table and discovery endpoint inside the
         # selection-checked publication lease (skipped while passive) so a
         # deselected generation aborts before advertising or serving.
-        _publish_routing(
-            cfg,
-            bound_port,
-            passive=passive,
-            advertise_fn=None if passive else lambda: advertise_endpoint(replace(cfg, port=bound_port)),
-        )
-        route_published = not passive
-        _wake_route_owned = not passive
+        if native is None:
+            _publish_routing(
+                cfg,
+                bound_port,
+                passive=passive,
+                advertise_fn=None if passive else lambda: advertise_endpoint(replace(cfg, port=bound_port)),
+            )
+            route_published = not passive
+            _wake_route_owned = not passive
         # Record the *actually-running* version so the launch-path reconciler can tell
         # a lagging live coordinator from an up-to-date on-disk manifest (dotfiles
         # #533). Best-effort; a dead-pid/missing file is treated as absent by readers.
         from .runtime_version import write_running_version
 
-        if not passive:
+        if not passive and native is None:
             write_running_version()
-        fed_runner = _maybe_start_federation(drain_gate=app.state.drain_gate)
+        if native is None:
+            fed_runner = _maybe_start_federation(drain_gate=app.state.drain_gate)
         app.state.federation_runner = fed_runner
         server = uvicorn.Server(
             uvicorn.Config(
@@ -659,7 +703,7 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                         _local_control_server.close()
                     finally:
                         _local_control_server = None
-                if route_published or _wake_route_owned or passive:
+                if native is None and (route_published or _wake_route_owned or passive):
                     _clear_routing()
                     clear_endpoint(run_dir(), owner_pid=os.getpid())
                 if app is not None and hasattr(app.state, "queue"):
