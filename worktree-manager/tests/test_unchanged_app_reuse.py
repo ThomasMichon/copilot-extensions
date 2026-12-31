@@ -31,7 +31,13 @@ def _init_repo(tmp_path: Path) -> tuple[Path, str, str, str, str]:
     _git(repo, "init", "--quiet")
     _git(repo, "config", "user.name", "Fixture")
     _git(repo, "config", "user.email", "fixture@example.invalid")
-    (repo / "pyproject.toml").write_text('[project]\nname = "root"\n', encoding="utf-8")
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "root"\n[tool.copilot-extensions.python-projects]\nfleet-manager = "fleet-manager"\n',
+        encoding="utf-8",
+    )
+    fm_dir = repo / "fleet-manager" / "src" / "fleet_manager"
+    fm_dir.mkdir(parents=True)
+    (fm_dir / "__init__.py").write_text("F = 1\n", encoding="utf-8")
     for plugin in ("agent-vault", "agent-bridge", "agent-worktrees"):
         pdir = repo / "plugins" / plugin
         pdir.mkdir(parents=True)
@@ -76,6 +82,16 @@ def _stamp_installed_app(
     (slot / py_rel).parent.mkdir(parents=True, exist_ok=True)
     (slot / py_rel).write_bytes(b"python")
     (slot / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (slot / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (slot / "pyproject.toml").write_text(f'[project]\nname = "{component}"\nversion = "1.0.0"\n', encoding="utf-8")
+    top_mod = component.replace("-", "_")
+    sp = (
+        slot / ".venv" / "Lib" / "site-packages"
+        if os.name == "nt"
+        else slot / ".venv" / "lib" / "python3.12" / "site-packages"
+    )
+    (sp / top_mod).mkdir(parents=True, exist_ok=True)
+    (sp / top_mod / "__init__.py").write_text("# pkg\n", encoding="utf-8")
     (app_root / "current-version").write_text(version + "\n", encoding="utf-8")
     (app_root / "last-known-good").write_text(version + "\n", encoding="utf-8")
     if component != "worktree-manager":
@@ -172,6 +188,23 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
 
+    # 4b. Non-plugins standalone dependency change (fleet-manager) invalidates agent-vault when listed in distributions.
+    _stamp_installed_app(
+        apps, "agent-vault", commit=c_mv, tree=t_mv,
+        distributions={"agent-vault": {"version": "1.0.0"}, "fleet-manager": {"version": "1.0.0"}},
+    )
+    (repo / "fleet-manager" / "src" / "fleet_manager" / "__init__.py").write_text("F = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--quiet", "-m", "change standalone fleet-manager")
+    c_fm = _git(repo, "rev-parse", "HEAD")
+    t_fm = _git(repo, "rev-parse", "HEAD^{tree}")
+    resolved_fm = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c_fm, t_fm, c_fm, main_head=c_fm)
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved_fm, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+
     # 5. Shared libs/ change invalidates cross-commit reuse for ALL apps.
     (repo / "libs" / "agent-procutil" / "lib.py").write_text("L = 2\n", encoding="utf-8")
     _git(repo, "add", ".")
@@ -258,6 +291,31 @@ def test_unhealthy_mismatched_or_forced_slots_never_reuse_and_never_veto(tmp_pat
     ) is None
     pyvenv.write_text("home = /usr/bin\n", encoding="utf-8")
 
+    # Missing uv.lock -> returns None.
+    uv_lock = slot_dir / "uv.lock"
+    uv_lock.unlink()
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    uv_lock.write_text("version = 1\n", encoding="utf-8")
+
+    # Missing installed package in site-packages -> returns None.
+    sp = (
+        slot_dir / ".venv" / "Lib" / "site-packages"
+        if os.name == "nt"
+        else slot_dir / ".venv" / "lib" / "python3.12" / "site-packages"
+    )
+    pkg_init = sp / "agent_vault" / "__init__.py"
+    pkg_init.unlink()
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    pkg_init.write_text("# pkg\n", encoding="utf-8")
+
     # Missing install-success.json -> returns None for non-Manager apps.
     (slot_dir / "install-success.json").unlink()
     assert reuse.installed_slot_if_reusable(
@@ -266,10 +324,11 @@ def test_unhealthy_mismatched_or_forced_slots_never_reuse_and_never_veto(tmp_pat
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
 
-    # CLI exclusion flags disable reuse cleanly.
+    # CLI exclusion flags and unrecognized options disable reuse cleanly.
     assert reuse.parse_reuse_exclusions(["--force"]) == (False, frozenset())
     assert reuse.parse_reuse_exclusions(["--recreate-venv"]) == (False, frozenset())
     assert reuse.parse_reuse_exclusions(["--repair-engine", "foo"]) == (False, frozenset())
+    assert reuse.parse_reuse_exclusions(["--bogus-unknown-flag"]) == (False, frozenset())
     assert reuse.parse_reuse_exclusions(["--force-runtime", "agent-vault"]) == (True, frozenset({"agent-vault"}))
     assert reuse.parse_reuse_exclusions(["--auto", "--no-anchor-sync"]) == (True, frozenset())
 
@@ -489,4 +548,11 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     suite_force = runtime_source_update.prepare_suite(None, ["--force"], runtime_source=resolved_c1)
     assert suite_force.all_runtimes_current is False
     assert prepared_calls == [("agent-bridge", "agent-vault", "agent-worktrees")]
+
+    # 4. With unknown --force-runtime or unknown flag: disables reuse so engine validates them.
+    for bad_args in (["--force-runtime", "nonexistent"], ["--unknown-option"]):
+        prepared_calls.clear()
+        suite_bad = runtime_source_update.prepare_suite(None, bad_args, runtime_source=resolved_c1)
+        assert suite_bad.all_runtimes_current is False
+        assert prepared_calls == [("agent-bridge", "agent-vault", "agent-worktrees")]
 

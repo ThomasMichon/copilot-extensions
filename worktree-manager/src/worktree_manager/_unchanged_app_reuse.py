@@ -191,6 +191,41 @@ def _changed_paths_between(
     return paths
 
 
+def _declared_python_project_dirs(
+    checkout: Path,
+    target_commit: str,
+    *,
+    deadline: float,
+    environment: dict[str, str] | None,
+    cache: dict[tuple[Path, str], dict[str, str]],
+) -> dict[str, str]:
+    key = (checkout, target_commit)
+    if key in cache:
+        return cache[key]
+    from . import source_config
+
+    result: dict[str, str] = {}
+    try:
+        text = _git(
+            checkout, "show", f"{target_commit}:pyproject.toml",
+            deadline=deadline, environment=environment,
+        )
+        data = source_config.tomllib.loads(text)
+    except (SourceAcquisitionError, UnicodeError, ValueError):
+        cache[key] = result
+        return result
+    if isinstance(data, dict):
+        tool = data.get("tool")
+        settings = tool.get("copilot-extensions") if isinstance(tool, dict) else None
+        locations = settings.get("python-projects") if isinstance(settings, dict) else None
+        if isinstance(locations, dict):
+            for proj_name, rel_dir in locations.items():
+                if isinstance(proj_name, str) and isinstance(rel_dir, str) and rel_dir.strip("/"):
+                    result[_normalize_dist(proj_name)] = rel_dir.strip("/").replace("\\", "/")
+    cache[key] = result
+    return result
+
+
 def _component_unchanged_across_commits(
     component: str,
     distributions: Mapping[str, Any],
@@ -201,6 +236,7 @@ def _component_unchanged_across_commits(
     deadline: float,
     environment: dict[str, str] | None,
     git_diff_cache: dict[tuple[Path, str, str], frozenset[str] | None],
+    project_dirs_cache: dict[tuple[Path, str], dict[str, str]] | None = None,
 ) -> bool:
     changed = _changed_paths_between(
         checkout, source_commit, target_commit,
@@ -210,9 +246,17 @@ def _component_unchanged_across_commits(
         return False
     if not changed:
         return True
+    pdirs = _declared_python_project_dirs(
+        checkout, target_commit,
+        deadline=deadline, environment=environment,
+        cache=project_dirs_cache if project_dirs_cache is not None else {},
+    )
     affected_prefixes: list[str] = list(_SHARED_CHANGE_PREFIXES)
+    norm_comp = _normalize_dist(component)
     if component == "worktree-manager":
         affected_prefixes.append("worktree-manager/")
+    elif norm_comp in pdirs:
+        affected_prefixes.append(f"{pdirs[norm_comp]}/")
     else:
         # Only cross-commit-reuse ordinary plugins/<component> packages; non-standard
         # standalone layouts conservatively require exact commit equality.
@@ -229,12 +273,50 @@ def _component_unchanged_across_commits(
     for dist_name in distributions:
         if isinstance(dist_name, str) and dist_name:
             norm = _normalize_dist(dist_name)
-            if norm != component:
+            if norm != norm_comp:
                 affected_prefixes.append(f"plugins/{norm}/")
+                affected_prefixes.append(f"{norm}/")
+                if norm in pdirs:
+                    affected_prefixes.append(f"{pdirs[norm]}/")
     for rel in changed:
         if rel in _SHARED_CHANGE_FILES or any(rel.startswith(prefix) for prefix in affected_prefixes):
             return False
     return True
+
+
+def _installed_module_present(venv_dir: Path, module_spec: object) -> bool:
+    if not isinstance(module_spec, str) or not module_spec:
+        return False
+    top_module = module_spec.partition(":")[0].partition(".")[0]
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top_module):
+        return False
+    site_dirs: list[Path] = []
+    if os.name == "nt":
+        sp = venv_dir / "Lib" / "site-packages"
+        if not _is_indirect(venv_dir / "Lib") and not _is_indirect(sp) and sp.is_dir():
+            site_dirs.append(sp)
+    else:
+        lib_dir = venv_dir / "lib"
+        if not _is_indirect(lib_dir) and lib_dir.is_dir():
+            try:
+                for child in sorted(lib_dir.iterdir()):
+                    if child.name.startswith("python") and not _is_indirect(child) and child.is_dir():
+                        sp = child / "site-packages"
+                        if not _is_indirect(sp) and sp.is_dir():
+                            site_dirs.append(sp)
+            except OSError:
+                return False
+    for sp in site_dirs:
+        pkg_dir = sp / top_module
+        if (
+            not _is_indirect(pkg_dir)
+            and pkg_dir.is_dir()
+            and _ordinary_file(pkg_dir / "__init__.py", max_bytes=1 << 20) is not None
+        ):
+            return True
+        if _ordinary_file(sp / f"{top_module}.py", max_bytes=1 << 20) is not None:
+            return True
+    return False
 
 
 def installed_slot_if_reusable(
@@ -247,6 +329,7 @@ def installed_slot_if_reusable(
     deadline: float,
     environment: dict[str, str] | None = None,
     git_diff_cache: dict[tuple[Path, str, str], frozenset[str] | None] | None = None,
+    project_dirs_cache: dict[tuple[Path, str], dict[str, str]] | None = None,
     is_complete_fn: IsCompleteFn | None = None,
     publication_current_fn: PublicationCurrentFn | None = None,
 ) -> str | None:
@@ -275,7 +358,9 @@ def installed_slot_if_reusable(
     python_rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
     python_bin = venv_dir / python_rel
     if (
-        _is_indirect(venv_dir)
+        _ordinary_file(slot / "uv.lock") is None
+        or _ordinary_file(slot / "pyproject.toml", max_bytes=1 << 20) is None
+        or _is_indirect(venv_dir)
         or _ordinary_file(venv_dir / "pyvenv.cfg", max_bytes=65536) is None
         or _is_indirect(python_bin.parent)
         or _is_indirect(python_bin)
@@ -308,6 +393,8 @@ def installed_slot_if_reusable(
 
     app_doc = _read_json(slot / "application.json")
     if app_doc is None or app_doc.get("name") != component:
+        return None
+    if not _installed_module_present(venv_dir, app_doc.get("module")):
         return None
     construction = app_doc.get("construction")
     if not isinstance(construction, dict):
@@ -345,6 +432,7 @@ def installed_slot_if_reusable(
             component, distributions,
             checkout=resolved.checkout, source_commit=source_commit, target_commit=resolved.commit,
             deadline=deadline, environment=environment, git_diff_cache=cache,
+            project_dirs_cache=project_dirs_cache,
         ):
             return None
 
@@ -359,8 +447,18 @@ def installed_slot_if_reusable(
 
 
 def parse_reuse_exclusions(arguments: Sequence[str]) -> tuple[bool, frozenset[str]]:
-    """Return ``(reuse_allowed, forced_components)`` from forwarded update CLI arguments."""
+    """Return ``(reuse_allowed, forced_components)`` from forwarded update CLI arguments.
+
+    Any unrecognized flag or positional token disables reuse so the normal
+    preparation and engine CLI validation paths reject invalid arguments.
+    """
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--auto", action="store_true")
+    parser.add_argument("--no-anchor-sync", action="store_true")
+    parser.add_argument("--no-prune-pivots", action="store_true")
+    parser.add_argument("--no-manager", action="store_true")
+    parser.add_argument("--no-project-controller", action="store_true")
+    parser.add_argument("--skip-modules", nargs="*")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--recreate-venv", action="store_true")
     parser.add_argument("--repair-engine", nargs="?")
@@ -370,11 +468,12 @@ def parse_reuse_exclusions(arguments: Sequence[str]) -> tuple[bool, frozenset[st
     parser.add_argument("--plugin", action="append")
     parser.add_argument("--force-runtime", action="append")
     try:
-        opts, _unknown = parser.parse_known_args(list(arguments))
+        opts, unknown = parser.parse_known_args(list(arguments))
     except argparse.ArgumentError:
         return False, frozenset()
     if (
-        opts.force
+        unknown
+        or opts.force
         or opts.recreate_venv
         or opts.repair_engine is not None
         or opts.dry_run
@@ -403,6 +502,7 @@ def find_reusable_applications(
     """Return ``{component: slot_version}`` for every component verified healthy and unchanged."""
     env_snapshot = current_marker_environment() if marker_env is None else marker_env
     diff_cache: dict[tuple[Path, str, str], frozenset[str] | None] = {}
+    project_dirs_cache: dict[tuple[Path, str], dict[str, str]] = {}
     reusable: dict[str, str] = {}
     for component in components:
         if component in forced_components:
@@ -416,6 +516,7 @@ def find_reusable_applications(
             deadline=deadline,
             environment=environment,
             git_diff_cache=diff_cache,
+            project_dirs_cache=project_dirs_cache,
             is_complete_fn=is_complete_fn,
             publication_current_fn=publication_current_fn,
         )
