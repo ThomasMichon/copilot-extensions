@@ -920,6 +920,8 @@ class DriverRemoteVenueTransport:
             if reg.boot_id is None or reg.host_start_ticks is None:
                 return False
             if reg.pidns and not await self._filter_live_remote_registrations([reg], pin_instance=True):
+                if await self.list_registrations_for_end(reg.session_id):
+                    return False
                 self._secrets.pop((reg.session_id, reg.launch_id), None)
                 return True
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)

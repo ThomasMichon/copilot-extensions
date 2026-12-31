@@ -600,7 +600,7 @@ class LocalDriverVenueTransport:
 
     async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
         if await self.confirm_end_absence(reg.session_id, reg):
-            return True
+            return not await self.list_registrations_for_end(reg.session_id)
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is None:
             return False

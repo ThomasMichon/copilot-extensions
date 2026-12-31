@@ -105,6 +105,14 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         except Exception:
             return False
 
+    def _retain_end_worktree(self, session_id: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        db = facade._legacy_db()
+        record = facade._registry.get(session_id)
+        if db is not None and record is not None and callable(getattr(db, "retain_worktree_for_exact_end", None)):
+            facade._ensure_db_session_row(db, record, session_id)
+            db.retain_worktree_for_exact_end(session_id)
+
     def _sync_legacy_db_status(
         self,
         session_id: str,

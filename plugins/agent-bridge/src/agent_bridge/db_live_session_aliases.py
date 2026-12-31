@@ -26,6 +26,7 @@ from collections.abc import Callable
 from typing import Any, NamedTuple, cast
 
 from .db_core import LIVE_SESSION_STALE_SECONDS, local_pid_alive
+from .db_end_retirement import retirement_held_sql
 from .live_producer_events import ProducerFold, ProducerPin
 from .ordinary_resume_gates import (
     clear_orphaned_ordinary_resume_gate,
@@ -95,7 +96,7 @@ _REGISTER_SQL = (
     "        AND wo.worktree_id = ? AND ? IS NOT NULL) "
     "    OR (wo.worktree_id = ? AND ? IS NOT NULL)"
     "  ) "
-    "    AND s.status IN ('created', 'starting', 'running', 'idle')"
+    f"    AND (s.status IN ('created', 'starting', 'running', 'idle') OR {retirement_held_sql()})"
     ") "
     "AND NOT EXISTS ("
     "  SELECT 1 FROM sessions s "
@@ -171,7 +172,7 @@ _REGISTER_SQL = (
     "        AND wo.worktree_id = ? AND ? IS NOT NULL) "
     "    OR (wo.worktree_id = ? AND ? IS NOT NULL)"
     "  ) "
-    "    AND s.status IN ('created', 'starting', 'running', 'idle')"
+    f"    AND (s.status IN ('created', 'starting', 'running', 'idle') OR {retirement_held_sql()})"
     ") "
     "AND NOT EXISTS ("
     "  SELECT 1 FROM sessions s "

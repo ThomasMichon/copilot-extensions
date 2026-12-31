@@ -321,6 +321,13 @@ class _SessionsMixin:
                 membership=True,
             )
 
+    def retain_worktree_for_exact_end(self, session_id: str) -> None:
+        from .db_end_retirement import retain_assignment
+
+        self = cast("Database", self)
+        with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
+            retain_assignment(conn, session_id)
+
     def update_session_stopped(
         self, session_id: str, now: float, background_recovery_enabled: bool,
     ) -> bool:
@@ -565,6 +572,10 @@ class _SessionsMixin:
         """
         self = cast("Database", self)
         with self._runtime_transaction(write=True) as conn:
+            from .db_end_retirement import retirement_held
+
+            if retirement_held(conn, session_id=predecessor_id):
+                raise RuntimeError("Exact end still owns the predecessor worktree assignment")
             conn.execute(
                 "UPDATE sessions SET successor_id=?, handoff_at=?, "
                 "config_json=CASE WHEN json_valid(config_json)=1 "
@@ -609,6 +620,8 @@ class _SessionsMixin:
         ]
 
     def delete_session(self, session_id: str, *, release_ownership: bool = False) -> None:
+        from .db_end_retirement import remove_retirement_hold_for_deletion
+
         self = cast("Database", self)
         self.flush()
         with self._write_lock:
@@ -640,6 +653,7 @@ class _SessionsMixin:
 
                 removed(conn, session_id)
                 conn.execute("DELETE FROM pending_prompts WHERE session_id=?", (session_id,))
+                remove_retirement_hold_for_deletion(conn, session_id, release_ownership=release_ownership)
                 if release_ownership:
                     from .placement_resume import release_or_transfer_worktree_ownership_in_tx
 

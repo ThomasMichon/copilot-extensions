@@ -409,15 +409,18 @@ class CoreV2SessionFacade(
     ) -> None:
         from .adopted_reconcile import sync_effective_state
         eff_state = sync_effective_state(self, snap)
+        preserve_ownership = preserve_ownership or bool(
+            getattr(self._engine.get_actor(snap.session_id), "_preserve_end_ownership", False)
+        )
+        if preserve_ownership and eff_state is SessionState.STOPPED:
+            self._retain_end_worktree(snap.session_id)
         self._registry.update_runtime(
             snap.session_id, state=eff_state, launch_id=snap.launch_id, last_acked=snap.last_acked,
             acp_session_id=acp_session_id, background_recovery_enabled=background_recovery_enabled,
         )
         self._sync_legacy_db_status(
             snap.session_id, STATE_TO_STATUS[eff_state].value, acp_session_id=acp_session_id,
-            preserve_ownership=preserve_ownership or bool(
-                getattr(self._engine.get_actor(snap.session_id), "_preserve_end_ownership", False)
-            ),
+            preserve_ownership=preserve_ownership,
         )
 
     async def _connect_driver_if_supported(
@@ -806,8 +809,12 @@ class CoreV2SessionFacade(
             if _require_end_stop else None
         )
         can_adopt_for_stop = not reap_host and not _automatic_reap and cancel_turn
-        if not force:
+
+        def require_stop_not_busy() -> None:
             from agent_bridge.session_manager import SessionBusyError
+
+            if force:
+                return
             if (reap_host or _automatic_reap) and sid in self._reattach_pending:
                 raise SessionBusyError(sid, ["reattach_pending"])
             if _automatic_reap and sid in self._adopted_hosts:
@@ -816,6 +823,8 @@ class CoreV2SessionFacade(
                 sid, actor, include_in_flight=(reap_host or _automatic_reap), allow_unadopted=can_adopt_for_stop,
             ):
                 raise SessionBusyError(sid, busy_items)
+
+        require_stop_not_busy()
         if replay is not None:
             return self._view_from_record(self._require_record(sid), snapshot=replay)
 
@@ -851,6 +860,7 @@ class CoreV2SessionFacade(
                     snap = await self._stop_exact_end(sid, actor, dedup_key, force=force)
                 elif keyed_reap:
                     def admit_reap() -> None:
+                        require_stop_not_busy()
                         actor._preserve_end_ownership = False
                         self._admit_stop_turn(sid, cancel_turn=cancel_turn, ending=False)
 

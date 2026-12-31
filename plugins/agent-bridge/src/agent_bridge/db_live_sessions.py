@@ -588,24 +588,28 @@ class _LiveSessionsMixin(LiveControlsMixin):
         A non-``reclaim`` claim succeeds only when **no fresh live CLI** holds
         the worktree **and** any existing reservation is either ours or owned by
         a session that is no longer active (running/idle) -- so a stale
-        reservation from a crashed/ended owner is reclaimable but a live owner's
-        is not. ``reclaim=True`` (take-over) force-takes the reservation
-        unconditionally: the caller has just terminated the interactive CLI and
-        intends to own the freed worktree.
+        reservation from a crashed/ended owner is reclaimable unless exact end
+        is still retiring it. ``reclaim=True`` only overrides ordinary claims.
 
         Returns True if the reservation is now held by ``session_id``, False if
         another party holds it (a fresh live CLI, or another active owner).
         """
+        from .db_end_retirement import retirement_held_sql
+
+        held = retirement_held_sql()
         if reclaim:
-            self.execute_write(
+            cur = self.execute_write(
                 "INSERT INTO worktree_ownership "
                 "(worktree_id, session_id, reserved_at, updated_at) "
                 "VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(worktree_id) DO UPDATE SET "
-                "session_id=excluded.session_id, updated_at=excluded.updated_at",
+                "session_id=excluded.session_id, updated_at=excluded.updated_at "
+                "WHERE worktree_ownership.session_id=excluded.session_id OR NOT EXISTS ("
+                "SELECT 1 FROM sessions s WHERE s.id=worktree_ownership.session_id "
+                f"AND {held})",
                 (worktree_id, session_id, now, now),
             )
-            return True
+            return cur.rowcount == 1
         cutoff = now - stale_seconds
         cur = self.execute_write(
             "INSERT INTO worktree_ownership "
@@ -622,7 +626,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
             "    OR NOT EXISTS ("
             "      SELECT 1 FROM sessions s "
             "      WHERE s.id = worktree_ownership.session_id "
-            "        AND s.status IN ('running', 'idle')"
+            f"        AND (s.status IN ('running', 'idle') OR {held})"
             "    )"
             "  ) AND NOT EXISTS ("
             "    SELECT 1 FROM live_sessions "

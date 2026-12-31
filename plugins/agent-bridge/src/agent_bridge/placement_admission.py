@@ -30,6 +30,7 @@ from .placement_resume import (
     resume_placement_guard as resume_placement_guard,
 )
 from .singleton_anchor import anchor_session_key, repo_name_from_anchor_key
+from .db_end_retirement import retirement_held_sql
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
@@ -44,11 +45,13 @@ _DIR_OWNERSHIP_PREFIX = "dir:"
 _ACTIVE_SESSION_STATUSES = frozenset({"created", "starting", "running", "idle"})
 _ACTIVE_OR_UNSUPERSEDED_SQL = (
     "(successor_id IS NULL OR status IN ('created', 'starting', 'running', 'idle') "
-    "OR (json_valid(config_json) = 1 AND json_extract(config_json, '$.placement_reactivated') = 1))"
+    "OR (json_valid(config_json) = 1 AND json_extract(config_json, '$.placement_reactivated') = 1) "
+    f"OR {retirement_held_sql('')})"
 )
 _JOIN_ACTIVE_OR_UNSUPERSEDED_SQL = (
     "(s.successor_id IS NULL OR s.status IN ('created', 'starting', 'running', 'idle') "
-    "OR (json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_reactivated') = 1))"
+    "OR (json_valid(s.config_json) = 1 AND json_extract(s.config_json, '$.placement_reactivated') = 1) "
+    f"OR {retirement_held_sql()})"
 )
 
 

@@ -569,6 +569,30 @@ async def test_exact_local_stop_never_signals_after_an_unconfirmed_authenticated
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [False, True])
+async def test_exact_stop_cannot_use_pid_absence_while_registrar_still_lists_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: bool,
+) -> None:
+    reg = HostRegistration("sess-1", _LAUNCH_ID, 50007, 4001, 9001, _BOOT_ID, _PIDNS)
+
+    async def retained_registration(_sid: str) -> list[HostRegistration]:
+        return [reg]
+
+    async def no_dispatch() -> None:
+        pytest.fail("the fixture must not dispatch")
+
+    venue: DriverRemoteVenueTransport | LocalDriverVenueTransport
+    if remote:
+        venue = DriverRemoteVenueTransport(_FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"])
+        monkeypatch.setattr(venue, "_filter_live_remote_registrations", lambda *_a, **_kw: asyncio.sleep(0, result=[]))
+    else:
+        venue = LocalDriverVenueTransport(child_argv=["copilot"], bundle_path=tmp_path / "unused.pyz")
+        monkeypatch.setattr(venue, "confirm_end_absence", lambda *_: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(venue, "list_registrations_for_end", retained_registration)
+    assert not await venue.stop_exact_host(reg, before_dispatch=no_dispatch)
+
+
+@pytest.mark.asyncio
 async def test_same_boot_dead_and_reused_pids_filtered_remote_and_local(
     tmp_path: Path,
 ) -> None:

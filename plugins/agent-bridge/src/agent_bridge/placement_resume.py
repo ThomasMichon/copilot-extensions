@@ -663,6 +663,10 @@ def release_or_transfer_worktree_ownership_in_tx(
     now: float | None = None,
 ) -> int:
     """Release ``worktree_ownership`` or transfer it to an active handoff successor."""
+    from .db_end_retirement import retirement_held
+
+    if retirement_held(conn, session_id=session_id, worktree_id=worktree_id):
+        return 0
     if session_id is not None:
         replacement = conn.execute(
             "SELECT id FROM sessions "

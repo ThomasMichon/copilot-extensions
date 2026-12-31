@@ -557,6 +557,23 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
         _facade._sync_record(stopped_actor.snapshot())
         assignment = db.get_worktree_ownership("exact-end-worktree")
         assert assignment is not None and assignment["session_id"] == sid
+        from agent_bridge.db import Database
+        from agent_bridge.placement_admission import local_machine_key
+
+        restarted_db = Database(db.db_path)
+        try:
+            assert restarted_db.release_worktree_ownership(session_id=sid) == 0
+            for reclaim in (False, True):
+                assert not restarted_db.reserve_worktree_ownership(
+                    "exact-end-worktree", "unrelated-fixture", now=time.time(), reclaim=reclaim,
+                )
+            assert restarted_db.register_live_session(
+                session_id="unrelated-cli", machine=local_machine_key(), cwd=str(tmp_path),
+                worktree_id="exact-end-worktree", repo="fixture", branch="dev",
+                pid=9231, role="worker", now=time.time(),
+            ) == "reserved"
+        finally:
+            restarted_db.close()
         db.execute_write("DROP TRIGGER refuse_session_deletion")
 
         r_end = client.post(
@@ -672,6 +689,74 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
         await facade.shutdown_core_v2()
         await observers.aclose()
         db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_ordinary_keyed_reap_rechecks_late_acp_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pending: bool,
+) -> None:
+    from agent_bridge.db import Database
+    from agent_bridge.session_manager import SessionBusyError, SessionManager
+    from test_session_quiescence_and_reattach import _emit_settled_tool
+
+    _stub_v2_platform(monkeypatch)
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    db = Database(tmp_path / "bridge.db")
+    registry = SessionRegistryStore(tmp_path / "registry.db")
+    transport = _FakeTransport()
+    entered, release = asyncio.Event(), asyncio.Event()
+    stopping: asyncio.Task[Any] | None = None
+    async with _running_incumbent() as incumbent:
+        class TrackedDriver(_FakeDriver):
+            acp_client = incumbent
+
+        engine = SessionEngine(
+            tmp_path / "ops.db", reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+            driver_factory=lambda connected: TrackedDriver(connected, registry),
+        )
+        facade = CoreV2SessionFacade(
+            legacy_manager=SessionManager(db, defer_rehydrate=True), engine=engine, registry=registry,
+            transport_factory=lambda _sid, _meta: transport, enabled=True,
+        )
+        try:
+            sid = (await facade.start_session(session_id="ordinary-receipt-race", cwd=str(tmp_path))).session_id
+            scope, key = f"session:{sid}", "ordinary-reap"
+            if pending:
+                engine._store.acquire(scope=scope, dedup_key=key, kind="stop", payload={})
+            run_store = engine._coordinator._run_store
+
+            async def hold_acquisition(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+                if fn == engine._store.acquire and kwargs.get("dedup_key") == key:
+                    entered.set()
+                    await release.wait()
+                return await run_store(fn, *args, **kwargs)
+
+            monkeypatch.setattr(engine._coordinator, "_run_store", hold_acquisition)
+            generation = facade._turn_generations.get(sid, 0)
+            stopping = asyncio.create_task(facade.stop_session(sid, reap_host=True, dedup_key=key))
+            await asyncio.wait_for(entered.wait(), 2)
+            _emit_settled_tool(
+                incumbent, tool_call_id="ordinary-late-shell", title="bash",
+                raw_input={"command": "fixture", "mode": "async"},
+                output_text="Command started in background with shellId: ordinary-late",
+            )
+            release.set()
+            with pytest.raises(SessionBusyError, match="shell:ordinary-late"):
+                await asyncio.wait_for(stopping, 2)
+            assert transport.stop_calls == 0 and facade._turn_generations.get(sid, 0) == generation
+            receipt = engine._store.get(scope=scope, dedup_key=key)
+            assert receipt is not None and receipt.status.value == "pending"
+            incumbent._activity.clear()
+            await facade.stop_session(sid, reap_host=True, dedup_key=key)
+            assert int(transport.stop_calls) == 1
+        finally:
+            release.set()
+            if stopping is not None:
+                await asyncio.gather(stopping, return_exceptions=True)
+            await facade.shutdown_core_v2()
+            db.close()
 
 
 @pytest.mark.asyncio
