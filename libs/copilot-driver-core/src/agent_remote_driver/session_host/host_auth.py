@@ -35,6 +35,7 @@ remaining count to both nonces of that connection, so a relay can withhold
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 import hashlib
 import hmac
@@ -379,6 +380,7 @@ async def client_handshake(
 async def client_terminate(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     auth: HostAuth, expected: HostIdentity,
+    *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, int]:
     """Bridge side: ask the Host to shut down and return its verified outcome.
 
@@ -388,7 +390,7 @@ async def client_terminate(
     raises :class:`HandshakeError` and proves nothing.
     """
     _generation, c1, c2 = await _client_handshake(
-        reader, writer, auth, expected, purpose="terminate",
+        reader, writer, auth, expected, purpose="terminate", before_prove=before_dispatch,
     )
     message = await proto.read_message(reader, max_bytes=MAX_PREAUTH_FRAME)
     if message is None:
@@ -408,6 +410,7 @@ async def _client_handshake(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     auth: HostAuth, expected: HostIdentity, *, purpose: str,
     last_acked: int | None = None,
+    before_prove: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, bytes, bytes]:
     args = op_args(purpose, last_acked)
     c1 = secrets.token_bytes(NONCE_BYTES)
@@ -422,6 +425,8 @@ async def _client_handshake(
     ident = replace(expected, host_generation=generation)
     if not hmac.compare_digest(host_mac(auth, c1, c2, ident, purpose), mac_h):
         raise HandshakeError("host proof rejected")
+    if before_prove is not None:
+        await before_prove()
     await proto.write_message(writer, proto.MsgType.PROVE, pack_prove(
         purpose, args, client_mac(auth, c1, c2, expected.port, purpose, args),
     ))

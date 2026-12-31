@@ -945,7 +945,8 @@ class CoreV2SessionFacade(
                 if replay is not None:
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement, verify_absence=True)
                 actor = await self._ensure_actor_for_record(fresh)
-                if actor.driver is None and (
+                already_attempted = await self._end_stop_attempt(sid, dedup_key)
+                if already_attempted is None and actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
                 ):
                     reattached = await actor.try_reattach(passive=True)
@@ -957,12 +958,12 @@ class CoreV2SessionFacade(
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         from agent_bridge.session_manager import SessionBusyError
                         raise SessionBusyError(sid, [])
-                if sid in self._reattach_pending or await self._is_adopted_turn_live(sid, actor):
+                if sid in self._reattach_pending or (already_attempted is None and await self._is_adopted_turn_live(sid, actor)):
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
                 discovered = actor.snapshot()
-                if dedup_key is not None and discovered.launch_id is not None:
-                    self._sync_record(discovered)
+                if dedup_key is not None and already_attempted is None and discovered.launch_id is not None:
+                    self._sync_record(discovered, preserve_ownership=True)
                 if replay := await self._require_current_end_replay(sid, dedup_key, require_known_target=True):
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement, verify_absence=True)
                 scope = self._stopping_scope(sid, dedup_key=dedup_key) if dedup_key is not None else contextlib.nullcontext()

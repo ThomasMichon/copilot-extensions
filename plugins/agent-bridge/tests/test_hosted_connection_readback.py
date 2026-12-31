@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -249,9 +249,19 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
         async def empty(_session_id: str) -> list[HostRegistration]:
             return []
 
+        async def close_not_yet() -> None:
+            raise OSError("fixture: incumbent close is pending")
+
         monkeypatch.setattr(transport, "list_registrations", empty)
+        with monkeypatch.context() as patch:
+            patch.setattr(actor.driver, "close", close_not_yet, raising=False)
+            with pytest.raises(TransportUnavailableError, match="incumbent close is pending"):
+                await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
+            pending = engine._store.get(scope="session:known-end", dedup_key="known-end")
+            assert pending is not None and pending.status.value == "pending" and pending.result is None
+            assert not transport.stops
         snap = await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
-        assert snap.state is SessionState.STOPPED and transport.stops == 1 and not transport.registrations
+        assert snap.state is SessionState.STOPPED and not transport.registrations
     finally:
         await engine.shutdown()
 
@@ -265,9 +275,10 @@ async def test_keyed_end_retry_settles_an_unconfirmed_stop_without_stopping_agai
     original = HostRegistration("lost-stop-reply", "original-launch", 51000, 2000)
 
     class LostReply(_FakeVenueTransport):
-        async def stop_exact_host(self, reg: HostRegistration) -> bool:
+        async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
             assert reg == original
             assert self.registrations
+            await before_dispatch()
             self.stops += 1
             if gone:
                 self.registrations.clear()
@@ -832,8 +843,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(ConnectionError):
                         await venue._readback_cleanup.within(asyncio.sleep(0), .1)
                     finish_cleanup.set()
-                    async with mesh_profile.drain_venue_readbacks(venue):
-                        pass
+                    retained = DirectTunnel("127.0.0.1", port)
+                    venue._retain_tunnel(sid, retained)
+                    async with mesh_profile.drain_venue_readbacks(venue, sid):
+                        assert retained.closed and sid not in venue._unclosed_tunnels
                     assert await venue._readback_cleanup.within(asyncio.sleep(0, result=True), .1)
                     snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "replacement-launch", 0, 0, None)
                     record.state, record.launch_id = snapshot.state, snapshot.launch_id

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -603,6 +604,72 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool,
+) -> None:
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.core_v2.transports import TransportUnavailableError
+    from agent_bridge.db import Database
+    from agent_bridge.session_manager import SessionManager
+
+    _stub_v2_platform(monkeypatch)
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    db = Database(tmp_path / "bridge.db")
+    registry = SessionRegistryStore(tmp_path / "registry.db")
+    transport = _FakeTransport()
+    engine = SessionEngine(
+        tmp_path / "ops.db", reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+        driver_factory=lambda connected: _FakeDriver(connected, registry),
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=SessionManager(db, defer_rehydrate=True), engine=engine, registry=registry,
+        transport_factory=lambda _sid, _meta: transport, enabled=True,
+    )
+    try:
+        sid = (await facade.start_session(session_id="end-recovery", cwd=str(tmp_path))).session_id
+        original = transport.registrations[sid]
+        actor = engine.get_actor(sid)
+        assert actor is not None
+        await actor.detach()
+        engine.unregister_session(sid)
+        record = registry.get(sid)
+        assert record is not None
+        scope, key = f"session:{sid}", "attempted-end"
+        engine._store.bind_end_target(
+            scope=f"{scope}:end-target", dedup_key=key,
+            target={"launch_id": original.launch_id, "lineage": original.launch_id, "created_at": record.created_at},
+        )
+        engine._store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": original.launch_id})
+        engine._store.set_end_stop_attempted(scope=scope, dedup_key=key, registration=asdict(original))
+        registry.update_runtime(
+            sid, state=SessionState.STOPPED if stopped else SessionState.DISCONNECTED,
+            launch_id=None if stopped else original.launch_id, last_acked=0, background_recovery_enabled=False,
+        )
+
+        async def no_attach(_reg: HostRegistration) -> TunnelHandle:
+            pytest.fail("A previously attempted end must not attach to its Host")
+
+        async def confirm(session_id: str, reg: HostRegistration | None) -> bool:
+            return reg == original and session_id == sid and not transport.registrations
+
+        monkeypatch.setattr(transport, "open_tunnel", no_attach)
+        monkeypatch.setattr(transport, "confirm_end_absence", confirm, raising=False)
+        if stopped:
+            transport.registrations.clear()
+            assert (await facade.end_session_if_idle(sid, dedup_key=key)).status.value == "ended"
+        else:
+            with pytest.raises(TransportUnavailableError, match="stop-unconfirmed"):
+                await facade.end_session_if_idle(sid, dedup_key=key)
+            assert registry.get(sid) is not None and transport.registrations[sid] == original
+        assert not transport.stop_calls
+    finally:
         await facade.shutdown_core_v2()
         db.close()
 

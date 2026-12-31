@@ -287,6 +287,7 @@ async def open_attach(
 async def terminate(
     connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, timeout: float = TERMINATE_TIMEOUT_S,
+    before_dispatch: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, int]:
     """Ask the Host to shut down; return its MAC-verified ``(status, remaining)``.
 
@@ -296,7 +297,7 @@ async def terminate(
     async def body(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     ) -> tuple[str, int]:
-        return await host_auth.client_terminate(reader, writer, auth, expected)
+        return await host_auth.client_terminate(reader, writer, auth, expected, before_dispatch=before_dispatch)
 
     return await _exchange(
         connect_host, connect_port, host_auth.MAX_PREAUTH_FRAME + 5, timeout, body,

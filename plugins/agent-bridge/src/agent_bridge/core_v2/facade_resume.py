@@ -157,6 +157,25 @@ class _FacadeResumeMixin:
                 return None
         return key
 
+    async def _end_stop_attempt(self, sid: str, key: str | None) -> str | None:
+        from .operations import OperationStatus
+        from .transports import TransportUnavailableError
+
+        if key is None:
+            return None
+        facade = cast("CoreV2SessionFacade", self)
+        coordinator = facade._engine._coordinator
+        receipt = await coordinator._run_store(coordinator._store.get, scope=f"session:{sid}", dedup_key=key)
+        if (
+            receipt is not None and receipt.kind == "end-stop"
+            and receipt.status is OperationStatus.PENDING and receipt.result is not None
+        ):
+            raw = receipt.result.get("attempted")
+            if type(raw) is dict and type(raw.get("launch_id")) is str:
+                return cast(str, raw["launch_id"])
+            raise TransportUnavailableError("session-end-target-unconfirmed")
+        return None
+
     async def _require_current_end_replay(
         self, sid: str, dedup_key: str | None, *, claim: bool = True, require_known_target: bool = False,
     ) -> SessionSnapshot | None:
@@ -224,10 +243,17 @@ class _FacadeResumeMixin:
             raise TransportUnavailableError("session-end-target-unconfirmed")
         if previous is None or previous.status is not OperationStatus.SUCCEEDED:
             recovering_attempt = previous is not None and type((previous.result or {}).get("attempted")) is dict
+            durable_stopped = (
+                recovering_attempt and record.launch_id is None and record.state is SessionState.STOPPED
+                and not record.background_recovery_enabled
+            )
             already_locally_stopped = (
                 recovering_attempt and current is not None and current.launch_id is None and current.state is SessionState.STOPPED
             )
-            if record.launch_id != target or (current is not None and current.launch_id != target and not already_locally_stopped):
+            if (
+                (record.launch_id != target and not durable_stopped)
+                or (current is not None and current.launch_id != target and not already_locally_stopped)
+            ):
                 raise TransportUnavailableError("session-end-launch-changed")
             require_known_launch(target, actor)
             if require_known_target and target is None and actor is not None:
@@ -338,7 +364,7 @@ class _FacadeResumeMixin:
         if verify_absence or type(transport) is DriverRemoteVenueTransport:
             with self._stopping_scope(sid):
                 try:
-                    draining = drain_venue_readbacks(transport) if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
+                    draining = drain_venue_readbacks(transport, sid) if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
                     async with draining as commit:
                         if verify_absence:
                             if actor is None:
@@ -396,14 +422,15 @@ class _FacadeResumeMixin:
 
         facade = cast("CoreV2SessionFacade", self)
         record = facade._require_record(sid)
-        launch_id, created_at = record.launch_id, record.created_at
+        record_launch_id, created_at = record.launch_id, record.created_at
         sequence = self._stop_seqs().get(sid, 0)
+        launch_id = await self._end_stop_attempt(sid, dedup_key) if record_launch_id is None else record_launch_id
 
         def admit() -> None:
             current = facade._require_record(sid)
             if (
                 facade._engine.get_actor(sid) is not actor or current.created_at != created_at
-                or current.launch_id != launch_id or self._stop_seqs().get(sid, 0) != sequence
+                or current.launch_id != record_launch_id or self._stop_seqs().get(sid, 0) != sequence
             ):
                 raise TransportUnavailableError("session-end-launch-changed")
             if sequence in (self._starting_entries().get(sid) or ()):

@@ -18,7 +18,7 @@ import secrets
 import shlex
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -291,6 +291,7 @@ async def _terminate_via_protocol(
     secret_hex: str,
     *,
     timeout: float,
+    before_dispatch: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     if reg.host_start_ticks is None or reg.boot_id is None:
         return False
@@ -301,13 +302,10 @@ async def _terminate_via_protocol(
         host_start_ticks=reg.host_start_ticks,
         boot_id=reg.boot_id,
     )
-    status, remaining = await far_side_client.terminate(
-        connect_host,
-        connect_port,
-        auth,
-        expected,
-        timeout=timeout,
-    )
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if before_dispatch is not None:
+        kwargs["before_dispatch"] = before_dispatch
+    status, remaining = await far_side_client.terminate(connect_host, connect_port, auth, expected, **kwargs)
     return status == "complete" and remaining == 0
 
 
@@ -900,8 +898,8 @@ class DriverRemoteVenueTransport:
             protocol_version=2,
         )
 
-    async def stop_exact_host(self, reg: HostRegistration) -> bool:
-        return await self.stop_host(reg, require_identity=True)
+    async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
+        return await self.stop_host(reg, before_dispatch=before_dispatch)
 
     async def confirm_end_absence(self, session_id: str, reg: HostRegistration | None) -> bool:
         if not await self._settle_unclosed_tunnels(session_id):
@@ -911,7 +909,10 @@ class DriverRemoteVenueTransport:
             and not await self._filter_live_remote_registrations([reg], pin_instance=True)
         )
 
-    async def stop_host(self, reg: HostRegistration, *, require_identity: bool = False) -> bool:
+    async def stop_host(
+        self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        require_identity = before_dispatch is not None
         if not await self._settle_unclosed_tunnels(reg.session_id):
             raise TransportUnavailableError("pending-tunnel-cleanup")
         if require_identity:
@@ -936,6 +937,7 @@ class DriverRemoteVenueTransport:
                     reg,
                     secret_hex,
                     timeout=self._terminate_timeout_s,
+                    before_dispatch=before_dispatch,
                 )
             except GeneratedForwardUnavailable:
                 unavailable = True

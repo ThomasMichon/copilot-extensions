@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, cast
 
@@ -172,31 +172,38 @@ class _SessionActorLifecycleMixin:
                     if attempted is not None:
                         await actor._confirm_previous_end(attempted)
                         reg = None
-                        verify_admission()
                     else:
                         reg = await actor._verify_end_target(launch_id)
-                        verify_admission()
+                    verify_admission()
+                    actor._preserve_end_ownership = True
+                    dispatched = False
+
+                    async def before_dispatch() -> None:
+                        nonlocal dispatched
                         if reg is not None:
-                            original = reg
+                            verify_admission()
                             mark = coordinator._store.set_end_stop_attempted
                             await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=asdict(reg))
                             try:
-                                reg = await actor._verify_end_target(launch_id)
-                                if reg is not None and reg != original:
+                                if actor._launch_id != reg.launch_id or actor._ensure_lock.locked():
                                     raise TransportUnavailableError("session-end-launch-changed")
                                 verify_admission()
                             except Exception:
                                 await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=None)
                                 raise
-                    actor._preserve_end_ownership = True
-                    if on_stop is not None and attempted is None:
-                        on_stop()
-                    actor._stop_generation += 1
-                    actor._state = SessionState.STOPPED
+                        dispatched = True
+                        if on_stop is not None:
+                            on_stop()
+                        actor._stop_generation += 1
+                        actor._state = SessionState.STOPPED
+                        actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
+
                     try:
-                        snap = await actor._stop_locked(end_registration=(reg,))
+                        snap = await actor._stop_locked(end_registration=(reg,), before_dispatch=before_dispatch)
                     except (TransportUnavailableError, OSError) as exc:
                         raise _EndStopUnconfirmed(str(exc)) from exc
+                    if not dispatched and attempted is None and on_stop is not None:
+                        on_stop()
                     result = {"session_id": snap.session_id, "state": snap.state.value}
                     if recover_pending:
                         await coordinator._run_store(
@@ -244,7 +251,7 @@ class _SessionActorLifecycleMixin:
             if (
                 actor._closing or actor.is_starting or actor._ensure_lock.locked() or actor._active_detaches
                 or actor._in_flight_launch is not None or actor._launch_id not in (original.launch_id, None)
-                or (actor._launch_id is None and (not actor._confirmed_stopped or actor._driver is not None))
+                or (actor._launch_id is None and (actor._state is not SessionState.STOPPED or actor._driver is not None))
                 or (actor._registration is not None and actor._registration != original)
             ):
                 raise TransportUnavailableError("session-end-launch-changed")
@@ -420,14 +427,18 @@ class _SessionActorLifecycleMixin:
                 actor._stop_settled_event.set()
         return actor.snapshot()
 
-    async def _stop_locked(self, *, end_registration: tuple[HostRegistration | None] | None = None) -> SessionSnapshot:
+    async def _stop_locked(
+        self, *, end_registration: tuple[HostRegistration | None] | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    ) -> SessionSnapshot:
         actor = cast("SessionActor", self)
         await actor._cancel_reconnect_task()
         if actor._drain_task is not None and not actor._drain_task.done():
             actor._drain_task.cancel()
             await asyncio.gather(actor._drain_task, return_exceptions=True)
         actor._drain_task = None
-        actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
+        if end_registration is None:
+            actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
 
         if actor._in_flight_launch is not None:
             await asyncio.shield(actor._in_flight_launch)
@@ -447,9 +458,11 @@ class _SessionActorLifecycleMixin:
         if reg is not None:
             exact_stop = getattr(actor._transport, "stop_exact_host", None)
             try:
-                if end_registration is not None and callable(exact_stop):
-                    stopped = await exact_stop(reg)
+                if before_dispatch is not None and callable(exact_stop):
+                    stopped = await exact_stop(reg, before_dispatch=before_dispatch)
                 else:
+                    if before_dispatch is not None:
+                        await before_dispatch()
                     stopped = await actor._transport.stop_host(reg)
             except BaseException:
                 if end_registration is not None:
@@ -465,6 +478,9 @@ class _SessionActorLifecycleMixin:
                 )
         actor._registration = None
         actor._launch_id = None
+        actor._state = SessionState.STOPPED
+        if end_registration is not None:
+            actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
         actor._last_error = None
         actor._last_reattach_absent = False
         actor._confirmed_stopped = not actor._ensure_lock.locked()

@@ -412,6 +412,25 @@ async def test_terminate_returns_the_verified_terminal_ack(
 
 
 @pytest.mark.asyncio
+async def test_terminate_can_refuse_dispatch_after_host_authentication() -> None:
+    child = _FakeChild()
+    entered = False
+
+    async def refuse_dispatch() -> None:
+        nonlocal entered
+        entered = True
+        raise RuntimeError("fixture refused dispatch")
+
+    async with _host(child) as (_host_obj, port):
+        with pytest.raises(fs.FarSideError, match="rejected"):
+            await client.terminate(_LOOPBACK, port, _auth("ff" * 32), _expected(port), before_dispatch=refuse_dispatch)
+        assert not entered and not child.killed
+        with pytest.raises(RuntimeError, match="fixture refused dispatch"):
+            await client.terminate(_LOOPBACK, port, _auth(), _expected(port), before_dispatch=refuse_dispatch)
+        assert entered and not child.killed
+
+
+@pytest.mark.asyncio
 async def test_terminate_with_the_wrong_key_proves_nothing_and_stops_nothing() -> None:
     child = _FakeChild()
     async with _host(child) as (_host_obj, port):

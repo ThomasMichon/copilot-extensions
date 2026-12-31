@@ -14,7 +14,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -596,3 +596,20 @@ class LocalDriverVenueTransport:
         if stopped:
             self._secrets.pop((reg.session_id, reg.launch_id), None)
         return stopped
+
+    async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
+        if await self.confirm_end_absence(reg.session_id, reg):
+            return True
+        secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
+        if secret_hex is None:
+            return False
+        try:
+            complete = await _terminate_via_protocol(
+                reg.host or "127.0.0.1", reg.remote_port, reg, secret_hex,
+                timeout=self._terminate_timeout_s, before_dispatch=before_dispatch,
+            )
+        except far_side_v2.FarSideError:
+            return False
+        if complete:
+            self._secrets.pop((reg.session_id, reg.launch_id), None)
+        return complete

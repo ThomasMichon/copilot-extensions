@@ -538,6 +538,35 @@ async def test_strict_listing_never_filters_live_hints_using_a_different_namespa
 
 
 @pytest.mark.asyncio
+async def test_exact_local_stop_never_signals_after_an_unconfirmed_authenticated_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import local_driver_transport
+
+    reg = HostRegistration("sess-1", _LAUNCH_ID, 50007, 4001, 9001, _BOOT_ID, _PIDNS)
+    venue = LocalDriverVenueTransport(child_argv=["copilot"], bundle_path=tmp_path / "unused.pyz")
+    venue.register_secret(reg.session_id, reg.launch_id, _SECRET_HEX)
+    dispatched = 0
+
+    async def before_dispatch() -> None:
+        nonlocal dispatched
+        dispatched += 1
+
+    async def lost_reply(*_args: Any, **kwargs: Any) -> bool:
+        await kwargs["before_dispatch"]()
+        raise far_side_v2.FarSideError("unavailable")
+
+    async def unexpected_signal(*_args: Any, **_kwargs: Any) -> bool:
+        pytest.fail("an unconfirmed exact protocol stop must not fall back to a signal")
+
+    monkeypatch.setattr(venue, "confirm_end_absence", lambda *_: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(local_driver_transport, "_terminate_via_protocol", lost_reply)
+    monkeypatch.setattr(local_driver_transport, "_stop_local_pid_verified", unexpected_signal)
+    assert not await venue.stop_exact_host(reg, before_dispatch=before_dispatch)
+    assert dispatched == 1
+
+
+@pytest.mark.asyncio
 async def test_same_boot_dead_and_reused_pids_filtered_remote_and_local(
     tmp_path: Path,
 ) -> None:
