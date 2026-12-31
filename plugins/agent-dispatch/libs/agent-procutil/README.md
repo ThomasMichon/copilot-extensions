@@ -1238,7 +1238,15 @@ to detach bounded helpers, register tasks or elevate. A trusted
 daemon-lifecycle protocol call, such as an external runtime driver that
 declares `owns_relay`, may pass bounded stdin through the optional
 `input_text`; containment of ordinary descendants and contained tests is
-unchanged.
+unchanged. Captured text output on `run_installation_owned()` defaults to
+UTF-8 replacement decoding (`errors="replace"`) so localized non-UTF-8 child
+installer output on non-UTF-8 Windows code pages preserves the real exit status
+and diagnostics instead of raising `UnicodeDecodeError`; callers parsing strict
+structured protocols may pass `errors="strict"`. Ordinary `run_caller_owned()`
+keeps `errors="strict"` by default and accepts an explicit decode error handler
+from `{"strict", "replace", "ignore", "backslashreplace"}` for captured text
+output only (not stdin, timeout evidence, binary capture, or locale
+transcoding).
 
 `agent_procutil.startup.StartupClock` separates receipt-time communication
 silence from a fixed startup lifetime. `StartupTimeouts` defaults to 30 seconds

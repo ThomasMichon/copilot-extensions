@@ -961,7 +961,7 @@ def run_caller_owned(
     binary: bool = False,
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
-    stdout_fd: int | None = None,
+    stdout_fd: int | None = None, errors: str = "strict",
 ) -> subprocess.CompletedProcess[Any]:
     """Execute with caller lifetime/stream bounds and an optional execution deadline."""
     from agent_procutil._caller_owned import run
@@ -972,7 +972,7 @@ def run_caller_owned(
         on_settled=on_settled, input_bytes=input_bytes, cwd=cwd, env=env,
         binary=binary, budget=budget, borrow_parent_scope=borrow_parent_scope,
         stdin_stream=stdin_stream, stdout_stream=stdout_stream,
-        stdout_fd=stdout_fd,
+        stdout_fd=stdout_fd, errors=errors,
     )
 
 
@@ -980,7 +980,7 @@ def run_installation_owned(
     argv: list[str], *, timeout: float, max_stdout_bytes: int, max_stderr_bytes: int,
     on_settled: Callable[[], None] | None = None, input_text: str | None = None,
     cwd: str | os.PathLike[str] | None = None,
-    env: dict[str, str] | None = None,
+    env: dict[str, str] | None = None, errors: str = "replace",
 ) -> subprocess.CompletedProcess[Any]:
     """Own a trusted installer, service or daemon-lifecycle call (optional stdin).
 
@@ -994,5 +994,5 @@ def run_installation_owned(
         argv, timeout=timeout, max_stdout_bytes=max_stdout_bytes,
         max_stderr_bytes=max_stderr_bytes, input_text=input_text, capture=True,
         on_settled=on_settled, allow_daemon_breakaway=not contained_test_mode(),
-        cwd=cwd, env=env,
+        cwd=cwd, env=env, errors=errors,
     )

@@ -429,6 +429,15 @@ def retired_matches(record: WorktreeRecord, config: cfg.Config) -> bool:
     if checkout.name != record.worktree_id:
         return False
     try:
+        from .checkout_hydration_catalog import entry_path
+
+        entry_file = entry_path(checkout.parent, record.worktree_id)
+        try:
+            entry_file.lstat()
+            return False
+        except FileNotFoundError:
+            if entry_file.parent.is_symlink():
+                return False
         repo = _receiving_repo(record, config, retired=True)
         if repo is None:
             return False
