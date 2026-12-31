@@ -1,0 +1,9 @@
+{
+  "comment": "Invalidate manager_update_check cache after target-scoped Worktree Manager self-update (#17914)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

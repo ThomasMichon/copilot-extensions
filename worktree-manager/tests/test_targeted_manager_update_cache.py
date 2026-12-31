@@ -1,0 +1,195 @@
+"""Regression tests for manager_update_check cache invalidation in targeted updates."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from worktree_manager import __main__ as wm
+from worktree_manager import engine_client, installation_updates, manager_update_check as muc
+from worktree_manager import self_install, update_orchestration
+
+
+def _seed_stale_update_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    old_version: str = "0.6.256-dev2",
+    new_version: str = "0.6.258-dev1",
+) -> Path:
+    manager_root = tmp_path / "manager"
+    manager_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(manager_root))
+    monkeypatch.delenv("WORKTREE_NO_UPDATE", raising=False)
+    monkeypatch.setattr(self_install, "current_version", lambda root=None: old_version)
+    monkeypatch.setattr(self_install, "fetch_remote_version", lambda root=None: new_version)
+    data = muc.check_now()
+    assert data["available"] is True
+    assert data["local_version"] == old_version
+    assert data["remote_version"] == new_version
+    assert muc.indicator_state() == "available"
+    assert muc.should_check() is False
+    return manager_root
+
+
+@pytest.mark.parametrize("action", ["updated", "already-current"])
+def test_targeted_manager_update_invalidates_cache_and_recheck_converges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Successful target-scoped Manager update clears stale update-check.json
+    and allows a subsequent owner recheck to converge on the installed version."""
+    _seed_stale_update_cache(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        self_install,
+        "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action=action,
+            version="0.6.258-dev1",
+            previous="0.6.256-dev2",
+        ),
+    )
+
+    rc = installation_updates.run_targeted_update(["--target", "worktree-manager"])
+
+    assert rc == 0
+    assert muc.read_status() == {}
+    assert muc.indicator_state() == "idle"
+    assert muc.should_check() is True
+
+    # Subsequent owner recheck against the newly selected version clears the
+    # availability verdict without manual cache edits.
+    monkeypatch.setattr(self_install, "current_version", lambda root=None: "0.6.258-dev1")
+    rechecked = muc.check_now()
+    assert rechecked["local_version"] == "0.6.258-dev1"
+    assert rechecked["remote_version"] == "0.6.258-dev1"
+    assert rechecked["available"] is False
+    assert muc.indicator_state() == "current"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        self_install.SelfUpdateResult(action="error", reason="synthetic self-update error"),
+        self_install.SelfUpdateResult(
+            action="updated",
+            version="0.6.258-dev1",
+            previous="0.6.256-dev2",
+            cutover={"action": "error", "reason": "synthetic mux cutover failure"},
+        ),
+    ],
+)
+def test_failed_targeted_manager_update_preserves_exit_code_and_invalidates_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    result: self_install.SelfUpdateResult,
+) -> None:
+    """Matches full update_orchestration parity: failed self-update or cutover
+    still returns exit 1 and discards the pre-update release-check cache."""
+    _seed_stale_update_cache(tmp_path, monkeypatch)
+    monkeypatch.setattr(self_install, "self_update", lambda **kw: result)
+
+    rc = installation_updates.run_targeted_update(["--target", "worktree-manager"])
+
+    assert rc == 1
+    assert muc.read_status() == {}
+    assert muc.indicator_state() == "idle"
+
+
+def test_targeted_manager_update_tolerates_invalidation_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Best-effort cache invalidation failure never turns a successful targeted
+    update into a failure."""
+    _seed_stale_update_cache(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        self_install,
+        "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action="updated",
+            version="0.6.258-dev1",
+            previous="0.6.256-dev2",
+        ),
+    )
+
+    def fail_invalidate(root: Path | None = None) -> None:
+        raise PermissionError("locked update-check.json")
+
+    monkeypatch.setattr(muc, "invalidate", fail_invalidate)
+
+    rc = installation_updates.run_targeted_update(["--target", "worktree-manager"])
+    assert rc == 0
+
+
+def test_targeted_manager_update_honors_worktree_no_update_opt_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under WORKTREE_NO_UPDATE=1, targeted Manager update still discards the
+    stale local cache file without performing any network check."""
+    _seed_stale_update_cache(tmp_path, monkeypatch)
+    monkeypatch.setenv("WORKTREE_NO_UPDATE", "1")
+    monkeypatch.setattr(
+        self_install,
+        "fetch_remote_version",
+        lambda root=None: pytest.fail("network fetch must not run during targeted update or opt-out"),
+    )
+    monkeypatch.setattr(
+        self_install,
+        "self_update",
+        lambda **kw: self_install.SelfUpdateResult(
+            action="updated",
+            version="0.6.258-dev1",
+            previous="0.6.256-dev2",
+        ),
+    )
+
+    rc = installation_updates.run_targeted_update(["--target", "worktree-manager"])
+
+    assert rc == 0
+    assert muc.read_status() == {}
+    assert muc.indicator_state() == "idle"
+    assert muc.should_check() is False
+    assert muc.check_now() == {}
+
+
+def test_non_manager_targeted_update_leaves_manager_cache_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_stale_update_cache(tmp_path, monkeypatch)
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda _run: True)
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", lambda _project, _args: 0)
+
+    rc = installation_updates.run_targeted_update(["--target", "agent-bridge"])
+
+    assert rc == 0
+    assert muc.indicator_state() == "available"
+
+
+def test_targeted_and_full_update_have_cache_invalidation_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both full update and --target worktree-manager leave identical cleared
+    cache and idle indicator state."""
+    for mode, argv in (("targeted", ["--target", "worktree-manager"]), ("full", [])):
+        case_dir = tmp_path / mode
+        _seed_stale_update_cache(case_dir, monkeypatch)
+        monkeypatch.setattr(
+            self_install,
+            "self_update",
+            lambda **kw: self_install.SelfUpdateResult(
+                action="updated",
+                version="0.6.258-dev1",
+                previous="0.6.256-dev2",
+            ),
+        )
+        monkeypatch.setattr(engine_client, "run_engine_passthrough", lambda *a, **kw: 0)
+        rc = wm._cmd_update(argv)
+        assert rc == 0
+        assert muc.read_status() == {}
+        assert muc.indicator_state() == "idle"
