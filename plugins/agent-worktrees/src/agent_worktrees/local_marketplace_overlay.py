@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from plugin_resolve import PromotedMarketplaceOverride
+from plugin_resolve import PROMOTED_MARKETPLACE_NAME, PromotedMarketplaceOverride
 
-from . import config, knowledge_overlay as overlay, knowledge_plugins, tracking
+from . import config, knowledge_overlay as overlay, knowledge_plugins, permissions, tracking
 from . import local_marketplace_redirects as redirect, promoted_footprint_ledger as ledger
 
 _UNSET = object()
@@ -52,7 +53,7 @@ def sync_checkout_overlay(
         return result
     if result["action"] == "no-op":
         if ensure_trust and redirects["action"] in {"stamped", "updated", "unchanged"}:
-            redirects["trusted"] = promoted.permissions.ensure_trusted_folder(str(checkout))
+            redirects["trusted"] = permissions.ensure_trusted_folder(str(checkout))
         return redirects
     result["changed"] = result["changed"] or redirects["changed"]
     result["redirect_diagnostics"] = redirects["redirect_diagnostics"]
@@ -81,18 +82,17 @@ def _sync_redirects(
         ]}
 
     if not rules:
-        if snapshot is None and not os.path.lexists(ledger_path):
-            return None
-        known = snapshot if snapshot is not None else ledger._load_ledger_unlocked(ledger_path)
-        if not ledger.redirect_records(known, prefix):
+        if isinstance(snapshot, ledger.OverlayLedgerSnapshot):
+            if not snapshot.redirects.get(prefix):
+                return None
+        elif not os.path.lexists(ledger_path) or not ledger.redirect_records(
+            ledger._load_ledger_unlocked(ledger_path), prefix,
+        ):
             return None
 
     with knowledge_plugins._overlay_transaction(settings_path, timeout=lock_timeout):
         promoted._check_ordinary_checkout_settings(checkout, settings_path)
-        entries = ledger._load_ledger_unlocked(ledger_path)
-        previous = ledger.redirect_records(entries, prefix)
         legacy_key = ledger._normalize_key(settings_path)
-        legacy = entries.get(legacy_key, {})
         existing = overlay._load_json_object(settings_path)
         current = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
         matches: dict[str, redirect.Redirect] = {}
@@ -105,52 +105,36 @@ def _sync_redirects(
                 for alias, definition in declarations.items()
                 if (rule := redirect.matching_redirect(definition, rules)) is not None
             }
-        if not matches and not previous:
-            return None
-
-        updated = dict(current)
-        records: dict[str, dict[str, Any]] = {}
-        diagnostics: list[dict[str, str]] = []
         resolver = redirect.LocalMarketplaceResolver(suite_root)
         marker_names = _contributor_aliases(existing)
-        transferred_legacy = False
-        for alias in sorted(matches.keys() | previous.keys()):
-            receipt = previous.get(alias)
-            owned = receipt is not None and alias in current and overlay.same_json_value(
-                current[alias], receipt.get("value"),
+
+        def plan(
+            previous: dict[str, dict[str, Any]], legacy: dict[str, Any],
+        ) -> _RedirectPlan:
+            return _plan_redirects(
+                previous, legacy, current, matches, resolver, marker_names,
+                promoted_active=promoted_active, checkout=checkout, settings_path=settings_path,
             )
-            rule = matches.get(alias)
-            retiring_legacy = (
-                not promoted_active and alias == ledger.PROMOTED_MARKETPLACE_NAME
-                and legacy.get("marketplace") == alias and alias in current
-                and overlay.same_json_value(current[alias], legacy.get("value"))
-            )
+
+        planned: _RedirectPlan | None = None
+        if isinstance(snapshot, ledger.OverlayLedgerSnapshot):
+            previous = snapshot.redirects.get(prefix, {})
+            candidate = plan(previous, snapshot.get(legacy_key, {}))
+            # A snapshot can prove a no-op, never authorize a settings or ledger write.
             if (
-                alias in marker_names or (alias in current and not owned and not retiring_legacy)
-                or (promoted_active and alias == ledger.PROMOTED_MARKETPLACE_NAME)
+                not candidate.transferred_legacy and candidate.records == previous
+                and overlay.same_json_value(current, candidate.updated)
+                and (previous or not matches)
             ):
-                if owned and alias not in marker_names:
-                    updated.pop(alias)
-                continue
-            if rule is None:
-                if owned:
-                    updated.pop(alias)
-                continue
-
-            desired, diagnostic = resolver.resolve(rule, alias)
-            if diagnostic is not None:
-                diagnostics.append(diagnostic)
-                if owned:
-                    updated.pop(alias)
-                continue
-            assert desired is not None
-            updated[alias] = desired
-            transferred_legacy |= retiring_legacy
-            records[alias] = {
-                **{key: base[key] for key in ("checkout", "settings_local")},
-                "marketplace": alias, "value": desired,
-            }
-
+                planned = candidate
+        if planned is None:
+            entries = ledger._load_ledger_unlocked(ledger_path)
+            previous = ledger.redirect_records(entries, prefix)
+            planned = plan(previous, entries.get(legacy_key, {}))
+        if not matches and not previous:
+            return None
+        updated, records = planned.updated, planned.records
+        diagnostics, transferred_legacy = planned.diagnostics, planned.transferred_legacy
         failures = [item["message"] for item in diagnostics if item["on_missing"] == "fail"]
         if failures:
             return {**base, "action": "error", "error": "; ".join(failures), "redirect_diagnostics": diagnostics}
@@ -191,6 +175,63 @@ def _sync_redirects(
     else:
         action = "retired" if previous else "no-op"
     return {**base, "action": action, "changed": changed, "redirect_diagnostics": diagnostics}
+
+
+@dataclass
+class _RedirectPlan:
+    updated: dict[str, Any]
+    records: dict[str, dict[str, Any]]
+    diagnostics: list[dict[str, str]]
+    transferred_legacy: bool = False
+
+
+def _plan_redirects(
+    previous: dict[str, dict[str, Any]],
+    legacy: dict[str, Any],
+    current: dict[str, Any],
+    matches: dict[str, redirect.Redirect],
+    resolver: redirect.LocalMarketplaceResolver,
+    marker_names: set[str],
+    *,
+    promoted_active: bool,
+    checkout: Path,
+    settings_path: Path,
+) -> _RedirectPlan:
+    plan = _RedirectPlan(dict(current), {}, [])
+    for alias in sorted(matches.keys() | previous.keys()):
+        receipt = previous.get(alias)
+        owned = receipt is not None and alias in current and overlay.same_json_value(
+            current[alias], receipt.get("value"),
+        )
+        rule = matches.get(alias)
+        retiring_legacy = (
+            not promoted_active and alias == PROMOTED_MARKETPLACE_NAME
+            and legacy.get("marketplace") == alias and alias in current
+            and overlay.same_json_value(current[alias], legacy.get("value"))
+        )
+        if (
+            alias in marker_names or (alias in current and not owned and not retiring_legacy)
+            or (promoted_active and alias == PROMOTED_MARKETPLACE_NAME)
+            or rule is None
+        ):
+            if owned and alias not in marker_names:
+                plan.updated.pop(alias)
+            continue
+
+        desired, diagnostic = resolver.resolve(rule, alias)
+        if diagnostic is not None:
+            plan.diagnostics.append(diagnostic)
+            if owned:
+                plan.updated.pop(alias)
+            continue
+        assert desired is not None
+        plan.updated[alias] = desired
+        plan.transferred_legacy |= retiring_legacy
+        plan.records[alias] = {
+            "checkout": str(checkout), "settings_local": str(settings_path),
+            "marketplace": alias, "value": desired,
+        }
+    return plan
 
 
 def _contributor_aliases(settings: dict[str, Any]) -> set[str]:

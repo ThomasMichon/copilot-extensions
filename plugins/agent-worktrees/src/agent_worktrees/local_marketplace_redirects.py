@@ -11,13 +11,16 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
+
+from plugin_resolve.marketplace import marketplace_manifest_path
 
 REGISTRY_DIR = "local-marketplaces.d"
 POLICY_REL = Path(".copilot-extensions", "agent-worktrees", "marketplace-redirects.yaml")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _REPO = re.compile(r"[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+")
 _SETTINGS_LOCAL = ".github/copilot/settings.local.json"
+_REPARSE_POINT = 0x400
 
 
 class MarketplaceRedirectError(ValueError):
@@ -66,18 +69,18 @@ class LocalMarketplaceResolver:
         return {"source": {"source": "directory", "path": str(target.directory)}}, None
 
 
-def _is_id(value: Any) -> bool:
+def _is_id(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and _ID.fullmatch(value) is not None
 
 
-def _is_text(value: Any) -> bool:
+def _is_text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
 def _ordinary(path: Path, expected: Callable[[int], bool]) -> None:
     info = path.lstat()
     if not expected(info.st_mode) or (
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
     ):
         raise ValueError(f"{path} must be an ordinary filesystem entry")
 
@@ -129,8 +132,9 @@ def load_local_marketplace(suite_root: Path, source_id: str) -> LocalMarketplace
         if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
             raise ValueError("path must be absolute")
         directory = Path(raw_path).resolve(strict=True)
-        if not directory.is_dir() or not (directory / ".claude-plugin" / "marketplace.json").is_file():
-            raise ValueError("path must contain .claude-plugin/marketplace.json")
+        manifest = marketplace_manifest_path(directory)
+        if not directory.is_dir() or manifest is None or not manifest.is_file():
+            raise ValueError("path must contain a supported marketplace.json manifest")
     except (OSError, RuntimeError, ValueError) as exc:
         raise MarketplaceRedirectError("invalid_local_source", f"Invalid local source {source_id!r}: {exc}") from exc
     return LocalMarketplace(directory, data)

@@ -77,6 +77,26 @@ def redirect_records(
     }
 
 
+class OverlayLedgerSnapshot(dict[str, dict[str, Any]]):
+    """Shared sweep snapshot with per-checkout redirect receipts indexed once."""
+
+    def __init__(self, entries: Mapping[str, dict[str, Any]]) -> None:
+        super().__init__(entries)
+        self.redirects: dict[str, dict[str, dict[str, Any]]] = {}
+        decoder = json.JSONDecoder()
+        start = len("redirect:")
+        for key, record in entries.items():
+            if not key.startswith('redirect:"'):
+                continue
+            try:
+                _, end = decoder.raw_decode(key, start)
+            except ValueError:
+                continue
+            alias = key[end + 1:]
+            if key[end:end + 1] == ":" and record.get("marketplace") == alias:
+                self.redirects.setdefault(key[:end + 1], {})[alias] = record
+
+
 def _check_ordinary_file(path: Path) -> None:
     for candidate in reversed((path, *path.parents)):
         try:

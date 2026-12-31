@@ -41,7 +41,7 @@ from plugin_resolve import (
     PROMOTED_MARKETPLACE_NAME,
     PromotedMarketplaceOverride,
     PromotedOverrideError,
-    resolve_promoted_marketplace_override,
+    resolve_promoted_marketplace_override as resolve_promoted_marketplace_override,
 )
 
 from . import config as cfg
@@ -737,11 +737,11 @@ def refresh_managed_overlays(
         try:
             ledger_file.lstat()
         except FileNotFoundError:
-            ledger_snapshot = {}
+            ledger_snapshot = _ledger.OverlayLedgerSnapshot({})
         else:
             try:
                 with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
-                    ledger_snapshot = _load_ledger_unlocked(ledger_file)
+                    ledger_snapshot = _ledger.OverlayLedgerSnapshot(_load_ledger_unlocked(ledger_file))
             except (OSError, TimeoutError, PromotedFootprintOverlayError):
                 ledger_snapshot = None
 

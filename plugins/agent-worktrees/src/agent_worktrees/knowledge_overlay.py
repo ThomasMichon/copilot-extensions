@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import unicodedata
 from collections.abc import Callable
@@ -83,12 +84,14 @@ class KnowledgeRedirectError(KnowledgePluginError):
 def _load_json_object(path: Path, *, source_name: str = "existing") -> dict[str, Any]:
     """Read an existing overlay strictly to protect unmanaged operator data."""
     try:
-        if not path.is_file():
-            return {}
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("settings path is not a regular file")
         value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
         if not isinstance(value, dict):
             raise ValueError("root value is not an object")
         return value
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError) as exc:
         raise KnowledgePluginError(f"cannot read {source_name} settings {path}: {exc}") from exc
 
@@ -503,16 +506,6 @@ def _compose_locked(
         knowledge, source_name="knowledge source", native_local=local_settings,
         ignored_native_marketplaces=redirect_receipts, literal_disables=knowledge_disables,
     )
-    if redirect_rules and local_directories.keys() - redirect_receipts:
-        # A local directory at a matched portable alias is not portable even
-        # if it was edited or its receipt is not yet visible to this reader.
-        portable = _read_repo_settings_strict(
-            knowledge, source_name="redirect source", native_local={},
-        ).marketplaces
-        for alias in local_directories.keys() - redirect_receipts:
-            declaration = portable.get(alias)
-            if declaration is not None and redirect.matching_redirect(declaration, redirect_rules) is not None:
-                knowledge_settings.marketplaces[alias] = declaration
     matched_redirects = {
         alias: rule
         for alias, definition in knowledge_settings.marketplaces.items()
@@ -642,9 +635,9 @@ def _compose_locked(
     aliases: dict[str, str] = {}
     alias_catalogs: dict[str, Marketplace] = {}
     for name, definition in sorted(desired_marketplaces.items()):
-        alias = verified_aliases.get(name)
-        if alias is not None:
-            destination, matched_catalog = alias
+        verified = verified_aliases.get(name)
+        if verified is not None:
+            destination, matched_catalog = verified
             if (
                 name in marketplaces
                 or (name != destination and name in harness_settings.marketplaces)

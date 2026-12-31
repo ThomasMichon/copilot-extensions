@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -17,23 +18,24 @@ SETTINGS = Path(".github", "copilot", "settings.json")
 LOCAL = SETTINGS.with_name("settings.local.json")
 
 
-def _write(path, data):
+def _write(path: Path, data: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def _read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+def _read(path: Path) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
 
 
-def _directory(root):
-    _write(root / ".claude-plugin" / "marketplace.json", {
+def _directory(root: Path, *, native: bool = False) -> Path:
+    manifest = root / (".github/plugin" if native else ".claude-plugin") / "marketplace.json"
+    _write(manifest, {
         "name": LOCAL_ID, "plugins": [{"name": "tool", "source": "./plugins/tool"}],
     })
     return root
 
 
-def _drop_in(root, directory, **changes):
+def _drop_in(root: Path, directory: Path, **changes: object) -> Path:
     drop_in = root / redirect.REGISTRY_DIR / f"{LOCAL_ID}.json"
     _write(drop_in, {
         "schemaVersion": 1, "id": LOCAL_ID, "path": str(directory),
@@ -44,7 +46,7 @@ def _drop_in(root, directory, **changes):
     return drop_in
 
 
-def _policy(checkout, **options):
+def _policy(checkout: Path, **options: object) -> None:
     # JSON documents are also YAML. The tests exercise the real policy reader.
     _write(checkout / redirect.POLICY_REL, {"schema_version": 1, "redirects": [{
         "id": LOCAL_ID, "match": {"source": "github", "repo": REPO},
@@ -53,12 +55,12 @@ def _policy(checkout, **options):
     }]})
 
 
-def _remote(repo=REPO, **pins):
+def _remote(repo: str = REPO, **pins: str) -> dict[str, Any]:
     return {"source": {"source": "github", "repo": repo, **pins}}
 
 
 @pytest.fixture
-def suite(tmp_path, monkeypatch):
+def suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "suite"
     monkeypatch.setattr(overlay, "default_suite_root", lambda: root)
     from agent_worktrees import agent_policy
@@ -67,11 +69,11 @@ def suite(tmp_path, monkeypatch):
     return root
 
 
-def _sync(checkout):
+def _sync(checkout: Path) -> dict[str, Any]:
     return overlay.sync_checkout_overlay(checkout, override=None, ensure_trust=False)
 
 
-def _link(path, target, *, directory):
+def _link(path: Path, target: Path, *, directory: bool) -> None:
     try:
         path.symlink_to(target, target_is_directory=directory)
     except OSError:
@@ -84,7 +86,7 @@ def _link(path, target, *, directory):
             pytest.skip("File symlinks are not available")
 
 
-def test_drop_in_resolves_version_blind_path_and_preserves_additive_fields(tmp_path, suite):
+def test_drop_in_resolves_version_blind_path_and_preserves_additive_fields(tmp_path: Path, suite: Path) -> None:
     generation = _directory(tmp_path / "generation")
     active = tmp_path / "active"
     _link(active, generation, directory=True)
@@ -102,13 +104,15 @@ def test_drop_in_resolves_version_blind_path_and_preserves_additive_fields(tmp_p
     ({"schemaVersion": 2}, "schemaVersion"),
     ({"path": "relative"}, "absolute"),
 ])
-def test_rejects_invalid_drop_in(tmp_path, suite, changes, message):
+def test_rejects_invalid_drop_in(
+    tmp_path: Path, suite: Path, changes: dict[str, object], message: str,
+) -> None:
     _drop_in(suite, _directory(tmp_path / "generation"), **changes)
     with pytest.raises(redirect.MarketplaceRedirectError, match=message):
         redirect.load_local_marketplace(suite, LOCAL_ID)
 
 
-def test_rejects_missing_marketplace_manifest(tmp_path, suite):
+def test_rejects_missing_marketplace_manifest(tmp_path: Path, suite: Path) -> None:
     target = tmp_path / "empty"
     target.mkdir()
     _drop_in(suite, target)
@@ -116,8 +120,21 @@ def test_rejects_missing_marketplace_manifest(tmp_path, suite):
         redirect.load_local_marketplace(suite, LOCAL_ID)
 
 
+def test_redirect_accepts_native_only_marketplace(tmp_path: Path, suite: Path) -> None:
+    checkout = tmp_path / "checkout"
+    directory = _directory(tmp_path / "native", native=True)
+    _drop_in(suite, directory)
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(checkout, on_missing="fail")
+
+    assert _sync(checkout)["action"] == "stamped"
+    assert _read(checkout / LOCAL)["extraKnownMarketplaces"]["suite"] == {
+        "source": {"source": "directory", "path": str(directory.resolve())},
+    }
+
+
 @pytest.mark.parametrize("linked_entry", ["registry", "drop-in"])
-def test_rejects_linked_registry_entries(tmp_path, suite, linked_entry):
+def test_rejects_linked_registry_entries(tmp_path: Path, suite: Path, linked_entry: str) -> None:
     other = tmp_path / "other"
     target = _directory(tmp_path / "generation")
     source = _drop_in(other, target)
@@ -133,7 +150,7 @@ def test_rejects_linked_registry_entries(tmp_path, suite, linked_entry):
 
 
 @pytest.mark.parametrize("location", [".copilot", "checkout"])
-def test_rejects_registry_inside_copilot_state_or_git_checkout(tmp_path, location):
+def test_rejects_registry_inside_copilot_state_or_git_checkout(tmp_path: Path, location: str) -> None:
     root = Path.home() / location if location == ".copilot" else tmp_path / location
     if location == "checkout":
         (root / ".git").mkdir(parents=True)
@@ -142,7 +159,7 @@ def test_rejects_registry_inside_copilot_state_or_git_checkout(tmp_path, locatio
         redirect.load_local_marketplace(root / "state", LOCAL_ID)
 
 
-def test_rewrites_multiple_unpinned_aliases_and_preserves_legacy_ledger(tmp_path, suite):
+def test_rewrites_multiple_unpinned_aliases_and_preserves_legacy_ledger(tmp_path: Path, suite: Path) -> None:
     checkout = tmp_path / "repo"
     _write(checkout / SETTINGS, {"extraKnownMarketplaces": {
         "one": _remote(REPO.upper()), "two": _remote(),
@@ -167,8 +184,47 @@ def test_rewrites_multiple_unpinned_aliases_and_preserves_legacy_ledger(tmp_path
     assert set(ledger.redirect_records(entries, ledger.redirect_key_prefix(checkout / LOCAL))) == {"one", "two"}
 
 
+def test_unchanged_redirect_sweep_reads_ledger_once(
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _drop_in(suite, _directory(tmp_path / "generation"))
+    checkouts = [tmp_path / f"checkout-{index}" for index in range(5)]
+    for checkout in checkouts:
+        _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+        _policy(checkout)
+        assert _sync(checkout)["action"] == "stamped"
+
+    reads = 0
+    load = ledger._load_ledger_unlocked
+
+    def count_reads(path: Path) -> dict[str, dict[str, Any]]:
+        nonlocal reads
+        reads += 1
+        return load(path)
+
+    monkeypatch.setattr(ledger, "_load_ledger_unlocked", count_reads)
+    monkeypatch.setattr(overlay, "_load_ledger_unlocked", count_reads)
+    report = overlay.refresh_managed_overlays(checkouts=checkouts, ensure_trust=False, env={})
+
+    assert report["errors"] == []
+    assert [item["action"] for item in report["results"]] == ["unchanged"] * len(checkouts)
+    assert reads == 1
+
+    operator = {"extraKnownMarketplaces": {"suite": {"source": {"source": "directory", "path": "./operator"}}}}
+    _write(checkouts[0] / LOCAL, operator)
+    reads = 0
+    report = overlay.refresh_managed_overlays(checkouts=checkouts, ensure_trust=False, env={})
+
+    assert report["errors"] == []
+    assert report["results"][0]["action"] == "retired"
+    assert _read(checkouts[0] / LOCAL) == operator
+    assert reads > 1
+
+
 @pytest.mark.parametrize("definition", [None, _remote("example-org/other"), _remote(ref="dev"), _remote(sha="1234")])
-def test_does_not_create_settings_for_unmatched_checkouts(tmp_path, suite, definition):
+def test_does_not_create_settings_for_unmatched_checkouts(
+    tmp_path: Path, suite: Path, definition: dict[str, Any] | None,
+) -> None:
     checkout = tmp_path / "repo"
     if definition:
         _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": definition}})
@@ -178,7 +234,7 @@ def test_does_not_create_settings_for_unmatched_checkouts(tmp_path, suite, defin
     assert not ledger.ledger_path(suite).exists()
 
 
-def test_missing_source_and_policy_removal_retire_only_exact_owned_values(tmp_path, suite):
+def test_missing_source_and_policy_removal_retire_only_exact_owned_values(tmp_path: Path, suite: Path) -> None:
     checkout = tmp_path / "repo"
     _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"one": _remote(), "two": _remote()}})
     _policy(checkout)
@@ -206,7 +262,7 @@ def test_missing_source_and_policy_removal_retire_only_exact_owned_values(tmp_pa
     }
 
 
-def test_does_not_claim_unowned_value_even_when_it_matches_target(tmp_path, suite):
+def test_does_not_claim_unowned_value_even_when_it_matches_target(tmp_path: Path, suite: Path) -> None:
     checkout = tmp_path / "repo"
     directory = _directory(tmp_path / "generation")
     drop_in = _drop_in(suite, directory)
@@ -223,7 +279,7 @@ def test_does_not_claim_unowned_value_even_when_it_matches_target(tmp_path, suit
     assert _read(checkout / LOCAL) == operator
 
 
-def test_redirect_takes_over_exact_retiring_promoted_receipt(tmp_path, suite):
+def test_redirect_takes_over_exact_retiring_promoted_receipt(tmp_path: Path, suite: Path) -> None:
     checkout = tmp_path / "repo"
     alias = "copilot-extensions"
     _write(checkout / SETTINGS, {"extraKnownMarketplaces": {alias: _remote()}})
@@ -245,7 +301,7 @@ def test_redirect_takes_over_exact_retiring_promoted_receipt(tmp_path, suite):
     assert not (checkout / LOCAL).exists()
 
 
-def test_fail_policy_aborts_all_writes_and_reports_structured_diagnostic(tmp_path, suite):
+def test_fail_policy_aborts_all_writes_and_reports_structured_diagnostic(tmp_path: Path, suite: Path) -> None:
     checkout = tmp_path / "repo"
     _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote(), "peer": _remote("example-org/peer")}})
     _policy(checkout, on_missing="fail")
@@ -275,7 +331,9 @@ def test_fail_policy_aborts_all_writes_and_reports_structured_diagnostic(tmp_pat
     assert ledger.ledger_path(suite).read_bytes() == ledger_before
 
 
-def test_paired_composition_filters_redirect_and_retires_previous_personal_receipts(tmp_path, suite):
+def test_paired_composition_filters_redirect_and_retires_previous_personal_receipts(
+    tmp_path: Path, suite: Path,
+) -> None:
     harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
     harness.mkdir()
     _write(knowledge / SETTINGS, {
@@ -306,7 +364,7 @@ def test_paired_composition_filters_redirect_and_retires_previous_personal_recei
     assert "tool@suite" in summary["enabled_plugins"]
 
 
-def test_paired_default_uses_local_checkout_only_and_falls_back_to_remote(tmp_path, suite):
+def test_paired_default_uses_local_checkout_only_and_falls_back_to_remote(tmp_path: Path, suite: Path) -> None:
     harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
     harness.mkdir()
     subprocess.run(["git", "init", "--quiet", str(harness)], check=True, timeout=10)
@@ -336,7 +394,7 @@ def test_paired_default_uses_local_checkout_only_and_falls_back_to_remote(tmp_pa
     assert _read(harness / LOCAL)["enabledPlugins"] == {"tool@suite": True}
 
 
-def test_paired_missing_required_source_does_not_mutate_settings(tmp_path, suite):
+def test_paired_missing_required_source_does_not_mutate_settings(tmp_path: Path, suite: Path) -> None:
     harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
     harness.mkdir()
     _write(knowledge / SETTINGS, {
@@ -356,3 +414,46 @@ def test_paired_missing_required_source_does_not_mutate_settings(tmp_path, suite
     _policy(knowledge)
     knowledge_plugins.compose(harness, knowledge)
     assert _read(harness / LOCAL)["extraKnownMarketplaces"] == {"suite": _remote()}
+
+
+@pytest.mark.parametrize("hand_edited", [False, True])
+def test_paired_composition_keeps_operator_directory_with_missing_required_source(
+    tmp_path: Path, suite: Path, hand_edited: bool,
+) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    _write(knowledge / SETTINGS, {
+        "extraKnownMarketplaces": {"suite": _remote()}, "enabledPlugins": {"tool@suite": True},
+    })
+    _policy(knowledge, on_missing="fail")
+    if hand_edited:
+        drop_in = _drop_in(suite, _directory(tmp_path / "generation"))
+        assert _sync(knowledge)["action"] == "stamped"
+        drop_in.unlink()
+    operator = _directory(knowledge / "operator")
+    _write(knowledge / LOCAL, {"extraKnownMarketplaces": {
+        "suite": {"source": {"source": "directory", "path": "./operator"}},
+    }})
+
+    summary = knowledge_plugins.compose(harness, knowledge)
+    assert summary["redirect_diagnostics"] == []
+    assert _read(harness / LOCAL)["extraKnownMarketplaces"]["suite"] == {
+        "source": {"source": "directory", "path": operator.resolve().as_posix()},
+    }
+    assert _read(harness / LOCAL)["enabledPlugins"] == {"tool@suite": True}
+
+
+def test_paired_composition_preserves_harness_when_knowledge_local_settings_is_directory(
+    tmp_path: Path,
+) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    _write(knowledge / LOCAL, {"extraKnownMarketplaces": {"suite": _remote()}})
+    knowledge_plugins.compose(harness, knowledge)
+    before = (harness / LOCAL).read_bytes()
+    (knowledge / LOCAL).unlink()
+    (knowledge / LOCAL).mkdir()
+
+    with pytest.raises(knowledge_plugins.KnowledgePluginError, match="cannot read knowledge source settings"):
+        knowledge_plugins.compose(harness, knowledge)
+    assert (harness / LOCAL).read_bytes() == before
