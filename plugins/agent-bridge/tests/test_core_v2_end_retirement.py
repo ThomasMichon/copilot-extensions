@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import time
@@ -19,7 +20,11 @@ from agent_bridge.core_v2.facade import CoreV2SessionFacade
 from agent_bridge.core_v2.reconciler import RegistrationReconciler
 from agent_bridge.core_v2.session_view import SessionRegistryStore
 from agent_bridge.core_v2.transport_builder import build_venue_transport
-from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
+from agent_bridge.core_v2.transports import (
+    DirectTunnel,
+    HostRegistration,
+    TransportUnavailableError,
+)
 from agent_bridge.db import Database
 from agent_bridge.placement_admission import PlacementAdmissionError
 from agent_bridge.session_manager import SessionBusyError, SessionManager
@@ -52,7 +57,9 @@ def reopen_facade(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["regular", "idle", "sweep"])
+@pytest.mark.parametrize(
+    "mode", ["regular", "idle", "sweep", "public-delete", "native-exact", "native-idle"],
+)
 async def test_restart_recovers_attempted_end_without_reattaching_or_stopping_again(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, mode: str,
@@ -76,8 +83,15 @@ async def test_restart_recovers_attempted_end_without_reattaching_or_stopping_ag
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
         key = await before._idle_retirement_key(before._require_record(sid))
         assert key is not None
-        with pytest.raises(TransportUnavailableError, match="lost stop reply"):
-            await before.end_session(sid, force=True, dedup_key=key)
+        if mode.startswith("native"):
+            with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
+                await before.end_session_exact_v2(sid, f"acp-{sid}", if_idle=mode == "native-idle")
+        else:
+            with pytest.raises(TransportUnavailableError, match="lost stop reply"):
+                if mode == "public-delete":
+                    await before.end_session(sid)
+                else:
+                    await before.end_session(sid, force=True, dedup_key=key)
         assert before._require_record(sid).state is SessionState.IDLE
         assert db.exact_end_worktree_held(sid)
     finally:
@@ -105,6 +119,13 @@ async def test_restart_recovers_attempted_end_without_reattaching_or_stopping_ag
             assert transport.registrations.pop(sid) == replacement
             assert sid in after._reattach_pending and db.exact_end_worktree_held(sid)
             assert (await after.end_session_if_idle(sid, dedup_key=key)).status.value == "ended"
+        elif mode == "public-delete":
+            assert (await after.end_session(sid)).status.value == "ended"
+        elif mode.startswith("native"):
+            exact = await after.end_session_exact_v2(
+                sid, f"acp-{sid}", if_idle=mode == "native-idle",
+            )
+            assert exact.session_id == sid and exact.native_session_id == f"acp-{sid}"
         else:
             assert (await after.end_session(sid, dedup_key=key)).status.value == "ended"
         assert sid not in after._reattach_pending and after._registry.is_ended(sid)
@@ -227,6 +248,47 @@ async def test_unkeyed_idle_end_refuses_incomplete_discovery_before_dispatch(
         assert transport.stop_calls == 0 and sid in transport.registrations
         assert facade._require_record(sid).exact_end_phase is None
     finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_native_idle_end_revalidates_subscriber_after_forward_cleanup(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    blocked, resume_cleanup = asyncio.Event(), asyncio.Event()
+
+    class HeldForward(DirectTunnel):
+        async def close(self) -> None:
+            blocked.set()
+            await resume_cleanup.wait()
+            await super().close()
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    ending = None
+    try:
+        session = await facade.start_session(session_id="watched-during-end", cwd=str(tmp_path))
+        sid = session.session_id
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        facade.engine._reconciler._retain_tunnel(sid, HeldForward("127.0.0.1", 1))
+        ending = asyncio.create_task(facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=True))
+        await asyncio.wait_for(blocked.wait(), 2)
+        facade.add_subscriber(sid)
+        resume_cleanup.set()
+        with pytest.raises(ValueError, match="native_end_not_idle"):
+            await ending
+        assert facade._registry.get(sid) is not None and db.exact_end_worktree_held(sid)
+        assert transport.stop_calls == 1
+        facade.remove_subscriber(sid)
+        result = await facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=True)
+        assert result.session_id == sid
+        assert facade._registry.is_ended(sid) and transport.stop_calls == 1
+    finally:
+        resume_cleanup.set()
+        if ending is not None:
+            await asyncio.gather(ending, return_exceptions=True)
         await facade.shutdown_core_v2()
         db.close()
 

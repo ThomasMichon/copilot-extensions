@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -75,83 +74,69 @@ class _FacadeNativeCompatMixin:
             if busy_items:
                 raise SessionBusyError(sid, busy_items)
 
-            if if_idle:
-                absence_only = actor.driver is None
-                if absence_only and (
-                    fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
-                ):
-                    try:
-                        await asyncio.wait_for(
-                            facade._discover_idle_end(sid, actor),
-                            timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
-                        )
-                    except SessionBusyError as exc:
-                        raise ValueError("native_end_not_idle") from exc
-                    except (TransportUnavailableError, TimeoutError) as exc:
-                        raise RuntimeError("native_end_unconfirmed") from exc
-                facade._reconcile_pending_receipt_turns(sid)
-                fresh = facade._registry.get(sid)
-                if fresh is None or fresh.acp_session_id != native_session_id:
+            def check_identity() -> None:
+                current = facade._registry.get(sid)
+                if current is None or current.acp_session_id != native_session_id:
                     raise ValueError("expected_native_mismatch")
-                db = facade._legacy_db()
-                legacy_pending = 0
-                if db is not None and callable(getattr(db, "count_pending_prompts", None)):
-                    with contextlib.suppress(Exception):
-                        legacy_pending = int(db.count_pending_prompts(sid))
-                if (
-                    facade._registry.count_pending_prompts(sid) > 0
-                    or legacy_pending > 0
-                    or facade._registry.peek_next_admitted_turn(sid) is not None
-                    or bool(facade._registry.list_pending_receipt_turns(sid))
-                    or facade._has_active_turn_task(sid)
-                    or fresh.state is SessionState.RUNNING
-                    or sid in facade._reattach_pending
-                    or await facade._is_adopted_turn_live(sid, actor)
-                ):
-                    raise ValueError("native_end_not_idle")
 
-                def check_idle() -> None:
-                    facade._require_end_not_busy(sid, check_persisted=True)
+            def check_idle() -> None:
+                check_identity()
+                subscribers = facade._peek_subscriber_state(sid)
+                if subscribers is not None and subscribers.subscriber_count:
+                    raise SessionBusyError(sid, ["subscriber"])
+                facade._require_end_not_busy(sid, check_persisted=True)
 
-                try:
-                    snap = await asyncio.wait_for(
-                        facade._stop_exact_end(
-                            sid, actor, None, force=False, check_idle=check_idle, absence_only=absence_only,
-                        ),
-                        timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
+            async def stop_bound_host() -> SessionSnapshot:
+                key = await facade._internal_end_key(sid)
+                replay = await facade._require_current_end_replay(
+                    sid, key, claim=False, require_known_target=True, internal=True,
+                )
+                if replay is not None:
+                    return replay
+                if if_idle:
+                    attempted = await facade._end_stop_attempt(sid, key, internal=True)
+                    absence_only = actor.driver is None
+                    if attempted is None:
+                        if absence_only and (fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled):
+                            await facade._discover_idle_end(sid, actor)
+                        if fresh.state is SessionState.RUNNING or await facade._is_adopted_turn_live(sid, actor):
+                            raise SessionBusyError(sid, ["running_turn"])
+                        check_idle()
+                    replay_after_discovery = await facade._require_current_end_replay(
+                        sid, key, require_known_target=True, internal=True,
                     )
-                except SessionBusyError as exc:
-                    raise ValueError("native_end_not_idle") from exc
-                except (TransportUnavailableError, TimeoutError) as exc:
-                    raise RuntimeError("native_end_unconfirmed") from exc
-            else:
-                try:
-                    await asyncio.wait_for(
-                        facade.stop_session(
-                            sid,
-                            force=False,
-                            reap_host=True,
-                            cancel_turn=True,
-                            allow_background_recovery=False,
-                            _require_end_stop=True,
-                        ),
-                        timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
-                    )
-                except (TransportUnavailableError, TimeoutError) as exc:
-                    raise RuntimeError("native_end_unconfirmed") from exc
+                    if replay_after_discovery is not None:
+                        return replay_after_discovery
+                    with facade._stopping_scope(sid, dedup_key=key):
+                        return await facade._stop_exact_end(
+                            sid, actor, key, force=False, check_idle=check_idle,
+                            absence_only=absence_only, internal=True,
+                        )
+                await facade.stop_session(
+                    sid, force=False, reap_host=True, cancel_turn=True, allow_background_recovery=False,
+                    dedup_key=key, _require_end_stop=True, _internal_end=True,
+                )
                 actor_after = facade._engine.get_actor(sid)
-                snap = (
+                return (
                     actor_after.snapshot()
                     if actor_after is not None
-                    else SessionSnapshot(
-                        sid, fresh.venue_id, SessionState.STOPPED, None, 0, 0, None
-                    )
+                    else SessionSnapshot(sid, fresh.venue_id, SessionState.STOPPED, None, 0, 0, None)
                 )
 
-            await facade._retire_ended_session(
-                sid, snap, native=True,
-                remaining=lambda: _remaining(RuntimeError, "native_end_unconfirmed"),
-            )
+            try:
+                snap = await asyncio.wait_for(
+                    stop_bound_host(), timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
+                )
+                await facade._retire_ended_session(
+                    sid, snap, native=True, check_busy=check_idle if if_idle else check_identity,
+                    remaining=lambda: _remaining(RuntimeError, "native_end_unconfirmed"),
+                )
+            except SessionBusyError as exc:
+                if if_idle:
+                    raise ValueError("native_end_not_idle") from exc
+                raise
+            except (TransportUnavailableError, TimeoutError, asyncio.TimeoutError) as exc:
+                raise RuntimeError("native_end_unconfirmed") from exc
         finally:
             if acquired:
                 lock.release()

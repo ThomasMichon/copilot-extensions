@@ -146,7 +146,7 @@ class _SessionActorLifecycleMixin:
 
     async def _stop_for_end(
         self, *, dedup_key: str | None, launch_id: str | None,
-        admit: Callable[[], None], if_idle: bool = False, absence_only: bool = False,
+        admit: Callable[[], None], if_idle: bool = False, absence_only: bool = False, internal: bool = False,
         on_stop: Callable[[], None] | None = None,
         require_incumbent: bool = True,
         retain_assignment: Callable[[], Awaitable[int]] | None = None,
@@ -154,10 +154,11 @@ class _SessionActorLifecycleMixin:
     ) -> SessionSnapshot:
         from agent_bridge.committed_cleanup import run_held
         from agent_bridge.session_manager import SessionBusyError
+        from .end_retirement import end_stop_scope
 
         actor = cast("SessionActor", self)
         coordinator = actor._coordinator
-        scope = f"session:{actor.session_id}"
+        scope = end_stop_scope(actor.session_id, internal=internal)
         payload = {"launch_id": launch_id}
         idle_driver = actor.driver if if_idle else None
 

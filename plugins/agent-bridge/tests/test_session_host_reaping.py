@@ -44,7 +44,7 @@ from agent_bridge.session_host.host_record import is_unreapable
 from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.session_manager import Session, SessionBusyError, SessionManager
 from agent_bridge.session_monitoring import SESSION_HOST_REAPING_KILLSWITCH_GUID
-from agent_bridge.session_resume import _NATIVE_OWNER_CALLER_PREFIX
+from agent_bridge.native_session_import import NATIVE_OWNER_CALLER_PREFIX as _NATIVE_OWNER_CALLER_PREFIX
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
@@ -199,6 +199,7 @@ def _v2_facade(
     rec = SimpleNamespace(
         session_id="v1", state=SessionState.IDLE, venue_id="local", turn_count=turns,
         acp_session_id=acp, updated_at=time.time() - idle_for,
+        launch_id="original-launch", created_at=1.0, exact_end_phase=None,
     )
     registry = MagicMock()
     registry.get.return_value = rec
@@ -208,6 +209,7 @@ def _v2_facade(
     registry.list_pending_receipt_turns.return_value = []
     engine = MagicMock()
     engine.get_actor.return_value = None
+    engine._coordinator._run_store = AsyncMock(return_value=rec.launch_id)
     legacy = SimpleNamespace(
         sweep_idle_sessions=AsyncMock(return_value=0), _idle_reap_ttl_seconds=60.0,
     )
@@ -242,43 +244,57 @@ async def test_v2_reaper_ends_orphaned_zero_turn_session(
 
 
 @pytest.mark.asyncio
-async def test_v2_end_rechecks_orphan_after_passive_reattach(
+async def test_v2_end_rechecks_orphan_after_strict_host_listing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # SSE registration takes no turn lock: a subscriber attaching while the real
-    # end_session_if_idle awaits its passive Host probe (which finds the Host
-    # ABSENT) must still keep the watched session from being ended.
+    # SSE registration takes no turn lock while the strict Host census is awaited.
     facade, registry, _end, _stop = _v2_facade(monkeypatch, spy=False)
+    observed = False
 
-    async def try_reattach(*, passive: bool) -> None:
+    async def list_for_end() -> list[object]:
+        nonlocal observed
         await asyncio.sleep(0)
+        observed = True
         facade.add_subscriber("v1")
-        actor.state = SessionState.STOPPED
-        return None
-
-    async def stop_if_idle(
-        *, dedup_key: str | None = None, extra_busy_check: Any = None,
-    ) -> SimpleNamespace:
-        if extra_busy_check is not None and extra_busy_check():
-            raise SessionBusyError("v1", [])
-        return SimpleNamespace(state=actor.state)
+        return []
 
     actor = SimpleNamespace(
-        driver=None, state=SessionState.IDLE, try_reattach=try_reattach,
-        stop_if_idle=stop_if_idle,
+        driver=None, state=SessionState.DISCONNECTED, _list_end_registrations=list_for_end,
     )
-    actor.snapshot = lambda: SimpleNamespace(state=actor.state)
+
+    async def stop_after_census(*_args: object, check_idle: Callable[[], None], **_kwargs: object) -> None:
+        check_idle()
+        pytest.fail("A late subscriber must prevent the exact stop")
+
     retire = Mock()
     monkeypatch.setattr(facade, "_ensure_actor_for_record", AsyncMock(return_value=actor))
     monkeypatch.setattr(facade, "_reconcile_pending_receipt_turns", lambda _sid: None)
-    monkeypatch.setattr(facade, "_active_background_tasks", lambda _actor: [])
     monkeypatch.setattr(facade, "_is_adopted_turn_live", AsyncMock(return_value=False))
+    monkeypatch.setattr(facade, "_require_current_end_replay", AsyncMock(return_value=None))
+    monkeypatch.setattr(facade, "_end_stop_attempt", AsyncMock(return_value=None))
+    monkeypatch.setattr(facade, "_stop_exact_end", stop_after_census)
     monkeypatch.setattr(facade, "_retire_ended_session", retire)
 
     assert await facade.sweep_idle_sessions() == 0
     retire.assert_not_called()
     registry.remove_session.assert_not_called()
-    assert actor.state is SessionState.STOPPED  # the Host probe really ran
+    assert observed and actor.state is SessionState.DISCONNECTED
+
+
+@pytest.mark.asyncio
+async def test_v2_reaper_backs_off_a_retained_host_claim(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from agent_bridge.core_v2.transports import TransportUnavailableError
+
+    facade, _registry, end, _stop = _v2_facade(monkeypatch)
+    end.side_effect = TransportUnavailableError("retained Host claim")
+    now = time.time()
+    assert await facade.sweep_idle_sessions(now=now) == 0
+    assert await facade.sweep_idle_sessions(now=now + 1) == 0
+    end.assert_awaited_once()
+    assert await facade.sweep_idle_sessions(now=now + 5) == 0
+    assert end.await_count == 2 and caplog.text.count("retained Host claim") == 1
 
 
 @pytest.mark.asyncio

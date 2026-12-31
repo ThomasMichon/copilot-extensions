@@ -191,7 +191,67 @@ class _FacadeResumeMixin:
         )
         return {sid: keys[sid] for scope in recoverable if (sid := scope.removeprefix("session:")) in keys}
 
-    async def _end_stop_attempt(self, sid: str, key: str | None) -> str | None:
+    def _idle_end_backoffs(self) -> dict[str, tuple[str, float, int]]:
+        return cast(
+            "dict[str, tuple[str, float, int]]", self.__dict__.setdefault("_idle_end_backoff_map", {}),
+        )
+
+    async def _sweep_zero_turn_retirement(
+        self, record: CoreV2SessionRecord, attempted_key: str | None, *, now: float, ttl: float,
+    ) -> bool:
+        from agent_bridge.session_manager import SessionBusyError
+
+        facade = cast("CoreV2SessionFacade", self)
+        sid = record.session_id
+        if facade._turn_lock_for(sid).locked():
+            return False
+        backoffs = self._idle_end_backoffs()
+        candidate = attempted_key or self._auto_retire_key(record, record.launch_id)
+        prior = backoffs.get(sid)
+        if prior is not None and prior[0] == candidate and now < prior[1]:
+            return False
+
+        def cannot_admit() -> bool:
+            current = facade._registry.get(sid)
+            return (
+                current is None or current.created_at != record.created_at or current.launch_id != record.launch_id
+                or not self._can_idle_reap_v2(
+                    sid, zero_turn=True, rec=current, after_stop=attempted_key is not None, now=now, ttl=ttl,
+                )
+            )
+
+        try:
+            key = attempted_key or await self._idle_retirement_key(record)
+            if key is None:
+                return False
+            await facade.end_session_if_idle(
+                sid, dedup_key=key, extra_busy_check=cannot_admit,
+                _after_stop_busy_check=lambda: not self._can_idle_reap_v2(
+                    sid, zero_turn=True, rec=None, after_stop=True, now=now, ttl=ttl,
+                ),
+            )
+        except (SessionBusyError, ValueError):
+            return False
+        except Exception as exc:
+            failures = min(prior[2] + 1, 7) if prior is not None and prior[0] == candidate else 1
+            backoffs[sid] = (candidate, now + min(5 * 2 ** (failures - 1), 300), failures)
+            if failures == 1:
+                log.warning("Idle end deferred for %s: %s", sid, exc)
+            return False
+        backoffs.pop(sid, None)
+        return True
+
+    async def _internal_end_key(self, sid: str) -> str:
+        from .session_lineage import last_launch
+
+        facade = cast("CoreV2SessionFacade", self)
+        coordinator = facade._engine._coordinator
+        record = facade._require_record(sid)
+        lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+        return f"{record.created_at.hex()}:{lineage or '-'}"
+
+    async def _end_stop_attempt(self, sid: str, key: str | None, *, internal: bool = False) -> str | None:
+        from .end_retirement import end_stop_scope
         from .operations import OperationStatus
         from .transports import TransportUnavailableError
 
@@ -199,7 +259,8 @@ class _FacadeResumeMixin:
             return None
         facade = cast("CoreV2SessionFacade", self)
         coordinator = facade._engine._coordinator
-        receipt = await coordinator._run_store(coordinator._store.get, scope=f"session:{sid}", dedup_key=key)
+        scope = end_stop_scope(sid, internal=internal)
+        receipt = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=key)
         if (
             receipt is not None and receipt.kind == "end-stop"
             and receipt.status is OperationStatus.PENDING and receipt.result is not None
@@ -219,10 +280,12 @@ class _FacadeResumeMixin:
         actor._last_reattach_absent = True
 
     async def _require_current_end_replay(
-        self, sid: str, dedup_key: str | None, *, claim: bool = True, require_known_target: bool = False,
+        self, sid: str, dedup_key: str | None, *,
+        claim: bool = True, require_known_target: bool = False, internal: bool = False,
     ) -> SessionSnapshot | None:
         if dedup_key is None:
             return None
+        from .end_retirement import end_stop_scope
         from .operations import OperationStatus, payload_hash
         from .session_lineage import last_launch
         from .transports import TransportUnavailableError
@@ -231,7 +294,8 @@ class _FacadeResumeMixin:
         coordinator = facade._engine._coordinator
         store = coordinator._store
         stop_sequence = self._stop_seqs().get(sid, 0)
-        scope, binding_scope = f"session:{sid}", f"session:{sid}:end-target"
+        scope = end_stop_scope(sid, internal=internal)
+        binding_scope = f"{scope}:end-target"
         previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
         binding = await coordinator._run_store(store.get, scope=binding_scope, dedup_key=dedup_key)
 
@@ -492,7 +556,7 @@ class _FacadeResumeMixin:
 
     async def _stop_exact_end(
         self, sid: str, actor: SessionActor, dedup_key: str | None, *, force: bool,
-        check_idle: Callable[[], None] | None = None, absence_only: bool = False,
+        check_idle: Callable[[], None] | None = None, absence_only: bool = False, internal: bool = False,
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
         from .transports import TransportUnavailableError
@@ -501,7 +565,7 @@ class _FacadeResumeMixin:
         record = facade._require_record(sid)
         record_launch_id, created_at = record.launch_id, record.created_at
         sequence = self._stop_seqs().get(sid, 0)
-        attempted_launch = await self._end_stop_attempt(sid, dedup_key)
+        attempted_launch = await self._end_stop_attempt(sid, dedup_key, internal=internal)
         launch_id = record_launch_id if record_launch_id is not None else attempted_launch
 
         def admit() -> None:
@@ -531,7 +595,7 @@ class _FacadeResumeMixin:
         return await actor._stop_for_end(
             dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
             absence_only=absence_only or (check_idle is not None and actor.driver is None),
-            on_stop=on_stop, require_incumbent=not force and dedup_key is not None,
+            internal=internal, on_stop=on_stop, require_incumbent=not force and dedup_key is not None and not internal,
             retain_assignment=lambda: self._hold_end_assignment(sid),
             withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),
         )

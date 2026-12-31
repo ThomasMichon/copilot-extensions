@@ -65,7 +65,7 @@ class _Attachment:
 
 
 async def _fake_attach(
-    _host: str, _port: int, _reg: HostRegistration, _target: Any,
+    _host: object, _port: object, _reg: HostRegistration, _target: Any,
 ) -> _Attachment:
     return _Attachment()
 
@@ -88,6 +88,9 @@ class _Transport:
         if self.unreachable:
             raise TransportUnavailableError("ssh down")
         return [r for r in self.live_regs if r.session_id == session_id]
+
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return DirectTunnel("127.0.0.1", reg.remote_port)
@@ -786,7 +789,7 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
             return dict(inspect_response)
 
     async def _attach_inspectable(
-        _host: str, _port: int, _reg: HostRegistration, _target: Any,
+        _host: object, _port: object, _reg: HostRegistration, _target: Any,
     ) -> _InspectableAttachment:
         return _InspectableAttachment()
 
@@ -1129,7 +1132,7 @@ async def test_round4_ssh_shell_close_adopt_unreachable_interrupt_handoff_and_v2
             self.client: Any = real_shc
 
     async def _attach_real_shc(
-        _host: str, _port: int, _reg: HostRegistration, _target: Any
+        _host: object, _port: object, _reg: HostRegistration, _target: Any
     ) -> _RealShcAttachment:
         return _RealShcAttachment()
 

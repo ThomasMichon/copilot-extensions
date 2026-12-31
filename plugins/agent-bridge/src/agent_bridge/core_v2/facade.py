@@ -414,8 +414,6 @@ class CoreV2SessionFacade(
         preserve_ownership = preserve_ownership or bool(
             getattr(self._engine.get_actor(snap.session_id), "_preserve_end_ownership", False)
         )
-        if preserve_ownership and eff_state is SessionState.STOPPED:
-            self._retain_end_worktree(snap.session_id)
         self._registry.update_runtime(
             snap.session_id, state=eff_state, launch_id=snap.launch_id, last_acked=snap.last_acked,
             acp_session_id=acp_session_id, background_recovery_enabled=background_recovery_enabled,
@@ -780,7 +778,7 @@ class CoreV2SessionFacade(
         cancel_turn: bool = True, allow_background_recovery: bool | None = None,
         _automatic_reap: bool = False, expected_native_session_id: str | None = None,
         _pending_retry: bool = False, dedup_key: str | None = None, if_quiescent: bool = False,
-        _require_end_stop: bool = False,
+        _require_end_stop: bool = False, _internal_end: bool = False,
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
@@ -807,10 +805,10 @@ class CoreV2SessionFacade(
             )
         actor = await self._ensure_actor_for_record(record)
         replay = (
-            await self._require_current_end_replay(sid, dedup_key, require_known_target=True)
+            await self._require_current_end_replay(sid, dedup_key, require_known_target=True, internal=_internal_end)
             if _require_end_stop else None
         )
-        recovering_end = _require_end_stop and await self._end_stop_attempt(sid, dedup_key) is not None
+        recovering_end = _require_end_stop and await self._end_stop_attempt(sid, dedup_key, internal=_internal_end) is not None
         can_adopt_for_stop = not reap_host and not _automatic_reap and cancel_turn
 
         def require_stop_not_busy() -> None:
@@ -859,7 +857,7 @@ class CoreV2SessionFacade(
                 self._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
                 if exact_end:
-                    snap = await self._stop_exact_end(sid, actor, dedup_key, force=force)
+                    snap = await self._stop_exact_end(sid, actor, dedup_key, force=force, internal=_internal_end)
                 elif keyed_reap:
                     def admit_reap() -> None:
                         require_stop_not_busy()
@@ -892,7 +890,9 @@ class CoreV2SessionFacade(
             return await self._legacy.end_session(session_id, force=force)
         sid = record.session_id
         async with self._end_turn_scope(sid):
-            replay = await self._require_current_end_replay(sid, dedup_key, require_known_target=True)
+            internal = dedup_key is None
+            key = await self._internal_end_key(sid) if dedup_key is None else dedup_key
+            replay = await self._require_current_end_replay(sid, key, require_known_target=True, internal=internal)
 
             def check_replay_busy() -> None:
                 self._require_end_not_busy(sid, check_persisted=True)
@@ -909,8 +909,8 @@ class CoreV2SessionFacade(
                 reap_host=True,
                 cancel_turn=True,
                 allow_background_recovery=False,
-                dedup_key=dedup_key,
-                _require_end_stop=True,
+                dedup_key=key,
+                _require_end_stop=True, _internal_end=internal,
             )
             actor_after = self._engine.get_actor(sid)
             snap = (
@@ -951,7 +951,11 @@ class CoreV2SessionFacade(
 
         with self._exact_end_fence_scope(sid):
             async with self._turn_lock_for(sid):
-                replay = await self._require_current_end_replay(sid, dedup_key, claim=False, require_known_target=True)
+                internal = dedup_key is None
+                key = await self._internal_end_key(sid) if dedup_key is None else dedup_key
+                replay = await self._require_current_end_replay(
+                    sid, key, claim=False, require_known_target=True, internal=internal,
+                )
                 self._reconcile_pending_receipt_turns(sid)
                 fresh = self._require_record(sid)
                 if extra_busy_check is not None and extra_busy_check():
@@ -960,7 +964,7 @@ class CoreV2SessionFacade(
                 if replay is not None:
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
                 actor = await self._ensure_actor_for_record(fresh)
-                already_attempted = await self._end_stop_attempt(sid, dedup_key)
+                already_attempted = await self._end_stop_attempt(sid, key, internal=internal)
                 absence_only = actor.driver is None
                 if already_attempted is None and absence_only and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
@@ -972,12 +976,12 @@ class CoreV2SessionFacade(
                 discovered = actor.snapshot()
                 if dedup_key is not None and already_attempted is None and discovered.launch_id is not None:
                     self._sync_record(discovered, preserve_ownership=True)
-                if replay := await self._require_current_end_replay(sid, dedup_key, require_known_target=True):
+                if replay := await self._require_current_end_replay(sid, key, require_known_target=True, internal=internal):
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
-                scope = self._stopping_scope(sid, dedup_key=dedup_key) if dedup_key is not None else contextlib.nullcontext()
-                with scope:
+                with self._stopping_scope(sid, dedup_key=key):
                     snap = await self._stop_exact_end(
-                        sid, actor, dedup_key, force=False, check_idle=check_idle, absence_only=absence_only,
+                        sid, actor, key, force=False, check_idle=check_idle,
+                        absence_only=absence_only, internal=internal,
                     )
                     self._require_stopped_end_snapshot(snap, actor)
                     self._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)

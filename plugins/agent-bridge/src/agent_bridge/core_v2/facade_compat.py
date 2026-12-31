@@ -320,6 +320,9 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             )
 
         records = facade._registry.list_all()
+        retry = facade._idle_end_backoffs()
+        for sid in retry.keys() - {record.session_id for record in records}:
+            retry.pop(sid, None)
         retirements = await facade._recoverable_idle_retirements([
             rec for rec in records if (
                 (rec.state is SessionState.STOPPED or rec.exact_end_phase == "stopping")
@@ -333,34 +336,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             if not _can_reap_v2(sid, zero_turn=zero_turn, rec=rec, after_stop=recovering):
                 continue
             if zero_turn:
-                # Nothing a fresh child could load_session: end the orphan rather
-                # than strand an unresumable stopped row. A held turn lock is
-                # skipped; end_session_if_idle re-checks eligibility after each await.
-                if facade._turn_lock_for(sid).locked():
-                    continue
-                try:
-                    key = retirements.get(sid) or await facade._idle_retirement_key(rec)
-                    if key is None:
-                        continue
-
-                    def cannot_admit_reap() -> bool:
-                        current = facade._registry.get(sid)
-                        return (
-                            current is None or current.created_at != rec.created_at or current.launch_id != rec.launch_id
-                            or not _can_reap_v2(sid, zero_turn=True, rec=current, after_stop=recovering)
-                        )
-
-                    await facade.end_session_if_idle(
-                        sid, dedup_key=key,
-                        extra_busy_check=cannot_admit_reap,
-                        _after_stop_busy_check=lambda: not _can_reap_v2(sid, zero_turn=True, after_stop=True),
-                    )
-                except (SessionBusyError, ValueError):
-                    continue
-                except Exception:
-                    log.warning("Idle end of 0-turn v2 session %s failed", sid, exc_info=True)
-                    continue
-                reaped += 1
+                reaped += int(await facade._sweep_zero_turn_retirement(rec, retirements.get(sid), now=eff_now, ttl=ttl))
                 continue
             try:
                 async with facade._turn_lock_for(sid):

@@ -756,8 +756,11 @@ deletion transaction. If that commit succeeds but V2 removal does not, restart
 completes the V2 retirement without reattaching or stopping a Host.
 While retirement is unresolved, the current writer refuses cutover, and a
 previous reader cannot rebuild the held venue or move its worktree assignment.
-Same-key retries and zero-turn sweeps reconcile an attempted stop through
-read-only absence checks even when restart marked the session for reattachment.
+Same-key retries, ordinary DELETE retries, native exact-end retries and
+zero-turn sweeps reconcile an attempted stop through read-only absence checks
+even when restart marked the session for reattachment. Automatic retries back
+off when a Host claim cannot be cleared. Native idle end keeps the assignment
+if a subscriber arrives during final cleanup.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

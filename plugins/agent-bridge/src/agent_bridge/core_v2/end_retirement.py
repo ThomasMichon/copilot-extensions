@@ -15,6 +15,11 @@ _UNSUPPORTED_TARGET = {
 }
 
 
+def end_stop_scope(session_id: str, *, internal: bool) -> str:
+    scope = f"session:{session_id}"
+    return f"{scope}:unkeyed-end" if internal else scope
+
+
 def decode_metadata(raw: str) -> tuple[dict[str, Any], str | None]:
     try:
         value = json.loads(raw)
