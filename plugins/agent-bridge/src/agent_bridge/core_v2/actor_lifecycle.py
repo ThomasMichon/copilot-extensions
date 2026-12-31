@@ -50,7 +50,7 @@ class _SessionActorLifecycleMixin:
         def verify() -> None:
             if (
                 actor._launch_id != launch_id or actor._registration is not None or actor._driver is not None
-                or actor.is_starting or actor.is_stopping
+                or actor._ensure_lock.locked() or actor.is_starting or actor.is_stopping
             ):
                 raise TransportUnavailableError("session-end-launch-changed")
 
