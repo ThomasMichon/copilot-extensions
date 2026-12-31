@@ -681,6 +681,73 @@ def test_local_cache_worker_pending_rerun_refreshes_changed_composition_policy(
         assert "active-tool@personal-local" not in data.get("enabledPlugins", {})
 
 
+def test_config_cache_session_coalesces_concurrent_misses() -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_worktrees import config_cache
+
+    session = config_cache.ConfigCacheSession(ttl=None)
+    calls = 0
+    calls_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _compute() -> str:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return "marketplace-id"
+
+    def _worker() -> str:
+        with session.scope():
+            return config_cache.memoize_in_scope(_compute)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_worker) for _ in range(8)]
+        assert entered.wait(timeout=5.0)
+        release.set()
+        results = [f.result(timeout=5.0) for f in futs]
+
+    assert results == ["marketplace-id"] * 8
+    assert calls == 1
+
+    # Finite TTL: computation longer than TTL still shares the completed value
+    # across coalesced callers and timestamps the cache entry at completion.
+    ttl_session = config_cache.ConfigCacheSession(ttl=0.05)
+    ttl_calls = 0
+    ttl_entered = threading.Event()
+    ttl_release = threading.Event()
+
+    def _slow_compute() -> str:
+        nonlocal ttl_calls
+        with calls_lock:
+            ttl_calls += 1
+        ttl_entered.set()
+        assert ttl_release.wait(timeout=5.0)
+        return "ttl-value"
+
+    def _ttl_worker() -> str:
+        with ttl_session.scope():
+            return config_cache.memoize_in_scope(_slow_compute)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ttl_futs = [pool.submit(_ttl_worker) for _ in range(4)]
+        assert ttl_entered.wait(timeout=5.0)
+        time.sleep(0.08)
+        ttl_release.set()
+        ttl_results = [f.result(timeout=5.0) for f in ttl_futs]
+
+    assert ttl_results == ["ttl-value"] * 4
+    assert ttl_calls == 1
+    with ttl_session.scope():
+        assert config_cache.memoize_in_scope(_slow_compute) == "ttl-value"
+    assert ttl_calls == 1
+
+
 def test_resolve_pair_keeps_cwd_lookup_independent_of_harness_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -999,6 +1066,31 @@ def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_s
     assert observed_deadlines[1][1] is not None and observed_deadlines[1][1] >= 1529.0
     assert probe_calls == 1
     assert real_head_probe is not None
+
+
+def test_has_knowledge_overlay_marker_skips_promoted_only_overlays_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import knowledge_overlay as ko
+
+    missing = tmp_path / "missing.json"
+    assert kor._has_knowledge_overlay_marker(missing) is False
+
+    promoted_only = tmp_path / "promoted.json"
+    promoted_only.write_text('{"extraKnownMarketplaces": {"copilot-extensions": {}}}\n', encoding="utf-8")
+    assert kor._has_knowledge_overlay_marker(promoted_only) is False
+
+    with_marker = tmp_path / "knowledge.json"
+    with_marker.write_text(f'{{"{ko._OVERLAY_KEY}": {{"marketplaces": {{}}}}}}\n', encoding="utf-8")
+    assert kor._has_knowledge_overlay_marker(with_marker) is True
+
+    escaped_marker = tmp_path / "escaped.json"
+    escaped_marker.write_text(r'{"\u005fagentWorktreesKnowledgePluginOverlay": {"marketplaces": {}}}' + "\n", encoding="utf-8")
+    assert kor._has_knowledge_overlay_marker(escaped_marker) is True
+
+    oversized = tmp_path / "oversized.json"
+    oversized.write_bytes(b" " * ((1 << 20) + 1))
+    assert kor._has_knowledge_overlay_marker(oversized) is True
 
 
 def test_assert_untracked_uses_dirc_v2_fast_path_and_refuses_tracked(
