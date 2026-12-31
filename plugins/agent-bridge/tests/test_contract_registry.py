@@ -698,6 +698,17 @@ def test_health_fixture_matches_route_serialization(
     expected["drain_contract"] = _fixture("inputs/http47/negotiated-drain.json")["advertised"]["drain_contract"]
     expected["worktree_record_writer"] = writer
     expected["host_status"] = {"availability": "unavailable", "reason": "runtime_unavailable"}
+    expected["auto_adopt"] = {
+        "enabled": False,
+        "state": "disabled",
+        "target_version": None,
+        "attempt_count": 0,
+        "last_attempt_at": None,
+        "last_outcome": None,
+        "last_reason": "disabled",
+        "next_attempt_at": None,
+        "last_completed": None,
+    }
     expected["inventory_health"] = {
         "status": "degraded",
         "observed_session_host_count": 0,
