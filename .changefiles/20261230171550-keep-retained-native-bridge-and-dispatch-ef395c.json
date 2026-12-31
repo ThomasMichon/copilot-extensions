@@ -1,0 +1,21 @@
+{
+  "comment": "Keep retained native Bridge and Dispatch standby bound to its original runtime when the ordinary POSIX launcher selects a different generation.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "libs/zdd",
+      "type": "dev"
+    }
+  ]
+}

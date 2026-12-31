@@ -49,10 +49,11 @@ NativeUnit.peer = lambda self: PeerIdentity(
 )
 def inspect(name, timeout):
     pair = ("agent_bridge", "start") if name.startswith("agent-bridge") else ("agent_dispatch", "serve")
+    frontdoor = os.environ.get("FIXTURE_NATIVE_LAUNCHER")
     return NativeUnit(
         name, "active", "running", os.getpid(), "/" + name, str(attempt + 1) * 32,
         root / name, root, restarts=attempt,
-        entrypoint=(sys.executable, "-I", "-B", "-m", *pair),
+        entrypoint=(frontdoor, pair[1]) if frontdoor else (sys.executable, "-I", "-B", "-m", *pair),
     )
 if unit == "agent-bridge.service":
     listen = socket.socket.listen
@@ -257,13 +258,31 @@ def test_inflight_start_cannot_claim_a_terminalized_stage(
     ("agent-dispatch.service", "restart"), ("agent-dispatch.service", "stop-post"),
     ("agent-dispatch.service", "late-exit-proof"), ("agent-dispatch.service", "retired-cleanup-interrupted"),
     ("agent-dispatch.service", "release-crash"), ("agent-dispatch.service", "release-crash-replaced"),
+    ("agent-dispatch.service", "rolling-selector"), ("agent-dispatch.service", "rolling-release-crash"),
 ])
 def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
     short_root: Path, monkeypatch: pytest.MonkeyPatch, unit: str, settlement: str,
     supported_runtime: None,
 ) -> None:
     root = short_root
-    release_crash = settlement.startswith("release-crash")
+    release_crash = settlement.startswith("release-crash") or settlement == "rolling-release-crash"
+    launcher = None
+    if settlement.startswith("rolling-"):
+        from shlex import quote
+
+        launcher = root / ".local/bin/agent-dispatch"
+        launcher.parent.mkdir(parents=True)
+        contract = json.dumps({
+            "schema": "zdd.native-passive-launcher", "version": 1,
+            "root": str(root), "service": "agent-dispatch", "verb": "serve",
+        })
+        launcher.write_text(
+            f"#!/bin/sh\n# zdd-native-passive-launcher:v1 {root / '.native-passive'}\nprintf '%s\\n' {quote(contract)}\n",
+            encoding="ascii",
+        )
+        launcher.chmod(0o700)
+        monkeypatch.setenv("HOME", str(root))
+        monkeypatch.setenv("FIXTURE_NATIVE_LAUNCHER", str(launcher))
     if settlement == "retired-cleanup-interrupted":
         def interrupted(path: Path, _identity: os.stat_result, _entries: set[str]) -> None:
             (path / "request.json").unlink()
@@ -318,7 +337,13 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             )
 
         def inspect(name: str, timeout: float) -> NativeUnit:
-            return _pinned(observe(name, timeout))
+            state = observe(name, timeout)
+            return _pinned(state) if launcher is None else replace(state, entrypoint=(str(launcher), "serve"))
+
+        def verify_definition(definition: NativeUnit) -> Path:
+            if launcher is not None and (root / "current-version").exists():
+                pytest.fail("an armed launcher must not re-resolve the ordinary selector")
+            return _interpreter(definition)
 
         def start(change: NativeUnit, timeout: float) -> None:
             nonlocal child
@@ -330,6 +355,10 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 [str(_interpreter(change)), "-c", _CHILD, str(root), unit],
                 env=env,
             )
+            if launcher is not None:
+                writeback = json.loads((selected.stage / "request.json").read_text(encoding="utf-8"))
+                assert writeback["launcher"]["executable"] == str(launcher)
+                (root / "current-version").write_text("1.2.2\n", encoding="ascii")
             if unit == "agent-bridge.service":
                 deadline = time.monotonic() + min(timeout, 2)
                 while not (selected.stage / "readback.sock").exists():
@@ -351,8 +380,9 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 assert child is not None and child.wait(timeout=1) == (79 if release_crash else 0)
                 if settlement == "restart" or release_crash:
                     (root / "current-version").write_text("1.2.2\n", encoding="ascii")
-                    entrypoint = inspect(unit, 1).entrypoint
-                    assert entrypoint and "/versions/1.2.3/" in entrypoint[0]
+                    restarted = inspect(unit, 1)
+                    entrypoint = restarted.entrypoint
+                    assert entrypoint and entrypoint[0] == str(launcher or _interpreter(restarted))
                     older = root / "versions/1.2.2/bin/python"
                     older.parent.mkdir(parents=True)
                     older.symlink_to(sys.executable)
@@ -363,7 +393,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                     )
                     assert refused.returncode == 78 and not (selected.stage / "retry.json").exists()
                     retry = subprocess.run(
-                        [entrypoint[0], "-c", _CHILD, str(root), unit, "retry"],
+                        [str(_interpreter(restarted)), "-c", _CHILD, str(root), unit, "retry"],
                         env={**os.environ, "INVOCATION_ID": "2" * 32},
                         capture_output=True, timeout=5, check=True,
                     )
@@ -383,6 +413,8 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                             unit, "inactive", "dead", 0, "", "", root / unit, root, restarts=1,
                             result="success", exec_main_pid=retained["retry"]["pid"], exec_code=1,
                         ))
+                        if launcher is not None:
+                            terminal = replace(terminal, entrypoint=(str(launcher), "serve"))
                         if settlement == "release-crash-replaced":
                             foreign.unlink()
                             stale.unlink()
@@ -437,7 +469,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 return
             with CutoverLock(root) as lease:
                 result = native_passive.prepare_native_unit(
-                    selected, old, port, lease=lease, verify_definition=_interpreter,
+                    selected, old, port, lease=lease, verify_definition=verify_definition,
                     start_selected=start, admit_start=_admitted,
                     timeout=60 if unit == "agent-dispatch.service" else 5,
                     read_unit=inspect,

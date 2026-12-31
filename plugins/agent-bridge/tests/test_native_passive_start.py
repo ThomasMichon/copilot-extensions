@@ -70,6 +70,9 @@ def test_no_staging_does_not_read_selected_native_definition(
     read = Mock(side_effect=AssertionError("ordinary startup must not need a native observer"))
     monkeypatch.setattr(native_passive_start, "_selected_launcher", read)
     assert native_passive_start.run_if_pending() is False
+    with pytest.raises(SystemExit) as result:
+        native_passive_start.run_if_pending(retained_only=True)
+    assert result.value.code == 78
     read.assert_not_called()
 
 
@@ -103,7 +106,13 @@ def test_capability_report_is_bound_to_the_same_selected_bridge_definition(
     )
     emit_contract("agent-bridge", __version__, native_passive_start._selected_target)
     report = json.loads(capsys.readouterr().out)
-    assert report["root"] == str(tmp_path) and report["unit"] == systemd_unit_name(tmp_path)
+    assert report == {
+        "schema": "zdd.native-passive-preparation", "version": 1, "service": "agent-bridge",
+        "generation": __version__, "root": str(tmp_path), "unit": systemd_unit_name(tmp_path),
+    }
+    monkeypatch.setattr(sys, "argv", ["preparation", "--rolling-contract"])
+    emit_contract("agent-bridge", __version__, native_passive_start._selected_target)
+    assert json.loads(capsys.readouterr().out) == {**report, "version": 2, "retained_launcher": 1}
     monkeypatch.setattr(native_passive_start, "effective_config_dir", lambda: tmp_path / "other")
     with pytest.raises(SystemExit) as result:
         emit_contract("agent-bridge", __version__, native_passive_start._selected_target)
