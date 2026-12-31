@@ -76,7 +76,9 @@ async def _settle_readbacks(owner: DriverRemoteVenueTransport) -> None:
 
 
 @contextlib.asynccontextmanager
-async def drain_venue_readbacks(owner: DriverRemoteVenueTransport, sid: str) -> AsyncIterator[Callable[[], None]]:
+async def drain_venue_readbacks(
+    owner: DriverRemoteVenueTransport, sid: str, *, timeout: float | None = None,
+) -> AsyncIterator[Callable[[], None]]:
     from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
 
     async def settle() -> None:
@@ -85,7 +87,7 @@ async def drain_venue_readbacks(owner: DriverRemoteVenueTransport, sid: str) -> 
             raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
 
     with owner._readback_cleanup.draining(settle) as (task, commit):
-        if not (await asyncio.wait({task}, timeout=CLOSE_TIMEOUT))[0]:
+        if not (await asyncio.wait({task}, timeout=CLOSE_TIMEOUT if timeout is None else timeout))[0]:
             raise TransportUnavailableError("hosted-forward-cleanup-pending")
         task.result()
         yield commit

@@ -27,7 +27,7 @@ from agent_bridge.core_v2.actor_lifecycle import _SessionActorLifecycleMixin
 from agent_bridge.core_v2.actor_types import SessionSnapshot, SessionState
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, ForwardTunnel
 from agent_bridge.core_v2.operations import AsyncOperationCoordinator, OperationStore
-from agent_bridge.core_v2.reconciler import ConnectedHost
+from agent_bridge.core_v2.reconciler import ConnectedHost, RegistrationReconciler
 from agent_bridge.core_v2.session_view import SessionRegistryStore
 from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TransportUnavailableError, tunnel_dial
 from agent_bridge.session_host import far_side_client
@@ -778,8 +778,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_has_active_turn_task", lambda _: False, raising=False)
             monkeypatch.setattr(facade, "_active_async_busy_items", lambda *_args, **_kwargs: [], raising=False)
             monkeypatch.setattr(facade, "_reconcile_pending_receipt_turns", lambda _: None, raising=False)
+            reconciler = RegistrationReconciler()
             monkeypatch.setattr(facade, "_engine", SimpleNamespace(
-                get_actor=lambda _: actor, _coordinator=coordinator,
+                get_actor=lambda _: actor, _coordinator=coordinator, _reconciler=reconciler,
             ), raising=False)
             monkeypatch.setattr(facade, "_is_draining", lambda: False, raising=False)
             async def no_resume(*args: object, **kwargs: object) -> None:
@@ -958,9 +959,24 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     assert absence_reads == 2 and not deletes and facade._transports[sid] is venue
                     actor._transport = SimpleNamespace(list_registrations=absent)
                     monkeypatch.setattr(facade, "_flush_meta_patches_sync", lambda: None, raising=False)
+
+                    class RetainedAttach(DirectTunnel):
+                        still_open = True
+
+                        async def close(self) -> None:
+                            if self.still_open:
+                                raise OSError("fixture: failed attach forward still open")
+                            await super().close()
+
+                    attach_forward = RetainedAttach("127.0.0.1", port)
+                    reconciler._retain_tunnel(sid, attach_forward)
+                    with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+                        await facade._retire_ended_session(sid, stopped, native=True)
+                    assert not deletes and not attach_forward.closed
+                    attach_forward.still_open = False
                     with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
                         await facade._retire_ended_session(sid, stopped, native=True)
-                    assert deletes == [(sid, True)] and facade._transports[sid] is venue
+                    assert attach_forward.closed and deletes == [(sid, True)] and facade._transports[sid] is venue
                     registry.upsert(
                         session_id=sid, venue_id=venue.venue_id, secret_hex="fixture", cwd=str(tmp_path),
                         state=SessionState.IDLE, launch_id="replacement-launch",
@@ -1048,10 +1064,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
                     async def rediscover(*, passive: bool) -> object:
                         nonlocal snapshot
-                        assert passive
-                        snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "rediscovered", 0, 0, None)
-                        actor._launch_id = snapshot.launch_id
-                        return object()
+                        pytest.fail("A keyed end cannot obtain an observer by opening a new attachment")
 
                     async def adopt(*_args: object, **_kwargs: object) -> None:
                         facade._adopted_hosts.discard(sid)
@@ -1073,7 +1086,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                                 "launch_id": "rediscovered", "lineage": "rediscovered", "created_at": record.created_at,
                             }
                         snapshot = stopped
-                        actor._launch_id = None
+                        actor._launch_id, actor.driver = None, None
                         actor._transport = SimpleNamespace(list_registrations=absent)
                         return stopped
 
@@ -1085,6 +1098,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         raise RemovalReached
 
                     monkeypatch.setattr(facade, "_flush_meta_patches_sync", observe_removal, raising=False)
+                    with pytest.raises(SessionBusyError, match="hosted_activity_unavailable"):
+                        await facade.end_session_if_idle(sid, dedup_key="rediscovered-end")
+                    snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "rediscovered", 0, 0, None)
+                    actor._launch_id, actor.driver = snapshot.launch_id, object()
+                    persist_stopped(snapshot)
                     with pytest.raises(RemovalReached):
                         await facade.end_session_if_idle(sid, dedup_key="rediscovered-end")
 

@@ -415,7 +415,9 @@ class CoreV2SessionFacade(
         )
         self._sync_legacy_db_status(
             snap.session_id, STATE_TO_STATUS[eff_state].value, acp_session_id=acp_session_id,
-            preserve_ownership=preserve_ownership,
+            preserve_ownership=preserve_ownership or bool(
+                getattr(self._engine.get_actor(snap.session_id), "_preserve_end_ownership", False)
+            ),
         )
 
     async def _connect_driver_if_supported(
@@ -949,15 +951,7 @@ class CoreV2SessionFacade(
                 if already_attempted is None and actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
                 ):
-                    reattached = await actor.try_reattach(passive=True)
-                    if reattached is not None:
-                        self._adopted_hosts.add(sid)
-                        await self._adopt_if_reattached(
-                            sid, actor, acp_session_id=fresh.acp_session_id,
-                        )
-                    elif actor.snapshot().state is not SessionState.STOPPED:
-                        from agent_bridge.session_manager import SessionBusyError
-                        raise SessionBusyError(sid, [])
+                    await self._discover_idle_end(sid, actor, fresh, keyed=dedup_key is not None)
                 if sid in self._reattach_pending or (already_attempted is None and await self._is_adopted_turn_live(sid, actor)):
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])

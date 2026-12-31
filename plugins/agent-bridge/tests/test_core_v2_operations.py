@@ -67,6 +67,33 @@ def test_payload_or_kind_conflict_raises(tmp_path: Path) -> None:
         assert exc_kind.value.requested_kind == "stop_session"
 
 
+def test_end_attempt_witness_syncs_before_returning_and_restores_prior_mode(tmp_path: Path) -> None:
+    scope, key = "session:exact", "end"
+    with OperationStore(tmp_path / "ops.db") as store:
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={})
+        statements: list[str] = []
+        store._conn.set_trace_callback(statements.append)
+        store.set_end_stop_attempted(scope=scope, dedup_key=key, registration={"host_pid": 1234})
+        assert statements[1] == "PRAGMA synchronous=FULL"
+        assert "UPDATE v2_operations" in statements[2]
+        assert statements[3] == "PRAGMA synchronous=1"
+        assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        receipt = store.get(scope=scope, dedup_key=key)
+        assert receipt is not None and receipt.status is OperationStatus.PENDING
+        assert receipt.result == {"attempted": {"host_pid": 1234}}
+
+
+def test_bulk_end_scan_excludes_other_stops_and_nonmatching_keys(tmp_path: Path) -> None:
+    with OperationStore(tmp_path / "ops.db") as store:
+        for scope, kind in (("ready", "end-stop"), ("wrong-kind", "stop"), ("pending", "end-stop"), ("wrong-key", "end-stop")):
+            store.acquire(scope=scope, dedup_key="old-end", kind=kind, payload={})
+            if scope != "pending":
+                store.complete(scope=scope, dedup_key="old-end", result={})
+        assert store.completed_end_keys({
+            "ready": "old-end", "wrong-kind": "old-end", "pending": "old-end", "wrong-key": "new-end",
+        }) == {"ready"}
+
+
 def test_failed_operation_replay_and_explicit_retry(tmp_path: Path) -> None:
     db_path = tmp_path / "ops.db"
     with OperationStore(db_path) as store:

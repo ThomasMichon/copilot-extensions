@@ -524,6 +524,9 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
         assert refused.status_code == 502 and refused.json()["detail"]["code"] == "native_end_unconfirmed"
         row = db.get_session(sid)
         assert row is not None and row["status"] == "stopped"
+        stopped_actor = _facade._engine.get_actor(sid)
+        assert stopped_actor is not None
+        _facade._sync_record(stopped_actor.snapshot())
         assignment = db.get_worktree_ownership("exact-end-worktree")
         assert assignment is not None and assignment["session_id"] == sid
         db.execute_write("DROP TRIGGER refuse_session_deletion")
@@ -725,6 +728,7 @@ async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dis
             receipt = engine._store.get(scope=f"session:{sid}", dedup_key="late-activity")
             assert receipt is not None and receipt.status.value == "pending" and receipt.result is None
             assert incumbent.active_background_shells == ["late"] and not child.killed and sid in transport.registrations
+            assert actor.driver is attachment and incumbent.is_running
             incumbent._activity.clear()
             assert (await facade.end_session_if_idle(sid, dedup_key="late-activity")).status.value == "ended"
             assert transport.stop_calls == 1 and sid not in transport.registrations
@@ -744,7 +748,7 @@ async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
     from agent_bridge.core_v2.actor import SessionState
     from agent_bridge.core_v2.transports import TransportUnavailableError
     from agent_bridge.db import Database
-    from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_manager import SessionBusyError, SessionManager
 
     _stub_v2_platform(monkeypatch)
     monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
@@ -793,6 +797,8 @@ async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
             transport.registrations.clear()
             assert (await facade.end_session_if_idle(sid, dedup_key=key)).status.value == "ended"
         else:
+            with pytest.raises(SessionBusyError, match="hosted_activity_unavailable"):
+                await facade.end_session_if_idle(sid, dedup_key="new-key-without-observer")
             with pytest.raises(TransportUnavailableError, match="stop-unconfirmed"):
                 await facade.end_session_if_idle(sid, dedup_key=key)
             assert registry.get(sid) is not None and transport.registrations[sid] == original

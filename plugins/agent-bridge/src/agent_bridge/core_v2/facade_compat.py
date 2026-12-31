@@ -291,7 +291,6 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     async def sweep_idle_sessions(self, now: float | None = None) -> int:
         """Idle-reap unwatched, resumable local ``core_v2`` sessions alongside legacy sessions."""
         from agent_bridge.session_manager import SessionBusyError
-        from agent_bridge.session_monitoring import session_host_reaping_tripped
 
         facade = cast("CoreV2SessionFacade", self)
         legacy_sweep = getattr(facade._legacy, "sweep_idle_sessions", None)
@@ -302,36 +301,21 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         eff_now = time.time() if now is None else float(now)
 
         def _can_reap_v2(sid: str, *, zero_turn: bool, rec: Any = None, after_stop: bool = False) -> bool:
-            """Whether ``sid`` is still an idle, unwatched local session past the TTL."""
-            if zero_turn and session_host_reaping_tripped():
-                return False  # the KillSwitch restores the prior 0-turn skip
-            rec = rec if rec is not None else facade._registry.get(sid)
-            if rec is None or facade._closed or facade._is_draining():
-                return False
-            sub = facade._peek_subscriber_state(sid)
-            updated = max(rec.updated_at, sub.last_activity_at if sub else 0.0)
-            actor = facade._engine.get_actor(sid)
-            return not (
-                (not after_stop and rec.state is not SessionState.IDLE)
-                or not rec.venue_id.startswith("local")
-                or (rec.turn_count <= 0 or not rec.acp_session_id) != zero_turn
-                or (not after_stop and eff_now - updated < ttl)
-                or (after_stop and sub is not None and eff_now - sub.last_activity_at < ttl)
-                or (sub is not None and sub.subscriber_count > 0)
-                or facade._has_active_turn_task(sid)
-                or facade._registry.count_pending_prompts(sid) > 0
-                or facade._oldest_legacy_managed_created_at(sid) is not None
-                or facade._registry.peek_next_admitted_turn(sid) is not None
-                or bool(facade._registry.list_pending_receipt_turns(sid))
-                or sid in facade._adopted_hosts
-                or sid in facade._reattach_pending
-                or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
+            return facade._can_idle_reap_v2(
+                sid, zero_turn=zero_turn, rec=rec, after_stop=after_stop, now=eff_now, ttl=ttl,
             )
 
-        for rec in facade._registry.list_all():
+        records = facade._registry.list_all()
+        completed = await facade._completed_idle_retirements([
+            rec for rec in records if (
+                rec.state is SessionState.STOPPED and rec.launch_id is None and not rec.background_recovery_enabled
+                and rec.venue_id.startswith("local") and (rec.turn_count <= 0 or not rec.acp_session_id)
+            )
+        ])
+        for rec in records:
             sid = rec.session_id
             zero_turn = rec.turn_count <= 0 or not rec.acp_session_id
-            recovering = zero_turn and rec.state is SessionState.STOPPED and rec.launch_id is None and not rec.background_recovery_enabled
+            recovering = sid in completed
             if not _can_reap_v2(sid, zero_turn=zero_turn, rec=rec, after_stop=recovering):
                 continue
             if zero_turn:
@@ -341,7 +325,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 if facade._turn_lock_for(sid).locked():
                     continue
                 try:
-                    key = await facade._idle_retirement_key(rec, recovering=recovering)
+                    key = completed.get(sid) or await facade._idle_retirement_key(rec)
                     if key is None:
                         continue
 

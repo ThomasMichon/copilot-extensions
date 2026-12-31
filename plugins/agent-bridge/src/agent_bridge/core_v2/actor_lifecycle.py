@@ -450,20 +450,22 @@ class _SessionActorLifecycleMixin:
         before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> SessionSnapshot:
         actor = cast("SessionActor", self)
-        await actor._cancel_reconnect_task()
-        if actor._drain_task is not None and not actor._drain_task.done():
-            actor._drain_task.cancel()
-            await asyncio.gather(actor._drain_task, return_exceptions=True)
-        actor._drain_task = None
-        if end_registration is None:
+
+        async def quiesce() -> None:
+            await actor._cancel_reconnect_task()
+            if actor._drain_task is not None and not actor._drain_task.done():
+                actor._drain_task.cancel()
+                await asyncio.gather(actor._drain_task, return_exceptions=True)
+            actor._drain_task = None
             actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
 
-        if actor._in_flight_launch is not None:
-            await asyncio.shield(actor._in_flight_launch)
-
+        if end_registration is None:
+            await quiesce()
+            if actor._in_flight_launch is not None:
+                await asyncio.shield(actor._in_flight_launch)
         # A keyed end may prove absence; unlike ordinary stop it must not rediscover a Host.
         reg = actor._registration if end_registration is None else end_registration[0]
-        if end_registration is None or reg is None:
+        if end_registration is None:
             await actor._close_local_connection()
         if end_registration is None and reg is None and (
             actor._launch_id is not None or actor._ensure_lock.locked() or not actor._confirmed_stopped
@@ -495,13 +497,12 @@ class _SessionActorLifecycleMixin:
                 raise TransportUnavailableError(
                     f"SessionHost stop was not confirmed for launch {reg.launch_id}"
                 )
-            if end_registration is not None:
-                await actor._close_local_connection()
+        if end_registration is not None:
+            await quiesce()
+            await actor._close_local_connection()
         actor._registration = None
         actor._launch_id = None
         actor._state = SessionState.STOPPED
-        if end_registration is not None:
-            actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
         actor._last_error = None
         actor._last_reattach_absent = False
         actor._confirmed_stopped = not actor._ensure_lock.locked()

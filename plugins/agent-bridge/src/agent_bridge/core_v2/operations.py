@@ -297,14 +297,29 @@ class OperationStore:
 
     def set_end_stop_attempted(self, *, scope: str, dedup_key: str, registration: dict[str, Any] | None) -> None:
         """Durably distinguish an exact stop that may have acted from pre-admission deferral."""
-        with self._lock, self._conn:
-            cursor = self._conn.execute(
-                "UPDATE v2_operations SET result_json = ?, updated_at = ? "
-                "WHERE scope = ? AND dedup_key = ? AND kind = 'end-stop' AND status = 'pending'",
-                (json.dumps({"attempted": registration}) if registration is not None else None, time.time(), scope, dedup_key),
-            )
-            if cursor.rowcount != 1:
-                raise RuntimeError("End stop receipt changed before dispatch")
+        with self._lock:
+            previous_sync = int(self._conn.execute("PRAGMA synchronous").fetchone()[0])
+            self._conn.execute("PRAGMA synchronous=FULL")
+            try:
+                cursor = self._conn.execute(
+                    "UPDATE v2_operations SET result_json = ?, updated_at = ? "
+                    "WHERE scope = ? AND dedup_key = ? AND kind = 'end-stop' AND status = 'pending'",
+                    (json.dumps({"attempted": registration}) if registration is not None else None, time.time(), scope, dedup_key),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError("End stop receipt changed before dispatch")
+            finally:
+                self._conn.execute(f"PRAGMA synchronous={previous_sync:d}")
+
+    def completed_end_keys(self, keyed_scopes: dict[str, str]) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT op.scope FROM json_each(?) AS wanted JOIN v2_operations AS op "
+                "ON op.scope = wanted.key AND op.dedup_key = wanted.value "
+                "WHERE op.kind = 'end-stop' AND op.status = 'succeeded'",
+                (json.dumps(keyed_scopes),),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
 
     def fail(
         self,

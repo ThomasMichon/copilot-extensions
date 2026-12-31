@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -42,3 +43,13 @@ def last_launch(registry: SessionRegistryStore, session_id: str) -> str | None:
             "SELECT launch_id FROM v2_launch_lineage WHERE session_id=?", (session_id,),
         ).fetchone()
     return str(row[0]) if row is not None else None
+
+
+def last_launches(registry: SessionRegistryStore, session_ids: list[str]) -> dict[str, str]:
+    with registry._lock:
+        rows = registry._conn.execute(
+            "SELECT lineage.session_id, lineage.launch_id FROM json_each(?) AS targets "
+            "JOIN v2_launch_lineage AS lineage ON lineage.session_id = targets.value",
+            (json.dumps(session_ids),),
+        ).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
