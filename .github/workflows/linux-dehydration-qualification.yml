@@ -2,6 +2,11 @@ name: Linux dehydration concurrent-resume qualification
 
 on:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Full immutable 40-hex Dev/candidate source commit containing plugin test modules (empty uses dispatch SHA)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -22,9 +27,27 @@ jobs:
     permissions:
       contents: read
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Validate immutable source commit before checkout
+        id: source
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          DISPATCH_SHA: ${{ github.sha }}
+        shell: python
+        run: |
+          import os
+          import re
+
+          sha = (os.environ["SOURCE_REF"] or os.environ["DISPATCH_SHA"]).strip()
+          if re.fullmatch(r"[0-9a-fA-F]{40}", sha) is None:
+              raise SystemExit("source_ref must be empty or a full immutable 40-hex commit SHA")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"sha={sha.lower()}\n")
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -35,13 +58,16 @@ jobs:
         with:
           version: "0.12.6"
           enable-cache: true
-      - name: Verify exact source and native Linux tmux
+      - name: Verify exact source, qualification modules, and native Linux tmux
         shell: bash
         env:
-          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -f plugins/agent-worktrees/tests/native/test_dehydration_concurrent_resume_posix_native.py
+          test -f plugins/agent-bridge/tests/native/test_copied_core_pickup.py
+          test -f worktree-manager/tests/production_picker/test_hydration_controls.py
           if ! command -v tmux >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq tmux

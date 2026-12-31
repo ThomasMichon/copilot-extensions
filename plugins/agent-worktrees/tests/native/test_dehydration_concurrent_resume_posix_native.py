@@ -110,14 +110,23 @@ def _bridge_prompt(
         )
 
 
-async def _stop_native(state: dict[str, Any]) -> None:
-    client = await SessionHostClient.connect(port=state["port"])
+async def _stop_native(state: dict[str, Any], *, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    client: SessionHostClient | None = None
     try:
-        hello = await client.attach(nonce=state["nonce"].encode())
+        remaining = max(0.5, deadline - time.monotonic())
+        client = await asyncio.wait_for(SessionHostClient.connect(port=state["port"]), timeout=remaining)
+        remaining = max(0.5, deadline - time.monotonic())
+        hello = await asyncio.wait_for(client.attach(nonce=state["nonce"].encode()), timeout=remaining)
         assert hello.child_pid == state["child_pid"]
-        await client.terminate()
+        remaining = max(0.5, deadline - time.monotonic())
+        await asyncio.wait_for(client.terminate(), timeout=remaining)
     finally:
-        await client.close()
+        if client is not None:
+            try:
+                await asyncio.wait_for(client.close(), timeout=5.0)
+            except Exception:
+                pass
 
 
 def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
