@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import math
 import os
@@ -298,26 +299,107 @@ def _is_valid_bridge_report(value: object, *, fleet: bool) -> bool:
     )
 
 
-def _read_bounded_until(resp: http.client.HTTPResponse, *, deadline: float) -> bytes | None:
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        rem = deadline - time.monotonic()
+class _DeadlineSocketIO(io.RawIOBase):
+    """Enforce a total wall-clock deadline across every underlying socket recv."""
+
+    def __init__(self, sock: Any, *, deadline: float) -> None:
+        super().__init__()
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        rem = self._deadline - time.monotonic()
         if rem <= 0:
-            return None
-        fp = getattr(resp, "fp", None)
-        raw_sock = getattr(fp, "raw", None)
-        sock = getattr(raw_sock, "_sock", None)
-        if sock is not None:
-            sock.settimeout(rem)
-        chunk = resp.read(65536)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > _MAX_HTTP_REPORT_BYTES:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks) if time.monotonic() <= deadline else None
+            raise TimeoutError("bridge loopback HTTP deadline exceeded")
+        self._sock.settimeout(rem)
+        n = int(self._sock.recv_into(b))
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("bridge loopback HTTP deadline exceeded")
+        return n
+
+
+def _make_deadline_response_class(deadline: float) -> type[http.client.HTTPResponse]:
+    class _DeadlineHTTPResponse(http.client.HTTPResponse):
+        def __init__(
+            self, sock: Any, debuglevel: int = 0, method: str | None = None, url: str | None = None,
+        ) -> None:
+            super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+            self._orig_fp: Any = self.fp
+            self.fp = io.BufferedReader(_DeadlineSocketIO(sock, deadline=deadline))
+
+        def close(self) -> None:
+            try:
+                super().close()
+            finally:
+                if self._orig_fp is not None:
+                    try:
+                        self._orig_fp.close()
+                    except Exception:
+                        pass
+                    self._orig_fp = None
+
+    return _DeadlineHTTPResponse
+
+
+def _http_get_json(
+    conn: http.client.HTTPConnection,
+    path: str,
+    *,
+    headers: dict[str, str],
+    deadline: float,
+    max_bytes: int,
+) -> tuple[int, object]:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return 0, None
+    conn.timeout = rem
+    if conn.sock is not None:
+        conn.sock.settimeout(rem)
+    conn.request("GET", path, headers=headers)
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return 0, None
+    if conn.sock is not None:
+        conn.sock.settimeout(rem)
+    resp = conn.getresponse()
+    try:
+        status = resp.status
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if time.monotonic() > deadline:
+                return 0, None
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return status, None
+            chunks.append(chunk)
+        if status != 200 or time.monotonic() > deadline:
+            return status, None
+        return status, json.loads(b"".join(chunks).decode("utf-8"))
+    finally:
+        resp.close()
+
+
+def _health_supports_fast_path(health: object, *, fleet: bool) -> bool:
+    if not isinstance(health, dict) or health.get("service") != "agent-bridge":
+        return False
+    caps = health.get("capabilities")
+    if not isinstance(caps, dict):
+        return False
+    inv = caps.get("bridge_inventory")
+    if type(inv) is not int or inv < 2:
+        return False
+    if not fleet:
+        return True
+    if health.get("mode") == "hub":
+        return True
+    return caps.get("bridge_fleet") == 1 and caps.get("bridge_fleet_transport") == 1
 
 
 def _observe_loopback_http(
@@ -330,9 +412,11 @@ def _observe_loopback_http(
     """Fast-path read directly from the local Bridge daemon's ``/api/v1/bridges`` API.
 
     Avoids spawning a Python subprocess and directly consumes the daemon's warm
-    Hub-to-Spoke fleet reflection mirror when available. Enforces a capped
-    absolute wall-clock deadline that always reserves time for CLI fallback and
-    cleanup. Returns ``None`` on any unavailable/incompatible response.
+    Hub-to-Spoke fleet reflection mirror when available. For ``fleet=True``,
+    gates on ``/health`` capability negotiation and requests
+    ``transport=federation`` so unenrolled spokes fail fast without starting
+    duplicate SSH discovery. Enforces a capped absolute wall-clock deadline
+    across headers and streaming body reads, preserving CLI fallback budget.
     """
     now = time.monotonic()
     remaining = budget_end - now
@@ -343,33 +427,37 @@ def _observe_loopback_http(
         return None
     bind, port, token = resolved
     http_deadline = now + min(3.0 if fleet else 1.5, remaining * 0.4)
-    params: dict[str, str] = {}
-    if project is not None:
-        params["project"] = project
-    else:
-        params["all_projects"] = "true"
-    if fleet:
-        params["fleet"] = "true"
-    path = f"/api/v1/bridges?{urllib.parse.urlencode(params)}"
     scheme = "Bear" + "er "
     headers = {"Authorization": scheme + token, "Accept": "application/json"}
     conn = http.client.HTTPConnection(bind, port, timeout=max(0.05, http_deadline - time.monotonic()))
+    conn.response_class = _make_deadline_response_class(http_deadline)
     try:
-        conn.request("GET", path, headers=headers)
-        rem = http_deadline - time.monotonic()
-        if rem <= 0:
+        health_status, health = _http_get_json(
+            conn, "/health", headers=headers, deadline=http_deadline, max_bytes=256 * 1024,
+        )
+        if health_status != 200 or not _health_supports_fast_path(health, fleet=fleet):
             return None
-        if conn.sock is not None:
-            conn.sock.settimeout(rem)
-        resp = conn.getresponse()
-        if resp.status != 200:
+        params: dict[str, str] = {}
+        if project is not None:
+            params["project"] = project
+        else:
+            params["all_projects"] = "true"
+        if fleet:
+            params["fleet"] = "true"
+            if isinstance(health, dict) and health.get("mode") != "hub":
+                params["transport"] = "federation"
+        path = f"/api/v1/bridges?{urllib.parse.urlencode(params)}"
+        status, parsed = _http_get_json(
+            conn, path, headers=headers, deadline=http_deadline, max_bytes=_MAX_HTTP_REPORT_BYTES,
+        )
+        if status != 200 or not _is_valid_bridge_report(parsed, fleet=fleet):
             return None
-        raw = _read_bounded_until(resp, deadline=http_deadline)
-        if raw is None:
-            return None
-        parsed = json.loads(raw.decode("utf-8"))
-        return parsed if _is_valid_bridge_report(parsed, fleet=fleet) else None
-    except (OSError, ValueError, TypeError, http.client.HTTPException):
+        if fleet and isinstance(parsed, dict):
+            feed = parsed.get("federation_feed")
+            if isinstance(feed, dict) and feed.get("state") != "ready":
+                return None
+        return parsed
+    except (OSError, TimeoutError, ValueError, TypeError, http.client.HTTPException):
         return None
     finally:
         try:

@@ -93,7 +93,7 @@ Security invariants:
 - `--reflection-spoke` / `AGENT_BRIDGE_HUB_REFLECTION_SPOKES` requires dedicated
   per-spoke `spoke_tokens`. A shared `spoke_token` is never accepted for named
   reflection authorization unless `--reflection-allow-all-spokes` (or
-  `AGENT_BRIDGE_HUB_REFLECTION_ALLOW_ALL_SPOKES=1`) is explicitly set.
+  `AGENT_BRIDGE_HUB_REFLECTION_ALLOW_ALL=1`) is explicitly set.
 - Reflection is negotiated only on authenticated WebSocket connections; it is
   omitted on HTTP/SSE fallback.
 - A spoke that does not request `reflect_fleet_bridges: true` receives zero
@@ -167,7 +167,7 @@ fallback is required.
 
 - **Revoke hub authorization:** remove the spoke ID from `--reflection-spoke` /
   `AGENT_BRIDGE_HUB_REFLECTION_SPOKES` (ensuring `--reflection-allow-all-spokes`
-  / `AGENT_BRIDGE_HUB_REFLECTION_ALLOW_ALL_SPOKES` is not set, as allow-all
+  / `AGENT_BRIDGE_HUB_REFLECTION_ALLOW_ALL` is not set, as allow-all
   takes precedence over the named allowlist), or remove its dedicated entry from
   `spoke_tokens` in the launcher's `--credentials-stdin` record, then restart
   the hub through its supported lifecycle.

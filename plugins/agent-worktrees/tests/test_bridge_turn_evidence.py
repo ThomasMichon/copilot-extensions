@@ -397,9 +397,25 @@ def test_observe_reads_local_bridge_loopback_http_without_spawning_subprocess(
     }
 
     class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self) -> None:  # noqa: N802
             received.append((self.path, self.headers.get("Authorization")))
-            payload = json.dumps(report).encode("utf-8")
+            if self.path == "/health":
+                payload = json.dumps({
+                    "service": "agent-bridge",
+                    "protocol_version": 52,
+                    "capabilities": {
+                        "bridge_inventory": 3,
+                        "bridge_fleet": 1,
+                        "bridge_fleet_transport": 1,
+                    },
+                }).encode("utf-8")
+            else:
+                payload = json.dumps({
+                    **report,
+                    "federation_feed": {"state": "ready", "ssh_probes": 0},
+                }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -440,9 +456,10 @@ def test_observe_reads_local_bridge_loopback_http_without_spawning_subprocess(
         }], "example", 2.0)
 
         assert _fields(row) == ("busy", _STAMP, 0, "mux")
-        assert len(received) == 1
-        assert received[0][0] == "/api/v1/bridges?project=example&fleet=true"
-        assert received[0][1] == "Bear" + "er loopback-test-tok"
+        assert len(received) == 2
+        assert received[0][0] == "/health"
+        assert received[1][0] == "/api/v1/bridges?project=example&fleet=true&transport=federation"
+        assert received[1][1] == "Bear" + "er loopback-test-tok"
     finally:
         server.shutdown()
         server.server_close()
@@ -462,13 +479,42 @@ def test_observe_falls_back_on_non_loopback_bind_unconfirmed_rows_and_http_budge
     (tmp_path / "auth.yaml").write_text('token: "secret-tok"\n', encoding="utf-8")
     assert turns._loopback_bridge_endpoint({"AGENT_BRIDGE_CONFIG_DIR": str(tmp_path)}) is None
 
-    # 2) Unconfirmed row (missing status/control) and slow responses both fall back with budget left.
+    # 2) Unconfirmed row, trickling body overrun, and unenrolled fleet all fall back cleanly with budget left.
     mode = {"kind": "unconfirmed"}
+    bridge_paths: list[str] = []
 
     class _FallbackHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self) -> None:  # noqa: N802
-            if mode["kind"] == "slow":
-                time.sleep(0.8)
+            if self.path == "/health":
+                caps: dict[str, int] = {"bridge_inventory": 3}
+                if mode["kind"] != "no_fleet_transport":
+                    caps["bridge_fleet"] = 1
+                    caps["bridge_fleet_transport"] = 1
+                payload = json.dumps({"service": "agent-bridge", "capabilities": caps}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            bridge_paths.append(self.path)
+            if mode["kind"] == "trickle":
+                # Trickle 1 byte every 25ms for >1s to prove total wall-clock deadline aborts read.
+                body = b'{"version":1,"complete":true,"sources":{},"bridges":[]}' + (b" " * 100)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    for idx in range(len(body)):
+                        self.wfile.write(body[idx:idx + 1])
+                        self.wfile.flush()
+                        time.sleep(0.025)
+                except OSError:
+                    pass
+                return
             payload = json.dumps({
                 "version": 1, "complete": True, "sources": {},
                 "bridges": [_bridge_row("lab-wsl", "head")],  # missing status & control
@@ -507,7 +553,7 @@ def test_observe_falls_back_on_non_loopback_bind_unconfirmed_rows_and_http_budge
         def fake_spawn(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
             fallback_calls.append((argv, kw["budget"].deadline - time.monotonic()))
             return subprocess.CompletedProcess(
-                argv, 0, json.dumps({"version": 1, "sources": {}, "bridges": [_bridge_row("lab-wsl", "head")]}), "",
+                argv, 0, json.dumps({"version": 1, "sources": {"hosts": {"lab-wsl": {"availability": "available"}}}, "bridges": [_bridge_row("lab-wsl", "head", route={"host": "lab-wsl"})]}), "",
             )
 
         monkeypatch.setattr(turns, "run_caller_owned", fake_spawn)
@@ -516,12 +562,23 @@ def test_observe_falls_back_on_non_loopback_bind_unconfirmed_rows_and_http_budge
         turns.annotate_list([row1], Namespace(), deadline=time.monotonic() + 2.0)
         assert _fields(row1) == ("idle", _STAMP, 0, "registration")
 
-        mode["kind"] = "slow"
+        mode["kind"] = "trickle"
         row2 = _roster_row("lab-wsl", "wsl", "head")
         turns.annotate_list([row2], Namespace(), deadline=time.monotonic() + 1.0)
         assert _fields(row2) == ("idle", _STAMP, 0, "registration")
         assert len(fallback_calls) == 2
         assert fallback_calls[1][1] > 0.25
+
+        # Without bridge_fleet_transport capability, fleet=True must NOT hit /api/v1/bridges.
+        mode["kind"] = "no_fleet_transport"
+        paths_before = len(bridge_paths)
+        row3 = _roster_row("lab-wsl", "wsl", "head")
+        turns.annotate_fleet([{
+            "reachable": True, "worktrees": [row3], fleet.PROBE_STARTED_KEY: time.monotonic(),
+            "projection": {"quality": "current", "freshness": {"refreshed_age_s": 0, "bound_s": 60}},
+        }], "example", 2.0)
+        assert _fields(row3) == ("idle", _STAMP, 0, "registration")
+        assert len(bridge_paths) == paths_before
     finally:
         server.shutdown()
         server.server_close()
