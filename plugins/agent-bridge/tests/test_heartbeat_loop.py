@@ -263,7 +263,10 @@ async def test_owned_cold_recovery_stamps_only_a_full_pass(
 ) -> None:
     confirmed: list[bool] = []
 
-    async def recover(_manager: object, *, automatic: bool, confirmed_only: bool) -> int:
+    async def recover(
+        _manager: object, *, automatic: bool, confirmed_only: bool, still_owner: Callable[[], Awaitable[bool]],
+    ) -> int:
+        assert await still_owner()
         confirmed.append(confirmed_only)
         return 0
 

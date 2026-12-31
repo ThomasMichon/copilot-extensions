@@ -102,11 +102,12 @@ async def recover_owned_cold(
     if manager is None or manager.is_draining:
         return 0
     full_pass = await recover_owned_exact_after_exit(app, manager, active)
-    if full_pass is None or await cold_owner_routes(app, manager, active) is None:
+    still_owner = cold_resume_owner_check(app, manager, active)
+    if full_pass is None or not await still_owner():
         return 0
     try:
         recovered = await cold_outages.recover(
-            manager, automatic=automatic, confirmed_only=not full_pass,
+            manager, automatic=automatic, confirmed_only=not full_pass, still_owner=still_owner,
         )
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         log.exception("Owned cold recovery deferred; retained dispositions remain fenced")
@@ -241,6 +242,13 @@ async def cold_owner_routes(app: FastAPI, manager: SessionManager, owner: Endpoi
     ):
         return None
     return table
+
+
+def cold_resume_owner_check(app: FastAPI, manager: SessionManager, owner: Endpoint) -> Callable[[], Awaitable[bool]]:
+    async def check() -> bool:
+        return await cold_owner_routes(app, manager, owner) is not None
+
+    return check
 
 
 async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, owner: Endpoint) -> bool | None:

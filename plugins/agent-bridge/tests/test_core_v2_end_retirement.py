@@ -1325,12 +1325,19 @@ async def test_awaited_launch_origin_cannot_dispatch_after_detach_or_cancellatio
     entered, release = asyncio.Event(), asyncio.Event()
     transport = _FakeTransport()
     facade, db = reopen_facade(transport)
-    actor = facade.engine.register_session(session_id="sess-origin-wait", transport=transport, secret_hex="00")
+    sid = "sess-origin-wait"
+    record = facade._registry.upsert(
+        session_id=sid, venue_id=transport.venue_id, cwd=str(db.db_path.parent), secret_hex="00",
+    )
+    actor = await facade._ensure_actor_for_record(record)
+    persist = actor._record_launch_origin
+    assert persist is not None
 
-    async def record_origin(_launch_id: str) -> bool:
+    async def record_origin(launch_id: str) -> bool:
+        retained = await persist(launch_id)
         entered.set()
         await release.wait()
-        return True
+        return retained
 
     actor._record_launch_origin = record_origin
     ensure = asyncio.create_task(actor.ensure())
@@ -1346,6 +1353,9 @@ async def test_awaited_launch_origin_cannot_dispatch_after_detach_or_cancellatio
         with pytest.raises(asyncio.CancelledError if cancel_ensure else SessionStoppedError):
             await ensure
         assert transport.launch_calls == 0
+        assert facade._registry._conn.execute(
+            "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+        ).fetchone() is None
     finally:
         release.set()
         await asyncio.gather(ensure, return_exceptions=True)
@@ -1586,8 +1596,16 @@ async def test_empty_census_cannot_end_unpublished_launch_origin_after_restart(
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
         with monkeypatch.context() as patch:
             patch.setattr(transport, "list_registrations_for_end", AsyncMock(return_value=[]))
+            patch.setattr(transport, "list_registrations", AsyncMock(return_value=[]))
             with pytest.raises(TransportUnavailableError, match="launch-origin-unconfirmed"):
                 await after.end_session(sid, force=True, dedup_key=key)
+            with pytest.raises(TransportUnavailableError, match="launch-origin-unconfirmed"):
+                await after.resume_session(sid)
+        origin = after._registry._conn.execute(
+            "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+        ).fetchone()
+        assert origin is not None and origin["launch_id"] == original.launch_id
+        assert transport.launch_calls == 1
         assert after._require_record(sid).launch_id is None and transport.stop_calls == 0
         assert db.get_worktree_ownership("retained") is not None
         await after.resume_session(sid)
@@ -2059,6 +2077,42 @@ async def test_demoted_daemon_does_not_run_cold_recovery_after_route_changes(
     finally:
         await facade.shutdown_core_v2()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_cold_recovery_cannot_begin_second_resume_after_demotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from zdd import diagnostics, routing
+    from agent_bridge import app as bridge_app, cold_outages
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    owner = routing.publish_active(tmp_path, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+    queue = [{"session_id": sid, "state": "interrupted"} for sid in ("first", "second")]
+    calls: list[str] = []
+
+    async def resume(sid: str, **_kwargs: Any) -> None:
+        calls.append(sid)
+        if sid == "first":
+            await asyncio.sleep(0)
+            routing.publish_active(tmp_path, bind="127.0.0.1", port=31001, pid=301, process_start_time="301")
+
+    manager = SimpleNamespace(
+        db=SimpleNamespace(execute_read=lambda _sql: queue),
+        is_draining=False, _generation_id="original", resume_session=resume,
+        get_session=lambda sid: SimpleNamespace(session_id=sid),
+    )
+    monkeypatch.setattr(cold_outages, "available", lambda _db: True)
+    monkeypatch.setattr(cold_outages, "_confirmed", lambda _row: False)
+    monkeypatch.setattr(cold_outages, "_stop_token", lambda *_args: None)
+    monkeypatch.setattr(cold_outages, "latest", lambda *_args: {"owner_generation": "before"})
+    app = FastAPI()
+    app.state.ready = True
+    app.state.session_manager = manager
+    assert await bridge_app._recover_owned_cold(app, owner, predecessor_exited=True) == 1
+    assert calls == ["first"] and not manager.is_draining
 
 
 @pytest.mark.asyncio

@@ -551,14 +551,15 @@ class _ResumePlacementGuard:
         self._had_prior_row = False
         self._prior_config_json: str | None = None
 
-    def _v2_launch_uncertain_or_active(self, exc_type: Any) -> bool:
+    def _v2_launch_uncertain_or_active(self, exc: BaseException) -> bool:
         """Return True if a Core V2 Host was launched/reattached or outcome is uncertain."""
         import asyncio as _asyncio
+        from .core_v2.transports import LaunchOriginUnconfirmed
 
         actor = self._v2_actor
         if actor is None:
             return False
-        if exc_type is _asyncio.CancelledError:
+        if isinstance(exc, (_asyncio.CancelledError, LaunchOriginUnconfirmed)):
             return True
         if getattr(actor, "driver", None) is not None or getattr(actor, "reattached_host", False):
             return True
@@ -585,7 +586,7 @@ class _ResumePlacementGuard:
             from .session_state import publish
             from .session_status import SessionStatus
 
-            if self._v2_launch_uncertain_or_active(exc_type):
+            if self._v2_launch_uncertain_or_active(exc):
                 return False
             if getattr(self._session, "_pending_teardown", None) is not None:
                 return False

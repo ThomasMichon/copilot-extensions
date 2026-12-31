@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from single_instance_lease import OperationLock
@@ -944,6 +944,7 @@ async def recover(
     *,
     confirmed_only: bool = False,
     automatic: bool = False,
+    still_owner: Callable[[], Awaitable[bool]] | None = None,
 ) -> int:
     """Resume only confirmed interrupted native conversations, on the successor."""
     if not available(manager.db):
@@ -977,6 +978,11 @@ async def recover(
             continue
         if _confirmed(row) and session.client is not None and session.client.is_running:
             continue
+        if still_owner is not None:
+            if not await still_owner() or manager.is_draining:
+                break
+            if _stop_token(manager, session.session_id) is not None:
+                continue
         origin = _AutomaticRecovery(manager, session.session_id, asyncio.current_task())
         token = _automatic_recovery.set(origin)
         try:

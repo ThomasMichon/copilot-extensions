@@ -91,15 +91,29 @@ def configure_end_launch_birth(
             with closing(_open_custody_db(uri)) as conn:
                 conn.execute("PRAGMA synchronous=FULL")
                 return conn.execute(
-                    "INSERT INTO v2_owned_launch_origins SELECT ?, ?, ?, ? "
+                    "INSERT INTO v2_owned_launch_origins AS o SELECT ?, ?, ?, ? "
                     "WHERE EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=? AND created_at=? AND venue_id=?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id, "
-                    "created_at=excluded.created_at, venue_id=excluded.venue_id",
+                    "ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id "
+                    "WHERE o.created_at=excluded.created_at AND o.venue_id=excluded.venue_id "
+                    "AND EXISTS (SELECT 1 FROM v2_launch_lineage l "
+                    "WHERE l.session_id=o.session_id AND l.launch_id=o.launch_id)",
                     (sid, launch_id, created, venue, sid, created, venue),
                 ).rowcount == 1
         except sqlite3.Error:
             log.warning("Owned launch origin could not be retained", exc_info=True)
             return False
+
+    def discard_undispatched(launch_id: str) -> None:
+        with closing(_open_custody_db(uri)) as conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute(
+                "DELETE FROM v2_owned_launch_origins AS o "
+                "WHERE o.session_id=? AND o.launch_id=? AND o.created_at=? AND o.venue_id=? "
+                "AND NOT EXISTS (SELECT 1 FROM v2_launch_lineage l WHERE l.session_id=o.session_id "
+                "AND l.launch_id=o.launch_id) AND NOT EXISTS (SELECT 1 FROM v2_verified_launch_births b "
+                "WHERE b.session_id=o.session_id AND b.launch_id=o.launch_id)",
+                (sid, launch_id, created, venue),
+            )
 
     def remember(reg: HostRegistration) -> HostRegistration | None:
         if (
@@ -143,10 +157,14 @@ def configure_end_launch_birth(
     async def record_origin(launch_id: str) -> bool:
         return await coordinator._run_store(own_launch, launch_id)
 
+    async def discard_origin(launch_id: str) -> None:
+        await coordinator._run_store(discard_undispatched, launch_id)
+
     async def record_birth(reg: HostRegistration) -> HostRegistration | None:
         return await coordinator._run_store(remember, reg)
 
     actor._record_launch_origin = record_origin
+    actor._discard_launch_origin = discard_origin
     actor._remember_launch_birth = record_birth
     if record.launch_id is not None:
         actor._verified_launch_birth = retained_launch_birth(registry, record, record.launch_id)

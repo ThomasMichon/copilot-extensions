@@ -44,6 +44,7 @@ from .reconciler import (
 )
 from .transports import (
     HostRegistration,
+    LaunchOriginUnconfirmed,
     TransportUnavailableError,
     VenueTransport,
 )
@@ -121,6 +122,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._verified_launch_birth: HostRegistration | None = None
         self._remember_launch_birth: Callable[[HostRegistration], Awaitable[HostRegistration | None]] | None = None
         self._record_launch_origin: Callable[[str], Awaitable[bool]] | None = None
+        self._discard_launch_origin: Callable[[str], Awaitable[None]] | None = None
         self._on_passive_retry: Callable[[], None] | None = None
         self._admission_gated_retry = False
         self._passive_cleanup_active = False
@@ -618,15 +620,19 @@ class SessionActor(_SessionActorLifecycleMixin):
             if (record_origin := self._record_launch_origin) is not None:
                 # Keep the ensure lock until the worker settles, even if the caller is cancelled.
                 retained, interrupted = await run_held(lambda: record_origin(new_launch_id), "launch-origin")
-                if interrupted:
-                    raise asyncio.CancelledError
-                if (
+                stale = (
                     self._closing or self._stopping or self._end_retirement_held or self._active_detaches > 0
                     or self._stop_generation != admitted_gen or self._detach_generation != eff_detach_gen
-                ):
+                )
+                if retained and (interrupted or stale) and (discard := self._discard_launch_origin) is not None:
+                    _, interrupted_cleanup = await run_held(lambda: discard(new_launch_id), "undispatched-launch")
+                    interrupted = interrupted or interrupted_cleanup
+                if interrupted:
+                    raise asyncio.CancelledError
+                if stale:
                     raise SessionStoppedError(f"Session {self.session_id!r} stopped before launch")
                 if not retained:
-                    raise TransportUnavailableError("launch-origin-unconfirmed")
+                    raise LaunchOriginUnconfirmed("launch-origin-unconfirmed")
             self._launch_id = new_launch_id
             self._registration = None
             self._last_acked = 0

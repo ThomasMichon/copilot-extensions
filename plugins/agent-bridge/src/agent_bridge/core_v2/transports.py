@@ -21,6 +21,10 @@ class TransportUnavailableError(RuntimeError):
     """Raised when a venue transport or SSH path is temporarily unreachable."""
 
 
+class LaunchOriginUnconfirmed(TransportUnavailableError):
+    """Unresolved launch provenance must not release placement ownership."""
+
+
 @dataclass(frozen=True)
 class VenueCapabilities:
     """Venue-specific policy flags honored by passive reconciliation."""
