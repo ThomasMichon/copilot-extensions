@@ -346,12 +346,36 @@ def _release_matched_request(
     _clear_matched_request(selected, request, exact, "released", stage, deadline)
 
 
+def _released_socket(path: Path, ready: object, request: _Request) -> bool:
+    if not isinstance(ready, dict) or ready.get("id") != request.id:
+        raise NativePreparationError("native preparation readiness changed before settlement")
+    stamp = ready.get("socket")
+    if set(ready) == {"id"}:
+        stamp = None
+    elif (
+        set(ready) != {"id", "socket"} or not isinstance(stamp, list)
+        or len(stamp) != 3 or any(type(value) is not int for value in stamp)
+    ):
+        raise NativePreparationError("native preparation socket witness is invalid")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (
+        not stat.S_ISSOCK(info.st_mode) or info.st_uid != linux_uid() or info.st_mode & 0o077
+        or stamp != [info.st_dev, info.st_ino, info.st_ctime_ns]
+    ):
+        raise NativePreparationError("native preparation socket changed before settlement")
+    return True
+
+
 def _clear_matched_request(
     selected: SelectedService, request: _Request, claim_data: dict[str, object], outcome_state: str,
     stage: os.stat_result, deadline: Deadline, retry_data: dict[str, object] | None = None,
 ) -> None:
     claim = selected.stage / "claim.json"
     ready = selected.stage / "readback-ready"
+    address = _readback_path(selected)
     outcome = selected.stage / "outcome.json"
     retry = selected.stage / "retry.json"
     dispatch = _dispatch_path(selected)
@@ -364,12 +388,16 @@ def _clear_matched_request(
         if (
             not os.path.samestat(stage, current) or _read_request(selected) != request
             or _read_private(dispatch) != {"id": request.id} or _read_private(claim) != claim_data
-            or (outcome_state == "released" and _read_private(ready) != {"id": request.id})
             or _read_private(outcome) != {"state": outcome_state, "claim": claim_data}
             or (retry_data is not None and _read_private(retry) != retry_data)
-            or {entry.name for entry in selected.stage.iterdir()} != expected
         ):
             raise NativePreparationError("native preparation request changed before settlement")
+        proof = _read_private(ready) if outcome_state == "released" else None
+        stale = outcome_state == "released" and _released_socket(address, proof, request)
+        if {entry.name for entry in selected.stage.iterdir()} != expected | ({address.name} if stale else set()):
+            raise NativePreparationError("native preparation request changed before settlement")
+        if stale and _released_socket(address, proof, request):
+            address.unlink()
         _retire_stage(selected, request, current, expected)
 
 
@@ -565,7 +593,12 @@ def _listen_and_readback(
         fd, inode = standby.fileno(), os.fstat(standby.fileno()).st_ino
         with closing(UnixListener(address)) as receiver:
             # The socket pathname itself appears before listen has succeeded.
-            _write_new(selected.stage / "readback-ready", {"id": request.id})
+            bound = address.lstat()
+            if not stat.S_ISSOCK(bound.st_mode) or receiver._inode != (bound.st_dev, bound.st_ino):
+                raise NativePreparationError("native preparation socket does not belong to its listener")
+            _write_new(selected.stage / "readback-ready", {
+                "id": request.id, "socket": [bound.st_dev, bound.st_ino, bound.st_ctime_ns],
+            })
             with closing(receiver.accept(deadline, expected=request.owner)) as channel:
                 _verify_predecessor(selected, request)
                 write_frame(channel, {

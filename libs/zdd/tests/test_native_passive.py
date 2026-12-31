@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
@@ -24,6 +25,7 @@ from zdd.native_passive import StartAdmission
 from zdd.native_passive_runtime import RuntimeSupport, _signature
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
 from zdd.private_protocol import Deadline, PeerIdentity
+from zdd.private_unix import UnixListener
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux passive preparation")
 
@@ -33,11 +35,14 @@ from pathlib import Path
 from zdd import diagnostics, native_passive
 from zdd.native_passive_unit import REFUSED_EXIT, NativePreparationError, NativeUnit
 from zdd.private_protocol import PeerIdentity
+from zdd.private_unix import UnixListener
 
 root = Path(sys.argv[1])
 unit = sys.argv[2]
 retry = len(sys.argv) > 3
 attempt = int(sys.argv[4]) if len(sys.argv) > 4 else int(retry)
+if os.environ.get("FIXTURE_RELEASE_CRASH"):
+    UnixListener.close = lambda self: os._exit(79)
 selected = native_passive.SelectedService(root, root, unit, "1.2.3")
 NativeUnit.peer = lambda self: PeerIdentity(
     self.main_pid, diagnostics.process_start_time(self.main_pid), str(os.getuid()),
@@ -251,12 +256,14 @@ def test_inflight_start_cannot_claim_a_terminalized_stage(
     ("agent-bridge.service", "clean"), ("agent-dispatch.service", "clean"),
     ("agent-dispatch.service", "restart"), ("agent-dispatch.service", "stop-post"),
     ("agent-dispatch.service", "late-exit-proof"), ("agent-dispatch.service", "retired-cleanup-interrupted"),
+    ("agent-dispatch.service", "release-crash"), ("agent-dispatch.service", "release-crash-replaced"),
 ])
 def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
     short_root: Path, monkeypatch: pytest.MonkeyPatch, unit: str, settlement: str,
     supported_runtime: None,
 ) -> None:
     root = short_root
+    release_crash = settlement.startswith("release-crash")
     if settlement == "retired-cleanup-interrupted":
         def interrupted(path: Path, _identity: os.stat_result, _entries: set[str]) -> None:
             (path / "request.json").unlink()
@@ -296,7 +303,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                         root / unit, root, result="success",
                         exec_main_pid=child.pid, exec_code=1,
                     )
-                queued_restart = settlement == "restart"
+                queued_restart = settlement == "restart" or release_crash
                 if settlement == "late-exit-proof":
                     raise NativePreparationError("fixture manager temporarily unavailable")
                 return NativeUnit(
@@ -316,9 +323,12 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
         def start(change: NativeUnit, timeout: float) -> None:
             nonlocal child
             assert child is None and change == inspect(unit, timeout)
+            env = {**os.environ, "INVOCATION_ID": "1" * 32}
+            if release_crash:
+                env["FIXTURE_RELEASE_CRASH"] = "1"
             child = subprocess.Popen(
                 [str(_interpreter(change)), "-c", _CHILD, str(root), unit],
-                env={**os.environ, "INVOCATION_ID": "1" * 32},
+                env=env,
             )
             if unit == "agent-bridge.service":
                 deadline = time.monotonic() + min(timeout, 2)
@@ -328,8 +338,8 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 assert not (selected.stage / "readback-ready").exists()
 
         try:
-            if settlement in ("restart", "late-exit-proof"):
-                message = "pending restart" if settlement == "restart" else "temporarily unavailable"
+            if settlement in ("restart", "late-exit-proof") or release_crash:
+                message = "temporarily unavailable" if settlement == "late-exit-proof" else "pending restart"
                 with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match=message):
                     native_passive.prepare_native_unit(
                         selected, old, port, lease=lease, verify_definition=_interpreter,
@@ -338,8 +348,8 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 assert (selected.stage / "request.json").is_file()
                 assert (selected.stage / "claim.json").is_file()
                 assert routing.routing_table_path(root).read_bytes() == before
-                assert child is not None and child.wait(timeout=1) == 0
-                if settlement == "restart":
+                assert child is not None and child.wait(timeout=1) == (79 if release_crash else 0)
+                if settlement == "restart" or release_crash:
                     (root / "current-version").write_text("1.2.2\n", encoding="ascii")
                     entrypoint = inspect(unit, 1).entrypoint
                     assert entrypoint and "/versions/1.2.3/" in entrypoint[0]
@@ -363,6 +373,40 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                     assert report["incumbent"] == "exact-route-and-process-retained"
                     assert (selected.stage / "claim.json").is_file()
                     assert routing.routing_table_path(root).read_bytes() == before
+                    if release_crash:
+                        stale = selected.stage / "readback.sock"
+                        assert stale.is_socket()
+                        foreign = selected.stage / "unrelated-fixture"
+                        foreign.touch()
+                        retained = json.loads((selected.stage / "retry.json").read_text(encoding="utf-8"))
+                        terminal = _pinned(NativeUnit(
+                            unit, "inactive", "dead", 0, "", "", root / unit, root, restarts=1,
+                            result="success", exec_main_pid=retained["retry"]["pid"], exec_code=1,
+                        ))
+                        if settlement == "release-crash-replaced":
+                            foreign.unlink()
+                            stale.unlink()
+                            with closing(UnixListener(stale)):
+                                with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="socket"):
+                                    native_passive.reconcile_retained_preparation(
+                                        selected, report["id"], lease=lease, verify_definition=_interpreter,
+                                        read_unit=lambda _name, _timeout: terminal,
+                                    )
+                                assert stale.is_socket() and selected.stage.exists()
+                            return
+                        with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="settlement"):
+                            native_passive.reconcile_retained_preparation(
+                                selected, report["id"], lease=lease, verify_definition=_interpreter,
+                                read_unit=lambda _name, _timeout: terminal,
+                            )
+                        assert stale.is_socket() and foreign.is_file()
+                        foreign.unlink()
+                        with CutoverLock(root) as lease:
+                            native_passive.reconcile_retained_preparation(
+                                selected, report["id"], lease=lease, verify_definition=_interpreter,
+                                read_unit=lambda _name, _timeout: terminal,
+                            )
+                        assert not selected.stage.exists()
                 else:
                     prior_pid = child.pid
                     held = json.loads((selected.stage / "request.json").read_text(encoding="utf-8"))

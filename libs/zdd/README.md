@@ -820,6 +820,9 @@ settle a positively released preparation, or a refusal before listening that
 the native retry reconciled, via `reconcile_retained_preparation`. This
 rechecks exact native exit and the incumbent; unknown evidence remains fenced
 for inspection rather than force-cleared.
+After a released standby exits, recovery removes a leftover readback socket
+only when its persisted filesystem identity still matches. Replacement sockets
+and unrelated stage entries remain untouched.
 
 To qualify the existing rolling units, put a retained-request gate in the
 stable POSIX application launcher, before the ordinary or short-slot selector
