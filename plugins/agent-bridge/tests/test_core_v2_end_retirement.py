@@ -673,6 +673,70 @@ async def test_live_unsent_owner_retries_cleanup_before_releasing_placement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="caller-owned private stop forward is Linux-only")
+async def test_failed_forward_before_witness_keeps_exact_end_hold(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssh_manager
+    from agent_bridge.core_v2 import driver_transport
+    from test_core_v2_driver_transport import _FakeRemoteTransport
+
+    original = _FakeTransport()
+    venue = driver_transport.DriverRemoteVenueTransport(
+        _FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"],
+    )
+    facade, db = reopen_facade(cast(Any, venue))
+    sid, key = "unpublished-stop-forward", "key"
+    scope = f"session:{sid}"
+    cancel = AsyncMock(side_effect=[OSError("startup cleanup"), OSError("first settlement"), None])
+    terminate = AsyncMock(side_effect=AssertionError("no stop may be sent"))
+
+    class FailedForward:
+        cleanup_pending = True
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        async def establish(self, *, before_exec: Any) -> None:
+            # Startup cannot finish cleanup and never reaches the custody callback.
+            await cancel(None)
+
+        async def cancel(self, endpoint: Any) -> None:
+            await cancel(endpoint)
+
+    async def launch(**kwargs: Any) -> HostRegistration:
+        reg = await original.launch(**kwargs)
+        venue._secrets[(reg.session_id, reg.launch_id)] = kwargs["secret_hex"]
+        return reg
+
+    monkeypatch.setattr(ssh_manager, "PrivateUnixForward", FailedForward)
+    monkeypatch.setattr(driver_transport, "_terminate_via_protocol", terminate)
+    monkeypatch.setattr(venue, "launch", launch)
+    monkeypatch.setattr(venue, "list_registrations", original.list_registrations)
+    monkeypatch.setattr(venue, "list_registrations_for_end", original.list_registrations_for_end)
+    monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        with pytest.raises(TransportUnavailableError, match="hosted-stop-forward-cleanup-pending"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        receipt = facade.engine._store.get(scope=scope, dedup_key=key)
+        assert receipt is not None and receipt.status.value == "pending" and receipt.result is not None
+        assert "preparing" in receipt.result and not ({"attempted", "forward"} & receipt.result.keys())
+        assert db.exact_end_worktree_held(sid)
+        assert cancel.await_count == 2
+        with pytest.raises(TransportUnavailableError, match="unsent-cleanup-complete"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        assert cancel.await_count == 3 and not db.exact_end_worktree_held(sid)
+        assert sid in original.registrations
+        terminate.assert_not_awaited()
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("handoff_first", [False, True])
 async def test_legacy_placement_serializes_exact_hold_and_pending_successor(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

@@ -37,7 +37,7 @@ class _EndStopUnconfirmed(TransportUnavailableError):
 class _UnsentPreparation:
     owner: str
     revision: int
-    forward_started: bool
+    settle_transport: bool
     forward_scope: dict[str, object] | None
     local_marker: dict[str, Any] | None = None
 
@@ -287,13 +287,12 @@ class _SessionActorLifecycleMixin:
                     new_hold = 0
                     owner = uuid.uuid4().hex if dedup_key is not None and expected_terminal is None else None
                     reserved = False
-                    forward_started = False
+                    settle_transport = False
                     forward_scope: dict[str, object] | None = None
 
                     async def retain_forward(witness: dict[str, object] | None) -> None:
-                        nonlocal forward_started, forward_scope
+                        nonlocal forward_scope
                         assert owner is not None and dedup_key is not None
-                        forward_started = True
                         forward_scope = witness
                         retained, interrupted = await run_held(
                             lambda: coordinator._run_store(
@@ -444,6 +443,10 @@ class _SessionActorLifecycleMixin:
                             if held is None:
                                 raise _EndStopUnconfirmed("session-end-assignment-unconfirmed")
                         check_target(sends_stop=reg is not None)
+                        from .driver_transport import DriverRemoteVenueTransport
+
+                        # Forward startup can retain cleanup debt before it publishes a witness.
+                        settle_transport = reg is not None and type(actor._transport) is DriverRemoteVenueTransport
                         snap = await actor._stop_locked(
                             end_registration=(reg,),
                             before_dispatch=prepare_dispatch,
@@ -455,7 +458,7 @@ class _SessionActorLifecycleMixin:
                             if reserved:
                                 assert dedup_key is not None and owner is not None
                                 debt = _UnsentPreparation(
-                                    owner, new_hold if not dispatched else 0, forward_started, forward_scope, local_marker,
+                                    owner, new_hold if not dispatched else 0, settle_transport, forward_scope, local_marker,
                                 )
                                 actor._unsent_preparations[(scope, dedup_key)] = debt
                                 outcome, interrupted = await run_held(
@@ -540,7 +543,7 @@ class _SessionActorLifecycleMixin:
             return "teardown-recorded"
         if debt.local_marker is not None and "attempted" in fresh.result:
             return "session-end-preparation-custody-pending"
-        if debt.forward_started:
+        if debt.settle_transport:
             settle = getattr(actor._transport, "settle_unsent_exact_stop", None)
             if not callable(settle) or not await settle(actor.session_id):
                 return "hosted-stop-forward-cleanup-pending"
