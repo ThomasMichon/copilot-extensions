@@ -946,6 +946,16 @@ config switch.
 
 ## The engine (`agent_dispatch.queue`)
 
+For the opt-in Linux native handoff, a receiver can use `EpochTaskQueue` with an
+explicit writer epoch for the existing database inode. Ordinary, pooled, and
+re-entrant handles borrow that epoch until their SQLite operation closes.
+The owner cannot advance it while an operation is admitted, and a stale
+receiver cannot use a cached handle or write through background queue cleanup.
+The same task, reservation and worker lease remain in that database across the
+change. Ordinary coordinator startup does not enable this source path. It
+does not fence separate stores such as `WorktreeSteerStore`, unqualified
+clients, or native services, and is not authority to transfer a live writer.
+
 ```python
 from agent_dispatch import TaskQueue
 

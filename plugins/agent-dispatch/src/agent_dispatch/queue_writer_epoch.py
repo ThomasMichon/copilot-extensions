@@ -1,0 +1,145 @@
+"""Opt-in queue writer epochs held for the lifetime of a SQLite operation."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .queue_records import TaskError
+
+
+class WriterEpochRefused(TaskError):
+    """The queue cannot establish the expected writer generation."""
+
+
+def _lock_file(database: Path) -> Path:
+    if not database.is_absolute() or database.resolve() != database:
+        raise WriterEpochRefused("writer epoch requires a canonical queue path")
+    return database.with_name(f"{database.name}.writer-epoch.lock")
+
+
+def _database_identity(database: Path) -> tuple[int, int]:
+    info = database.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise WriterEpochRefused("writer epoch requires an ordinary queue database")
+    return info.st_dev, info.st_ino
+
+
+def _open_lock(path: Path, *, shared: bool, create: bool = False) -> int:
+    if sys.platform != "linux":
+        raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
+    import fcntl
+
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = -1
+    try:
+        fd = os.open(path, flags, 0o600)
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_nlink != 1
+            or not os.path.samestat(info, path.lstat())
+        ):
+            raise WriterEpochRefused("queue writer epoch file is not owner-bound")
+        return fd
+    except (OSError, WriterEpochRefused):
+        if fd >= 0:
+            os.close(fd)
+        raise WriterEpochRefused("queue writer epoch custody is unavailable") from None
+
+
+def _read(path: Path) -> tuple[int, tuple[int, int]]:
+    if sys.platform != "linux":
+        raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_nlink != 1
+            or not os.path.samestat(info, path.lstat())
+        ):
+            raise WriterEpochRefused("queue writer epoch is unconfirmed")
+        data = stream.read(65)
+    if re.fullmatch(rb"[1-9][0-9]{0,18} [0-9]{1,20} [0-9]{1,20}\n", data) is None:
+        raise WriterEpochRefused("queue writer epoch is unconfirmed")
+    epoch, device, inode = map(int, data.split())
+    return epoch, (device, inode)
+
+
+def _publish(path: Path, epoch: int, identity: tuple[int, int]) -> None:
+    if sys.platform != "linux":
+        raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
+    fd, filename = tempfile.mkstemp(prefix=".writer-epoch-", dir=path.parent)
+    temporary = Path(filename)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(f"{epoch} {identity[0]} {identity[1]}\n".encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def advance_writer_epoch(database: Path, *, previous: int | None, successor: int) -> None:
+    """Publish a new epoch only after every admitted queue operation releases custody."""
+    if (
+        type(successor) is not int or not 1 <= successor < 10**19
+        or (previous is not None and (type(previous) is not int or not 1 <= previous < successor))
+    ):
+        raise WriterEpochRefused("queue writer epoch must strictly advance")
+    lock = _lock_file(database)
+    state = lock.with_suffix("")
+    try:
+        identity = _database_identity(database)
+    except OSError:
+        raise WriterEpochRefused("queue writer database is unavailable") from None
+    fd = _open_lock(lock, shared=False, create=previous is None)
+    try:
+        if _database_identity(database) != identity:
+            raise WriterEpochRefused("queue writer database changed")
+        if previous is not None and _read(state) != (previous, identity):
+            raise WriterEpochRefused("queue writer epoch changed")
+        if previous is None and os.path.lexists(state):
+            raise WriterEpochRefused("queue writer epoch already exists")
+        _publish(state, successor, identity)
+    except OSError:
+        raise WriterEpochRefused("queue writer epoch publication is unconfirmed") from None
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True)
+class QueueWriterEpoch:
+    database: Path
+    generation: int
+    _pid: int = field(default_factory=os.getpid, init=False, repr=False)
+
+    def acquire(self) -> int:
+        if os.getpid() != self._pid or type(self.generation) is not int:
+            raise WriterEpochRefused("queue writer epoch is not bound to this process")
+        lock = _lock_file(self.database)
+        fd = _open_lock(lock, shared=True)
+        try:
+            if _read(lock.with_suffix("")) != (self.generation, _database_identity(self.database)):
+                raise WriterEpochRefused("stale queue writer epoch")
+            return fd
+        except OSError:
+            os.close(fd)
+            raise WriterEpochRefused("queue writer epoch is unavailable") from None
+        except BaseException:
+            os.close(fd)
+            raise

@@ -1,0 +1,103 @@
+"""Receiver opt-in for holding queue writer authority across actual connections."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from types import TracebackType
+from typing import Any, Literal
+
+from .queue import TaskQueue, _ClosingConnection, _PooledConnection
+from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+
+
+class _EpochConnection(sqlite3.Connection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # A previously prepared statement must not bypass checkout admission.
+        kwargs["cached_statements"] = 0
+        super().__init__(*args, **kwargs)
+        self._epoch_lock = threading.Lock()
+        self._epoch_fd: int | None = None
+        self._epoch_owner: tuple[int, threading.Thread] | None = None
+
+    def bind_epoch(self, fd: int) -> None:
+        with self._epoch_lock:
+            if self._epoch_fd is not None:
+                raise WriterEpochRefused("queue connection already holds a writer checkout")
+            self.set_authorizer(self._authorize_epoch)
+            self._epoch_fd = fd
+            self._epoch_owner = (os.getpid(), threading.current_thread())
+
+    def _authorize_epoch(self, _action: int, *_details: str | None) -> int:
+        with self._epoch_lock:
+            if self._epoch_fd is not None and self._epoch_owner == (os.getpid(), threading.current_thread()):
+                return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    def release_epoch(self) -> None:
+        with self._epoch_lock:
+            fd, self._epoch_fd = self._epoch_fd, None
+            self._epoch_owner = None
+            if fd is not None:
+                os.close(fd)
+
+    def close(self) -> None:
+        super().close()
+        self.release_epoch()
+
+
+class _EpochClosingConnection(_ClosingConnection, _EpochConnection):
+    pass
+
+
+class _EpochPooledConnection(_PooledConnection, _EpochConnection):
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self.release_epoch()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.release_epoch()
+
+
+class EpochTaskQueue(TaskQueue):
+    """Run the actual TaskQueue operations under a receiver's explicit writer epoch."""
+
+    def __init__(self, epoch: QueueWriterEpoch, *, reuse_connections: bool = False) -> None:
+        self._writer_epoch = epoch
+        super().__init__(epoch.database, reuse_connections=reuse_connections)
+
+    def _open_connection(
+        self, *, factory: type[sqlite3.Connection], check_same_thread: bool = True,
+        configure_wal: bool = True,
+    ) -> sqlite3.Connection:
+        connection = _EpochPooledConnection if factory is _PooledConnection else _EpochClosingConnection
+        return super()._open_connection(
+            factory=connection, check_same_thread=check_same_thread, configure_wal=configure_wal,
+        )
+
+    def _connect(self) -> sqlite3.Connection:
+        # Hold authority even during the base connection setup's SQLite pragmas.
+        fd = self._writer_epoch.acquire()
+        try:
+            conn = super()._connect()
+            assert isinstance(conn, _EpochConnection)
+            try:
+                conn.bind_epoch(fd)
+            except BaseException:
+                conn.close()
+                raise
+        except BaseException:
+            os.close(fd)
+            raise
+        return conn

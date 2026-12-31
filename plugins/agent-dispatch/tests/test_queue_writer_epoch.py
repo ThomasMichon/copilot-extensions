@@ -1,0 +1,112 @@
+"""Use real isolated SQLite mutations at the receiver's TaskQueue boundary."""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_dispatch import identity, tracking
+from agent_dispatch.coordinator_loops import _reap_orphans
+from agent_dispatch.epoch_task_queue import EpochTaskQueue
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.queue_common import Task
+from agent_dispatch.queue_records import Status
+from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, advance_writer_epoch
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux queue writer epoch custody")
+
+
+@pytest.mark.parametrize("operation", ["cached-handle", "heartbeat", "background-reap"])
+def test_stale_receiver_cannot_mutate_and_successor_preserves_worker_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    old = EpochTaskQueue(QueueWriterEpoch(database, 1), reuse_connections=True)
+    try:
+        worker, session = "fixture/worker", "fixture-session"
+        task = old.create("held", repo="example.invalid/fixture/queue", exclusive_key="fixture-exclusive", now=100)
+        orphan = old.create(
+            "orphan", repo="example.invalid/fixture/queue", status=Status.PROPOSED,
+            target_machine="fixture", target_worktree="gone",
+            source="context-handoff", now=100,
+        )
+        assert isinstance(task, Task) and isinstance(orphan, Task)
+        reservation, acquired = old.reserve_spawn(task.id, now=101)
+        assert acquired
+        old.record_spawn(reservation.key, session_handle=session)
+        assert old.claim_one(worker, task_id=task.id, now=102) is not None
+        held = old.start(task.id, worker, owner_session_id=session, now=103)
+        before = old.get_reservation(reservation.key)
+        assert before is not None
+        with old._connect() as cached:
+            cached.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (held.updated_at, held.id))
+        advance_writer_epoch(database, previous=1, successor=2)
+
+        if operation == "cached-handle":
+            with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                cached.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (999, held.id))
+        elif operation == "heartbeat":
+            with pytest.raises(WriterEpochRefused, match="stale"):
+                old.heartbeat(held.id, worker, now=500, expected_owner_session_id=session,
+                              expected_generation=held.generation)
+        else:
+            monkeypatch.setattr(identity, "resolve_machine", lambda: "fixture")
+            monkeypatch.setattr(tracking, "live_worktrees", lambda: {"still-live"})
+            with pytest.raises(WriterEpochRefused, match="stale"):
+                _reap_orphans(old, grace=0)
+
+        successor = EpochTaskQueue(QueueWriterEpoch(database, 2))
+        try:
+            assert successor.get(held.id) == held
+            assert successor.get(orphan.id) == orphan
+            renewed = successor.heartbeat(
+                held.id, worker, now=200, expected_owner_session_id=session, expected_generation=held.generation,
+            )
+            assert renewed.owner == worker and renewed.owner_session_id == session
+            assert renewed.generation == held.generation and renewed.lease_expires_at != held.lease_expires_at
+            assert successor.get_reservation(reservation.key) == before
+        finally:
+            successor.close()
+    finally:
+        old.close()
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_epoch_cannot_advance_with_a_checked_out_connection(tmp_path: Path, pooled: bool) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    queue = EpochTaskQueue(QueueWriterEpoch(database, 1), reuse_connections=pooled)
+    try:
+        with queue._connect() as outer:
+            inner = queue._connect()
+            assert inner is not outer
+            try:
+                with pytest.raises(WriterEpochRefused, match="custody"):
+                    advance_writer_epoch(database, previous=1, successor=2)
+            finally:
+                inner.close()
+            with pytest.raises(WriterEpochRefused, match="custody"):
+                advance_writer_epoch(database, previous=1, successor=2)
+        advance_writer_epoch(database, previous=1, successor=2)
+        with pytest.raises(WriterEpochRefused, match="stale"):
+            queue._connect()
+    finally:
+        queue.close()
+
+
+def test_epoch_cannot_authorize_a_replacement_database(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    database.rename(tmp_path / "prior.db")
+    TaskQueue(database).close()
+    with pytest.raises(WriterEpochRefused, match="stale"):
+        EpochTaskQueue(QueueWriterEpoch(database, 1))
+    with pytest.raises(WriterEpochRefused, match="changed"):
+        advance_writer_epoch(database, previous=1, successor=2)
