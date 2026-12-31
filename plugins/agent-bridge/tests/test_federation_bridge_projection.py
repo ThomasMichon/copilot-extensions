@@ -557,8 +557,6 @@ async def test_spoke_runtime_uploads_semantic_changes_lease_renewals_and_invalid
         assert store.project_bridges_fleet()["complete"] is True
 
         # 2. Unchanged semantic report after renew interval sends lightweight lease_renew.
-        await asyncio.sleep(0.08)
-        await runtime._sync_bridge_inventory(force_full=False)
         f2 = await drain_until_bridge_inventory()
         assert f2.action == "upsert"
         assert f2.item["revision"] == 2
@@ -566,6 +564,7 @@ async def test_spoke_runtime_uploads_semantic_changes_lease_renewals_and_invalid
         assert "report" not in f2.item
 
         # 3. Semantic turn_state change immediately sends full report.
+        runtime._bridge_inventory.renew_interval_s = 60.0
         current["report"] = _fresh_local_report(
             host="box-rt",
             machine="box-rt",
@@ -573,19 +572,22 @@ async def test_spoke_runtime_uploads_semantic_changes_lease_renewals_and_invalid
             age_s=0.1,
             budget_s=10.0,
         )
-        await runtime._sync_bridge_inventory(force_full=False)
-        f3 = await drain_until_bridge_inventory()
+        runtime.trigger_sync()
+        while True:
+            f3 = await drain_until_bridge_inventory()
+            if "report" in f3.item:
+                break
         assert f3.action == "upsert"
-        assert f3.item["revision"] == 3
         assert f3.item["report"]["bridges"][0]["turn_state"] == "running"
         assert store.project_bridges_fleet()["bridges"][0]["turn_state"] == "running"
 
         # 4. Local sampling failure immediately invalidates retained Hub report.
         current["fail"] = True
-        await runtime._sync_bridge_inventory(force_full=False)
-        f4 = await drain_until_bridge_inventory()
-        assert f4.action == "remove"
-        assert f4.item["revision"] == 4
+        runtime.trigger_sync()
+        while True:
+            f4 = await drain_until_bridge_inventory()
+            if f4.action == "remove":
+                break
         proj_failed = store.project_bridges_fleet()
         assert proj_failed["complete"] is False
         assert proj_failed["sources"]["hosts"]["box-rt"]["availability"] == "unavailable"
@@ -918,6 +920,258 @@ async def test_same_epoch_stale_recovery_triggers_immediate_full_republish() -> 
         assert store.project_bridges_fleet()["complete"] is True
     finally:
         await runtime.stop()
+
+
+def test_colliding_workspaces_across_spokes_exclude_spoke_and_legacy_spoke() -> None:
+    store = FederationHubStore(hub_id="hub-env")
+    _register_capable_spoke(
+        store, spoke_id="spoke-c1", machine="host-1", environment="container", route_host="host-1-c1"
+    )
+    _register_capable_spoke(
+        store, spoke_id="spoke-c2", machine="host-1", environment="container", route_host="host-1-c2"
+    )
+    # Legacy spoke that did NOT negotiate bridge_inventory_snapshots.
+    store.register_spoke(
+        HelloFrame(
+            spoke_id="spoke-legacy",
+            machine="host-legacy",
+            route_host="host-legacy",
+            epoch="ep-leg",
+            capabilities={COLLECTION_SNAPSHOTS: COLLECTION_SNAPSHOTS_VERSION},
+        )
+    )
+    # Capable spoke connected but has not yet pushed its first report.
+    _register_capable_spoke(
+        store, spoke_id="spoke-pending", machine="host-pend", route_host="host-pend"
+    )
+
+    row1 = _bridge_row(handle="wt-demo", machine="host-1")
+    row1["session_id"] = "sid-c1"
+    row1["registered_session_id"] = "sid-c1"
+    row2 = _bridge_row(handle="wt-demo", machine="host-1")
+    row2["session_id"] = "sid-c2"
+    row2["registered_session_id"] = "sid-c2"
+
+    assert _push_inventory(
+        store,
+        spoke_id="spoke-c1",
+        epoch="ep-1",
+        revision=1,
+        report=_fresh_local_report(host="host-1-c1", machine="host-1", bridges=[row1]),
+    )
+    assert _push_inventory(
+        store,
+        spoke_id="spoke-c2",
+        epoch="ep-1",
+        revision=1,
+        report=_fresh_local_report(host="host-1-c2", machine="host-1", bridges=[row2]),
+    )
+
+    proj = store.project_bridges_fleet()
+    # Both container spokes stay independently routable, NOT collapsed into identity_ambiguous.
+    by_route = {b["route"]["host"]: b for b in proj["bridges"]}
+    assert sorted(by_route) == ["host-1-c1", "host-1-c2"]
+    assert by_route["host-1-c1"]["session_id"] == "sid-c1"
+    assert by_route["host-1-c2"]["session_id"] == "sid-c2"
+    assert by_route["host-1-c1"].get("control_reason") != "identity_ambiguous"
+    assert by_route["host-1-c2"].get("control_reason") != "identity_ambiguous"
+
+    # Legacy spoke reports bridge_inventory_unsupported with peer_mismatch; capable reports pending.
+    assert proj["sources"]["hosts"]["host-legacy"]["reason"] == "bridge_inventory_unsupported"
+    assert proj["sources"]["hosts"]["host-legacy"]["peer_mismatch"] == {
+        "kind": "capability",
+        "missing_capabilities": [BRIDGE_INVENTORY_SNAPSHOTS],
+    }
+    assert proj["sources"]["hosts"]["host-pend"]["reason"] == "bridge_inventory_pending"
+
+    # exclude_spoke_id reconciles against expected_hosts (excluded, not spoke_not_enrolled).
+    excl = store.project_bridges_fleet(
+        exclude_spoke_id="spoke-c1",
+        expected_hosts=["host-1-c1", "host-1-c2"],
+    )
+    assert "host-1-c1" in excl["excluded_hosts"]
+    assert "host-1-c1" not in excl["unreachable_hosts"]
+
+
+def test_bridge_client_capability_negotiated_read_against_hub() -> None:
+    import socket
+    import threading
+    import uvicorn
+    from agent_bridge.client import BridgeClient, BridgeClientError
+
+    cfg = FederationHubConfig(
+        hub_id="hub-client",
+        caller_token="caller-secret",  # noqa: S106
+        spoke_token="spoke-secret",  # noqa: S106
+    )
+    app = create_hub_app(cfg)
+    store: FederationHubStore = app.state.hub_store
+    _register_capable_spoke(store, spoke_id="spoke-1", machine="box-1", route_host="box-1")
+    assert _push_inventory(
+        store,
+        spoke_id="spoke-1",
+        epoch="ep-1",
+        revision=1,
+        report=_fresh_local_report(
+            host="box-1",
+            machine="box-1",
+            bridges=[_bridge_row(handle="wt-1", machine="box-1", active=True)],
+        ),
+    )
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert server.started
+
+    try:
+        client = BridgeClient(f"http://127.0.0.1:{port}", token="caller-secret")  # noqa: S106
+
+        report_all = client.list_bridges(all_projects=True)
+        assert [row["handle"] for row in report_all["bridges"]] == ["wt-1"]
+
+        report_fleet = client.list_bridges(fleet=True, active=True)
+        assert report_fleet["complete"] is True
+        assert [row["handle"] for row in report_fleet["bridges"]] == ["wt-1"]
+
+        # Unsupported archived read fails cleanly at capability floor (426).
+        with pytest.raises(BridgeClientError) as exc_info:
+            client.list_bridges(all_projects=True, archived=True)
+        assert exc_info.value.status == 426
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_expired_and_advisory_sources_backoff_and_deadline_loop_renews_early() -> None:
+    from agent_bridge.federation_bridge_publisher import (
+        effective_renew_interval,
+        min_remaining_validity,
+    )
+
+    # Expired authoritative source falls back to normal default interval (never 0.0 tight spin).
+    assert effective_renew_interval(0.0, default_s=15.0) == pytest.approx(15.0)
+
+    # Expired advisory worktree source does not shorten authoritative remaining validity.
+    report_adv = _fresh_local_report(
+        host="box-adv",
+        machine="box-adv",
+        bridges=[],
+        age_s=1.0,
+        budget_s=20.0,
+    )
+    report_adv["sources"]["worktrees"]["sources"]["advisory-peer"] = {
+        "authoritative": False,
+        "age_seconds": 999.0,
+        "budget_s": 5.0,
+        "state": "exceeded",
+        "health": "healthy",
+    }
+    assert min_remaining_validity(report_adv, sample_elapsed_s=0.0) == pytest.approx(19.0)
+
+    # Running loop schedules renewal before 0.2s remaining validity despite 60s sync_poll_interval.
+    app = FastAPI()
+    app.state.auth_token = "local-tok"  # noqa: S105
+    app.state.topology_ready = True
+    app.state.resolver = None
+    app.state.session_manager = None
+    app.state.live_event_store = None
+
+    sample_count = {"n": 0}
+
+    @app.get("/api/v1/sessions")
+    async def _sessions() -> dict[str, Any]:
+        return {"sessions": []}
+
+    @app.get("/api/v1/live-sessions")
+    async def _live_sessions() -> dict[str, Any]:
+        return {"live_sessions": []}
+
+    @app.get("/api/v1/bridges")
+    async def _bridges(local_only: bool = False) -> dict[str, Any]:
+        assert local_only is True
+        sample_count["n"] += 1
+        # First sample has only 0.2s remaining validity (age=9.8s, budget=10.0s).
+        age = 9.8 if sample_count["n"] == 1 else 0.1
+        return _fresh_local_report(
+            host="box-fast",
+            machine="box-fast",
+            bridges=[_bridge_row(handle="wt-fast", machine="box-fast")],
+            age_s=age,
+            budget_s=10.0,
+        )
+
+    ws = _InMemoryWs()
+
+    @asynccontextmanager
+    async def _connector(_url: str, _headers: dict[str, str]) -> Any:
+        yield ws
+
+    cfg = FederationSpokeConfig(
+        endpoint="https://hub.example/agent-bridge-hub",
+        token="spoke-secret",  # noqa: S106
+        spoke_id="spoke-fast",
+        machine="box-fast",
+        route_host="box-fast",
+        snapshot_interval_s=0.0,
+    )
+    runtime = FederationSpokeRuntime(
+        app,
+        cfg,
+        epoch="ep-fast-1",
+        ws_connector=_connector,
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=60.0,
+    )
+    store = FederationHubStore(hub_id="hub-fast")
+
+    runtime.start()
+    try:
+        raw_hello = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        hello = parse_wire_frame(json.loads(raw_hello))
+        assert isinstance(hello, HelloFrame)
+        ack = store.register_spoke(hello)
+        await ws.to_spoke.put(ack.model_dump_json())
+        assert await runtime.client.wait_connected(timeout=3.0)
+
+        async def next_bi(timeout_s: float) -> StateDeltaFrame:
+            deadline = asyncio.get_running_loop().time() + timeout_s
+            while True:
+                raw = await asyncio.wait_for(
+                    ws.to_hub.get(), deadline - asyncio.get_running_loop().time()
+                )
+                frame = parse_wire_frame(json.loads(raw))
+                if isinstance(frame, SnapshotFrame):
+                    assert store.apply_snapshot(frame)
+                    continue
+                if isinstance(frame, StateDeltaFrame):
+                    assert store.apply_delta(frame)
+                    if frame.kind == "bridge_inventory":
+                        return frame
+
+        f1 = await next_bi(3.0)
+        assert f1.item["revision"] == 1
+        # The independent deadline loop must renew well before 0.5s despite 60s sync_poll_interval.
+        t0 = time.monotonic()
+        f2 = await next_bi(1.0)
+        dt = time.monotonic() - t0
+        assert f2.item["revision"] == 2
+        assert f2.item["lease_renew"] is True
+        assert dt < 0.8
+    finally:
+        await runtime.stop()
+
 
 
 

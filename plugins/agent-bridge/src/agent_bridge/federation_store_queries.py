@@ -310,6 +310,7 @@ class _FederationHubQueriesMixin:
         excluded_hosts: tuple[str, ...] | list[str] = (),
         exclude_spoke_id: str | None = None,
         expected_hosts: tuple[str, ...] | list[str] = (),
+        only_hosts: tuple[str, ...] | list[str] | None = None,
         now_mono: float | None = None,
         now_wall: float | None = None,
     ) -> dict[str, Any]:
@@ -343,6 +344,7 @@ class _FederationHubQueriesMixin:
             excluded_hosts=excluded_hosts,
             exclude_spoke_id=exclude_spoke_id,
             expected_hosts=expected_hosts,
+            only_hosts=only_hosts,
         )
 
 

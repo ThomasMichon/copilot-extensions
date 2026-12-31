@@ -30,11 +30,8 @@ from .federation_hub_sse import (
 )
 from .federation_store import AmbiguousTargetError, FederationHubStore
 from .federation_wire import (
-    BRIDGE_INVENTORY_SNAPSHOTS,
-    BRIDGE_INVENTORY_SNAPSHOTS_VERSION,
-    FEDERATION_CAPABILITY,
-    FEDERATION_CAPABILITY_VERSION,
-    RpcResponseFrame,
+    BRIDGE_INVENTORY_SNAPSHOTS, BRIDGE_INVENTORY_SNAPSHOTS_VERSION,
+    FEDERATION_CAPABILITY, FEDERATION_CAPABILITY_VERSION, RpcResponseFrame,
 )
 from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
 
@@ -171,6 +168,7 @@ async def hub_health(request: Request, probe: str | None = None) -> dict[str, An
             FEDERATION_CAPABILITY: FEDERATION_CAPABILITY_VERSION,
             CAPABILITY: VERSION,
             BRIDGE_INVENTORY_SNAPSHOTS: BRIDGE_INVENTORY_SNAPSHOTS_VERSION,
+            "bridge_inventory": 2, "bridge_activity": 1, "bridge_fleet": 1,
         },
         "federation": store.summary_counts(),
     }

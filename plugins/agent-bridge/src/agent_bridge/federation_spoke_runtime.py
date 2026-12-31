@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from .federation_bridge_publisher import BridgeInventoryPublisher
+from .federation_bridge_publisher import BridgeInventoryPublisher, app_has_route_path
 from .federation_config import FederationSpokeConfig, build_federation_auth_headers
 from .federation_freshness import supports_freshness
 from .federation_freshness_publisher import CoveragePublisher
@@ -100,23 +100,6 @@ def _permission_target_session(path: str) -> tuple[bool, str | None]:
     return False, None
 
 
-def _has_route_path(routes: Any, target: str, *, prefix: str = "") -> bool:
-    for route in routes or ():
-        path = getattr(route, "path", None)
-        if isinstance(path, str) and f"{prefix}{path}" == target:
-            return True
-        nested = getattr(route, "routes", None)
-        if nested and _has_route_path(nested, target, prefix=prefix):
-            return True
-        sub_router = getattr(route, "router", None) or getattr(route, "original_router", None)
-        if sub_router is not None:
-            ctx = getattr(route, "include_context", None)
-            sub_prefix = f"{prefix}{getattr(ctx, 'prefix', '') or ''}"
-            if _has_route_path(getattr(sub_router, "routes", None), target, prefix=sub_prefix):
-                return True
-    return False
-
-
 class FederationSpokeRuntime:
     """Bridge between a local ``agent-bridge`` FastAPI app and its ``FederationSpokeClient``."""
 
@@ -157,8 +140,10 @@ class FederationSpokeRuntime:
         self._stop_event = asyncio.Event()
         self._sync_wake = asyncio.Event()
         self._event_wake = asyncio.Event()
+        self._bi_wake = asyncio.Event()
         self._sync_task: asyncio.Task[None] | None = None
         self._event_task: asyncio.Task[None] | None = None
+        self._bi_task: asyncio.Task[None] | None = None
 
         self._last_snapshot_at: float = 0.0
         self._snapshot_pending = False
@@ -180,7 +165,7 @@ class FederationSpokeRuntime:
         has_bridges_route = (
             publish_bridge_inventory
             if publish_bridge_inventory is not None
-            else _has_route_path(getattr(app, "routes", ()), "/api/v1/bridges")
+            else app_has_route_path(getattr(app, "routes", ()), "/api/v1/bridges")
         )
         self.client = FederationSpokeClient(
             config,
@@ -203,6 +188,7 @@ class FederationSpokeRuntime:
 
     def _handle_bridge_inventory_resync(self) -> None:
         self._bridge_inventory.invalidate_baseline()
+        self._bi_wake.set()
         self._sync_wake.set()
 
     async def _should_reconnect(self) -> bool:
@@ -283,16 +269,22 @@ class FederationSpokeRuntime:
             self._event_task = asyncio.create_task(
                 self._event_pump_loop(), name=f"federation-events-{self.spoke_id}"
             )
+        if self._bi_task is None or self._bi_task.done():
+            self._bi_task = asyncio.create_task(
+                self._bridge_inventory_loop(),
+                name=f"federation-bridge-inventory-{self.spoke_id}",
+            )
 
     async def stop(self) -> None:
         self._stop_event.set()
         self._sync_wake.set()
         self._event_wake.set()
+        self._bi_wake.set()
         mgr = getattr(self._app.state, "session_manager", None)
         rem_cb = getattr(mgr, "remove_event_log_retired_callback", None)
         if callable(rem_cb):
             rem_cb(self._on_managed_event_log_retired)
-        for attr in ("_sync_task", "_event_task"):
+        for attr in ("_sync_task", "_event_task", "_bi_task"):
             task = getattr(self, attr)
             setattr(self, attr, None)
             if task is not None and not task.done():
@@ -308,6 +300,7 @@ class FederationSpokeRuntime:
     def trigger_sync(self) -> None:
         """Wake the delta sync loop immediately after a local state change."""
         self._sync_wake.set()
+        self._bi_wake.set()
 
     def _drain_ending_live_session(self, session_id: str, pending: dict[str, Any]) -> bool:
         """Drain remaining EventLog output for an ending live session before emitting session_ended.
@@ -589,6 +582,7 @@ class FederationSpokeRuntime:
         self._bridge_inventory.attach(
             enabled=supports_bridge_inventory_snapshots(ack.capabilities),
         )
+        self._bi_wake.set()
         self._freshness.attach(enabled=negotiated)
         self._snapshot_pending = negotiated
         # Align watermarks before waking the bounded event pump.
@@ -627,7 +621,7 @@ class FederationSpokeRuntime:
         if generation != self._connection_generation:
             return
         self._publish_snapshot(snap)
-        await self._sync_bridge_inventory(force_full=True)
+        self._bi_wake.set()
 
     async def _sync_bridge_inventory(self, *, force_full: bool = False) -> None:
         await self._bridge_inventory.sync(
@@ -692,7 +686,6 @@ class FederationSpokeRuntime:
             self._publish_snapshot(snap)
         else:
             self._publish_collection_deltas(snap)
-        await self._sync_bridge_inventory(force_full=False)
 
     def _publish_collection_deltas(
         self, snap: SnapshotFrame, *, replay: bool = False, emit: bool = True,
@@ -754,6 +747,25 @@ class FederationSpokeRuntime:
             for frame in frames:
                 self.client.enqueue_frame(frame)
         self._prev_worktrees.update(current)
+
+    async def _bridge_inventory_loop(self) -> None:
+        """Schedule bridge-inventory sampling against remaining-validity deadlines."""
+        while not self._stop_event.is_set():
+            self._bi_wake.clear()
+            delay = self._bridge_inventory.next_deadline_delay(
+                time.monotonic(), self._sync_poll_interval_s,
+            )
+            if delay > 0.0:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._bi_wake.wait(), timeout=delay)
+            if self._stop_event.is_set():
+                return
+            try:
+                await self._sync_bridge_inventory(force_full=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("Federation bridge inventory pass failed", exc_info=True)
 
     async def _sync_loop(self) -> None:
         while not self._stop_event.is_set():

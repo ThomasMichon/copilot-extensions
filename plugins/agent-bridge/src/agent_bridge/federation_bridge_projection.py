@@ -12,6 +12,10 @@ from pydantic import BaseModel, Field, model_validator
 
 from .bridge_fleet_coverage import _REQUIRED_SNAPSHOTS, _age_source
 from .bridge_fleet_inventory import _report, validate_report
+from .federation_wire import (
+    BRIDGE_INVENTORY_SNAPSHOTS,
+    supports_bridge_inventory_snapshots,
+)
 
 if TYPE_CHECKING:
     from .federation_store_models import SpokeRecord
@@ -331,6 +335,7 @@ def project_hub_bridges_report(
     excluded_hosts: tuple[str, ...] | list[str] = (),
     exclude_spoke_id: str | None = None,
     expected_hosts: tuple[str, ...] | list[str] = (),
+    only_hosts: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a canonical fleet Bridge inventory report from pushed Hub spoke state."""
     scope: dict[str, Any] = {
@@ -343,6 +348,11 @@ def project_hub_bridges_report(
     if active:
         scope["active"] = True
 
+    only_set = (
+        {item.strip().casefold() for item in only_hosts if item and item.strip()}
+        if only_hosts
+        else None
+    )
     excluded_set = {item.strip().casefold() for item in excluded_hosts if item and item.strip()}
     excluded_list: list[str] = []
     excluded_spoke_routes_cf: set[str] = set()
@@ -351,11 +361,19 @@ def project_hub_bridges_report(
     by_route_cf: dict[str, list[SpokeRecord]] = {}
     canonical_route: dict[str, str] = {}
     for spoke in sorted(spokes, key=lambda s: s.spoke_id):
-        if exclude_spoke_id is not None and spoke.spoke_id == exclude_spoke_id:
-            continue
         route_key = spoke_route_host(spoke)
         route_cf = route_key.casefold()
-        if route_cf in excluded_set or spoke.spoke_id.casefold() in excluded_set:
+        if (
+            only_set is not None
+            and route_cf not in only_set
+            and spoke.spoke_id.casefold() not in only_set
+        ):
+            continue
+        if (
+            (exclude_spoke_id is not None and spoke.spoke_id == exclude_spoke_id)
+            or route_cf in excluded_set
+            or spoke.spoke_id.casefold() in excluded_set
+        ):
             excluded_spoke_routes_cf.add(route_cf)
             canonical_route.setdefault(route_cf, route_key)
             continue
@@ -411,16 +429,27 @@ def project_hub_bridges_report(
                         elapsed_s if max_spoke_age_s is None else max(max_spoke_age_s, elapsed_s)
                     )
             else:
-                reached[host_key] = {
+                capable = supports_bridge_inventory_snapshots(spoke.capabilities)
+                entry: dict[str, Any] = {
                     "availability": "unavailable",
                     "transport": "federation_hub",
                     "spoke_id": spoke.spoke_id,
                     "spoke_status": spoke.status,
-                    "reason": state.error_reason or "bridge_inventory_pending",
+                    "reason": (
+                        (state.error_reason or "bridge_inventory_pending")
+                        if capable
+                        else "bridge_inventory_unsupported"
+                    ),
                     "last_seen": _iso_utc(state.last_valid_at or spoke.last_heartbeat_at),
                     "complete": False,
                     "bridges": [],
                 }
+                if not capable:
+                    entry["peer_mismatch"] = {
+                        "kind": "capability",
+                        "missing_capabilities": [BRIDGE_INVENTORY_SNAPSHOTS],
+                    }
+                reached[host_key] = entry
             continue
 
         # No connected spoke for this route; report latest non-connected spoke truthfully.
@@ -471,7 +500,7 @@ def project_hub_bridges_report(
             for result in reached.values()
         )
     )
-    report = _report(suitable, strict_complete=strict_base, **scope)
+    report = _report(suitable, strict_complete=strict_base, scope_by_host=True, **scope)
     strict = bool(report.pop("complete_strict"))
 
     current_hosts = 0
