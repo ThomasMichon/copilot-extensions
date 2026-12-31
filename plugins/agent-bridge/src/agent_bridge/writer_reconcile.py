@@ -708,9 +708,21 @@ def reconcile_writer(
         record = breadcrumb.read_breadcrumb(root)
         if record is None:
             raise WriterReconcileError("retained cutover breadcrumb is corrupt or unreadable")
-        if record.get("self_retirement") is True:
+        if "self_retirement" in record:
+            if type(record["self_retirement"]) is not bool:
+                raise WriterReconcileError(
+                    "self_retirement marker in cutover breadcrumb is malformed"
+                )
+            if record["self_retirement"] is True:
+                raise WriterReconcileError(
+                    "asynchronous self-retirement cutover requires resident completion"
+                )
+        if (
+            "requires_writer_reconciliation" in record
+            and type(record["requires_writer_reconciliation"]) is not bool
+        ):
             raise WriterReconcileError(
-                "asynchronous self-retirement cutover requires resident completion"
+                "requires_writer_reconciliation marker in cutover breadcrumb is malformed"
             )
         state = record.get("state")
         if not isinstance(state, str):

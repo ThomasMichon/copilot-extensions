@@ -1429,4 +1429,18 @@ def test_reconcile_writer_retry_after_fence_failure_rechecks_late_receipt_port_a
         writer_reconcile.reconcile_writer(tmp_path)
     assert (tmp_path / "cutover.json").exists()
 
+    # 4. Non-boolean self_retirement (e.g. 1, "true") and requires_writer_reconciliation markers
+    #    are rejected before any daemon control or breadcrumb clearance.
+    for field, bad_val in (
+        ("self_retirement", 1),
+        ("self_retirement", "true"),
+        ("requires_writer_reconciliation", "yes"),
+    ):
+        rec = _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None, state="started")
+        rec[field] = bad_val
+        (tmp_path / "cutover.json").write_text(json.dumps(rec), encoding="utf-8")
+        with pytest.raises(writer_reconcile.WriterReconcileError, match=f"{field} marker"):
+            writer_reconcile.reconcile_writer(tmp_path)
+        assert (tmp_path / "cutover.json").exists()
+
 
