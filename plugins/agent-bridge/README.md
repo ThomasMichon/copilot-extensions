@@ -727,6 +727,15 @@ claim. `test_runtime_controls.py` includes
 native Linux/Windows private-channel capture, passive readiness and preparation
 attestation proofs;
 `-k 'runtime_controls and not real'` is its focused protocol smoke selection.
+
+The explicit hosted connection readback checks a newly opened data forward
+against the original generated SSH profile, authenticated Host incarnation,
+and ACK cursor. It confirms the same in-process ACP callback is still waiting
+on the original streams before returning to that owner. It never replaces
+the incumbent forward, answers or replays a callback, or publishes hosted
+waiters through the ordinary observation API. This is data-route readback,
+not independent far-side frontend placement evidence or production handback.
+
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.
 `test_runtime_serving.py` exercises native Linux/Windows private grants with an

@@ -183,6 +183,7 @@ class MeshSshTransport:
         self._config = SSHConfig(host_alias=host_alias)
         rebuilt = expected_destination is not _LAUNCH
         self._expected = parse_destination(expected_destination) if rebuilt else None
+        self._selected_generated = generated
         self._generated: RetainedGeneratedProfile | None = None
         self._generated_identity = generated_identity
         self._source: PinnedProfileSource | RetainedGeneratedProfile
@@ -540,6 +541,14 @@ class MeshSshTransport:
         """Check the command-side route; the new forward must authenticate separately."""
         if self._generated is not None:
             await self.home_dir()
+
+    async def verify_generated_resolution(self, profile: GeneratedHostProfile, *, timeout: float) -> None:
+        """Check the current owner export and the far identity without replacing the pinned route."""
+        if self._identity is None or self._selected_generated is None or profile != self._selected_generated:
+            raise SshDestinationError("Generated mesh route no longer matches the original admission")
+        status, _out, _err = await self.run("true", timeout=timeout)
+        if status != 0:
+            raise SshDestinationError("Generated mesh route's far identity could not be rechecked")
 
     @property
     def requires_forward_identity(self) -> bool:

@@ -1,0 +1,9 @@
+{
+  "comment": "Add a restricted readback that checks a fresh authenticated data forward without replacing the original hosted callback.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}
