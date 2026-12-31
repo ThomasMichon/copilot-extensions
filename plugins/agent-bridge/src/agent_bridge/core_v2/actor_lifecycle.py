@@ -374,7 +374,6 @@ class _SessionActorLifecycleMixin:
             raise RuntimeError(f"SessionActor {actor.session_id!r} is shutting down")
         if actor.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
             raise SessionBusyError(actor.session_id, [])
-        actor._preserve_end_ownership = preserve_ownership
 
         actor._active_stops += 1
         actor._stop_settled_event.clear()
@@ -428,6 +427,7 @@ class _SessionActorLifecycleMixin:
                 async with actor._stop_lock:
                     if actor.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
                         raise SessionBusyError(actor.session_id, [])
+                    actor._preserve_end_ownership = preserve_ownership
                     actor._stop_generation += 1
                     actor._state = SessionState.STOPPED
                     await actor._stop_locked()

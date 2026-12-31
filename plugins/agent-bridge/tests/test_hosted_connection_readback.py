@@ -117,6 +117,36 @@ async def test_readback_refuses_default_tcp_before_creating_a_forward(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("original", [False, True])
+async def test_unkeyed_idle_refusal_preserves_ownership_flag_during_lock_wait(tmp_path: Path, original: bool) -> None:
+    from agent_bridge.core_v2.engine import SessionEngine
+    from agent_bridge.session_manager import SessionBusyError
+    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+
+    transport = _FakeVenueTransport()
+    engine = SessionEngine(tmp_path / "engine.db", driver_factory=_extract_driver)
+    actor = engine.register_session(session_id="busy-before-stop", transport=transport, secret_hex=_SECRET_A)
+    actor._preserve_end_ownership = original
+    preflight = asyncio.Event()
+    busy = False
+
+    def check() -> bool:
+        preflight.set()
+        return busy
+
+    try:
+        async with actor._stop_lock:
+            stopping = asyncio.create_task(actor.stop_if_idle(extra_busy_check=check, preserve_ownership=not original))
+            await asyncio.wait_for(preflight.wait(), 2)
+            busy = True
+        with pytest.raises(SessionBusyError):
+            await stopping
+        assert actor._preserve_end_ownership is original and not transport.stops
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [False, True])
 async def test_keyed_idle_absence_guard_refuses_a_later_host(tmp_path: Path, pending: bool) -> None:
     from agent_bridge.core_v2.engine import SessionEngine
