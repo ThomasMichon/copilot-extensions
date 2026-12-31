@@ -425,7 +425,7 @@ def presence(evs, last_line_bad, complete=True):
                 if not busy and last is not None and last.get("type") in SETTLED + IDLE + ("session.shutdown",):
                     continue
             elif t in INPUT_REQUESTED:
-                pending_inputs.add(request_id or call_id or e.get("id"))
+                pending_inputs.add((t.partition(".")[0], request_id or call_id or e.get("id")))
                 if last is None:
                     busy = True
                 last = e
@@ -436,10 +436,11 @@ def presence(evs, last_line_bad, complete=True):
                 if t in IDLE:
                     last, busy = e, False
             elif t in INPUT_COMPLETED:
+                family = t.partition(".")[0]
                 if request_id:
-                    pending_inputs.discard(request_id)
+                    pending_inputs.discard((family, request_id))
                 if call_id:
-                    pending_inputs.discard(call_id)
+                    pending_inputs.discard((family, call_id))
                 # A late response must not restart a turn that has already ended.
                 if last is None or busy:
                     last = e
@@ -725,8 +726,10 @@ def merge_live_represented_snapshot(
 
     live_msgs: list[dict[str, Any]] = []
     live_tools: list[dict[str, Any]] = []
-    newest_ts: str | None = _epoch_to_iso((live_registration or {}).get("last_activity_at"))
-    settled_ts: str | None = _epoch_to_iso((live_registration or {}).get("last_turn_completed_at"))
+    registration = live_registration or {}
+    registration_ts = _epoch_to_iso(registration.get("last_activity_at"))
+    newest_ts = registration_ts
+    settled_ts = _epoch_to_iso(registration.get("last_turn_completed_at"))
     newest_item_msg_ts: float | None = None
 
     for item in items:
@@ -844,10 +847,17 @@ def merge_live_represented_snapshot(
     attention: dict[str, Any] = raw_att if isinstance(raw_att, dict) else {}
     att_val = attention.get("value")
     at_rest = state.get("at_rest")
-    turn_state = (live_registration or {}).get("turn_state")
+    turn_state = registration.get("turn_state")
     has_live_busy = turn_state in ("running", "busy") or active_tool is not None
-    if att_val not in ("permission_required", "input_required") and turn_state == "input_required":
+    explicit_attention = att_val in ("permission_required", "input_required")
+    exact_mux_active = registration.get("turn_state_source") == "mux" and turn_state in ("busy", "input_required")
+    if not explicit_attention and turn_state == "input_required":
         att_val = "input_required"
+    activity_ts = (
+        registration_ts
+        if exact_mux_active and not explicit_attention and (turn_state == "input_required" or active_tool is None)
+        else newest_ts
+    )
     live_presence: dict[str, Any] | None = None
     live_presence_ts: float | None = None
 
@@ -861,22 +871,22 @@ def merge_live_represented_snapshot(
                 else "an ask_user request is unanswered (live stream)"
             ),
             "last_event": att_val,
-            "last_event_at": newest_ts,
+            "last_event_at": activity_ts,
             "mode": disk_mode,
             "pending_permissions": 1 if att_val == "permission_required" else 0,
         }
-        live_presence_ts = _parse_ts(newest_ts)
+        live_presence_ts = _parse_ts(activity_ts)
     elif has_live_busy:
         live_presence = {
             "state": "busy",
             "confidence": "live",
             "reason": "mid-turn (live stream)",
             "last_event": "live_turn_running",
-            "last_event_at": newest_ts,
+            "last_event_at": activity_ts,
             "mode": disk_mode,
             "pending_permissions": 0,
         }
-        live_presence_ts = _parse_ts(newest_ts)
+        live_presence_ts = _parse_ts(activity_ts)
     elif at_rest is True:
         settle_iso = settled_ts or newest_ts
         live_presence_ts = _parse_ts(settle_iso)
@@ -919,6 +929,10 @@ def merge_live_represented_snapshot(
         if (
             disk_state in (None, "absent", "unknown")
             or live_is_newer
+            or (
+                exact_mux_active and disk_state == "idle" and disk_presence_ts is not None
+                and _parse_ts(registration_ts) == disk_presence_ts
+            )
             or (disk_presence_ts is None and live_presence["state"] in ("busy", "awaiting_input"))
         ):
             base["presence"] = live_presence
