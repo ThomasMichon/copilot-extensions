@@ -810,8 +810,10 @@ result. It neither consumes the request again nor opens the application.
 
 The start authority provides the actual scoped admission decision. An explicit
 maintenance inhibition refuses before writing the request or starting the
-unit. The complete request and dispatch record are published together after
-the last pre-dispatch checks; loss during hidden staging does not withhold
+unit. The complete request, including the original runtime identity, and
+dispatch record are published together after the last pre-dispatch checks.
+Startup and recovery recheck that witness against the loaded entry and runtime;
+matching exit evidence cannot settle a different slot. Loss during hidden staging does not withhold
 ordinary startup. Ordinary recovery does not require a maintenance exemption or a standing
 restart-prevention policy. With its existing cutover authority, the owner can
 settle a positively released preparation, or a refusal before listening that

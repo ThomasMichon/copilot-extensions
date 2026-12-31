@@ -42,9 +42,11 @@ NativeUnit.peer = lambda self: PeerIdentity(
     self.main_pid, diagnostics.process_start_time(self.main_pid), str(os.getuid()),
 )
 def inspect(name, timeout):
+    pair = ("agent_bridge", "start") if name.startswith("agent-bridge") else ("agent_dispatch", "serve")
     return NativeUnit(
         name, "active", "running", os.getpid(), "/" + name, ("2" if retry else "1") * 32,
         root / name, root, restarts=int(retry),
+        entrypoint=(sys.executable, "-I", "-B", "-m", *pair),
     )
 if unit == "agent-bridge.service":
     listen = socket.socket.listen
@@ -157,6 +159,7 @@ import os, sys, time
 from pathlib import Path
 from zdd import diagnostics, native_passive as native, routing
 from zdd.cutover_lock import CutoverLock
+from zdd.native_passive_runtime import RuntimeSupport, _signature
 from zdd.native_passive_unit import NativeUnit
 from zdd.private_protocol import Deadline, PeerIdentity
 
@@ -166,7 +169,9 @@ selected = native.SelectedService(root, root, unit, "1.2.3")
 with CutoverLock(root) as lease:
     old = routing.Endpoint.from_dict(routing.read_table(root)["active"])
     owner = PeerIdentity(os.getpid(), diagnostics.process_start_time(os.getpid()), str(os.getuid()))
-    request = native._Request("3" * 32, owner, old, 9102, time.monotonic() + 10)
+    executable = root / "versions/1.2.3/bin/python"
+    runtime = RuntimeSupport(executable, _signature(executable))
+    request = native._Request("3" * 32, owner, old, 9102, time.monotonic() + 10, runtime)
     initial = NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
     native._arm_request(
         selected, request, initial, lease, lambda: os._exit(79),
@@ -192,13 +197,17 @@ def test_inflight_start_cannot_claim_a_terminalized_stage(
     birth = diagnostics.process_start_time(os.getpid())
     assert birth is not None
     owner = PeerIdentity(os.getpid(), birth, str(linux_uid()))
-    request = native_passive._Request("3" * 32, owner, old, 9102, time.monotonic() + 10)
-    original = NativeUnit(
+    original = _pinned(NativeUnit(
         name, "active", "running", 123, "/" + name, "1" * 32, root / name, root,
+    ))
+    executable = _interpreter(original)
+    request = native_passive._Request(
+        "3" * 32, owner, old, 9102, time.monotonic() + 10, RuntimeSupport(executable, _signature(executable)),
     )
     original_peer = PeerIdentity(123, "123456", str(linux_uid()))
     captured, resume = threading.Event(), threading.Event()
     monkeypatch.setattr(NativeUnit, "peer", lambda _self: owner)
+    monkeypatch.setattr(sys, "executable", str(executable))
     monkeypatch.setenv("INVOCATION_ID", "2" * 32)
 
     def inspect(unit: str, timeout: float) -> NativeUnit:
@@ -305,7 +314,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             nonlocal child
             assert child is None and change == inspect(unit, timeout)
             child = subprocess.Popen(
-                [sys.executable, "-c", _CHILD, str(root), unit],
+                [str(_interpreter(change)), "-c", _CHILD, str(root), unit],
                 env={**os.environ, "INVOCATION_ID": "1" * 32},
             )
             if unit == "agent-bridge.service":
@@ -331,6 +340,15 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                     (root / "current-version").write_text("1.2.2\n", encoding="ascii")
                     entrypoint = inspect(unit, 1).entrypoint
                     assert entrypoint and "/versions/1.2.3/" in entrypoint[0]
+                    older = root / "versions/1.2.2/bin/python"
+                    older.parent.mkdir(parents=True)
+                    older.symlink_to(sys.executable)
+                    refused = subprocess.run(
+                        [str(older), "-c", _CHILD, str(root), unit, "retry"],
+                        env={**os.environ, "INVOCATION_ID": "3" * 32},
+                        capture_output=True, timeout=5, check=False,
+                    )
+                    assert refused.returncode == 78 and not (selected.stage / "retry.json").exists()
                     retry = subprocess.run(
                         [entrypoint[0], "-c", _CHILD, str(root), unit, "retry"],
                         env={**os.environ, "INVOCATION_ID": "2" * 32},
@@ -349,6 +367,19 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                         unit, "inactive", "dead", 0, "", "", root / unit, root,
                         result="success", exec_main_pid=prior_pid, exec_code=1,
                     )
+                    other = root / "versions/1.2.4/bin/python"
+                    other.parent.mkdir(parents=True)
+                    other.symlink_to(sys.executable)
+                    pinned = _pinned(after)
+                    assert pinned.entrypoint is not None
+                    reloaded = replace(pinned, entrypoint=(str(other), *pinned.entrypoint[1:]))
+                    original_request = (selected.stage / "request.json").read_bytes()
+                    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="interpreter changed"):
+                        native_passive.reconcile_retained_preparation(
+                            selected, held["id"], lease=lease, verify_definition=lambda _unit: other,
+                            read_unit=lambda _name, _timeout: reloaded,
+                        )
+                    assert (selected.stage / "request.json").read_bytes() == original_request
                     with CutoverLock(root) as lease:
                         native_passive.reconcile_retained_preparation(
                             selected, held["id"], lease=lease, verify_definition=_interpreter,
@@ -529,7 +560,7 @@ def test_native_manager_retry_diagnoses_a_refused_bind_without_replaying_it(
 
     def start(unit: NativeUnit, timeout: float) -> None:
         attempts.append(subprocess.run(
-            [sys.executable, "-c", _CHILD, str(root), unit.name],
+            [str(_interpreter(unit)), "-c", _CHILD, str(root), unit.name],
             env={**os.environ, "INVOCATION_ID": "1" * 32},
             capture_output=True, timeout=timeout, check=False,
         ))
@@ -546,7 +577,7 @@ def test_native_manager_retry_diagnoses_a_refused_bind_without_replaying_it(
         claim = (selected.stage / "claim.json").read_bytes()
         assert not (selected.stage / "readback.sock").exists()
         retry = subprocess.run(
-            [sys.executable, "-c", _CHILD, str(root), name, "retry"],
+            [str(root / "versions/1.2.3/bin/python"), "-c", _CHILD, str(root), name, "retry"],
             env={**os.environ, "INVOCATION_ID": "2" * 32},
             capture_output=True, timeout=3, check=True,
         )

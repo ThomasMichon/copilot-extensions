@@ -61,6 +61,21 @@ class RuntimeSupport:
         if executable != self.executable or _signature(executable) != self.identity:
             raise NativePreparationError("selected preparation interpreter changed")
 
+    def wire(self) -> dict[str, object]:
+        return {"executable": str(self.executable), "identity": list(self.identity)}
+
+    @classmethod
+    def from_wire(cls, value: object) -> RuntimeSupport:
+        if isinstance(value, dict):
+            executable, identity = value.get("executable"), value.get("identity")
+            if (
+                isinstance(executable, str) and Path(executable).is_absolute()
+                and isinstance(identity, list) and len(identity) == 8
+                and all(type(part) is int for part in identity)
+            ):
+                return cls(Path(executable), tuple(identity))
+        raise NativePreparationError("retained preparation has no exact runtime witness")
+
 
 def _service_entrypoint(unit: str) -> tuple[str, str, str]:
     if unit == "agent-bridge.service" or unit.startswith("agent-bridge-"):

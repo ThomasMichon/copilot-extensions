@@ -93,13 +93,15 @@ class _Request:
     predecessor: routing.Endpoint
     port: int
     expires: float
+    runtime: RuntimeSupport
 
     def wire(self, selected: SelectedService) -> dict[str, object]:
         return {
-            "version": 1, "id": self.id, "unit": selected.unit, "generation": selected.generation,
+            "version": 2, "id": self.id, "unit": selected.unit, "generation": selected.generation,
             "root": str(selected.root), "routing_root": str(selected.routing_root),
             "owner_pid": self.owner.pid, "owner_birth": self.owner.start_time,
             "predecessor": self.predecessor.to_dict(), "port": self.port, "expires": self.expires,
+            "runtime": self.runtime.wire(),
         }
 
     def deadline(self) -> Deadline:
@@ -190,16 +192,15 @@ def _read_request(selected: SelectedService) -> _Request:
         raise NativePreparationError("native preparation request is invalid")
     request = _Request(
         identity, PeerIdentity(data["owner_pid"], data["owner_birth"], str(linux_uid())),
-        predecessor, port, expires,
+        predecessor, port, expires, RuntimeSupport.from_wire(data.get("runtime")),
     )
     if request.wire(selected) != data:
         raise NativePreparationError("native preparation request does not match selected service")
     return request
 
 
-def _verify_incumbent(selected: SelectedService, request: _Request) -> None:
+def _verify_incumbent(selected: SelectedService, old: routing.Endpoint) -> None:
     table = routing.read_table(selected.routing_root, strict=True) or {}
-    old = request.predecessor
     if (
         old.pid is None or old.process_start_time is None or old.generation <= 0
         or old.client_host != _LOOPBACK or table.get("active") != old.to_dict()
@@ -215,7 +216,7 @@ def _verify_incumbent(selected: SelectedService, request: _Request) -> None:
 
 def _verify_predecessor(selected: SelectedService, request: _Request) -> None:
     request.deadline()
-    _verify_incumbent(selected, request)
+    _verify_incumbent(selected, request.predecessor)
     if (
         not _holds_cutover_lock(lock_path(selected.routing_root), request.owner.pid)
         or process_start_time(request.owner.pid) != request.owner.start_time
@@ -277,7 +278,7 @@ def _retry_readback(
         previous = outcome["state"]
     incumbent = "unconfirmed"
     try:
-        _verify_incumbent(selected, request)
+        _verify_incumbent(selected, request.predecessor)
     except (OSError, ValueError, NativePreparationError, routing.ActivePublicationRefused):
         pass
     else:
@@ -400,6 +401,8 @@ def serve_requested_preparation(
         # deadline. It does not get a fresh deadline for the original effects.
         unit = inspect(selected.unit, 2.0)
         selected.verify_unit(unit)
+        require_pinned_start(unit, request.runtime.executable, selected.root)
+        request.runtime.verify_unchanged(Path(sys.executable))
         peer = unit.peer()
         if peer.pid != os.getpid() or unit.invocation != os.environ.get("INVOCATION_ID"):
             raise NativePreparationError(
@@ -451,7 +454,7 @@ def reconcile_retained_preparation(
             request = _read_request(selected)
         if request.id != request_id:
             raise NativePreparationError("retained preparation does not match the recovery request")
-        _verify_incumbent(selected, request)
+        _verify_incumbent(selected, request.predecessor)
         claim = _read_private(selected.stage / "claim.json")
         if not isinstance(claim, dict):
             raise NativePreparationError("prior native preparation claim is unavailable")
@@ -478,7 +481,8 @@ def reconcile_retained_preparation(
         prior = PeerIdentity(claim["pid"], claim["birth"], str(linux_uid()))
         unit = inspect(selected.unit, 2.0)
         selected.verify_unit(unit)
-        require_pinned_start(unit, verify_definition(unit), selected.root)
+        request.runtime.verify_unchanged(verify_definition(unit))
+        require_pinned_start(unit, request.runtime.executable, selected.root)
         if (
             type(last.get("restarts")) is not int or not isinstance(last.get("invocation"), str)
             or re.fullmatch(r"[a-f0-9]{32}", last["invocation"]) is None
@@ -497,7 +501,8 @@ def reconcile_retained_preparation(
         lease.require_owned()
         if inspect(selected.unit, 2.0) != unit:
             raise NativePreparationError("native manager state changed during preparation recovery")
-        _verify_incumbent(selected, request)
+        request.runtime.verify_unchanged(verify_definition(unit))
+        _verify_incumbent(selected, request.predecessor)
         _clear_matched_request(selected, request, claim, outcome_state, stage, deadline, retry)
     except (OSError, ValueError, KeyError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
         raise NativePreparationError("native preparation recovery is unconfirmed; evidence retained") from None
@@ -639,12 +644,9 @@ def prepare_native_unit(
     birth = process_start_time(os.getpid())
     if birth is None:
         raise NativePreparationError("native preparation requester identity is unavailable")
-    request = _Request(
-        uuid.uuid4().hex, PeerIdentity(os.getpid(), birth, str(os.getuid())),
-        predecessor, port, time.monotonic() + timeout,
-    )
-    deadline = request.deadline()
-    _verify_predecessor(selected, request)
+    expires = time.monotonic() + timeout
+    deadline = Deadline(timeout)
+    _verify_incumbent(selected, predecessor)
     _private_directory(selected.root, private=False)
     initial = inspect(selected.unit, deadline.remaining())
     selected.verify_unit(initial)
@@ -656,6 +658,10 @@ def prepare_native_unit(
     executable = verify_definition(initial)
     require_pinned_start(initial, executable, selected.root)
     runtime = probe_runtime(executable, selected.unit, selected.generation, selected.root, deadline.remaining())
+    request = _Request(
+        uuid.uuid4().hex, PeerIdentity(os.getpid(), birth, str(os.getuid())),
+        predecessor, port, expires, runtime,
+    )
     try:
         lease.require_owned()
         _verify_predecessor(selected, request)
