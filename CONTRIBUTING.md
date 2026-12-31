@@ -538,15 +538,28 @@ remains.
 
 ### Self-review against REVIEW.md before opening a PR
 
-[`REVIEW.md`](REVIEW.md) is not reviewer-only reading. It is the same rubric
-Copilot's automated review applies to your diff, so read it and self-check
-your own change against its directives **before** opening the PR, not after
-the first review round names what it would have caught. This is the single
-highest-leverage step for reducing review rounds: a coding agent that opens a
-PR "blind" to the rubric the reviewer will apply is guaranteed at least one
-avoidable round on anything the rubric already names (changefile
-completeness, Documentation impact, cross-platform parity, test coverage for
-changed runtime logic, and so on).
+**Bring one complete outcome to review.** Before implementing a non-trivial
+change, identify the consumer, expected behavior, design choice, invariant
+and acceptance test. Keep the implementation, caller wiring, focused tests
+and affected docs together. Split at independently useful, testable and
+revertible boundaries, not at every helper or local fix. Keep unfinished
+wiring local or in draft. Preserve required plan reviews and staged
+compatibility migrations.
+
+Read [the review rubric](REVIEW.md) and self-review the proposed diff before
+opening the PR. Trace the real entry point through success and a plausible
+failure. For example, a CLI parser test does not prove the command reaches
+its handler. For a fix, run the same reproducer before and after and check
+that the regression test actually exercises the affected path. Use
+in-process fakes for logic and the appropriate existing validation lane for
+real boundaries. In the PR description explain the result, design tradeoff,
+what was simulated and what remains unverified. Keep details public-safe;
+no new form or raw logs are needed. Scale the evidence to the change.
+
+On follow-up, check all open threads, not just the overview. Reply with the
+revision and evidence or explain a disagreement. Batch related repairs and
+recheck their callers before pushing. If a class of defect keeps returning,
+revisit the design rather than patching one more instance.
 
 Two failure modes to avoid once review findings start arriving, both of
 which turn a bounded review loop into an unbounded one:
