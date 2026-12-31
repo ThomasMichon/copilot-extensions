@@ -33,7 +33,7 @@ from .confirmed_forwards import (
 )
 from .connection_info import ConnectionInfo as ConnectionInfo
 from .connection_info import DirectConnectionRetirement, carrier_transport_identity as _carrier_transport_identity
-from .connection_info import hangup_stdio, write_guarded_input
+from .connection_info import GuardedInputDeadline, capture_before_deadline, hangup_stdio, write_guarded_input
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .manager_redaction import (
     HostPolicy,
@@ -522,7 +522,6 @@ class ConnectionManager:
 
         info = self._connections[host]
         args = self._mux_ssh_args(info)
-        # The command's selected lifetime includes a fresh direct-mode SSH dial.
         if timeout is not None and "ConnectTimeout=15" in args:
             args[args.index("ConnectTimeout=15")] = (
                 f"ConnectTimeout={max(1, math.ceil(timeout))}"
@@ -531,8 +530,8 @@ class ConnectionManager:
         args.append(command)
 
         log.debug("exec_command on %s: %s", shown(redact, host), shown(redact, command))
-
         started = time.monotonic()
+        deadline = None if timeout is None or before_input is None else started + timeout
         try:
             proc = await info.spawn_owned(create_ssh_subprocess(
                 *args,
@@ -552,7 +551,8 @@ class ConnectionManager:
             try:
                 if before_input is not None:
                     await write_guarded_input(
-                        proc, input_bytes, await self._get_lock(host), lambda: self._connections.get(host) is info, before_input,
+                        proc, input_bytes, await self._get_lock(host), lambda: self._connections.get(host) is info,
+                        before_input, deadline, functools.partial(_terminate_process_tree, proc, redact=redact),
                     )
                     input_bytes = None
                 elif self._connections.get(host) is not info:
@@ -564,7 +564,9 @@ class ConnectionManager:
                     capture = communicate_progress(
                         proc, input_bytes=input_bytes, on_output=on_output,
                     )
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(capture, timeout=timeout)
+                stdout_bytes, stderr_bytes = await capture_before_deadline(capture, deadline, timeout)
+            except GuardedInputDeadline:
+                raise
             except (TimeoutError, asyncio.TimeoutError):
                 await _terminate_process_tree(proc, redact=redact)
                 stdout_bytes, stderr_bytes = await proc.communicate()
@@ -586,8 +588,6 @@ class ConnectionManager:
                 timed_out=timed_out,
             )
         except BaseException as exc:
-            # Direct mode: a spawn that raises, or a cancelled exec, is still a
-            # logged dial -- unless redacted (the entry names the host and error).
             if not info.multiplexed and not redact:
                 from .dial_log import account_of, record
 

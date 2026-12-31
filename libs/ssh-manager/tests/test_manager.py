@@ -559,6 +559,55 @@ class TestConnectionManagerDirect:
         await manager.disconnect("test-host")
 
     @pytest.mark.asyncio
+    async def test_guarded_exec_timeout_ends_child_wait_without_sending_input(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+        from ssh_manager.connection_info import GuardedInputUnavailable
+
+        manager = ConnectionManager(platform=win_platform)
+        owner = await manager.ensure_connected("test-host", source)
+        blocked, release, termination = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        written: list[bytes] = []
+        pipe = SimpleNamespace(write=written.append, close=lambda: None, is_closing=lambda: False)
+        process = SimpleNamespace(
+            stdin=pipe, returncode=None, communicate=AsyncMock(return_value=(b"fixture", b"")),
+        )
+
+        async def admit() -> None:
+            blocked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+                raise
+
+        async def terminate(_child: asyncio.subprocess.Process, **_kwargs: object) -> None:
+            termination.set()
+
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        running = asyncio.create_task(
+            manager.exec_command("test-host", "fixture", timeout=.1, input_bytes=b"data", before_input=admit)
+        )
+        try:
+            await asyncio.wait_for(blocked.wait(), 2)
+            await asyncio.wait_for(termination.wait(), 2)
+            assert process in owner.child_processes and not running.done()
+            release.set()
+            with pytest.raises(GuardedInputUnavailable):
+                await running
+            assert not written and process in owner.child_processes
+            process.communicate.assert_not_awaited()
+        finally:
+            release.set()
+            if not running.done():
+                running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            process.returncode = 0
+            await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
     async def test_guarded_exec_serializes_admission_and_input_with_retirement(
         self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
