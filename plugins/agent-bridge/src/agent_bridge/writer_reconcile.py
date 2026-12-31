@@ -270,15 +270,33 @@ def _verify_unlisted_predecessor_exited(
     """Require any retained predecessor in ``cutover.json`` either to match active or to have exited."""
     for key in ("old", "observed_predecessor"):
         raw = record.get(key)
-        if not isinstance(raw, dict):
+        if raw is None:
             continue
+        if not isinstance(raw, dict):
+            raise WriterReconcileError(
+                f"retained predecessor ({key}) is malformed ({type(raw).__name__}); "
+                "single-writer custody unverified"
+            )
         if _endpoint_matches_old(active_ep, raw):
             continue
         old_pid = raw.get("pid")
         old_start = raw.get("process_start_time")
-        if old_pid is not None and (type(old_pid) is not int or old_pid <= 0):
+        old_port = raw.get("port")
+        has_valid_pid = type(old_pid) is int and old_pid > 0
+        has_valid_port = type(old_port) is int and 0 < old_port < 65536
+        if old_pid is not None and not has_valid_pid:
             raise WriterReconcileError(
                 f"retained predecessor ({key}) has malformed pid ({old_pid!r}); "
+                "single-writer custody unverified"
+            )
+        if old_port is not None and not has_valid_port:
+            raise WriterReconcileError(
+                f"retained predecessor ({key}) has malformed port ({old_port!r}); "
+                "single-writer custody unverified"
+            )
+        if not has_valid_pid and not has_valid_port:
+            raise WriterReconcileError(
+                f"retained predecessor ({key}) lacks verifiable pid and port; "
                 "single-writer custody unverified"
             )
         if type(old_pid) is int and old_pid > 0:
@@ -295,9 +313,19 @@ def _verify_unlisted_predecessor_exited(
                 f"retained predecessor ({key} pid={old_pid}) lacks birth proof and PID absence "
                 "is unconfirmed; single-writer custody unverified"
             )
-        old_port = raw.get("port")
-        if type(old_port) is int and 0 < old_port < 65536 and old_port != active_ep.port:
-            bind = str(raw.get("bind") or "127.0.0.1")
+        if type(old_port) is int and 0 < old_port < 65536:
+            if old_port == active_ep.port:
+                raise WriterReconcileError(
+                    f"retained predecessor ({key} port={old_port}) shares active port without "
+                    "matching active identity; single-writer custody unverified"
+                )
+            raw_bind = raw.get("bind")
+            if raw_bind is not None and not isinstance(raw_bind, str):
+                raise WriterReconcileError(
+                    f"retained predecessor ({key}) has malformed bind ({raw_bind!r}); "
+                    "single-writer custody unverified"
+                )
+            bind = raw_bind or "127.0.0.1"
             old_host = "::1" if bind == "::" else "127.0.0.1" if bind in ("0.0.0.0", "") else bind
             if _port_is_listening(old_host, old_port):
                 raise WriterReconcileError(
@@ -816,12 +844,20 @@ def reconcile_writer(
             except ServingReconcileError as exc:
                 raise WriterReconcileError(str(exc)) from exc
             rev_before = int(launch_state_before["revision"])
-            legacy_launch = not bool(launch_state_before["pending_enforced"])
             fresh_receipts = _parse_launch_receipts(root)
             cleaned_receipts = _reconcile_launch_receipts(fresh_receipts, active_ep)
             new_port = record.get("new_port")
-            if type(new_port) is int and new_port != active_ep.port:
-                _assert_no_pending_passive_process(new_port, active_pid=active_ep.pid)
+
+            def _verify_new_port_clear_outside_lock() -> None:
+                if type(new_port) is int and new_port != active_ep.port:
+                    _assert_no_pending_passive_process(new_port, active_pid=active_ep.pid)
+                    if _port_is_listening(active_ep.client_host, new_port):
+                        raise WriterReconcileError(
+                            f"port {new_port} is still occupied by an unverified listener before "
+                            "breadcrumb clearance; breadcrumb retained"
+                        )
+
+            _verify_new_port_clear_outside_lock()
 
             def _verify_locked_invariants() -> None:
                 if routing.read_table(root, strict=True) != table:
@@ -838,52 +874,43 @@ def reconcile_writer(
                     )
 
             # Hold the short, deadline-bounded routing lock ONLY across O(1) operations
-            # (never perform directory walks under routing_lock).
+            # (never perform directory walks or network/process probes under routing_lock).
+            # Always perform post-fence outside-lock verification before clearing cutover.json
+            # so retries after a failed legacy reconciliation still catch late legacy receipts
+            # and unverified TCP listeners on new_port.
             try:
                 with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
                     _verify_locked_invariants()
-                    # Persist the delayed-launch fence BEFORE removing cutover.json so a
-                    # failed fence write or crash never leaves queued workers admissible
-                    # without a retained breadcrumb to drive retry.
                     try:
                         mark_launches_reconciled_unlocked(root, rev_before)
                     except (ServingReconcileError, OSError) as exc:
                         raise WriterReconcileError(
                             f"failed to persist delayed-launch fence; breadcrumb retained: {exc}"
                         ) from exc
-                    if not legacy_launch:
-                        if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
-                            raise WriterReconcileError(
-                                "failed to clear retained cutover breadcrumb; file remains on disk"
-                            )
-                        cleared = True
-                if legacy_launch:
-                    # Legacy (pre-change) workers cannot honor serving-launches.revision.json
-                    # or routing_lock; re-verify receipts and process inventory OUTSIDE the
-                    # lock after fence publication, then clear cutover.json in an O(1) lock.
-                    late_receipts = _find_launch_receipt_names(root)
-                    if late_receipts:
+
+                late_receipts = _find_launch_receipt_names(root)
+                if late_receipts:
+                    raise WriterReconcileError(
+                        f"late serving-launch receipt ({late_receipts[0]}) appeared before "
+                        "breadcrumb clearance; breadcrumb retained"
+                    )
+                _verify_new_port_clear_outside_lock()
+
+                with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
+                    _verify_locked_invariants()
+                    try:
+                        state_now = read_launch_state(root)
+                    except ServingReconcileError as exc:
+                        raise WriterReconcileError(str(exc)) from exc
+                    if int(state_now["revision"]) != rev_before + 1:
                         raise WriterReconcileError(
-                            f"late serving-launch receipt ({late_receipts[0]}) appeared before "
-                            "breadcrumb clearance; breadcrumb retained"
+                            "serving-launch state changed during reconciliation; breadcrumb retained"
                         )
-                    if type(new_port) is int and new_port != active_ep.port:
-                        _assert_no_pending_passive_process(new_port, active_pid=active_ep.pid)
-                    with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
-                        _verify_locked_invariants()
-                        try:
-                            state_now = read_launch_state(root)
-                        except ServingReconcileError as exc:
-                            raise WriterReconcileError(str(exc)) from exc
-                        if int(state_now["revision"]) != rev_before + 1:
-                            raise WriterReconcileError(
-                                "serving-launch state changed during reconciliation; breadcrumb retained"
-                            )
-                        if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
-                            raise WriterReconcileError(
-                                "failed to clear retained cutover breadcrumb; file remains on disk"
-                            )
-                        cleared = True
+                    if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
+                        raise WriterReconcileError(
+                            "failed to clear retained cutover breadcrumb; file remains on disk"
+                        )
+                    cleared = True
             except routing.RoutingLockTimeout as exc:
                 raise WriterReconcileError(
                     "routing lock unavailable during final breadcrumb clearance; breadcrumb retained"

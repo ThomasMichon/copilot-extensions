@@ -1062,7 +1062,8 @@ of returning 503 forever.
 > (`scripts/install.sh update`, run by the host's plugin-update integration or the
 > plugin's sessionStart hook). `agent-bridge deploy` is an **internal** cutover
 > seam the installer drives; running it by hand is **not** a recommended operator
-> mechanism. It stays exposed only for installer internals and `--recover`.
+> mechanism. It stays exposed only for installer internals, `--recover`, and
+> `--reconcile-writer` (`--dry-run` / `-n` supported for read-only preview).
 >
 > Note the normal flow must reliably (a) restart the running daemon into the new
 > version -- `copilot plugin update` refreshes the payload but does not itself

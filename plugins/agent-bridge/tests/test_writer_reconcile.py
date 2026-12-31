@@ -20,8 +20,9 @@ _REAL_PENDING_PASSIVE_SCANNER = writer_reconcile._pending_passive_process_exists
 
 @pytest.fixture(autouse=True)
 def _isolate_host_pending_passive_scan(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep unit tests independent of any real host agent-bridge passive daemons."""
+    """Keep unit tests independent of any real host agent-bridge passive daemons or ports."""
     monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
 
 
 def _active_row(
@@ -1324,5 +1325,100 @@ def test_pending_passive_process_exists_distinguishes_unknown_from_absent(
     ]
     monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(matching_plus_unknown))
     assert real_scanner(63248, active_pid=1001) is True
+
+
+def test_reconcile_writer_retry_after_fence_failure_rechecks_late_receipt_port_and_malformed_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers three fail-closed edge cases:
+    1. Retry after a failed legacy reconciliation (when pending_enforced is already True)
+       still runs post-fence outside-lock receipt checks and catches late legacy receipts.
+    2. A foreign/unresponsive TCP listener occupying new_port after passive retirement
+       blocks breadcrumb clearance.
+    3. Malformed non-null predecessor rows (old=[], old={}, missing pid+port, or port-only
+       colliding with active_ep.port) are rejected without clearing cutover.json.
+    """
+    from agent_bridge.serving_candidate import (
+        mark_launches_reconciled_unlocked as real_mark,
+        read_launch_state,
+    )
+
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active) if port == 53971 else None
+    )
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 900.0)
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+
+    # 1. Malformed non-null predecessor rows are rejected before any mutation.
+    bad_olds: tuple[Any, ...] = ([], {}, {"bind": "127.0.0.1"}, {"port": "53970"}, {"port": 53971})
+    for bad_old in bad_olds:
+        rec = _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None, state="started")
+        rec["old"] = bad_old
+        (tmp_path / "cutover.json").write_text(json.dumps(rec), encoding="utf-8")
+        with pytest.raises(writer_reconcile.WriterReconcileError, match="retained predecessor"):
+            writer_reconcile.reconcile_writer(tmp_path)
+        assert (tmp_path / "cutover.json").exists()
+
+    # 2. Failed legacy reconciliation publishes fence (pending_enforced=True); retry STILL
+    #    catches a late legacy receipt published after inventory!
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None, state="started")
+    first_late = tmp_path / "serving-launch-11111111111111111111111111111111.json"
+    second_late = tmp_path / "serving-launch-22222222222222222222222222222222.json"
+    attempt = [0]
+
+    def _mark_with_late_receipt(root: Path, expected_rev: int) -> None:
+        attempt[0] += 1
+        target = first_late if attempt[0] == 1 else second_late
+        target.write_text(
+            json.dumps({
+                "launch_id": target.stem.removeprefix("serving-launch-"),
+                "pid": 8880 + attempt[0],
+                "process_start_time": f"13443199999999999{attempt[0]}",
+            }),
+            encoding="utf-8",
+        )
+        real_mark(root, expected_rev)
+
+    monkeypatch.setattr(writer_reconcile, "mark_launches_reconciled_unlocked", _mark_with_late_receipt)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="late serving-launch receipt"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+    assert read_launch_state(tmp_path)["pending_enforced"] is True
+
+    # Mark first_late exited so the retry reaches fence publication and sees second_late.
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_a, **_k: True)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="late serving-launch receipt"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+    assert second_late.exists()
+
+    # 3. Foreign TCP listener occupying new_port after initial probe blocks clearance!
+    second_late.unlink()
+    monkeypatch.setattr(writer_reconcile, "mark_launches_reconciled_unlocked", real_mark)
+    port_checks = [0]
+
+    def _port_occupied_later(_host: str, port: int, **_k: Any) -> bool:
+        if port != 63248:
+            return False
+        port_checks[0] += 1
+        return port_checks[0] >= 2
+
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", _port_occupied_later)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="still occupied by an unverified listener"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
 
 

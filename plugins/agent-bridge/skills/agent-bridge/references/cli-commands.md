@@ -880,6 +880,7 @@ agent-bridge undrain # release the gate (rollback) -- marketplace-isolation: all
 # versions in lockstep (the marketplace keys off `plugin.json`). `deploy` remains
 # exposed only for installer internals and recovery:
 agent-bridge deploy --recover # heal a prior aborted cutover, then exit -- marketplace-isolation: allow deployment-management
+agent-bridge deploy --reconcile-writer [--dry-run|-n] [--json] # owner-led reconciliation of retained stateful cutover.json (verify single writer, retire never-promoted passive, clean exited launch receipts, clear breadcrumb) -- marketplace-isolation: allow deployment-management
 ```
 
 The installer `update` path performs graceful cutover automatically when a live
