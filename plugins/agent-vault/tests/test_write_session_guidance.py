@@ -143,3 +143,24 @@ def test_hook_and_rule_contracts() -> None:
     assert "](" not in pointer
     assert "agent-vault" in pointer
     assert "session-guidance.instructions.md" not in pointer
+
+
+def test_vault_engagement_protocol_documented() -> None:
+    skill = (PLUGIN / "skills" / "agent-vault" / "SKILL.md").read_text(encoding="utf-8")
+    assert skill.isascii()
+    assert len(skill.splitlines()) < 500
+    flat = " ".join(skill.split())
+    for clause in (
+        "## When Vault reports locked (Vault-Engagement Protocol)",
+        "no automatic dialog, toast, or mobile notification",
+        "agent-vault which --json",
+        "agent-vault cache-status --json",
+        "agent-vault cache-verify",
+        "in-memory unlocked RAM cache only",
+        "when `owner` is `selected-service`, use the configured service/consumer route",
+        "declaring the entry in `cache_entries` or `cache_manifests`",
+        "Prepare ONE consolidated Vault Docket",
+        "Send ONE operator-reachable notification packet",
+    ):
+        assert clause in flat, clause
+
