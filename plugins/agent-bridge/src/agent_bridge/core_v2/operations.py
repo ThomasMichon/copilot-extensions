@@ -149,7 +149,7 @@ class OperationStore:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._finished_reattach: dict[str, str] = {}
+        self._finished_reattach: dict[str, set[str]] = {}
         self._conn = sqlite3.connect(
             str(self._db_path),
             timeout=busy_timeout_ms / 1000.0,
@@ -403,10 +403,8 @@ class OperationStore:
 
     def finish_reattach_admission(self, *, scope: str, owner: str) -> bool:
         with self._lock:
-            previous = self.read_reattach_admission(scope)
-            if previous is None or previous[0] != owner:
-                return False
-            self._finished_reattach[scope] = owner
+            # Keep local completion even if the first SQLite statement fails.
+            self._finished_reattach.setdefault(scope, set()).add(owner)
             return self._clear_reattach_admission(scope=scope, owner=owner)
 
     def _settle_old_reattach(self, scope: str) -> bool:
@@ -418,7 +416,12 @@ class OperationStore:
                 self._finished_reattach.pop(scope, None)
                 return True
             owner, birth = previous
-            if self._finished_reattach.get(scope) != owner and not reattach_owner_absent(birth):
+            finished = self._finished_reattach.get(scope)
+            if finished is not None:
+                finished.intersection_update((owner,))
+                if not finished:
+                    self._finished_reattach.pop(scope)
+            if not finished and not reattach_owner_absent(birth):
                 return False
             return self._clear_reattach_admission(scope=scope, owner=owner)
 
@@ -426,8 +429,11 @@ class OperationStore:
         cleared = self._write_end_result(
             "DELETE FROM v2_reattach_admission WHERE scope=? AND owner=?", (scope, owner),
         )
-        if cleared and self._finished_reattach.get(scope) == owner:
-            self._finished_reattach.pop(scope)
+        finished = self._finished_reattach.get(scope)
+        if finished is not None:
+            finished.discard(owner)
+            if not finished:
+                self._finished_reattach.pop(scope)
         return cleared
 
     def retain_end_forward(

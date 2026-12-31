@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -189,7 +190,7 @@ def test_stale_exact_terminal_writer_cannot_erase_a_new_owner(tmp_path: Path) ->
         assert new.complete_end_stop(scope=scope, dedup_key=key, result={"stopped": True}, owner="new")
 
 
-@pytest.mark.parametrize("release", ["locally-settled", "dead-owner"])
+@pytest.mark.parametrize("release", ["first-statement-fails", "write-fails", "dead-owner"])
 def test_reattach_admission_never_strands_a_later_exact_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release: str,
 ) -> None:
@@ -202,14 +203,24 @@ def test_reattach_admission_never_strands_a_later_exact_stop(
         old.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": "original"})
         assert old.reserve_reattach_admission(scope=scope, alternate=alternate, owner="probe", birth=birth)
         assert not new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
-        if release == "locally-settled":
+        if release == "first-statement-fails":
+            old._conn.set_authorizer(lambda *_: sqlite3.SQLITE_DENY)
+            try:
+                with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                    old.finish_reattach_admission(scope=scope, owner="probe")
+            finally:
+                old._conn.set_authorizer(None)
+        elif release == "write-fails":
             def refuse_clear(*_args: Any, **_kwargs: Any) -> bool:
-                raise OSError("fixture: release temporarily unavailable")
+                raise sqlite3.OperationalError("fixture: release temporarily unavailable")
 
             with monkeypatch.context() as patch:
                 patch.setattr(old, "_write_end_result", refuse_clear)
-                with pytest.raises(OSError, match="release temporarily unavailable"):
+                with pytest.raises(sqlite3.OperationalError, match="release temporarily unavailable"):
                     old.finish_reattach_admission(scope=scope, owner="probe")
+        if release != "dead-owner":
+            assert not old.finish_reattach_admission(scope=scope, owner="not-the-probe")
+            assert old.read_reattach_admission(scope) == ("probe", birth)
             assert not new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
             assert old.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
         else:
