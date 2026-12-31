@@ -1,0 +1,260 @@
+"""Fixture-only qualification of a minimal independently authenticated receipt.
+
+The two peers use a temporary private Unix channel with exact native peer
+custody. The wire carries only a one-use correlation and its verdict. Native
+placement and the near callback observation are separate, synthetic inputs to
+the fixture, not new runtime discovery or serving paths.
+"""
+
+from __future__ import annotations
+
+import multiprocessing
+import os
+import secrets
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from pathlib import Path
+from typing import Protocol
+
+import pytest
+
+from agent_remote_driver.session_host.far_frontend import FrontendReceipt
+from zdd.diagnostics import process_start_time
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
+from zdd.private_unix import UnixListener, connect
+
+pytestmark = [
+    pytest.mark.portfolio_tier("T2"),
+    pytest.mark.effect("filesystem"),
+    pytest.mark.effect("process"),
+    pytest.mark.effect("network"),
+    pytest.mark.skipif(sys.platform != "linux", reason="the proof fixture uses native Unix peer custody"),
+]
+
+_CORRELATION_SIZE = 16
+_REQUEST_SIZE = bytes([_CORRELATION_SIZE])
+
+
+class _Verdict(Enum):
+    MATCH = b"\x01"
+    REFUSED = b"\x02"
+    UNKNOWN = b"\x03"
+
+
+class _HarnessSignal(Protocol):
+    def send(self, value: object) -> None: ...
+    def recv(self) -> object: ...
+    def poll(self, timeout: float) -> bool: ...
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class _Grant:
+    near: PeerIdentity
+    expected: FrontendReceipt = field(repr=False)
+    correlation: bytes = field(repr=False)
+    valid_until: float
+
+
+@dataclass(frozen=True)
+class _NearObservation:
+    connection: object = field(repr=False)
+    waiter: object = field(repr=False)
+    cursor: int
+
+
+def _peer(pid: int) -> PeerIdentity:
+    start = process_start_time(pid)
+    geteuid = getattr(os, "geteuid", None)
+    assert start is not None and geteuid is not None
+    return PeerIdentity(pid, start, str(geteuid()))
+
+
+def _different_birth(peer: PeerIdentity) -> PeerIdentity:
+    return replace(peer, start_time="1" if peer.start_time != "1" else "2")
+
+
+def _different_correlation(correlation: bytes) -> bytes:
+    return bytes([correlation[0] ^ 1]) + correlation[1:]
+
+
+def _registrar(
+    path: Path, grant: _Grant, observed: FrontendReceipt | None, exchanges: int, report: _HarnessSignal,
+    wrong_echo: bool,
+) -> None:
+    looked_up = 0
+    used = False
+    with closing(report), closing(UnixListener(path)) as listener:
+        report.send("ready")
+        for _ in range(exchanges):
+            budget = Deadline(5)
+            try:
+                with closing(listener.accept(budget, expected=grant.near)) as channel:
+                    if channel.read_exact(len(_REQUEST_SIZE), budget) != _REQUEST_SIZE:
+                        raise PrivateIPCError(Refusal.PROTOCOL)
+                    correlation = channel.read_exact(_CORRELATION_SIZE, budget)
+                    channel.check_peer(budget)
+                    if correlation != grant.correlation or used:
+                        verdict = _Verdict.REFUSED
+                    elif time.monotonic() >= grant.valid_until:
+                        verdict = _Verdict.UNKNOWN
+                    else:
+                        used = True
+                        looked_up += 1
+                        if observed is None or time.monotonic() >= grant.valid_until:
+                            verdict = _Verdict.UNKNOWN
+                        else:
+                            verdict = _Verdict.MATCH if observed == grant.expected else _Verdict.REFUSED
+                    channel.check_peer(budget)
+                    if wrong_echo:
+                        correlation = _different_correlation(correlation)
+                    channel.write_all(correlation + verdict.value, budget)
+            except PrivateIPCError:
+                continue
+        report.send(looked_up)
+        report.recv()
+
+
+@dataclass(frozen=True)
+class _Endpoint:
+    path: Path
+    peer: PeerIdentity
+    report: _HarnessSignal = field(repr=False)
+
+
+@contextmanager
+def _fixture(
+    grant: _Grant, observed: FrontendReceipt | None, exchanges: int = 1, *, wrong_echo: bool = False,
+) -> Iterator[_Endpoint]:
+    context = multiprocessing.get_context("spawn")
+    with tempfile.TemporaryDirectory(prefix="receipt-proof-") as directory:
+        path = Path(directory) / "proof.sock"
+        parent, child = context.Pipe()
+        process = context.Process(target=_registrar, args=(path, grant, observed, exchanges, child, wrong_echo))
+        process.start()
+        child.close()
+        try:
+            assert parent.poll(5) and parent.recv() == "ready"
+            assert process.pid is not None
+            yield _Endpoint(path, _peer(process.pid), parent)
+            parent.send("close")
+            process.join(5)
+            assert process.exitcode == 0
+        finally:
+            parent.close()
+            if process.is_alive():
+                process.terminate()
+                process.join(2)
+            if process.is_alive():
+                process.kill()
+                process.join(2)
+            process.close()
+
+
+def _qualify(
+    path: Path, issuer: PeerIdentity, correlation: bytes, observe_near: Callable[[], _NearObservation],
+) -> _Verdict:
+    before = observe_near()
+    budget = Deadline(2)
+    try:
+        with closing(connect(path, issuer, budget)) as channel:
+            channel.write_all(_REQUEST_SIZE + correlation, budget)
+            reply = channel.read_exact(_CORRELATION_SIZE + 1, budget)
+            channel.check_peer(budget)
+            if reply[:-1] != correlation:
+                return _Verdict.REFUSED
+            verdict = _Verdict(reply[-1:])
+            after = observe_near()
+            if before.connection is not after.connection or before.waiter is not after.waiter or before.cursor != after.cursor:
+                return _Verdict.REFUSED
+            budget.remaining()
+            return verdict
+    except PrivateIPCError as exc:
+        return _Verdict.REFUSED if exc.reason in (Refusal.IDENTITY, Refusal.PRINCIPAL) else _Verdict.UNKNOWN
+    except ValueError:
+        return _Verdict.REFUSED
+
+
+def _sample_grant() -> _Grant:
+    near = _peer(os.getpid())
+    synthetic_frontend = PeerIdentity(32101, "2048", near.principal)
+    placement = FrontendReceipt("synthetic-session", "synthetic-launch", "synthetic-boot", 32100, 1024, synthetic_frontend)
+    return _Grant(near, placement, secrets.token_bytes(_CORRELATION_SIZE), time.monotonic() + 30)
+
+
+def test_native_receipt_matches_once_and_never_acts() -> None:
+    grant = _sample_grant()
+    incumbent = _NearObservation(object(), object(), 17)
+    with _fixture(grant, grant.expected, exchanges=2) as endpoint:
+        assert _qualify(endpoint.path, endpoint.peer, grant.correlation, lambda: incumbent) is _Verdict.MATCH
+        assert _qualify(endpoint.path, endpoint.peer, grant.correlation, lambda: incumbent) is _Verdict.REFUSED
+        assert endpoint.report.poll(2) and endpoint.report.recv() == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "verdict", "lookups"),
+    [
+        ("wrong-correlation", _Verdict.REFUSED, 0),
+        ("wrong-reply-correlation", _Verdict.REFUSED, 1),
+        ("unbound-native-frontend", _Verdict.REFUSED, 1),
+        ("wrong-launch", _Verdict.REFUSED, 1),
+        ("expired", _Verdict.UNKNOWN, 0),
+        ("absent", _Verdict.UNKNOWN, 1),
+        ("wrong-issuer", _Verdict.REFUSED, 0),
+        ("wrong-consumer", _Verdict.UNKNOWN, 0),
+        ("near-waiter-changed", _Verdict.REFUSED, 1),
+        ("near-cursor-changed", _Verdict.REFUSED, 1),
+    ],
+)
+def test_receipt_requires_fresh_authority_binding_and_the_same_near_observation(
+    case: str, verdict: _Verdict, lookups: int,
+) -> None:
+    grant = _sample_grant()
+    observed: FrontendReceipt | None = grant.expected
+    correlation = grant.correlation
+    incumbent = _NearObservation(object(), object(), 17)
+    after = incumbent
+    if case == "wrong-correlation":
+        correlation = _different_correlation(correlation)
+    elif case == "unbound-native-frontend":
+        observed = replace(grant.expected, frontend=_different_birth(grant.expected.frontend))
+    elif case == "wrong-launch":
+        observed = replace(grant.expected, launch_id="different-synthetic-launch")
+    elif case == "expired":
+        grant = replace(grant, valid_until=time.monotonic() - 1)
+    elif case == "absent":
+        observed = None
+    elif case == "wrong-consumer":
+        grant = replace(grant, near=_different_birth(grant.near))
+    elif case == "near-waiter-changed":
+        after = replace(incumbent, waiter=object())
+    elif case == "near-cursor-changed":
+        after = replace(incumbent, cursor=18)
+    witnesses = iter((incumbent, after))
+    with _fixture(grant, observed, wrong_echo=case == "wrong-reply-correlation") as endpoint:
+        issuer = _different_birth(endpoint.peer) if case == "wrong-issuer" else endpoint.peer
+        assert _qualify(endpoint.path, issuer, correlation, lambda: next(witnesses)) is verdict
+        assert endpoint.report.poll(2) and endpoint.report.recv() == lookups
+
+
+def test_extra_bytes_are_not_a_proof_request() -> None:
+    grant = _sample_grant()
+    with _fixture(grant, grant.expected) as endpoint:
+        budget = Deadline(2)
+        with closing(connect(endpoint.path, endpoint.peer, budget)) as channel:
+            channel.write_all(bytes([_CORRELATION_SIZE + 1]) + grant.correlation + b"x", budget)
+            with pytest.raises(PrivateIPCError) as refused:
+                channel.read_exact(1, budget)
+            assert refused.value.reason in (Refusal.CLOSED, Refusal.IO)
+        assert endpoint.report.poll(2) and endpoint.report.recv() == 0
+
+
+def test_unavailable_registrar_does_not_prove_native_absence(tmp_path: Path) -> None:
+    grant = _sample_grant()
+    incumbent = _NearObservation(object(), object(), 17)
+    assert _qualify(tmp_path / "absent.sock", grant.near, grant.correlation, lambda: incumbent) is _Verdict.UNKNOWN
