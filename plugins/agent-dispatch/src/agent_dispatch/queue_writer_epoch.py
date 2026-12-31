@@ -133,29 +133,56 @@ def advance_writer_epoch(database: Path, *, previous: int | None, successor: int
 
 
 @dataclass(frozen=True)
+class QueueWriterLease:
+    database: Path
+    lock_fd: int
+    database_fd: int
+
+    def verify_database(self) -> None:
+        try:
+            same = os.path.samestat(self.database.lstat(), os.fstat(self.database_fd))
+        except OSError:
+            same = False
+        if not same:
+            raise WriterEpochRefused("queue writer database changed")
+
+    def close(self) -> None:
+        try:
+            os.close(self.database_fd)
+        finally:
+            os.close(self.lock_fd)
+
+
+@dataclass(frozen=True)
 class QueueWriterEpoch:
     database: Path
     generation: int
     _pid: int = field(default_factory=os.getpid, init=False, repr=False)
 
-    def acquire(self) -> int:
+    def acquire(self) -> QueueWriterLease:
         if sys.platform != "linux" or os.getpid() != self._pid or type(self.generation) is not int:
             raise WriterEpochRefused("queue writer epoch is not bound to this process")
         lock = _lock_file(self.database)
         fd = _open_lock(lock, shared=True)
+        database_fd = -1
         try:
+            database_fd = os.open(self.database, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            info = os.fstat(database_fd)
             if os.pread(fd, 2, 0) != b"A" or _read(lock.with_suffix("")) != (
-                self.generation, _database_identity(self.database),
-            ):
+                self.generation, (info.st_dev, info.st_ino),
+            ) or not stat.S_ISREG(info.st_mode):
                 raise WriterEpochRefused("stale queue writer epoch")
             # A failed publisher can leave a visible marker or replacement.
             # Confirm both durable boundaries before letting SQLite start.
             os.fsync(fd)
             _sync_parent(lock)
-            return fd
-        except OSError:
+            lease = QueueWriterLease(self.database, fd, database_fd)
+            lease.verify_database()
+            return lease
+        except BaseException as exc:
+            if database_fd >= 0:
+                os.close(database_fd)
             os.close(fd)
-            raise WriterEpochRefused("queue writer epoch is unavailable") from None
-        except BaseException:
-            os.close(fd)
+            if isinstance(exc, OSError):
+                raise WriterEpochRefused("queue writer epoch is unavailable") from None
             raise
