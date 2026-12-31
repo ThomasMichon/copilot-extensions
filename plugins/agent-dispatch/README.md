@@ -956,6 +956,19 @@ and native SQLite/WAL handles, including idle pooled handles. Close the prior
 owner's opted-in queue and all its handles before changing the namespace.
 A replacement cannot reuse the old inode's epoch. Uncoordinated pathname
 replacement is unsupported.
+
+A trusted `core_v2` supervisor embedding can opt its `TaskStoreV2` into the
+same epoch for the configured database. The existing store lock holds
+admission through nested SQLite operations; closing an idle stale store
+remains possible. Ordinary supervisor startup is unchanged.
+
+Ordinary coordinator and supervisor startup refuse a database with existing
+epoch enrollment, including an incomplete epoch marker. The legacy retained
+work probe also refuses to migrate such a database. Cooperative refresh on
+an explicitly opted-in coordinator uses that coordinator's selected epoch.
+This does not fence a legacy process that was already running before
+enrollment.
+
 An unfinished cursor is finalized before releasing the checkout, including
 an autocommit statement with unconsumed `RETURNING` rows.
 The owner cannot advance it while an operation is admitted, and a stale
@@ -965,9 +978,11 @@ final result read. Initialization can resume an owner-validated empty lock
 with missing or exactly matching evidence; an initialized lock with missing
 or conflicting state refuses rather than allowing a reset.
 The same task, reservation and worker lease remain in that database across the
-change. Ordinary coordinator startup does not enable this source path. It
-does not fence separate stores such as `WorktreeSteerStore`, unqualified
-clients, or native services, and is not authority to transfer a live writer.
+change. A trusted coordinator embedding can pass the exact epoch to
+`build_app`; this retains worker admission and relationship ownership and
+refuses any other configured database. Ordinary coordinator startup remains
+unchanged. This option does not fence separately opened stores, qualify
+native activation, or authorize a live writer transfer.
 
 ```python
 from agent_dispatch import TaskQueue

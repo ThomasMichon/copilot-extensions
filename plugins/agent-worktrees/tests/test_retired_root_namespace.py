@@ -592,3 +592,40 @@ def test_a_refused_tombstone_write_defers_retirement(
     assert failures == 1 and "retirement deferred" in warnings[0]
     assert tracking.load_record(relocated.ledger).status == "finalized"
     assert revoked == []
+
+
+def test_retired_matches_refuses_dangling_dehydrated_entry_symlink(
+    relocated: _Relocated, tmp_path: Path,
+) -> None:
+    record = tracking.load_record(relocated.ledger)
+    assert retained_checkout.retired_matches(record, relocated.config) is True
+
+    catalog_dir = relocated.old_root / ".dehydrated"
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+    entry_link = catalog_dir / f"{record.worktree_id}.json"
+    try:
+        os.symlink(tmp_path / "missing-entry.json", entry_link)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a symlink here")
+
+    assert retained_checkout.retired_matches(record, relocated.config) is False
+    assert record_namespace_matches(record, relocated.config) is False
+
+
+def test_retired_matches_refuses_symlinked_dehydrated_directory(
+    relocated: _Relocated, tmp_path: Path,
+) -> None:
+    record = tracking.load_record(relocated.ledger)
+    assert retained_checkout.retired_matches(record, relocated.config) is True
+
+    relocated.old_root.mkdir(parents=True, exist_ok=True)
+    real_empty_dir = tmp_path / "empty-catalog-target"
+    real_empty_dir.mkdir()
+    catalog_link = relocated.old_root / ".dehydrated"
+    try:
+        os.symlink(real_empty_dir, catalog_link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a symlink here")
+
+    assert retained_checkout.retired_matches(record, relocated.config) is False
+    assert record_namespace_matches(record, relocated.config) is False
