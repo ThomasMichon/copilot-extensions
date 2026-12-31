@@ -1,0 +1,9 @@
+{
+  "comment": "Accept structured busy refusal on live POSIX execute_headed dehydrate check",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}
