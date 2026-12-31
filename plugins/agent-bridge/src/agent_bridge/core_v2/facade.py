@@ -846,13 +846,18 @@ class CoreV2SessionFacade(
 
     async def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
         """Remove a confirmed-ended session from active registries and clean up state."""
-        from agent_bridge.session_status import SessionStatus
         from .driver_transport import DriverRemoteVenueTransport
         from .mesh_profile import retire_venue_readbacks
 
         transport = self._transports.get(sid)
         if type(transport) is DriverRemoteVenueTransport:
-            await retire_venue_readbacks(transport)
+            with self._stopping_scope(sid):
+                await retire_venue_readbacks(transport)
+                return self._remove_ended_session(sid, snap)
+        return self._remove_ended_session(sid, snap)
+
+    def _remove_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
+        from agent_bridge.session_status import SessionStatus
 
         self._cancel_queued_resume(sid)
         self._flush_meta_patches_sync()
