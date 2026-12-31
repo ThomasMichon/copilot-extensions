@@ -796,6 +796,10 @@ class CoreV2SessionFacade(
                 self, sid, reap_host=reap_host, allow_background_recovery=allow_background_recovery, dedup_key=dedup_key,
             )
         actor = await self._ensure_actor_for_record(record)
+        replay = (
+            await self._require_current_end_replay(sid, dedup_key, require_known_target=True)
+            if _require_end_stop else None
+        )
         can_adopt_for_stop = not reap_host and not _automatic_reap and cancel_turn
         if not force:
             from agent_bridge.session_manager import SessionBusyError
@@ -807,16 +811,8 @@ class CoreV2SessionFacade(
                 sid, actor, include_in_flight=(reap_host or _automatic_reap), allow_unadopted=can_adopt_for_stop,
             ):
                 raise SessionBusyError(sid, busy_items)
-
-        if _require_end_stop:
-            if replay := await self._require_current_end_replay(sid, dedup_key, require_known_target=True):
-                return self._view_from_record(self._require_record(sid), snapshot=replay)
-        self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
-        handle = self._turn_handles.get(sid)
-        if handle is not None and (cancel_turn or not handle.dispatched):
-            handle.interrupted = True
-            if not handle.dispatched:
-                self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
+        if replay is not None:
+            return self._view_from_record(self._require_record(sid), snapshot=replay)
 
         bg_recovery = (
             (not cancel_turn)
@@ -824,6 +820,14 @@ class CoreV2SessionFacade(
             else bool(allow_background_recovery)
         )
         with self._stopping_scope(sid, dedup_key=dedup_key):
+            if _require_end_stop:
+                self._clear_ending_turn_queue(sid)
+            self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
+            handle = self._turn_handles.get(sid)
+            if handle is not None and (cancel_turn or not handle.dispatched):
+                handle.interrupted = True
+                if not handle.dispatched:
+                    self._registry.update_turn_status(sid, handle.turn_index, "interrupted")
             if not reap_host:
                 if cancel_turn:
                     from .adopted_reconcile import adopt_reattached_for_stop
@@ -904,9 +908,6 @@ class CoreV2SessionFacade(
                 return await self._retire_ended_session(sid, replay, check_busy=None if force else check_replay_busy)
             if not force:
                 self._require_end_not_busy(sid, check_persisted=False)
-            cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
-            if cleared > 0:
-                self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
             await self.stop_session(
                 sid,
                 force=force,

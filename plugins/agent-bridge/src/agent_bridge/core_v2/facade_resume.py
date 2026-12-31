@@ -201,6 +201,17 @@ class _FacadeResumeMixin:
                     or self._stop_seqs().get(sid, 0) != stop_sequence or facade._require_record(sid).launch_id != target
                 ):
                     raise TransportUnavailableError("session-end-launch-changed")
+        else:
+            if actor is None:
+                actor = await facade._ensure_actor_for_record(record)
+            await actor._verify_unbound_end_absence(remember=False)
+            current = actor.snapshot()
+            latest_lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+            if (
+                latest_lineage != lineage or facade._engine.get_actor(sid) is not actor or self._is_starting(sid, actor=actor)
+                or self._stop_seqs().get(sid, 0) != stop_sequence or facade._require_record(sid).launch_id is not None
+            ):
+                raise TransportUnavailableError("session-end-launch-changed")
         stopped = current or SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, record.last_acked, 0, None)
         self._require_stopped_end_snapshot(stopped, actor)
         return stopped
@@ -238,7 +249,7 @@ class _FacadeResumeMixin:
 
         if (
             snap.state is not SessionState.STOPPED or snap.launch_id is not None
-            or (actor is not None and (actor.is_starting or actor.driver is not None))
+            or (actor is not None and (actor.is_starting or actor.driver is not None or actor._ensure_lock.locked()))
         ):
             raise TransportUnavailableError("session-end-launch-changed")
 
@@ -296,6 +307,12 @@ class _FacadeResumeMixin:
             or (extra_busy_check is not None and extra_busy_check())
         )):
             raise SessionBusyError(sid, busy)
+
+    def _clear_ending_turn_queue(self, sid: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        cleared = facade._registry.clear_pending_prompts(sid) + facade._clear_legacy_managed_queue(sid)
+        if cleared:
+            facade._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
 
     @contextlib.contextmanager
     def _starting_scope(

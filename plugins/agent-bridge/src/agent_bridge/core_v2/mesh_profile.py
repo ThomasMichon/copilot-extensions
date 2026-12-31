@@ -129,6 +129,8 @@ async def establish_owned_forward(
         raise TransportUnavailableError("hosted-forward-unqualified")
     remote_port = reg.remote_port
     use_private = owner._forward_factory is None and os.name == "posix"
+    if readback is not None and owner._forward_factory is None and not use_private:
+        raise TransportUnavailableError("hosted-forward-unqualified")
     tunnel: ForwardTunnel | UnixForwardTunnel
 
     def retain_forward(tunnel: TunnelHandle) -> Callable[[], None]:

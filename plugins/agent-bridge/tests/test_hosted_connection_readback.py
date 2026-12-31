@@ -95,6 +95,28 @@ async def test_keyed_end_absence_guard_does_not_discover_an_unbound_host(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_readback_refuses_default_tcp_before_creating_a_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    mesh = MeshSshTransport("mesh-fixture", generated=GeneratedHostProfile("mesh-fixture", "a" * 64, _PROFILE))
+    owner = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=(sys.executable,))
+    try:
+        monkeypatch.setattr(mesh_profile, "os", SimpleNamespace(name="nt"))
+
+        async def unowned() -> None:
+            pytest.fail("readback attempted route setup on an unprovable TCP forward")
+
+        monkeypatch.setattr(mesh, "ensure_route", unowned)
+        probe = mesh_profile.ForwardReadback(DirectTunnel("127.0.0.1", 1), "a" * 32, 2, 0, 1, Deadline(1))
+        with pytest.raises(TransportUnavailableError, match="hosted-forward-unqualified"):
+            await mesh_profile.establish_owned_forward(
+                owner, HostRegistration("test-session", "a" * 32, 41000, 2), readback=probe,
+            )
+    finally:
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [False, True])
 async def test_keyed_idle_absence_guard_refuses_a_later_host(tmp_path: Path, pending: bool) -> None:
     from agent_bridge.core_v2.engine import SessionEngine
@@ -506,6 +528,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             actor._verify_unbound_end_absence = (
                 lambda **options: _SessionActorLifecycleMixin._verify_unbound_end_absence(actor_model, **options)
             )
+            async def absent(_sid: str) -> list[HostRegistration]:
+                return []
+
+            actor._transport = SimpleNamespace(list_registrations=absent)
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
             admitted_queue: list[str] = []
@@ -671,15 +697,21 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         cast(_SessionActorLifecycleMixin, actor), launch,
                     )
 
-                    async def absent(_sid: str) -> list[HostRegistration]:
-                        return []
-
                     actor._transport = SimpleNamespace(list_registrations=absent)
                     with pytest.raises(RemovalReached):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert actor._launch_id is None and actor._state is SessionState.STOPPED
                     actor.snapshot = lambda: snapshot
                     assert record.state is SessionState.STOPPED and record.launch_id is None
+
+                    async def unpersisted_replacement(_sid: str) -> list[HostRegistration]:
+                        return [HostRegistration(sid, "unpersisted-later-launch", 51000, 2)]
+
+                    actor._transport = SimpleNamespace(list_registrations=unpersisted_replacement)
+                    with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
+                        await facade.end_session(sid, force=True, dedup_key="end-request")
+                    assert not deletes and facade._transports[sid] is venue
+                    actor._transport = SimpleNamespace(list_registrations=absent)
                     monkeypatch.setattr(facade, "_flush_meta_patches_sync", lambda: None, raising=False)
                     with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
                         await facade._retire_ended_session(sid, stopped, native=True)
@@ -742,6 +774,23 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         "replacement legacy prompt", "later legacy prompt",
                     ]
                     assert facade._turn_generations[sid] == 7 and not turn.interrupted
+                    busy_now: list[str] = []
+
+                    async def concurrent_work(*_args: object, **_kwargs: object) -> None:
+                        busy_now.append("pending_interaction")
+
+                    def pending_activity(*_args: object, include_in_flight: bool = False, **_kwargs: object) -> list[str]:
+                        return list(busy_now) if include_in_flight else []
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(facade, "_require_current_end_replay", concurrent_work)
+                        patch.setattr(facade, "_active_async_busy_items", pending_activity)
+                        facade._reattach_pending = set()
+                        with pytest.raises(SessionBusyError, match="pending_interaction"):
+                            await CoreV2SessionFacade.stop_session(
+                                facade, sid, reap_host=True, dedup_key="fresh-end", _require_end_stop=True,
+                            )
+                    assert managed_queue == ["later managed prompt"] and not turn.interrupted
 
                     managed_queue.clear()
                     admitted_queue.clear()
