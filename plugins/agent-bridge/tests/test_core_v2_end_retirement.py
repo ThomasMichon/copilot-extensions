@@ -1169,9 +1169,10 @@ async def test_failed_background_reattach_retries_only_through_readmission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wait_at", ["census", "lease"])
-async def test_heartbeat_waiting_for_admission_cannot_reattach_after_detach(
+@pytest.mark.parametrize("startup", [False, True])
+async def test_background_reattach_waiting_for_admission_cannot_reopen_after_detach(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait_at: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait_at: str, startup: bool,
 ) -> None:
     from agent_bridge.core_v2 import end_startup
     from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
@@ -1180,7 +1181,8 @@ async def test_heartbeat_waiting_for_admission_cannot_reattach_after_detach(
     facade, db = reopen_facade(transport)
     sid = "detach-during-heartbeat-admission"
     entered, resume = asyncio.Event(), asyncio.Event()
-    original_lease = end_startup.retirement_safe_reattach
+    lease_hook = "reattach_admission" if startup else "retirement_safe_reattach"
+    original_lease = getattr(end_startup, lease_hook)
 
     async def census(*_args: Any, **_kwargs: Any) -> set[str]:
         if wait_at == "census":
@@ -1196,7 +1198,7 @@ async def test_heartbeat_waiting_for_admission_cannot_reattach_after_detach(
             await resume.wait()
             yield allowed
 
-    task: asyncio.Task[list[str]] | None = None
+    task: asyncio.Task[Any] | None = None
     try:
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
         facade._reattach_pending.add(sid)
@@ -1206,16 +1208,21 @@ async def test_heartbeat_waiting_for_admission_cannot_reattach_after_detach(
         monkeypatch.setattr(actor, "try_reattach", retry)
         monkeypatch.setattr(end_startup, "startup_end_candidates", census)
         if wait_at == "lease":
-            monkeypatch.setattr(end_startup, "retirement_safe_reattach", lease)
-        task = asyncio.create_task(inspect_adopted_hosts_due(facade, budget_seconds=2))
+            monkeypatch.setattr(end_startup, lease_hook, lease)
+        probe = facade.reattach_session_hosts(remote_recovery_timeout=2) if startup else (
+            inspect_adopted_hosts_due(facade, budget_seconds=2)
+        )
+        task = asyncio.create_task(probe)
         await asyncio.wait_for(entered.wait(), 1)
         await facade.stop_session(sid, force=True, reap_host=False, allow_background_recovery=False)
         assert actor.driver is None and sid not in facade._reattach_pending
         assert facade._require_record(sid).launch_id == transport.registrations[sid].launch_id
         retry.reset_mock()
         resume.set()
-        assert await task == []
+        assert await task == (0 if startup else [])
         retry.assert_not_awaited()
+        fresh = facade._require_record(sid)
+        assert not fresh.background_recovery_enabled and sid not in facade._reattach_pending
         assert actor.driver is None and transport.stop_calls == 0
     finally:
         resume.set()

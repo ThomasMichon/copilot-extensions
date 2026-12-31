@@ -559,7 +559,7 @@ def _cmd_deploy(
             from .routing_state import repair_retirement_safe_route
 
             try:
-                table = repair_retirement_safe_route(Path(config_dir()), Path(cfg.db_path).expanduser())
+                table = repair_retirement_safe_route(Path(config_dir()), Path(cfg.db_path).expanduser()).table
                 routing._validate_endpoint_rows(table)
             except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                 return CutoverResult(ok=False, error=f"routing reconciliation refused ({type(exc).__name__})")

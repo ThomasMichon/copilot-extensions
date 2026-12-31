@@ -126,7 +126,9 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
         tmp_path, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
     )
     monkeypatch.setattr(routing, "_listening", lambda _host, port: port == older.port)
-    monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid == older.pid)
+    monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
+        pid, birth, lambda _timeout: False, lambda: None,
+    ))
     observe = Mock(side_effect=lambda pid, birth: (pid, birth) == (crashed.pid, crashed.process_start_time))
     monkeypatch.setattr(process_exit, "observe_original_exit", observe)
     db = Database(path)
@@ -134,7 +136,7 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
         if retained:
             assert db.retain_worktree_for_exact_end("held")
-        observed = repair_retirement_safe_route(tmp_path, path)
+        observed = repair_retirement_safe_route(tmp_path, path).table
         if not retained:
             assert observed["active"]["pid"] == older.pid
             return
@@ -153,7 +155,7 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
         db.close()
 
 
-@pytest.mark.parametrize("race", ["steady", "route-changed", "lock-contended"])
+@pytest.mark.parametrize("race", ["steady", "route-changed", "lock-contended", "previous-exited", "previous-reused"])
 def test_stale_route_repair_probes_before_writer_lock_and_compares_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str,
 ) -> None:
@@ -170,7 +172,13 @@ def test_stale_route_repair_probes_before_writer_lock_and_compares_snapshot(
         tmp_path, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
     )
     monkeypatch.setattr(process_exit, "observe_original_exit", Mock(return_value=True))
-    monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid == older.pid)
+    def open_previous(pid: int, birth: str) -> process_exit.ProcessExitReference:
+        assert (pid, birth) == (older.pid, older.process_start_time)
+        if race == "previous-reused":
+            raise ProcessLookupError("fixture: different native birth")
+        return process_exit.ProcessExitReference(pid, birth, lambda _timeout: race == "previous-exited", lambda: None)
+
+    monkeypatch.setattr(process_exit, "open_process", open_previous)
     probes: list[int] = []
 
     def listening(_host: str, port: int) -> bool:
@@ -187,13 +195,16 @@ def test_stale_route_repair_probes_before_writer_lock_and_compares_snapshot(
         if race == "lock-contended":
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with routing.routing_lock(tmp_path, deadline=time.monotonic() + 1):
-                    result = pool.submit(repair_retirement_safe_route, tmp_path, path).result(timeout=1)
+                    contended = pool.submit(repair_retirement_safe_route, tmp_path, path).result(timeout=1)
                     with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as writer:
                         writer.execute("BEGIN IMMEDIATE")
-            assert result["active"] == crashed.to_dict()
+            assert contended.table["active"] == crashed.to_dict()
         else:
             result = repair_retirement_safe_route(tmp_path, path)
-            assert result["active"]["pid"] == (302 if race == "route-changed" else older.pid)
+            if race in ("previous-exited", "previous-reused"):
+                assert result.promoted is None and result.table["active"] == crashed.to_dict()
+            else:
+                assert result.table["active"]["pid"] == (302 if race == "route-changed" else older.pid)
         assert probes == [crashed.port, older.port]
     finally:
         db.close()
@@ -511,6 +522,9 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             process_start_time="404", demote_existing=True,
         )
         monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _birth: pid == 404)
+        monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
+            pid, birth, lambda _timeout: False, lambda: None,
+        ))
     if case in ("unknown-previous", "held-unknown-previous", "held-exited-previous"):
         table = routing.read_table(root)
         assert table is not None

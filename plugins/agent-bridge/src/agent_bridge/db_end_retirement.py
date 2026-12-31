@@ -13,9 +13,9 @@ _HOLD_PATH = "$.exact_end_retirement"
 
 
 @contextmanager
-def source_retirement_admission(path: Path) -> Iterator[Callable[[], bool]]:
+def source_retirement_admission(path: Path, *, timeout: float = .25) -> Iterator[Callable[[], bool]]:
     """Keep assignment holds from changing during Source publication or a central-only signal."""
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=.25, isolation_level=None)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=timeout, isolation_level=None)
     try:
         conn.execute("BEGIN IMMEDIATE")
 
@@ -26,7 +26,7 @@ def source_retirement_admission(path: Path) -> Iterator[Callable[[], bool]]:
             return (
                 (has_guard is not None and conn.execute("SELECT 1 FROM exact_end_legacy_guard LIMIT 1").fetchone() is not None)
                 or conn.execute(f"SELECT 1 FROM sessions s WHERE {retirement_held_sql()} LIMIT 1").fetchone() is not None
-                or _prepared_exact_end(path)
+                or _prepared_exact_end(path, timeout=timeout)
             )
 
         yield held
@@ -38,13 +38,13 @@ def exact_end_operation_db(path: Path) -> Path:
     return path.expanduser().parent / "core_v2.db"
 
 
-def _prepared_exact_end(legacy_path: Path) -> bool:
+def _prepared_exact_end(legacy_path: Path, *, timeout: float) -> bool:
     path = exact_end_operation_db(legacy_path)
     try:
         path.stat()
     except FileNotFoundError:
         return False
-    reader = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=.25)
+    reader = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
     try:
         if reader.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_operations'"

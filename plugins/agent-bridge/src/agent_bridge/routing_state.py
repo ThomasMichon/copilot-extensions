@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import re
 import socket
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -290,61 +292,109 @@ def _retirement_publication_refusal(
     return None
 
 
-def repair_retirement_safe_route(root: Path, database: Path) -> dict[str, Any]:
+@dataclass(frozen=True)
+class RouteRepair:
+    table: dict[str, Any]
+    promoted: Endpoint | None = None
+
+
+def repair_retirement_safe_route(
+    root: Path, database: Path, *, deadline: float | None = None,
+) -> RouteRepair:
     """Keep the original writer row intact until guarded publication if custody is retained."""
     import time
     from zdd import process_exit, routing
     from .db_end_retirement import source_retirement_admission
 
+    def listening(endpoint: Endpoint) -> bool:
+        if deadline is None:
+            return routing._listening(endpoint.client_host, endpoint.port)
+        left = deadline - time.monotonic()
+        return left > 0 and routing._listening(
+            endpoint.client_host, endpoint.port, timeout=min(routing._PROBE_TIMEOUT_S, left),
+        )
+
     snapshot = routing.read_table(root, strict=True) or {}
+    unchanged = RouteRepair(snapshot)
     if active_route_is_forward(snapshot.get("active")):
-        return snapshot
+        return unchanged
     routing._validate_endpoint_rows(snapshot)
     try:
         database.stat()
     except FileNotFoundError:
-        return snapshot
+        return unchanged
 
     active = routing.Endpoint.from_dict(snapshot.get("active") or {})
     previous = routing.Endpoint.from_dict(snapshot.get("previous") or {})
     if active is not None:
-        if active.pid is None or not active.process_start_time or routing._listening(active.client_host, active.port):
-            return snapshot
+        if active.pid is None or not active.process_start_time or listening(active):
+            return unchanged
         try:
             if not process_exit.observe_original_exit(active.pid, active.process_start_time):
-                return snapshot
+                return unchanged
         except (OSError, RuntimeError, ValueError):
-            return snapshot
-    if (
-        previous is not None and previous.pid is not None and previous.pid > 0
-        and (active is None or (active.pid != previous.pid and active.port != previous.port))
-        and routing._listening(previous.client_host, previous.port) and routing._pid_alive(previous.pid)
-    ):
-        live_previous = previous
-    elif active is None:
-        return snapshot
-    else:
-        live_previous = None
+            return unchanged
 
-    try:
-        with source_retirement_admission(database) as held:
-            # Never wait for another route owner while holding the SQLite writer slot.
-            with routing.routing_lock(root, deadline=time.monotonic()):
-                current = routing.read_table(root, strict=True) or {}
-                if current != snapshot or held():
-                    return current
-                healing = routing._reap_stale_active_unlocked(
-                    root, service="agent-bridge",
-                    listening=lambda host, port: (
-                        live_previous is not None and (host, port) == (live_previous.client_host, live_previous.port)
-                    ),
-                    pid_alive=lambda pid: live_previous is not None and pid == live_previous.pid,
-                )
-                if str(healing.get("reason", "")).startswith("error:"):
-                    raise RuntimeError(f"routing reconciliation failed: {healing['reason']}")
-                return routing.read_table(root, strict=True) or {}
-    except routing.RoutingLockTimeout:
-        return routing.read_table(root, strict=True) or {}
+    with ExitStack() as references:
+        live_previous: Endpoint | None = None
+        previous_reference: process_exit.ProcessExitReference | None = None
+        if (
+            previous is not None and previous.pid is not None and previous.pid > 0
+            and (active is None or (active.pid != previous.pid and active.port != previous.port))
+            and listening(previous)
+        ):
+            if not previous.process_start_time:
+                return unchanged
+            try:
+                previous_reference = references.enter_context(process_exit.open_process(
+                    previous.pid, previous.process_start_time,
+                ))
+            except (OSError, RuntimeError, ValueError):
+                return unchanged
+            live_previous = previous
+        elif active is None:
+            return unchanged
+
+        lost_previous = False
+
+        def recheck_previous(pid: int | None) -> bool:
+            nonlocal lost_previous
+            if previous_reference is None or pid != previous_reference.pid:
+                return False
+            try:
+                if not previous_reference.wait(0.0):
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                pass
+            lost_previous = True
+            raise RuntimeError("previous route lost its pinned process")
+
+        writer_timeout = .25 if deadline is None else min(.25, deadline - time.monotonic())
+        if writer_timeout <= 0:
+            return unchanged
+        try:
+            with source_retirement_admission(database, timeout=writer_timeout) as held:
+                # Never wait for another route owner while holding the SQLite writer slot.
+                with routing.routing_lock(root, deadline=time.monotonic()):
+                    current = routing.read_table(root, strict=True) or {}
+                    if current != snapshot or held():
+                        return RouteRepair(current)
+                    healing = routing._reap_stale_active_unlocked(
+                        root, service="agent-bridge",
+                        listening=lambda host, port: (
+                            live_previous is not None and (host, port) == (live_previous.client_host, live_previous.port)
+                        ),
+                        pid_alive=recheck_previous,
+                    )
+                    if lost_previous:
+                        return unchanged
+                    if str(healing.get("reason", "")).startswith("error:"):
+                        raise RuntimeError(f"routing reconciliation failed: {healing['reason']}")
+                    current = routing.read_table(root, strict=True) or {}
+                    promoted = routing.Endpoint.from_dict(current.get("active") or {}) if healing["promoted_port"] else None
+                    return RouteRepair(current, promoted)
+        except routing.RoutingLockTimeout:
+            return RouteRepair(routing.read_table(root, strict=True) or {})
 
 
 class RetirementPublicationRouting:

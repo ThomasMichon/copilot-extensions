@@ -197,7 +197,9 @@ def test_normal_start_preserves_held_writer_until_native_exit(
         tmp_path, bind="127.0.0.1", port=41021, pid=301, process_start_time="301", demote_existing=True,
     )
     monkeypatch.setattr(routing, "_listening", lambda _host, port: port == older.port)
-    monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid == older.pid)
+    monkeypatch.setattr(process_exit, "open_process", lambda pid, birth: process_exit.ProcessExitReference(
+        pid, birth, lambda _timeout: False, lambda: None,
+    ))
 
     def native_exit(pid: int, birth: str) -> bool:
         assert (pid, birth) == (original.pid, original.process_start_time)

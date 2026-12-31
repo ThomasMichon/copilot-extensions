@@ -15,7 +15,6 @@ from .session_view import deserialize_spawn_target
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
-    from .session_view import CoreV2SessionRecord
 
 log = logging.getLogger("agent-bridge.core-v2.facade")
 _monotonic = time.monotonic
@@ -553,115 +552,12 @@ class _FacadeOpsMixin:
             reconcile_interrupted_v2_reservations(facade)
         budget = max(0.0, float(remote_recovery_timeout))
         deadline = _monotonic() + budget
-        records = facade._registry.list_all()
-        from .end_startup import (
-            reattach_admission, reconcile_startup_receipts, startup_end_candidates, startup_receipt_sessions,
-            wait_startup_end_record,
+        from .end_startup import reattach_startup_v2
+
+        reattached = await reattach_startup_v2(
+            facade, remaining=lambda: deadline - _monotonic(), claim_hosts=claim_hosts,
+            recover_exact_ends=recover_cold or recover_exact_ends,
         )
-        preparations, receipt_sessions = await asyncio.gather(
-            startup_end_candidates(facade, records, timeout=deadline - _monotonic()),
-            startup_receipt_sessions(facade, records, timeout=deadline - _monotonic()),
-        )
-        eligible_states: dict[str, SessionState] = {}
-
-        async def _reattach_admitted(record: CoreV2SessionRecord) -> bool:
-            from agent_bridge.placement_resume import v2_resume_placement_guard
-
-            sid = record.session_id
-            actor = await asyncio.wait_for(facade._ensure_actor_for_record(record), max(0.0, deadline - _monotonic()))
-            stop_seq = facade._stop_seqs().get(sid, 0)
-            guard = v2_resume_placement_guard(facade, record, actor=actor) if claim_hosts else contextlib.nullcontext()
-            with guard:
-                snap = await asyncio.wait_for(actor.try_reattach(background_retry=False), max(0.0, deadline - _monotonic()))
-                if snap is None:
-                    if (
-                        actor.last_reattach_absent
-                        and actor.snapshot().state is SessionState.STOPPED
-                        and facade._engine.get_actor(sid) is actor
-                        and facade._stop_seqs().get(sid, 0) == stop_seq
-                        and not facade._is_stopping(sid, actor=actor)
-                    ):
-                        facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
-                        facade._reattach_pending.discard(sid)
-                        facade._adopted_hosts.discard(sid)
-                    return False
-                from .adopted_reconcile import complete_reattached_host_adoption
-
-                reattached_driver = actor.driver
-                acp_sid, _adopted_ok = await complete_reattached_host_adoption(
-                    facade, sid, actor, record.acp_session_id,
-                    timeout=deadline - _monotonic(),
-                    expected_stop_seq=stop_seq,
-                )
-                if (
-                    facade._engine.get_actor(sid) is not actor
-                    or actor.driver is not reattached_driver
-                    or facade._stop_seqs().get(sid, 0) != stop_seq
-                    or facade._is_stopping(sid, actor=actor)
-                ):
-                    return False
-                facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
-            return True
-
-        async def _reattach_one(record: CoreV2SessionRecord) -> bool:
-            sid = record.session_id
-            try:
-                if preparations is None:
-                    return False
-                if record.exact_end_phase is not None or sid in preparations:
-                    if not claim_hosts or not (recover_cold or recover_exact_ends):
-                        return False
-                    recovered = await wait_startup_end_record(
-                        facade, record, timeout=min(1.0, deadline - _monotonic()),
-                    )
-                    if recovered is None:
-                        return False
-                    record = recovered
-                dormant = record.state is SessionState.STOPPED and not record.background_recovery_enabled
-                if dormant and sid not in receipt_sessions:
-                    return False
-                if not dormant:
-                    eligible_states[sid] = record.state
-                    facade._reattach_pending.add(sid)
-                async with reattach_admission(facade, record, timeout=deadline - _monotonic()) as allowed:
-                    if not allowed:
-                        return False
-                    await reconcile_startup_receipts(
-                        facade, sid, restore_progress=not dormant, timeout=deadline - _monotonic(),
-                    )
-                    if dormant or not await _reattach_admitted(record):
-                        return False
-                facade._schedule_pending_drain(sid)
-                facade._schedule_managed_message_drain(sid)
-                return True
-            except Exception as exc:
-                log.debug("v2 reattach failed for %s: %s", sid, exc)
-                return False
-
-        reattached = 0
-        if records:
-            outcomes = await asyncio.gather(
-                *(_reattach_one(rec) for rec in records),
-                return_exceptions=True,
-            )
-            from .adopted_reconcile import record_v2_reattach_outcomes
-
-            record_v2_reattach_outcomes(
-                facade,
-                eligible_states,
-                [(rec.session_id, item is True) for rec, item in zip(records, outcomes, strict=True)],
-            )
-            reattached += sum(1 for item in outcomes if item is True)
-            if reattached > 0:
-                remaining_budget = max(0.0, deadline - _monotonic())
-                if remaining_budget > 0.0:
-                    from .adopted_reconcile import inspect_adopted_hosts_due
-
-                    for settled_sid in await inspect_adopted_hosts_due(
-                        facade, budget_seconds=remaining_budget,
-                    ):
-                        facade._schedule_pending_drain(settled_sid)
-                        facade._schedule_managed_message_drain(settled_sid)
 
         legacy_reattach = getattr(facade._legacy, "reattach_session_hosts", None)
         if callable(legacy_reattach):

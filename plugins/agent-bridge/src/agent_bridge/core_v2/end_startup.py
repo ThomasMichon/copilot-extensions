@@ -7,12 +7,12 @@ import contextlib
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING
 
 from agent_bridge.committed_cleanup import run_held
 
-from .actor_types import SessionState
+from .actor_types import SessionSnapshot, SessionState
 from .end_retirement import deleting_records, end_stop_scope, persist_fence, read_fence, wake_released_end_drains
 from .operations import OperationRecord, OperationStatus, OperationStore
 from .transports import TransportUnavailableError
@@ -22,6 +22,131 @@ if TYPE_CHECKING:
     from .session_view import CoreV2SessionRecord
 
 log = logging.getLogger("agent-bridge.core-v2.resume")
+
+
+async def reattach_startup_v2(
+    facade: CoreV2SessionFacade, *, remaining: Callable[[], float], claim_hosts: bool,
+    recover_exact_ends: bool,
+) -> int:
+    from agent_bridge.placement_resume import v2_resume_placement_guard
+    from .adopted_reconcile import (
+        complete_reattached_host_adoption, inspect_adopted_hosts_due, record_v2_reattach_outcomes,
+    )
+
+    records = facade._registry.list_all()
+    if not records:
+        return 0
+    stop_seqs = {record.session_id: facade._stop_seqs().get(record.session_id, 0) for record in records}
+    preparations, receipt_sessions = await asyncio.gather(
+        startup_end_candidates(facade, records, timeout=remaining()),
+        startup_receipt_sessions(facade, records, timeout=remaining()),
+    )
+    if preparations is None:
+        record_v2_reattach_outcomes(facade, {}, [(record.session_id, False) for record in records])
+        return 0
+    eligible_states: dict[str, SessionState] = {}
+
+    def dormant(record: CoreV2SessionRecord) -> bool:
+        return record.state is SessionState.STOPPED and not record.background_recovery_enabled
+
+    def current(sid: str) -> CoreV2SessionRecord | None:
+        if (
+            facade._closed or facade._stop_seqs().get(sid, 0) != stop_seqs[sid]
+            or facade._is_stopping(sid) or facade._is_starting(sid)
+        ):
+            return None
+        return facade._registry.get(sid)
+
+    def fresh(record: CoreV2SessionRecord) -> CoreV2SessionRecord | None:
+        new = current(record.session_id)
+        if (
+            new is None or new.created_at != record.created_at
+            or new.venue_id != record.venue_id or new.launch_id != record.launch_id
+        ):
+            return None
+        return new
+
+    async def attach(record: CoreV2SessionRecord) -> bool:
+        sid = record.session_id
+        actor = await asyncio.wait_for(facade._ensure_actor_for_record(record), max(0.0, remaining()))
+        if (checked := fresh(record)) is None or dormant(checked):
+            return False
+
+        async def try_current() -> SessionSnapshot | None:
+            candidate = fresh(record)
+            if candidate is None or dormant(candidate):
+                return None
+            return await actor.try_reattach(background_retry=False)
+
+        guard = v2_resume_placement_guard(facade, checked, actor=actor) if claim_hosts else contextlib.nullcontext()
+        with guard:
+            snap = await asyncio.wait_for(try_current(), max(0.0, remaining()))
+            if snap is None:
+                candidate = fresh(record)
+                if (
+                    candidate is not None and not dormant(candidate)
+                    and actor.last_reattach_absent and actor.snapshot().state is SessionState.STOPPED
+                    and facade._engine.get_actor(sid) is actor
+                ):
+                    facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
+                    facade._reattach_pending.discard(sid)
+                    facade._adopted_hosts.discard(sid)
+                return False
+            driver = actor.driver
+            acp_sid, _ = await complete_reattached_host_adoption(
+                facade, sid, actor, checked.acp_session_id, timeout=remaining(), expected_stop_seq=stop_seqs[sid],
+            )
+            if current(sid) is None or facade._engine.get_actor(sid) is not actor or actor.driver is not driver:
+                return False
+            facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
+        return True
+
+    async def reattach_one(record: CoreV2SessionRecord) -> bool:
+        sid = record.session_id
+        try:
+            if (checked := fresh(record)) is None:
+                return False
+            if checked.exact_end_phase is not None or sid in preparations:
+                if not claim_hosts or not recover_exact_ends:
+                    return False
+                if await wait_startup_end_record(facade, checked, timeout=min(1.0, remaining())) is None:
+                    return False
+                if (checked := fresh(checked)) is None:
+                    return False
+            if dormant(checked):
+                if sid not in receipt_sessions:
+                    return False
+            else:
+                eligible_states[sid] = checked.state
+                facade._reattach_pending.add(sid)
+            async with reattach_admission(facade, checked, timeout=remaining()) as allowed:
+                candidate = fresh(checked)
+                if not allowed or candidate is None or (dormant(candidate) and sid not in receipt_sessions):
+                    return False
+                await reconcile_startup_receipts(
+                    facade, sid, restore_progress=not dormant(candidate), timeout=remaining(),
+                )
+                if dormant(candidate) or not await attach(candidate):
+                    return False
+            if (candidate := current(sid)) is None or dormant(candidate):
+                return False
+            facade._schedule_pending_drain(sid)
+            facade._schedule_managed_message_drain(sid)
+            return True
+        except Exception as exc:
+            log.debug("v2 reattach failed for %s: %s", sid, exc)
+            return False
+
+    outcomes = await asyncio.gather(*(reattach_one(rec) for rec in records), return_exceptions=True)
+    record_v2_reattach_outcomes(
+        facade, eligible_states, [(rec.session_id, item is True) for rec, item in zip(records, outcomes, strict=True)],
+    )
+    reattached = sum(1 for item in outcomes if item is True)
+    if reattached and (budget := remaining()) > 0.0:
+        for sid in await inspect_adopted_hosts_due(facade, budget_seconds=budget):
+            facade._schedule_pending_drain(sid)
+            facade._schedule_managed_message_drain(sid)
+    return reattached
 
 
 async def startup_end_candidates(
