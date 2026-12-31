@@ -413,6 +413,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
             from agent_bridge.core_v2.facade import CoreV2SessionFacade
             from agent_bridge.core_v2.facade_prompts import _TurnHandle
+            from agent_bridge.session_manager import SessionBusyError
 
             assert close_calls == 1 and len(venue._retained_readback_tunnels) == 1
             sid = registration.session_id
@@ -433,6 +434,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             actor = SimpleNamespace(snapshot=lambda: snapshot, is_stopping=False, is_starting=False, driver=None)
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
+            admitted_queue: list[str] = []
             turn = _TurnHandle(turn_index=1, generation=7, dispatched=True)
             facade._turn_handles = {sid: turn}
             facade._turn_generations = {sid: 7}
@@ -448,8 +450,15 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_turn_lock_for", lambda _: asyncio.Lock(), raising=False)
             monkeypatch.setattr(facade, "_registry", SimpleNamespace(
                 clear_pending_prompts=lambda _: clear(managed_queue),
+                count_pending_prompts=lambda _: len(managed_queue),
+                peek_next_admitted_turn=lambda _: next(iter(admitted_queue), None),
+                list_pending_receipt_turns=lambda _: [],
             ), raising=False)
             monkeypatch.setattr(facade, "_clear_legacy_managed_queue", lambda _: clear(legacy_queue), raising=False)
+            monkeypatch.setattr(facade, "_oldest_legacy_managed_created_at", lambda _: None, raising=False)
+            monkeypatch.setattr(facade, "_has_active_turn_task", lambda _: False, raising=False)
+            monkeypatch.setattr(facade, "_active_async_busy_items", lambda *_args, **_kwargs: [], raising=False)
+            monkeypatch.setattr(facade, "_reconcile_pending_receipt_turns", lambda _: None, raising=False)
             monkeypatch.setattr(facade, "_engine", SimpleNamespace(
                 get_actor=lambda _: actor, _coordinator=coordinator,
             ), raising=False)
@@ -563,6 +572,14 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         continue_start.set()
                         await starting
                     record.state, record.launch_id = SessionState.IDLE, registration.launch_id
+                    with pytest.raises(SessionBusyError):
+                        await facade.end_session(sid, dedup_key="end-request")
+                    assert managed_queue == ["replacement managed prompt"]
+                    managed_queue.clear()
+                    admitted_queue.append("retained admitted turn")
+                    with pytest.raises(SessionBusyError):
+                        await facade.end_session_if_idle(sid, dedup_key="end-request")
+                    assert admitted_queue == ["retained admitted turn"] and facade._transports[sid] is venue
                     with pytest.raises(RemovalReached):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert record.state is SessionState.STOPPED and record.launch_id is None

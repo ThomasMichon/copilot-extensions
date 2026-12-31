@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -202,7 +202,7 @@ class _FacadeResumeMixin:
             raise TransportUnavailableError("session-end-launch-changed")
 
     async def _retire_ended_session(
-        self, sid: str, snap: SessionSnapshot, *, native: bool = False,
+        self, sid: str, snap: SessionSnapshot, *, native: bool = False, check_busy: Callable[[], None] | None = None,
     ) -> CoreV2SessionView:
         """Only remove the exact stopped session after its owned probe cleanup."""
         from .driver_transport import DriverRemoteVenueTransport
@@ -219,6 +219,8 @@ class _FacadeResumeMixin:
                 raise TransportUnavailableError("session-end-launch-changed")
             self._require_stopped_end_snapshot(snap, None)
             self._require_stopped_end_snapshot(current, actor)
+            if check_busy is not None:
+                check_busy()
 
         require_stopped_launch()
         record = facade._require_record(sid)
@@ -234,6 +236,25 @@ class _FacadeResumeMixin:
                     self._cancel_queued_resume(sid)
                     raise
         return facade._remove_ended_session(sid, snap, native=native)
+
+    def _require_end_not_busy(
+        self, sid: str, *, check_persisted: bool, extra_busy_check: Callable[[], bool] | None = None,
+    ) -> None:
+        from agent_bridge.session_manager import SessionBusyError
+
+        facade = cast("CoreV2SessionFacade", self)
+        busy = facade._active_async_busy_items(sid, facade._engine.get_actor(sid), include_in_flight=check_persisted)
+        if busy or (check_persisted and (
+            facade._has_active_turn_task(sid)
+            or facade._registry.count_pending_prompts(sid) > 0
+            or facade._oldest_legacy_managed_created_at(sid) is not None
+            or facade._registry.peek_next_admitted_turn(sid) is not None
+            or bool(facade._registry.list_pending_receipt_turns(sid))
+            or sid in facade._adopted_hosts
+            or sid in facade._reattach_pending
+            or (extra_busy_check is not None and extra_busy_check())
+        )):
+            raise SessionBusyError(sid, busy)
 
     @contextlib.contextmanager
     def _starting_scope(

@@ -894,15 +894,15 @@ class CoreV2SessionFacade(
             return await self._legacy.end_session(session_id, force=force)
         sid = record.session_id
         async with self._turn_lock_for(sid):
-            if replay := await self._require_current_end_replay(sid, dedup_key):
-                return await self._retire_ended_session(sid, replay)
-            if not force:
-                actor = self._engine.get_actor(sid)
-                busy_items = self._active_async_busy_items(sid, actor)
-                if busy_items:
-                    from agent_bridge.session_manager import SessionBusyError
+            replay = await self._require_current_end_replay(sid, dedup_key)
 
-                    raise SessionBusyError(sid, busy_items)
+            def check_replay_busy() -> None:
+                self._require_end_not_busy(sid, check_persisted=True)
+
+            if replay is not None:
+                return await self._retire_ended_session(sid, replay, check_busy=None if force else check_replay_busy)
+            if not force:
+                self._require_end_not_busy(sid, check_persisted=False)
             cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
             if cleared > 0:
                 self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
@@ -943,6 +943,14 @@ class CoreV2SessionFacade(
         sid = record.session_id
         if force:
             return await self.end_session(sid, force=True, dedup_key=dedup_key)
+
+        def check_idle() -> None:
+            self._require_end_not_busy(sid, check_persisted=True, extra_busy_check=extra_busy_check)
+
+        def stop_busy_check() -> bool:
+            check_idle()
+            return False
+
         with self._exact_end_fence_scope(sid):
             async with self._turn_lock_for(sid):
                 replay = await self._require_current_end_replay(sid, dedup_key)
@@ -952,7 +960,7 @@ class CoreV2SessionFacade(
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
                 if replay is not None:
-                    return await self._retire_ended_session(sid, replay)
+                    return await self._retire_ended_session(sid, replay, check_busy=check_idle)
                 actor = await self._ensure_actor_for_record(fresh)
                 if actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
@@ -966,35 +974,13 @@ class CoreV2SessionFacade(
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         from agent_bridge.session_manager import SessionBusyError
                         raise SessionBusyError(sid, [])
-                busy_items = self._active_async_busy_items(sid, actor, include_in_flight=True)
-                if busy_items:
-                    from agent_bridge.session_manager import SessionBusyError
-                    raise SessionBusyError(sid, busy_items)
-                if (
-                    sid in self._reattach_pending
-                    or await self._is_adopted_turn_live(sid, actor)
-                    or self._oldest_legacy_managed_created_at(sid) is not None
-                    or self._registry.peek_next_admitted_turn(sid) is not None
-                    or bool(self._registry.list_pending_receipt_turns(sid))
-                ):
+                if sid in self._reattach_pending or await self._is_adopted_turn_live(sid, actor):
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
-                snap = await actor.stop_if_idle(
-                    dedup_key=dedup_key,
-                    extra_busy_check=lambda: (
-                        self._has_active_turn_task(sid)
-                        or self._registry.count_pending_prompts(sid) > 0
-                        or self._oldest_legacy_managed_created_at(sid) is not None
-                        or self._registry.peek_next_admitted_turn(sid) is not None
-                        or bool(self._registry.list_pending_receipt_turns(sid))
-                        or bool(self._active_async_busy_items(sid, actor, include_in_flight=True))
-                        or sid in self._adopted_hosts
-                        or sid in self._reattach_pending
-                        # The caller's own eligibility, re-checked after every await above.
-                        or (extra_busy_check is not None and extra_busy_check())
-                    ),
-                )
-                return await self._retire_ended_session(sid, snap)
+                snap = await actor.stop_if_idle(dedup_key=dedup_key, extra_busy_check=stop_busy_check)
+                self._require_stopped_end_snapshot(snap, actor)
+                self._sync_record(snap, background_recovery_enabled=False)
+                return await self._retire_ended_session(sid, snap, check_busy=check_idle)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)
