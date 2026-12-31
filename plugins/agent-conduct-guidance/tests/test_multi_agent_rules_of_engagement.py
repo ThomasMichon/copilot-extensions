@@ -98,6 +98,10 @@ def test_guidance_remains_static_and_has_no_runtime_activation() -> None:
             "Ad-hoc rescue or incident session has restored the standing owners",
             "Hand custody back explicitly and stand down instead of issuing parallel holds or constraints.",
         ),
+        (
+            "Authorized PR touches sibling directories or plugins in the same repository",
+            "Coordinate only on active uncommitted edits; do not require pre-publication peer or interface acceptance before rebasing, pushing, or entering repository CI and review.",
+        ),
     ],
 )
 def test_skill_retains_explicit_policy_decision_examples(situation: str, required: str) -> None:
@@ -115,6 +119,7 @@ def test_skill_retains_explicit_policy_decision_examples(situation: str, require
         "override a standing owner's operator-granted repair/retry authority unless relaying a verified applicable operator hold",
         "Once an ad-hoc rescue or incident session restores standing owners, explicitly hand custody back and stand down",
         "Never invent verifiers or freeze authorized diagnostic/source/PR work over bookkeeping gaps or missing receipts",
+        "Never require pre-publication interface acceptance, custodian confirmation, or peer sign-off before rebasing, pushing, or reviewing an authorized same-repo PR touching sibling directories or plugins",
         "Preserve Tier 1 limits, review/security gates, holds, and custody",
         "External domains start as proposals requiring explicit admission for both actions and information-flow direction",
     ],

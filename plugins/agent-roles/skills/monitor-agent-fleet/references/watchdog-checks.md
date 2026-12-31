@@ -32,6 +32,16 @@ requires more than the original request did, such as payload and running
 service versions being equal, has added its own prerequisite. Withdraw that
 hold and record the withdrawal.
 
+**Actively unblock instead of inventing or preserving agent-authored gates.**
+Do not manufacture or enforce pre-publication peer sign-offs (such as
+cross-plugin "interface acceptance" or "custodian confirmation") on authorized
+same-repo PRs, and do not promote sub-agent caveats or private session-SQLite
+notes (`hard_gate`, `retain freeze`) into indefinite holds. Only an explicit
+operator hold or a real repository CI, review, CODEOWNERS, or branch-protection
+gate may hold PR rebase, push, or merge; when a recorded hold lacks that
+authority or its prerequisite has already landed, strip it immediately and
+drive the owner forward.
+
 ## Inspect per agent, from persisted state
 
 Read each agent's persisted records, not its live context window: its status
