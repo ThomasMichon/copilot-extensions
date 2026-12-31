@@ -960,14 +960,27 @@ replacement is unsupported.
 A trusted `core_v2` supervisor embedding can opt its `TaskStoreV2` into the
 same epoch for the configured database. The existing store lock holds
 admission through nested SQLite operations; closing an idle stale store
-remains possible. Ordinary supervisor startup is unchanged.
+remains possible.
+
+On Linux, the lifecycle owner can also start a local foreground headless V2
+lane with `agent-dispatch --local supervise --writer-epoch <generation>`.
+The selected generation must already be committed for the queue, worktree
+steering, and status relay databases. A selected lane holds custody across
+each cycle, including outgoing task operations. It refuses incompatible
+scope, configured pool or retained legacy custody, and missing, partial, or
+stale epochs without falling back to ordinary SQLite. After an epoch change,
+the owner must reselect the committed generation; the lane does not discover
+or adopt it on its own. This option does not enroll databases or authorize
+retirement or transfer.
 
 Ordinary coordinator and supervisor startup refuse a database with existing
 epoch enrollment, including an incomplete epoch marker. The legacy retained
-work probe also refuses to migrate such a database. Cooperative refresh on
-an explicitly opted-in coordinator uses that coordinator's selected epoch.
-This does not fence a legacy process that was already running before
-enrollment.
+work probe also refuses to migrate such a database without a selected epoch.
+For an explicitly selected V2 lane, the existing pre-marker ownership
+backfill runs through the guarded connection before classifying retained
+work. Cooperative refresh on an explicitly opted-in coordinator uses that
+coordinator's selected epoch. These checks do not fence a legacy process that
+was already running before enrollment.
 
 An unfinished cursor is finalized before releasing the checkout, including
 an autocommit statement with unconsumed `RETURNING` rows.
