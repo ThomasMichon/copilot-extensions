@@ -784,6 +784,13 @@ application writer. The preparation owner must already hold the same
 installation's cutover lock and supply validated unit-definition and native start
 operations. The definition owner identifies the exact interpreter selected by
 the unit, which must pass a read-only preparation protocol probe before start.
+The loaded `ExecStart` must directly launch that interpreter from its physical
+version slot, so a `current-version` rollback cannot bypass a retained request.
+Pointer-resolving launchers are refused before staging; this does not change
+their ordinary startup. The definition and slot owners must preserve the bound
+entry and slot through retained custody. This slice does not enroll units or
+change their boot or restart policy. The direct entry is a preparation admission
+case, not a recommendation to permanently pin a normal service.
 The native peer proves its PID, birth, invocation, cgroup and
 reserved loopback listener over the existing authenticated Unix channel. Neither
 the incumbent publication nor the application database is changed.
@@ -811,6 +818,21 @@ settle a positively released preparation, or a refusal before listening that
 the native retry reconciled, via `reconcile_retained_preparation`. This
 rechecks exact native exit and the incumbent; unknown evidence remains fenced
 for inspection rather than force-cleared.
+
+To qualify the existing rolling units, put a retained-request gate in the
+stable POSIX application launcher, before the ordinary or short-slot selector
+reads `current-version` (`installer-engine/runtime_application_binstubs.py`).
+For the selected native start command, a complete request must bind the exact
+physical preparation handler until verified retirement. An unreadable or
+mismatched request, handler, or bound installation must refuse with typed
+evidence before dispatch; unrelated commands and native starts with no request
+continue through ordinary selection. Native preparation must verify the loaded
+entry and this gate's capability before arming. Qualification should prove that
+an ordinary version change takes effect with no request, a pending request and
+selector rollback still reach the exact writer-free handler on retry, damaged
+or missing bound evidence never invokes the ordinary writer, and verified
+retirement restores ordinary version selection. No boot unit rewrite or
+permanent change to the manager's retry policy is needed for that boundary.
 
 ### `zdd.diagnostics` -- daemon-health audit + repair
 

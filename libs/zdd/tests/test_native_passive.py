@@ -70,7 +70,11 @@ else:
 def short_root() -> Iterator[Path]:
     # AF_UNIX has a 108-byte pathname limit, including the runner's temp prefix.
     with tempfile.TemporaryDirectory(prefix="native-passive-test-", dir="/tmp") as name:
-        yield Path(name)
+        root = Path(name)
+        interpreter = root / "versions/1.2.3/bin/python"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.symlink_to(sys.executable)
+        yield root
 
 
 def _incumbent(root: Path, port: int) -> routing.Endpoint:
@@ -81,8 +85,13 @@ def _incumbent(root: Path, port: int) -> routing.Endpoint:
     return old
 
 
-def _interpreter(_unit: NativeUnit) -> Path:
-    return Path(sys.executable)
+def _interpreter(unit: NativeUnit) -> Path:
+    return unit.working_directory / "versions/1.2.3/bin/python"
+
+
+def _pinned(unit: NativeUnit) -> NativeUnit:
+    command = ("agent_bridge", "start") if unit.name.startswith("agent-bridge") else ("agent_dispatch", "serve")
+    return replace(unit, entrypoint=(str(_interpreter(unit)), "-I", "-B", "-m", *command))
 
 
 def _admitted() -> StartAdmission:
@@ -116,7 +125,7 @@ def test_late_maintenance_refusal_leaves_no_startup_fence(
         return StartAdmission.ALLOWED
 
     def inspect(unit: str, timeout: float) -> NativeUnit:
-        return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
+        return _pinned(NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root))
 
     def forbidden(*args: object) -> NoReturn:
         pytest.fail("late maintenance inhibition must never start the unit")
@@ -261,7 +270,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
 
         monkeypatch.setattr(NativeUnit, "peer", exact_peer)
 
-        def inspect(name: str, timeout: float) -> NativeUnit:
+        def observe(name: str, timeout: float) -> NativeUnit:
             nonlocal stop_post_seen
             assert name == unit and timeout > 0
             if child is None:
@@ -288,6 +297,9 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             return NativeUnit(
                 unit, "active", "running", child.pid, "/" + unit, "1" * 32, root / unit, root,
             )
+
+        def inspect(name: str, timeout: float) -> NativeUnit:
+            return _pinned(observe(name, timeout))
 
         def start(change: NativeUnit, timeout: float) -> None:
             nonlocal child
@@ -316,8 +328,11 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 assert routing.routing_table_path(root).read_bytes() == before
                 assert child is not None and child.wait(timeout=1) == 0
                 if settlement == "restart":
+                    (root / "current-version").write_text("1.2.2\n", encoding="ascii")
+                    entrypoint = inspect(unit, 1).entrypoint
+                    assert entrypoint and "/versions/1.2.3/" in entrypoint[0]
                     retry = subprocess.run(
-                        [sys.executable, "-c", _CHILD, str(root), unit, "retry"],
+                        [entrypoint[0], "-c", _CHILD, str(root), unit, "retry"],
                         env={**os.environ, "INVOCATION_ID": "2" * 32},
                         capture_output=True, timeout=5, check=True,
                     )
@@ -337,7 +352,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                     with CutoverLock(root) as lease:
                         native_passive.reconcile_retained_preparation(
                             selected, held["id"], lease=lease, verify_definition=_interpreter,
-                            read_unit=lambda _name, _timeout: after,
+                            read_unit=lambda _name, _timeout: _pinned(after),
                         )
                     assert not selected.stage.exists()
                     assert routing.routing_table_path(root).read_bytes() == before
@@ -376,7 +391,7 @@ def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(
     starts: list[str] = []
 
     def inspect(name: str, timeout: float) -> NativeUnit:
-        return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root)
+        return _pinned(NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root))
 
     def start(unit: NativeUnit, timeout: float) -> None:
         starts.append(unit.name)
@@ -390,6 +405,45 @@ def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(
             )
     assert starts == [unit]
     assert (selected.stage / "request.json").is_file()
+    assert routing.routing_table_path(root).read_bytes() == before
+
+
+@pytest.mark.parametrize("command", ["global-launcher", "missing", "ambiguous"])
+def test_unpinned_native_start_refuses_before_leaving_a_rollback_fence(
+    short_root: Path, supported_runtime: None, command: str,
+) -> None:
+    root = short_root
+    old = _incumbent(root, 9101)
+    before = routing.routing_table_path(root).read_bytes()
+    name = "agent-bridge.service"
+    selected = native_passive.SelectedService(root, root, name, "1.2.3")
+    current = root / "current-version"
+    current.write_text("1.2.3\n", encoding="ascii")
+    starts: list[str] = []
+
+    def inspect(unit: str, timeout: float) -> NativeUnit:
+        state = NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
+        if command == "global-launcher":
+            return replace(state, entrypoint=(str(root / "bin/agent-bridge"), "start"))
+        if command == "ambiguous":
+            pinned = _pinned(state).entrypoint
+            assert pinned is not None
+            return replace(state, entrypoint=(*pinned, "--other-entry"))
+        return state
+
+    def start(unit: NativeUnit, timeout: float) -> None:
+        starts.append(unit.name)
+        current.write_text("1.2.2\n", encoding="ascii")
+        raise TimeoutError("start uncertain; a retry would select the old generation")
+
+    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="generation-pinned") as refusal:
+        native_passive.prepare_native_unit(
+            selected, old, 9102, lease=lease, verify_definition=_interpreter,
+            start_selected=start, admit_start=_admitted, timeout=5, read_unit=inspect,
+        )
+    assert refusal.value.report()["reason"] == "native-startup-not-generation-pinned"
+    assert starts == [] and not selected.stage.exists()
+    assert current.read_text(encoding="ascii") == "1.2.3\n"
     assert routing.routing_table_path(root).read_bytes() == before
 
 
@@ -471,7 +525,7 @@ def test_native_manager_retry_diagnoses_a_refused_bind_without_replaying_it(
     attempts: list[subprocess.CompletedProcess[bytes]] = []
 
     def inspect(unit: str, timeout: float) -> NativeUnit:
-        return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
+        return _pinned(NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root))
 
     def start(unit: NativeUnit, timeout: float) -> None:
         attempts.append(subprocess.run(
@@ -512,7 +566,7 @@ def test_native_manager_retry_diagnoses_a_refused_bind_without_replaying_it(
         with CutoverLock(root) as lease:
             native_passive.reconcile_retained_preparation(
                 selected, report["id"], lease=lease, verify_definition=_interpreter,
-                read_unit=lambda _name, _timeout: settled,
+                read_unit=lambda _name, _timeout: _pinned(settled),
             )
         assert not selected.stage.exists()
         assert routing.routing_table_path(root).read_bytes() == before
@@ -541,7 +595,7 @@ def test_mixed_version_runtime_refuses_without_request_or_native_start(short_roo
     selected = native_passive.SelectedService(root, root, "agent-dispatch.service", "unsupported")
 
     def inspect(name: str, timeout: float) -> NativeUnit:
-        return NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root)
+        return _pinned(NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root))
 
     def start(unit: NativeUnit, timeout: float) -> None:
         pytest.fail("unqualified selected executable must not start")
@@ -564,7 +618,7 @@ def test_changes_during_second_runtime_probe_never_start_the_unit(
     old = _incumbent(root, 9101)
     name = "agent-dispatch.service"
     selected = native_passive.SelectedService(root, root, name, "1.2.3")
-    initial = NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root)
+    initial = _pinned(NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root))
     observed = initial
     probes = 0
 
@@ -617,7 +671,7 @@ def test_unchanged_stop_post_uses_capped_poll_backoff(
         return snapshot
 
     monkeypatch.setattr(time, "sleep", waits.append)
-    executable = Path(sys.executable)
+    executable = _interpreter(started)
     native_passive._wait_for_clean_exit(
         selected, started, RuntimeSupport(executable, _signature(executable)), _interpreter,
         inspect, Deadline(10),

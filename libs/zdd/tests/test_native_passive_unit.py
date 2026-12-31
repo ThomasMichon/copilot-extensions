@@ -11,6 +11,8 @@ import pytest
 from zdd.native_passive_unit import NativePreparationError, read_native_unit
 
 UNIT = "agent-dispatch.service"
+PYTHON = "/fixture/install/versions/1.2.3/bin/python"
+COMMAND = f"path={PYTHON} ; argv[]={PYTHON} -I -B -m agent_dispatch serve ; ignore_errors=no"
 FIELDS = {
     "Id": UNIT, "Type": "simple", "Restart": "on-failure", "RestartForceExitStatus": "",
     "LoadState": "loaded", "UnitFileState": "enabled", "NeedDaemonReload": "no",
@@ -18,6 +20,7 @@ FIELDS = {
     "InvocationID": "", "FragmentPath": "/fixture/units/agent-dispatch.service",
     "WorkingDirectory": "/fixture/install", "Job": "", "NRestarts": "2",
     "Result": "success", "ExecMainPID": "0", "ExecMainCode": "0", "ExecMainStatus": "0",
+    "ExecStart": f"{{ {COMMAND} ; pid=0 }}",
 }
 
 
@@ -32,6 +35,7 @@ def test_read_native_unit_distinguishes_inactive_running_and_exact_clean_exit(
     running = _reply({
         **FIELDS, "ActiveState": "active", "SubState": "running", "MainPID": "42",
         "ControlGroup": "/fixture.slice/agent-dispatch.service", "InvocationID": "1" * 32,
+        "ExecStart": f"{{ {COMMAND} ; pid=42 }}",
     })
     exited = _reply({**FIELDS, "ExecMainPID": "42", "ExecMainCode": "1"})
     process = Mock(side_effect=[_reply(FIELDS), running, exited])
@@ -39,9 +43,20 @@ def test_read_native_unit_distinguishes_inactive_running_and_exact_clean_exit(
     idle, active, terminal = (read_native_unit(UNIT, 10) for _ in range(3))
     assert idle.main_pid == 0 and idle.job == 0 and not idle.clean_exit_of(active)
     assert active.main_pid == 42 and active.invocation == "1" * 32
+    assert active.entrypoint == idle.entrypoint == (PYTHON, "-I", "-B", "-m", "agent_dispatch", "serve")
     assert active.working_directory == Path("/fixture/install") and terminal.clean_exit_of(active)
     assert all(call.args[0][:4] == ["systemctl", "--user", "show", "--all"] for call in process.call_args_list)
     assert all(call.kwargs["timeout"] == 3 for call in process.call_args_list)
+
+
+@pytest.mark.parametrize("start", [
+    "", f"{{ {COMMAND} ; pid=0 }} {{ {COMMAND} ; pid=0 }}",
+    f"{{ {COMMAND.replace('ignore_errors=no', 'ignore_errors=yes')} ; pid=0 }}",
+    f"{{ {COMMAND.replace('argv[]=', 'argv[]=/some-wrapper ')} ; pid=0 }}",
+])
+def test_ambiguous_loaded_start_is_not_pinnable(monkeypatch: pytest.MonkeyPatch, start: str) -> None:
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=_reply({**FIELDS, "ExecStart": start})))
+    assert read_native_unit(UNIT, 1).entrypoint is None
 
 
 @pytest.mark.parametrize("changes", [

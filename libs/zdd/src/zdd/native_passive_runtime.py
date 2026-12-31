@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .native_passive_unit import NativePreparationError, linux_uid
+from .native_passive_unit import NativePreparationError, NativeUnit, PreparationReason, linux_uid
 
 _SCHEMA = "zdd.native-passive-preparation"
 
@@ -62,18 +62,40 @@ class RuntimeSupport:
             raise NativePreparationError("selected preparation interpreter changed")
 
 
+def _service_entrypoint(unit: str) -> tuple[str, str, str]:
+    if unit == "agent-bridge.service" or unit.startswith("agent-bridge-"):
+        return "agent-bridge", "agent_bridge", "start"
+    if unit == "agent-dispatch.service" or unit.startswith("agent-dispatch-"):
+        return "agent-dispatch", "agent_dispatch", "serve"
+    raise NativePreparationError("selected preparation runtime has no probe contract")
+
+
+def require_pinned_start(unit: NativeUnit, executable: Path, root: Path) -> None:
+    """The loaded native command must not resolve current-version on a restart."""
+    _, module, verb = _service_entrypoint(unit.name)
+    if isinstance(executable, Path) and executable.is_relative_to(root / "versions"):
+        slot = executable.parent.parent
+        if slot.name == ".venv":
+            slot = slot.parent
+        if (
+            slot.parent == root / "versions" and executable.parent.name == "bin"
+            and executable.name in ("python", "python3") and ".." not in executable.parts
+            and unit.entrypoint == (str(executable), "-I", "-B", "-m", module, verb)
+        ):
+            return
+    raise NativePreparationError(
+        "selected native startup is not generation-pinned",
+        next_action="qualify-generation-pinned-native-startup", reason=PreparationReason.NATIVE_STARTUP_UNPINNED,
+    )
+
+
 def probe_runtime(
     executable: Path, unit: str, generation: str, root: Path, timeout: float,
 ) -> RuntimeSupport:
     """Require the selected runtime's exact standalone preparation capability."""
     if not isinstance(executable, Path):
         raise NativePreparationError("selected definition did not identify its interpreter")
-    if unit == "agent-bridge.service" or unit.startswith("agent-bridge-"):
-        service, module = "agent-bridge", "agent_bridge"
-    elif unit == "agent-dispatch.service" or unit.startswith("agent-dispatch-"):
-        service, module = "agent-dispatch", "agent_dispatch"
-    else:
-        raise NativePreparationError("selected preparation runtime has no probe contract")
+    service, module, _ = _service_entrypoint(unit)
     try:
         witness = RuntimeSupport(executable, _signature(executable))
         result = subprocess.run(

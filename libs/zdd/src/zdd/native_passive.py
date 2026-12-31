@@ -20,7 +20,7 @@ from pathlib import Path
 from . import breadcrumb, process_exit, routing
 from .cutover_lock import CutoverBorrowError, CutoverLock, lock_path
 from .diagnostics import process_start_time
-from .native_passive_runtime import RuntimeSupport, probe_runtime
+from .native_passive_runtime import RuntimeSupport, probe_runtime, require_pinned_start
 from .native_passive_stage import locked_stage, sync_directory
 from .native_passive_unit import NativePreparationError, NativeUnit, PreparationReason, linux_uid, read_native_unit
 from .private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
@@ -478,7 +478,7 @@ def reconcile_retained_preparation(
         prior = PeerIdentity(claim["pid"], claim["birth"], str(linux_uid()))
         unit = inspect(selected.unit, 2.0)
         selected.verify_unit(unit)
-        verify_definition(unit)
+        require_pinned_start(unit, verify_definition(unit), selected.root)
         if (
             type(last.get("restarts")) is not int or not isinstance(last.get("invocation"), str)
             or re.fullmatch(r"[a-f0-9]{32}", last["invocation"]) is None
@@ -486,7 +486,7 @@ def reconcile_retained_preparation(
             raise NativePreparationError("prior native preparation invocation is unavailable")
         previous = NativeUnit(
             unit.name, "active", "running", peer.pid, "", last["invocation"],
-            unit.fragment, unit.working_directory, restarts=last["restarts"],
+            unit.fragment, unit.working_directory, restarts=last["restarts"], entrypoint=unit.entrypoint,
         )
         if (
             _claim_data(request, peer, previous) != last or not unit.clean_exit_of(previous)
@@ -616,6 +616,8 @@ def prepare_native_unit(
 
     The definition owner must return the exact interpreter the verified unit
     selects. That interpreter must answer the read-only preparation probe.
+    The loaded entry must directly launch it, without a rollback-sensitive
+    selector, and the definition owner must preserve it during retained custody.
     The start authority must refuse if the supplied exact unit state changed;
     admission comes from that owner's existing scoped controls.
     """
@@ -651,9 +653,9 @@ def prepare_native_unit(
         or initial.main_pid != 0 or initial.job != 0
     ):
         raise NativePreparationError("selected native service is not independently inactive")
-    runtime = probe_runtime(
-        verify_definition(initial), selected.unit, selected.generation, selected.root, deadline.remaining(),
-    )
+    executable = verify_definition(initial)
+    require_pinned_start(initial, executable, selected.root)
+    runtime = probe_runtime(executable, selected.unit, selected.generation, selected.root, deadline.remaining())
     try:
         lease.require_owned()
         _verify_predecessor(selected, request)
@@ -678,6 +680,8 @@ def prepare_native_unit(
             time.sleep(deadline.wait_slice())
         unit = inspect(selected.unit, deadline.remaining())
         selected.verify_unit(unit)
+        if unit.entrypoint != initial.entrypoint:
+            raise NativePreparationError("selected native startup changed during preparation")
         runtime.verify_unchanged(verify_definition(unit))
         peer = unit.peer()
         if peer.pid == predecessor.pid or peer.pid == request.owner.pid or unit.invocation == initial.invocation:

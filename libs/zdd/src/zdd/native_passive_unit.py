@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path, PurePosixPath
 
@@ -21,6 +22,7 @@ class PreparationReason(Enum):
     REQUEST_DEADLINE = "request-deadline-unavailable"
     NATIVE_INVOCATION = "native-invocation-mismatch"
     NATIVE_MANAGER = "native-manager-evidence-unavailable"
+    NATIVE_STARTUP_UNPINNED = "native-startup-not-generation-pinned"
     INCUMBENT = "incumbent-ownership-changed"
     CUTOVER_OWNER = "cutover-owner-changed"
     MAINTENANCE = "maintenance-inhibited"
@@ -69,6 +71,7 @@ class NativeUnit:
     exec_main_pid: int = 0
     exec_code: int = 0
     exec_status: int = 0
+    entrypoint: tuple[str, ...] | None = field(default=None, repr=False)
 
     def peer(self) -> PeerIdentity:
         group = PurePosixPath(self.cgroup)
@@ -94,7 +97,7 @@ class NativeUnit:
 
     def _same_successful_main_exit(self, started: NativeUnit) -> bool:
         return (
-            self.name == started.name and self.fragment == started.fragment
+            self.name == started.name and self.fragment == started.fragment and self.entrypoint == started.entrypoint
             and self.working_directory == started.working_directory
             and self.main_pid == 0 and self.job == 0 and self.restarts == started.restarts
             and self.exec_main_pid == started.main_pid and self.exec_code == 1
@@ -115,6 +118,19 @@ class NativeUnit:
         )
 
 
+def _entrypoint(value: str) -> tuple[str, ...] | None:
+    # Timing and PID fields in the manager's command record change on every invocation.
+    command = re.fullmatch(
+        r"\{\s*path=([^;{}\\\r\n]+?)\s*;\s*argv\[\]=([^;{}\\\r\n]+?)\s*;"
+        r"\s*ignore_errors=no\s*;[^{}\r\n]*\}",
+        value,
+    )
+    if command is None:
+        return None
+    argv = tuple(shlex.split(command[2]))
+    return argv if argv and argv[0] == command[1] else None
+
+
 def read_native_unit(name: str, timeout: float) -> NativeUnit:
     """Read the selected user-manager definition and invocation without mutation."""
     if not re.fullmatch(r"agent-(bridge|dispatch)(?:-[a-f0-9]{12})?\.service", name):
@@ -124,7 +140,7 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
         "LoadState", "UnitFileState",
         "NeedDaemonReload", "ActiveState",
         "SubState", "MainPID", "ControlGroup", "InvocationID", "FragmentPath", "WorkingDirectory",
-        "Job", "NRestarts", "Result", "ExecMainPID", "ExecMainCode", "ExecMainStatus",
+        "Job", "NRestarts", "Result", "ExecMainPID", "ExecMainCode", "ExecMainStatus", "ExecStart",
     )
     try:
         result = subprocess.run(
@@ -155,6 +171,7 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
             Path(values["WorkingDirectory"]),
             int(values["Job"] or "0"), int(values["NRestarts"]), values["Result"],
             int(values["ExecMainPID"]), int(values["ExecMainCode"]), int(values["ExecMainStatus"]),
+            _entrypoint(values["ExecStart"]),
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         raise NativePreparationError(
