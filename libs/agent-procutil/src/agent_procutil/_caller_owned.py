@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from agent_procutil._native_types import DescriptorStream, FcntlAPI
 
 _MAX_REQUEST = 16 * 1024 * 1024
-_ERRORS = frozenset({"strict", "replace", "ignore", "backslashreplace"})
+_ERRORS = ("strict", "replace", "ignore", "backslashreplace")
 _lifetime_lock = threading.Lock()
 _lifetime_writers: set[int] = set()
 _lifetime_readers: set[int] = set()
@@ -573,28 +573,23 @@ def run(
         if on_settled is not None:
             on_settled()
         raise
-    payload = input_bytes if input_bytes is not None else input_text
-    if os.name == "nt":
+    if os.name == "nt" or borrow_parent_scope:
+        nt = os.name == "nt"
         try:
             return _run_owned(
-                argv, timeout=timeout, input_text=payload, capture=capture,
-                capture_limits=(max_stdout_bytes, max_stderr_bytes),
-                on_settled=on_settled, allow_daemon_breakaway=allow_daemon_breakaway,
+                argv, timeout=timeout, input_text=input_bytes if input_bytes is not None else input_text,
+                capture=capture, capture_limits=(max_stdout_bytes, max_stderr_bytes),
+                on_settled=on_settled, allow_daemon_breakaway=nt and allow_daemon_breakaway,
+                inherit_process_group=not nt, borrow_parent_scope=not nt,
                 binary=binary, stdin_stream=stdin_stream, stdout_stream=stdout_stream,
                 budget=execution_budget, cwd=cwd, env=env, stdout_fd=stdout_fd, errors=errors,
             )
         except _PreparationTimeout as error:
+            if not nt:
+                raise
             if on_settled is not None:
                 on_settled()
             raise subprocess.TimeoutExpired(argv, cast(float, timeout)) from error
-    if borrow_parent_scope:
-        return _run_owned(
-            argv, timeout=timeout, input_text=payload, capture=capture,
-            capture_limits=(max_stdout_bytes, max_stderr_bytes),
-            inherit_process_group=True, borrow_parent_scope=True, budget=budget,
-            binary=binary, cwd=cwd, env=env, stdin_stream=stdin_stream,
-            stdout_stream=stdout_stream, stdout_fd=stdout_fd, errors=errors,
-        )
     reader = writer = None
     launch_attempted = False
     preparation_refused = False
