@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import sys
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 if TYPE_CHECKING:
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
     from .supervisor import SupervisorV2
 
 log = logging.getLogger("agent-dispatch.core-v2.supervisor")
+DEFAULT_DEHYDRATION_CYCLE_BUDGET_SECONDS = 120.0 if sys.platform == "win32" else 15.0
 
 _AttT = TypeVar("_AttT")
 
@@ -33,7 +35,7 @@ class _SupervisorDehydrationMixin:
         *,
         suspended_dehydrate_after_seconds: float | None,
         max_dehydrations_per_cycle: int,
-        dehydration_cycle_budget_seconds: float,
+        dehydration_cycle_budget_seconds: float | None,
     ) -> None:
         sup = cast("SupervisorV2", self)
         sup._suspended_dehydrate_after_seconds = (
@@ -45,7 +47,12 @@ class _SupervisorDehydrationMixin:
         sup._dehydrate_failures = {}
         sup._dehydrate_next_retry = {}
         sup._max_dehydrations_per_cycle = max(1, int(max_dehydrations_per_cycle))
-        sup._dehydration_cycle_budget_s = max(1.0, float(dehydration_cycle_budget_seconds))
+        budget = (
+            DEFAULT_DEHYDRATION_CYCLE_BUDGET_SECONDS
+            if dehydration_cycle_budget_seconds is None
+            else float(dehydration_cycle_budget_seconds)
+        )
+        sup._dehydration_cycle_budget_s = max(1.0, budget)
         sup._dehydrate_cursor = 0
         sup._dehydrate_cycle_attempts = 0
         sup._dehydrate_cycle_deadline = 0.0
