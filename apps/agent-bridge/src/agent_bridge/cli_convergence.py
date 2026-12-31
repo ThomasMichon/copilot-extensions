@@ -464,21 +464,40 @@ def _select_send_admission_identity(
                     )
                 return identity
             return None
-        with contextlib.suppress(Exception):
+        try:
             client = get_client(ensure=False)
             if bool(routing.get("bridge_enabled")):
-                resolve_bridge = getattr(client, "resolve_bridge", None)
-                if callable(resolve_bridge):
-                    host = routing.get("host")
-                    loc: dict[str, object] = {"hosts": [host]} if host else {"local_only": True}
-                    resolved = resolve_bridge(
-                        target_str,
-                        **loc,
-                        project=routing.get("project"),
-                        machine=routing.get("machine"),
-                        namespace=routing.get("namespace"),
-                        all_projects=bool(routing.get("all_projects", False)),
-                    )
+                if callable(getattr(client, "resolve_bridge", None)):
+                    from .bridge_cli_resolution import project_is_explicit, resolve_cli_bridge
+                    from .bridge_send_cli import _refuse_selection_error
+                    from .client import BridgeClientError
+
+                    host_val = routing.get("host")
+                    host = str(host_val) if isinstance(host_val, str) and host_val else None
+                    all_projects = bool(routing.get("all_projects", False))
+                    try:
+                        resolved = resolve_cli_bridge(
+                            client,
+                            target_str,
+                            scope={
+                                "project": routing.get("project"),
+                                "machine": routing.get("machine"),
+                                "namespace": routing.get("namespace"),
+                                "all_projects": all_projects,
+                            },
+                            hosts=[host] if host else None,
+                            local_only=not host,
+                            project_inferred=not all_projects and not project_is_explicit(args, core),
+                        )
+                    except BridgeClientError as exc:
+                        detail = exc.detail if isinstance(exc.detail, dict) else {}
+                        if detail.get("reason") in (
+                            "bridge_not_found",
+                            "ambiguous_bridge_selector",
+                            "bridge_inventory_incomplete",
+                        ):
+                            _refuse_selection_error(args, exc)
+                        raise
                     resolved_bridge: Any = (
                         resolved.get("bridge") if isinstance(resolved, Mapping) else None
                     )
@@ -499,6 +518,12 @@ def _select_send_admission_identity(
                             "kind": "bridge",
                             "bridge_row": dict(resolved_bridge),
                         }
+                        if (
+                            not all_projects
+                            and not project_is_explicit(args, core)
+                            and resolved_bridge.get("project") is None
+                        ):
+                            ws_identity["projectless_managed_fallback"] = True
                         if (
                             not resolved_bridge.get("managed_session_id")
                             and resolved_bridge.get("registered_session_id")
@@ -527,6 +552,10 @@ def _select_send_admission_identity(
                             live_identity, args, core, client, include_reply_to=True,
                         )
                         return live_identity
+        except SendRefused:
+            raise
+        except Exception:
+            pass
     if target_str.startswith("live:"):
         peer_identity: dict[str, Any] = {"kind": "live_peer", "target": target_str}
         _pin_live_inbox_fields(peer_identity, args, core, None, include_reply_to=False)
@@ -692,6 +721,12 @@ def run_converged_send(
     fp = BridgeKeyLedger.fingerprint(_normalized_send_request(args, core, routing, prompt or ""))
     ledger = BridgeKeyLedger()
 
+    from .bridge_cli_resolution import reject_explicit_project_fallback_replay
+
+    reject_explicit_project_fallback_replay(
+        ledger, scope, clean_key, args, core, routing, _select_send_admission_identity,
+    )
+
     def _reconcile() -> BridgeReconcileResult:
         persisted_now = ledger.get_admission_identity(scope, clean_key)
         return _reconcile_bridge_send(args, core, routing, prompt or "", clean_key, persisted_now)
@@ -701,6 +736,16 @@ def run_converged_send(
     except (ValueError, RuntimeError) as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         sys.exit(2)
+    reject_explicit_project_fallback_replay(
+        ledger,
+        scope,
+        clean_key,
+        args,
+        core,
+        routing,
+        _select_send_admission_identity,
+        release_token=token if replay is None else None,
+    )
     if replay is not None:
         if getattr(args, "json", False):
             print(json.dumps(replay, indent=2, sort_keys=True))
