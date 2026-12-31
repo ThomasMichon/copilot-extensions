@@ -119,6 +119,16 @@ def configure_end_launch_birth(
                 (sid, launch_id, created, venue, retired),
             ).rowcount == 1
 
+    def has_unpublished(launch_id: str) -> bool:
+        with closing(_open_custody_db(uri)) as conn:
+            return conn.execute(
+                "SELECT 1 FROM v2_owned_launch_origins o "
+                "LEFT JOIN v2_launch_lineage l USING (session_id) "
+                "WHERE o.session_id=? AND o.launch_id=? AND o.created_at=? AND o.venue_id=? "
+                "AND o.launch_id IS NOT l.launch_id",
+                (sid, launch_id, created, venue),
+            ).fetchone() is not None
+
     def remember(reg: HostRegistration) -> HostRegistration | None:
         if (
             reg.session_id != sid or reg.host_pid <= 1 or not reg.host_start_ticks
@@ -167,12 +177,16 @@ def configure_end_launch_birth(
     async def discard_retired_origin(launch_id: str) -> bool:
         return await coordinator._run_store(discard_unpublished, launch_id, retired=True)
 
+    async def has_unpublished_origin(launch_id: str) -> bool:
+        return await coordinator._run_store(has_unpublished, launch_id)
+
     async def record_birth(reg: HostRegistration) -> HostRegistration | None:
         return await coordinator._run_store(remember, reg)
 
     actor._record_launch_origin = record_origin
     actor._discard_launch_origin = discard_origin
     actor._discard_retired_launch_origin = discard_retired_origin
+    actor._has_unpublished_launch_origin = has_unpublished_origin
     actor._remember_launch_birth = record_birth
     if record.launch_id is not None:
         actor._verified_launch_birth = retained_launch_birth(registry, record, record.launch_id)
@@ -180,23 +194,30 @@ def configure_end_launch_birth(
 
 async def stop_interrupted_launch(actor: SessionActor, reg: HostRegistration) -> None:
     """An ordinary stop won the admission race for a launch that never bound."""
-    import asyncio
-
-    transport = actor._transport
     try:
-        stopped = await transport.stop_host(reg)
+        stopped = await actor._transport.stop_host(reg)
     except TransportUnavailableError:
         stopped = False
     if not stopped:
         actor._registration, actor._launch_id, actor._confirmed_stopped = reg, reg.launch_id, False
         return
+    await settle_retired_launch_origin(actor, reg)
+
+
+async def settle_retired_launch_origin(actor: SessionActor, reg: HostRegistration) -> None:
+    import asyncio
+
+    transport = actor._transport
     discard = actor._discard_retired_launch_origin
+    unpublished = actor._has_unpublished_launch_origin
     strict = getattr(transport, "list_registrations_for_end", None)
     confirm = getattr(transport, "confirm_end_absence", None)
-    if discard is None or not callable(strict) or not callable(confirm):
+    if discard is None or unpublished is None or not callable(strict) or not callable(confirm):
         return
 
     async def settle_origin() -> bool:
+        if not await unpublished(reg.launch_id):
+            return False
         registrations = await strict(reg.session_id)
         if any(other.launch_id == reg.launch_id for other in registrations):
             return False

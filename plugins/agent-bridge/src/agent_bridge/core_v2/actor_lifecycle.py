@@ -17,6 +17,7 @@ from .actor_types import (
     invoke_driver_interrupt,
 )
 from .operations import OperationStatus, payload_hash
+from .session_lineage import settle_retired_launch_origin
 from .transports import DispatchGuardedLaunch, HostRegistration, LaunchOriginUnconfirmed, TransportUnavailableError
 from .transports import select_registration
 
@@ -952,6 +953,8 @@ class _SessionActorLifecycleMixin:
                         stopped = await exact_stop(reg, before_dispatch=before_dispatch)
                 else:
                     stopped = await actor._transport.stop_host(reg)
+                    if stopped and not actor._ensure_lock.locked():
+                        await settle_retired_launch_origin(actor, reg)
             except BaseException:
                 if end_registration is not None and actor._stop_generation != generation:
                     actor._registration = reg

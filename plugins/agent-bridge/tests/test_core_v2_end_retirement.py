@@ -1867,6 +1867,86 @@ async def test_stop_racing_launch_retires_only_a_proven_absent_origin(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("confirm", [False, True])
+@pytest.mark.parametrize("resuming", [False, True])
+async def test_ordinary_stop_retires_confirmed_unpublished_origin_recovered_after_restart(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirm: bool, resuming: bool,
+) -> None:
+    sid = "stop-same-launch-after-lost-reply"
+    attaching, release = asyncio.Event(), asyncio.Event()
+
+    class LostLaunch(_FakeTransport):
+        async def launch(self, **kwargs: Any) -> HostRegistration:
+            reg = await super().launch(**kwargs)
+            if self.launch_calls == 1:
+                raise TransportUnavailableError("fixture: lost initial launch reply")
+            return reg
+
+        async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+            if not confirm and self.stop_calls:
+                raise TransportUnavailableError("fixture: strict census unavailable")
+            return await super().list_registrations_for_end(session_id)
+
+    transport = LostLaunch()
+    before, db = reopen_facade(transport)
+    try:
+        record = before._registry.upsert(
+            session_id=sid, venue_id=transport.venue_id, cwd=str(tmp_path), secret_hex="00" * 32,
+        )
+        actor = await before._ensure_actor_for_record(record)
+        with pytest.raises(TransportUnavailableError, match="lost initial launch reply"):
+            await actor.ensure()
+        original = transport.registrations[sid].launch_id
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    workers: list[asyncio.Task[Any]] = []
+    try:
+        actor = await after._ensure_actor_for_record(after._require_record(sid))
+        if resuming:
+            async def block_attach(*args: Any) -> Any:
+                attaching.set()
+                await release.wait()
+                return await _fake_attach(*args)
+
+            async def stop_started() -> None:
+                while not actor._stop_generation:
+                    await asyncio.sleep(0)
+
+            monkeypatch.setattr(after.engine._reconciler, "_attach_fn", block_attach)
+            workers.append(asyncio.create_task(after.resume_session(sid)))
+            await asyncio.wait_for(attaching.wait(), 2)
+            workers.append(asyncio.create_task(actor.stop()))
+            await asyncio.wait_for(stop_started(), 2)
+            release.set()
+            with pytest.raises(SessionStoppedError):
+                await workers[0]
+            assert (await workers[1]).state is SessionState.STOPPED
+        else:
+            assert (await actor.stop()).state is SessionState.STOPPED
+        assert sid not in transport.registrations and transport.launch_calls == 1
+        row = after._registry._conn.execute(
+            "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+        ).fetchone()
+        if confirm:
+            assert row is None
+            await after.resume_session(sid)
+            assert transport.launch_calls == 2 and transport.registrations[sid].launch_id != original
+        else:
+            assert row is not None and row["launch_id"] == original
+            with pytest.raises(TransportUnavailableError, match="session-end-launch-origin-unconfirmed"):
+                await after.end_session(sid, force=True, dedup_key="after-recovery-stop")
+            assert transport.launch_calls == 1
+    finally:
+        release.set()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

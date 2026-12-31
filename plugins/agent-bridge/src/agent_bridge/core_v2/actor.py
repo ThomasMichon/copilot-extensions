@@ -127,6 +127,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._record_launch_origin: Callable[[str], Awaitable[bool]] | None = None
         self._discard_launch_origin: Callable[[str], Awaitable[bool]] | None = None
         self._discard_retired_launch_origin: Callable[[str], Awaitable[bool]] | None = None
+        self._has_unpublished_launch_origin: Callable[[str], Awaitable[bool]] | None = None
         self._on_passive_retry: Callable[[], None] | None = None
         self._admission_gated_retry = False
         self._passive_cleanup_active = False
@@ -594,14 +595,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 if reconcile.connected is not None:
                     await reconcile.connected.close()
                 if destructive_stop and not self._closing and reconcile.registration is not None:
-                    try:
-                        stopped = await self._transport.stop_host(reconcile.registration)
-                    except TransportUnavailableError:
-                        stopped = False
-                    if not stopped:
-                        self._registration = reconcile.registration
-                        self._launch_id = reconcile.registration.launch_id
-                        self._confirmed_stopped = False
+                    await stop_interrupted_launch(self, reconcile.registration)
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during ensure")
             if reconcile.outcome is ReconcileOutcome.RECONNECTED and reconcile.connected is not None:
                 self._bind_connected(reconcile.connected, birth=birth, reattached=True)
