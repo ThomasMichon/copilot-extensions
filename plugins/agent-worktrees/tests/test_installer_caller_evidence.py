@@ -533,7 +533,7 @@ def test_clipped_tail_boundary_cannot_spoof_terminal_phase(
     assert "installer_tail" not in caller["phases"]
 
 
-@pytest.mark.parametrize("header", [b"client_secret:\n", b"client_secret:\x1b[0m\n", b"api_key:\n", b"access_token:\n", b"ret:\n"])
+@pytest.mark.parametrize("header", [b"client_secret:\n", b"client_secret:\x1b[0m\n", b"31mBea" + b"rer\n", b"api_key:\n", b"access_token:\n", b"ret:\n"])
 def test_tail_boundary_credential_header_omits_value_after_blank_and_chain(
     tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
     header: bytes,
@@ -560,6 +560,7 @@ def test_tail_boundary_credential_header_omits_value_after_blank_and_chain(
     prefix_data = (
         b"client_secret:\n\xff\nRuntimeError: confidential-value\n"
         b"client_secret:\x1b[0m\nRuntimeError: ansi-hdr-value\n"
+        b"Authorization:\x1b[0m\nRuntimeError: ansi-auth-value\n"
         b"RuntimeError: safe prefix failure\n"
     )
     with (tmp_path / "out-cred-prefix").open("wb") as stream:
@@ -575,6 +576,9 @@ def test_tail_boundary_credential_header_omits_value_after_blank_and_chain(
     assert pdiag == "RuntimeError: safe prefix failure"
     assert "confidential-value" not in pdiag
     assert "ansi-hdr-value" not in pdiag
+    assert "ansi-auth-value" not in pdiag
+    pstderr = (Path(pres.diagnostics["directory"]) / "caller-stderr.log").read_text(encoding="utf-8")
+    assert "ansi-auth-value" not in pstderr
 
 
 def test_unusable_tail_falls_back_to_usable_prefix_diagnostic(

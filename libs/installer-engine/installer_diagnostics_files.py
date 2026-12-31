@@ -246,7 +246,10 @@ def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
     first = next((r for r in recs if not _tail_record_is_blank(r)), "")
     c = "".join(_clean_hdr(first).casefold().split())
     omit = split_header.search(first) is not None or (
-        bool(c) and (c.endswith((":", "=")) or any(m.endswith(c) for m in ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")))
+        bool(c) and (
+            c.endswith((":", "="))
+            or any(m.endswith(c) or c.endswith(m) for m in ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic"))
+        )
     )
     kept = []
     for r in recs:
@@ -363,7 +366,7 @@ def record_caller_output(
         active, tail = redact, ch == "stderr_tail"
         lines: list[str] = []
         rec = lines_cls(lambda t, _r=active, _l=lines: _l.append(safe_fn(_r, t)))
-        rec.feed(stderr_tail_records(text, lines_cls._PREFIX) if tail else text)
+        rec.feed(_ANSI.sub("", stderr_tail_records(text, lines_cls._PREFIX) if tail else text))
         rec.finish()
         ik = "installer_tail" if tail else "installer"
         for line in lines:
