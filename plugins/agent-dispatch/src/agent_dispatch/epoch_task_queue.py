@@ -34,7 +34,9 @@ class _EpochConnection(sqlite3.Connection):
     def cursor(self, factory: Callable[[sqlite3.Connection], _Cursor]) -> _Cursor: ...
 
     def cursor(self, factory: Callable[[sqlite3.Connection], sqlite3.Cursor] | None = None) -> sqlite3.Cursor:
-        cursor = super().cursor() if factory is None else super().cursor(factory)
+        if factory is not None and factory is not sqlite3.Cursor:
+            raise WriterEpochRefused("writer checkout requires native SQLite cursors")
+        cursor = super().cursor()
         self._cursors.add(cursor)
         return cursor
 

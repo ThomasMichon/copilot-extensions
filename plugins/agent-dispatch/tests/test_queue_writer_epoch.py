@@ -258,3 +258,25 @@ def test_epoch_checkout_durability_work_stays_constant_with_pool_reuse(
     finally:
         ordinary.close()
         guarded.close()
+
+
+def test_unqualified_cursor_factory_cannot_strand_writer_custody(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    queue = EpochTaskQueue(QueueWriterEpoch(database, 1), reuse_connections=True)
+
+    class FailingCursor(sqlite3.Cursor):
+        def close(self) -> None:
+            raise RuntimeError("unqualified receiver cleanup")
+
+    try:
+        with queue._connect() as conn:
+            with pytest.raises(WriterEpochRefused, match="native SQLite cursors"):
+                conn.cursor(FailingCursor)
+            assert conn.cursor(sqlite3.Cursor).execute("SELECT 1").fetchone()[0] == 1
+        advance_writer_epoch(database, previous=1, successor=2)
+        successor = EpochTaskQueue(QueueWriterEpoch(database, 2))
+        successor.close()
+    finally:
+        queue.close()
