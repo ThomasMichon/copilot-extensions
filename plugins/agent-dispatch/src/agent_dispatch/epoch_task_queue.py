@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar, overload
 from weakref import WeakSet
 
+from .assignment_workspace import RelationshipWriter
 from .queue import TaskQueue, _ClosingConnection, _PooledConnection
 from .queue_common import CreationOutcome, Task
 from .queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused
@@ -142,9 +143,21 @@ class _EpochPooledConnection(_PooledConnection, _EpochConnection):
 class EpochTaskQueue(TaskQueue):
     """Run the actual TaskQueue operations under a receiver's explicit writer epoch."""
 
-    def __init__(self, epoch: QueueWriterEpoch, *, reuse_connections: bool = False) -> None:
+    def __init__(
+        self,
+        epoch: QueueWriterEpoch,
+        *,
+        worker_admission: Callable[[], None] | None = None,
+        relationship_writer: RelationshipWriter | None = None,
+        relationship_authority: str | None = None,
+        reuse_connections: bool = False,
+    ) -> None:
         self._writer_epoch = epoch
-        super().__init__(epoch.database, reuse_connections=reuse_connections)
+        super().__init__(
+            epoch.database, worker_admission=worker_admission,
+            relationship_writer=relationship_writer, relationship_authority=relationship_authority,
+            reuse_connections=reuse_connections,
+        )
 
     def create(self, title: str, **kwargs: Any) -> Task | CreationOutcome:
         # Creation may spill a committed payload and re-read its result

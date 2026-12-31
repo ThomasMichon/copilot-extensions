@@ -1,0 +1,9 @@
+{
+  "comment": "Allow trusted coordinator embeddings to apply the selected queue writer epoch",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
