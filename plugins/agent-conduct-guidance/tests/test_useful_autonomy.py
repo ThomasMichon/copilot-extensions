@@ -84,6 +84,8 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     "personal data mutation",
     "system/elevation changes",
     "own worktree's idle temp/reproducible",
+    "Capture evidence, then restart/retry",
+    "Never read \"no blind replay\" as a ban on recovery",
 ])
 def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str) -> None:
     assert clause in normalized_rule_body("useful-autonomy")
@@ -100,7 +102,16 @@ def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str)
     ),
     (
         "Prior invocation may already have produced effects",
-        "Reconcile through the existing owner with the original identity; do not blindly replay.",
+        "Capture diagnostic evidence and reconcile through the existing owner with the original "
+        "identity before retrying; do not blindly replay while the prior run is active or "
+        "unverified.",
+    ),
+    (
+        "A service or command fails under a cleared class and a restart or retry can restore it",
+        "Capture diagnostic evidence (logs, stderr, exit status, process/custody state) first so "
+        "recovery does not destroy what failed; then let the authorized owner restart an "
+        "identity-verified live wedged target or run a bounded retry once no conflicting "
+        "run/recovery is in flight, and route the root cause separately.",
     ),
     (
         "Low-risk tooling approval is reused for a prototype that mutates personal archives",

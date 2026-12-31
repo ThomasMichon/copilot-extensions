@@ -110,7 +110,7 @@ Keep a bounded row or linked record per environment:
 - Maintenance-window records: `<host, reason, earliest time, expected
   duration; monitor's host-clear report; host-ready; monitor's restore result>`.
 - Pending effect identities, unknown outcomes and reconciliation owners:
-  `<no blind replay or replacement session>`.
+  `<capture failure evidence first; reconcile uncertain outcomes through the original owner or supported original-key recovery before retrying, and separately allow authorized restarts of identity-verified live wedged services; no blind replay or replacement session>`.
 - Failed-install diagnosis and experiments: `<actual mode; selected/serving
   generations; logs/failing boundary; hypotheses, changed inputs and results;
   supported repair or blocker report; original-operation and consumer retest>`.

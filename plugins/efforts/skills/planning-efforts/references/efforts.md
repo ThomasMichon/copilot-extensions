@@ -139,7 +139,12 @@ Existing execution, resource, repository and security owners retain enforcement.
 Capture and validate approvals when received, then stamp the current owner's
 existing checkpoint. Reuse within current scope across ordinary revisions and
 bounded retries; an explicit pin, single attempt, expiry, pause or revocation
-still governs. Unknown effects need owner-led reconciliation, not blind replay.
+still governs. Unknown effects need diagnostic evidence capture and owner-led
+reconciliation before any retry, not blind replay that destroys failure evidence
+or duplicates an unverified non-idempotent write; once evidence is preserved,
+an authorized owner may restart an identity-verified live wedged service, use
+owner-supported idempotency-key recovery, or run a bounded retry once no
+conflicting run/recovery is in flight.
 Deployment, personal/non-source-controlled data, disclosure and external-owner
 effects need applicable explicit clearance; confidence and recoverability are
 not permission.
