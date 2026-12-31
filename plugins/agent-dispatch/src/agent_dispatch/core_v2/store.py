@@ -20,9 +20,11 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
+from ..queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
 from .admission import (
     _cohort_revision_active_conn,
     has_table,
@@ -66,6 +68,7 @@ from .store_lifecycle import _StoreLifecycleMixin
 from .store_reclaim import _StoreReclaimMixin
 from .store_refresh import _StoreRefreshMixin
 from .store_rounds import _StoreRoundsMixin
+from .store_writer_epoch import StoreWriterEpoch
 
 __all__ = [
     "ACTIVE_DEDUP_STATUSES",
@@ -110,25 +113,39 @@ class TaskStoreV2(
 ):
     """Thread-safe SQLite store implementing ``agent-dispatch`` core_v2."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, writer_epoch: QueueWriterEpoch | None = None) -> None:
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        if sys.platform != "win32":
-            if not self._db_path.exists():
-                fd = os.open(self._db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-                os.close(fd)
-            else:
-                os.chmod(self._db_path, 0o600)
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(f"{self._db_path}{suffix}")
-                if sidecar.exists():
-                    os.chmod(sidecar, 0o600)
-        self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            isolation_level=None,
-            check_same_thread=False,
-        )
+        self._writer_scope: StoreWriterEpoch | None = None
+        if writer_epoch is None:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            if sys.platform != "win32":
+                if not self._db_path.exists():
+                    fd = os.open(self._db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                    os.close(fd)
+                else:
+                    os.chmod(self._db_path, 0o600)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{self._db_path}{suffix}")
+                    if sidecar.exists():
+                        os.chmod(sidecar, 0o600)
+            self._lock: AbstractContextManager[object] = threading.RLock()
+            self._conn = sqlite3.connect(
+                str(self._db_path), isolation_level=None, check_same_thread=False,
+            )
+        else:
+            if writer_epoch.database != self._db_path.absolute():
+                raise WriterEpochRefused("supervisor database does not match the selected writer epoch")
+            self._writer_scope = StoreWriterEpoch(writer_epoch)
+            self._lock = self._writer_scope
+            self._conn = self._writer_scope.connection
+        try:
+            with self._lock:
+                self._initialize()
+        except BaseException:
+            self.close()
+            raise
+
+    def _initialize(self) -> None:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000")
         for _attempt in range(10):
@@ -173,7 +190,7 @@ class TaskStoreV2(
                 ).fetchone()
                 is not None
             )
-        if sys.platform != "win32":
+        if self._writer_scope is None and sys.platform != "win32":
             for path_item in (
                 self._db_path,
                 Path(f"{self._db_path}-wal"),
@@ -183,6 +200,9 @@ class TaskStoreV2(
                     os.chmod(path_item, 0o600)
 
     def close(self) -> None:
+        if self._writer_scope is not None:
+            self._writer_scope.close()
+            return
         with self._lock:
             self._conn.close()
 

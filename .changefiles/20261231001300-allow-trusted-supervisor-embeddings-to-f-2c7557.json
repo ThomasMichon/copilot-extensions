@@ -1,0 +1,9 @@
+{
+  "comment": "Allow trusted supervisor embeddings to fence the persistent queue writer",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

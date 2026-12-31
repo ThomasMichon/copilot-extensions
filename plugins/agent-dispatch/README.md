@@ -956,6 +956,12 @@ and native SQLite/WAL handles, including idle pooled handles. Close the prior
 owner's opted-in queue and all its handles before changing the namespace.
 A replacement cannot reuse the old inode's epoch. Uncoordinated pathname
 replacement is unsupported.
+
+A trusted `core_v2` supervisor embedding can opt its `TaskStoreV2` into the
+same epoch for the configured database. The existing store lock holds
+admission through nested SQLite operations; closing an idle stale store
+remains possible. Ordinary supervisor startup is unchanged.
+
 An unfinished cursor is finalized before releasing the checkout, including
 an autocommit statement with unconsumed `RETURNING` rows.
 The owner cannot advance it while an operation is admitted, and a stale

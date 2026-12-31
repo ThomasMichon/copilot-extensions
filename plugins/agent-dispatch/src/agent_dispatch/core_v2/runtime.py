@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ..queue_writer_epoch import QueueWriterEpoch
 from .bridge_adapter import HttpKeyedBridgeClient
 from .models import TaskRecordV2
 from .store import TaskStoreV2
@@ -107,9 +108,10 @@ def create_supervisor_v2(
     bridge_copilot_args: Sequence[str] | None = None,
     bridge_model: str | None = None,
     bridge_effort: str | None = None,
+    writer_epoch: QueueWriterEpoch | None = None,
 ) -> tuple[TaskStoreV2, SupervisorV2]:
     """Build a wired ``(TaskStoreV2, SupervisorV2)`` using concrete bridge and worktree adapters."""
-    store = TaskStoreV2(db_path)
+    store = TaskStoreV2(db_path, writer_epoch=writer_epoch)
     eff_bridge: KeyedBridgeClient = (
         bridge
         if bridge is not None
