@@ -8,7 +8,7 @@ import sys
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from inspect import unwrap
 from pathlib import Path
@@ -25,19 +25,23 @@ from zdd.diagnostics import process_start_time
 from zdd.native_activation import NativeActivation, NativeContinuity
 from zdd.native_passive import Preparation, SelectedService
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
-from zdd.private_protocol import PeerIdentity, PrivateIPCError, Refusal
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
 from zdd.private_unix import UnixListener
 
-from agent_dispatch import __version__, config, native_coordinator_start, server
+from agent_dispatch import __version__, config, native_coordinator_start, queue_writer_epoch, server
 from agent_dispatch.config import Config
 from agent_dispatch.coordinator_worktree_status import register_worktree_status_routes
 from agent_dispatch.coordinator_worktree_steering import register_worktree_steering_routes
+from agent_dispatch.coordinator_writer_stores import CoordinatorWriterStores
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
 from agent_dispatch.events import EventBus
+from agent_dispatch.native_coordinator_transfer import BoundCoordinatorTransfer, NativeCoordinatorWriterTransfer
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
-from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, advance_writer_epoch
+from agent_dispatch.queue_writer_epoch import (
+    QueueWriterEpoch, WriterEpochRefused, WriterEpochTransferUnconfirmed, advance_writer_epoch,
+)
 from agent_dispatch.worktree_status_relay import WorktreeStatusRelayStore
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux native receiver")
@@ -76,7 +80,10 @@ def test_native_owner_refuses_async_callable_before_opening_control(
 
 
 @pytest.mark.parametrize(
-    "case", ["activate", "disconnect", "before-flip", "untransferred", "partial", "unenrolled", "other-writer"],
+    "case", [
+        "activate", "disconnect", "before-flip", "untransferred", "partial", "unenrolled",
+        "wrong-generation", "other-writer", "busy", "changed-attempt", "changed-before-capture",
+    ],
 )
 def test_native_start_needs_private_release_before_opening_the_real_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
@@ -135,8 +142,19 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     )
     preparation = Preparation("fixture", old, port, incumbent, selected.unit, "a" * 32, 1, selected)
     writer = incumbent
+    managed_transfer = case in {
+        "activate", "before-flip", "busy", "changed-attempt", "changed-before-capture", "wrong-generation",
+    }
+    successor_writers = CoordinatorWriterStores(QueueWriterEpoch(database, 2))
+    identities = successor_writers.identities()
 
     def observe(predecessor: routing.Endpoint, successor: routing.Endpoint, _timeout: float) -> NativeContinuity:
+        if managed_transfer:
+            try:
+                with successor_writers.checkout(identities):
+                    return NativeContinuity(predecessor, successor, (owner,), True)
+            except WriterEpochRefused:
+                return NativeContinuity(predecessor, successor, (incumbent,), True)
         return NativeContinuity(predecessor, successor, (writer,), True)
 
     activation = NativeActivation(selected, preparation, lambda *_: unit, observe)
@@ -203,16 +221,39 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
             if job.done():
                 job.result()
             pytest.fail("native control listener did not become ready")
+        if case == "changed-before-capture":
+            capture = NativeCoordinatorWriterTransfer.capture
+
+            def replace_before_capture(
+                self: NativeCoordinatorWriterTransfer, database: Path, endpoint: routing.Endpoint,
+                deadline: Deadline, *, prepared_attempt: str,
+            ) -> BoundCoordinatorTransfer:
+                replaced = breadcrumb.write_breadcrumb(
+                    root, state="conditional-started", old=old.to_dict(), new_port=port,
+                    new_pid=owner.pid, new_process_start_time=owner.start_time,
+                )
+                assert prepared_attempt == started["started_at"] != replaced["started_at"]
+                return capture(self, database, endpoint, deadline, prepared_attempt=prepared_attempt)
+
+            monkeypatch.setattr(NativeCoordinatorWriterTransfer, "capture", replace_before_capture)
         prepare = native_coordinator_start.prepare_native_coordinator(
             listener, candidate, cfg=cfg, timeout=4, attest_ready=attest,
+            writer_transfer=(
+                NativeCoordinatorWriterTransfer(activation, 1, 3 if case == "wrong-generation" else 2)
+                if managed_transfer else None
+            ),
         )
-        if case == "unenrolled":
-            with pytest.raises(PrivateIPCError), prepare:
-                pytest.fail("the predecessor did not own all stores")
-            with pytest.raises(WriterEpochRefused):
+        if case in {"unenrolled", "wrong-generation", "changed-before-capture"}:
+            owner_error = NativePreparationError if case == "changed-before-capture" else PrivateIPCError
+            with pytest.raises(owner_error), prepare:
+                pytest.fail("an unqualified or replaced attempt prepared")
+            with pytest.raises(WriterEpochRefused if case == "unenrolled" else PrivateIPCError):
                 job.result(timeout=5)
             assert (routing.read_table(root) or {})["active"] == old.to_dict()
             assert not servers and not listener.exists()
+            if case == "changed-before-capture":
+                with CoordinatorWriterStores(QueueWriterEpoch(database, 1)).checkout(identities):
+                    assert not servers
             return
         try:
             with prepare as (proof, release):
@@ -224,6 +265,13 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
                 assert not servers
                 assert side_before == tuple((path.stat().st_ino, path.read_bytes()) for path in (steering_path, relay_path))
                 if case not in {"disconnect", "before-flip"}:
+                    if case == "changed-attempt":
+                        alternate = breadcrumb.write_breadcrumb(
+                            root, state="conditional-started", old=old.to_dict(), new_port=port,
+                            new_pid=owner.pid, new_process_start_time=owner.start_time,
+                        )
+                        assert alternate["started_at"] != started["started_at"]
+                        started = alternate
                     active, previous = routing.publish_active_with_previous_guarded(
                         root, bind=candidate.bind, port=port, pid=candidate.pid, version=candidate.version,
                         process_start_time=candidate.process_start_time, expected_active=old, demote_existing=True,
@@ -233,17 +281,22 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
                         root, state="conditional-flipped", old=old.to_dict(), new_port=port,
                         new_pid=owner.pid, new_process_start_time=owner.start_time, started_at=started["started_at"],
                     )
-                    if case != "untransferred":
+                    if not managed_transfer and case != "untransferred":
                         advance_writer_epoch(database, previous=1, successor=2)
                         advance_writer_epoch(steering_path, previous=1, successor=2)
-                    if case not in {"untransferred", "partial"}:
+                    if not managed_transfer and case not in {"untransferred", "partial"}:
                         advance_writer_epoch(relay_path, previous=1, successor=2)
                     if case != "other-writer":
                         writer = owner
                 else:
                     active = replace(candidate, generation=old.generation + 1)
                 if case != "disconnect":
-                    with nullcontext() if case == "activate" else pytest.raises(PrivateIPCError):
+                    refuse = (
+                        NativePreparationError if case in {"before-flip", "changed-attempt"} else
+                        WriterEpochRefused if case == "busy" else PrivateIPCError
+                    )
+                    borrowed = closing(QueueWriterEpoch(relay_path, 1).acquire()) if case == "busy" else nullcontext()
+                    with borrowed, nullcontext() if case == "activate" else pytest.raises(refuse):
                         release(active)
                 if case == "activate":
                     app = servers[0].config.app
@@ -267,10 +320,12 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
         else:
             error = {
                 "disconnect": PrivateIPCError,
-                "before-flip": NativePreparationError,
+                "before-flip": PrivateIPCError,
                 "other-writer": NativePreparationError,
                 "untransferred": WriterEpochRefused,
                 "partial": WriterEpochRefused,
+                "busy": PrivateIPCError,
+                "changed-attempt": PrivateIPCError,
             }[case]
             with pytest.raises(error):
                 job.result(timeout=5)
@@ -281,6 +336,9 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     assert len(servers) == (1 if case == "activate" else 0)
     assert database.stat().st_ino == inode
     assert tuple(path.stat().st_ino for path in (steering_path, relay_path)) == tuple(row[0] for row in side_before)
+    if case in {"busy", "before-flip", "changed-attempt"}:
+        with CoordinatorWriterStores(QueueWriterEpoch(database, 1)).checkout(identities):
+            assert not servers
 
 
 @pytest.mark.parametrize("kind", ["steering", "relay"])
@@ -314,3 +372,36 @@ def test_native_side_stores_keep_independent_checkout_custody(tmp_path: Path, ki
     with store_class(path, writer_epoch=QueueWriterEpoch(path, 2))._connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         assert connection.in_transaction
+
+
+def test_native_writer_publication_failure_leaves_partial_set_for_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = tmp_path / "tasks.db"
+    TaskQueue(queue).close()
+    writers = CoordinatorWriterStores(QueueWriterEpoch(queue, 1))
+    steering, relay = writers.side_epochs
+    WorktreeSteerStore(steering.database)
+    WorktreeStatusRelayStore(relay.database)
+    for path in (queue, steering.database, relay.database):
+        advance_writer_epoch(path, previous=None, successor=1)
+    identities = writers.identities()
+    publish = queue_writer_epoch._publish
+    writes: list[Path] = []
+
+    def interrupt(path: Path, generation: int, identity: tuple[int, int]) -> None:
+        publish(path, generation, identity)
+        writes.append(path)
+        if len(writes) == 2:
+            raise OSError("fixture: commit acknowledgment lost")
+
+    monkeypatch.setattr(queue_writer_epoch, "_publish", interrupt)
+    with pytest.raises(WriterEpochTransferUnconfirmed, match="unconfirmed"):
+        writers.transfer_to(identities, generation=2, before_publication=lambda: None)
+    assert len(writes) == 2
+    for index, path in enumerate(sorted((queue, steering.database, relay.database))):
+        with closing(QueueWriterEpoch(path, 2 if index < 2 else 1).acquire()):
+            pass
+    with pytest.raises(WriterEpochRefused):
+        with CoordinatorWriterStores(QueueWriterEpoch(queue, 2)).checkout(identities):
+            pytest.fail("partial custody was mistaken for a complete successor")

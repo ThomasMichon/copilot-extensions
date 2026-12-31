@@ -1,0 +1,9 @@
+{
+  "comment": "Bind native Dispatch writer transfer to the exact cutover owner and enrolled store set",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

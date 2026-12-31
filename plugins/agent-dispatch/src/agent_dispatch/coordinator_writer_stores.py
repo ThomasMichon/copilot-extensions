@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from .queue_worktree_steering import WorktreeSteerStore
-from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, require_unenrolled_queue
+from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, advance_enrolled_writer_epochs, require_unenrolled_queue
 from .worktree_status_relay import WorktreeStatusRelayStore
 
 
@@ -54,6 +54,15 @@ class CoordinatorWriterStores:
             if self.identities() != expected:
                 raise WriterEpochRefused("native coordinator database set changed")
             yield
+
+    def transfer_to(
+        self, expected: tuple[tuple[int, int], ...], *, generation: int, before_publication: Callable[[], None],
+    ) -> None:
+        databases = (self.queue.database, *(epoch.database for epoch in self.side_epochs))
+        advance_enrolled_writer_epochs(
+            tuple(zip(databases, expected, strict=True)), previous=self.queue.generation,
+            successor=generation, before_publication=before_publication,
+        )
 
 
 def coordinator_side_stores(
