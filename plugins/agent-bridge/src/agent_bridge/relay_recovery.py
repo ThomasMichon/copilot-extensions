@@ -10,6 +10,10 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from .adoption_diagnostics import (
+    RELAY_UNAVAILABLE as RELAY_UNAVAILABLE,
+    relay_degraded_reason as relay_degraded_reason,
+)
 from .relay_activation import RelayOwner, RelayOwnershipLost, observe_owner
 
 if TYPE_CHECKING:
@@ -17,22 +21,12 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
 log = logging.getLogger("agent-bridge")
-RELAY_UNAVAILABLE = "credential_relay_unavailable"
 
 
 def is_address_in_use(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and (
         exc.errno in (errno.EADDRINUSE, 10048) or getattr(exc, "winerror", None) == 10048
     )
-
-
-def relay_degraded_reason(info: dict[str, Any]) -> str | None:
-    error = info.get("credential_relay_error")
-    if info.get("credential_relay_ready") is False and (
-        info.get("credential_relay_expected") is True or error
-    ):
-        return str(error or "adoption_pending")
-    return None
 
 
 def wait_for_relay(

@@ -612,6 +612,18 @@ def inspect_relaunch_selection(
     }
 
 
+RELAY_UNAVAILABLE = "credential_relay_unavailable"
+
+
+def relay_degraded_reason(info: dict[str, Any]) -> str | None:
+    error = info.get("credential_relay_error")
+    if info.get("credential_relay_ready") is False and (
+        info.get("credential_relay_expected") is True or error
+    ):
+        return str(error or "adoption_pending")
+    return None
+
+
 def classify_observation_error(error: str) -> str:
     lowered = error.lower()
     if "retained cutover evidence" in lowered:

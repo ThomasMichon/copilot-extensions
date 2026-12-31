@@ -647,8 +647,12 @@ def evaluate_serving_identity(
         client_matches_selected=client_matches_selected,
     )
 
-    from .adoption_diagnostics import evaluate_adoption, inspect_relaunch_selection
-    from .relay_recovery import RELAY_UNAVAILABLE, relay_degraded_reason
+    from .adoption_diagnostics import (
+        RELAY_UNAVAILABLE,
+        evaluate_adoption,
+        inspect_relaunch_selection,
+        relay_degraded_reason,
+    )
 
     relaunch_selection = inspect_relaunch_selection(
         install_root=resolved_root if resolved_root is not None else install_root,
@@ -912,7 +916,7 @@ def print_status_health(
     info: dict[str, Any], *, base: str = "", forwarded: bool = False,
 ) -> None:
     """Print human-readable daemon health, explicit identity line, and any skew warning."""
-    from .relay_recovery import relay_degraded_reason
+    from .adoption_diagnostics import relay_degraded_reason
 
     svc = info.get("service", "agent-bridge")
     if (reason := relay_degraded_reason(info)) is not None:
