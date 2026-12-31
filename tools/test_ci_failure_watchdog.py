@@ -119,7 +119,7 @@ def test_whole_job_signature_ignores_upload_and_cleanup_noise(watchdog: ModuleTy
         return "\n".join(f"2026-01-01T00:00:01.111Z {line}" for line in lines)
 
     [first] = watchdog.build_signatures("terminal check", log(4294967295, "", 345))
-    [repeat] = watchdog.build_signatures("terminal check", log(4294967295, "console snapshot", 678))
+    [repeat] = watchdog.build_signatures("terminal check", log(4294967295, "console snapshot\nERROR: redraw failed", 678))
     [other] = watchdog.build_signatures("terminal check", log(23, "", 345))
 
     assert first.key == repeat.key
@@ -153,6 +153,24 @@ def test_whole_job_signature_can_report_an_artifact_upload_failure(watchdog: Mod
 
     assert "Artifact storage quota reached" in sig.excerpt
     assert "Post job cleanup." not in sig.excerpt
+
+
+def test_whole_job_signature_can_report_a_post_action_failure(watchdog: ModuleType) -> None:
+    prefix = "Checks passed\nPost job cleanup.\n"
+    [first] = watchdog.build_signatures("cleanup check", prefix + "##[error]Failed to remove temporary files")
+    [other] = watchdog.build_signatures("cleanup check", prefix + "##[error]Failed to remove a credential helper")
+
+    assert first.key != other.key
+    assert "Failed to remove temporary files" in first.excerpt
+
+
+def test_whole_job_signature_distinguishes_multiline_diagnostics(watchdog: ModuleType) -> None:
+    prefix = "RuntimeError: external command failed\n"
+    suffix = "\n##[error]Process completed with exit code 1."
+    [first] = watchdog.build_signatures("external command", prefix + "Configuration missing" + suffix)
+    [other] = watchdog.build_signatures("external command", prefix + "ERROR: Server unavailable" + suffix)
+
+    assert first.key != other.key
 
 
 def test_extract_failed_test_ids_ignores_run_plugin_tests_wrapper_summary(watchdog: ModuleType) -> None:

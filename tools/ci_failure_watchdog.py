@@ -183,15 +183,17 @@ def _excerpt_around(log_text: str, needle: str, before: int = 15, after: int = 3
 def _whole_job_evidence(log_text: str) -> tuple[str, str]:
     raw = log_text.splitlines()
     diagnostic: tuple[int, str] | None = None
-    exit_status = upload_start = None
+    exit_status = upload_start = continuation_end = None
     end = len(raw)
     excerpt_limit = end
     command_echo = False
     for i, raw_line in enumerate(raw):
         line = _strip_timestamps(_strip_ansi(raw_line)).strip()
         if line == "Post job cleanup.":
-            end = i
-            break
+            if diagnostic is not None or exit_status is not None:
+                end = i
+                break
+            upload_start = None
         if line.startswith("##[group]Run "):
             is_upload = line.startswith("##[group]Run actions/upload-artifact@")
             if is_upload and exit_status is not None:
@@ -206,9 +208,15 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
         elif not command_echo:
             if _PROCESS_EXIT_RE.fullmatch(line):
                 exit_status = i
+            elif diagnostic is not None and continuation_end is None and _CONSUMER_EXIT_RE.match(diagnostic[1]):
+                continue
             elif _JOB_ERROR_RE.match(line):
-                diagnostic = i, line
-                excerpt_limit = end
+                if diagnostic is None or continuation_end is not None or _CONSUMER_EXIT_RE.match(line):
+                    diagnostic = i, line
+                    continuation_end = None
+                    excerpt_limit = end
+        if diagnostic is not None and i > diagnostic[0] and line.startswith("##"):
+            continuation_end = i if continuation_end is None else continuation_end
 
     anchor = diagnostic[0] if diagnostic is not None else exit_status
     if anchor is None:
@@ -219,7 +227,16 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
     excerpt = "\n".join(raw[start:end])
     if diagnostic is not None:
         # The installed terminal witness appends a variable console snapshot.
-        message = _CONSUMER_EXIT_RE.sub(r"\1", diagnostic[1])
+        consumer = _CONSUMER_EXIT_RE.match(diagnostic[1])
+        if consumer:
+            message = consumer[1]
+        else:
+            limit = min(end, continuation_end if continuation_end is not None else end)
+            lines = "\n".join(raw[diagnostic[0] + 1:limit])
+            continuation = _strip_timestamps(_strip_ansi(lines)).strip()
+            head = _VOLATILE_JOB_TEXT_RE.sub("<run-id>", diagnostic[1])
+            detail = _VOLATILE_JOB_TEXT_RE.sub("<run-id>", continuation)
+            return excerpt, f"{head[:300]}\n{detail[:199]}" if detail else head
     else:
         message = _strip_timestamps(_strip_ansi(excerpt))[-500:]
     return excerpt, _VOLATILE_JOB_TEXT_RE.sub("<run-id>", message)
