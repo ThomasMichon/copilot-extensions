@@ -438,11 +438,38 @@ def _resolve_retention_bootstrap(slot: Path) -> tuple[Path | None, str | None, s
     return launcher.resolve(), identity, None
 
 
+_SLOT_EVIDENCE_CACHE: dict[
+    tuple[str, int, int, int, int, int, int],
+    tuple[Path | None, str | None, str | None],
+] = {}
+_SLOT_EVIDENCE_CACHE_MAX = 16
+
+
+def _stat_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.lstat()
+        return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return (-1, -1)
+
+
+def peek_selected_version(install_root: Path | None = None) -> tuple[bool, str | None]:
+    """Cheap O(1) read of ``current-version`` without scanning slot files."""
+    root = _resolve_inspection_root(install_root)
+    if root is None or not _is_ordinary_dir(root):
+        return False, None
+    selected, err = _read_strict_current_version(root)
+    if err is not None:
+        return True, None
+    return True, selected
+
+
 def _verify_complete_slot(
     install_root: Path,
     version: str,
     *,
     platform_name: str | None = None,
+    use_cache: bool = True,
 ) -> tuple[Path | None, Path | None, Path | None, str | None, str | None]:
     """Verify slot completeness, receipt, interpreter, capability, and retention bootstrap."""
     plat = platform_name or sys.platform
@@ -501,12 +528,39 @@ def _verify_complete_slot(
                 continue
     if slot_python is None:
         return None, None, None, None, "slot_interpreter_missing"
+
+    cache_key = (
+        normalized_path(slot),
+        *_stat_sig(complete_path),
+        *_stat_sig(slot / "install-success.json"),
+        *_stat_sig(slot / ".runtime-bootstrap" / "runtime-generation"),
+    )
+    if use_cache and cache_key in _SLOT_EVIDENCE_CACHE:
+        cached_launcher, cached_id, cached_err = _SLOT_EVIDENCE_CACHE[cache_key]
+        if cached_err is not None or cached_launcher is None or cached_id is None:
+            return None, None, None, None, cached_err or "slot_invalid"
+        return slot, slot_python, cached_launcher, cached_id, None
+
     if not _slot_supports_auto_adopt_request(slot):
-        return None, None, None, None, "target_slot_unsupported"
-    launcher, runtime_id, boot_err = _resolve_retention_bootstrap(slot)
-    if boot_err is not None or launcher is None or runtime_id is None:
-        return None, None, None, None, boot_err or "slot_retention_bootstrap_missing"
-    return slot, slot_python, launcher, runtime_id, None
+        result_tuple: tuple[Path | None, str | None, str | None] = (
+            None, None, "target_slot_unsupported",
+        )
+    else:
+        launcher, runtime_id, boot_err = _resolve_retention_bootstrap(slot)
+        if boot_err is not None or launcher is None or runtime_id is None:
+            result_tuple = (None, None, boot_err or "slot_retention_bootstrap_missing")
+        else:
+            result_tuple = (launcher, runtime_id, None)
+
+    if use_cache:
+        if len(_SLOT_EVIDENCE_CACHE) >= _SLOT_EVIDENCE_CACHE_MAX:
+            _SLOT_EVIDENCE_CACHE.clear()
+        _SLOT_EVIDENCE_CACHE[cache_key] = result_tuple
+
+    res_launcher, res_id, res_err = result_tuple
+    if res_err is not None or res_launcher is None or res_id is None:
+        return None, None, None, None, res_err or "slot_invalid"
+    return slot, slot_python, res_launcher, res_id, None
 
 
 def _check_host_guards(
@@ -712,7 +766,7 @@ def revalidate_auto_adopt_request(
     if blocked is not None:
         return False, blocked[1]
     slot_dir, _slot_python, launcher, runtime_id, slot_err = _verify_complete_slot(
-        install_root, target_version, platform_name=plat,
+        install_root, target_version, platform_name=plat, use_cache=False,
     )
     if slot_err is not None or slot_dir is None or launcher is None or runtime_id is None:
         return False, slot_err or "slot_invalid"

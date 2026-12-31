@@ -29,6 +29,7 @@ from .auto_adopt_gates import (
     check_auto_adopt_selection_fast,
     evaluate_auto_adopt_candidate,
     is_valid_request_path,
+    peek_selected_version,
     read_auto_adopt_request,
     read_last_auto_adopt_outcome,
     revalidate_auto_adopt_request,
@@ -382,8 +383,14 @@ def _settle_uncertain_attempt(attempt: _UncertainAttempt) -> tuple[bool, str, st
         try:
             current_birth = diagnostics.process_start_time(pid)
         except Exception:
-            current_birth = birth
-        if current_birth != birth:
+            current_birth = None
+        # Only treat as exited if a non-empty birth token proves PID reuse or a
+        # safe liveness probe confirms exit. A None start-time on a live Windows
+        # process must remain uncertain to preserve single-flight safety.
+        if current_birth is not None and current_birth != birth:
+            _cleanup_request()
+            return True, "spawn_failed", "spawn_recovered_after_exit"
+        if current_birth is None and not _pid_alive(pid):
             _cleanup_request()
             return True, "spawn_failed", "spawn_recovered_after_exit"
 
@@ -486,6 +493,14 @@ async def run_auto_adopt_loop(
                         else None
                     )
                     target = active_target_version
+                    if active_config_root is not None and active_attempt_id is not None:
+                        orphan_req = (
+                            active_config_root / f"auto-adopt-request-{active_attempt_id}.json"
+                        )
+                        try:
+                            await asyncio.to_thread(orphan_req.unlink, missing_ok=True)
+                        except OSError:
+                            pass
                     active_proc = None
                     active_attempt_id = None
                     active_target_version = None
@@ -548,6 +563,21 @@ async def run_auto_adopt_loop(
                     )
                     await asyncio.sleep(cfg.poll_seconds)
                     continue
+
+                # Avoid full candidate scans during active retry backoff unless
+                # the lightweight selector check shows the target changed.
+                now_mono = time.monotonic()
+                if backoff_target is not None and now_mono < next_allowed_monotonic:
+                    has_root, peeked_target = await asyncio.to_thread(peek_selected_version)
+                    if has_root and peeked_target == backoff_target:
+                        remaining = next_allowed_monotonic - now_mono
+                        status.update(
+                            state="backoff",
+                            target_version=backoff_target,
+                            next_attempt_at=_utc_iso(time.time() + remaining),
+                        )
+                        await asyncio.sleep(min(cfg.poll_seconds, remaining))
+                        continue
 
                 evaluation = await asyncio.to_thread(evaluate_auto_adopt_candidate)
                 if evaluation.state != "ready" or evaluation.plan is None:

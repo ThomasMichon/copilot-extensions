@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from zdd import breadcrumb, diagnostics, routing
+from zdd import breadcrumb, cutover_lock, diagnostics, routing
 
 import agent_bridge
 from agent_bridge import auto_adopt, self_retire
@@ -202,6 +202,147 @@ def test_bridge_daemon_argv_recognizes_runtime_launcher_bootstrap(tmp_path: Path
         launcher, "--runtime-identity", _DUMMY_RUNTIME_IDENTITY,
         "-m", "agent_bridge", "deploy", "--reconcile-serving",
     ]) is False
+
+
+def test_uncertain_attempt_stays_blocked_when_start_time_none_but_pid_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempt_id = "c" * 32
+    req_file = tmp_path / f"auto-adopt-request-{attempt_id}.json"
+    req_file.write_text("{}", encoding="utf-8")
+    attempt = auto_adopt._UncertainAttempt(
+        error=RuntimeError("ambiguous"),
+        attempt_id=attempt_id,
+        target_version="1.99.1",
+        config_root=tmp_path,
+        process=None,
+        instance_receipt=None,
+        process_identity=(43210, "birth-orig"),
+        admission_sent=True,
+    )
+    # Windows start-time query returns None while process is still alive -> stay uncertain!
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: None)
+    monkeypatch.setattr(auto_adopt, "_pid_alive", lambda _pid: True)
+    settled, outcome, reason = auto_adopt._settle_uncertain_attempt(attempt)
+    assert (settled, outcome, reason) == (False, "spawn_uncertain", "spawn_outcome_uncertain")
+    assert req_file.exists()
+
+    # Once safe liveness probe confirms exit -> settle cleanly and delete request.
+    monkeypatch.setattr(auto_adopt, "_pid_alive", lambda _pid: False)
+    settled2, outcome2, reason2 = auto_adopt._settle_uncertain_attempt(attempt)
+    assert (settled2, outcome2, reason2) == (True, "spawn_failed", "spawn_recovered_after_exit")
+    assert not req_file.exists()
+
+
+def test_bootstrap_exit_cleans_up_orphaned_request_and_backoff_skips_full_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = AutoAdoptPlan(
+        install_root=tmp_path,
+        config_root=tmp_path,
+        target_version="1.99.1",
+        slot_dir=tmp_path / "versions" / "1.99.1",
+        slot_python=Path(sys.executable),
+        runtime_launcher=(
+            tmp_path / "versions" / "1.99.1" / ".runtime-bootstrap" / "runtime_launcher.py"
+        ),
+        runtime_identity=_DUMMY_RUNTIME_IDENTITY,
+        incumbent_pid=os.getpid(),
+        incumbent_process_start_time="123456789",
+        incumbent_generation=1,
+        incumbent_version="1.99.0",
+    )
+
+    class _EarlyExitProc:
+        def poll(self) -> int:
+            return 2
+
+    eval_calls = {"n": 0}
+    attempt_ids: list[str] = []
+
+    def _counting_eval() -> AutoAdoptEvaluation:
+        eval_calls["n"] += 1
+        return AutoAdoptEvaluation("ready", None, target_version="1.99.1", plan=plan)
+
+    def _spawn_early(_plan: AutoAdoptPlan, *, attempt_id: str, settings: AutoAdoptSettings) -> Any:
+        attempt_ids.append(attempt_id)
+        # Simulate helper exiting during bootstrap before claiming/unlinking its request.
+        (tmp_path / f"auto-adopt-request-{attempt_id}.json").write_text("{}", encoding="utf-8")
+        return _EarlyExitProc()
+
+    monkeypatch.setattr(auto_adopt, "evaluate_auto_adopt_candidate", _counting_eval)
+    monkeypatch.setattr(auto_adopt, "spawn_auto_adopt_reconcile", _spawn_early)
+    monkeypatch.setattr(auto_adopt, "peek_selected_version", lambda: (True, "1.99.1"))
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            ready=True,
+            shutting_down=False,
+            uvicorn_server=SimpleNamespace(should_exit=False),
+            session_manager=SimpleNamespace(is_draining=False),
+            auto_adopt_status=default_auto_adopt_status(enabled=True),
+        )
+    )
+    settings = AutoAdoptSettings(
+        enabled=True,
+        initial_delay_seconds=0.05,
+        poll_seconds=0.05,
+        health_timeout_seconds=10.0,
+        drain_timeout_seconds=2.0,
+        backoff_base_seconds=60.0,
+        backoff_max_seconds=300.0,
+    )
+
+    async def _exercise() -> None:
+        task = asyncio.create_task(run_auto_adopt_loop(cast(Any, app), None, settings=settings))
+        try:
+            deadline = time.monotonic() + 2.0
+            while (
+                app.state.auto_adopt_status["state"] != "backoff"
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.02)
+            assert len(attempt_ids) == 1
+            # Orphaned request file from early bootstrap exit must be cleaned up.
+            assert not (tmp_path / f"auto-adopt-request-{attempt_ids[0]}.json").exists()
+            count_at_backoff = eval_calls["n"]
+            # Multiple polls during backoff with unchanged selector must NOT re-scan!
+            await asyncio.sleep(0.25)
+            assert eval_calls["n"] == count_at_backoff
+        finally:
+            task.cancel()
+            await task
+
+    asyncio.run(_exercise())
+
+
+def test_slot_evidence_cache_avoids_repeated_scans_for_unchanged_unsupported_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_bridge.auto_adopt_gates as gates
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    gates._SLOT_EVIDENCE_CACHE.clear()
+    _, root = _setup_app_root(tmp_path, selected_version=None)
+    _make_complete_slot(
+        root, "1.99.1", platform_name="win32", supports_auto_adopt_request=False,
+    )
+    (root / "current-version").write_text("1.99.1", encoding="utf-8")
+
+    scan_calls = {"n": 0}
+    orig_scan = gates._slot_supports_auto_adopt_request
+
+    def _counted_scan(slot: Path) -> bool:
+        scan_calls["n"] += 1
+        return orig_scan(slot)
+
+    monkeypatch.setattr(gates, "_slot_supports_auto_adopt_request", _counted_scan)
+    for _ in range(4):
+        ev = evaluate_auto_adopt_candidate(
+            running_version="1.99.0", install_root=root, config_root=root, platform_name="win32",
+        )
+        assert (ev.state, ev.reason) == ("deferred", "target_slot_unsupported")
+    assert scan_calls["n"] == 1
 
 
 def test_evaluate_defers_slot_without_retention_bootstrap(
@@ -1784,28 +1925,35 @@ def test_windows_real_process_auto_adopt_chain_and_session_continuity(tmp_path: 
             for m in msgs2.get("messages", [])
         )
 
-        # Third publication: build 1.99.2, move BOTH selectors (`current-version`
-        # AND `last-known-good`) away from `1.99.1`, and prove canonical cleanup
-        # REFUSES to reclaim `versions/1.99.1` while the auto-adopted `1.99.1`
-        # successor holds its independent OS-backed `retention_lease`!
+        # Third publication: build 1.99.2, hold CutoverLock while moving BOTH
+        # selectors (`current-version` AND `last-known-good`) away from `1.99.1`
+        # so the 1.99.1 watcher cannot race the retention assertions, and prove
+        # canonical `gc()` REFUSES to reclaim `versions/1.99.1` while the
+        # auto-adopted `1.99.1` successor holds its independent `retention_lease`.
         _build_real_windows_slot(install_root, "1.99.2")
-        (install_root / "last-known-good").write_text("1.99.2", encoding="utf-8")
-        _publish_selector(install_root, "1.99.2")
+        retention_fence = cutover_lock.CutoverLock(install_root)
+        retention_fence.acquire(timeout=10.0)
+        try:
+            (install_root / "last-known-good").write_text("1.99.2", encoding="utf-8")
+            _publish_selector(install_root, "1.99.2")
 
-        vr_path = (
-            install_root / "versions" / "1.99.2" / ".runtime-bootstrap" / "versioned_runtime.py"
-        )
-        vr_spec = importlib.util.spec_from_file_location("_test_vr_cleanup", vr_path)
-        assert vr_spec is not None and vr_spec.loader is not None
-        vr_mod = importlib.util.module_from_spec(vr_spec)
-        vr_spec.loader.exec_module(vr_mod)
-        # Canonical gc with keep=[], protect_pids=False, min_age_days=0.0 must
-        # refuse to reclaim 1.99.1 while its auto-adopted successor holds its
-        # independent OS-backed retention_lease!
-        removed = vr_mod.gc(install_root, keep=[], protect_pids=False, min_age_days=0.0)
-        assert "1.99.1" not in removed
-        assert (install_root / "versions" / "1.99.1").is_dir()
-        assert _http_health(gen2["active"]["port"], timeout=2.0)["version"] == "1.99.1"
+            vr_path = (
+                install_root
+                / "versions"
+                / "1.99.2"
+                / ".runtime-bootstrap"
+                / "versioned_runtime.py"
+            )
+            vr_spec = importlib.util.spec_from_file_location("_test_vr_cleanup", vr_path)
+            assert vr_spec is not None and vr_spec.loader is not None
+            vr_mod = importlib.util.module_from_spec(vr_spec)
+            vr_spec.loader.exec_module(vr_mod)
+            removed = vr_mod.gc(install_root, keep=[], protect_pids=False, min_age_days=0.0)
+            assert "1.99.1" not in removed
+            assert (install_root / "versions" / "1.99.1").is_dir()
+            assert _http_health(gen2["active"]["port"], timeout=2.0)["version"] == "1.99.1"
+        finally:
+            retention_fence.release()
 
         gen3 = _wait_for_active_version(
             install_root,
