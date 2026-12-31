@@ -703,4 +703,7 @@ def init_gateway_bundle(
     }
 
 
-from .gateway_policy_update import BRIDGE_SLOT_TEMPLATE, add_slot_to_policy  # noqa: E402, F401
+from .gateway_policy_update import (  # noqa: E402, PLC0414
+    BRIDGE_SLOT_TEMPLATE as BRIDGE_SLOT_TEMPLATE,
+    add_slot_to_policy as add_slot_to_policy,
+)
