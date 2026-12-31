@@ -121,9 +121,9 @@ class _FacadeResumeMixin:
         if previous is None or previous.kind != "stop" or previous.status is not OperationStatus.SUCCEEDED:
             return
         record = facade._require_record(sid)
-        if record.launch_id is not None or record.state is not SessionState.STOPPED:
-            raise TransportUnavailableError("session-end-launch-changed")
         actor = facade._engine.get_actor(sid)
+        if record.launch_id is not None or record.state is not SessionState.STOPPED or self._is_starting(sid, actor=actor):
+            raise TransportUnavailableError("session-end-launch-changed")
         if actor is not None:
             self._require_stopped_end_snapshot(actor.snapshot(), actor)
 

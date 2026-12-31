@@ -501,6 +501,28 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     assert facade._turn_generations[sid] == 7 and not turn.interrupted
                     assert facade._transports[sid] is venue and id(facade._require_record(sid)) == id(record)
                     assert actor.snapshot() == snapshot and record.launch_id == "replacement-launch"
+                    snapshot = stopped
+                    record.state, record.launch_id = SessionState.STOPPED, None
+                    entered, continue_start = asyncio.Event(), asyncio.Event()
+
+                    async def held_start() -> None:
+                        stop_sequence = facade._stop_seqs().get(sid, 0)
+                        with facade._starting_scope(sid, expected_stop_seq=stop_sequence):
+                            entered.set()
+                            await continue_start.wait()
+                            facade._check_resume_stop_fence(sid, stop_sequence)
+
+                    starting = asyncio.create_task(held_start())
+                    try:
+                        await asyncio.wait_for(entered.wait(), 1)
+                        with pytest.raises(TransportUnavailableError, match="session-end-launch-changed"):
+                            await facade.end_session(sid, force=True, dedup_key="end-request")
+                        assert not starting.done() and facade._is_starting(sid)
+                        assert managed_queue == ["replacement managed prompt"] and legacy_queue == ["replacement legacy prompt"]
+                        assert facade._turn_generations[sid] == 7 and not turn.interrupted
+                    finally:
+                        continue_start.set()
+                        await starting
                 else:
                     finish_cleanup.set()
                     with pytest.raises(RemovalReached):
