@@ -448,8 +448,9 @@ Selected Linux services can also supply `RuntimeSnapshot.native_activation`.
 independently observed invocation at the same loopback address: the preparation
 process must have exited, the retained stage must be absent, and the fresh
 MainPID, birth, cgroup and invocation must match the candidate. The conditional
-entry selects the exact prepared port and refuses before spawn if it is now
-unavailable; it does not allocate another port. The owner
+entry validates settlement and the exact prepared port before recording a new
+cutover witness. A refused attempt therefore leaves any retained preparation
+recoverable; it does not allocate another port. The owner
 provides a bounded `NativeContinuity` read for the exact endpoint pair and a
 receiver-fenced writer transfer. The sole writer must be the incumbent before
 activation and the exact successor afterwards, before retirement, and at

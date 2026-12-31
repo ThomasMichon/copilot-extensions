@@ -355,6 +355,9 @@ def test_native_activation_binds_fresh_invocation_and_fences_writers(
             assert active.pid == predecessor.pid and "activate" not in events
         if condition in ("stage-open", "old-process-not-exited", "same-port", "occupied-port"):
             assert "spawn" not in events
+            assert breadcrumb.read_breadcrumb(root) is None
+        if condition == "stage-open":
+            assert selected.stage.is_dir()
         if condition in ("pre-successor-writer", "pre-dual-writer", "pre-unavailable", "stale-disposal-proof"):
             assert not handle.exited and "terminate" not in events and not result.rolled_back
             assert breadcrumb.read_breadcrumb(root) is not None

@@ -231,12 +231,11 @@ class PreparedCutover:
         native = self.snapshot.native_activation
         if native is None:
             return self.orch.pick_free_port()
-        return _captured_call("native prepared port selection", native.available_port)
+        port = _captured_call("native prepared port selection", native.available_port)
+        _captured_call("native preparation verification", native.verify_prepared, self.old, port, self.orch.version)
+        return port
 
     def spawn(self, port: int) -> _Handle:
-        native = self.snapshot.native_activation
-        if native is not None:
-            _captured_call("native preparation verification", native.verify_prepared, self.old, port, self.orch.version)
         self.publication_witness = routing.publication_witness(
             self.orch.config_dir, deadline=self.routing_deadline(),
         )
