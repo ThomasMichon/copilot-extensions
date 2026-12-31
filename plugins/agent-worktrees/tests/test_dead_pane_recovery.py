@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
@@ -34,11 +34,15 @@ from agent_worktrees.launch_preflight import LaunchPreflight
 HEAD_UUID = "11111111-2222-4333-8444-555555555555"
 
 
+_Status = Literal["active", "complete", "completed", "pushed", "finalizing", "finalized", "orphaned", "archived"]
+
+
 def _make_record(
     tmp_path: Path,
     *,
     wt_id: str = "demo-dead-1234",
     head_id: str | None = HEAD_UUID,
+    status: _Status = "active",
     pending_seed: str | None = None,
     pending_seed_revision: int = 0,
     pending_handoff: bool = False,
@@ -84,7 +88,7 @@ def _make_record(
         repo="demo",
         machine="demo-host",
         platform="windows",
-        status="active",
+        status=status,
         started_at="2026-12-26T00:00:00Z",
         last_resumed_at="2026-12-26T00:00:00Z",
         resume_count=1,
@@ -153,7 +157,26 @@ def test_classify_observation_distinguishes_absent_live_all_dead_and_unknown() -
 # -- 2. Fail-closed safety gates & age-independent seed disposition ----------
 
 
-def test_safety_gates_refuse_incumbents_attached_clients_and_unknowns(tmp_path: Path) -> None:
+def test_inspect_windows_psmux_occupancy_uses_multi_namespace_observer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[list[str]] = []
+
+    def _fake_many(names: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
+        seen.append(list(names))
+        return {names[0]: Observation("unknown", "other-namespace")}
+
+    monkeypatch.setattr(dpr.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(dpr, "observe_psmux_many", _fake_many)
+    occ = dpr.inspect_windows_psmux_occupancy("demo-dead-1234")
+    assert seen == [["wt-demo-dead-1234"]]
+    assert occ.status == "unknown" and occ.reason == "other-namespace"
+
+
+def test_safety_gates_refuse_incumbents_attached_clients_status_pids_and_namespaces(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     rec, yaml_path = _make_record(tmp_path)
     base: dict[str, Any] = dict(
         yaml_path=yaml_path,
@@ -164,8 +187,29 @@ def test_safety_gates_refuse_incumbents_attached_clients_and_unknowns(tmp_path: 
         find_bound_copilots=lambda _w, _p: [],
         find_bridge_worktrees=lambda: set(),
         checkout_blocker=lambda _p: None,
+        observe_with_pid=lambda _s: _dead_obs(),
     )
     assert dpr.check_dead_pane_recovery_safety(rec, **base) is None
+
+    # Child terminal status eligibility enforced in shared gate (preview + destructive).
+    completed_rec, completed_yaml = _make_record(tmp_path, wt_id="demo-done-1234", status="completed")
+    assert dpr.check_dead_pane_recovery_safety(
+        completed_rec, **{**base, "yaml_path": completed_yaml},
+    ) == "ineligible-worktree-status"
+
+    # PID-aware read refusing live pane PID or unverified PID read.
+    assert dpr.check_dead_pane_recovery_safety(
+        rec, **{**base, "observe_with_pid": lambda _s: _dead_obs(panes=(Pane("%0", True, True, "", pid=os.getpid()),))},
+    ) == "pane-process-alive"
+    assert dpr.check_dead_pane_recovery_safety(
+        rec, **{**base, "observe_with_pid": lambda _s: Observation("unknown", "pid-query-failed")},
+    ) == "pane-pid-unverified"
+
+    # Unscoped named namespace refuses before retirement.
+    monkeypatch.setenv("COPILOT_DRIVER_PSMUX_NAMESPACE", "foreign-ns")
+    assert dpr.check_dead_pane_recovery_safety(rec, **base) == "named-namespace-unscoped"
+    assert dpr.check_dead_pane_recovery_safety(rec, **{**base, "namespace": "foreign-ns"}) is None
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
 
     assert dpr.check_dead_pane_recovery_safety(
         rec, **{**base, "occupancy": dpr.classify_observation(_dead_obs(clients=1))},
@@ -224,6 +268,7 @@ def test_seed_disposition_is_never_inferred_from_age(
         find_bound_copilots=lambda _w, _p: [],
         find_bridge_worktrees=lambda: set(),
         checkout_blocker=lambda _p: None,
+        observe_with_pid=lambda _s: _dead_obs(),
     )
     assert result == expected
 
@@ -239,16 +284,44 @@ def test_corrupt_launch_seed_file_fails_closed(tmp_path: Path) -> None:
 # -- 3. Exact targeting & TOCTOU retirement vetoes ---------------------------
 
 
-def test_default_kill_pane_targets_exact_session_qualified_pane_id() -> None:
+def test_default_kill_pane_uses_version_resolved_target_and_atomic_if_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured: list[list[str]] = []
 
     def fake_run(argv: list[str], **_kwargs: Any) -> Any:
         captured.append(list(argv))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
+    monkeypatch.setattr(dpr, "query_psmux_client_version", lambda _m: "psmux 3.4.0")
+    monkeypatch.setattr(dpr, "_query_psmux_server_version", lambda *_a, **_k: "3.4.0")
     with patch("subprocess.run", side_effect=fake_run):
-        assert dpr._default_kill_pane("wt-demo-1234", "%0", mux="psmux") is True
-    assert captured == [["psmux", "kill-pane", "-t", "wt-demo-1234:%0"]]
+        assert dpr._default_kill_pane(
+            "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True, mux="psmux",
+        ) is True
+    assert len(captured) == 1
+    cmd = captured[0]
+    assert cmd[:5] == ["psmux", "if-shell", "-F", "-t", "wt-demo-1234:.%1"]
+    assert "$0:100" in cmd[5] and "#{pane_dead},1" in cmd[5] and "#{session_attached},0" in cmd[5]
+    assert cmd[6] == "kill-session -t wt-demo-1234"
+
+    # Refuses when COPILOT_DRIVER_PSMUX_NAMESPACE is set without explicit namespace scope.
+    captured.clear()
+    monkeypatch.setenv("COPILOT_DRIVER_PSMUX_NAMESPACE", "other-ns")
+    with patch("subprocess.run", side_effect=fake_run):
+        assert dpr._default_kill_pane(
+            "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True, mux="psmux",
+        ) is False
+    assert captured == []
+
+    # Refuses unsupported 3.4 client -> 3.3 server pair before mutation.
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+    monkeypatch.setattr(dpr, "_query_psmux_server_version", lambda *_a, **_k: "3.3.6")
+    with patch("subprocess.run", side_effect=fake_run):
+        assert dpr._default_kill_pane(
+            "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True, mux="psmux",
+        ) is False
+    assert captured == []
 
 
 @pytest.mark.parametrize(
@@ -358,6 +431,7 @@ def _setup_embody_fixture(
     monkeypatch.setattr(dpr, "_default_bound_copilots", lambda *a, **k: [])
     monkeypatch.setattr(dpr, "_default_bridge_worktrees", lambda: set())
     monkeypatch.setattr(dpr, "_default_checkout_blocker", lambda _p: None)
+    monkeypatch.setattr(dpr, "_observe_panes_with_pid", lambda _s, **_k: _dead_obs())
     return rec, yaml_path
 
 
@@ -453,20 +527,15 @@ def test_embody_resume_head_refuses_backdated_unresolved_seed_without_killing_pa
     assert seed_path.is_file()
 
 
-def test_embody_join_result_rechecks_occupancy_and_refuses_false_reuse_on_dead_pane(
+def test_embody_join_result_rechecks_occupancy_on_windows_and_never_reports_false_reuse(
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
     _rec, _yaml_path = _setup_embody_fixture(monkeypatch, tmp_path)
-    # Initial / fenced / admitted checks see absent; creation joins a session that is dead.
-    calls = iter([
-        dpr.PaneOccupancy(status="absent"),
-        dpr.PaneOccupancy(status="absent"),
-        dpr.PaneOccupancy(status="absent"),
-        dpr.classify_observation(_dead_obs()),
-    ])
-    monkeypatch.setattr(dpr, "embody_mux_occupancy", lambda _w: next(calls))
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr(dpr, "embody_mux_occupancy", lambda _w: dpr.PaneOccupancy(status="absent"))
+    monkeypatch.setattr(dpr, "inspect_windows_psmux_occupancy", lambda _w: dpr.classify_observation(_dead_obs()))
     monkeypatch.setattr(launch_seed_exec, "deferred_command", lambda cmd, *_a, **_k: list(cmd))
     monkeypatch.setattr(
         sessions, "mux_new_session",
@@ -477,6 +546,28 @@ def test_embody_join_result_rechecks_occupancy_and_refuses_false_reuse_on_dead_p
     assert rc == 3
     out = json.loads(capfd.readouterr().out)
     assert out["ok"] is False and "false reuse" in out["error"]
+    assert out["launch_action"] != "reuse"
+
+
+def test_embody_join_result_preserves_posix_join_without_extra_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    _rec, _yaml_path = _setup_embody_fixture(monkeypatch, tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr(dpr, "embody_mux_occupancy", lambda _w: dpr.PaneOccupancy(status="absent"))
+    monkeypatch.setattr(dpr, "inspect_windows_psmux_occupancy", lambda _w: pytest.fail("must not probe on POSIX"))
+    monkeypatch.setattr(launch_seed_exec, "deferred_command", lambda cmd, *_a, **_k: list(cmd))
+    monkeypatch.setattr(
+        sessions, "mux_new_session",
+        lambda wt, *_a, **_k: {"ok": True, "session": f"wt-{wt}", "new_pane": None, "error": None, "created": False},
+    )
+
+    rc = handoff_cli.cmd_embody(_embody_args())
+    assert rc == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["ok"] is True and out["created"] is False and out["launch_action"] == "reuse"
 
 
 # -- 5. End-to-end restore-mux provenance, admission fence & receipt ordering -
@@ -511,6 +602,7 @@ def test_restore_mux_dead_pane_requires_incarnation_provenance_and_respects_veto
         find_bound_copilots=lambda _w, _p: [],
         find_bridge_worktrees=lambda: set(),
         checkout_blocker=lambda _p: None,
+        observe_with_pid=lambda _s: _dead_obs(),
     )
 
     # Missing or mismatched incarnation provenance refuses without touching dead pane.
@@ -590,3 +682,41 @@ def test_restore_mux_dead_pane_requires_incarnation_provenance_and_respects_veto
     assert admission_free_at_launch == [True]
     saved_receipt = receipt_store.get(rec.worktree_id, HEAD_UUID, 78)
     assert saved_receipt is not None and saved_receipt["state"] == "restored"
+
+    # Preflight failure (default launcher) refuses BEFORE retiring pane or reserving receipt!
+    preflight_kills: list[tuple[str, str]] = []
+
+    def _record_preflight_kill(sess: str, pane: str) -> bool:
+        preflight_kills.append((sess, pane))
+        return True
+
+    monkeypatch.setattr(
+        handoff_cli, "_preflight_launch",
+        lambda *_a, **_k: LaunchPreflight(policy_error="copilot binary missing"),
+    )
+    preflight_failed = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=79,
+        snapshot=snap_match,
+        receipts=receipt_store,
+        observe_mux=lambda _s: _dead_obs(),
+        kill_dead_pane=_record_preflight_kill,
+        **common,
+    )
+    assert preflight_failed["ok"] is False and "copilot binary missing" in preflight_failed["reason"]
+    assert preflight_kills == []
+    assert receipt_store.get(rec.worktree_id, HEAD_UUID, 79) is None
+
+    # Contention on launch_admission returns a retryable per-worktree result (never raises).
+    with launch_admission.guard(yaml_path):
+        busy = restore.restore_worktree_mux(
+            rec.worktree_id,
+            resume_epoch=80,
+            snapshot=snap_match,
+            receipts=receipt_store,
+            observe_mux=lambda _s: _dead_obs(),
+            kill_dead_pane=lambda *_a: pytest.fail("must not kill while admission is busy"),
+            **common,
+        )
+    assert busy["ok"] is False and busy["reason"] == "launch_admission_busy"
+    assert receipt_store.get(rec.worktree_id, HEAD_UUID, 80) is None

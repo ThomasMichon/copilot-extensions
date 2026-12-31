@@ -119,14 +119,17 @@ def complete_launch(
     if result.get("created") is False:
         if acquisition:
             return int(output._json_error("a live mux holds the bridge acquisition target", exit_code=3))
-        joined_occupancy = dead_pane_recovery.embody_mux_occupancy(wt_id)
-        if joined_occupancy.status != "live":
-            return int(output._json_error(
-                f"mux creation joined a non-live session for wt-{wt_id} "
-                f"(occupancy={joined_occupancy.status}, reason={joined_occupancy.reason or 'unverified'}); "
-                "refusing false reuse",
-                exit_code=3,
-            ))
+        import platform
+
+        if platform.system() == "Windows":
+            joined_occupancy = dead_pane_recovery.inspect_windows_psmux_occupancy(wt_id)
+            if joined_occupancy.status != "live":
+                return int(output._json_error(
+                    f"mux creation joined a non-live session for wt-{wt_id} "
+                    f"(occupancy={joined_occupancy.status}, reason={joined_occupancy.reason or 'unverified'}); "
+                    "refusing false reuse",
+                    exit_code=3,
+                ))
         output._json_output({
             "ok": True, **deferred, "worktree_id": wt_id,
             "session": result["session"], "work_dir": work_dir,

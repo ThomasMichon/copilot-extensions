@@ -1,0 +1,163 @@
+"""Opt-in native Windows PSMux atomic dead-pane retirement regression (kept out of unit CI)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import pytest
+
+from agent_procutil import no_window_kwargs
+from agent_remote_driver.mux_observation import observe_psmux
+from agent_remote_driver.mux_observation_types import Observation
+from agent_worktrees import dead_pane_recovery as dpr
+
+pytestmark = [
+    pytest.mark.timeout(90),
+    pytest.mark.skipif(
+        os.name != "nt" or os.environ.get("COPILOT_DRIVER_HEADED_MUX_E2E") != "1",
+        reason="Explicitly select the isolated native Windows PSMux lane",
+    ),
+]
+
+
+def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove real PSMux 3.4 atomic if-shell retires a retained dead pane without touching a live sibling."""
+    if TYPE_CHECKING:
+        from tools.plugin_test_command_safety import private_mux_args
+    else:
+        from plugin_test_command_safety import private_mux_args
+
+    binary = os.environ.get("PSMUX_TEST_BIN") or shutil.which("psmux.exe")
+    assert binary and Path(binary).is_file(), "Set PSMUX_TEST_BIN or put psmux.exe on PATH"
+
+    mux_data = tmp_path / "psmux-data"
+    mux_data.mkdir(parents=True, exist_ok=True)
+    namespace_args = private_mux_args(tmp_path)
+    assert len(namespace_args) == 2 and namespace_args[0] == "-L"
+    ns = namespace_args[1]
+
+    monkeypatch.setenv("PSMUX_DATA_DIR", str(mux_data))
+    monkeypatch.setenv("PSMUX_NO_WARM", "1")
+    monkeypatch.setenv("PSMUX_CONFIG_FILE", os.devnull)
+
+    dead_id = "dead-" + uuid4().hex[:8]
+    live_id = "live-" + uuid4().hex[:8]
+    dead_sess = f"wt-{dead_id}"
+    live_sess = f"wt-{live_id}"
+
+    def _run_psmux(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [binary, *namespace_args, *args],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+            stdin=subprocess.DEVNULL, **no_window_kwargs(),
+        )
+
+    def _scoped_inventory() -> dict[str, tuple[str, int]]:
+        # Scope inventory strictly to this fixture's private PSMUX_DATA_DIR so
+        # unrelated host PSMux servers outside the fixture never mark absence unknown.
+        entries: dict[str, tuple[str, int]] = {}
+        prefix = f"{ns}__"
+        for port_file in mux_data.glob(f"{prefix}*.port"):
+            base = port_file.stem
+            sess_name = base[len(prefix):]
+            if _run_psmux("has-session", "-t", sess_name).returncode == 0:
+                entries[base] = (sess_name, 0)
+        return entries
+
+    def _observe_private(session_name: str) -> Observation:
+        return observe_psmux(
+            session_name, timeout=2.0, data_dir=mux_data, namespace=ns,
+            _inventory=_scoped_inventory,
+        )
+
+    live_script = tmp_path / "live_child.py"
+    live_script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    dead_script = tmp_path / "dead_child.py"
+    dead_script.write_text("import time\ntime.sleep(1.5)\nraise SystemExit(1)\n", encoding="utf-8")
+
+    try:
+        # 1. Start a live sibling session in the same private namespace.
+        live_proc = _run_psmux(
+            "new-session", "-d", "-s", live_sess, "-P", "-F", "#{pane_id}",
+            sys.executable, str(live_script),
+        )
+        assert live_proc.returncode == 0, live_proc.stdout + live_proc.stderr
+
+        # 2. Start a session with remain-on-exit whose child exits non-zero.
+        dead_proc = _run_psmux(
+            "new-session", "-d", "-s", dead_sess, "-P", "-F", "#{pane_id}",
+            sys.executable, str(dead_script),
+        )
+        assert dead_proc.returncode == 0, dead_proc.stdout + dead_proc.stderr
+        opt = _run_psmux("set-option", "-t", dead_sess, "remain-on-exit", "on")
+        assert opt.returncode == 0, opt.stdout + opt.stderr
+
+        # Wait until native observation confirms dead_sess is positively all-dead.
+        deadline = time.monotonic() + 15
+        dead_occ = dpr.PaneOccupancy(status="unknown")
+        while time.monotonic() < deadline:
+            dead_occ = dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_private)
+            if dead_occ.status == "all-dead":
+                break
+            time.sleep(0.15)
+        assert dead_occ.status == "all-dead", f"Expected all-dead occupancy; got {dead_occ}"
+
+        # Confirm live_sess is observed live and refuses retirement.
+        live_occ = dpr.inspect_windows_psmux_occupancy(live_id, observe_mux=_observe_private)
+        assert live_occ.status == "live", f"Expected live sibling; got {live_occ}"
+        refused_ok, refused_reason = dpr.retire_dead_psmux_session(
+            live_id,
+            expected_incarnation=live_occ.incarnation,
+            expected_pane_ids=frozenset(live_occ.pane_ids),
+            observe_mux=_observe_private,
+            mux=binary,
+            namespace=ns,
+        )
+        assert refused_ok is False and refused_reason == "pane-became-live"
+
+        # Wait for the exited pane child handle to finish closing, then confirm PID-aware verification passes.
+        pid_deadline = time.monotonic() + 5
+        pid_reason: str | None = "pane-process-alive"
+        while time.monotonic() < pid_deadline:
+            pid_reason = dpr.verify_dead_pane_pids(dead_sess, dead_occ, namespace=ns)
+            if pid_reason is None:
+                break
+            time.sleep(0.1)
+        assert pid_reason is None, f"Expected dead pane PID to settle; got {pid_reason}"
+
+        # Atomically retire the verified dead pane and confirm absence.
+        t_start = time.monotonic()
+        retired_ok, retired_reason = dpr.retire_dead_psmux_session(
+            dead_id,
+            expected_incarnation=dead_occ.incarnation,
+            expected_pane_ids=frozenset(dead_occ.pane_ids),
+            observe_mux=_observe_private,
+            mux=binary,
+            namespace=ns,
+            confirm_timeout_s=5.0,
+        )
+        retire_ms = (time.monotonic() - t_start) * 1000.0
+        assert retired_ok is True and retired_reason == "retired", f"retire failed: {retired_ok=} {retired_reason=} {dead_occ=}"
+        t_abs = time.monotonic()
+        assert dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_private).status == "absent"
+        absent_ms = (time.monotonic() - t_abs) * 1000.0
+        assert _run_psmux("has-session", "-t", dead_sess).returncode != 0
+        print(f"NATIVE_PSMUX_BENCH retire_ms={retire_ms:.1f} absent_probe_ms={absent_ms:.1f}", flush=True)
+
+        # Live sibling MUST remain completely untouched!
+        live_after = dpr.inspect_windows_psmux_occupancy(live_id, observe_mux=_observe_private)
+        assert live_after.status == "live" and live_after.incarnation == live_occ.incarnation
+    finally:
+        for sess in (dead_sess, live_sess):
+            if _run_psmux("has-session", "-t", sess).returncode == 0:
+                _run_psmux("kill-session", "-t", sess)

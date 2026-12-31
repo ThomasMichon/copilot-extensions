@@ -569,7 +569,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         target.update(launch_attempted=True, resume_session=resume_target)
         result = sessions.mux_new_session(
             wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))
-        if result.get("ok"):
+        if result.get("ok") and result.get("created") is not False:
             target.update(created=result.get("created", True), new_pane=result.get("new_pane"))
     finally:
         admission.close()
