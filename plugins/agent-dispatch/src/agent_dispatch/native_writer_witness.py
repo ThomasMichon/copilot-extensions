@@ -36,27 +36,58 @@ class NativeWriterWitness:
             "database_identities": [list(identity) for identity in self.identities],
         }
 
-    def _path(self, root: Path) -> Path:
+    @staticmethod
+    def _path(root: Path, attempt: str) -> Path:
         info = root.lstat()
         if (
             root.resolve(strict=True) != root or not stat.S_ISDIR(info.st_mode)
             or info.st_uid != linux_uid() or info.st_mode & 0o022
-            or not self.attempt or len(self.attempt) > 128
+            or not attempt or len(attempt) > 128
         ):
             raise NativePreparationError("native writer witness location is not owner-bound")
-        key = hashlib.sha256(self.attempt.encode("utf-8")).hexdigest()
+        key = hashlib.sha256(attempt.encode("utf-8")).hexdigest()
         return root / f".dispatch-writer-transfer-{key}.json"
+
+    @classmethod
+    def read(cls, root: Path, attempt: str) -> NativeWriterWitness:
+        try:
+            data = _read_private(cls._path(root, attempt))
+        except (OSError, ValueError):
+            raise NativePreparationError("native writer transfer witness is unavailable") from None
+        if not isinstance(data, dict):
+            raise NativePreparationError("native writer transfer witness is malformed")
+        previous, successor = data.get("predecessor"), data.get("successor")
+        old = Endpoint.from_dict(previous) if isinstance(previous, dict) else None
+        new = Endpoint.from_dict(successor) if isinstance(successor, dict) else None
+        pid, birth = data.get("owner_pid"), data.get("owner_birth")
+        before, after = data.get("previous_generation"), data.get("successor_generation")
+        ids = data.get("database_identities")
+        if (
+            old is None or new is None or type(pid) is not int or not isinstance(birth, str)
+            or type(before) is not int or type(after) is not int or not 1 <= before < after < 10**19
+            or not isinstance(ids, list) or len(ids) != 3
+            or any(
+                not isinstance(item, list) or len(item) != 2 or any(type(value) is not int for value in item)
+                for item in ids
+            )
+        ):
+            raise NativePreparationError("native writer transfer witness is malformed")
+        record = cls(attempt, old, new, PeerIdentity(pid, birth, str(linux_uid())), before, after,
+                     tuple((item[0], item[1]) for item in ids))
+        if data != record._record() or type(data.get("schema")) is not int:
+            raise NativePreparationError("native writer transfer witness does not match the attempted handback")
+        return record
 
     def publish(self, root: Path) -> None:
         """Create and sync the witness before changing any writer marker."""
         try:
-            _write_new(self._path(root), self._record())
+            _write_new(self._path(root, self.attempt), self._record())
         except (OSError, ValueError):
             raise NativePreparationError("native writer transfer witness is unavailable or already exists") from None
 
     def require(self, root: Path) -> None:
         try:
-            if _read_private(self._path(root)) == self._record():
+            if _read_private(self._path(root, self.attempt)) == self._record():
                 return
         except (OSError, ValueError):
             pass

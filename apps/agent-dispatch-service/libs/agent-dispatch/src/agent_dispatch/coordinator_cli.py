@@ -289,8 +289,13 @@ def _cmd_print_endpoint(args: argparse.Namespace) -> int:
 @daemon_entrypoint("agent-dispatch-coordinator", source=__file__, purpose="production")
 def _cmd_serve(args: argparse.Namespace) -> int:
     if sys.platform == "linux":
-        from .native_passive_start import run_if_pending
+        from .native_passive_start import run_if_pending, run_if_serving_requested
 
+        if run_if_serving_requested(conflicting_options=any(
+            getattr(args, key, None) is not None
+            for key in ("host", "port", "db", "token", "control_token")
+        ) or bool(getattr(args, "passive", False) or getattr(args, "force", False))):
+            return 0
         if run_if_pending():
             return 0
     from .logging_setup import configure_coordinator_logging

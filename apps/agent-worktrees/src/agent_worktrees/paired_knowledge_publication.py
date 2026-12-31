@@ -29,7 +29,11 @@ def stamp_and_compose(
 
     try:
         return knowledge_plugins.compose_from_pair(cwd=worktree_path, config=config)
-    except knowledge_plugins.KnowledgePluginError as exc:
+    except knowledge_plugins.KnowledgeRedirectError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        if required := knowledge_plugins.paired_redirect_failure(record, config, exc):
+            raise required from exc
         # Preserve the durable pair; normal launch preflight retries composition.
         print(
             f"paired-knowledge plugin composition failed; the launch preflight will retry: {exc}",

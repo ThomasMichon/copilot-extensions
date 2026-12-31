@@ -1,9 +1,10 @@
-"""Merge explicit checkout settings while the caller owns the overlay lease."""
+"""Compose settings under the caller's overlay lease."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import unicodedata
 from collections.abc import Callable
@@ -22,6 +23,8 @@ from plugin_resolve.marketplace import (
 )
 
 from . import knowledge_plugin_committed as committed_settings
+from . import local_marketplace_redirects as redirect
+from . import promoted_footprint_ledger
 from .knowledge_plugin_committed import (
     _UNSET as _ORIGIN_UNSET,
     has_valid_plugins_list as _has_valid_plugins_list,
@@ -31,17 +34,10 @@ from .knowledge_plugin_committed import (
 
 _is_local_marketplace = committed_settings.is_local_marketplace
 
-# A knowledge repo's own `<repo>-harness` plugin is a self-referential
-# maintenance surface for *that* repo (same convention as other named-repo
-# `-harness` adapters), not a generically graftable capability -- the same
-# reasoning that keeps a `*-agent` plugin venue-scoped and never loaded
-# centrally. Composing it into a different harness's session would introduce
-# an extra sessionStart/agent surface authored for a different repository.
 SELF_HARNESS_SUFFIX = "-harness"
 
 
 def is_self_referential_harness_plugin(source: str, local_names: set[str]) -> bool:
-    """True when `source` names a knowledge-local `*-harness` plugin."""
     plugin, marketplace = split_source(source)
     return marketplace in local_names and plugin.endswith(SELF_HARNESS_SUFFIX)
 
@@ -49,7 +45,7 @@ def is_self_referential_harness_plugin(source: str, local_names: set[str]) -> bo
 KEY = "_agentWorktreesToolPluginOverlay"
 
 def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Refuse ambiguous duplicate keys at every JSON object depth."""
+    """Reject duplicate keys at any depth."""
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
@@ -63,24 +59,33 @@ _OVERLAY_VERSION = 1
 
 
 class KnowledgePluginError(RuntimeError):
-    """A safe, user-facing knowledge-plugin composition failure."""
+    """A composition failure."""
 
 
 class KnowledgePairIntegrityError(KnowledgePluginError):
-    """A pair defect that must fail without sanitizing either checkout."""
+    """A pair defect; preserve both checkouts."""
 
 
-def _load_json_object(path: Path) -> dict[str, Any]:
-    """Read an existing overlay strictly to protect unmanaged operator data."""
+class KnowledgeRedirectError(KnowledgePluginError):
+    """A required paired redirect failed."""
+
+    def __init__(self, diagnostics: list[dict[str, str]]) -> None:
+        self.redirect_diagnostics = diagnostics
+        super().__init__("; ".join(item["message"] for item in diagnostics if item["on_missing"] == "fail"))
+
+
+def _load_json_object(path: Path, *, source_name: str = "existing") -> dict[str, Any]:
     try:
-        if not path.is_file():
-            return {}
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("settings path is not a regular file")
         value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
         if not isinstance(value, dict):
             raise ValueError("root value is not an object")
         return value
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError) as exc:
-        raise KnowledgePluginError(f"cannot read existing settings {path}: {exc}") from exc
+        raise KnowledgePluginError(f"cannot read {source_name} settings {path}: {exc}") from exc
 
 
 def _read_repo_settings_strict(
@@ -92,8 +97,10 @@ def _read_repo_settings_strict(
     ignored_native_enabled: set[str] | None = None,
     literal_disables: set[str] | None = None,
     local_disables: set[str] | None = None,
+    portable_marketplaces: dict[str, dict[str, Any]] | None = None,
+    local_marketplaces: set[str] | None = None,
 ) -> RepoPluginSettings:
-    """Read all settings tiers without hiding malformed or unreadable sources."""
+    """Read tiers strictly."""
     enabled: dict[str, bool] = {}
     marketplaces: dict[str, dict[str, Any]] = {}
     ignored_marketplaces = ignored_native_marketplaces or set()
@@ -162,6 +169,10 @@ def _read_repo_settings_strict(
                     path=path,
                 )
                 marketplaces[name] = definition
+                if is_local_tier and local_marketplaces is not None:
+                    local_marketplaces.add(name)
+                elif not is_local_tier and portable_marketplaces is not None:
+                    portable_marketplaces[name] = definition
     return RepoPluginSettings(enabled=enabled, marketplaces=marketplaces)
 
 
@@ -172,15 +183,9 @@ def _read_harness_settings(
     ignored_native_marketplaces: set[str],
     ignored_native_enabled: set[str],
     local_disables: set[str] | None = None,
+    local_marketplaces: set[str] | None = None,
 ) -> RepoPluginSettings:
-    """Read every harness tier while excluding generated overlay ownership.
-
-    ``native_local`` has already had exact marker-owned values retired. For a
-    markerless legacy overlay, only values whose ownership was independently
-    proven are omitted so they can be adopted once; lower-precedence
-    Claude/native tiers and all unproven local values still participate in
-    conflict detection.
-    """
+    """Omit proven generated entries, not operator edits."""
     return _read_repo_settings_strict(
         repo_dir,
         source_name="harness source",
@@ -188,6 +193,7 @@ def _read_harness_settings(
         ignored_native_marketplaces=ignored_native_marketplaces,
         ignored_native_enabled=ignored_native_enabled,
         local_disables=local_disables,
+        local_marketplaces=local_marketplaces,
     )
 
 
@@ -210,7 +216,6 @@ def _validate_marketplace_source(
     source_name: str,
     path: Path,
 ) -> None:
-    """Reject marketplace definitions that the generated overlay cannot use."""
     source = definition.get("source")
     if not isinstance(source, dict):
         raise KnowledgePluginError(
@@ -233,7 +238,6 @@ def _validate_marketplace_source(
 
 
 def _localized_marketplace(definition: dict[str, Any], knowledge_path: Path) -> dict[str, Any]:
-    """Copy a local marketplace definition and absolutize its directory path."""
     source = definition.get("source")
     assert isinstance(source, dict)
     raw_path = source.get("path")
@@ -256,7 +260,7 @@ def _local_marketplace_catalog(
     ledger_owned_marketplaces: set[str],
     cache: dict[str, Marketplace | None],
 ) -> Marketplace | None:
-    """Load a harness- or knowledge-owned local directory marketplace catalog once per compose."""
+    """Read each local catalog once per composition."""
     if marketplace in cache:
         return cache[marketplace]
     if marketplace in ledger_owned_marketplaces:
@@ -302,7 +306,6 @@ def _dict_setting(data: dict[str, Any], key: str, path: Path) -> dict[str, Any]:
 def _managed_marker(
     existing: dict[str, Any], path: Path, *, validate_tool: Callable[[dict[str, Any], Path], object] | None = None,
 ) -> dict[str, Any] | None:
-    """Return a validated ownership marker, or ``None`` when none exists."""
     if KEY in existing:
         if validate_tool is None:
             raise KnowledgePluginError(f"tool plugin receipt requires registered Git family evidence: {path}")
@@ -331,14 +334,13 @@ def _managed_marker(
 
 
 def _retire_previous(current: dict[str, Any], previous: dict[str, Any]) -> None:
-    """Drop a previously managed value only when it remains unmodified."""
+    """Retire only exact receipts."""
     for key, prior_value in previous.items():
         if key in current and same_json_value(current[key], prior_value):
             del current[key]
 
 
 def retire_composed_locked(path: Path) -> bool:
-    """Withdraw exactly the unchanged settings covered by the knowledge receipt."""
     existing = _load_json_object(path)
     marker = _managed_marker(existing, path)
     if marker is None:
@@ -352,11 +354,36 @@ def retire_composed_locked(path: Path) -> bool:
         else:
             result.pop(field, None)
     result.pop(_OVERLAY_KEY, None)
+    return _write_composed_overlay(path, existing, result, marker["marketplaces"])
+
+
+def _write_composed_overlay(
+    path: Path,
+    existing: dict[str, Any],
+    result: dict[str, Any],
+    previous_marketplaces: dict[str, Any],
+    *,
+    projecting_directory: bool = False,
+) -> bool:
+    if projecting_directory or previous_marketplaces:
+        next_receipts = result.get(_OVERLAY_KEY, {}).get("marketplaces", {})
+        retiring_directory = any(
+            isinstance(definition, dict)
+            and _is_local_marketplace(definition)
+            and not same_json_value(next_receipts.get(name), definition)
+            for name, definition in previous_marketplaces.items()
+        )
+        if projecting_directory or retiring_directory:
+            try:
+                redirect.ensure_composed_settings_safe(path.parents[2], require_ignored=projecting_directory)
+            except redirect.MarketplaceRedirectError as exc:
+                raise KnowledgePluginError(str(exc)) from exc
+            if same_json_value(existing, result):
+                return False
     return _write_overlay(path, result)
 
 
 def _write_overlay(path: Path, result: dict[str, Any]) -> bool:
-    """Atomically write or safely remove a native local settings overlay."""
     try:
         before = path.read_text(encoding="utf-8") if path.is_file() else None
     except OSError as exc:
@@ -401,7 +428,7 @@ def _write_overlay(path: Path, result: dict[str, Any]) -> bool:
 
 
 def _overlay_lock_target(path: Path) -> Path:
-    """Return a stable machine-local lock target without touching the repo."""
+    """Locate the lock outside the repo."""
     normalized = unicodedata.normalize("NFC", os.path.abspath(str(path))).casefold()
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     return (
@@ -420,7 +447,7 @@ def _legacy_local_marketplaces(
     legacy_definitions: dict[str, dict[str, Any]],
     legacy_knowledge_path: Path | None,
 ) -> set[str]:
-    """Identify markerless marketplaces that exactly match old assembler output."""
+    """Match exact legacy output without a receipt."""
     return {
         name
         for name, definition in definitions.items()
@@ -437,6 +464,46 @@ def _legacy_local_marketplaces(
     }
 
 
+def _read_knowledge_settings(
+    knowledge: Path, *, literal_disables: set[str] | None = None,
+    portable_marketplaces: dict[str, dict[str, Any]] | None = None,
+) -> RepoPluginSettings:
+    path = knowledge / ".github" / "copilot" / "settings.local.json"
+    local = _load_json_object(path, source_name="knowledge source")
+    directories = {
+        alias: value for alias, value in _dict_setting(local, "extraKnownMarketplaces", path).items()
+        if isinstance(value, dict) and _is_local_marketplace(value)
+    }
+    receipts = promoted_footprint_ledger.matching_redirect_receipts(path, directories)
+    return _read_repo_settings_strict(
+        knowledge, source_name="knowledge source", native_local=local,
+        ignored_native_marketplaces=receipts, literal_disables=literal_disables,
+        portable_marketplaces=portable_marketplaces,
+    )
+
+
+def redirect_projection_error(error: Exception) -> KnowledgeRedirectError:
+    return KnowledgeRedirectError([{
+        "code": "paired_projection_failed", "on_missing": "fail", "message": str(error),
+    }])
+
+
+def required_projection(
+    knowledge: Path, read_yaml: Callable[[Path], Any] | None,
+) -> bool:
+    try:
+        rules = {
+            repo: rule for repo, rule in redirect.load_redirect_policy(knowledge, read_yaml).items()
+            if rule.compose_to_paired_harness and rule.on_missing == "fail"
+        }
+        return bool(rules) and any(
+            redirect.matching_redirect(definition, rules) is not None
+            for definition in _read_knowledge_settings(knowledge).marketplaces.values()
+        )
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
 def _compose_locked(
     harness_path: str | Path,
     knowledge_path: str | Path,
@@ -446,23 +513,8 @@ def _compose_locked(
     pair_kind: str | None = None,
     legacy_knowledge_path: str | Path | None = None,
     origin_slug: object = _ORIGIN_UNSET,
+    read_redirect_yaml: Callable[[Path], Any] | None = None,
 ) -> dict[str, Any]:
-    """Compose knowledge plugin settings into the harness's local overlay.
-
-    Local marketplaces are re-pointed at ``knowledge_path``.  Remote
-    marketplaces and enabled plugins are carried when the committed harness
-    base does not already provide them, or when the base's own value is an
-    explicit opt-in ``false`` (the operator's knowledge-bound ``true`` wins --
-    that is exactly what an opt-in flag is for).  Existing unmanaged local settings are
-    preserved.  A private ownership marker records exact managed values, so a
-    later re-point/removal can retire stale entries without deleting operator
-    edits.
-
-    The knowledge repo's own local self-referential ``*-harness`` plugin is
-    never composed in -- see
-    :func:`knowledge_composition_is_self_referential_harness_plugin`.
-    It is reported separately under ``excluded_enabled_plugins``.
-    """
     harness = Path(harness_path).resolve()
     knowledge = Path(knowledge_path).resolve()
     _ensure_distinct_checkouts(harness, knowledge)
@@ -475,9 +527,40 @@ def _compose_locked(
         raise KnowledgePluginError(f"knowledge checkout does not exist: {knowledge}")
 
     knowledge_disables: set[str] = set()
-    knowledge_settings = _read_repo_settings_strict(
-        knowledge, source_name="knowledge source", literal_disables=knowledge_disables
+    portable_marketplaces: dict[str, dict[str, Any]] = {}
+    try:
+        redirect_rules = redirect.load_redirect_policy(knowledge, read_redirect_yaml)
+        knowledge_settings = _read_knowledge_settings(
+            knowledge, literal_disables=knowledge_disables, portable_marketplaces=portable_marketplaces,
+        )
+    except (redirect.MarketplaceRedirectError, promoted_footprint_ledger.PromotedFootprintOverlayError, OSError, TimeoutError) as exc:
+        raise KnowledgePluginError(str(exc)) from exc
+
+    matched_redirects = {
+        alias: rule
+        for alias, definition in knowledge_settings.marketplaces.items()
+        if (rule := redirect.matching_redirect(definition, redirect_rules)) is not None
+    }
+    excluded_marketplaces = {alias for alias, rule in matched_redirects.items() if not rule.compose_to_paired_harness}
+    excluded_marketplaces.update(
+        alias
+        for alias, definition in portable_marketplaces.items()
+        if _is_local_marketplace(knowledge_settings.marketplaces.get(alias, {}))
+        and (rule := redirect.matching_redirect(definition, redirect_rules)) is not None
+        and not rule.compose_to_paired_harness
     )
+    redirected: dict[str, dict[str, Any]] = {}
+    redirect_diagnostics: list[dict[str, str]] = []
+    resolver = redirect.LocalMarketplaceResolver(promoted_footprint_ledger._effective_default_suite_root())
+    for alias in sorted(matched_redirects.keys() - excluded_marketplaces):
+        desired, diagnostic = resolver.resolve(matched_redirects[alias], alias)
+        if diagnostic is not None:
+            redirect_diagnostics.append(diagnostic)
+        elif desired is not None:
+            redirected[alias] = desired
+    if any(item["on_missing"] == "fail" for item in redirect_diagnostics):
+        raise KnowledgeRedirectError(redirect_diagnostics)
+
     output_path = harness / ".github" / "copilot" / "settings.local.json"
     existing = _load_json_object(output_path)
     marketplaces = _dict_setting(existing, "extraKnownMarketplaces", output_path)
@@ -493,7 +576,11 @@ def _compose_locked(
     local_definitions: dict[str, dict[str, Any]] = {}
     desired_marketplaces: dict[str, dict[str, Any]] = {}
     for name, definition in knowledge_settings.marketplaces.items():
-        if _is_local_marketplace(definition):
+        if name in excluded_marketplaces:
+            continue
+        if name in redirected:
+            desired_marketplaces[name] = redirected[name]
+        elif _is_local_marketplace(definition):
             local_names.add(name)
             local_definitions[name] = definition
             desired_marketplaces[name] = _localized_marketplace(definition, knowledge)
@@ -520,13 +607,20 @@ def _compose_locked(
             for name, definition in legacy_settings.marketplaces.items()
             if _is_local_marketplace(definition)
         }
-    from . import promoted_footprint_ledger
-
     ledger_owned_marketplaces = {
         name
         for name, value in marketplaces.items()
         if promoted_footprint_ledger.is_ledger_owned_marketplace(output_path, name, value)
     }
+    try:
+        ledger_owned_marketplaces |= promoted_footprint_ledger.matching_redirect_receipts(
+            output_path, {
+                name: value for name, value in marketplaces.items()
+                if isinstance(value, dict) and _is_local_marketplace(value)
+            },
+        )
+    except (promoted_footprint_ledger.PromotedFootprintOverlayError, OSError) as exc:
+        raise KnowledgePluginError(str(exc)) from exc
     tool = existing.get(KEY, {})
     tool_marketplaces = tool.get("extraKnownMarketplaces", {})
     tool_enabled = tool.get("enabledPlugins", {})
@@ -556,12 +650,14 @@ def _compose_locked(
         "enabledPlugins": enabled,
     }
     harness_local_disables: set[str] = set()
+    harness_local_marketplaces: set[str] = set()
     harness_settings = _read_harness_settings(
         harness,
         native_local,
         ignored_native_marketplaces=proven_legacy_names,
         ignored_native_enabled=proven_legacy_enabled,
         local_disables=harness_local_disables,
+        local_marketplaces=harness_local_marketplaces,
     )
 
     candidates: dict[str, dict[str, Any]] = {}
@@ -578,9 +674,9 @@ def _compose_locked(
     aliases: dict[str, str] = {}
     alias_catalogs: dict[str, Marketplace] = {}
     for name, definition in sorted(desired_marketplaces.items()):
-        alias = verified_aliases.get(name)
-        if alias is not None:
-            destination, matched_catalog = alias
+        verified = verified_aliases.get(name)
+        if verified is not None:
+            destination, matched_catalog = verified
             if (
                 name in marketplaces
                 or (name != destination and name in harness_settings.marketplaces)
@@ -598,15 +694,11 @@ def _compose_locked(
                 harness_owned_marketplaces.add(name)
             continue
         if name in self_remotes and _is_local_marketplace(harness_committed_marketplaces.get(name, {})):
-            # A proven self-remote with no verified alias must not fall through
-            # to implicit committed ownership (for example, when pinned).
+            # A pinned self-remote cannot inherit the committed directory.
             conflicting_marketplaces.append(name)
             continue
         if name in ledger_owned_marketplaces:
-            # Ledger-owned local promoted-footprint override: always owned by
-            # the harness checkout, never adopted into knowledge's marker, and
-            # never treated as a local-marketplace collision even when the
-            # knowledge checkout also carries the same promoted override.
+            # The harness ledger takes precedence.
             harness_owned_marketplaces.add(name)
             continue
         if name in local_names and name in marketplaces:
@@ -619,23 +711,30 @@ def _compose_locked(
         elif not same_json_value(base_definition, definition):
             committed_definition = harness_committed_marketplaces.get(name)
             if (
+                name in redirected
+                and name not in harness_local_marketplaces
+                and name not in marketplaces
+                and name not in tool_marketplaces
+                and committed_definition is not None
+                and same_json_value(committed_definition, base_definition)
+                and redirect.matching_redirect(committed_definition, redirect_rules) == matched_redirects[name]
+            ):
+                candidates[name] = definition
+            elif name in redirected and name in harness_local_marketplaces:
+                conflicting_marketplaces.append(name)
+            elif (
                 committed_definition is not None
                 and same_json_value(committed_definition, base_definition)
             ):
-                # The collision is purely with the harness's own *committed*
-                # marketplace declaration -- resolution is well-defined (the
-                # harness's value always wins): don't cascade this into
-                # blocking `name@...` enabledPlugins overrides below.
+                # Keep the committed definition without blocking plugin enablement.
                 harness_owned_marketplaces.add(name)
             else:
-                # The generic harness base remains authoritative on name collision.
                 conflicting_marketplaces.append(name)
 
     managed_marketplaces: dict[str, dict[str, Any]] = {}
     for name, definition in candidates.items():
         if name in proven_legacy_names:
-            # Exact old-assembler output is safe to adopt and, for a paired
-            # worktree, re-point from the registered anchor to the sibling.
+            # Repoint exact legacy output.
             marketplaces[name] = definition
             managed_marketplaces[name] = definition
             continue
@@ -667,13 +766,16 @@ def _compose_locked(
                 conflicting_enabled.append(source)
     requests: dict[str, list[str]] = {}
     for source, on in sorted(knowledge_settings.enabled.items()):
+        plugin, marketplace = split_source(source)
+        if marketplace in excluded_marketplaces:
+            excluded_enabled.append(source)
+            continue
         if not on:
             continue
         if is_self_referential_harness_plugin(source, local_names - ledger_owned_marketplaces):
-            # Exact personal receipts retired above; preserve other contributors.
+            # Preserve other contributors.
             excluded_enabled.append(source)
             continue
-        plugin, marketplace = split_source(source)
         if marketplace in conflicting_names:
             conflicting_enabled.append(source)
             continue
@@ -733,10 +835,7 @@ def _compose_locked(
                 and source not in enabled
                 and source not in harness_local_disables
             ):
-                # An explicit harness-*committed* `false` marks an opt-in
-                # plugin. A local/operator `false` still wins as a deliberate
-                # override and remains a conflict instead of being silently
-                # re-enabled by the knowledge repo.
+                # Committed false is opt-in; local false is an operator conflict.
                 enabled[source] = True
                 managed_enabled[source] = True
                 continue
@@ -766,7 +865,15 @@ def _compose_locked(
     protect_tool_receipts(existing, result, marker, conflicting_marketplaces, conflicting_enabled)
     preserve_guard(result)
 
-    changed = _write_overlay(output_path, result)
+    try:
+        changed = _write_composed_overlay(
+            output_path, existing, result, previous_marketplaces,
+            projecting_directory=any(_is_local_marketplace(value) for value in managed_marketplaces.values()),
+        )
+    except KnowledgePluginError as exc:
+        if any(matched_redirects[alias].on_missing == "fail" for alias in redirected):
+            raise redirect_projection_error(exc) from exc
+        raise
 
     return {
         "action": "composed",
@@ -783,12 +890,14 @@ def _compose_locked(
             "enabled_plugins": sorted(set(conflicting_enabled)),
         },
         "harness_owned_marketplaces": sorted(harness_owned_marketplaces),
+        "excluded_marketplaces": sorted(excluded_marketplaces),
         "excluded_enabled_plugins": sorted(set(excluded_enabled)),
+        "redirect_diagnostics": redirect_diagnostics,
     }
 
 
 def preserve_guard(result: dict[str, Any]) -> None:
-    """Older personal owners must refuse mixed contributor documents."""
+    """Fence older owners out of mixed receipts."""
 
     if KEY in result:
         marker = result.setdefault(_OVERLAY_KEY, {"marketplaces": {}, "enabledPlugins": {}})
@@ -801,7 +910,7 @@ def preserve_guard(result: dict[str, Any]) -> None:
 
 def protect_tool_receipts(existing: dict[str, Any], result: dict[str, Any], personal: dict[str, Any],
                           marketplace_conflicts: list[str], enabled_conflicts: list[str]) -> None:
-    """A missing live tool value does not transfer its receipt to personal input."""
+    """Missing tool values do not transfer their receipts."""
     tool = existing.get(KEY)
     if tool is None:
         return

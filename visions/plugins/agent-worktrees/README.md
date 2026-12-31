@@ -5,7 +5,7 @@
   binding/handoff lineage, and clean source-control finalization.
 - **Scope:** branch (worktree-lifetime authority; child of [agent-fabric](../../agent-fabric/README.md))
 - **Status:** Active
-- **Last revised:** 2026-12-29
+- **Last revised:** 2026-12-31
 - **Reality docs:** [`plugins/agent-worktrees/`](../../../plugins/agent-worktrees/) ·
   [`docs/INVARIANTS.md`](../../../docs/INVARIANTS.md) ·
   [`docs/COMPATIBILITY.md`](../../../docs/COMPATIBILITY.md)
@@ -113,5 +113,5 @@ mux inventory sweeps:
 ## See Also
 
 - [Agent Fabric](../../agent-fabric/README.md) · [Installer & Configurator](../../installer/README.md) · [Picker](../../picker/README.md) · [Session Hosting](../../session-hosting/README.md)
-- Child visions: [Pull requests](pull-requests/README.md) · [Worktree data](worktree-data/README.md) · [Checkout hydration](checkout-hydration/README.md) · [Continuous reclamation](continuous-reclamation/README.md)
+- Child visions: [Pull requests](pull-requests/README.md) · [Worktree data](worktree-data/README.md) · [Checkout hydration](checkout-hydration/README.md) · [Continuous reclamation](continuous-reclamation/README.md) · [Local marketplace source redirection](local-marketplace-redirection/README.md)
 - Related visions: [agent-bridge](../agent-bridge/README.md) · [agent-remote-driver](../agent-remote-driver/README.md) · [context-handoff](../context-handoff/README.md)
