@@ -507,7 +507,7 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     for comp in ("agent-vault", "agent-bridge", "agent-worktrees"):
         _stamp_installed_app(apps, comp, commit=c1, tree=t1)
 
-    inventory = {
+    inventory: dict[str, Any] = {
         "contract": 1,
         "entries": [
             {
