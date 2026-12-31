@@ -158,6 +158,26 @@ def _publish(path: Path, epoch: int, identity: tuple[int, int]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _reserve_cohort_member(lock: Path, contents: bytes, stack: ExitStack) -> int:
+    if sys.platform != "linux":
+        raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
+    import fcntl
+
+    fd, filename = tempfile.mkstemp(prefix=".writer-cohort-member-", dir=lock.parent)
+    stack.callback(os.close, fd)
+    temporary = Path(filename)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.write(fd, contents) != len(contents):
+            raise WriterEpochRefused("writer enrollment marker is incomplete")
+        os.fsync(fd)
+        # A visible lock must never look like interrupted singleton initialization.
+        os.link(temporary, lock, follow_symlinks=False)
+    finally:
+        temporary.unlink()
+    return fd
+
+
 def advance_writer_epoch(database: Path, *, previous: int | None, successor: int) -> None:
     """Publish a new epoch only after every admitted queue operation releases custody."""
     if sys.platform != "linux" or (
@@ -265,21 +285,16 @@ def enroll_writer_epochs(
             fcntl.flock(seal_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             opened = []
             for database, lock, identity in plans:
-                fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                stack.callback(os.close, fd)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fd = _reserve_cohort_member(lock, contents, stack)
                 state = lock.with_suffix("")
                 if (
                     not os.path.samestat(os.fstat(fd), lock.lstat())
                     or os.path.lexists(state) or _database_identity(database) != identity
                 ):
                     raise WriterEpochRefused("writer enrollment custody changed")
-                opened.append((state, identity, fd))
-            for state, identity, fd in opened:
+                opened.append((state, identity))
+            for state, identity in opened:
                 _publish(state, generation, identity)
-                if os.pwrite(fd, contents, 0) != len(contents):
-                    raise WriterEpochRefused("writer enrollment marker is incomplete")
-                os.fsync(fd)
             # No individual marker admits checkout until every member is durable.
             if os.write(seal_fd, contents) != len(contents):
                 raise WriterEpochRefused("writer cohort seal is incomplete")

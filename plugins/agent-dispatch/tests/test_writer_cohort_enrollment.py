@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import cast
 
 import pytest
@@ -18,7 +19,7 @@ from zdd import routing
 from zdd.cutover_lock import CutoverLock
 from zdd.diagnostics import process_start_time
 from zdd.native_passive_unit import linux_uid
-from zdd.private_protocol import Deadline, PeerIdentity, read_frame, write_frame
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 from zdd.private_unix import UnixChannel, UnixListener, connect
 
 from agent_dispatch import queue_writer_epoch
@@ -30,7 +31,7 @@ from agent_dispatch.legacy_writer_admission import FirstEnrollmentAdmission
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
 from agent_dispatch.queue_writer_epoch import (
-    QueueWriterEpoch, WriterEpochRefused, WriterEpochTransferUnconfirmed, enroll_writer_epochs,
+    QueueWriterEpoch, WriterEpochRefused, WriterEpochTransferUnconfirmed, advance_writer_epoch, enroll_writer_epochs,
 )
 from agent_dispatch.worktree_status_relay import WorktreeStatusRelayStore
 from agent_dispatch.writer_cohort_enrollment import (
@@ -208,6 +209,8 @@ def test_partial_first_enrollment_never_admits_any_epoch(tmp_path: Path, monkeyp
     for epoch in epochs:
         with pytest.raises(WriterEpochRefused):
             epoch.acquire()
+        with pytest.raises(WriterEpochRefused, match="initialization"):
+            advance_writer_epoch(epoch.database, previous=None, successor=1)
     with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
         TaskStoreV2(writers.queue.database)
 
@@ -224,3 +227,57 @@ def test_partial_first_enrollment_never_admits_any_epoch(tmp_path: Path, monkeyp
     for epoch in epochs:
         with pytest.raises(WriterEpochRefused):
             epoch.acquire()
+
+
+def test_fence_drains_outer_work_without_interrupting_nested_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    admission = FirstEnrollmentAdmission()
+    draining, closed = Event(), Event()
+    condition = admission._changed
+    wait = condition.wait
+
+    def signal_drain(timeout: float | None = None) -> bool:
+        draining.set()
+        return wait(timeout)
+
+    def competing_checkout() -> None:
+        with admission.checkout():
+            pytest.fail("new outer checkout entered fenced admission")
+
+    monkeypatch.setattr(condition, "wait", signal_drain)
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        with admission.checkout():
+            pending = threads.submit(admission.close_admission, _ATTEMPT, Deadline(3), closed.set)
+            assert draining.wait(2)
+            with pytest.raises(WriterEpochRefused, match="fenced"):
+                threads.submit(competing_checkout).result(timeout=2)
+            with admission.checkout():
+                assert not closed.is_set()
+            assert not closed.is_set()
+        pending.result(timeout=2)
+    assert closed.is_set()
+    admission.require_closed(_ATTEMPT)
+
+
+def test_drain_timeout_never_closes_and_failed_callback_is_not_replayed() -> None:
+    admission = FirstEnrollmentAdmission()
+    closed = Event()
+    with admission.checkout(), ThreadPoolExecutor(max_workers=1) as threads:
+        def time_out() -> None:
+            admission.close_admission(_ATTEMPT, Deadline(0.1), closed.set)
+
+        with pytest.raises(PrivateIPCError) as exc:
+            threads.submit(time_out).result(timeout=2)
+        assert exc.value.reason is Refusal.DEADLINE
+        assert not closed.is_set()
+
+    def failed_close() -> None:
+        assert not closed.is_set()
+        closed.set()
+        raise OSError("fixture: handle closure unconfirmed")
+
+    with pytest.raises(OSError, match="closure unconfirmed"):
+        admission.close_admission(_ATTEMPT, Deadline(2), failed_close)
+    with pytest.raises(WriterEpochRefused, match="owner reconciliation"):
+        admission.close_admission(_ATTEMPT, Deadline(2), failed_close)
+    with pytest.raises(WriterEpochRefused, match="closure has not settled"):
+        admission.require_closed(_ATTEMPT)
