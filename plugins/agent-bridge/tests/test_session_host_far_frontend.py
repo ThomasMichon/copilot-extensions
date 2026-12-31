@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import os
 import signal
@@ -30,6 +31,7 @@ if sys.platform != "linux":
 from agent_remote_driver.session_host import host_registration as reg
 from agent_remote_driver.session_host import launch_v2, launch_v2_host
 from agent_remote_driver.session_host.far_frontend import FrontendPlacement, place_frontend
+from agent_remote_driver.session_host.osutil import child_preexec
 from test_session_host_launch_v2 import (
     _LAUNCH, _OTHER, _SID, _env, _inspect_and_terminate, _kill_host, _launch_args, _secret,
     _session, _session_members, _stat_fields, _wait_gone, _workspace,
@@ -140,6 +142,37 @@ def _owned_ready(response: object, launch: str) -> dict[str, Any] | None:
     ):
         return response
     return None
+
+
+@pytest.mark.parametrize(("prctl_result", "reparented"), [(0, False), (-1, False), (0, True)])
+def test_strict_preexec_requires_kernel_arm_and_original_parent(
+    monkeypatch: pytest.MonkeyPatch, prctl_result: int, reparented: bool,
+) -> None:
+    parent = os.getpid()
+    calls: list[tuple[int, ...]] = []
+
+    class Kernel:
+        def prctl(self, *args: int) -> int:
+            calls.append(args)
+            return prctl_result
+
+    def exit_before_exec(status: int) -> None:
+        raise SystemExit(status)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: Kernel())
+        before_exec = child_preexec(required_parent=parent)
+        assert before_exec is not None
+        # A non-init adopter must not be mistaken for the original parent.
+        patch.setattr(os, "getppid", lambda: parent + 1 if reparented else parent)
+        patch.setattr(os, "_exit", exit_before_exec)
+        if prctl_result or reparented:
+            with pytest.raises(SystemExit) as stopped:
+                before_exec()
+            assert stopped.value.code == 1
+        else:
+            before_exec()
+        assert calls == [(1, int(signal.SIGKILL), 0, 0, 0)]
 
 
 @pytest.mark.asyncio
