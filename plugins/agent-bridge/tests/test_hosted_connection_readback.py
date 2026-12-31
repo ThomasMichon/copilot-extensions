@@ -1215,6 +1215,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     async def stop_rediscovered(
                         *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
                         on_stop: Callable[[], None] | None, require_incumbent: bool,
+                        retain_assignment: Callable[[], Awaitable[int]],
+                        withdraw_assignment: Callable[[int], Awaitable[None]],
                     ) -> SessionSnapshot:
                         nonlocal snapshot
                         assert if_idle and launch_id == "rediscovered" and on_stop is None and require_incumbent
@@ -1259,6 +1261,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     async def stop_for_reaper(
                         *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
                         on_stop: Callable[[], None] | None, require_incumbent: bool,
+                        retain_assignment: Callable[[], Awaitable[int]],
+                        withdraw_assignment: Callable[[int], Awaitable[None]],
                     ) -> SessionSnapshot:
                         nonlocal snapshot
                         assert dedup_key.startswith("idle-retire:") and launch_id == "zero-turn-launch"

@@ -10,7 +10,7 @@ _HOLD_PATH = "$.exact_end_retirement"
 
 def retirement_held_sql(alias: str = "s") -> str:
     config = f"{alias}.config_json" if alias else "config_json"
-    return f"(CASE WHEN json_valid({config}) THEN json_extract({config}, '{_HOLD_PATH}') END) IS 1"
+    return f"(CASE WHEN json_valid({config}) THEN json_type({config}, '{_HOLD_PATH}') = 'integer' END) IS 1"
 
 
 def retirement_held(
@@ -28,17 +28,27 @@ def retirement_held(
     return row is not None
 
 
-def retain_assignment(conn: sqlite3.Connection, session_id: str) -> None:
+def retain_assignment(conn: sqlite3.Connection, session_id: str) -> int:
     if retirement_held(conn, session_id=session_id):
-        return
+        return 0
+    revision = time.time_ns()
     config = "COALESCE(NULLIF(config_json, ''), '{}')"
     cursor = conn.execute(
-        f"UPDATE sessions SET config_json=json_set({config}, ?, 1) WHERE id=? "
+        f"UPDATE sessions SET config_json=json_set({config}, ?, ?) WHERE id=? "
         f"AND CASE WHEN json_valid({config}) THEN json_type({config})='object' ELSE 0 END",
-        (_HOLD_PATH, session_id),
+        (_HOLD_PATH, revision, session_id),
     )
     if cursor.rowcount != 1:
         raise RuntimeError("Could not preserve the exact-end worktree assignment")
+    return revision
+
+
+def withdraw_assignment(conn: sqlite3.Connection, session_id: str, revision: int) -> None:
+    conn.execute(
+        "UPDATE sessions SET config_json=json_remove(config_json, ?) WHERE id=? "
+        "AND CASE WHEN json_valid(config_json) THEN json_extract(config_json, ?) END = ?",
+        (_HOLD_PATH, session_id, _HOLD_PATH, revision),
+    )
 
 
 def remove_retirement_hold_for_deletion(conn: sqlite3.Connection, session_id: str, *, release_ownership: bool) -> None:

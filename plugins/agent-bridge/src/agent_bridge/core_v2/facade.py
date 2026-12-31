@@ -982,6 +982,8 @@ class CoreV2SessionFacade(
                     else:
                         snap = await actor.stop_if_idle(
                             dedup_key=None, extra_busy_check=stop_busy_check, preserve_ownership=True,
+                            retain_assignment=lambda: self._hold_end_assignment(sid),
+                            withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),
                         )
                     self._require_stopped_end_snapshot(snap, actor)
                     self._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)

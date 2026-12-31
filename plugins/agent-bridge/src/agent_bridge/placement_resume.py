@@ -310,6 +310,7 @@ def restore_placement_ownership_for_resume(
     now: float | None = None,
 ) -> None:
     """Atomically verify no competing CLI occupies a local placement and restore its reservation."""
+    from .db_end_retirement import retirement_held, retirement_held_sql
     from .placement_admission import (
         PlacementAdmissionError,
         _dir_keys,
@@ -390,6 +391,11 @@ def restore_placement_ownership_for_resume(
         if sid
     }
     with manager.db._runtime_transaction(write=True, membership=True) as conn:
+        if retirement_held(conn, session_id=session.session_id):
+            raise PlacementAdmissionError(
+                "worktree-retirement-pending", "Finish the exact end before resuming the session",
+                existing_session_id=session.session_id,
+            )
         if not allow_additional and (worktree_id or dir_keys):
             for lrow in _live_session_rows(conn):
                 lrow_dict = dict(lrow)
@@ -430,7 +436,8 @@ def restore_placement_ownership_for_resume(
                 holder = conn.execute(
                     "SELECT wo.session_id FROM worktree_ownership wo "
                     "JOIN sessions s ON s.id = wo.session_id "
-                    "WHERE wo.worktree_id = ? AND s.status IN ('created', 'starting', 'running', 'idle')",
+                    "WHERE wo.worktree_id = ? "
+                    f"AND (s.status IN ('created', 'starting', 'running', 'idle') OR {retirement_held_sql()})",
                     (key,),
                 ).fetchone()
                 if holder is not None and holder["session_id"] not in exclude:
@@ -449,7 +456,7 @@ def restore_placement_ownership_for_resume(
                     "AND json_extract(config_json, '$.allow_additional_anchor') = 1 "
                     "THEN 1 ELSE 0 END AS is_additional "
                     "FROM sessions WHERE target_type = 'local' "
-                    "AND status IN ('created', 'starting', 'running', 'idle') "
+                    f"AND (status IN ('created', 'starting', 'running', 'idle') OR {retirement_held_sql('')}) "
                     "AND (target_dir IS NOT NULL OR (json_valid(config_json) = 1 "
                     "AND json_extract(config_json, '$.placement_dir') IS NOT NULL))",
                 ).fetchall():

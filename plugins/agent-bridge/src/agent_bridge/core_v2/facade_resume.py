@@ -177,7 +177,7 @@ class _FacadeResumeMixin:
             return None
         return self._auto_retire_key(record, lineage)
 
-    async def _completed_idle_retirements(self, records: list[CoreV2SessionRecord]) -> dict[str, str]:
+    async def _recoverable_idle_retirements(self, records: list[CoreV2SessionRecord]) -> dict[str, str]:
         from .session_lineage import last_launches
 
         if not records:
@@ -186,10 +186,10 @@ class _FacadeResumeMixin:
         coordinator = facade._engine._coordinator
         lineage = await coordinator._run_store(last_launches, facade._registry, [rec.session_id for rec in records])
         keys = {rec.session_id: self._auto_retire_key(rec, lineage.get(rec.session_id)) for rec in records}
-        completed = await coordinator._run_store(
-            coordinator._store.completed_end_keys, {f"session:{sid}": key for sid, key in keys.items()},
+        recoverable = await coordinator._run_store(
+            coordinator._store.recoverable_end_keys, {f"session:{sid}": key for sid, key in keys.items()},
         )
-        return {sid: keys[sid] for scope in completed if (sid := scope.removeprefix("session:")) in keys}
+        return {sid: keys[sid] for scope in recoverable if (sid := scope.removeprefix("session:")) in keys}
 
     async def _end_stop_attempt(self, sid: str, key: str | None) -> str | None:
         from .operations import OperationStatus
@@ -513,10 +513,23 @@ class _FacadeResumeMixin:
                     if busy:
                         raise SessionBusyError(sid, busy)
         on_stop = None if check_idle is not None else lambda: self._admit_stop_turn(sid, cancel_turn=True, ending=True)
+
         return await actor._stop_for_end(
             dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
             on_stop=on_stop, require_incumbent=not force,
+            retain_assignment=lambda: self._hold_end_assignment(sid),
+            withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),
         )
+
+    async def _hold_end_assignment(self, sid: str) -> int:
+        facade = cast("CoreV2SessionFacade", self)
+        return await asyncio.to_thread(facade._retain_end_worktree, sid)
+
+    async def _withdraw_end_assignment(self, sid: str, revision: int) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        db = facade._legacy_db()
+        if db is not None and callable(getattr(db, "withdraw_exact_end_worktree_hold", None)):
+            await asyncio.to_thread(db.withdraw_exact_end_worktree_hold, sid, revision)
 
     def _require_end_not_busy(
         self, sid: str, *, check_persisted: bool, extra_busy_check: Callable[[], bool] | None = None,
@@ -638,6 +651,15 @@ class _FacadeResumeMixin:
         try:
             with self._starting_scope(sid, expected_stop_seq=fence_seq):
                 record = facade._require_record(sid)
+                from agent_bridge.placement_admission import PlacementAdmissionError
+
+                db = facade._legacy_db()
+                held = getattr(db, "exact_end_worktree_held", None)
+                if callable(held) and await asyncio.to_thread(held, sid):
+                    raise PlacementAdmissionError(
+                        "worktree-retirement-pending", "Finish the exact end before resuming the session",
+                        existing_session_id=sid,
+                    )
                 await facade._check_hosting_policy(record, operation="resume")
                 self._check_resume_stop_fence(sid, fence_seq)
                 if permission_callback is not None:

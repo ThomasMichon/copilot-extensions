@@ -558,10 +558,21 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
         assignment = db.get_worktree_ownership("exact-end-worktree")
         assert assignment is not None and assignment["session_id"] == sid
         from agent_bridge.db import Database
-        from agent_bridge.placement_admission import local_machine_key
+        from agent_bridge.placement_admission import PlacementAdmissionError, local_machine_key
+        from agent_bridge.placement_resume import restore_placement_ownership_for_resume
+        from agent_bridge.session_manager import SessionManager
+        from agent_bridge.session_status import SessionStatus
+        from agent_bridge.transport import SpawnTarget
+        from types import SimpleNamespace
 
         restarted_db = Database(db.db_path)
         try:
+            target = SpawnTarget(type="local", cwd=str(tmp_path), worktree_id="exact-end-worktree")
+            for attempt, reason in ((sid, "Finish the exact end"), ("unrelated-fixture", "currently active")):
+                session = SimpleNamespace(session_id=attempt, target=target, status=SessionStatus.STOPPED)
+                restarted = SessionManager(restarted_db, defer_rehydrate=True)
+                with pytest.raises(PlacementAdmissionError, match=reason):
+                    restore_placement_ownership_for_resume(restarted, session)
             assert restarted_db.release_worktree_ownership(session_id=sid) == 0
             for reclaim in (False, True):
                 assert not restarted_db.reserve_worktree_ownership(
@@ -854,9 +865,9 @@ async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dis
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("stopped,sweep", [(False, False), (True, False), (True, True)])
 async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool, sweep: bool,
 ) -> None:
     from agent_bridge.core_v2.actor import SessionState
     from agent_bridge.core_v2.transports import TransportUnavailableError
@@ -873,8 +884,9 @@ async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
         tmp_path / "ops.db", reconciler=RegistrationReconciler(attach_fn=_fake_attach),
         driver_factory=lambda connected: _FakeDriver(connected, registry),
     )
+    legacy = SessionManager(db, defer_rehydrate=True)
     facade = CoreV2SessionFacade(
-        legacy_manager=SessionManager(db, defer_rehydrate=True), engine=engine, registry=registry,
+        legacy_manager=legacy, engine=engine, registry=registry,
         transport_factory=lambda _sid, _meta: transport, enabled=True,
     )
     try:
@@ -886,7 +898,8 @@ async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
         engine.unregister_session(sid)
         record = registry.get(sid)
         assert record is not None
-        scope, key = f"session:{sid}", "attempted-end"
+        scope = f"session:{sid}"
+        key = facade._auto_retire_key(record, original.launch_id) if sweep else "attempted-end"
         engine._store.bind_end_target(
             scope=f"{scope}:end-target", dedup_key=key,
             target={"launch_id": original.launch_id, "lineage": original.launch_id, "created_at": record.created_at},
@@ -895,7 +908,7 @@ async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
         engine._store.set_end_stop_attempted(scope=scope, dedup_key=key, registration=asdict(original))
         registry.update_runtime(
             sid, state=SessionState.STOPPED if stopped else SessionState.DISCONNECTED,
-            launch_id=None if stopped else original.launch_id, last_acked=0, background_recovery_enabled=False,
+            launch_id=None if stopped and not sweep else original.launch_id, last_acked=0, background_recovery_enabled=False,
         )
 
         async def no_attach(_reg: HostRegistration) -> TunnelHandle:
@@ -906,7 +919,14 @@ async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
 
         monkeypatch.setattr(transport, "open_tunnel", no_attach)
         monkeypatch.setattr(transport, "confirm_end_absence", confirm, raising=False)
-        if stopped:
+        if sweep:
+            assert db.reserve_worktree_ownership("attempted-sweep-fixture", sid, now=time.time())
+            db.retain_worktree_for_exact_end(sid)
+            legacy._idle_reap_ttl_seconds = 1.0
+            transport.registrations.clear()
+            assert await facade.sweep_idle_sessions(now=time.time() + 120.0) == 1
+            assert registry.get(sid) is None and db.get_worktree_ownership("attempted-sweep-fixture") is None
+        elif stopped:
             transport.registrations.clear()
             assert (await facade.end_session_if_idle(sid, dedup_key=key)).status.value == "ended"
         else:

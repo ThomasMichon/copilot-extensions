@@ -148,6 +148,8 @@ class _SessionActorLifecycleMixin:
         self, *, dedup_key: str, launch_id: str | None,
         admit: Callable[[], None], if_idle: bool = False, on_stop: Callable[[], None] | None = None,
         require_incumbent: bool = True,
+        retain_assignment: Callable[[], Awaitable[int]] | None = None,
+        withdraw_assignment: Callable[[int], Awaitable[None]] | None = None,
     ) -> SessionSnapshot:
         from agent_bridge.committed_cleanup import run_held
         from agent_bridge.session_manager import SessionBusyError
@@ -212,12 +214,20 @@ class _SessionActorLifecycleMixin:
                             check_incumbent()
                             verify_admission()
                             mark = coordinator._store.set_end_stop_attempted
+                            new_hold = 0
 
                             async def write_witness(registration: dict[str, Any] | None) -> bool:
                                 await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=registration)
                                 return True
 
                             try:
+                                if retain_assignment is not None:
+                                    held, interrupted = await run_held(retain_assignment, "exact-end-assignment")
+                                    new_hold = held or 0
+                                    if interrupted:
+                                        raise asyncio.CancelledError
+                                    if held is None:
+                                        raise _EndStopUnconfirmed("session-end-assignment-unconfirmed")
                                 recorded, interrupted = await run_held(
                                     lambda: write_witness(asdict(reg)), "exact-stop-witness",
                                 )
@@ -229,13 +239,18 @@ class _SessionActorLifecycleMixin:
                                     raise TransportUnavailableError("session-end-launch-changed")
                                 check_incumbent()
                                 verify_admission()
+                                if on_stop is not None:
+                                    try:
+                                        on_stop()
+                                    except Exception as exc:
+                                        raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
                             except BaseException:
                                 await run_held(lambda: write_witness(None), "exact-stop-witness-withdrawal")
+                                if new_hold and withdraw_assignment is not None:
+                                    await run_held(lambda: withdraw_assignment(new_hold), "exact-end-assignment-withdrawal")
                                 raise
                         dispatched = True
                         actor._preserve_end_ownership = True
-                        if on_stop is not None:
-                            on_stop()
                         actor._stop_generation += 1
                         actor._state = SessionState.STOPPED
                         actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
@@ -384,6 +399,8 @@ class _SessionActorLifecycleMixin:
         retry_failed: bool = False,
         extra_busy_check: Callable[[], bool] | None = None,
         preserve_ownership: bool = False,
+        retain_assignment: Callable[[], Awaitable[int]] | None = None,
+        withdraw_assignment: Callable[[int], Awaitable[None]] | None = None,
     ) -> SessionSnapshot:
         """Atomically verify no running, queued, or pending work exists, then stop."""
         from agent_bridge.session_manager import SessionBusyError
@@ -446,6 +463,21 @@ class _SessionActorLifecycleMixin:
                 async with actor._stop_lock:
                     if actor.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
                         raise SessionBusyError(actor.session_id, [])
+                    if preserve_ownership and retain_assignment is not None:
+                        from agent_bridge.committed_cleanup import run_held
+
+                        revision, interrupted = await run_held(retain_assignment, "idle-end-assignment")
+                        try:
+                            if interrupted:
+                                raise asyncio.CancelledError
+                            if revision is None:
+                                raise TransportUnavailableError("session-end-assignment-unconfirmed")
+                            if actor.has_pending_work() or (extra_busy_check is not None and extra_busy_check()):
+                                raise SessionBusyError(actor.session_id, [])
+                        except BaseException:
+                            if revision and withdraw_assignment is not None:
+                                await run_held(lambda: withdraw_assignment(revision), "idle-end-assignment-withdrawal")
+                            raise
                     actor._preserve_end_ownership = preserve_ownership
                     actor._stop_generation += 1
                     actor._state = SessionState.STOPPED

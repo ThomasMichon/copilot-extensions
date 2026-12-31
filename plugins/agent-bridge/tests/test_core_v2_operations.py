@@ -103,9 +103,11 @@ def test_bulk_end_scan_excludes_other_stops_and_nonmatching_keys(tmp_path: Path)
             store.acquire(scope=scope, dedup_key="old-end", kind=kind, payload={})
             if scope != "pending":
                 store.complete(scope=scope, dedup_key="old-end", result={})
-        assert store.completed_end_keys({
-            "ready": "old-end", "wrong-kind": "old-end", "pending": "old-end", "wrong-key": "new-end",
-        }) == {"ready"}
+        store.acquire(scope="attempted", dedup_key="old-end", kind="end-stop", payload={})
+        store.set_end_stop_attempted(scope="attempted", dedup_key="old-end", registration={"host_pid": 1234})
+        assert store.recoverable_end_keys({
+            "ready": "old-end", "wrong-kind": "old-end", "pending": "old-end", "wrong-key": "new-end", "attempted": "old-end",
+        }) == {"ready", "attempted"}
 
 
 def test_failed_operation_replay_and_explicit_retry(tmp_path: Path) -> None:

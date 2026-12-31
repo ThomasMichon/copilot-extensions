@@ -737,6 +737,9 @@ on the original streams before returning to that owner. It never replaces
 the incumbent forward, answers or replays a callback, or publishes hosted
 waiters through the ordinary observation API. This is data-route readback,
 not independent far-side frontend placement evidence or production handback.
+This mechanism is qualified in isolated fixtures with explicit evidence
+opt-ins. The shipped Bridge launch and attachment paths do not enable or
+request that evidence or invoke the verifier.
 Readback never acquires or closes a custom TCP forward. If session deletion is
 refused, readback can resume once the prior probes finish draining and the same
 venue still owns the session. A keyed end must prove complete registration
@@ -748,8 +751,10 @@ unconfirmed stop it checks absence and settles cleanup without sending another
 stop. A retained current Host claim or hint cannot prove absence from PID
 death alone. A retry cannot inherit a replacement. Regular and native exact
 end release the worktree assignment in the successful deletion transaction.
-If a zero-turn idle sweep has already confirmed its stop, later sweeps can
-retry retirement after observers leave without stopping the Host again.
+An unresolved exact retirement blocks resume rather than transferring the
+assignment to a replacement Host.
+If a zero-turn idle sweep has attempted or confirmed its stop, later sweeps
+can reconcile retirement after observers leave without stopping the Host again.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

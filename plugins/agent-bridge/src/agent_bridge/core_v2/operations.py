@@ -335,12 +335,14 @@ class OperationStore:
             finally:
                 self._conn.execute(f"PRAGMA synchronous={previous_sync:d}")
 
-    def completed_end_keys(self, keyed_scopes: dict[str, str]) -> set[str]:
+    def recoverable_end_keys(self, keyed_scopes: dict[str, str]) -> set[str]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT op.scope FROM json_each(?) AS wanted JOIN v2_operations AS op "
                 "ON op.scope = wanted.key AND op.dedup_key = wanted.value "
-                "WHERE op.kind = 'end-stop' AND op.status = 'succeeded'",
+                "WHERE op.kind = 'end-stop' AND (op.status = 'succeeded' OR "
+                "(op.status = 'pending' AND CASE WHEN json_valid(op.result_json) "
+                "THEN json_type(op.result_json, '$.attempted') = 'object' ELSE 0 END))",
                 (json.dumps(keyed_scopes),),
             ).fetchall()
         return {str(row[0]) for row in rows}

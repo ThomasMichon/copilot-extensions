@@ -105,13 +105,14 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         except Exception:
             return False
 
-    def _retain_end_worktree(self, session_id: str) -> None:
+    def _retain_end_worktree(self, session_id: str) -> int:
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
         record = facade._registry.get(session_id)
         if db is not None and record is not None and callable(getattr(db, "retain_worktree_for_exact_end", None)):
             facade._ensure_db_session_row(db, record, session_id)
-            db.retain_worktree_for_exact_end(session_id)
+            return int(db.retain_worktree_for_exact_end(session_id))
+        return 0
 
     def _sync_legacy_db_status(
         self,
@@ -314,16 +315,16 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             )
 
         records = facade._registry.list_all()
-        completed = await facade._completed_idle_retirements([
+        retirements = await facade._recoverable_idle_retirements([
             rec for rec in records if (
-                rec.state is SessionState.STOPPED and rec.launch_id is None and not rec.background_recovery_enabled
+                rec.state is SessionState.STOPPED
                 and rec.venue_id.startswith("local") and (rec.turn_count <= 0 or not rec.acp_session_id)
             )
         ])
         for rec in records:
             sid = rec.session_id
             zero_turn = rec.turn_count <= 0 or not rec.acp_session_id
-            recovering = sid in completed
+            recovering = sid in retirements
             if not _can_reap_v2(sid, zero_turn=zero_turn, rec=rec, after_stop=recovering):
                 continue
             if zero_turn:
@@ -333,7 +334,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 if facade._turn_lock_for(sid).locked():
                     continue
                 try:
-                    key = completed.get(sid) or await facade._idle_retirement_key(rec)
+                    key = retirements.get(sid) or await facade._idle_retirement_key(rec)
                     if key is None:
                         continue
 
