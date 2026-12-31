@@ -130,6 +130,13 @@ def _stamp_installed_app(
             "name": component,
             "module": f"{component.replace('-', '_')}.__main__:main",
             "commands": [component],
+            "root_environment": (
+                "AGENT_BRIDGE_INSTALL_DIR"
+                if component == "agent-bridge"
+                else f"{component.upper().replace('-', '_')}_ROOT"
+            ),
+            "setup": [],
+            "start": ["__source-start"] if component == "agent-bridge" else [],
             "construction": {
                 "extras": list(extras or []),
                 "payload_hash": payload_hash,
@@ -159,15 +166,28 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
     always_pub = lambda _s, _d: True
     deadline = time.monotonic() + 30.0
 
-    # 1. Exact commit match (no-op): universal/non-Bridge healthy apps are reusable;
-    #    agent-bridge is conservatively excluded so its __source-start reconciliation still runs.
+    # 1. Exact commit match (no-op): all healthy apps (including agent-bridge with verified
+    #    start-only __source-start contract) are reusable.
     resolved_c1 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, t1, c1, main_head=c1)
     found_c1 = reuse.find_reusable_applications(
         apps, ("agent-vault", "agent-bridge", "agent-worktrees"),
         resolved=resolved_c1, extras={}, deadline=deadline,
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     )
-    assert set(found_c1) == {"agent-vault", "agent-worktrees"}
+    assert set(found_c1) == {"agent-vault", "agent-bridge", "agent-worktrees"}
+
+    # 1b. agent-bridge with non-empty setup callback fails closed (not reusable).
+    bridge_app_json = apps / "agent-bridge" / "versions" / "1.0.0+source.deadbeef" / "application.json"
+    saved_bridge_doc = bridge_app_json.read_text(encoding="utf-8")
+    modified_bridge = json.loads(saved_bridge_doc)
+    modified_bridge["setup"] = ["__setup"]
+    bridge_app_json.write_text(json.dumps(modified_bridge), encoding="utf-8")
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-bridge", "agent-bridge",
+        resolved=resolved_c1, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    bridge_app_json.write_text(saved_bridge_doc, encoding="utf-8")
 
     # 2. Cross-commit incremental update (only agent-bridge changed): vault & worktrees reusable, bridge NOT.
     resolved_c2 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c2, t2, c2, main_head=c2)
@@ -618,6 +638,131 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
     rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
     assert rc == 7
 
+    # 4. Reused agent-bridge slot runs reconcile_reused_bridge on both no-op and incremental paths,
+    #    and propagates non-zero exit codes without running post-runtime stages on no-op failure.
+    bridge_calls: list[Path] = []
+    bridge_slot = Path("/fake/apps/agent-bridge/versions/1.0.0+source.deadbeef")
+
+    def _record_bridge(slot: Path, **_kw: Any) -> reuse.BridgeReconcileResult:
+        bridge_calls.append(slot)
+        return reuse.BridgeReconcileResult(0)
+
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", _fake_passthrough)
+    monkeypatch.setattr(reuse, "reconcile_reused_bridge", _record_bridge)
+    engine_calls.clear()
+    monkeypatch.setattr(
+        runtime_source_update, "prepare_suite",
+        lambda *_a, **_kw: runtime_source_update.PreparedSuite(
+            ["--no-anchor-sync", "--no-prune-pivots"], ["agent-worktrees"],
+            all_runtimes_current=True, reused_bridge_slot=bridge_slot,
+        ),
+    )
+    rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
+    assert rc == 0
+    assert bridge_calls == [bridge_slot]
+    assert engine_calls == [
+        ["update", "--no-manager", "--no-anchor-sync", "--no-prune-pivots", "--phase", "integration"],
+    ]
+
+    # 4b. Failure in reconcile_reused_bridge aborts before post-runtime phases, preserves detail, and returns non-zero.
+    engine_calls.clear()
+    recorded_errors: list[str] = []
+
+    class _CapturingRun(_FakeRun):
+        def record_engine_error(self, message: str, **_kw: Any) -> None:
+            recorded_errors.append(message)
+
+    monkeypatch.setattr(
+        reuse, "reconcile_reused_bridge",
+        lambda _slot, **_kw: reuse.BridgeReconcileResult(9, "timed out after 180s"),
+    )
+    rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _CapturingRun(), version="1.0")  # type: ignore[arg-type]
+    assert rc == 9
+    assert engine_calls == []
+    assert any("timed out after 180s" in msg for msg in recorded_errors)
+
+    # 4c. On an incremental update where the engine fails (e.g., unrelated integration failure),
+    #     reused Bridge reconciliation still runs while preserving the original engine failure code.
+    bridge_calls.clear()
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", lambda *_a, **_kw: 5)
+    monkeypatch.setattr(reuse, "reconcile_reused_bridge", _record_bridge)
+    monkeypatch.setattr(
+        runtime_source_update, "prepare_suite",
+        lambda *_a, **_kw: runtime_source_update.PreparedSuite(
+            ["--auto"], ["agent-worktrees"],
+            all_runtimes_current=False, reused_bridge_slot=bridge_slot,
+        ),
+    )
+    rc = update_orchestration.run_update_steps(["--auto"], _CapturingRun(), version="1.0")  # type: ignore[arg-type]
+    assert rc == 5
+    assert bridge_calls == [bridge_slot]
+
+
+def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import runtime_source_prepare
+
+    repo, c1, t1, _c2, _t2 = _init_repo(tmp_path)
+    apps = tmp_path / "apps"
+    app_root = _stamp_installed_app(apps, "agent-bridge", commit=c1, tree=t1)
+    slot = app_root / "versions" / "1.0.0+source.deadbeef"
+
+    captured: dict[str, Any] = {}
+    heartbeat_messages: list[str] = []
+
+    class _FakeOp:
+        def progress(self, msg: str, **_kw: Any) -> None:
+            heartbeat_messages.append(msg)
+
+    from update_telemetry import human as human_telemetry
+
+    monkeypatch.setattr(human_telemetry, "current_operation", lambda: _FakeOp())
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> Any:
+        captured["argv"] = list(argv)
+        captured["env"] = dict(kwargs["env"])
+        captured["timeout"] = kwargs["timeout"]
+        time.sleep(0.06)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    res = reuse.reconcile_reused_bridge(
+        slot, environment={"PYTHONPATH": "/bad", "KEEP": "1"}, heartbeat_interval_s=0.02,
+    )
+    assert res == reuse.BridgeReconcileResult(0, None)
+    assert captured["argv"][-1] == "__source-start"
+    assert captured["argv"][-2] == str(slot / "agent-bridge.py")
+    assert captured["env"]["AGENT_BRIDGE_INSTALL_DIR"] == str(app_root)
+    assert "PYTHONPATH" not in captured["env"]
+    assert captured["env"]["KEEP"] == "1"
+    assert any("reconcile-reused-bridge starting" in m for m in heartbeat_messages)
+    assert any("reconcile-reused-bridge still working" in m for m in heartbeat_messages)
+
+    # Timeout and launch OSError preserve exception details in diagnostics.
+    def _raise_timeout(argv: list[str], **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(argv, 15.0)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    res_to = reuse.reconcile_reused_bridge(slot, timeout=15.0, heartbeat_interval_s=0.0)
+    assert res_to.returncode == 1
+    assert res_to.detail is not None and "timed out after 15s" in res_to.detail
+
+    def _raise_oserror(_argv: list[str], **_kw: Any) -> Any:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    res_err = reuse.reconcile_reused_bridge(slot, heartbeat_interval_s=0.0)
+    assert res_err.returncode == 1
+    assert res_err.detail is not None and "launch failed" in res_err.detail and "permission denied" in res_err.detail
+    del runtime_source_prepare
+
+    # Selector drift fails closed without launching subprocess.
+    (app_root / "current-version").write_text("9.9.9\n", encoding="utf-8")
+    res_drift = reuse.reconcile_reused_bridge(slot)
+    assert res_drift.returncode == 1
+    assert res_drift.detail is not None and "changed before reconciliation" in res_drift.detail
+
 
 def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -704,14 +849,35 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     assert prepared_calls == []
     assert synced_commits == [c1]
 
-    # 2b. When agent-bridge is in inventory on a no-op commit, Bridge is excluded from reuse so
-    #     serving-state reconciliation still runs while agent-vault stays skipped.
+    # 2b. When agent-bridge is in inventory on a no-op commit, ALL 3 apps (including Bridge)
+    #     are reusable, prepare_applications is skipped, and reused_bridge_slot is recorded.
     monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory)
     prepared_calls.clear()
     suite_with_bridge = runtime_source_update.prepare_suite(None, ["--auto"], runtime_source=resolved_c1)
-    assert suite_with_bridge.all_runtimes_current is False
-    assert prepared_calls == [("agent-bridge", "agent-worktrees")]
-    assert "--skip-modules" in suite_with_bridge.arguments and "agent-vault" in suite_with_bridge.arguments
+    assert suite_with_bridge.all_runtimes_current is True
+    assert suite_with_bridge.reused_bridge_slot == (
+        apps / "agent-bridge" / "versions" / "1.0.0+source.deadbeef"
+    )
+    assert prepared_calls == []
+
+    # 2c. Global launchers always export WORKTREE_MANAGER_ROOT pointing at the canonical
+    #     profile root (~/.copilot-extensions/apps/worktree-manager); reuse MUST stay enabled.
+    fake_home = tmp_path / "canonical-home"
+    canonical_apps = fake_home / ".copilot-extensions" / "apps"
+    canonical_wm = _stamp_installed_app(canonical_apps, "worktree-manager", commit=c1, tree=t1)
+    for comp in ("agent-vault", "agent-bridge", "agent-worktrees"):
+        _stamp_installed_app(canonical_apps, comp, commit=c1, tree=t1)
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.setattr(runtime_source_update, "default_root", lambda: canonical_wm)
+    prepared_calls.clear()
+    suite_canonical_env = runtime_source_update.prepare_suite(
+        None, ["--auto"],
+        environment={"WORKTREE_MANAGER_ROOT": str(canonical_wm)},
+        runtime_source=resolved_c1,
+    )
+    assert suite_canonical_env.all_runtimes_current is True
+    assert prepared_calls == []
+    monkeypatch.setattr(runtime_source_update, "default_root", lambda: wm_root)
 
     # 3. With --force: disables reuse and prepares ALL 3 apps.
     prepared_calls.clear()
