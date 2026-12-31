@@ -19,10 +19,10 @@ from zdd.diagnostics import process_start_time
 from zdd.native_activation import NativeActivation, NativeContinuity
 from zdd.native_passive import Preparation, SelectedService
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
-from zdd.private_protocol import Deadline, PeerIdentity
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
 from zdd.private_unix import UnixChannel, UnixListener, connect
 
-from agent_dispatch import __version__, server
+from agent_dispatch import __version__, native_coordinator_handback, server
 from agent_dispatch.config import Config
 from agent_dispatch.coordinator_writer_stores import CoordinatorWriterStores
 from agent_dispatch.native_coordinator_handback import NativeCoordinatorBinding, read_native_return_fence
@@ -46,7 +46,7 @@ def _peer(pid: int) -> PeerIdentity:
     return PeerIdentity(pid, birth, str(linux_uid()))
 
 
-def _serve_failed(control: Connection, socket_path: Path, database: Path) -> None:
+def _serve_failed(control: Connection, socket_path: Path, database: Path, lose_ack: bool) -> None:
     with closing(control):
         assert control.poll(10)
         witness = control.recv()
@@ -56,6 +56,20 @@ def _serve_failed(control: Connection, socket_path: Path, database: Path) -> Non
         binding = NativeCoordinatorBinding(socket_path.parent.parent, witness.successor, writers, witness.identities)
         with closing(UnixListener(socket_path)) as listener:
             control.send("listening")
+            if lose_ack:
+                def disconnect_without_reply(*_args: object) -> None:
+                    raise PrivateIPCError(Refusal.CLOSED)
+
+                with (
+                    closing(listener.accept(Deadline(10), expected=witness.owner)) as channel,
+                    pytest.MonkeyPatch.context() as patch,
+                ):
+                    patch.setattr(native_coordinator_handback, "write_frame", disconnect_without_reply)
+                    with pytest.raises(PrivateIPCError, match=Refusal.CLOSED.value):
+                        binding.serve_return_fence(witness, owner_channel=channel, deadline=Deadline(8))
+                with pytest.raises(WriterEpochRefused, match="fenced"):
+                    binding.stores.queue.acquire()
+                control.send("acknowledgement lost")
             with closing(listener.accept(Deadline(10), expected=witness.owner)) as channel:
                 binding.serve_return_fence(witness, owner_channel=channel, deadline=Deadline(8))
                 with pytest.raises(WriterEpochRefused, match="fenced"):
@@ -65,8 +79,9 @@ def _serve_failed(control: Connection, socket_path: Path, database: Path) -> Non
                     assert not binding.owns_route()
 
 
+@pytest.mark.parametrize("lose_ack", [False, True])
 def test_native_owner_restores_after_fencing_the_actual_successor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lose_ack: bool,
 ) -> None:
     root = tmp_path
     control_dir = root / "c"
@@ -75,7 +90,7 @@ def test_native_owner_restores_after_fencing_the_actual_successor(
     db = root / "tasks.db"
     ctx = multiprocessing.get_context("spawn")
     owner_pipe, child_pipe = ctx.Pipe()
-    child = ctx.Process(target=_serve_failed, args=(child_pipe, failed_socket, db))
+    child = ctx.Process(target=_serve_failed, args=(child_pipe, failed_socket, db, lose_ack))
     child.start()
     child_pipe.close()
     try:
@@ -137,6 +152,12 @@ def test_native_owner_restores_after_fencing_the_actual_successor(
                     assert owner_pipe.poll(8) and owner_pipe.recv() == "listening"
 
                     deadline = Deadline(8)
+                    if lose_ack:
+                        with closing(connect(failed_socket, failed_peer, deadline)) as lost:
+                            with pytest.raises(PrivateIPCError, match=Refusal.CLOSED.value):
+                                read_native_return_fence(lost, witness, deadline)
+                        assert owner_pipe.poll(3) and owner_pipe.recv() == "acknowledgement lost"
+                        assert (routing.read_table(root) or {})["active"] == failed.to_dict()
                     left, right = socket.socketpair()
                     with (
                         closing(UnixChannel(left, deadline, expected=owner)) as returned_channel,

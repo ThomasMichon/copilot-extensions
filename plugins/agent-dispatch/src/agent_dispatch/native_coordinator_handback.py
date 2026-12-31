@@ -129,7 +129,7 @@ class NativeCoordinatorBinding:
         self._writers = writers
         self._identities = identities
         self._guard = threading.Lock()
-        self._return_fenced = False
+        self._return_fence: NativeWriterWitness | None = None
         steering, status = writers.side_epochs
         self.stores = CoordinatorStoreAccess(
             _BoundStore(writers.queue.database, self),
@@ -139,7 +139,7 @@ class NativeCoordinatorBinding:
 
     def acquire(self, database: Path) -> QueueWriterLease:
         with self._guard:
-            if self._return_fenced:
+            if self._return_fence is not None:
                 raise WriterEpochRefused("native coordinator writer admission is fenced for return")
             writers = self._writers
         for epoch in (writers.queue, *writers.side_epochs):
@@ -150,13 +150,13 @@ class NativeCoordinatorBinding:
     def owns_route(self) -> bool:
         try:
             with self._guard:
-                if self._return_fenced:
+                if self._return_fence is not None:
                     return False
                 endpoint = self._endpoint
             table = routing.read_table(self._root, strict=True) or {}
             with self._guard:
                 return (
-                    not self._return_fenced and self._endpoint == endpoint
+                    self._return_fence is None and self._endpoint == endpoint
                     and table.get("active") == endpoint.to_dict()
                 )
         except (OSError, ValueError, RuntimeError):
@@ -178,7 +178,8 @@ class NativeCoordinatorBinding:
         with routing.routing_lock(self._root, deadline=time.monotonic() + deadline.remaining()):
             with deadline_lock(self._guard, deadline):
                 if (
-                    self._return_fenced or self._endpoint != witness.successor
+                    (self._return_fence is not None and self._return_fence != witness)
+                    or self._endpoint != witness.successor
                     or not born or self._endpoint.pid != os.getpid() or self._endpoint.process_start_time != born
                     or self._writers.queue.generation != witness.successor_generation
                     or self._identities != witness.identities
@@ -189,7 +190,7 @@ class NativeCoordinatorBinding:
                     raise NativePreparationError("native writer return fence does not match the serving successor")
                 witness.require(self._root)
                 owner_channel.check_peer(deadline)
-                self._return_fenced = True
+                self._return_fence = witness
         write_frame(owner_channel, {**request, "admission_closed": True}, deadline)
 
     def accept_handback(
@@ -235,7 +236,7 @@ class NativeCoordinatorBinding:
                 with writers.checkout(self._identities):
                     owner_channel.check_peer(deadline)
                     self._writers, self._endpoint = writers, restored
-                    self._return_fenced = False
+                    self._return_fence = None
 
     def serve_handback_adoption(self, *, owner_channel: UnixChannel, deadline: Deadline) -> None:
         if sys.platform != "linux" or type(owner_channel) is not UnixChannel:
