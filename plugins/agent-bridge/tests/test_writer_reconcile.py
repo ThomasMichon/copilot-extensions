@@ -121,7 +121,8 @@ def _write_table(
 def _make_ref(pid: int, start: str, *, exited_ref: list[bool]) -> MagicMock:
     ref = MagicMock(pid=pid, start_time=start)
     ref.__enter__.return_value = ref
-    ref.__exit__.side_effect = lambda *_a: ref.close()
+    ref.close.return_value = None
+    ref.__exit__.side_effect = lambda *_a: (ref.close(), False)[1]
     ref.wait.side_effect = lambda _timeout=0: exited_ref[0]
     return ref
 
@@ -171,7 +172,7 @@ def test_reconcile_writer_retires_unpromoted_passive_and_unblocks_observe_servin
     monkeypatch.setattr(
         process_exit,
         "observe_original_exit",
-        lambda pid, _start: passive_exited[0] if pid == 2002 else active_exited[0],
+        lambda pid, _start: True if pid == 777 else (passive_exited[0] if pid == 2002 else active_exited[0]),
     )
 
     def _open_proc(pid: int, start: str, *, allow_exited: bool = False) -> MagicMock:
@@ -734,6 +735,158 @@ def test_reconcile_writer_rejects_malformed_drain_marker_legacy_old_and_wraps_un
         "exit_confirmed": True,
     }
     term_spy.assert_not_called()
+
+
+def test_reconcile_writer_rejects_live_unlisted_old_invalid_new_port_and_delayed_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuses live unlisted predecessor (old), refuses missing/invalid new_port, and
+    fences delayed record_worker() launches after breadcrumb clearance."""
+    import os
+
+    from agent_bridge.serving_candidate import (
+        receipt_path,
+        record_worker,
+        register_pending_launch,
+    )
+
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active) if port == 53971 else None
+    )
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 600.0)
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+
+    # 1. Live unlisted old predecessor (pid 777 not in active.json active/previous) refuses!
+    _write_cutover(tmp_path, old=_active_row(pid=777, port=53970, generation=29, start="134430818271121627"))
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _s: pid != 777)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="retained predecessor"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+
+    # 2. Missing or invalid new_port with new_pid=None refuses!
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_a, **_k: True)
+    for bad_port in (None, 0, "63248"):
+        rec = _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None)
+        rec["new_port"] = bad_port
+        (tmp_path / "cutover.json").write_text(json.dumps(rec), encoding="utf-8")
+        with pytest.raises(writer_reconcile.WriterReconcileError, match="missing or invalid new_port"):
+            writer_reconcile.reconcile_writer(tmp_path)
+        assert (tmp_path / "cutover.json").exists()
+
+    # 3. Delayed worker queued in record_worker() after breadcrumb clearance is rejected!
+    delayed_id = "e" * 32
+    register_pending_launch(tmp_path, delayed_id)
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None)
+    res = writer_reconcile.reconcile_writer(tmp_path)
+    assert res["ok"] is True and res["breadcrumb_cleared"] is True
+    monkeypatch.setattr(os, "getpid", lambda: 7007)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431777777777777")
+    with pytest.raises(serving_reconcile.ServingReconcileError, match="reconciled before delayed passive"):
+        record_worker(tmp_path, delayed_id)
+    assert not receipt_path(tmp_path, delayed_id).exists()
+
+
+def test_reconcile_writer_rechecks_identity_before_shutdown_and_undrain_on_port_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Port reuse before shutdown or undrain refuses without sending HTTP control, and an
+    already-exited passive skips shutdown cleanly."""
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="draining")
+
+    active_exited = [False]
+    passive_exited = [False]
+    passive_probes = [0]
+    active_probes = [0]
+    http_calls: list[tuple[str, str]] = []
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+
+    class _SpyClient:
+        def __init__(self, base_url: str, _token: str, **_kw: Any) -> None:
+            self.base_url = base_url
+
+        def shutdown(self) -> dict[str, Any]:
+            http_calls.append(("shutdown", self.base_url))
+            passive_exited[0] = True
+            return {"ok": True}
+
+        def undrain(self) -> dict[str, Any]:
+            http_calls.append(("undrain", self.base_url))
+            return {"draining": False}
+
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(writer_reconcile, "BridgeClient", _SpyClient)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(
+        diagnostics, "process_start_time", lambda pid: "134431568397396069" if pid == 1001 else "134430942830221941",
+    )
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(
+            pid, start, exited_ref=active_exited if pid == 1001 else passive_exited,
+        ),
+    )
+
+    # 1. Port 63248 reused by replacement PID 9090 between initial probe and shutdown recheck!
+    def _health_passive_reused(port: int, **_k: Any) -> dict[str, Any] | None:
+        if port == 53971:
+            return _active_health(active, draining=True)
+        if port == 63248:
+            passive_probes[0] += 1
+            return _passive_health(active, pid=2002 if passive_probes[0] == 1 else 9090)
+        return None
+
+    core._service_health_on_port.side_effect = _health_passive_reused
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="changed before shutdown"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert http_calls == []
+    assert (tmp_path / "cutover.json").exists()
+
+    # 2. Passive already exited before shutdown -> skips HTTP shutdown; active port reused
+    #    by replacement PID 8080 before undrain -> refuses WITHOUT calling undrain!
+    passive_probes[0] = 0
+    active_probes[0] = 0
+
+    def _health_active_reused(port: int, **_k: Any) -> dict[str, Any] | None:
+        if port == 53971:
+            active_probes[0] += 1
+            if active_probes[0] == 1:
+                return _active_health(active, draining=True)
+            replaced = _active_row(pid=8080, port=53971, generation=35, start="134431808080808080")
+            return _active_health(replaced, draining=True)
+        if port == 63248:
+            passive_probes[0] += 1
+            if passive_probes[0] == 1:
+                return _passive_health(active, pid=2002)
+            passive_exited[0] = True
+            return None
+        return None
+
+    core._service_health_on_port.side_effect = _health_active_reused
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="changed before undrain"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert http_calls == []
+    assert (tmp_path / "cutover.json").exists()
 
 
 def test_deploy_cli_rejects_incompatible_reconcile_writer_flag_combinations() -> None:

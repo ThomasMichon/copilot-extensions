@@ -374,7 +374,7 @@ def _cmd_deploy(
         else:
             cmd = [sys.executable, "-m", "agent_bridge", "start", "--port", str(port), "--passive"]
         if serving is not None:
-            from .serving_candidate import ServingCandidate
+            from .serving_candidate import ServingCandidate, register_pending_launch
 
             candidate = ServingCandidate(
                 Path(config_dir()), port, __version__,
@@ -386,6 +386,7 @@ def _cmd_deploy(
                 drain_timeout=args.drain_timeout,
                 before_shutdown=verify_predecessor_for_rollback,
             )
+            register_pending_launch(Path(config_dir()), candidate.launch_id)
             cmd.extend(["--serving-launch-id", candidate.launch_id])
         # A passive generation inside the deploy's Job would die with it once
         # the cutover retires the active daemon: never start it contained.
