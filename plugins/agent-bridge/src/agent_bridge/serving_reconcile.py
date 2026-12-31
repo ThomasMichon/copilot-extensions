@@ -184,6 +184,7 @@ class ServingRuntime:
 @contextmanager
 def observe_serving(
     root: Path, *, native_probe: bool = False,
+    _route_state_out: list[str] | None = None,
 ) -> Iterator[ServingRuntime | None]:
     """Capture a native reference only after the routed daemon identifies itself."""
     try:
@@ -197,16 +198,22 @@ def observe_serving(
         if table is None:
             if (root / "agent-bridge.pid").exists() or any(root.glob("agent-bridge*.lock")):
                 raise ServingReconcileError("service markers exist without a verified active route")
+            if _route_state_out is not None:
+                _route_state_out.append("inactive")
             yield None
             return
         active = table.get("active")
         if active_route_is_forward(active):
+            if _route_state_out is not None:
+                _route_state_out.append("forwarded")
             yield None
             return
         routing._validate_endpoint_rows(table)
         if active is None and _previous_has_exited(table.get("previous")):
             if routing.read_table(root, strict=True) != table:
                 raise ServingReconcileError("stopped predecessor route changed during observation")
+            if _route_state_out is not None:
+                _route_state_out.append("inactive")
             yield None
             return
         endpoint = routing.Endpoint.from_dict(active) if isinstance(active, dict) else None
@@ -319,23 +326,116 @@ def reconcile_serving(args: argparse.Namespace) -> None:
 
     code = 0
     native_probe = getattr(args, "probe_native_owner", False)
+    adoption_probe = getattr(args, "probe_adoption", False)
+    relaunch_info: dict[str, Any] | None = None
+    live_info: dict[str, Any] | None = None
+    route_state_out: list[str] = []
+    if adoption_probe:
+        from .adoption_diagnostics import inspect_relaunch_selection
+
+        relaunch_info = inspect_relaunch_selection(is_local=True)
     try:
         if getattr(args, "force", False) or getattr(args, "recover", False):
             raise ServingReconcileError("serving reconcile cannot force retirement or run recovery")
         if native_probe and not getattr(args, "probe_serving", False):
             raise ServingReconcileError("native owner verification requires a read-only probe")
-        root = Path(config_dir())
-        observation = observe_serving(root, native_probe=True) if native_probe else observe_serving(root)
-        with observation as serving:
-            state = (
-                compare_serving_version(serving.version, __version__)
-                if serving is not None else "inactive-or-forwarded"
+        if adoption_probe and not getattr(args, "probe_serving", False):
+            raise ServingReconcileError("adoption diagnostics require a read-only probe")
+        if adoption_probe:
+            from .install_paths import effective_config_dir
+
+            root = effective_config_dir()
+        else:
+            root = Path(config_dir())
+        if adoption_probe:
+            observation = observe_serving(
+                root, native_probe=native_probe, _route_state_out=route_state_out,
             )
+        else:
+            observation = observe_serving(root, native_probe=True) if native_probe else observe_serving(root)
+        with observation as serving:
+            if adoption_probe:
+                if serving is not None:
+                    live_info = {
+                        "state": "serving",
+                        "version": serving.version,
+                        "pid": serving.process.pid,
+                        "generation": serving.route.get("generation"),
+                        "protocol_version": serving.protocol_version,
+                    }
+                else:
+                    live_state = route_state_out[0] if route_state_out else "inactive"
+                    live_info = {
+                        "state": live_state,
+                        "version": None,
+                        "pid": None,
+                        "generation": None,
+                        "protocol_version": None,
+                    }
+            target_version = __version__
+            use_profile_compare = False
+            if (
+                adoption_probe
+                and relaunch_info is not None
+                and isinstance(relaunch_info.get("selected_version"), str)
+                and relaunch_info.get("status") in ("configured", "slot-selected")
+            ):
+                target_version = relaunch_info["selected_version"]
+                use_profile_compare = True
+            adoption_relation: str | None = None
+            if serving is None:
+                state = "inactive-or-forwarded"
+            elif use_profile_compare:
+                from .daemon_skew import _compare_versions
+
+                adoption_relation = _compare_versions(serving.version, target_version)
+                if adoption_relation == "current":
+                    state = "current"
+                elif adoption_relation == "older":
+                    state = "older"
+                elif adoption_relation == "different_build":
+                    state = "different-source"
+                elif adoption_relation == "newer":
+                    state = "newer"
+                elif adoption_relation == "profile_unconfirmed":
+                    raise ServingReconcileError("serving profile identity is unconfirmed")
+                else:
+                    raise ServingReconcileError("serving version could not be verified")
+            else:
+                state = compare_serving_version(serving.version, target_version)
             if state == "newer":
                 raise ServingReconcileError("serving daemon is newer than the selected runtime")
             if state == "current" and serving is not None:
                 verify_target_protocol(getattr(serving, "protocol_version", None))
-            result = {"ok": True, "serving_reconcile": state, "skipped": serving is None}
+            result: dict[str, Any] = {
+                "ok": True, "serving_reconcile": state, "skipped": serving is None,
+            }
+            if adoption_probe and relaunch_info is not None and live_info is not None:
+                from .adoption_diagnostics import evaluate_adoption
+                from .daemon_skew import _compare_versions as _cmp_ver
+                from .daemon_skew import _executing_in_selected_slot
+                from .install_paths import install_dir
+
+                sel_ver = relaunch_info.get("selected_version")
+                cli_matches_selected = (
+                    isinstance(sel_ver, str)
+                    and _cmp_ver(__version__, sel_ver) == "current"
+                    and _executing_in_selected_slot(install_dir(), sel_ver)
+                )
+                qualified_action = (
+                    "agent-bridge deploy --reconcile-serving"
+                    if cli_matches_selected
+                    else "worktree-manager update"
+                )
+                result["relaunch_selection"] = relaunch_info
+                result["live_serving"] = live_info
+                result["adoption"] = evaluate_adoption(
+                    relaunch=relaunch_info,
+                    live_state=live_info["state"],
+                    live_version=live_info["version"],
+                    comparison_relation=adoption_relation,
+                    owner_action=qualified_action,
+                )
             if native_probe:
                 from .native_serving_owner import verify_native_serving_owner
 
@@ -353,6 +453,24 @@ def reconcile_serving(args: argparse.Namespace) -> None:
                     return
     except ServingReconcileError as exc:
         result = {"ok": False, "error": str(exc)}
+        if adoption_probe and relaunch_info is not None:
+            from .adoption_diagnostics import evaluate_adoption
+
+            observed_live = live_info or {
+                "state": "unknown",
+                "version": None,
+                "pid": None,
+                "generation": None,
+                "protocol_version": None,
+            }
+            result["relaunch_selection"] = relaunch_info
+            result["live_serving"] = observed_live
+            result["adoption"] = evaluate_adoption(
+                relaunch=relaunch_info,
+                live_state=observed_live["state"],
+                live_version=observed_live["version"],
+                error=str(exc),
+            )
     if getattr(args, "json", False):
         _core()._json_out(result)
     elif result["ok"] and native_probe:

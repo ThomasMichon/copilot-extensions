@@ -201,6 +201,14 @@ def _cmd_deploy(
     ):
         raise ValueError("native owner verification requires the read-only serving reconcile probe")
 
+    if getattr(args, "probe_adoption", False) and (
+        not getattr(args, "probe_serving", False)
+        or not getattr(args, "reconcile_serving", False)
+        or getattr(args, "require_live_predecessor", False)
+        or conditional is not None or serving is not None
+    ):
+        raise ValueError("adoption diagnostics require the read-only serving reconcile probe")
+
     if getattr(args, "require_live_predecessor", False) and serving is None:
         from .serving_reconcile import (
             ServingReconcileError, compare_serving_version, observe_serving,
@@ -685,6 +693,10 @@ def add_deploy_cutover_flags(
         parser.add_argument(
             "--probe-native-owner", action="store_true",
             help="Require the current local worker to belong to the selected Linux user service.",
+        )
+        parser.add_argument(
+            "--probe-adoption", action="store_true",
+            help="Report relaunch selection, live serving, and adoption state as distinct read-only evidence.",
         )
     # `default=argparse.SUPPRESS`, not `False`: the top-level `--json` flag
     # (`build_parser()`) already sets `args.json` in the shared Namespace

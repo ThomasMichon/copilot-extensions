@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 "name" = "agent-remote-driver"
-"version" = "0.4.6-dev4"
+"version" = "0.4.6-dev5"
 "description" = "Independent Copilot execution core and reattachable Session Host"
 "readme" = "README.md"
 "license" = "MIT"
@@ -79,6 +79,7 @@ cache-keys = [
 { file = "src/agent_remote_driver/session_host/child_io.py" },
 { file = "src/agent_remote_driver/session_host/client.py" },
 { file = "src/agent_remote_driver/session_host/entry.py" },
+{ file = "src/agent_remote_driver/session_host/far_frontend.py" },
 { file = "src/agent_remote_driver/session_host/host.py" },
 { file = "src/agent_remote_driver/session_host/host_auth.py" },
 { file = "src/agent_remote_driver/session_host/host_custody.py" },
