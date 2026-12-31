@@ -157,7 +157,7 @@ def record_startup_version(
         with routing.routing_lock(root, deadline=time.monotonic() + .25):
             table = routing.read_table(root, strict=True) or {}
             if table.get("active") == published.to_dict():
-                write_running_version(root, pid=published.pid, version=published.version, generation_id=gen_id)
+                write_running_version(directory=root, pid=published.pid, version=published.version, generation_id=gen_id)
     except (OSError, ValueError, routing.RoutingLockTimeout):
         pass
 

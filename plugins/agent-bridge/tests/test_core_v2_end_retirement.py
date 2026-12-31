@@ -1557,6 +1557,49 @@ async def test_first_owned_birth_write_failure_defers_attach_until_same_launch_r
 
 
 @pytest.mark.asyncio
+async def test_empty_census_cannot_end_unpublished_launch_origin_after_restart(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class LostReply(_FakeTransport):
+        async def launch(self, **kwargs: Any) -> HostRegistration:
+            await super().launch(**kwargs)
+            raise TransportUnavailableError("fixture: Host started but launch reply was lost")
+
+    transport = LostReply()
+    before, db = reopen_facade(transport)
+    sid, key = "unpublished-origin-at-restart", "end-unpublished"
+    try:
+        with pytest.raises(TransportUnavailableError, match="launch reply was lost"):
+            await before.start_session(session_id=sid, cwd=str(tmp_path))
+        assert before._require_record(sid).launch_id is None and sid in transport.registrations
+        if db.get_session(sid) is None:
+            db.create_session(sid, sid, None, str(tmp_path), "local", "stopped", time.time())
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        original = transport.registrations[sid]
+        await after.stop_session(sid, force=True, reap_host=False, cancel_turn=False, allow_background_recovery=False)
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        with monkeypatch.context() as patch:
+            patch.setattr(transport, "list_registrations_for_end", AsyncMock(return_value=[]))
+            with pytest.raises(TransportUnavailableError, match="launch-origin-unconfirmed"):
+                await after.end_session(sid, force=True, dedup_key=key)
+        assert after._require_record(sid).launch_id is None and transport.stop_calls == 0
+        assert db.get_worktree_ownership("retained") is not None
+        await after.resume_session(sid)
+        assert after._require_record(sid).launch_id == original.launch_id
+        assert (await after.end_session(sid, force=True, dedup_key=key)).status.value == "ended"
+        assert transport.launch_calls == transport.stop_calls == 1
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("owned_origin", [False, True])
 async def test_first_successful_reattach_retains_birth_only_for_an_owned_new_launch(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -1960,6 +2003,61 @@ async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["exit-observation", "cleanup"])
+async def test_demoted_daemon_does_not_run_cold_recovery_after_route_changes(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during: str,
+) -> None:
+    from fastapi import FastAPI
+    from zdd import diagnostics, process_exit, routing
+    from agent_bridge import app as bridge_app, cold_outages
+    from agent_bridge.core_v2 import end_startup
+
+    facade, db = reopen_facade(_FakeTransport())
+    route = tmp_path / "routing"
+    route.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(route))
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    first = routing.publish_active(route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+    owner, _ = routing.publish_active_with_previous(
+        route, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
+    )
+    changed = False
+
+    def demote() -> None:
+        nonlocal changed
+        routing.publish_active(route, bind="127.0.0.1", port=31002, pid=302, process_start_time="302")
+        changed = True
+
+    def observe(pid: int, birth: str) -> bool:
+        assert (pid, birth) == (300, "300")
+        if during == "exit-observation":
+            demote()
+        return True
+
+    async def cleanup(_facade: CoreV2SessionFacade) -> bool:
+        assert during == "cleanup"
+        demote()
+        return True
+
+    monkeypatch.setattr(process_exit, "observe_original_exit", observe)
+    monkeypatch.setattr(end_startup, "recover_startup_end_fences", cleanup)
+    recover = AsyncMock(return_value=1)
+    monkeypatch.setattr(cold_outages, "recover", recover)
+    app = FastAPI()
+    app.state.ready = True
+    app.state.session_manager = facade
+    app.state.cold_predecessor = first
+    try:
+        assert await bridge_app._recover_owned_cold(app, owner, predecessor_exited=True) == 0
+        assert changed
+        recover.assert_not_awaited()
+    finally:
+        await facade.shutdown_core_v2()
         db.close()
 
 

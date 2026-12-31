@@ -14,7 +14,7 @@ import textwrap
 import time
 from types import ModuleType, SimpleNamespace
 from typing import Any, Protocol
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 import urllib.request
 
 import pytest
@@ -882,6 +882,36 @@ async def test_selected_start_does_not_wait_forever_for_predecessor(
     assert calls == [
         ("self-retire-wait", 1.0), "bounded-retirement", "recover", "close-reference",
     ]
+
+
+@pytest.mark.asyncio
+async def test_selected_start_does_not_replace_marker_after_route_changes(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import runtime_version, source_start
+
+    root, old, new, _, _ = generations
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(root))
+    monkeypatch.setattr(source_start, "_check_selection", lambda *_: None)
+    marker = root / runtime_version.RUNNING_VERSION_FILE
+    expected: list[bytes] = []
+
+    def publish_then_replace(*_args: Any, **_kwargs: Any) -> tuple[routing.Endpoint, routing.Endpoint]:
+        routing.publish_active(root, bind=new.bind, port=new.port + 1, pid=404, process_start_time="404")
+        runtime_version.write_running_version(root, pid=404, version="new-owner", generation_id="newer-generation")
+        expected.append(marker.read_bytes())
+        return new, old
+
+    monkeypatch.setattr(source_start, "_publish_selected_route", publish_then_replace)
+    monkeypatch.setattr("agent_bridge.app._retire_previous_daemon", AsyncMock())
+    app = FastAPI()
+    app.state.uvicorn_server = SimpleNamespace(started=True, should_exit=False)
+    app.state.config = SimpleNamespace(bind=new.bind, enable_credential_relay=False, db_path=root / "bridge.db")
+    app.state.bound_port = new.port
+    app.state.ready = True
+    app.state.session_manager = SimpleNamespace(_generation_id="stale-generation")
+    await source_start.complete_source_start(app, asyncio.Event(), None)
+    assert len(expected) == 1 and marker.read_bytes() == expected[0]
 
 
 @pytest.mark.asyncio

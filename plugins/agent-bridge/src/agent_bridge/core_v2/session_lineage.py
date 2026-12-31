@@ -53,6 +53,16 @@ def init_launch_lineage(conn: sqlite3.Connection) -> None:
             INSERT INTO v2_launch_lineage VALUES (NEW.session_id, NEW.launch_id)
             ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id;
         END;
+        CREATE TRIGGER IF NOT EXISTS v2_owned_launch_origin_published
+        AFTER UPDATE OF launch_id ON v2_sessions
+        BEGIN
+            DELETE FROM v2_owned_launch_origins AS o
+            WHERE o.session_id = NEW.session_id AND o.created_at = NEW.created_at AND o.venue_id = NEW.venue_id
+                AND o.launch_id IN (OLD.launch_id, NEW.launch_id)
+                AND EXISTS (SELECT 1 FROM v2_verified_launch_births b
+                            WHERE b.session_id = o.session_id AND b.launch_id = o.launch_id
+                              AND b.created_at = o.created_at AND b.venue_id = o.venue_id);
+        END;
         CREATE TRIGGER IF NOT EXISTS v2_launch_lineage_delete
         AFTER DELETE ON v2_sessions
         BEGIN
@@ -102,28 +112,29 @@ def configure_end_launch_birth(
         )
         try:
             with closing(_open_custody_db(uri)) as conn:
+                recorded = _read_launch_birth(conn, record, reg.launch_id)
+                if recorded is not None:
+                    return recorded
                 owned = conn.execute(
                     "SELECT 1 FROM v2_owned_launch_origins WHERE session_id=? AND launch_id=? "
                     "AND created_at=? AND venue_id=?", (sid, reg.launch_id, created, venue),
                 ).fetchone()
                 if owned is None:
                     return None
-                recorded = _read_launch_birth(conn, record, reg.launch_id)
+                conn.execute("PRAGMA synchronous=FULL")
+                inserted = conn.execute(
+                    "INSERT OR IGNORE INTO v2_verified_launch_births "
+                    "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM v2_sessions s "
+                    "JOIN v2_owned_launch_origins o USING (session_id, created_at, venue_id) "
+                    "WHERE s.session_id=? AND s.created_at=? AND s.venue_id=? AND o.launch_id=?)",
+                    (
+                        sid, reg.launch_id, created, venue, reg.host_pid, reg.host_start_ticks,
+                        reg.boot_id, reg.pidns, sid, created, venue, reg.launch_id,
+                    ),
+                ).rowcount
+                recorded = proof if inserted == 1 else _read_launch_birth(conn, record, reg.launch_id)
                 if recorded is None:
-                    conn.execute("PRAGMA synchronous=FULL")
-                    inserted = conn.execute(
-                        "INSERT OR IGNORE INTO v2_verified_launch_births "
-                        "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM v2_sessions s "
-                        "JOIN v2_owned_launch_origins o USING (session_id, created_at, venue_id) "
-                        "WHERE s.session_id=? AND s.created_at=? AND s.venue_id=? AND o.launch_id=?)",
-                        (
-                            sid, reg.launch_id, created, venue, reg.host_pid, reg.host_start_ticks,
-                            reg.boot_id, reg.pidns, sid, created, venue, reg.launch_id,
-                        ),
-                    ).rowcount
-                    recorded = proof if inserted == 1 else _read_launch_birth(conn, record, reg.launch_id)
-                    if recorded is None:
-                        raise TransportUnavailableError("launch-birth-unconfirmed")
+                    raise TransportUnavailableError("launch-birth-unconfirmed")
                 return recorded
         except sqlite3.Error as exc:
             log.warning("Verified launch birth could not be retained", exc_info=True)
@@ -167,6 +178,20 @@ def last_launch(registry: SessionRegistryStore, session_id: str) -> str | None:
             "SELECT launch_id FROM v2_launch_lineage WHERE session_id=?", (session_id,),
         ).fetchone()
     return str(row[0]) if row is not None else None
+
+
+def require_resolved_launch_origin(registry: SessionRegistryStore, session_id: str) -> None:
+    """A pre-dispatch origin is a hold, not an address or proof of absence."""
+    with registry._lock:
+        unresolved = registry._conn.execute(
+            "SELECT 1 FROM v2_owned_launch_origins o "
+            "JOIN v2_sessions s USING (session_id, created_at, venue_id) "
+            "LEFT JOIN v2_launch_lineage l USING (session_id) "
+            "WHERE s.session_id=? AND o.launch_id IS NOT l.launch_id",
+            (session_id,),
+        ).fetchone()
+    if unresolved is not None:
+        raise TransportUnavailableError("session-end-launch-origin-unconfirmed")
 
 
 def last_launches(registry: SessionRegistryStore, session_ids: list[str]) -> dict[str, str]:

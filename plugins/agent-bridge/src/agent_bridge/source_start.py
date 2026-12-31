@@ -74,7 +74,7 @@ async def complete_source_start(
         ForwardedRouteRefused,
         skip_forwarded_daemon_start,
     )
-    from .runtime_version import write_running_version
+    from .runtime_version import record_startup_version
 
     server = app.state.uvicorn_server
     try:
@@ -97,8 +97,9 @@ async def complete_source_start(
             source_retirement_db=Path(app.state.config.db_path).expanduser(),
         )
         if not is_subdaemon():
-            write_running_version(
-                generation_id=getattr(app.state.session_manager, "_generation_id", None),
+            await settled_thread_call(
+                record_startup_version, app.state.session_manager,
+                published=current, stage=False, write_without_generation=True,
             )
         app.state.lifecycle_started = lifecycle_hooks.record_start(
             config_dir(), __version__, app.state.bound_port,

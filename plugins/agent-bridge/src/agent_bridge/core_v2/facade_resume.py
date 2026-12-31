@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from .actor import SessionActor, SessionState
 from .actor_types import SessionSnapshot
+from .session_lineage import last_launch, require_resolved_launch_origin
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
@@ -172,8 +173,6 @@ class _FacadeResumeMixin:
         )
 
     async def _idle_retirement_key(self, record: CoreV2SessionRecord) -> str | None:
-        from .session_lineage import last_launch
-
         facade = cast("CoreV2SessionFacade", self)
         coordinator = facade._engine._coordinator
         sid = record.session_id
@@ -247,8 +246,6 @@ class _FacadeResumeMixin:
         return True
 
     async def _internal_end_key(self, sid: str) -> str:
-        from .session_lineage import last_launch
-
         facade = cast("CoreV2SessionFacade", self)
         coordinator = facade._engine._coordinator
         record = facade._require_record(sid)
@@ -278,7 +275,7 @@ class _FacadeResumeMixin:
             return None
         from .end_retirement import end_stop_scope
         from .operations import OperationStatus, end_binding_scope, payload_hash
-        from .session_lineage import last_launch, retained_launch_birth
+        from .session_lineage import retained_launch_birth
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
@@ -291,6 +288,7 @@ class _FacadeResumeMixin:
         if claim:
             with facade._registry._lock:
                 initial = facade._require_record(sid)
+                require_resolved_launch_origin(facade._registry, sid)
                 initial_lineage = last_launch(facade._registry, sid)
         previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
         binding = await coordinator._run_store(store.get, scope=binding_scope, dedup_key=dedup_key)
@@ -457,6 +455,7 @@ class _FacadeResumeMixin:
         transport = facade._transports.get(sid)
 
         def require_stopped_launch() -> None:
+            require_resolved_launch_origin(facade._registry, sid)
             current = actor.snapshot() if actor is not None else snap
             if facade._engine.get_actor(sid) is not actor or facade._transports.get(sid) is not transport:
                 raise TransportUnavailableError("session-end-launch-changed")
@@ -556,7 +555,6 @@ class _FacadeResumeMixin:
         from .actor_lifecycle import _EndStopUnconfirmed
         from .end_retirement import end_stop_scope, read_end_stop_witness
         from .operations import OperationStatus, end_binding_scope
-        from .session_lineage import last_launch
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
@@ -585,6 +583,7 @@ class _FacadeResumeMixin:
         def verify_binding() -> None:
             with facade._registry._lock:
                 current = facade._require_record(sid)
+                require_resolved_launch_origin(facade._registry, sid)
                 current_lineage = last_launch(facade._registry, sid)
             already_stopped = (
                 (attempted_launch is not None or local_teardown)

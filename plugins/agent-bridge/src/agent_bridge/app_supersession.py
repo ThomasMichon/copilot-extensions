@@ -102,6 +102,8 @@ async def recover_owned_cold(
     if manager is None or manager.is_draining:
         return 0
     full_pass = await recover_owned_exact_after_exit(app, manager, active)
+    if full_pass is None or await cold_owner_routes(app, manager, active) is None:
+        return 0
     try:
         recovered = await cold_outages.recover(
             manager, automatic=automatic, confirmed_only=not full_pass,
@@ -223,12 +225,28 @@ async def source_self_retire_ready(
         return False
 
 
-async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, owner: Endpoint) -> bool:
-    """Revisit retirement recovery after proving the active owner and predecessor state."""
+async def cold_owner_routes(app: FastAPI, manager: SessionManager, owner: Endpoint) -> dict[str, Any] | None:
     from .config import config_dir
+    from zdd import routing
+
+    try:
+        table = await asyncio.to_thread(routing.read_table, config_dir(), strict=True)
+    except (OSError, ValueError):
+        return None
+    if (
+        table is None or table.get("active") != owner.to_dict() or getattr(app.state, "shutting_down", False)
+        or getattr(getattr(app.state, "uvicorn_server", None), "should_exit", False)
+        or not getattr(app.state, "ready", False) or getattr(app.state, "session_manager", None) is not manager
+        or manager.is_draining
+    ):
+        return None
+    return table
+
+
+async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, owner: Endpoint) -> bool | None:
+    """Revisit retirement recovery after proving the active owner and predecessor state."""
     from .core_v2.end_startup import recover_startup_end_fences
     from .core_v2.facade import CoreV2SessionFacade
-    from zdd import routing
 
     full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
     expected = getattr(app.state, "cold_predecessor", None)
@@ -248,12 +266,9 @@ async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, 
             process_exit.observe_original_exit, expected.pid, expected.process_start_time,
         ):
             return full_pass
-        table = await asyncio.to_thread(routing.read_table, config_dir(), strict=True)
-        if (
-            table is None or table.get("active") != owner.to_dict() or getattr(app.state, "shutting_down", False)
-            or manager.is_draining
-        ):
-            return full_pass
+        table = await cold_owner_routes(app, manager, owner)
+        if table is None:
+            return None
         if expected is None:
             if table.get("previous") is None:
                 await recover_startup_end_fences(manager, split_only=True)
