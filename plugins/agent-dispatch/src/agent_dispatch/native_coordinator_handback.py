@@ -14,7 +14,7 @@ from zdd.cutover_lock import lock_path
 from zdd.diagnostics import process_start_time
 from zdd.native_passive import _holds_cutover_lock
 from zdd.native_passive_unit import NativePreparationError, linux_uid
-from zdd.private_protocol import Deadline
+from zdd.private_protocol import Deadline, deadline_lock
 from zdd.private_unix import UnixChannel
 
 from .coordinator_writer_stores import CoordinatorStoreAccess, CoordinatorWriterStores
@@ -61,16 +61,19 @@ class NativeCoordinatorBinding:
 
     def acquire(self, database: Path) -> QueueWriterLease:
         with self._guard:
-            for epoch in (self._writers.queue, *self._writers.side_epochs):
-                if epoch.database == database:
-                    return epoch.acquire()
+            writers = self._writers
+        for epoch in (writers.queue, *writers.side_epochs):
+            if epoch.database == database:
+                return epoch.acquire()
         raise WriterEpochRefused("database is not a bound coordinator store")
 
     def owns_route(self) -> bool:
         try:
             with self._guard:
-                table = routing.read_table(self._root, strict=True) or {}
-                return bool(table.get("active") == self._endpoint.to_dict())
+                endpoint = self._endpoint
+            table = routing.read_table(self._root, strict=True) or {}
+            with self._guard:
+                return self._endpoint == endpoint and table.get("active") == endpoint.to_dict()
         except (OSError, ValueError, RuntimeError):
             return False
 
@@ -85,7 +88,7 @@ class NativeCoordinatorBinding:
         born = process_start_time(os.getpid())
         failed, restored = handback.failed, handback.restored
         with routing.routing_lock(self._root, deadline=time.monotonic() + deadline.remaining()):
-            with self._guard:
+            with deadline_lock(self._guard, deadline):
                 old = self._endpoint
                 table = routing.read_table(self._root, strict=True) or {}
                 record = breadcrumb.read_breadcrumb(self._root) or {}

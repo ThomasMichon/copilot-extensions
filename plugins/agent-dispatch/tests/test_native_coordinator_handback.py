@@ -5,16 +5,19 @@ from __future__ import annotations
 import os
 import socket
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
 from zdd import breadcrumb, routing
 from zdd.cutover_lock import CutoverLock
 from zdd.diagnostics import process_start_time
 from zdd.native_passive_unit import NativePreparationError, linux_uid
-from zdd.private_protocol import Deadline, PeerIdentity
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
 from zdd.private_unix import UnixChannel
 
 from agent_dispatch import __version__, server
@@ -27,7 +30,7 @@ from agent_dispatch.native_writer_witness import NativeWriterWitness
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
-from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, advance_writer_epoch
+from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused, advance_writer_epoch
 from agent_dispatch.worktree_status_relay import WorktreeStatusRelayStore
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux native receiver custody")
@@ -105,6 +108,16 @@ def test_still_live_native_coordinator_reuses_its_stores_after_exact_handback(tm
                     request = HandbackPublication(opened["started_at"], failed, restored, 3, 4)
                     left, right = socket.socketpair()
                     with closing(right), closing(UnixChannel(left, Deadline(3), expected=owner)) as authenticated:
+                        with active.binding._guard, pytest.raises(PrivateIPCError) as timeout:
+                            active.binding.accept_handback(request, owner_channel=authenticated, deadline=Deadline(0.1))
+                        assert timeout.value.reason is Refusal.DEADLINE
+
+                        def verify_route_lock_released() -> None:
+                            with routing.routing_lock(tmp_path, deadline=time.monotonic() + 1):
+                                assert (routing.read_table(tmp_path) or {})["active"] == restored.to_dict()
+
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            pool.submit(verify_route_lock_released).result(timeout=2)
                         with pytest.raises(NativePreparationError):
                             active.binding.accept_handback(
                                 replace(request, attempt="replaced"), owner_channel=authenticated, deadline=Deadline(3),
@@ -134,3 +147,42 @@ def test_still_live_native_coordinator_reuses_its_stores_after_exact_handback(tm
                     assert breadcrumb.read_breadcrumb(tmp_path) is not None
             finally:
                 queue.close()
+
+
+def test_slow_store_checkout_does_not_hold_receiver_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "tasks.db"
+    TaskQueue(db).close()
+    writers = CoordinatorWriterStores(QueueWriterEpoch(db, 1))
+    steering, relay = writers.side_epochs
+    WorktreeSteerStore(steering.database)
+    WorktreeStatusRelayStore(relay.database)
+    for path in (db, steering.database, relay.database):
+        advance_writer_epoch(path, previous=None, successor=1)
+    started, unblock = Event(), Event()
+    acquire = QueueWriterEpoch.acquire
+
+    def wait_on_queue(epoch: QueueWriterEpoch) -> QueueWriterLease:
+        if epoch.database == db:
+            started.set()
+            assert unblock.wait(5), "the synthetic storage stall did not release"
+        return acquire(epoch)
+
+    monkeypatch.setattr(QueueWriterEpoch, "acquire", wait_on_queue)
+    with closing(socket.socket()) as bound:
+        bound.bind(("127.0.0.1", 0))
+        endpoint = routing.publish_active(
+            tmp_path, bind="127.0.0.1", port=bound.getsockname()[1], pid=os.getpid(), version=__version__,
+        )
+        native = ActivatedCoordinatorSocket(bound, tmp_path, endpoint, writers, writers.identities())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(native.writer_epoch.acquire)
+            try:
+                assert started.wait(2)
+                assert pool.submit(native.owns_route).result(timeout=2)
+                with closing(pool.submit(native.binding.stores.steering.acquire).result(timeout=2)):
+                    assert not pending.done()
+            finally:
+                unblock.set()
+            pending.result(timeout=2).close()
