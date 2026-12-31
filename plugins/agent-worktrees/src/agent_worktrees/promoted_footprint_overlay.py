@@ -621,7 +621,6 @@ def sync_record_and_pair_overlays(
     lock_timeout: float = 2.0,
 ) -> list[dict[str, Any]]:
     """Dynamically repair ``settings.local.json`` on an admitted worktree and its paired sibling."""
-    del config  # Reserved for future project-scoped options.
     if not record.worktree_path or not Path(record.worktree_path).is_dir():
         return []
     effective_suite_root = default_suite_root() if suite_root is None else Path(suite_root)
@@ -642,6 +641,12 @@ def sync_record_and_pair_overlays(
         )
     ]
     pair_path = _resolve_local_pair_worktree(record)
+    if record.pair_kind == "anchor" and config is not None:
+        from . import state_root
+
+        binding = state_root.resolve_pair(config, record=record)
+        if not binding.error and binding.sibling is not None and binding.sibling.role == "knowledge":
+            pair_path = Path(binding.sibling.path)
     if pair_path is not None:
         results.append(
             sync_checkout_overlay_best_effort(

@@ -268,7 +268,7 @@ manifest.write_text(json.dumps({{"name": "example", "plugins": [{{"name": "tool"
 def local_source(suite_root, source_id):
     assert suite_root == Path.home() / ".copilot-extensions"
     assert source_id == "example-local"
-    return local_marketplace_redirects.LocalMarketplace(marketplace.resolve(), {{}})
+    return local_marketplace_redirects.LocalMarketplace(marketplace.resolve(), {{}}, "example")
 local_marketplace_redirects.load_local_marketplace = local_source
 summary = knowledge_overlay._compose_locked(
     Path({str(harness)!r}), knowledge,

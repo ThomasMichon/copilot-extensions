@@ -8,10 +8,10 @@ from typing import Any, cast
 
 import pytest
 
-from plugin_resolve import PromotedMarketplaceOverride, PromotedOverrideError
+from plugin_resolve import PromotedMarketplaceOverride, PromotedOverrideError, resolve_repo_plugins
 
 from agent_worktrees import config, knowledge_overlay, knowledge_overlay_refresh, knowledge_plugins
-from agent_worktrees import local_cache_refresh, resolve_launch_cli, tracking, worktree_trust
+from agent_worktrees import local_cache_refresh, resolve_launch_cli, state_root, tracking, worktree_trust
 from agent_worktrees import local_marketplace_redirects as redirect
 from agent_worktrees import promoted_footprint_overlay as overlay
 from agent_worktrees import promoted_footprint_ledger as ledger
@@ -32,10 +32,10 @@ def _read(path: Path) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
 
 
-def _directory(root: Path, *, native: bool = False) -> Path:
+def _directory(root: Path, *, native: bool = False, name: str = "suite") -> Path:
     manifest = root / (".github/plugin" if native else ".claude-plugin") / "marketplace.json"
     _write(manifest, {
-        "name": LOCAL_ID, "plugins": [{"name": "tool", "source": "./plugins/tool"}],
+        "name": name, "plugins": [{"name": "tool", "source": "./plugins/tool"}],
     })
     return root
 
@@ -181,12 +181,66 @@ def test_rewrites_multiple_unpinned_aliases_and_preserves_legacy_ledger(tmp_path
     })
 
     assert _sync(checkout)["action"] == "stamped"
-    expected = {"source": {"source": "directory", "path": str(directory.resolve())}}
+    expected = {"source": {"source": "directory", "path": str(directory.resolve()), "manifestName": "suite"}}
     assert _read(checkout / LOCAL) == {"extraKnownMarketplaces": {"one": expected, "two": expected}}
     assert _sync(checkout)["action"] == "unchanged"
     entries = _read(ledger.ledger_path(suite))["entries"]
     assert entries[legacy_key] == legacy_entry
     assert set(ledger.redirect_records(entries, ledger.redirect_key_prefix(checkout / LOCAL))) == {"one", "two"}
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_redirect_resolves_plugins_at_alias_with_a_different_catalog_name(
+    tmp_path: Path, suite: Path, paired: bool,
+) -> None:
+    directory = _directory(tmp_path / "catalog", name="other-catalog")
+    plugin = directory / "plugins" / "tool"
+    _write(plugin / "plugin.json", {"name": "tool"})
+    _drop_in(suite, directory)
+    knowledge = tmp_path / "knowledge"
+    _write(knowledge / SETTINGS, {
+        "extraKnownMarketplaces": {"suite": _remote()}, "enabledPlugins": {"tool@suite": True},
+    })
+    _policy(knowledge)
+
+    if paired:
+        checkout = tmp_path / "harness"
+        checkout.mkdir()
+        knowledge_plugins.compose(checkout, knowledge)
+    else:
+        checkout = knowledge
+        assert _sync(checkout)["action"] == "stamped"
+
+    resolved = resolve_repo_plugins(checkout)
+    assert resolved.resolved == {"tool@suite": plugin.resolve()}
+    assert resolved.unresolved == []
+
+
+@pytest.mark.parametrize("change", ["removed-exclude", "negation", "tracked"])
+def test_unchanged_redirect_revalidates_its_git_protection(tmp_path: Path, suite: Path, change: str) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, timeout=10)
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(checkout)
+    _drop_in(suite, _directory(tmp_path / "generation"))
+    assert _sync(checkout)["action"] == "stamped"
+    before = (checkout / LOCAL).read_bytes()
+    ignore = ["git", "-C", str(checkout), "check-ignore", "--quiet", LOCAL.as_posix()]
+    if change == "tracked":
+        subprocess.run(["git", "-C", str(checkout), "add", "-f", "--", LOCAL.as_posix()], check=True, timeout=10)
+        with pytest.raises(overlay.PromotedFootprintOverlayError, match="modify tracked"):
+            _sync(checkout)
+    elif change == "negation":
+        (checkout / ".gitignore").write_text(f"!/{LOCAL.as_posix()}\n", encoding="utf-8")
+        with pytest.raises(overlay.PromotedFootprintOverlayError, match="remains unignored"):
+            _sync(checkout)
+    else:
+        (checkout / ".git" / "info" / "exclude").unlink()
+        assert subprocess.run(ignore, check=False, timeout=10).returncode == 1
+        assert _sync(checkout)["action"] == "unchanged"
+        subprocess.run(ignore, check=True, timeout=10)
+    assert (checkout / LOCAL).read_bytes() == before
 
 
 def test_unchanged_redirect_sweep_reads_ledger_once(
@@ -320,7 +374,7 @@ def test_redirect_takes_over_exact_retiring_promoted_receipt(tmp_path: Path, sui
     alias = "copilot-extensions"
     _write(checkout / SETTINGS, {"extraKnownMarketplaces": {alias: _remote()}})
     _policy(checkout)
-    directory = _directory(tmp_path / "generation")
+    directory = _directory(tmp_path / "generation", name=alias)
     _drop_in(suite, directory)
     promoted = {"source": {"source": "directory", "path": str(directory.resolve())}}
     _write(checkout / LOCAL, {"extraKnownMarketplaces": {alias: promoted}})
@@ -601,8 +655,11 @@ def test_required_redirect_controls_existing_worktree_launch(
     monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_kw: None)
     monkeypatch.setattr(overlay, "_resolve_local_pair_worktree", lambda *_a: knowledge if paired else None)
     composed: list[str] = []
-    monkeypatch.setattr(knowledge_overlay_refresh, "compose_for_record_best_effort",
-                        lambda *_a: composed.append(record.worktree_id))
+    def compose(*_args: object) -> dict[str, Any]:
+        composed.append(record.worktree_id)
+        return {"action": "composed"}
+
+    monkeypatch.setattr(knowledge_overlay_refresh, "compose_for_record_best_effort", compose)
     expected_error = "is not registered"
     if fault == "ledger":
         _write_malformed_ledger(suite)
@@ -622,6 +679,48 @@ def test_required_redirect_controls_existing_worktree_launch(
         worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
         assert composed == [record.worktree_id]
     assert not (knowledge / LOCAL).exists()
+
+
+@pytest.mark.parametrize("failure", ["anchor-sync", "required-composition", "optional-composition"])
+def test_anchor_pair_admission_blocks_only_required_failures(
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    checkout, knowledge = tmp_path / "worktree", tmp_path / "knowledge"
+    checkout.mkdir()
+    _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(knowledge, on_missing="fail" if failure == "anchor-sync" else "preserve-remote")
+    record = tracking.WorktreeRecord(
+        worktree_id="wt", branch="worktree/wt", worktree_path=str(checkout), repo="demo",
+        machine="local", platform="windows", status="active", started_at="2026-01-01T00:00:00Z",
+        last_resumed_at="", resume_count=0, title="", completed_at=None, pair_id="pair",
+        pair_kind="anchor", pair_role="harness", pair_ref="local/records/knowledge",
+    )
+    cfg = config.Config(
+        machine="local", platform="windows", srcroot=str(tmp_path), repo_name="demo", knowledge_repo="records",
+    )
+    monkeypatch.setattr(state_root, "resolve_state_root", lambda *_a, **_kw: state_root.StateRoot(
+        path=str(knowledge), source="knowledge_repo", repo="records", stateless=True,
+        requires_external=True, bound=True, error=None,
+    ))
+    monkeypatch.setattr(worktree_trust, "ensure_record_trusted", lambda *_a: True)
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_kw: None)
+    monkeypatch.setattr(knowledge_overlay_refresh, "is_local_admitted_record", lambda *_a: True)
+    composed: list[bool] = []
+
+    def compose(**_kwargs: object) -> dict[str, Any]:
+        composed.append(True)
+        if failure == "required-composition":
+            raise knowledge_plugins.KnowledgeRedirectError([{"on_missing": "fail", "message": "required composition failed"}])
+        raise knowledge_plugins.KnowledgePluginError("optional composition failed")
+
+    monkeypatch.setattr(knowledge_plugins, "compose_from_pair", compose)
+    if failure == "optional-composition":
+        worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
+    else:
+        expected = "is not registered" if failure == "anchor-sync" else "required composition failed"
+        with pytest.raises(local_cache_refresh.RequiredMarketplaceRedirectError, match=expected):
+            worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
+    assert bool(composed) is (failure != "anchor-sync")
 
 
 @pytest.mark.parametrize(("deferred", "fault"), [

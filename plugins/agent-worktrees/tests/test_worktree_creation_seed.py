@@ -380,3 +380,62 @@ def test_missing_required_marketplace_cannot_return_a_launch(
     retained = tracking.list_records(records)
     assert len(retained) == 1
     assert not (Path(retained[0].worktree_path) / ".github" / "copilot" / "settings.local.json").exists()
+
+
+@pytest.mark.parametrize(("deferred", "phase"), [
+    (False, "anchor"), (True, "anchor"), (True, "composition"),
+])
+def test_new_anchor_pair_cannot_launch_when_a_required_redirect_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    deferred: bool, phase: str,
+) -> None:
+    from agent_worktrees import knowledge_plugins, local_marketplace_redirects, promoted_footprint_overlay
+    from agent_worktrees import repos, resolve_cli, tracking
+    from test_resolve_seed_delivery import _args
+
+    resolver_args = cast(Callable[..., argparse.Namespace], _args)
+    config = replace(_create_config(tmp_path), knowledge_repo="records")
+    records = cfg.project_dir(config.repo_name) / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: records)
+    _stub_create_worktree_core_internals(monkeypatch, tmp_path, config)
+    monkeypatch.setattr(promoted_footprint_overlay, "default_suite_root", lambda: tmp_path / "suite")
+
+    anchor = tmp_path / "records"
+    settings = anchor / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"extraKnownMarketplaces": {
+        "suite": {"source": {"source": "github", "repo": "example-org/example-suite"}},
+    }}), encoding="utf-8")
+    policy = anchor / local_marketplace_redirects.POLICY_REL
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({"schema_version": 1, "redirects": [{
+        "id": "suite-local",
+        "match": {"source": "github", "repo": "example-org/example-suite"},
+        "target": {"local_source_id": "suite-local"},
+        "on_missing": "fail" if phase == "anchor" else "preserve-remote",
+    }]}), encoding="utf-8")
+    monkeypatch.setattr(state_root, "resolve_state_root", lambda *_a, **_kw: state_root.StateRoot(
+        path=str(anchor), source="knowledge_repo", repo="records", stateless=True,
+        requires_external=True, bound=True, error=None,
+    ))
+    monkeypatch.setattr(repos, "find_repo", lambda name: (
+        repos.RepoEntry(name="records", repo_class="singleton") if name == "records" else None
+    ))
+    if phase == "composition":
+        def fail_composition(**_kwargs: object) -> dict[str, Any]:
+            raise knowledge_plugins.KnowledgeRedirectError([
+                {"on_missing": "fail", "message": "required anchor composition failed"},
+            ])
+
+        monkeypatch.setattr(knowledge_plugins, "compose_from_pair", fail_composition)
+
+    assert resolve_cli.cmd_resolve(resolver_args(
+        new_worktree=True, worktree_id=None, seed="New task", defer_projections=deferred,
+    )) == 3
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["created"] is True
+    assert payload["recovery"]["repeat_new"] is False
+    expected = "is not registered" if phase == "anchor" else "required anchor composition failed"
+    assert expected in payload["error"]
+    assert "launch" not in payload
+    assert len(tracking.list_records(records)) == 1

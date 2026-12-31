@@ -29,6 +29,8 @@ def stamp_and_compose(
 
     try:
         return knowledge_plugins.compose_from_pair(cwd=worktree_path, config=config)
+    except knowledge_plugins.KnowledgeRedirectError:
+        raise
     except knowledge_plugins.KnowledgePluginError as exc:
         # Preserve the durable pair; normal launch preflight retries composition.
         print(

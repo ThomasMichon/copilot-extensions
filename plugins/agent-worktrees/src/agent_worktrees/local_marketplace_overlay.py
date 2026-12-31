@@ -156,6 +156,7 @@ def _sync_redirects(
                 not candidate.transferred_legacy and candidate.records == previous
                 and overlay.same_json_value(current, candidate.updated)
                 and (previous or not matches)
+                and (not candidate.records or _git_ignore_looks_ready(checkout))
             ):
                 planned = candidate
         if planned is None:
@@ -183,11 +184,13 @@ def _sync_redirects(
                 return {**base, "action": "hosting_denied", "redirect_diagnostics": diagnostics}
 
         changed = not overlay.same_json_value(current, updated)
-        if changed:
-            if any(not overlay.same_json_value(current.get(alias), updated[alias]) for alias in records):
-                promoted._ensure_git_ignored(checkout)
-            else:
-                promoted._assert_untracked(checkout)
+        if records and (
+            not _git_ignore_looks_ready(checkout)
+            or any(not overlay.same_json_value(current.get(alias), updated[alias]) for alias in records)
+        ):
+            promoted._ensure_git_ignored(checkout)
+        elif records or changed:
+            promoted._assert_untracked(checkout)
 
         if records != previous or transferred_legacy:
             ledger._check_ordinary_file(ledger_path)
@@ -209,6 +212,15 @@ def _sync_redirects(
     else:
         action = "retired" if previous else "no-op"
     return {**base, "action": action, "changed": changed, "redirect_diagnostics": diagnostics}
+
+
+def _git_ignore_looks_ready(checkout: Path) -> bool:
+    from . import promoted_footprint_overlay as promoted
+    from ._promoted_overlay_discovery import gitignore_has_negation
+
+    return not os.path.lexists(checkout / ".git") or (
+        promoted._git_exclude_already_present(checkout) and not gitignore_has_negation(checkout)
+    )
 
 
 @dataclass

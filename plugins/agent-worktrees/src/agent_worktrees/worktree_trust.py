@@ -96,6 +96,6 @@ def prepare_for_launch(
     )
     for result in results:
         local_cache_refresh.require_redirect_admission(result)
-    knowledge_overlay_refresh.compose_for_record_best_effort(
-        record, config,
+    local_cache_refresh.require_redirect_admission(
+        knowledge_overlay_refresh.compose_for_record_best_effort(record, config),
     )

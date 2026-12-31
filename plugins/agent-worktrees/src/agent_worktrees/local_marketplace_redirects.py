@@ -37,6 +37,7 @@ class MarketplaceRedirectError(ValueError):
 class LocalMarketplace:
     directory: Path
     metadata: dict[str, Any]
+    catalog_name: str
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,10 @@ class LocalMarketplaceResolver:
                 "code": target.code, "message": str(target), "redirect_id": rule.id,
                 "local_source_id": target_id, "alias": alias, "on_missing": rule.on_missing,
             }
-        return {"source": {"source": "directory", "path": str(target.directory)}}, None
+        source = {"source": "directory", "path": str(target.directory)}
+        if target.catalog_name != alias:
+            source["manifestName"] = target.catalog_name
+        return {"source": source}, None
 
 
 def _is_id(value: object) -> TypeGuard[str]:
@@ -137,11 +141,12 @@ def load_local_marketplace(suite_root: Path, source_id: str) -> LocalMarketplace
         manifest = marketplace_manifest_path(directory)
         if not directory.is_dir() or manifest is None or not manifest.is_file():
             raise ValueError("path must contain a supported marketplace.json manifest")
-        if load_marketplace(directory) is None or not has_valid_plugins_list(directory):
+        catalog = load_marketplace(directory)
+        if catalog is None or not has_valid_plugins_list(directory):
             raise ValueError("the selected marketplace.json catalog is malformed")
     except (OSError, RuntimeError, ValueError) as exc:
         raise MarketplaceRedirectError("invalid_local_source", f"Invalid local source {source_id!r}: {exc}") from exc
-    return LocalMarketplace(directory, data)
+    return LocalMarketplace(directory, data, catalog.name)
 
 
 def load_redirect_policy(

@@ -252,6 +252,7 @@ def compose_for_record_best_effort(
             "checkout": str(harness_path),
             "harness_path": str(harness_path),
             "error": str(exc),
+            **({"required_redirect_failed": True} if isinstance(exc, knowledge_plugins.KnowledgeRedirectError) else {}),
         }
 
 

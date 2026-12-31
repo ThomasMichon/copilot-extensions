@@ -191,6 +191,7 @@ def _carve_paired_knowledge(
 
     if not is_worktree_class:
         # Non-worktree-class knowledge -> operate on the anchor (no 2nd carve).
+        local_cache_refresh.prepare_checkout_overlay(knowledge_anchor, lock_timeout=30.0)
         anchor_ref = tracking_creation.format_claim_ref(
             execution_machine,
             knowledge_name,
