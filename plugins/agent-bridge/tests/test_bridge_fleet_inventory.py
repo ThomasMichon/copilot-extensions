@@ -998,8 +998,8 @@ def test_source_cli_negotiates_and_reads_real_inventory_without_native_execution
             "_get_client",
             lambda **kwargs: (
                 bridge
-                if kwargs.get("ensure", True) is True
-                else pytest.fail("listing skipped default ensure")
+                if kwargs.get("ensure") is False
+                else pytest.fail("passive inventory read attempted to ensure the runtime")
             ),
         )
         argv = [
