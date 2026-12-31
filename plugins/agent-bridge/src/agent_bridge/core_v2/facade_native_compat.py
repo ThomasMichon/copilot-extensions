@@ -76,38 +76,19 @@ class _FacadeNativeCompatMixin:
                 raise SessionBusyError(sid, busy_items)
 
             if if_idle:
-                if actor.driver is None and (
+                absence_only = actor.driver is None
+                if absence_only and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
                 ):
                     try:
                         await asyncio.wait_for(
-                            actor._list_end_registrations(),
+                            facade._discover_idle_end(sid, actor),
                             timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
                         )
-                        reattached = await asyncio.wait_for(
-                            actor.try_reattach(passive=True),
-                            timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
-                        )
+                    except SessionBusyError as exc:
+                        raise ValueError("native_end_not_idle") from exc
                     except (TransportUnavailableError, TimeoutError) as exc:
                         raise RuntimeError("native_end_unconfirmed") from exc
-                    if reattached is not None:
-                        facade._adopted_hosts.add(sid)
-                        try:
-                            adopted_ok = await asyncio.wait_for(
-                                facade._adopt_if_reattached(
-                                    sid,
-                                    actor,
-                                    acp_session_id=fresh.acp_session_id,
-                                    timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
-                                ),
-                                timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
-                            )
-                        except (TimeoutError, asyncio.TimeoutError) as exc:
-                            raise RuntimeError("native_end_unconfirmed") from exc
-                        if not adopted_ok:
-                            raise RuntimeError("native_end_unconfirmed")
-                    elif actor.snapshot().state is not SessionState.STOPPED:
-                        raise ValueError("native_end_not_idle")
                 facade._reconcile_pending_receipt_turns(sid)
                 fresh = facade._registry.get(sid)
                 if fresh is None or fresh.acp_session_id != native_session_id:
@@ -134,7 +115,9 @@ class _FacadeNativeCompatMixin:
 
                 try:
                     snap = await asyncio.wait_for(
-                        facade._stop_exact_end(sid, actor, None, force=False, check_idle=check_idle),
+                        facade._stop_exact_end(
+                            sid, actor, None, force=False, check_idle=check_idle, absence_only=absence_only,
+                        ),
                         timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
                     )
                 except SessionBusyError as exc:

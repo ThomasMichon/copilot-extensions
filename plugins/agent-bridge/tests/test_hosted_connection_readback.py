@@ -1217,12 +1217,13 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
                     async def stop_rediscovered(
                         *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
-                        on_stop: Callable[[], None] | None, require_incumbent: bool,
+                        on_stop: Callable[[], None] | None, require_incumbent: bool, absence_only: bool,
                         retain_assignment: Callable[[], Awaitable[int]],
                         withdraw_assignment: Callable[[int], Awaitable[None]],
                     ) -> SessionSnapshot:
                         nonlocal snapshot
                         assert if_idle and launch_id == "rediscovered" and on_stop is None and require_incumbent
+                        assert not absence_only
                         admit()
                         with OperationStore(tmp_path / "end-operations.db") as reopened:
                             receipt = reopened.get(scope=target_scope, dedup_key=dedup_key)
@@ -1263,13 +1264,13 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
                     async def stop_for_reaper(
                         *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
-                        on_stop: Callable[[], None] | None, require_incumbent: bool,
+                        on_stop: Callable[[], None] | None, require_incumbent: bool, absence_only: bool,
                         retain_assignment: Callable[[], Awaitable[int]],
                         withdraw_assignment: Callable[[int], Awaitable[None]],
                     ) -> SessionSnapshot:
                         nonlocal snapshot
                         assert dedup_key.startswith("idle-retire:") and launch_id == "zero-turn-launch"
-                        assert if_idle and on_stop is None and require_incumbent
+                        assert if_idle and on_stop is None and require_incumbent and not absence_only
                         admit()
                         actor.driver, snapshot = None, stopped
                         return stopped

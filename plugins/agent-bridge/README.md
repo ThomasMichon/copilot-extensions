@@ -744,8 +744,8 @@ Readback never acquires or closes a custom TCP forward. If session deletion is
 refused, readback can resume once the prior probes finish draining and the same
 venue still owns the session. A `core_v2` end must prove complete registration
 discovery before treating an empty listing as Host absence; a peer without
-that read-only capability cannot qualify the end. A keyed idle end does not
-reattach a live Host that lacks an independent ACP observer. Before stop
+that read-only capability cannot qualify the end. An idle end does not
+reattach a live Host to create an ACP observer. Before stop
 admission a retry can continue only against the original launch. After an
 unconfirmed stop it checks absence and settles cleanup without sending another
 stop. A retained current Host claim or hint cannot prove absence from PID

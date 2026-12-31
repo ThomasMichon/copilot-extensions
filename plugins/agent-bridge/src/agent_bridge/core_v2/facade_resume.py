@@ -210,24 +210,13 @@ class _FacadeResumeMixin:
             raise TransportUnavailableError("session-end-target-unconfirmed")
         return None
 
-    async def _discover_idle_end(
-        self, sid: str, actor: SessionActor, record: CoreV2SessionRecord, *, keyed: bool,
-    ) -> None:
+    @staticmethod
+    async def _discover_idle_end(sid: str, actor: SessionActor) -> None:
         from agent_bridge.session_manager import SessionBusyError
 
-        facade = cast("CoreV2SessionFacade", self)
-        if keyed:
-            # A keyed end is never authority to replace an unknown local observer.
-            if await actor._list_end_registrations():
-                raise SessionBusyError(sid, ["hosted_activity_unavailable"])
-            actor._last_reattach_absent = True
-        else:
-            await actor._list_end_registrations()
-            if await actor.try_reattach(passive=True) is not None:
-                facade._adopted_hosts.add(sid)
-                await facade._adopt_if_reattached(sid, actor, acp_session_id=record.acp_session_id)
-            elif actor.snapshot().state is not SessionState.STOPPED:
-                raise SessionBusyError(sid, [])
+        if await actor._list_end_registrations():
+            raise SessionBusyError(sid, ["hosted_activity_unavailable"])
+        actor._last_reattach_absent = True
 
     async def _require_current_end_replay(
         self, sid: str, dedup_key: str | None, *, claim: bool = True, require_known_target: bool = False,
@@ -503,7 +492,7 @@ class _FacadeResumeMixin:
 
     async def _stop_exact_end(
         self, sid: str, actor: SessionActor, dedup_key: str | None, *, force: bool,
-        check_idle: Callable[[], None] | None = None,
+        check_idle: Callable[[], None] | None = None, absence_only: bool = False,
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
         from .transports import TransportUnavailableError
@@ -541,6 +530,7 @@ class _FacadeResumeMixin:
 
         return await actor._stop_for_end(
             dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
+            absence_only=absence_only or (check_idle is not None and actor.driver is None),
             on_stop=on_stop, require_incumbent=not force and dedup_key is not None,
             retain_assignment=lambda: self._hold_end_assignment(sid),
             withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),

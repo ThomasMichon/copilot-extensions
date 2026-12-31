@@ -146,7 +146,8 @@ class _SessionActorLifecycleMixin:
 
     async def _stop_for_end(
         self, *, dedup_key: str | None, launch_id: str | None,
-        admit: Callable[[], None], if_idle: bool = False, on_stop: Callable[[], None] | None = None,
+        admit: Callable[[], None], if_idle: bool = False, absence_only: bool = False,
+        on_stop: Callable[[], None] | None = None,
         require_incumbent: bool = True,
         retain_assignment: Callable[[], Awaitable[int]] | None = None,
         withdraw_assignment: Callable[[int], Awaitable[None]] | None = None,
@@ -158,6 +159,7 @@ class _SessionActorLifecycleMixin:
         coordinator = actor._coordinator
         scope = f"session:{actor.session_id}"
         payload = {"launch_id": launch_id}
+        idle_driver = actor.driver if if_idle else None
 
         def verify_admission() -> None:
             if if_idle and actor.has_pending_work():
@@ -193,6 +195,8 @@ class _SessionActorLifecycleMixin:
                     connection = getattr(client, "_connection", None)
 
                     def check_incumbent() -> None:
+                        if absence_only or (idle_driver is not None and actor.driver is not idle_driver):
+                            raise SessionBusyError(actor.session_id, ["hosted_activity_unavailable"])
                         if not require_incumbent:
                             return
                         if incumbent is None or client is None or connection is None:
@@ -208,6 +212,9 @@ class _SessionActorLifecycleMixin:
                             ))
                         ):
                             raise SessionBusyError(actor.session_id, ["hosted_activity_unavailable"])
+
+                    if reg is not None:
+                        check_incumbent()
 
                     async def before_dispatch() -> None:
                         nonlocal dispatched

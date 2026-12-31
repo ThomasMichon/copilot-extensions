@@ -961,10 +961,11 @@ class CoreV2SessionFacade(
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
                 actor = await self._ensure_actor_for_record(fresh)
                 already_attempted = await self._end_stop_attempt(sid, dedup_key)
-                if already_attempted is None and actor.driver is None and (
+                absence_only = actor.driver is None
+                if already_attempted is None and absence_only and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
                 ):
-                    await self._discover_idle_end(sid, actor, fresh, keyed=dedup_key is not None)
+                    await self._discover_idle_end(sid, actor)
                 if already_attempted is None and (sid in self._reattach_pending or await self._is_adopted_turn_live(sid, actor)):
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
@@ -975,7 +976,9 @@ class CoreV2SessionFacade(
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
                 scope = self._stopping_scope(sid, dedup_key=dedup_key) if dedup_key is not None else contextlib.nullcontext()
                 with scope:
-                    snap = await self._stop_exact_end(sid, actor, dedup_key, force=False, check_idle=check_idle)
+                    snap = await self._stop_exact_end(
+                        sid, actor, dedup_key, force=False, check_idle=check_idle, absence_only=absence_only,
+                    )
                     self._require_stopped_end_snapshot(snap, actor)
                     self._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
                     return await self._retire_ended_session(sid, snap, check_busy=check_retirement)

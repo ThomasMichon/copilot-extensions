@@ -1311,7 +1311,7 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Covers Round 8 findings: cross-turn tool starts, late rawInput, local/remote permissions,
-    stale-stop-seq adoption race, and disconnected end_session_if_idle activity restoration."""
+    stale-stop-seq adoption race, and observer-free end_session_if_idle refusal."""
     import asyncio as _asyncio
     from agent_bridge.core_v2.adopted_reconcile import complete_reattached_host_adoption
     from agent_bridge.events import EventLog
@@ -1403,7 +1403,7 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     assert sid_race not in f_race._adopted_hosts
     assert sid_race not in f_race._reattach_pending
 
-    # 5. end_session_if_idle after transport disconnect adopts ACP client & refuses retirement when durable shell is live!
+    # 5. Disconnected idle end refuses a live Host without attaching to recover activity.
     sid_idle = "v2-disc-end-idle"
     _seed_record(reg, tmp_path, sid_idle, state=SessionState.DISCONNECTED, bg_recovery=True)
     t_idle = _Transport(live_regs=[HostRegistration(sid_idle, _LAUNCH_A, 52041, 4271, 10, _BOOT_ID)])
@@ -1412,7 +1412,9 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     db.flush()
     with pytest.raises(SessionBusyError):
         await f_idle.end_session_if_idle(sid_idle)
-    assert len(t_idle.live_regs) == 1
+    unobserved = f_idle.engine.get_snapshot(sid_idle)
+    assert len(t_idle.live_regs) == 1 and unobserved is not None
+    assert unobserved.state is SessionState.DISCONNECTED
 
     # 6. Restored unfinished tool call blocks quiescence & conditional parking before completion arrives.
     pend_dir = tmp_path / "pend"
@@ -1579,22 +1581,21 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     await f_nt2.end_session_exact_v2(sid_nt, f"acp-{sid_nt}", if_idle=False)
     assert t_nt.live_regs == []
 
-    # 14. Stalled adoption handshake in end_session_exact_v2(if_idle=True) obeys _END_TIMEOUT_SECONDS!
+    # 14. Stalled authoritative discovery obeys the native exact-end deadline.
     from agent_bridge import managed_exact_end
 
     sid_stall = "v2-exact-stall"
     _seed_record(reg_13, r13_dir, sid_stall, state=SessionState.DISCONNECTED, bg_recovery=True)
-    t_stall = _Transport(live_regs=[HostRegistration(sid_stall, _LAUNCH_A, 52051, 4281, 10, _BOOT_ID)])
-
-    class _StallingConnectDriver(_FakeDriver):
-        async def connect(self, *, adopt: bool = False) -> str:
+    class _StallingDiscovery(_Transport):
+        async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
             await _asyncio.sleep(30.0)
-            return await super().connect(adopt=adopt)
+            return await super().list_registrations_for_end(session_id)
 
+    t_stall = _StallingDiscovery()
     eng_st = SessionEngine(
         r13_dir / "ops_st.db",
         reconciler=RegistrationReconciler(attach_fn=_att_fn),
-        driver_factory=lambda c: _StallingConnectDriver(c),
+        driver_factory=lambda c: _FakeDriver(c),
     )
     f_st = CoreV2SessionFacade(
         legacy_manager=_LegacyStub(), engine=eng_st, registry=reg_13,

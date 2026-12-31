@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from test_core_v2_routes import _fake_attach, _FakeDriver, _FakeTransport
@@ -22,7 +22,7 @@ from agent_bridge.core_v2.transport_builder import build_venue_transport
 from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
 from agent_bridge.db import Database
 from agent_bridge.placement_admission import PlacementAdmissionError
-from agent_bridge.session_manager import SessionManager
+from agent_bridge.session_manager import SessionBusyError, SessionManager
 
 
 @pytest.fixture
@@ -226,6 +226,71 @@ async def test_unkeyed_idle_end_refuses_incomplete_discovery_before_dispatch(
                 await facade.end_session_if_idle(sid)
         assert transport.stop_calls == 0 and sid in transport.registrations
         assert facade._require_record(sid).exact_end_phase is None
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("unreadable", [False, True])
+async def test_disconnected_idle_end_does_not_adopt_between_strict_reads(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, unreadable: bool,
+) -> None:
+    class ChangingDiscovery(_FakeTransport):
+        checking_end = False
+        strict_reads = 0
+        permissive_reads = 0
+
+        async def list_registrations(
+            self, session_id: str | None = None,
+        ) -> list[HostRegistration]:
+            if self.checking_end:
+                self.permissive_reads += 1
+                return []
+            return await super().list_registrations(session_id)
+
+        async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+            self.strict_reads += 1
+            if self.strict_reads == 1:
+                return []
+            if unreadable:
+                raise TransportUnavailableError("fixture: registrar became unreadable")
+            return [self.registrations[session_id]]
+
+    transport = ChangingDiscovery()
+    before, db = reopen_facade(transport)
+    try:
+        session = await before.start_session(session_id="end-discovery-drift", cwd=str(tmp_path))
+        sid = session.session_id
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    facade, db = reopen_facade(transport)
+    try:
+        transport.checking_end = True
+        actor = await facade._ensure_actor_for_record(facade._require_record(sid))
+        fail_work = Mock(wraps=actor._fail_queued)
+        monkeypatch.setattr(actor, "_fail_queued", fail_work)
+        error: type[Exception]
+        if native:
+            error = RuntimeError if unreadable else ValueError
+            match = "native_end_unconfirmed" if unreadable else "native_end_not_idle"
+            with pytest.raises(error, match=match):
+                await facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=True)
+        else:
+            error = TransportUnavailableError if unreadable else SessionBusyError
+            match = "registrar became unreadable" if unreadable else "hosted_activity_unavailable"
+            with pytest.raises(error, match=match):
+                await facade.end_session_if_idle(sid)
+        assert transport.strict_reads == 2 and transport.permissive_reads == 0
+        assert actor.snapshot().state is SessionState.DISCONNECTED and actor.driver is None
+        assert actor._registration is None
+        assert transport.stop_calls == 0 and sid in transport.registrations
+        assert facade._require_record(sid).exact_end_phase is None
+        fail_work.assert_not_called()
     finally:
         await facade.shutdown_core_v2()
         db.close()
