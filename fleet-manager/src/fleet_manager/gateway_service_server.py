@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agent_procutil.daemon_instances import (  # type: ignore[import-untyped]
+from agent_procutil.daemon_instances import (
     DaemonInstanceGuard, admit_daemon_instance,
 )
 
