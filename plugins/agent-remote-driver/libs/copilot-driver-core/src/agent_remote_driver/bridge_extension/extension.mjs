@@ -55,7 +55,8 @@ export async function activateBridgeExtension({
   // --- Constants ---
   const HEARTBEAT_MS = 30_000; // refresh liveness (updated_at) every 30s
   const HTTP_TIMEOUT_MS = 4_000; // bridge is local; keep it snappy
-  const FLUSH_MS = 1_000; // drain the represented-event queue to the bridge every 1s
+  const FLUSH_MS = 1_000; // periodic backstop drain for represented events
+  const FAST_FLUSH_MS = 25; // coalesced micro-flush for turn/lifecycle/control transitions
   const MAX_QUEUE = 1_000; // prioritize root-input evidence; report all-receipt overflow
   const SEEN_EVENT_CAP = 4_096; // bounded set of recent event ids for redelivery dedup
   const FLUSH_BATCH = 250; // max events POSTed per flush
@@ -90,13 +91,24 @@ export async function activateBridgeExtension({
     "assistant.turn_end",
     "assistant.idle",
     "session.idle",
+    "abort",
+    "session.error",
+    "session.autopilot_stopped",
     "permission.requested",
+    "permission.completed",
     ...QUESTION_TYPES,
     "subagent.started",
     "subagent.completed",
     "subagent.failed",
     "session.compaction_start",
     "session.compaction_complete",
+  ]);
+  const FAST_FLUSH_TYPES = new Set([
+    "user.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
+    "assistant.idle", "session.idle", "abort", "session.error", "session.autopilot_stopped",
+    "permission.requested", "permission.completed", ...QUESTION_TYPES,
+    "tool.execution_start", "tool.execution_complete",
+    "subagent.started", "subagent.completed", "subagent.failed",
   ]);
 
   // --- State ---
@@ -109,6 +121,8 @@ export async function activateBridgeExtension({
     meta: null, // resolved session metadata (machine/cwd/worktree/...)
     heartbeat: null, // interval handle
     flusher: null, // represented-event flush interval handle
+    flushWake: null, // coalesced micro-flush timer handle
+    flushAgain: false, // re-arm micro-flush if priority events arrived mid-POST
     pendingEvents: [], // bounded queue of raw SDK events awaiting flush
     eventSessions: new WeakMap(),
     receiptOverflow: false,
@@ -415,6 +429,7 @@ export async function activateBridgeExtension({
       scheduleInboxPoll();
       state.questions.lastEmptyPoll = null;
       scheduleQuestionPoll();
+      if (state.pendingEvents.length > 0) scheduleFastFlush();
     },
     { ready: metadataReady, prepare: () => refreshRegistrationMetadata(state, resolveCurrentMachine) },
   );
@@ -476,6 +491,20 @@ export async function activateBridgeExtension({
     enqueueEvents([{ type: "bridge.delivery_observation", data }]);
   }
 
+  function scheduleFastFlush() {
+    if (state.closing || !state.sessionId || !state.registered) return;
+    if (state.flushing) {
+      state.flushAgain = true;
+      return;
+    }
+    if (state.flushWake !== null) return;
+    state.flushWake = setTimeout(() => {
+      state.flushWake = null;
+      flushEvents().catch(() => {});
+    }, FAST_FLUSH_MS);
+    state.flushWake.unref?.();
+  }
+
   // Ordinary representation remains best-effort. Retry actual root-input evidence
   // under its original session binding; a send reply or hook return is not evidence.
   async function flushEvents() {
@@ -486,6 +515,8 @@ export async function activateBridgeExtension({
     );
     if (state.pendingEvents.length === 0 && !unreportedGap) return;
     state.flushing = true;
+    state.flushAgain = false;
+    let flushedOk = false;
     try {
       const wire = await producerWire();
       if (!wire) return;
@@ -512,6 +543,7 @@ export async function activateBridgeExtension({
           ...(historyGap ? { history_gap: true } : {}) },
         { expectedBase },
       );
+      flushedOk = ok;
       if (ok && historyGap) gapReported = { base: expectedBase, sid };
       if (!ok) {
         for (const event of batch) noteDroppedEvent(event);
@@ -519,6 +551,10 @@ export async function activateBridgeExtension({
       }
     } finally {
       state.flushing = false;
+      if (flushedOk && state.pendingEvents.length > 0 && !state.closing) {
+        state.flushAgain = false;
+        scheduleFastFlush();
+      }
     }
   }
 
@@ -838,6 +874,7 @@ export async function activateBridgeExtension({
         // agent), so the bridge never mistakes background sub-agent activity
         // for the session's own turn.
         enqueueEvents([representedEvent(event)]);
+        if (FAST_FLUSH_TYPES.has(type)) scheduleFastFlush();
       }
     } catch {
       /* never throw out of an event handler */
@@ -916,6 +953,10 @@ export async function activateBridgeExtension({
       if (state.questionWake !== null) {
         clearTimeout(state.questionWake);
         state.questionWake = null;
+      }
+      if (state.flushWake !== null) {
+        clearTimeout(state.flushWake);
+        state.flushWake = null;
       }
       retainedInbox?.close();
       if (state.heartbeat) {

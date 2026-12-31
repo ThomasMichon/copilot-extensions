@@ -297,4 +297,25 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
         drain_status = getattr(mgr, "drain_status", None)
         if callable(drain_status):
             body["drain"] = drain_status()
+    fed_spoke = getattr(request.app.state, "federation_spoke", None)
+    if fed_spoke is not None:
+        fed_summary = getattr(fed_spoke, "status_summary", None)
+        if callable(fed_summary):
+            raw_fed = fed_summary()
+            if isinstance(raw_fed, dict):
+                # /health is unauthenticated: expose only non-sensitive readiness
+                # booleans/enums, never endpoint URLs, IDs, or raw last_error text.
+                safe_fed: dict[str, Any] = {
+                    "enabled": bool(raw_fed.get("enabled")),
+                    "connected": bool(raw_fed.get("connected")),
+                    "bridge_inventory_snapshots": bool(raw_fed.get("bridge_inventory_snapshots")),
+                }
+                refl = raw_fed.get("fleet_bridge_reflection")
+                if isinstance(refl, dict):
+                    safe_fed["fleet_bridge_reflection"] = {
+                        "enabled": bool(refl.get("enabled")),
+                        "negotiated": bool(refl.get("negotiated")),
+                        "state": str(refl.get("state") or "disabled"),
+                    }
+                body["federation"] = safe_fed
     return body
