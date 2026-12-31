@@ -7,6 +7,7 @@ import socket
 import sys
 import urllib.error
 import urllib.request
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from dataclasses import replace
@@ -25,10 +26,13 @@ from zdd.diagnostics import process_start_time
 from zdd.native_activation import NativeActivation, NativeContinuity
 from zdd.native_passive import Preparation, SelectedService
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
-from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
-from zdd.private_unix import UnixListener
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
+from zdd.private_unix import UnixListener, connect
 
-from agent_dispatch import __version__, config, native_coordinator_start, queue_writer_epoch, server
+from agent_dispatch import (
+    __version__, config, coordinator_cli, native_coordinator_start, native_serving_launch,
+    queue_writer_epoch, server,
+)
 from agent_dispatch.config import Config
 from agent_dispatch.coordinator_worktree_status import register_worktree_status_routes
 from agent_dispatch.coordinator_worktree_steering import register_worktree_steering_routes
@@ -36,6 +40,7 @@ from agent_dispatch.coordinator_writer_stores import CoordinatorWriterStores
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
 from agent_dispatch.events import EventBus
 from agent_dispatch.native_coordinator_transfer import BoundCoordinatorTransfer, NativeCoordinatorWriterTransfer
+from agent_dispatch.native_recovery_service import recovery_address
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
@@ -83,12 +88,14 @@ def test_native_owner_refuses_async_callable_before_opening_control(
     "case", [
         "activate", "disconnect", "before-flip", "untransferred", "partial", "unenrolled",
         "wrong-generation", "other-writer", "busy", "changed-attempt", "changed-before-capture",
+        "packaged", "packaged-unenrolled",
     ],
 )
 def test_native_start_needs_private_release_before_opening_the_real_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    root = tmp_path
+    root = tmp_path_factory.mktemp("r") if case == "packaged" else tmp_path
+    expected_serving = case in {"activate", "packaged"}
     database = root / "tasks.db"
     cfg = Config(db_path=str(database), sweep_interval=0)
     TaskQueue(database).close()
@@ -123,7 +130,7 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     relay_entry = relay.get(repo, "fixture-worktree")
     side_before = tuple((path.stat().st_ino, path.read_bytes()) for path in (steering_path, relay_path))
     for path in (steering_path, relay_path):
-        if case != "unenrolled" or path != relay_path:
+        if case not in {"unenrolled", "packaged-unenrolled"} or path != relay_path:
             advance_writer_epoch(path, previous=None, successor=1)
 
     owner, incumbent = _peer(os.getpid()), _peer(os.getppid())
@@ -140,10 +147,11 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
         selected.unit, "active", "running", owner.pid, f"/test/{selected.unit}", "f" * 32,
         root / selected.unit, root,
     )
-    preparation = Preparation("fixture", old, port, incumbent, selected.unit, "a" * 32, 1, selected)
+    preparation = Preparation("b" * 32, old, port, incumbent, selected.unit, "a" * 32, 1, selected)
     writer = incumbent
     managed_transfer = case in {
         "activate", "before-flip", "busy", "changed-attempt", "changed-before-capture", "wrong-generation",
+        "packaged", "packaged-unenrolled",
     }
     successor_writers = CoordinatorWriterStores(QueueWriterEpoch(database, 2))
     identities = successor_writers.identities()
@@ -198,7 +206,8 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     monkeypatch.setattr(uvicorn.Server, "run", run)
     control = root / "c"
     control.mkdir(mode=0o700)
-    listener = control / "s"
+    listener = root / ".native-serve" / "control.sock" if case == "packaged" else control / "s"
+    recovery = recovery_address(root, candidate)
     listening = Event()
 
     class SignalledUnixListener(UnixListener):
@@ -212,11 +221,37 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     )
 
     with CutoverLock(root), ThreadPoolExecutor(max_workers=1) as pool:
+        transfer = (
+            NativeCoordinatorWriterTransfer(activation, 1, 3 if case == "wrong-generation" else 2)
+            if managed_transfer else None
+        )
         started = breadcrumb.write_breadcrumb(
             root, state="conditional-started", old=old.to_dict(), new_port=port,
             new_pid=owner.pid, new_process_start_time=owner.start_time,
         )
-        job = pool.submit(unwrap(server.serve), cfg, native_start=start)
+        if case == "packaged-unenrolled":
+            assert transfer is not None
+            monkeypatch.setattr(NativeActivation, "verify_prepared", lambda *_: None)
+            with pytest.raises(WriterEpochRefused):
+                native_serving_launch.arm_native_serving(transfer, cfg, timeout=10)
+            assert not native_serving_launch.serving_launch_pending(root)
+            assert (routing.read_table(root) or {})["active"] == old.to_dict()
+            return
+        launch = None
+        if case == "packaged":
+            assert transfer is not None
+            monkeypatch.setattr(native_serving_launch, "install_dir", lambda: root)
+            monkeypatch.setattr(native_serving_launch, "_selected_target", lambda: (root, selected.unit))
+            monkeypatch.setattr(NativeActivation, "verify_prepared", lambda *_: None)
+            monkeypatch.setattr(server, "_default_config", lambda: cfg)
+            monkeypatch.setattr(
+                coordinator_cli, "_live_local_coordinator", lambda **_: pytest.fail("ordinary startup was selected"),
+            )
+            launch = native_serving_launch.arm_native_serving(transfer, cfg, timeout=10)
+            assert launch.control_socket == listener
+            job = pool.submit(unwrap(coordinator_cli._cmd_serve), Namespace())
+        else:
+            job = pool.submit(unwrap(server.serve), cfg, native_start=start)
         if not listening.wait(4):
             if job.done():
                 job.result()
@@ -236,13 +271,13 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
                 return capture(self, database, endpoint, deadline, prepared_attempt=prepared_attempt)
 
             monkeypatch.setattr(NativeCoordinatorWriterTransfer, "capture", replace_before_capture)
-        prepare = native_coordinator_start.prepare_native_coordinator(
-            listener, candidate, cfg=cfg, timeout=4, attest_ready=attest,
-            writer_transfer=(
-                NativeCoordinatorWriterTransfer(activation, 1, 3 if case == "wrong-generation" else 2)
-                if managed_transfer else None
-            ),
-        )
+        if launch is not None:
+            assert transfer is not None
+            prepare = launch.prepare_controller(candidate, transfer=transfer, cfg=cfg, attest_ready=attest)
+        else:
+            prepare = native_coordinator_start.prepare_native_coordinator(
+                listener, candidate, cfg=cfg, timeout=4, attest_ready=attest, writer_transfer=transfer,
+            )
         if case in {"unenrolled", "wrong-generation", "changed-before-capture"}:
             owner_error = NativePreparationError if case == "changed-before-capture" else PrivateIPCError
             with pytest.raises(owner_error), prepare:
@@ -258,6 +293,7 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
         try:
             with prepare as (proof, release):
                 assert proof.prepared and proof.pid == owner.pid
+                assert not recovery.exists()
                 with socket.socket() as probe:
                     probe.settimeout(0.1)
                     assert probe.connect_ex(("127.0.0.1", port)) != 0
@@ -296,9 +332,9 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
                         WriterEpochRefused if case == "busy" else PrivateIPCError
                     )
                     borrowed = closing(QueueWriterEpoch(relay_path, 1).acquire()) if case == "busy" else nullcontext()
-                    with borrowed, nullcontext() if case == "activate" else pytest.raises(refuse):
+                    with borrowed, nullcontext() if expected_serving else pytest.raises(refuse):
                         release(active)
-                if case == "activate":
+                if expected_serving:
                     app = servers[0].config.app
                     assert isinstance(app, FastAPI)
                     queue = app.state.queue
@@ -311,11 +347,22 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
                     assert WorktreeStatusRelayStore(
                         relay_path, writer_epoch=QueueWriterEpoch(relay_path, 2),
                     ).get(repo, "fixture-worktree") == relay_entry
+                    if launch is not None:
+                        assert transfer is not None
+                        assert recovery.exists()
+                        budget = Deadline(3)
+                        with closing(connect(recovery, owner, budget)) as channel:
+                            write_frame(channel, {"operation": "not-a-recovery-operation"}, budget)
+                            with pytest.raises(PrivateIPCError):
+                                read_frame(channel, budget)
+                        assert (routing.read_table(root) or {})["active"] == active.to_dict()
+                        launch.retire_admitted(active, transfer=transfer, attest_ready=attest)
+                        assert not native_serving_launch.serving_launch_pending(root)
         finally:
             stop_server.set()
             for running in servers:
                 running.should_exit = True
-        if case == "activate":
+        if expected_serving:
             job.result(timeout=5)
         else:
             error = {
@@ -333,12 +380,28 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
         old if case in {"disconnect", "before-flip"} else active
     ).to_dict()
     assert breadcrumb.read_breadcrumb(root) is not None and not listener.exists()
-    assert len(servers) == (1 if case == "activate" else 0)
+    assert not recovery.exists()
+    assert len(servers) == (1 if expected_serving else 0)
     assert database.stat().st_ino == inode
     assert tuple(path.stat().st_ino for path in (steering_path, relay_path)) == tuple(row[0] for row in side_before)
     if case in {"busy", "before-flip", "changed-attempt"}:
         with CoordinatorWriterStores(QueueWriterEpoch(database, 1)).checkout(identities):
             assert not servers
+
+
+def test_packaged_serve_refuses_a_malformed_native_intent_without_falling_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".native-serve").mkdir(mode=0o700)
+    monkeypatch.setattr(native_serving_launch, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(native_serving_launch, "_selected_target", lambda: (tmp_path, "agent-dispatch.service"))
+    monkeypatch.setattr(config, "routing_dir", lambda: tmp_path)
+    db = tmp_path / "tasks.db"
+    monkeypatch.setattr(server, "_default_config", lambda: Config(db_path=str(db)))
+    monkeypatch.setattr(server, "serve", lambda *_, **_kw: pytest.fail("unqualified startup reached serving"))
+    with pytest.raises(SystemExit) as result:
+        unwrap(coordinator_cli._cmd_serve)(Namespace())
+    assert result.value.code == 78 and not db.exists()
 
 
 @pytest.mark.parametrize("kind", ["steering", "relay"])

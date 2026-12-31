@@ -1,0 +1,9 @@
+{
+  "comment": "Select guarded native Dispatch serving through its packaged service launcher",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
