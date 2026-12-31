@@ -142,6 +142,61 @@ class RestoreReceiptStore:
             except OSError:
                 pass
 
+    def release_if_detail(
+        self,
+        worktree_id: str,
+        head_session_id: str,
+        resume_epoch: int,
+        *,
+        expected_detail: str,
+    ) -> bool:
+        """Release an un-dispatched pre-retirement reservation without touching uncertain launches."""
+        try:
+            existing = self.get(worktree_id, head_session_id, resume_epoch)
+        except ReceiptStoreError:
+            return False
+        if (
+            existing is None
+            or existing.get("state") != "uncertain"
+            or existing.get("detail") != expected_detail
+        ):
+            return False
+        try:
+            self.entry_path(worktree_id, head_session_id, resume_epoch).unlink()
+            return True
+        except OSError:
+            return False
+
+    def mark_detail(
+        self,
+        worktree_id: str,
+        head_session_id: str,
+        resume_epoch: int,
+        *,
+        detail: str,
+    ) -> dict[str, Any]:
+        """Atomically update an existing ``uncertain`` receipt's phase detail."""
+        target = self.entry_path(worktree_id, head_session_id, resume_epoch)
+        entry: dict[str, Any] = {
+            "version": 1,
+            "worktree_id": worktree_id,
+            "head_session_id": head_session_id,
+            "resume_epoch": resume_epoch,
+            "state": "uncertain",
+            "detail": detail,
+            "updated_at": time.time(),
+        }
+        tmp = self._write_temp(entry)
+        try:
+            os.replace(tmp, target)
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise ReceiptStoreError(f"Could not update restore receipt: {exc}") from exc
+        return entry
+
     def mark_restored(
         self,
         worktree_id: str,

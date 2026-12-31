@@ -146,6 +146,18 @@ def cmd_restore_mux(args: argparse.Namespace) -> int:
                 "eligible": False, "ok": False, "restored": False, "dry_run": dry_run,
                 "resume_epoch": epoch, "reason": "lifecycle_fence_timeout",
             }
+        except FileNotFoundError:
+            item = {
+                "contract": restore.CONTRACT, "worktree_id": rec.worktree_id,
+                "eligible": False, "ok": False, "restored": False, "dry_run": dry_run,
+                "resume_epoch": epoch, "reason": "missing_worktree_record",
+            }
+        except (ValueError, OSError) as exc:
+            item = {
+                "contract": restore.CONTRACT, "worktree_id": rec.worktree_id,
+                "eligible": False, "ok": False, "restored": False, "dry_run": dry_run,
+                "resume_epoch": epoch, "reason": f"restore_failed:{exc}",
+            }
         results.append(item)
     benign_skips = frozenset({
         "mux_already_live", "explicitly_stopped_mux", "paused_hold",

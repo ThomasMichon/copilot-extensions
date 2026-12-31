@@ -309,8 +309,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
 
     def _occ(seed_val: object, extra_val: object) -> tuple[dead_pane_recovery.PaneOccupancy, str | None]:
         return dead_pane_recovery.check_embody_occupancy_gate(
-            wt_id, make_new=make_new, anchor_mode=anchor_mode,
-            fresh=bool(getattr(args, "fresh", False)),
+            wt_id, make_new=make_new, anchor_mode=anchor_mode, fresh=bool(getattr(args, "fresh", False)),
             seed=seed_val, acquisition=acquisition, extra=extra_val,
         )
 
@@ -538,7 +537,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             )
         retiring_dead_pane = admitted_occupancy.status == "all-dead"
         if retiring_dead_pane and (refusal_reason := dead_pane_recovery.check_dead_pane_recovery_safety(
-            admitted_record, yaml_path=record_path, resume_target=admitted_resume, occupancy=admitted_occupancy,
+            admitted_record, yaml_path=record_path, resume_target=admitted_resume, occupancy=admitted_occupancy, fast_fenced=dead_pane_present,
         )):
             return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {refusal_reason}", exit_code=3)
         if head_refusal := embody_resume.live_head_refusal(admitted_resume, wt_id):

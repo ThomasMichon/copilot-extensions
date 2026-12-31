@@ -8,7 +8,7 @@ from pathlib import PureWindowsPath
 import re
 from typing import Any
 
-from agent_remote_driver import mux_inventory
+from agent_remote_driver import mux_inventory as mux_inventory
 from agent_remote_driver.mux_observation import (
     _data_dir as _driver_psmux_data_dir,
     _namespace as _driver_psmux_namespace,
@@ -18,13 +18,32 @@ from agent_remote_driver.mux_observation_types import ObservationUnavailable
 from .native_arguments import (
     SETUP_VALUE_OPTIONS,
     VALUE_OPTIONS,
-    bash_command_index,
     powershell_invocation,
 )
 
 _PROMPT_FLAGS = frozenset({"-i", "--interactive", "-p", "--prompt"})
 _CONFLICT_FLAGS = frozenset({"--continue", "--session-id"})
 _RESUME_FLAGS = frozenset({"-r", "--resume"})
+_NON_INTERACTIVE_FLAGS = frozenset({
+    "--acp", "--stdio", "--connect", "--ahp",
+    "--environment-host", "--environment-compute-id",
+    "--help", "-h", "--version", "-v",
+})
+
+
+def _bash_command_index(command: Sequence[str], *, start: int = 0) -> int | None:
+    index = start + 1
+    while index < len(command):
+        arg = command[index]
+        if not arg.startswith("-") or arg == "--":
+            break
+        if arg in {"-o", "-O", "--rcfile", "--init-file"}:
+            index += 2
+            continue
+        if not arg.startswith("--") and "c" in arg[1:]:
+            return index + 1
+        index += 1
+    return None
 
 
 def _extract_setup_sh_args(tokens: Sequence[str]) -> list[str] | None:
@@ -117,7 +136,7 @@ def extract_native_copilot_args(command: Sequence[str]) -> list[str] | None:
     if executable == "copilot":
         return tokens[start + 1:]
     if executable == "bash" and start + 1 < len(tokens):
-        script = bash_command_index(tokens, start=start)
+        script = _bash_command_index(tokens, start=start)
         if script is not None:
             return tokens[script + 2:]
         if PureWindowsPath(tokens[start + 1]).name == "default-setup.sh":
@@ -130,7 +149,7 @@ def check_prepared_native_arguments(
     *,
     expected_head: str,
 ) -> str | None:
-    """Reject startup prompts or conflicting selectors in the actual Copilot arguments."""
+    """Reject startup prompts, non-interactive modes, or conflicting selectors."""
     native_args = extract_native_copilot_args(command)
     if native_args is None:
         return "unverified-native-arguments-during-dead-pane-recovery"
@@ -143,6 +162,8 @@ def check_prepared_native_arguments(
                 return "startup-prompt-disallowed-during-dead-pane-recovery"
             break
         name, sep, value = token.partition("=")
+        if name in _NON_INTERACTIVE_FLAGS:
+            return "non-interactive-mode-disallowed-during-dead-pane-recovery"
         if name in _PROMPT_FLAGS or (
             not token.startswith("--") and len(token) > 2 and token[:2] in {"-i", "-p"}
         ):
@@ -218,3 +239,114 @@ def already_attempted_result(
         "resume_epoch": resume_epoch,
         "reason": "already_attempted",
     }
+
+
+def prepare_restore_under_admission(
+    worktree_id: str,
+    yaml_path: Any,
+    head_id: str,
+    resume_epoch: int,
+    *,
+    store: Any,
+    receipt_error_cls: type[Exception],
+    evaluate: Any,
+    observe_mux: Any,
+    kill_pane: Any,
+    retire_fn: Any,
+    expected_record: Any | None = None,
+    prepared: Any | None = None,
+) -> tuple[Any | None, dict[str, Any], Any | None, dict[str, Any] | None]:
+    """Hold ``launch_admission.guard`` across bounded revalidation, durable receipt reservation, and retirement."""
+    from . import launch_admission, tracking
+
+    try:
+        guard_cm = launch_admission.guard(yaml_path)
+        guard_cm.__enter__()
+    except launch_admission.LaunchAdmissionBusy:
+        return None, {}, None, {
+            "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
+            "ok": False, "restored": False, "dry_run": False,
+            "resume_epoch": resume_epoch, "reason": "launch_admission_busy",
+        }
+    try:
+        try:
+            fresh = tracking.load_record(yaml_path)
+        except FileNotFoundError:
+            return None, {}, None, {
+                "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
+                "ok": False, "restored": False, "dry_run": False,
+                "resume_epoch": resume_epoch, "reason": "missing_worktree_record",
+            }
+        if expected_record is not None and (
+            fresh.worktree_path != expected_record.worktree_path
+            or fresh.head_revision != expected_record.head_revision
+            or fresh.creation_nonce != expected_record.creation_nonce
+        ):
+            return None, {}, None, {
+                "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
+                "ok": False, "restored": False, "dry_run": False,
+                "resume_epoch": resume_epoch, "reason": "record_changed_before_launch",
+            }
+        recheck = evaluate(fresh)
+        if not recheck["eligible"] or recheck.get("head_session_id") != head_id:
+            return None, recheck, None, {
+                **recheck, "ok": False, "restored": False, "dry_run": False,
+                "resume_epoch": resume_epoch,
+            }
+        dead_panes = recheck.get("dead_mux_panes")
+        dead_incarnation = recheck.get("dead_mux_incarnation")
+        needs_retire = bool(isinstance(dead_panes, list) and dead_panes and isinstance(dead_incarnation, str))
+        reserve_detail = "retiring-dead-pane" if needs_retire else "launch-dispatched"
+        try:
+            reserved, receipt_entry = store.reserve_uncertain(
+                worktree_id, head_id, resume_epoch, detail=reserve_detail,
+            )
+        except receipt_error_cls:
+            return None, recheck, None, {
+                **recheck, "ok": False, "restored": False, "dry_run": False,
+                "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
+            }
+        if not reserved:
+            return None, recheck, None, already_attempted_result(
+                recheck, receipt_entry.get("state"), dry_run=False, resume_epoch=resume_epoch,
+            )
+        if needs_retire:
+            assert isinstance(dead_panes, list) and isinstance(dead_incarnation, str)
+            dispatched: list[bool] = []
+
+            def _mark_dispatched() -> None:
+                dispatched.append(True)
+
+            retired, retire_reason = retire_fn(
+                worktree_id,
+                expected_incarnation=dead_incarnation,
+                expected_pane_ids=frozenset(str(p) for p in dead_panes),
+                observe_mux=observe_mux,
+                kill_pane=kill_pane,
+                on_dispatched=_mark_dispatched,
+            )
+            if not retired:
+                if not dispatched:
+                    store.release_if_detail(
+                        worktree_id, head_id, resume_epoch, expected_detail="retiring-dead-pane",
+                    )
+                else:
+                    try:
+                        store.mark_detail(worktree_id, head_id, resume_epoch, detail="retire-uncertain")
+                    except receipt_error_cls:
+                        pass
+                return None, recheck, None, {
+                    **recheck, "ok": False, "restored": False, "dry_run": False,
+                    "resume_epoch": resume_epoch,
+                    "reason": f"dead_pane_retire_failed:{retire_reason}",
+                }
+            try:
+                store.mark_detail(worktree_id, head_id, resume_epoch, detail="launch-dispatched")
+            except receipt_error_cls:
+                return None, recheck, None, {
+                    **recheck, "ok": False, "restored": False, "dry_run": False,
+                    "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
+                }
+        return fresh, recheck, prepared, None
+    finally:
+        guard_cm.__exit__(None, None, None)

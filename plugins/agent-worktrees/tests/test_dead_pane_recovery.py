@@ -338,9 +338,9 @@ def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_
         sent.append((port, command))
         if command.startswith("display-message"):
             return "wt-demo-1234\t$0:100\t3.4.0\n"
-        if "remain-on-exit off" in command:
-            return "ARMED\n"
-        if "respawn-pane" in command:
+        if command.startswith("show-options -p"):
+            return "on\n"
+        if command.startswith("if-shell -t %1 -F"):
             return "RETIRED\n"
         return ""
 
@@ -351,13 +351,15 @@ def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_
             "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
         ) is True
     assert len(sent) == 3
-    assert "if-shell -t %1 -F" in sent[1][1] and "set-option -p -t %1 remain-on-exit off" in sent[1][1]
-    assert "session_attached" in sent[1][1] and "pane_dead" in sent[1][1]
-    assert "if-shell -t %1 -F" in sent[2][1] and 'respawn-pane -t %1 \\"cmd.exe /c exit 0\\"' in sent[2][1]
+    assert sent[1][1] == "show-options -p -t %1 -v remain-on-exit"
+    assert "if-shell -t %1 -F" in sent[2][1]
+    assert "session_attached" in sent[2][1] and "pane_dead" in sent[2][1]
+    assert "set-option -p -t %1 remain-on-exit off" in sent[2][1]
+    assert 'respawn-pane -t %1 \\"cmd.exe /d /c exit 0\\"' in sent[2][1]
     assert all("set-option -w" not in cmd and "set-option remain-on-exit" not in cmd for _p, cmd in sent)
     assert all("kill-session" not in cmd for _p, cmd in sent)
 
-    # Running 3.3.4 server endpoint is rejected BEFORE any option write or respawn!
+    # Running 3.3.4 server endpoint is rejected BEFORE any option query/write or respawn!
     sent_334: list[str] = []
 
     def fake_tcp_334(
@@ -372,37 +374,45 @@ def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_
     ) is False
     assert len(sent_334) == 1 and sent_334[0].startswith("display-message")
 
-    # Server-atomic refusal on Step 1 (attached client or live pane) aborts BEFORE respawn!
+    # Single-guard REFUSED (late client attach or live pane) leaves pane options completely untouched!
     sent_refused: list[str] = []
 
-    def fake_tcp_refused_arm(
+    def fake_tcp_refused(
         port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None,
     ) -> str | None:
         sent_refused.append(command)
         if command.startswith("display-message"):
             return "wt-demo-1234\t$0:100\t3.4.0\n"
+        if command.startswith("show-options -p"):
+            return "on\n"
         return "REFUSED\n"
 
-    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_refused_arm)
+    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_refused)
     assert dpr._default_kill_pane(
         "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
     ) is False
-    assert len(sent_refused) == 2 and all("respawn-pane" not in c for c in sent_refused)
+    assert len(sent_refused) == 3  # no rollback needed because REFUSED never ran set-option
 
-    # Server-atomic refusal on Step 2 (late attach or live pane) returns False cleanly.
-    def fake_tcp_refused_respawn(
+    # Unexpected ERROR from respawn inside if-shell restores the pane's original remain-on-exit!
+    sent_err: list[str] = []
+
+    def fake_tcp_err(
         port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None,
     ) -> str | None:
+        sent_err.append(command)
         if command.startswith("display-message"):
             return "wt-demo-1234\t$0:100\t3.4.0\n"
-        if "remain-on-exit off" in command:
-            return "ARMED\n"
-        return "REFUSED\n"
+        if command.startswith("show-options -p"):
+            return "failed\n"
+        if command.startswith("if-shell"):
+            return "ERROR: respawn failed\n"
+        return ""
 
-    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_refused_respawn)
+    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_err)
     assert dpr._default_kill_pane(
         "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
     ) is False
+    assert sent_err[-1] == "set-option -p -t %1 remain-on-exit failed"
 
     # Refuses when COPILOT_DRIVER_PSMUX_NAMESPACE is set without explicit namespace scope.
     monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp)
@@ -534,6 +544,7 @@ def _setup_embody_fixture(
     monkeypatch.setattr(dpr, "verify_mux_incarnation_provenance", lambda _r, _o: None)
     monkeypatch.setattr(dpr, "_default_creation_binary_check", lambda: None)
     monkeypatch.setattr(dpr, "check_other_namespace_conflict", lambda _s, **_k: None)
+    monkeypatch.setattr(dpr, "verify_running_server_version", lambda _s, **_k: None)
     return rec, yaml_path
 
 
@@ -974,11 +985,11 @@ def test_restore_mux_validates_replayed_profile_args_in_dry_run_and_live_outside
 def test_other_namespace_conflict_blocks_before_retiring_default_namespace_pane(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_worktrees import dead_pane_args
+    from agent_remote_driver import mux_inventory
 
     monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
     monkeypatch.setattr(
-        dead_pane_args.mux_inventory, "observe_registrations",
+        mux_inventory, "observe_registrations",
         lambda **_k: {"wt-demo-dead-1234": ("wt-demo-dead-1234", 0), "alt__wt-demo-dead-1234": ("wt-demo-dead-1234", 0)},
     )
     assert dpr.check_other_namespace_conflict("wt-demo-dead-1234") == "other-namespace"
@@ -1108,4 +1119,143 @@ def test_restore_mux_all_continues_batch_after_lifecycle_fence_timeout(
     by_id = {item["worktree_id"]: item for item in payload["results"]}
     assert by_id[rec1.worktree_id]["ok"] is False and by_id[rec1.worktree_id]["reason"] == "lifecycle_fence_timeout"
     assert by_id[rec2.worktree_id]["ok"] is True
+
+
+def test_non_interactive_modes_ssh_route_and_334_server_are_refused_before_retirement(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 1. Non-interactive modes (--help, -h, --version, -v, --acp, --stdio) are rejected.
+    for flag in ("--help", "-h", "--version", "-v", "--acp", "--stdio"):
+        assert (
+            dpr.check_prepared_native_arguments(["copilot", f"--resume={HEAD_UUID}", flag], expected_head=HEAD_UUID)
+            == "non-interactive-mode-disallowed-during-dead-pane-recovery"
+        )
+    # 2. Windows SSH caller refuses dead-pane creation route before retirement.
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr("agent_worktrees.windows_worktree_mux.ssh_caller", lambda: True)
+    assert dpr._default_creation_binary_check() == "mux-creation-ssh-route-unverified"
+
+    # 3. Running 3.3.4 server fails read-only eligibility BEFORE retirement even if 3.4+ is on PATH!
+    (tmp_path / "wt-demo-dead-1234.port").write_text("45123\n", encoding="utf-8")
+    (tmp_path / "wt-demo-dead-1234.key").write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+    monkeypatch.setenv("PSMUX_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+    monkeypatch.setattr(dpr, "_tcp_exchange", lambda *_a, **_k: "wt-demo-dead-1234\t$1:100\t3.3.4\n")
+    assert dpr.verify_running_server_version("wt-demo-dead-1234", expected_incarnation="$1:100") == "mux-server-version-unsupported"
+
+
+def test_restore_mux_dry_run_writes_no_shell_files_reserves_receipt_before_retire_and_registry_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import managed_mux_registry, psmux_restore_store
+
+    rec, yaml_path = _make_record(tmp_path)
+    repo = SimpleNamespace(worktree_root=str(tmp_path / "worktrees"), anchor=str(tmp_path / "anchor"), name="demo")
+    fake_cfg = SimpleNamespace(repos={"demo": repo}, default_repo=repo, copilot_profiles=[], profile_assignment=None)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: yaml_path.parent)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: fake_cfg)
+    monkeypatch.setattr(tracking, "_repo_for_record", lambda *_a, **_k: repo)
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: False)
+    monkeypatch.setattr(dpr, "_default_creation_binary_check", lambda: None)
+    monkeypatch.setattr(handoff_cli, "_preflight_launch", lambda *_a, **_k: LaunchPreflight())
+    monkeypatch.setattr(handoff_cli, "_build_launch_cmd", lambda *_a, **_k: ["copilot"])
+    monkeypatch.setattr(
+        launch_seed_exec, "deferred_command",
+        lambda *_a, **_k: pytest.fail("dry-run must not materialize deferred launch scripts"),
+    )
+    # Scoped Worktree Manager mapping fallback works when no last-live snapshot exists!
+    monkeypatch.setattr(
+        managed_mux_registry, "live_mapping_for_session",
+        lambda sess: {"worktree_id": rec.worktree_id, "project": "demo", "session_incarnation": "$1:100"} if sess == f"wt-{rec.worktree_id}" else None,
+    )
+    monkeypatch.setattr(psmux_restore_store, "load_last_live", lambda *_a, **_k: None)
+
+    receipt_store = restore.RestoreReceiptStore(tmp_path / "receipts")
+    common: dict[str, Any] = dict(
+        observe_with_pid=lambda _s: _dead_pid_obs(),
+        check_liveness=lambda _sid: "dead",
+        has_conversation=lambda _sid: True,
+        find_bound_copilots=lambda _w, _p: [],
+        find_bridge_worktrees=lambda: set(),
+        checkout_blocker=lambda _p: None,
+    )
+    dry = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=95,
+        dry_run=True,
+        snapshot=None,
+        receipts=receipt_store,
+        observe_mux=lambda _s: _dead_obs(),
+        allow_dead_pane_recovery=True,
+        **common,
+    )
+    assert dry["ok"] is True and dry["dry_run"] is True and dry["dead_mux_incarnation"] == "$1:100"
+
+    # Unwritable receipt store MUST fail BEFORE retiring the dead pane!
+    class _ReadOnlyStore(restore.RestoreReceiptStore):
+        def reserve_uncertain(self, *args: Any, **kwargs: Any) -> tuple[bool, dict[str, Any]]:
+            raise restore.ReceiptStoreError("disk full")
+
+    ro_store = _ReadOnlyStore(tmp_path / "receipts-ro")
+    res_ro = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=96,
+        dry_run=False,
+        snapshot=None,
+        receipts=ro_store,
+        observe_mux=lambda _s: _dead_obs(),
+        kill_dead_pane=lambda *_a: pytest.fail("must not retire pane when receipt reservation fails"),
+        launcher=lambda *_a: pytest.fail("must not launch"),
+        allow_dead_pane_recovery=True,
+        **common,
+    )
+    assert res_ro["ok"] is False and res_ro["reason"] == "receipt_store_unavailable"
+
+
+def test_retire_passes_remaining_budget_to_observer_and_restore_all_handles_missing_and_value_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import reclaim_cli
+
+    seen_timeouts: list[float] = []
+
+    def _timed_obs(_s: str, *, timeout: float = 9.9) -> Observation:
+        seen_timeouts.append(timeout)
+        return Observation("absent")
+
+    ok, reason = dpr.retire_dead_psmux_session(
+        "demo-dead-1234",
+        expected_incarnation="$1:100",
+        expected_pane_ids=frozenset({"%0"}),
+        observe_mux=_timed_obs,
+        confirm_timeout_s=0.12,
+    )
+    assert ok is True and reason == "already-absent"
+    assert seen_timeouts and all(0 < t <= 0.12 for t in seen_timeouts)
+
+    # restore-mux --all continues after FileNotFoundError and ValueError!
+    r1, y1 = _make_record(tmp_path, wt_id="wt-gone-1")
+    r2, _y2 = _make_record(tmp_path, wt_id="wt-refused-2")
+    r3, _y3 = _make_record(tmp_path, wt_id="wt-still-runs-3")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: y1.parent)
+
+    def _fake_restore_batch(wt_id: str, **_k: Any) -> dict[str, Any]:
+        if wt_id == r1.worktree_id:
+            raise FileNotFoundError("vanished")
+        if wt_id == r2.worktree_id:
+            raise ValueError("hosting refused")
+        return {"contract": restore.CONTRACT, "worktree_id": wt_id, "eligible": False, "ok": True, "restored": False, "reason": "mux_already_live"}
+
+    monkeypatch.setattr(restore, "restore_worktree_mux", _fake_restore_batch)
+    rc = reclaim_cli.cmd_restore_mux(argparse.Namespace(worktree_id=None, all=True, dry_run=False, resume_epoch=13, json=True))
+    assert rc == 1
+    by_id = {item["worktree_id"]: item for item in json.loads(capfd.readouterr().out)["results"]}
+    assert by_id[r1.worktree_id]["reason"] == "missing_worktree_record"
+    assert "hosting refused" in by_id[r2.worktree_id]["reason"]
+    assert by_id[r3.worktree_id]["ok"] is True
+
 
