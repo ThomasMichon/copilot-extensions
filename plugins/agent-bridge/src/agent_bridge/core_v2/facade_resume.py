@@ -625,6 +625,7 @@ class _FacadeResumeMixin:
             await actor._retry_owned_unsent_preparation(
                 receipt, launch_id, verify_binding, lambda revision: self._withdraw_end_assignment(sid, revision),
             )
+            return actor.snapshot()
         return await actor._stop_for_end(
             dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
             absence_only=absence_only or (check_idle is not None and actor.driver is None),

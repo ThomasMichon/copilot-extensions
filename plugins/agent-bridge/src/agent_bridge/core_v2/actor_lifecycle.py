@@ -7,7 +7,7 @@ import contextlib
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from .actor_types import (
     SessionSnapshot,
@@ -39,6 +39,7 @@ class _UnsentPreparation:
     revision: int
     forward_started: bool
     forward_scope: dict[str, object] | None
+    local_marker: dict[str, Any] | None = None
 
 
 class _SessionActorLifecycleMixin:
@@ -188,7 +189,7 @@ class _SessionActorLifecycleMixin:
             actor._stop_settled_event.clear()
             dispatched = False
             wire_attempted = False
-            marking_local_teardown = False
+            local_marker: dict[str, Any] | None = None
             try:
                 async with actor._stop_lock:
                     attempted: HostRegistration | None = None
@@ -214,10 +215,11 @@ class _SessionActorLifecycleMixin:
                                 )
                                 if interrupted:
                                     raise asyncio.CancelledError
-                                raise _EndStopUnconfirmed(
-                                    "session-end-unsent-cleanup-complete; retry the same end"
-                                    if settled == "settled" else settled or "session-end-preparation-custody-pending"
-                                )
+                                if settled != "teardown-recorded":
+                                    raise _EndStopUnconfirmed(
+                                        "session-end-unsent-cleanup-complete; retry the same end"
+                                        if settled == "settled" else settled or "session-end-preparation-custody-pending"
+                                    )
                             local_teardown = "local_teardown" in fresh.result
                             if "preparing" in fresh.result and "attempted" not in fresh.result and not local_teardown:
                                 raise _EndStopUnconfirmed("session-end-preparation-custody-pending")
@@ -364,12 +366,12 @@ class _SessionActorLifecycleMixin:
 
                     try:
                         async def finish_local_teardown() -> None:
-                            nonlocal expected_terminal, marking_local_teardown
+                            nonlocal expected_terminal, local_marker
                             if not dispatched:
                                 check_target(sends_stop=False)
                                 if on_stop is not None and dedup_key is not None and expected_terminal is None:
                                     marker = {"local_teardown": asdict(reg) if reg is not None else None}
-                                    marking_local_teardown = True
+                                    local_marker = marker
                                     marked, interrupted = await run_held(
                                         lambda: coordinator._run_store(
                                             coordinator._store.mark_end_local_teardown, scope=scope, alternate=alternate,
@@ -438,11 +440,11 @@ class _SessionActorLifecycleMixin:
                             before_local_teardown=finish_local_teardown,
                         )
                     except BaseException as exc:
-                        if not wire_attempted and not marking_local_teardown:
+                        if not wire_attempted:
                             if reserved:
                                 assert dedup_key is not None and owner is not None
                                 debt = _UnsentPreparation(
-                                    owner, new_hold if not dispatched else 0, forward_started, forward_scope,
+                                    owner, new_hold if not dispatched else 0, forward_started, forward_scope, local_marker,
                                 )
                                 actor._unsent_preparations[(scope, dedup_key)] = debt
                                 outcome, interrupted = await run_held(
@@ -452,9 +454,12 @@ class _SessionActorLifecycleMixin:
                                 )
                                 if interrupted:
                                     raise asyncio.CancelledError
-                                if outcome != "settled":
+                                if outcome not in ("settled", "teardown-recorded"):
                                     raise _EndStopUnconfirmed(outcome or "session-end-preparation-unconfirmed") from exc
-                            elif new_hold and not dispatched and attempted is None and withdraw_assignment is not None:
+                            elif (
+                                local_marker is None and new_hold and not dispatched
+                                and attempted is None and withdraw_assignment is not None
+                            ):
                                 _, interrupted = await run_held(
                                     lambda: withdraw_assignment(new_hold), "exact-end-assignment-withdrawal",
                                 )
@@ -513,9 +518,16 @@ class _SessionActorLifecycleMixin:
         store = coordinator._store
         fresh = await coordinator._run_store(store.get, scope=scope, dedup_key=key)
         if (
-            fresh is None or fresh.status is not OperationStatus.PENDING
+            fresh is None or fresh.kind != "end-stop" or fresh.status is not OperationStatus.PENDING
             or fresh.result is None or fresh.result.get("preparing") != debt.owner
         ):
+            return "session-end-preparation-custody-pending"
+        if "local_teardown" in fresh.result:
+            if debt.local_marker != {"local_teardown": fresh.result["local_teardown"]} or "attempted" in fresh.result:
+                return "session-end-preparation-custody-pending"
+            actor._unsent_preparations.pop((scope, key), None)
+            return "teardown-recorded"
+        if debt.local_marker is not None and "attempted" in fresh.result:
             return "session-end-preparation-custody-pending"
         if debt.forward_started:
             settle = getattr(actor._transport, "settle_unsent_exact_stop", None)
@@ -548,7 +560,7 @@ class _SessionActorLifecycleMixin:
         self, receipt: tuple[str, str], launch_id: str | None,
         verify_binding: Callable[[], None],
         withdraw_assignment: Callable[[int], Awaitable[bool | None]],
-    ) -> NoReturn:
+    ) -> None:
         from agent_bridge.committed_cleanup import run_held
 
         actor = cast("SessionActor", self)
@@ -565,6 +577,8 @@ class _SessionActorLifecycleMixin:
             )
             if interrupted:
                 raise asyncio.CancelledError
+            if settled == "teardown-recorded":
+                return
             raise _EndStopUnconfirmed(
                 "session-end-unsent-cleanup-complete; retry the same end"
                 if settled == "settled" else settled or "session-end-preparation-custody-pending"

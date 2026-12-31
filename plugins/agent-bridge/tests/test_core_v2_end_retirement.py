@@ -1149,6 +1149,71 @@ async def test_reattach_cannot_attach_when_preparation_wins_after_census(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("first_read_unavailable", [False, True])
+async def test_uncertain_local_teardown_write_reconciles_only_its_exact_owned_receipt(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool, first_read_unavailable: bool,
+) -> None:
+    class AbsentHost(_FakeTransport):
+        async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Any) -> bool:
+            self.registrations.pop(reg.session_id, None)
+            return True
+
+        async def confirm_end_absence(self, sid: str, original: HostRegistration) -> bool:
+            return original.session_id == sid and sid not in self.registrations
+
+    transport = AbsentHost()
+    facade, db = reopen_facade(transport)
+    sid, key = "uncertain-local-witness", "end-key"
+    scope = f"session:{sid}"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained-witness", sid, now=time.time())
+        facade._registry.enqueue_pending_prompt(sid, "do not consume without a witness", caller_id=None)
+        store = facade.engine._store
+        write, read = store.mark_end_local_teardown, store.get
+        fail_write, fail_read = True, False
+
+        def uncertain_write(**kwargs: Any) -> bool:
+            nonlocal fail_write, fail_read
+            if not fail_write:
+                return write(**kwargs)
+            fail_write = False
+            if committed:
+                assert write(**kwargs)
+            fail_read = first_read_unavailable
+            raise OSError("fixture: write acknowledgement unavailable")
+
+        def uncertain_read(**kwargs: Any) -> Any:
+            nonlocal fail_read
+            if fail_read and (kwargs["scope"], kwargs["dedup_key"]) == (scope, key):
+                fail_read = False
+                raise OSError("fixture: original receipt temporarily unreadable")
+            return read(**kwargs)
+
+        monkeypatch.setattr(store, "mark_end_local_teardown", uncertain_write)
+        monkeypatch.setattr(store, "get", uncertain_read)
+        with pytest.raises(TransportUnavailableError, match=r"(teardown|preparation)-unconfirmed"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        assert facade._registry.count_pending_prompts(sid) == 1
+        observed = read(scope=scope, dedup_key=key)
+        assert observed is not None
+        assert ("local_teardown" in (observed.result or {})) is committed
+        assert db.exact_end_worktree_held(sid) is (committed or first_read_unavailable)
+        if first_read_unavailable and not committed:
+            with pytest.raises(TransportUnavailableError, match="unsent-cleanup-complete"):
+                await facade.end_session(sid, force=True, dedup_key=key)
+            assert facade._registry.count_pending_prompts(sid) == 1
+        ended = await facade.end_session(sid, force=True, dedup_key=key)
+        assert ended.status.value == "ended" and transport.stop_calls == 0
+        assert db.get_worktree_ownership("retained-witness") is None
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cached_registration", [False, True])
 async def test_local_teardown_crash_retains_custody_and_retries_without_a_stop(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
