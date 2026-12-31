@@ -1555,7 +1555,7 @@ def fingerprint_source(
     """Fingerprint complete source inputs through the shipped stdlib component."""
     return cast(str, _runtime_component("versioned_runtime_source").fingerprint_source(
         paths, _normalize_windows_extended_path=_normalize_windows_extended_path, on_file=on_file,
-        on_progress=on_progress, file_hashes=file_hashes, _native_path=_leases._native_path, **({"parallel_reads": True} if parallel_reads else {}),
+        on_progress=on_progress, file_hashes=file_hashes, _native_path=_leases._native_path, parallel_reads=parallel_reads,
     ))
 
 

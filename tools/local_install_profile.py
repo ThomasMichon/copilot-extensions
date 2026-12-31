@@ -719,8 +719,10 @@ def prepare_applications(
         preparation._remaining(deadline)
         print(f"[prepare] ({index}/{len(components)}) {component}", file=sys.stderr, flush=True)
         profile_output = output / component
-        extra_kw = {"move_closed_source": True} if move_closed_source and len(components) == 1 and prepare_registry_lock is _DEFAULT_PREPARE_REGISTRY_LOCK else {}
-        prepared = prepare_registry_lock(snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True, component=component, extras=tuple(extras.get(component, ())), **extra_kw)
+        if move_closed_source and len(components) == 1 and prepare_registry_lock is _DEFAULT_PREPARE_REGISTRY_LOCK:
+            prepared = prepare_registry_lock(snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True, component=component, extras=tuple(extras.get(component, ())), move_closed_source=True)
+        else:
+            prepared = prepare_registry_lock(snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True, component=component, extras=tuple(extras.get(component, ())))
         path = profile_output / "snapshot"
         if prepared.get("phase") != "profile-prepared" or prepared.get("install_ready") is not True or prepared.get("snapshot") != str(path):
             raise ProfileError("application profile did not complete its selected snapshot")
