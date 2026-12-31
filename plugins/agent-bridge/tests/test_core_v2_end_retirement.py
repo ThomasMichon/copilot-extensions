@@ -1099,16 +1099,17 @@ async def test_retirement_hold_does_not_consume_either_queued_input(
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_cannot_attach_when_preparation_wins_after_census(
+@pytest.mark.parametrize("entry", ["heartbeat", "startup", "passive-startup"])
+async def test_reattach_cannot_attach_when_preparation_wins_after_census(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str,
 ) -> None:
     from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
     from agent_bridge.core_v2.stop_forward_custody import capture_stop_preparer
 
     transport = _FakeTransport("ssh:fixture")
     before, db = reopen_facade(transport)
-    sid, key = "racing-heartbeat-preparation", "key"
+    sid, key = "racing-reattach-preparation", "key"
     scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
     try:
         await before.start_session(session_id=sid, cwd=str(tmp_path))
@@ -1133,10 +1134,135 @@ async def test_heartbeat_cannot_attach_when_preparation_wins_after_census(
             return reserve(**kwargs)
 
         monkeypatch.setattr(store, "reserve_reattach_admission", reserve_after_other_writer)
-        assert await inspect_adopted_hosts_due(after, budget_seconds=1) == []
+        if entry == "heartbeat":
+            assert await inspect_adopted_hosts_due(after, budget_seconds=1) == []
+        else:
+            assert await after.reattach_session_hosts(claim_hosts=entry == "startup") == 0
+        winner = store.get(scope=scope, dedup_key=key)
+        assert winner is not None and winner.result is not None and winner.result["preparing"] == "competing"
         assert after._require_record(sid).exact_end_phase is None
         assert after.engine.get_actor(sid) is None and transport.stop_calls == 0
         opened.assert_not_awaited()
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("platform", "venue", "custody"), [
+    ("win32", "ssh:fixture", None),
+    ("darwin", "container:fixture", None),
+    ("win32", "ssh:fixture", "hold"),
+    ("darwin", "ssh:fixture", "preparation"),
+])
+async def test_retained_remote_heartbeat_without_linux_stop_preparer(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, venue: str, custody: str | None,
+) -> None:
+    from agent_bridge import adopted_turn
+    from agent_bridge.core_v2 import stop_forward_custody
+    from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
+
+    transport = _FakeTransport(venue)
+    before, db = reopen_facade(transport)
+    sid = "retained-remote"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        launch = before._require_record(sid).launch_id
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        monkeypatch.setattr(stop_forward_custody, "sys", SimpleNamespace(platform=platform))
+        monkeypatch.setattr(stop_forward_custody, "capture_stop_preparer", lambda: None)
+        monkeypatch.setattr(adopted_turn, "backed_off", lambda _: False)
+        opened = AsyncMock(side_effect=OSError("temporarily offline"), wraps=transport.open_tunnel)
+        monkeypatch.setattr(transport, "open_tunnel", opened)
+        assert await after.reattach_session_hosts() == 0
+        opened.assert_awaited_once()
+        assert sid in after._reattach_pending
+        opened.reset_mock(side_effect=True)
+        store = after.engine._store
+        if custody == "hold":
+            assert persist_fence(after._registry, sid, "stopping") > 0
+        if custody == "preparation":
+            scope = f"session:{sid}"
+            store.acquire(scope=scope, dedup_key="key", kind="end-stop", payload={"launch_id": launch})
+            assert store.reserve_end_preparation(
+                scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key="key", owner="unknown",
+            )
+        await inspect_adopted_hosts_due(after, budget_seconds=1)
+        if custody is None:
+            opened.assert_awaited_once()
+            actor = after.engine.get_actor(sid)
+            assert actor is not None and actor.driver is not None
+        else:
+            opened.assert_not_awaited()
+            assert sid in after._reattach_pending
+        assert store.read_reattach_admission(f"session:{sid}") is None
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+def test_linux_preparer_can_prove_custody_as_container_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody as custody
+    from agent_bridge.core_v2.local_driver_transport import _ProcTicksState
+
+    monkeypatch.setattr(custody, "os", SimpleNamespace(getpid=lambda: 1))
+    monkeypatch.setattr(custody, "_namespace", lambda: "pid:[40]")
+    monkeypatch.setattr(custody, "_read_local_boot_id", lambda: "d195ad32-5bcf-4999-97f9-3d3f0b970812")
+    probe = Mock(return_value=(_ProcTicksState.PRESENT, 50))
+    monkeypatch.setattr(custody, "_probe_proc_start_ticks", probe)
+    birth = custody.capture_stop_preparer()
+    assert birth is not None and birth["pid"] == 1
+    assert not custody.stop_preparer_absent(birth)
+    probe.return_value = (_ProcTicksState.PRESENT, 51)
+    assert custody.stop_preparer_absent(birth)
+    monkeypatch.setattr(custody, "_namespace", lambda: "pid:[41]")
+    assert not custody.stop_preparer_absent(birth)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_batches_retirement_lookup_without_withholding_unrelated_attach(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
+
+    transport = _FakeTransport("ssh:fixture")
+    held, healthy = "held-heartbeat", "healthy-heartbeat"
+    before, db = reopen_facade(transport)
+    try:
+        for sid in (held, healthy):
+            workspace = tmp_path / sid
+            workspace.mkdir()
+            await before.start_session(session_id=sid, cwd=str(workspace))
+        store = before.engine._store
+        store.acquire(scope=f"session:{held}", dedup_key="key", kind="end-stop", payload={})
+        assert store.reserve_end_preparation(
+            scope=f"session:{held}", alternate=f"unkeyed-end:{held}", dedup_key="key", owner="unknown",
+        )
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        after.mark_startup_reattach_pending()
+        store = after.engine._store
+        census = Mock(wraps=store.pending_end_preparation_scopes)
+        monkeypatch.setattr(store, "pending_end_preparation_scopes", census)
+        opened = AsyncMock(wraps=transport.open_tunnel)
+        monkeypatch.setattr(transport, "open_tunnel", opened)
+        await inspect_adopted_hosts_due(after, budget_seconds=1)
+        census.assert_called_once()
+        assert set(census.call_args.args[0]) == {
+            f"{scope}:{sid}" for sid in (held, healthy) for scope in ("session", "unkeyed-end")
+        }
+        opened.assert_awaited_once_with(transport.registrations[healthy])
+        assert after.engine.get_actor(held) is None and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
         db.close()
@@ -1508,10 +1634,13 @@ async def test_unqualified_fence_keeps_custody_without_blocking_healthy_startup(
 
 
 @pytest.mark.asyncio
-async def test_startup_does_not_begin_a_reattach_after_its_hold_lookup_exhausts_budget(
+@pytest.mark.parametrize("stage", ["hold", "reserve"])
+async def test_startup_releases_late_reattach_admission_without_attaching(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
 ) -> None:
+    from agent_bridge.core_v2.end_startup import drain_startup_end_workers
+
     transport = _FakeTransport()
     before, db = reopen_facade(transport)
     try:
@@ -1522,19 +1651,32 @@ async def test_startup_does_not_begin_a_reattach_after_its_hold_lookup_exhausts_
         db.close()
 
     after, db = reopen_facade(transport)
-    looked_up = threading.Event()
+    entered, release = threading.Event(), threading.Event()
     try:
-        def slow_lookup(_sid: str) -> bool:
-            looked_up.wait(.2)
-            return False
+        store = after.engine._store
 
-        monkeypatch.setattr(after, "_end_assignment_held", slow_lookup)
+        def delayed(fn: Callable[..., bool]) -> Callable[..., bool]:
+            def wait(*args: Any, **kwargs: Any) -> bool:
+                entered.set()
+                assert release.wait(3), "late admission was never released"
+                return fn(*args, **kwargs)
+
+            return wait
+
+        if stage == "hold":
+            monkeypatch.setattr(after, "_end_assignment_held", delayed(after._end_assignment_held))
+        else:
+            monkeypatch.setattr(store, "reserve_reattach_admission", delayed(store.reserve_reattach_admission))
         monkeypatch.setattr(transport, "open_tunnel", AsyncMock(side_effect=AssertionError("too late")))
-        assert await after.reattach_session_hosts(remote_recovery_timeout=.04) == 0
+        assert await asyncio.wait_for(after.reattach_session_hosts(remote_recovery_timeout=.15), 1) == 0
+        assert entered.is_set() and not release.is_set()
+        release.set()
+        await asyncio.wait_for(drain_startup_end_workers(after), 1)
+        assert store.read_reattach_admission(f"session:{sid}") is None
         assert after.engine.get_actor(sid) is None
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
-        looked_up.set()
+        release.set()
         await after.shutdown_core_v2()
         db.close()
 

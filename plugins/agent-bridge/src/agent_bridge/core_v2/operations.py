@@ -388,11 +388,14 @@ class OperationStore:
 
     def finish_reattach_admission(self, *, scope: str, owner: str) -> bool:
         with self._lock:
+            previous = self.read_reattach_admission(scope)
+            if previous is None or previous[0] != owner:
+                return False
             self._finished_reattach[scope] = owner
             return self._clear_reattach_admission(scope=scope, owner=owner)
 
     def _settle_old_reattach(self, scope: str) -> bool:
-        from .stop_forward_custody import stop_preparer_absent
+        from .stop_forward_custody import reattach_owner_absent
 
         with self._lock:
             previous = self.read_reattach_admission(scope)
@@ -400,7 +403,7 @@ class OperationStore:
                 self._finished_reattach.pop(scope, None)
                 return True
             owner, birth = previous
-            if self._finished_reattach.get(scope) != owner and not stop_preparer_absent(birth):
+            if self._finished_reattach.get(scope) != owner and not reattach_owner_absent(birth):
                 return False
             return self._clear_reattach_admission(scope=scope, owner=owner)
 

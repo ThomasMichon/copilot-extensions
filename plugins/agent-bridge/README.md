@@ -763,6 +763,10 @@ before executing SSH. An unsent receipt does not release placement while the
 forward may still exist.
 Startup clears abandoned preparation only after proving the preparer process
 is gone and any recorded forward scope has settled; recovery sends no stop.
+Startup and heartbeat passive attachment take the same per-session admission
+lease against stop preparation. Heartbeat checks due sessions in one batch;
+each attach still requires a current, unheld launch. Retained SSH and
+SSH-backed container rows can use this read path without Linux stop authority.
 Final retirement joins outstanding mesh commands before deletion, and a
 failed deletion leaves the original proof path available to a retry.
 While retirement is unresolved, the current writer refuses cutover, and a

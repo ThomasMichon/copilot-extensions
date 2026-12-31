@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import types
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -94,6 +94,16 @@ class _Transport:
     async def stop_host(self, reg: HostRegistration) -> bool:
         self.live_regs = [r for r in self.live_regs if r.session_id != reg.session_id]
         return True
+
+
+@dataclass
+class _ExactTransport(_Transport):
+    exact_stops: int = 0
+
+    async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
+        await before_dispatch()
+        self.exact_stops += 1
+        return await super().stop_host(reg)
 
 
 class _FakeDriver:
@@ -867,8 +877,10 @@ async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_his
         c_exact, tool_call_id="ex-1", title="bash", raw_input={"mode": "async"},
         output_text="Command started in background with shellId: sh-exact",
     )
-    with pytest.raises(SessionBusyError):
+    with pytest.raises(ValueError, match="native_end_not_idle") as refusal:
         await f_exact.end_session_exact_v2(sid_exact, f"acp-{sid_exact}", if_idle=True)
+    assert isinstance(refusal.value.__cause__, SessionBusyError)
+    assert len(t_exact.live_regs) == 1
 
     # 3. Incomplete ACP driver connect keeps sid in _reattach_pending until connect succeeds.
     sid_conn = "v2-conn-fail"
@@ -1556,7 +1568,7 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     reg_13 = SessionRegistryStore(r13_dir / "reg.db")
     sid_nt = "v2-native-turn-restart"
     _seed_record(reg_13, r13_dir, sid_nt, state=SessionState.IDLE, bg_recovery=True)
-    t_nt = _Transport(live_regs=[HostRegistration(sid_nt, _LAUNCH_A, 52050, 4280, 10, _BOOT_ID)])
+    t_nt = _ExactTransport(live_regs=[HostRegistration(sid_nt, _LAUNCH_A, 52050, 4280, 10, _BOOT_ID)])
     f_nt1 = _make_facade(r13_dir, reg_13, host, t_nt, db=db_13)
     f_nt1._event_log_for(sid_nt).append("native_turn_started", {})
     db_13.flush()
@@ -1579,7 +1591,7 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     c_nt2._prompt_in_flight = True
     c_nt2._activity.pending_tool_starts["fg-tc"] = ("bash", {"command": "sleep 5"})
     await f_nt2.end_session_exact_v2(sid_nt, f"acp-{sid_nt}", if_idle=False)
-    assert t_nt.live_regs == []
+    assert t_nt.live_regs == [] and t_nt.exact_stops == 1
 
     # 14. Stalled authoritative discovery obeys the native exact-end deadline.
     from agent_bridge import managed_exact_end

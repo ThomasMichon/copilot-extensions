@@ -15,6 +15,7 @@ from .session_view import deserialize_spawn_target
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
+    from .session_view import CoreV2SessionRecord
 
 log = logging.getLogger("agent-bridge.core-v2.facade")
 _monotonic = time.monotonic
@@ -553,11 +554,60 @@ class _FacadeOpsMixin:
         budget = max(0.0, float(remote_recovery_timeout))
         deadline = _monotonic() + budget
         records = facade._registry.list_all()
-        from .end_startup import startup_end_candidates, wait_startup_end_record
+        from .end_startup import reattach_admission, startup_end_candidates, wait_startup_end_record
         preparations = await startup_end_candidates(facade, records, timeout=deadline - _monotonic())
         eligible_states: dict[str, SessionState] = {}
 
-        async def _reattach_one(record: Any) -> bool:
+        async def _reattach_admitted(record: CoreV2SessionRecord) -> bool:
+            from agent_bridge.placement_resume import v2_resume_placement_guard
+
+            sid = record.session_id
+            facade._restore_progress_from_events(sid)
+            for turn in facade._registry.list_turns_by_status(sid, "dispatched"):
+                facade._registry.update_turn_status(sid, int(turn["turn_index"]), "unknown_interrupted")
+                facade._event_log_for(sid).append("turn_recovery_unknown", {
+                    "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
+                })
+            if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
+                return False
+            actor = await asyncio.wait_for(
+                facade._ensure_actor_for_record(record), max(0.0, deadline - _monotonic()),
+            )
+            stop_seq = facade._stop_seqs().get(sid, 0)
+            guard = v2_resume_placement_guard(facade, record, actor=actor) if claim_hosts else contextlib.nullcontext()
+            with guard:
+                snap = await asyncio.wait_for(actor.try_reattach(passive=True), max(0.0, deadline - _monotonic()))
+                if snap is None:
+                    if (
+                        actor.last_reattach_absent
+                        and actor.snapshot().state is SessionState.STOPPED
+                        and facade._engine.get_actor(sid) is actor
+                        and facade._stop_seqs().get(sid, 0) == stop_seq
+                        and not facade._is_stopping(sid, actor=actor)
+                    ):
+                        facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
+                        facade._reattach_pending.discard(sid)
+                        facade._adopted_hosts.discard(sid)
+                    return False
+                from .adopted_reconcile import complete_reattached_host_adoption
+
+                reattached_driver = actor.driver
+                acp_sid, _adopted_ok = await complete_reattached_host_adoption(
+                    facade, sid, actor, record.acp_session_id,
+                    timeout=deadline - _monotonic(),
+                    expected_stop_seq=stop_seq,
+                )
+                if (
+                    facade._engine.get_actor(sid) is not actor
+                    or actor.driver is not reattached_driver
+                    or facade._stop_seqs().get(sid, 0) != stop_seq
+                    or facade._is_stopping(sid, actor=actor)
+                ):
+                    return False
+                facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
+            return True
+
+        async def _reattach_one(record: CoreV2SessionRecord) -> bool:
             sid = record.session_id
             try:
                 if preparations is None:
@@ -565,69 +615,18 @@ class _FacadeOpsMixin:
                 if record.exact_end_phase is not None or sid in preparations:
                     if not claim_hosts or not (recover_cold or recover_exact_ends):
                         return False
-                    record = await wait_startup_end_record(
+                    recovered = await wait_startup_end_record(
                         facade, record, timeout=min(1.0, deadline - _monotonic()),
                     )
-                    if record is None:
+                    if recovered is None:
                         return False
-                facade._restore_progress_from_events(sid)
-                for turn in facade._registry.list_turns_by_status(sid, "dispatched"):
-                    facade._registry.update_turn_status(sid, int(turn["turn_index"]), "unknown_interrupted")
-                    facade._event_log_for(sid).append("turn_recovery_unknown", {
-                        "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
-                    })
-                if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
-                    return False
-                eligible_states[sid] = record.state
-                facade._reattach_pending.add(sid)
-                remaining = deadline - _monotonic()
-                if remaining <= 0.0 or await asyncio.wait_for(asyncio.to_thread(facade._end_assignment_held, sid), remaining):
-                    return False
-                from agent_bridge.placement_resume import v2_resume_placement_guard
-
-                actor = await facade._ensure_actor_for_record(record)
-                stop_seq = facade._stop_seqs().get(sid, 0)
-                guard = (
-                    v2_resume_placement_guard(facade, record, actor=actor)
-                    if claim_hosts
-                    else contextlib.nullcontext()
-                )
-                with guard:
-                    snap = await asyncio.wait_for(
-                        actor.try_reattach(passive=True),
-                        timeout=max(0.0, deadline - _monotonic()),
-                    )
-                    if snap is None:
-                        if (
-                            actor.last_reattach_absent
-                            and actor.snapshot().state is SessionState.STOPPED
-                            and facade._engine.get_actor(sid) is actor
-                            and facade._stop_seqs().get(sid, 0) == stop_seq
-                            and not facade._is_stopping(sid, actor=actor)
-                        ):
-                            facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
-                            facade._reattach_pending.discard(sid)
-                            facade._adopted_hosts.discard(sid)
-                        raise RuntimeError("v2 reattach not attached")
-                    from .adopted_reconcile import complete_reattached_host_adoption
-
-                    reattached_driver = actor.driver
-                    acp_sid, _adopted_ok = await complete_reattached_host_adoption(
-                        facade,
-                        sid,
-                        actor,
-                        record.acp_session_id,
-                        timeout=deadline - _monotonic(),
-                        expected_stop_seq=stop_seq,
-                    )
-                    if (
-                        facade._engine.get_actor(sid) is not actor
-                        or actor.driver is not reattached_driver
-                        or facade._stop_seqs().get(sid, 0) != stop_seq
-                        or facade._is_stopping(sid, actor=actor)
-                    ):
+                    record = recovered
+                if record.state is not SessionState.STOPPED or record.background_recovery_enabled:
+                    eligible_states[sid] = record.state
+                    facade._reattach_pending.add(sid)
+                async with reattach_admission(facade, record, timeout=deadline - _monotonic()) as allowed:
+                    if not allowed or not await _reattach_admitted(record):
                         return False
-                    facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
                 facade._reconcile_pending_receipt_turns(sid)
                 facade._schedule_pending_drain(sid)
                 facade._schedule_managed_message_drain(sid)

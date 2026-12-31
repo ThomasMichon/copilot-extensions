@@ -22,6 +22,7 @@ from .actor_types import SessionState
 if TYPE_CHECKING:
     from .actor import SessionActor
     from .facade import CoreV2SessionFacade
+    from .session_view import CoreV2SessionRecord
 
 
 def mark_startup_reattach_pending(facade: CoreV2SessionFacade) -> None:
@@ -321,6 +322,10 @@ async def inspect_adopted_hosts_due(
     )
     if eff_budget <= 0.0:
         return []
+    from .end_startup import retirement_safe_reattach, startup_end_candidates
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + eff_budget
 
     async def _reattach_with_admission(sid: str, rec: Any) -> tuple[bool | None, Any, Any]:
         from agent_bridge.placement_resume import v2_resume_placement_guard
@@ -366,10 +371,16 @@ async def inspect_adopted_hosts_due(
             return None, None, None
         return None, None, None
 
-    async def _retry_reattach_pending(sid: str, rec: Any) -> tuple[bool | None, Any, Any]:
-        from .end_startup import retirement_safe_reattach
-
-        async with retirement_safe_reattach(facade, rec, timeout=eff_budget) as allowed:
+    async def _retry_reattach_pending(
+        rec: CoreV2SessionRecord, census: asyncio.Task[set[str] | None],
+    ) -> tuple[bool | None, Any, Any]:
+        preparations = await asyncio.shield(census)
+        if preparations is None:
+            return None, None, None
+        sid = rec.session_id
+        async with retirement_safe_reattach(
+            facade, rec, prepare=sid in preparations, timeout=deadline - loop.time(),
+        ) as allowed:
             lock = facade._turn_lock_for(sid)
             if not allowed or lock.locked():
                 return None, None, None
@@ -386,7 +397,9 @@ async def inspect_adopted_hosts_due(
     async def _probe_existing(sid: str, eff_actor: SessionActor, eff_driver: Any) -> tuple[bool | None, Any, Any]:
         return (await probe_adopted_turn_state(facade, sid, eff_actor), eff_actor, eff_driver)
 
-    probes: dict[asyncio.Task[tuple[bool | None, Any, Any]], tuple[str, Any, Any, Any, Any, int, bool]] = {}
+    ProbeTag = tuple[str, Any, Any, Any, Any, int, bool]
+    probes: dict[asyncio.Task[tuple[bool | None, Any, Any]], ProbeTag] = {}
+    reattach_due: list[tuple[CoreV2SessionRecord, ProbeTag]] = []
     for sid in sorted(_adopted_candidate_ids(facade)):
         rec = facade._registry.get(sid)
         actor = facade._engine.get_actor(sid)
@@ -407,9 +420,7 @@ async def inspect_adopted_hosts_due(
             if adopted_turn.backed_off(holder):
                 continue
             stop_seq = facade._stop_seqs().get(sid, 0)
-            probes[asyncio.ensure_future(_retry_reattach_pending(sid, rec))] = (
-                sid, actor, driver, client, holder, stop_seq, True,
-            )
+            reattach_due.append((rec, (sid, actor, driver, client, holder, stop_seq, True)))
             continue
         if actor is None:
             if rec.state is SessionState.STOPPED:
@@ -432,19 +443,29 @@ async def inspect_adopted_hosts_due(
             False,
         )
 
-    if not probes:
+    tasks: set[asyncio.Task[Any]] = set(probes)
+    if reattach_due:
+        census = asyncio.create_task(startup_end_candidates(
+            facade, [rec for rec, _tag in reattach_due], timeout=deadline - loop.time(),
+        ))
+        tasks.add(census)
+        for rec, tag in reattach_due:
+            retry = asyncio.create_task(_retry_reattach_pending(rec, census))
+            probes[retry] = tag
+            tasks.add(retry)
+    if not tasks:
         return []
 
     try:
-        done, pending = await asyncio.wait(probes, timeout=eff_budget)
+        done, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
     except BaseException:
-        unfinished = [t for t in probes if not t.done()]
+        unfinished = [t for t in tasks if not t.done()]
         for task in unfinished:
             task.cancel()
         if unfinished:
             with contextlib.suppress(BaseException):
                 await asyncio.wait(unfinished, timeout=adopted_turn._CANCEL_GRACE_S)
-        for task in probes:
+        for task in tasks:
             if task.done() and not task.cancelled():
                 with contextlib.suppress(BaseException):
                     task.exception()

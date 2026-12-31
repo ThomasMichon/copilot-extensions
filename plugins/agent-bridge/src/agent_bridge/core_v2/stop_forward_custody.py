@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
+import socket
+import sys
 from uuid import UUID
+
+import psutil
 
 from agent_procutil._interactive_groups import SessionCensus
 
@@ -38,7 +43,7 @@ def capture_stop_preparer() -> dict[str, object] | None:
     pid = os.getpid()
     boot, namespace = _read_local_boot_id(), _namespace()
     state, ticks = _probe_proc_start_ticks(pid)
-    if pid <= 1 or boot is None or namespace is None or state is not _ProcTicksState.PRESENT or not ticks:
+    if pid <= 0 or boot is None or namespace is None or state is not _ProcTicksState.PRESENT or not ticks:
         return None
     return {"pid": pid, "ticks": ticks, "boot": boot, "pidns": namespace}
 
@@ -46,7 +51,7 @@ def capture_stop_preparer() -> dict[str, object] | None:
 def stop_preparer_absent(evidence: object) -> bool:
     if (
         not isinstance(evidence, dict) or set(evidence) != {"pid", "ticks", "boot", "pidns"}
-        or type(evidence["pid"]) is not int or evidence["pid"] <= 1
+        or type(evidence["pid"]) is not int or evidence["pid"] <= 0
         or type(evidence["ticks"]) is not int or evidence["ticks"] <= 0
         or type(evidence["boot"]) is not str or type(evidence["pidns"]) is not str
     ):
@@ -71,6 +76,43 @@ def stop_preparer_boot_changed(evidence: object) -> bool:
     try:
         return UUID(boot) != UUID(evidence["boot"])
     except ValueError:
+        return False
+
+
+def capture_reattach_owner(venue_id: str) -> dict[str, object] | None:
+    if sys.platform == "linux":
+        return capture_stop_preparer()
+    if not venue_id.startswith(("ssh:", "container:")):
+        return None
+    pid, host = os.getpid(), socket.gethostname()
+    try:
+        started = psutil.Process(pid).create_time()
+    except (OSError, psutil.Error):
+        return None
+    if pid <= 1 or not host or not math.isfinite(started) or started <= 0:
+        return None
+    return {"platform": sys.platform, "host": host, "pid": pid, "started": started}
+
+
+def reattach_owner_absent(evidence: object) -> bool:
+    if sys.platform == "linux":
+        return stop_preparer_absent(evidence)
+    if (
+        not isinstance(evidence, dict) or set(evidence) != {"platform", "host", "pid", "started"}
+        or evidence["platform"] != sys.platform or evidence["host"] != socket.gethostname()
+        or not evidence["host"] or type(evidence["pid"]) is not int or evidence["pid"] <= 1
+        or type(evidence["started"]) is not float or not math.isfinite(evidence["started"])
+        or evidence["started"] <= 0
+    ):
+        return False
+    try:
+        proc = psutil.Process(evidence["pid"])
+        return proc.create_time() != evidence["started"]
+    except psutil.ZombieProcess:
+        return False
+    except psutil.NoSuchProcess:
+        return True
+    except (OSError, psutil.Error):
         return False
 
 

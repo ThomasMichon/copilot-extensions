@@ -44,48 +44,87 @@ async def startup_end_candidates(
 
 @contextlib.asynccontextmanager
 async def retirement_safe_reattach(
-    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
+    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, prepare: bool, timeout: float,
 ) -> AsyncIterator[bool]:
-    """Interlock passive attach with another process's exact-stop preparation."""
-    from .stop_forward_custody import capture_stop_preparer
-
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    sid = record.session_id
-    candidates = await startup_end_candidates(facade, [record], timeout=timeout)
-    if candidates is None:
-        yield False
-        return
-    if sid in candidates:
+    if prepare:
         recovered = await wait_startup_end_record(facade, record, timeout=deadline - loop.time())
         if recovered is None:
             yield False
             return
+        record = recovered
+    async with reattach_admission(facade, record, timeout=deadline - loop.time()) as allowed:
+        yield allowed
+
+
+@contextlib.asynccontextmanager
+async def reattach_admission(
+    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
+) -> AsyncIterator[bool]:
+    """Interlock startup and heartbeat attach with another process's exact-stop preparation."""
+    from .stop_forward_custody import capture_reattach_owner
+
+    if timeout <= 0 or facade._closed:
+        yield False
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    sid = record.session_id
     scope, alternate = end_stop_scope(sid, internal=False), end_stop_scope(sid, internal=True)
-    store = facade._engine._coordinator._store
+    coordinator = facade._engine._coordinator
+    store = coordinator._store
     owner = uuid.uuid4().hex
+    ready: asyncio.Future[bool] = loop.create_future()
+    release = asyncio.Event()
 
     def reserve() -> bool:
-        birth = capture_stop_preparer()
+        birth = capture_reattach_owner(record.venue_id)
         if birth is None or facade._end_assignment_held(sid):
             return False
         return store.reserve_reattach_admission(
             scope=scope, alternate=alternate, owner=owner, birth=birth,
         )
 
-    reserved, interrupted = await run_held(lambda: asyncio.to_thread(reserve), "exact-reattach-admission")
-    try:
-        if interrupted:
-            raise asyncio.CancelledError
-        yield reserved is True and loop.time() < deadline
-    finally:
-        if reserved:
-            _, cleanup_interrupted = await run_held(
-                lambda: asyncio.to_thread(store.finish_reattach_admission, scope=scope, owner=owner),
+    def still_eligible() -> bool:
+        fresh = facade._registry.get(sid)
+        return (
+            fresh is not None and fresh.created_at == record.created_at
+            and fresh.launch_id == record.launch_id and fresh.venue_id == record.venue_id
+            and not facade._end_assignment_held(sid)
+        )
+
+    async def hold_admission() -> None:
+        reserved, interrupted = await run_held(lambda: coordinator._run_store(reserve), "exact-reattach-admission")
+        try:
+            if not interrupted and reserved and not release.is_set() and loop.time() < deadline:
+                ready.set_result(await coordinator._run_store(still_eligible))
+                await release.wait()
+        except Exception:
+            log.warning("Exact reattach admission deferred for %s", sid, exc_info=True)
+        finally:
+            if not ready.done():
+                ready.set_result(False)
+            await run_held(
+                lambda: coordinator._run_store(store.finish_reattach_admission, scope=scope, owner=owner),
                 "exact-reattach-admission-release",
             )
-            if cleanup_interrupted:
-                raise asyncio.CancelledError
+
+    # A timed-out caller must never attach; its worker still owes any late lease release.
+    workers: set[asyncio.Task[None]] = facade.__dict__.setdefault("_reattach_admission_workers", set())
+    worker = asyncio.create_task(hold_admission())
+    workers.add(worker)
+    worker.add_done_callback(workers.discard)
+    try:
+        try:
+            allowed = await asyncio.wait_for(asyncio.shield(ready), max(0.0, deadline - loop.time()))
+        except asyncio.TimeoutError:
+            allowed = False
+        yield allowed and not facade._closed and loop.time() < deadline
+    finally:
+        release.set()
+        if ready.done():
+            await asyncio.wait({worker}, timeout=max(0.0, deadline - loop.time()))
 
 
 async def wait_startup_end_record(
@@ -104,7 +143,10 @@ async def wait_startup_end_record(
 
 
 async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
-    tasks = tuple(facade.__dict__.get("_startup_end_workers", {}).values())
+    tasks = (
+        *facade.__dict__.get("_startup_end_workers", {}).values(),
+        *facade.__dict__.get("_reattach_admission_workers", set()),
+    )
     if tasks:
         await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
