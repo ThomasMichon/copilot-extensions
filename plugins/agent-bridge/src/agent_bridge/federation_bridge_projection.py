@@ -224,31 +224,35 @@ def apply_source_ages(
     return updated
 
 
-_MAX_SAFE_AGE_S = 1e12
-
-
-def _clamp_source_ages(report: dict[str, Any]) -> None:
-    """Saturate extreme finite source ages so monotonic addition stays JSON-finite."""
-    sources = report.get("sources")
-    if not isinstance(sources, dict):
-        return
-    for name, src in sources.items():
-        if not isinstance(src, dict):
-            continue
-        age_f = _safe_finite_float(src.get("age_seconds"))
-        if age_f is not None and age_f > _MAX_SAFE_AGE_S:
-            src["age_seconds"] = _MAX_SAFE_AGE_S
-        if name == "worktrees" and isinstance(children := src.get("sources"), dict):
-            for child in children.values():
-                if isinstance(child, dict):
-                    child_age_f = _safe_finite_float(child.get("age_seconds"))
-                    if child_age_f is not None and child_age_f > _MAX_SAFE_AGE_S:
-                        child["age_seconds"] = _MAX_SAFE_AGE_S
+def _age_pushed_source(src: Any, elapsed_s: float) -> bool:
+    """Compare freshness using unclamped ages and saturate only serialized sums."""
+    if not isinstance(src, dict):
+        return _age_source(src, elapsed_s)
+    raw_age = _safe_finite_float(src.get("age_seconds"))
+    budget = _safe_finite_float(src.get("budget_s"))
+    safe_elapsed = max(0.0, float(elapsed_s)) if math.isfinite(elapsed_s) else sys.float_info.max
+    if raw_age is not None and not math.isfinite(raw_age + safe_elapsed):
+        # Overflow-free exact comparison when raw_age + safe_elapsed overflows float64.
+        exceeded = (
+            budget is not None
+            and budget > 0.0
+            and (raw_age >= budget or safe_elapsed >= budget or raw_age >= budget - safe_elapsed)
+        )
+        src["age_seconds"] = sys.float_info.max
+        if exceeded:
+            if src.get("state") == "within_budget":
+                src["state"] = "exceeded"
+            return False
+        return src.get("state") == "within_budget"
+    fresh = _age_source(src, safe_elapsed)
+    aged_val = _safe_finite_float(src.get("age_seconds"))
+    if "age_seconds" in src and src["age_seconds"] is not None and aged_val is None:
+        src["age_seconds"] = sys.float_info.max
+    return fresh
 
 
 def _age_pushed_sources(evidence: dict[str, Any], elapsed_s: float) -> tuple[bool, bool | None]:
     """Age pushed source evidence by spoke sample + hub residence elapsed seconds."""
-    safe_elapsed = min(_MAX_SAFE_AGE_S, max(0.0, float(elapsed_s)))
     sources = evidence.get("sources")
     if (
         type(evidence.get("source_freshness_version")) is not int
@@ -262,8 +266,9 @@ def _age_pushed_sources(evidence: dict[str, Any], elapsed_s: float) -> tuple[boo
         for name, value in sources.items()
     }
     evidence["sources"] = aged_sources
-    _clamp_source_ages(evidence)
-    checks = [_age_source(aged_sources.get(name), safe_elapsed) for name in _REQUIRED_SNAPSHOTS]
+    checks = [
+        _age_pushed_source(aged_sources.get(name), elapsed_s) for name in _REQUIRED_SNAPSHOTS
+    ]
     advisory_current = True
     worktrees = aged_sources.get("worktrees")
     if isinstance(worktrees, dict) and isinstance(children := worktrees.get("sources"), dict):
@@ -277,11 +282,7 @@ def _age_pushed_sources(evidence: dict[str, Any], elapsed_s: float) -> tuple[boo
         }
         worktrees["sources"] = aged_children
         for child in aged_children.values():
-            if isinstance(child, dict):
-                child_age_f = _safe_finite_float(child.get("age_seconds"))
-                if child_age_f is not None and child_age_f > _MAX_SAFE_AGE_S:
-                    child["age_seconds"] = _MAX_SAFE_AGE_S
-            fresh = _age_source(child, safe_elapsed)
+            fresh = _age_pushed_source(child, elapsed_s)
             if not isinstance(child, dict) or child.get("authoritative") is not False:
                 checks.append(fresh)
                 if not fresh:

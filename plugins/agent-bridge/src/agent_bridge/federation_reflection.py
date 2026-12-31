@@ -49,7 +49,7 @@ class ReflectedSpokeState:
     last_seen: str | None = None
     expired_sources: set[str] = field(default_factory=set)
 
-    def copy(self) -> ReflectedSpokeState:
+    def copy(self, *, copy_report: bool = False) -> ReflectedSpokeState:
         return ReflectedSpokeState(
             spoke_id=self.spoke_id,
             route_host=self.route_host,
@@ -59,7 +59,11 @@ class ReflectedSpokeState:
             revision=self.revision,
             base_elapsed_s=self.base_elapsed_s,
             received_mono=self.received_mono,
-            report=copy.deepcopy(self.report) if self.report is not None else None,
+            report=(
+                copy.deepcopy(self.report)
+                if (copy_report and self.report is not None)
+                else self.report
+            ),
             error_reason=self.error_reason,
             last_seen=self.last_seen,
             expired_sources=set(self.expired_sources),
@@ -79,9 +83,6 @@ class ReflectionSnapshot:
     spokes: tuple[ReflectedSpokeState, ...]
 
 
-_MAX_SAFE_AGE_S = 1e12
-
-
 def _coerce_entry(entry: ReflectedSpokeEntry, now_mono: float) -> ReflectedSpokeState:
     report: dict[str, Any] | None = None
     error_reason = entry.error_reason
@@ -98,7 +99,7 @@ def _coerce_entry(entry: ReflectedSpokeEntry, now_mono: float) -> ReflectedSpoke
         status=entry.status,
         bridge_inventory_supported=entry.bridge_inventory_supported,
         revision=entry.revision,
-        base_elapsed_s=min(_MAX_SAFE_AGE_S, max(0.0, float(entry.elapsed_s))),
+        base_elapsed_s=max(0.0, float(entry.elapsed_s)),
         received_mono=now_mono,
         report=report,
         error_reason=error_reason,
@@ -251,6 +252,13 @@ class FederationReflectionCache:
                 return False
             if frame.hub_id != self._hub_id or frame.hub_epoch != self._hub_epoch:
                 return False
+            if frame.action == "unavailable":
+                self._spokes.clear()
+                self._clear_pending_chunks_locked()
+                self._negotiated = False
+                self._state = "unsupported"
+                self._reason = frame.reason or "reflection_unavailable"
+                return True
             if self._state != "ready":
                 return False
             if frame.action == "resync_required" or frame.seq != self._last_seq + 1:
@@ -300,9 +308,7 @@ class FederationReflectionCache:
                     "invalid_bridge_inventory",
                 ):
                     existing.revision = frame.revision
-                    existing.base_elapsed_s = min(
-                        _MAX_SAFE_AGE_S, max(0.0, float(frame.elapsed_s or 0.0)),
-                    )
+                    existing.base_elapsed_s = max(0.0, float(frame.elapsed_s or 0.0))
                     existing.received_mono = now_mono
                     if frame.last_seen is not None:
                         existing.last_seen = frame.last_seen
@@ -320,7 +326,7 @@ class FederationReflectionCache:
                     frame.source_timestamps,
                 )
             existing.revision = frame.revision
-            existing.base_elapsed_s = min(_MAX_SAFE_AGE_S, max(0.0, float(frame.elapsed_s or 0.0)))
+            existing.base_elapsed_s = max(0.0, float(frame.elapsed_s or 0.0))
             existing.received_mono = now_mono
             if frame.last_seen is not None:
                 existing.last_seen = frame.last_seen
@@ -356,7 +362,13 @@ class FederationReflectionCache:
                 names.add(entry.spoke_id.casefold())
             return names
 
-    def snapshot(self, *, now_mono: float | None = None) -> ReflectionSnapshot:
+    def snapshot(
+        self,
+        *,
+        now_mono: float | None = None,
+        route_filter: Callable[[str], bool] | None = None,
+    ) -> ReflectionSnapshot:
+        """Capture a point-in-time view without deep-copying immutable reports under lock."""
         mono = time.monotonic() if now_mono is None else now_mono
         with self._lock:
             return ReflectionSnapshot(
@@ -366,7 +378,11 @@ class FederationReflectionCache:
                 hub_epoch=self._hub_epoch,
                 last_seq=self._last_seq,
                 now_mono=mono,
-                spokes=tuple(entry.copy() for entry in self._spokes.values()),
+                spokes=tuple(
+                    entry.copy(copy_report=False)
+                    for entry in self._spokes.values()
+                    if route_filter is None or route_filter(entry.route_host)
+                ),
             )
 
     def status_summary(self) -> dict[str, Any]:

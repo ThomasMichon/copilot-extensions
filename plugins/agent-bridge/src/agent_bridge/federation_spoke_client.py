@@ -216,7 +216,7 @@ class FederationSpokeClient:
     async def stop(self) -> None:
         self._stop_event.set()
         self._reconnect_event.set()
-        self._connected_event.clear()
+        await self._notify_disconnected()
         task = self._runner_task
         self._runner_task = None
         if task is not None and not task.done():
@@ -526,11 +526,11 @@ class FederationSpokeClient:
             await asyncio.gather(*wait_tasks, return_exceptions=True)
 
     async def _notify_disconnected(self) -> None:
-        was_connected = self._connected_event.is_set()
+        was_active = self._connected_event.is_set() or self._transport_mode != "disconnected"
         self._connected_event.clear()
         self._transport_mode = "disconnected"
         self._clear_active_replies()
-        if was_connected and self._on_disconnected is not None:
+        if was_active and self._on_disconnected is not None:
             with contextlib.suppress(Exception):
                 await self._on_disconnected()
 

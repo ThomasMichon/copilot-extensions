@@ -237,7 +237,9 @@ class FleetReflectionDeltaFrame(BaseModel):
     hub_id: str = Field(min_length=1)
     hub_epoch: str = Field(min_length=1)
     seq: int = Field(ge=1)
-    action: Literal["upsert", "lease_renew", "source_expired", "remove", "resync_required"]
+    action: Literal[
+        "upsert", "lease_renew", "source_expired", "remove", "resync_required", "unavailable",
+    ]
     spoke_id: str | None = None
     epoch: str | None = None
     route_host: str | None = None
@@ -247,6 +249,7 @@ class FleetReflectionDeltaFrame(BaseModel):
     source_timestamps: dict[str, dict[str, str | float | int | None]] | None = None
     expired_sources: list[str] | None = None
     last_seen: str | None = None
+    reason: str | None = None
     entry: ReflectedSpokeEntry | None = None
 
 

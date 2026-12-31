@@ -7,6 +7,8 @@ import contextlib
 import copy
 import json
 import logging
+import math
+import sys
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -31,7 +33,11 @@ DEFAULT_MAX_PENDING_DELTAS = 64
 DEFAULT_MAX_PENDING_BYTES = 16 * 1024 * 1024
 DEFAULT_SEND_TIMEOUT_S = 10.0
 DEFAULT_MAX_SNAPSHOT_FRAME_BYTES = 4 * 1024 * 1024
-_MAX_SAFE_AGE_S = 1e12
+
+
+def _finite_add(a: float, b: float) -> float:
+    total = a + b
+    return total if math.isfinite(total) else sys.float_info.max
 
 
 def _iso_utc(ts: float | None) -> str | None:
@@ -52,9 +58,8 @@ def build_reflected_spoke_entry(
         and state.report is not None
         and state.received_mono is not None
     ):
-        elapsed_s = min(
-            _MAX_SAFE_AGE_S,
-            max(0.0, state.sample_elapsed_s) + max(0.0, now_mono - state.received_mono),
+        elapsed_s = _finite_add(
+            max(0.0, state.sample_elapsed_s), max(0.0, now_mono - state.received_mono),
         )
         # Hub store replaces state.report atomically rather than mutating in place,
         # so internal reflection serialization can safely reference it without copying.
@@ -89,7 +94,7 @@ def _age_outbound_frame(
             if isinstance(entry, dict) and entry.get("report") is not None:
                 aged_spokes.append({
                     **entry,
-                    "elapsed_s": float(entry.get("elapsed_s") or 0.0) + wait_s,
+                    "elapsed_s": _finite_add(float(entry.get("elapsed_s") or 0.0), wait_s),
                 })
             else:
                 aged_spokes.append(entry)
@@ -102,13 +107,13 @@ def _age_outbound_frame(
                     **payload,
                     "entry": {
                         **entry,
-                        "elapsed_s": float(entry.get("elapsed_s") or 0.0) + wait_s,
+                        "elapsed_s": _finite_add(float(entry.get("elapsed_s") or 0.0), wait_s),
                     },
                 }
         elif action == "lease_renew" and payload.get("elapsed_s") is not None:
             return {
                 **payload,
-                "elapsed_s": float(payload["elapsed_s"]) + wait_s,
+                "elapsed_s": _finite_add(float(payload["elapsed_s"]), wait_s),
             }
     return payload
 
@@ -129,6 +134,7 @@ class _ReflectionSubscriber:
     pending_deltas: deque[tuple[dict[str, Any], float, int]] = field(default_factory=deque)
     pending_bytes: int = 0
     resync_needed: bool = False
+    stop_after_drain: bool = False
     closed: bool = False
     task: asyncio.Task[None] | None = None
 
@@ -183,59 +189,136 @@ class FederationHubReflectionBroker:
         exclude_spoke_id: str,
         seq: int,
         now_mono: float,
-    ) -> list[tuple[dict[str, Any], int]]:
+    ) -> tuple[list[tuple[dict[str, Any], int]], bool]:
+        """Build bounded snapshot chunks; returns ``(chunks, fits_budget)``.
+
+        Both entry payloads (including metadata-only entries after stripping
+        reports) and full chunk envelopes are accounted against
+        ``max_pending_bytes``. If even a metadata-only roster cannot fit,
+        returns ``([], False)`` so the caller emits an explicit ``unavailable``
+        notice instead of exceeding the budget or silently dropping spokes.
+        """
         entries = [
             build_reflected_spoke_entry(spoke, now_mono=now_mono, copy_report=False)
             for spoke in sorted(self._store._spokes.values(), key=lambda s: s.spoke_id)
             if spoke.spoke_id != exclude_spoke_id
         ]
-        # Bound every outbound WS frame well under the 16 MiB client receive limit
-        # and keep the aggregate queued snapshot within max_pending_bytes.
-        frame_budget = max(512, min(self._max_snapshot_frame_bytes, self._max_pending_bytes) - 512)
-        total_budget = max(frame_budget, self._max_pending_bytes - 512)
-        groups: list[tuple[list[dict[str, Any]], int]] = []
-        current: list[dict[str, Any]] = []
-        current_bytes = 0
-        total_bytes = 0
+        empty_envelope = {
+            "type": "fleet_reflection_snapshot",
+            "hub_id": self._store.hub_id,
+            "hub_epoch": self._store.hub_epoch,
+            "seq": seq,
+            "chunk_index": 9999,
+            "chunk_count": 9999,
+            "spokes": [],
+        }
+        envelope_overhead = _serialized_size(empty_envelope)
+        frame_limit = min(self._max_snapshot_frame_bytes, self._max_pending_bytes)
+        frame_budget = frame_limit - envelope_overhead
+        if frame_budget < 64:
+            return [], False
+
+        def _pack(
+            entry_dicts: list[dict[str, Any]],
+        ) -> tuple[list[tuple[dict[str, Any], int]], int]:
+            groups: list[list[dict[str, Any]]] = []
+            current: list[dict[str, Any]] = []
+            current_bytes = 0
+            for ed in entry_dicts:
+                sz = _serialized_size(ed)
+                sep = 1 if current else 0
+                if current and current_bytes + sep + sz > frame_budget:
+                    groups.append(current)
+                    current = [ed]
+                    current_bytes = sz
+                else:
+                    current.append(ed)
+                    current_bytes += sep + sz
+            if current or not groups:
+                groups.append(current)
+            chunk_count = len(groups)
+            packed: list[tuple[dict[str, Any], int]] = []
+            total = 0
+            for idx, chunk_dicts in enumerate(groups):
+                payload: dict[str, Any] = {
+                    "type": "fleet_reflection_snapshot",
+                    "hub_id": self._store.hub_id,
+                    "hub_epoch": self._store.hub_epoch,
+                    "seq": seq,
+                    "chunk_index": idx,
+                    "chunk_count": chunk_count,
+                    "spokes": chunk_dicts,
+                }
+                actual_bytes = _serialized_size(payload)
+                packed.append((payload, actual_bytes))
+                total += actual_bytes
+            return packed, total
+
+        # First strip any single entry that cannot fit in one frame.
+        prepared: list[tuple[ReflectedSpokeEntry, dict[str, Any], int]] = []
         for entry in entries:
-            entry_dict = entry.model_dump(mode="json")
-            entry_size = _serialized_size(entry_dict)
-            if (
-                entry.report is not None
-                and (entry_size > frame_budget or total_bytes + entry_size + 2 > total_budget)
-            ):
+            ed = entry.model_dump(mode="json")
+            sz = _serialized_size(ed)
+            if entry.report is not None and sz > frame_budget:
                 entry = entry.model_copy(
-                    update={
-                        "report": None,
-                        "error_reason": "bridge_inventory_oversized",
-                    }
+                    update={"report": None, "error_reason": "bridge_inventory_oversized"}
                 )
-                entry_dict = entry.model_dump(mode="json")
-                entry_size = _serialized_size(entry_dict)
-            if current and current_bytes + entry_size + 2 > frame_budget:
-                groups.append((current, current_bytes))
-                current = [entry_dict]
-                current_bytes = entry_size
-            else:
-                current.append(entry_dict)
-                current_bytes += entry_size + 2
-            total_bytes += entry_size + 2
-        if current or not groups:
-            groups.append((current, current_bytes))
-        chunk_count = len(groups)
-        out: list[tuple[dict[str, Any], int]] = []
-        for idx, (chunk_dicts, chunk_body_bytes) in enumerate(groups):
-            payload: dict[str, Any] = {
-                "type": "fleet_reflection_snapshot",
-                "hub_id": self._store.hub_id,
-                "hub_epoch": self._store.hub_epoch,
-                "seq": seq,
-                "chunk_index": idx,
-                "chunk_count": chunk_count,
-                "spokes": chunk_dicts,
-            }
-            out.append((payload, chunk_body_bytes + 160))
-        return out
+                ed = entry.model_dump(mode="json")
+                sz = _serialized_size(ed)
+            prepared.append((entry, ed, sz))
+
+        packed, total_bytes = _pack([ed for _, ed, _ in prepared])
+        if total_bytes > self._max_pending_bytes:
+            # Strip largest reports first until total serialized bytes (incl. envelopes) fit.
+            by_size = sorted(
+                (
+                    (idx, sz) for idx, (entry, _ed, sz) in enumerate(prepared)
+                    if entry.report is not None
+                ),
+                key=lambda pair: pair[1],
+                reverse=True,
+            )
+            for idx, _sz in by_size:
+                entry = prepared[idx][0].model_copy(
+                    update={"report": None, "error_reason": "bridge_inventory_oversized"}
+                )
+                ed = entry.model_dump(mode="json")
+                prepared[idx] = (entry, ed, _serialized_size(ed))
+                packed, total_bytes = _pack([d for _, d, _ in prepared])
+                if total_bytes <= self._max_pending_bytes:
+                    break
+
+        if total_bytes > self._max_pending_bytes or any(
+            chunk_bytes > frame_limit for _p, chunk_bytes in packed
+        ):
+            return [], False
+        return packed, True
+
+    def _enqueue_snapshot_or_unavailable_locked(
+        self, sub: _ReflectionSubscriber, *, now_mono: float,
+    ) -> None:
+        chunks, fits = self._build_snapshot_chunks_locked(
+            exclude_spoke_id=sub.spoke_id,
+            seq=sub.seq,
+            now_mono=now_mono,
+        )
+        if fits:
+            for chunk, chunk_bytes in chunks:
+                sub.pending_snapshots.append((chunk, now_mono, chunk_bytes))
+                sub.pending_bytes += chunk_bytes
+            return
+        notice = FleetReflectionDeltaFrame(
+            hub_id=self._store.hub_id,
+            hub_epoch=self._store.hub_epoch,
+            seq=max(1, sub.seq),
+            action="unavailable",
+            reason="reflection_snapshot_budget_exceeded",
+        ).model_dump(mode="json", exclude_none=True)
+        notice_bytes = _serialized_size(notice)
+        sub.clear_pending()
+        sub.pending_snapshots.append((notice, now_mono, notice_bytes))
+        sub.pending_bytes = notice_bytes
+        sub.stop_after_drain = True
 
     def subscribe(
         self,
@@ -270,13 +353,7 @@ class FederationHubReflectionBroker:
                     superseded.append(existing)
             now_mono = time.monotonic()
             sub.seq = 1
-            for chunk, chunk_bytes in self._build_snapshot_chunks_locked(
-                exclude_spoke_id=spoke_id,
-                seq=sub.seq,
-                now_mono=now_mono,
-            ):
-                sub.pending_snapshots.append((chunk, now_mono, chunk_bytes))
-                sub.pending_bytes += chunk_bytes
+            self._enqueue_snapshot_or_unavailable_locked(sub, now_mono=now_mono)
             self._subscribers[id(conn)] = sub
 
         for old in superseded:
@@ -366,7 +443,7 @@ class FederationHubReflectionBroker:
                 if state.received_mono is not None
                 else 0.0
             )
-            elapsed_s = min(_MAX_SAFE_AGE_S, max(0.0, state.sample_elapsed_s) + residence)
+            elapsed_s = _finite_add(max(0.0, state.sample_elapsed_s), residence)
             sample = FleetReflectionDeltaFrame(
                 hub_id=self._store.hub_id,
                 hub_epoch=self._store.hub_epoch,
@@ -434,7 +511,12 @@ class FederationHubReflectionBroker:
         """Enqueue a reflection delta for all other subscribers (caller holds ``store._lock``)."""
         targets = [
             sub for sub in self._subscribers.values()
-            if not sub.closed and sub.spoke_id != spoke.spoke_id and not sub.resync_needed
+            if (
+                not sub.closed
+                and not sub.stop_after_drain
+                and sub.spoke_id != spoke.spoke_id
+                and not sub.resync_needed
+            )
         ]
         if not targets:
             return
@@ -477,19 +559,18 @@ class FederationHubReflectionBroker:
                             sub.seq += 1
                             sub.clear_pending()
                             sub.resync_needed = False
-                            for chunk, chunk_bytes in self._build_snapshot_chunks_locked(
-                                exclude_spoke_id=sub.spoke_id,
-                                seq=sub.seq,
-                                now_mono=now_mono,
-                            ):
-                                sub.pending_snapshots.append((chunk, now_mono, chunk_bytes))
-                                sub.pending_bytes += chunk_bytes
+                            self._enqueue_snapshot_or_unavailable_locked(sub, now_mono=now_mono)
                         if sub.pending_snapshots:
                             item = sub.pending_snapshots.popleft()
                             sub.pending_bytes = max(0, sub.pending_bytes - item[2])
                         elif sub.pending_deltas:
                             item = sub.pending_deltas.popleft()
                             sub.pending_bytes = max(0, sub.pending_bytes - item[2])
+                        elif sub.stop_after_drain:
+                            sub.closed = True
+                            if self._subscribers.get(id(sub.conn)) is sub:
+                                self._subscribers.pop(id(sub.conn), None)
+                            return
                     if item is None:
                         break
                     raw_payload, created_mono, _item_bytes = item

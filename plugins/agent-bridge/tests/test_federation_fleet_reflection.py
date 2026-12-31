@@ -1313,10 +1313,10 @@ async def test_oversized_spoke_renewal_route_alias_canonicalization_and_single_s
     snapshot_calls = 0
     orig_snapshot = cache.snapshot
 
-    def _counting_snapshot(*, now_mono: float | None = None) -> Any:
+    def _counting_snapshot(**kw: Any) -> Any:
         nonlocal snapshot_calls
         snapshot_calls += 1
-        return orig_snapshot(now_mono=now_mono)
+        return orig_snapshot(**kw)
 
     monkeypatch.setattr(cache, "snapshot", _counting_snapshot)
     req = _make_request(resolver=resolver, reflection=cache)
@@ -1522,6 +1522,219 @@ async def test_broker_byte_budget_resync_and_shared_immutable_payload() -> None:
     snaps = [f for f in byte_frames if f["type"] == "fleet_reflection_snapshot"]
     assert len(snaps) >= 2
     broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round3_unclamped_budget_metadata_cap_explicit_stop_focus_and_route_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+    import json
+
+    # 1. Unclamped freshness comparison with large finite budgets (age=1e308 > budget=1e300).
+    box_a = _make_machine("box-a", ssh_ready=True, environments=(("windows", "box-a"),))
+    box_exp = _make_machine("box-exp", ssh_ready=False)
+    box_ok = _make_machine("box-ok", ssh_ready=False)
+    resolver = _make_resolver(
+        local_key="box-a",
+        local_platform="windows",
+        machines={"box-a": box_a, "box-exp": box_exp, "box-ok": box_ok},
+    )
+    local_report = _fresh_local_report(
+        host="box-a", machine="box-a", bridges=[_bridge_row(handle="wt-a", machine="box-a")],
+    )
+    focus_seen: list[str | None] = []
+
+    async def _local_inv(_req: Any, **kw: Any) -> dict[str, Any]:
+        focus_seen.append(kw.get("activity_focus"))
+        return local_report
+
+    monkeypatch.setattr("agent_bridge.bridge_fleet_reflection.inventory", _local_inv)
+
+    cache = FederationReflectionCache(local_spoke_id="spoke-a")
+    cache.on_connected(
+        HelloAckFrame(
+            hub_id="hub-r3",
+            hub_epoch="he-r3",
+            capabilities={FLEET_BRIDGE_REFLECTION: FLEET_BRIDGE_REFLECTION_VERSION},
+        ),
+        transport_mode="ws",
+    )
+    exp_report = _fresh_local_report(
+        host="box-exp", machine="box-exp",
+        bridges=[_bridge_row(handle="wt-exp", machine="box-exp")],
+        age_s=1e308, budget_s=1e300,
+    )
+    ok_report = _fresh_local_report(
+        host="box-ok", machine="box-ok",
+        bridges=[_bridge_row(handle="wt-ok", machine="box-ok")],
+        age_s=1e300, budget_s=1e308,
+    )
+    cache.apply_snapshot(
+        FleetReflectionSnapshotFrame(
+            hub_id="hub-r3",
+            hub_epoch="he-r3",
+            seq=1,
+            spokes=[
+                ReflectedSpokeEntry(
+                    spoke_id="spoke-exp", route_host="box-exp", epoch="ep-e",
+                    status="connected", bridge_inventory_supported=True, revision=1,
+                    elapsed_s=1.0, report=exp_report,
+                ),
+                ReflectedSpokeEntry(
+                    spoke_id="spoke-ok", route_host="box-ok", epoch="ep-o",
+                    status="connected", bridge_inventory_supported=True, revision=1,
+                    elapsed_s=1.0, report=ok_report,
+                ),
+            ],
+        )
+    )
+    req = _make_request(resolver=resolver, reflection=cache)
+    rep = await declared_fleet_inventory(req, [], coverage=True, transport="federation")
+    json.dumps(rep, allow_nan=False)
+    assert rep["sources"]["hosts"]["box-exp"]["complete"] is False
+    assert rep["sources"]["hosts"]["box-exp"]["freshness_coverage"] == "incomplete"
+    assert rep["sources"]["hosts"]["box-ok"]["complete"] is True
+    assert rep["sources"]["hosts"]["box-ok"]["freshness_coverage"] == "within_budget"
+
+    # 2. Explicit remote activity_focus is rejected; local-only activity_focus succeeds.
+    with pytest.raises(ValueError, match="activity_focus"):
+        await declared_fleet_inventory(
+            req, [], coverage=True, activity_focus="wt-ok", transport="federation",
+        )
+    with pytest.raises(ValueError, match="activity_focus"):
+        await fleet_inventory(
+            req, ["box-ok"], coverage=True, activity_focus="wt-ok", transport="federation",
+        )
+    local_focused = await fleet_inventory(
+        req, ["box-a"], coverage=True, activity_focus="wt-a", transport="federation",
+    )
+    assert local_focused["complete"] is True
+    assert focus_seen[-1] == "wt-a"
+
+    # 3. Single-host explicit read only deep-copies the requested route, not unrelated spokes!
+    copied_hosts: list[str] = []
+    real_deepcopy = copy.deepcopy
+
+    def _spy_deepcopy(obj: Any, memo: Any = None) -> Any:
+        if isinstance(obj, dict) and isinstance(obj.get("host"), str) and "bridges" in obj:
+            copied_hosts.append(obj["host"])
+        return real_deepcopy(obj, memo)
+
+    monkeypatch.setattr("agent_bridge.bridge_fleet_reflection.copy.deepcopy", _spy_deepcopy)
+    monkeypatch.setattr("agent_bridge.federation_reflection.copy.deepcopy", _spy_deepcopy)
+    single = await fleet_inventory(req, ["box-ok"], coverage=True, transport="federation")
+    assert single["complete"] is True
+    assert "box-ok" in copied_hosts
+    assert "box-exp" not in copied_hosts
+
+    # 4. Metadata-only roster exceeding max_pending_bytes emits explicit unavailable notice.
+    store = FederationHubStore(hub_id="hub-meta-cap")
+    broker = FederationHubReflectionBroker(
+        store, max_pending_bytes=2048, max_snapshot_frame_bytes=2048, send_timeout_s=2.0,
+    )
+    store.set_reflection_broker(broker)
+    _register_spoke(store, spoke_id="spoke-sub", route_host="box-sub")
+    for idx in range(25):
+        _register_spoke(
+            store, spoke_id=f"spoke-meta-roster-member-{idx:02d}",
+            route_host=f"box-meta-roster-member-{idx:02d}",
+        )
+    got_meta: list[dict[str, Any]] = []
+    meta_done = asyncio.Event()
+
+    async def _send_meta(payload: dict[str, Any]) -> None:
+        got_meta.append(payload)
+        meta_done.set()
+
+    broker.subscribe("spoke-sub", conn=object(), send_json=_send_meta)
+    await asyncio.wait_for(meta_done.wait(), timeout=2.0)
+    assert len(got_meta) == 1
+    assert got_meta[0]["type"] == "fleet_reflection_delta"
+    assert got_meta[0]["action"] == "unavailable"
+    assert got_meta[0]["reason"] == "reflection_snapshot_budget_exceeded"
+    meta_cache = FederationReflectionCache(local_spoke_id="spoke-sub")
+    meta_cache.on_connected(
+        HelloAckFrame(
+            hub_id="hub-meta-cap",
+            hub_epoch=store.hub_epoch,
+            capabilities={FLEET_BRIDGE_REFLECTION: FLEET_BRIDGE_REFLECTION_VERSION},
+        ),
+        transport_mode="ws",
+    )
+    assert meta_cache.apply_delta(FleetReflectionDeltaFrame.model_validate(got_meta[0])) is True
+    assert meta_cache.snapshot().state == "unsupported"
+    assert meta_cache.snapshot().reason == "reflection_snapshot_budget_exceeded"
+    broker.shutdown()
+
+    # 5. Explicit runtime.stop() clears reflection cache immediately even if WS teardown blocks!
+    teardown_entered = asyncio.Event()
+    release_teardown = asyncio.Event()
+
+    class _IdleWs:
+        def __init__(self) -> None:
+            self._inbox: asyncio.Queue[str] = asyncio.Queue()
+
+        async def send(self, _raw: str) -> None:
+            return None
+
+        async def recv(self) -> str:
+            return await self._inbox.get()
+
+    ws = _IdleWs()
+    ws._inbox.put_nowait(
+        HelloAckFrame(
+            hub_id="hub-stop",
+            hub_epoch="he-stop",
+            capabilities={FLEET_BRIDGE_REFLECTION: FLEET_BRIDGE_REFLECTION_VERSION},
+        ).model_dump_json()
+    )
+    ws._inbox.put_nowait(
+        FleetReflectionSnapshotFrame(
+            hub_id="hub-stop", hub_epoch="he-stop", seq=1, spokes=[],
+        ).model_dump_json()
+    )
+
+    class _BlockingStopCtx:
+        async def __aenter__(self) -> _IdleWs:
+            return ws
+
+        async def __aexit__(self, *_args: Any) -> None:
+            teardown_entered.set()
+            await release_teardown.wait()
+
+    stop_app = FastAPI()
+    stop_app.state.resolver = _make_resolver(local_key="box-a", machines={"box-a": box_a})
+    stop_rt = FederationSpokeRuntime(
+        stop_app,
+        FederationSpokeConfig(
+            endpoint="http://127.0.0.1:9999",
+            spoke_id="spoke-stop",
+            reflect_fleet_bridges=True,
+        ),
+        epoch="ep-stop",
+        ws_connector=lambda _u, _h: _BlockingStopCtx(),
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=60.0,
+    )
+    stop_rt.start()
+    assert await stop_rt.client.wait_connected(timeout=3.0)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if stop_app.state.federation_reflection.snapshot().state == "ready":
+            break
+        await asyncio.sleep(0.02)
+    assert stop_app.state.federation_reflection.snapshot().state == "ready"
+    stop_task = asyncio.create_task(stop_rt.stop())
+    try:
+        await asyncio.wait_for(teardown_entered.wait(), timeout=3.0)
+        # While stop() is still blocked in WS __aexit__, reflection cache is ALREADY disconnected!
+        assert stop_rt.client.connected is False
+        assert stop_app.state.federation_reflection.snapshot().state == "disconnected"
+        assert stop_app.state.federation_reflection.snapshot().reason == "hub_disconnected"
+    finally:
+        release_teardown.set()
+        await stop_task
 
 
 # ---------------------------------------------------------------------------

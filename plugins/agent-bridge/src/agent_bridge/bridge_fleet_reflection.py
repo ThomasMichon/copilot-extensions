@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import math
+import sys
 import time
 from typing import Any
 
@@ -86,7 +88,9 @@ async def _observe_local_route(
         }
 
 
-_MAX_SAFE_AGE_S = 1e12
+def _finite_add(a: float, b: float) -> float:
+    total = a + b
+    return total if math.isfinite(total) else sys.float_info.max
 
 
 def _apply_hub_expired_sources(
@@ -129,7 +133,7 @@ def _normalize_reflected_spoke(
     if entry.report is None:
         raise ValueError("reflected spoke lacks report")
     local_residence = max(0.0, now_mono - entry.received_mono)
-    elapsed_s = min(_MAX_SAFE_AGE_S, max(0.0, entry.base_elapsed_s) + local_residence)
+    elapsed_s = _finite_add(max(0.0, entry.base_elapsed_s), local_residence)
     result = copy.deepcopy(entry.report)
     validate_bridge_inventory_report(result)
     normalized: dict[str, Any] = {
@@ -496,6 +500,11 @@ async def reflected_declared_fleet_inventory(
     **scope: Any,
 ) -> dict[str, Any]:
     """Build declared fleet Bridge inventory locally + from Hub reflection (0 SSH)."""
+    if activity_focus is not None:
+        raise ValueError(
+            "activity_focus requires direct host observation and is not supported "
+            "for remote hosts over federation reflection; pass transport='ssh'"
+        )
     state = request.app.state
     resolver = state.resolver
     cache: FederationReflectionCache | None = getattr(state, "federation_reflection", None)
@@ -692,6 +701,11 @@ async def reflected_fleet_inventory(
     local_targets, remote_targets = _dedupe_explicit_hosts(
         resolver, hosts, alias_to_canonical,
     )
+    if activity_focus is not None and remote_targets:
+        raise ValueError(
+            "activity_focus requires direct host observation and is not supported "
+            "for remote hosts over federation reflection; pass transport='ssh'"
+        )
     cache: FederationReflectionCache | None = getattr(state, "federation_reflection", None)
     local_coverage = CoverageRound(state)
 
@@ -720,8 +734,19 @@ async def reflected_fleet_inventory(
                     "last_seen": None,
                 }
 
-    # Capture reflection snapshot AFTER local I/O so disconnect/expiry during await is observed.
-    snap = cache.snapshot() if cache is not None else None
+    # Capture route-scoped reflection snapshot AFTER local I/O without copying unrelated spokes.
+    wanted_routes_cf = {
+        _canonical_route(h, alias_to_canonical).casefold()
+        for h in (*local_targets, *remote_targets)
+    }
+    snap = (
+        cache.snapshot(
+            route_filter=lambda rh: _canonical_route(rh, alias_to_canonical).casefold()
+            in wanted_routes_cf,
+        )
+        if cache is not None
+        else None
+    )
     by_route_cf, _canonical = _group_reflected(snap, alias_to_canonical=alias_to_canonical)
     # Detect any remote connected spoke claiming a locally observed explicit host.
     for host in local_targets:
