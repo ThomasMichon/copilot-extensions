@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import shutil
 import time
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
+from typing import cast
 
 from . import activity, config as cfg, disposition_history, git_ops, handoff_trace
 from . import permissions, procs, tracking, venv_reclaim
@@ -44,8 +45,12 @@ def record_cleanup_fetch_freshness(
     repo: cfg.RepoConfig,
 ) -> None:
     """Record confirmed fetch freshness for the configured repo(s) backed by *repo*."""
+    record_confirmed = cast(
+        Callable[[str], None],
+        getattr(tracking, "record_repo_fetch_confirmed"),
+    )
     for repo_name in _fetched_repo_names(config, repo):
-        tracking.record_repo_fetch_confirmed(repo_name)
+        record_confirmed(repo_name)
 
 
 def fetch_cleanup_target(

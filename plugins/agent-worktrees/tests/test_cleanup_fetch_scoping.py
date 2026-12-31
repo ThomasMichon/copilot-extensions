@@ -7,16 +7,20 @@ import json
 import subprocess
 import types
 from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 
 from agent_worktrees import __main__ as cli
 from agent_worktrees import (
+    activity,
     cleanup_gc_cli,
     cleanup_reap,
+    finalize as fin,
     finalize_local,
     git_ops,
     output,
+    reclaim,
     resolve_system_cli,
     sessions,
     tracking,
@@ -25,13 +29,16 @@ from agent_worktrees import (
 from agent_worktrees import config as cfg
 
 S = git_ops.WorktreeState
+WorktreeStatus = Literal[
+    "active", "complete", "completed", "pushed", "finalizing", "finalized", "orphaned", "archived"
+]
 
 
 def _info(state: git_ops.WorktreeState, *, behind: int = 0) -> git_ops.WorktreeStateInfo:
     return git_ops.WorktreeStateInfo(state=state, ahead=0, behind=behind, dirty=0)
 
 
-def _record_freshness_spy(monkeypatch) -> list[str]:
+def _record_freshness_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     recorded: list[str] = []
     monkeypatch.setattr(tracking, "record_repo_fetch_confirmed", lambda repo: recorded.append(repo))
     return recorded
@@ -40,7 +47,7 @@ def _record_freshness_spy(monkeypatch) -> list[str]:
 class _ScopedCleanupEnv:
     """Self-contained cross-platform cleanup test fixture."""
 
-    def __init__(self, monkeypatch, tmp_path: Path, *, default_branch: str = "dev"):
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, default_branch: str = "dev") -> None:
         self.monkeypatch = monkeypatch
         self.root = tmp_path
         self.project_root = tmp_path / "project"
@@ -68,21 +75,30 @@ class _ScopedCleanupEnv:
         self.reaped: list[tuple[str, str]] = []
 
         class _Lock:
-            def __init__(self, *_a, **_k):
+            def __init__(self, *_a: Any, **_k: Any) -> None:
                 pass
 
-            def acquire(self):
+            def acquire(self) -> None:
                 pass
 
-            def release(self):
+            def release(self) -> None:
                 pass
 
-        monkeypatch.setattr(cli.cfg, "project_dir", lambda *_a, **_k: self.project_root)
-        monkeypatch.setattr(cli.cfg, "load_config", lambda *_a, **_k: self.config)
-        monkeypatch.setattr(cli.cfg, "tracking_dir", lambda *_a, **_k: self.tracking_dir)
+        def _reap(
+            rec: tracking.WorktreeRecord,
+            wt_info: git_ops.WorktreeStateInfo,
+            _repo: cfg.RepoConfig,
+            _td: Path,
+        ) -> tuple[int, list[str]]:
+            self.reaped.append((rec.worktree_id, wt_info.state.value))
+            return 0, []
+
+        monkeypatch.setattr(cfg, "project_dir", lambda *_a, **_k: self.project_root)
+        monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: self.config)
+        monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: self.tracking_dir)
         monkeypatch.setattr(cli, "_resolve_active_project", lambda *_a, **_k: ("copilot-extensions", self.anchor))
         monkeypatch.setattr(cli, "_cwd_is_inside_project", lambda *_a, **_k: True)
-        monkeypatch.setattr(cli.fin, "FinalizeLock", _Lock)
+        monkeypatch.setattr(fin, "FinalizeLock", _Lock)
         monkeypatch.setattr(git_ops, "has_remote", lambda *_a, **_k: True)
         monkeypatch.setattr(git_ops, "fetch", lambda *_a, **_k: None)
         monkeypatch.setattr(git_ops, "prune_worktrees", lambda *_a, **_k: None)
@@ -99,22 +115,24 @@ class _ScopedCleanupEnv:
         monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda value: value)
         monkeypatch.setattr(cli, "_hosted_session_blocks_cleanup", lambda _rec: False)
         monkeypatch.setattr(
-            cli.sessions,
+            sessions,
             "scan_sessions_fast",
             lambda _recs: sessions.SessionContext(active_sessions={}, turn_count={}),
         )
         monkeypatch.setattr(cli, "_build_active_paths", lambda *_a, **_k: set())
-        monkeypatch.setattr(cli.sessions, "_list_mux_sessions", lambda: {})
-        monkeypatch.setattr(cli.sessions, "_mux_session_activity", lambda: {})
-        monkeypatch.setattr(cli.reclaim, "live_bridge_worktrees", lambda: set())
-        monkeypatch.setattr(cli.activity, "log_event", lambda *_a, **_k: None)
-        monkeypatch.setattr(
-            cli,
-            "_reap_worktree",
-            lambda rec, wt_info, _repo, _td: (self.reaped.append((rec.worktree_id, wt_info.state.value)) or (0, [])),
-        )
+        monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: {})
+        monkeypatch.setattr(sessions, "_mux_session_activity", lambda: {})
+        monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
+        monkeypatch.setattr(activity, "log_event", lambda *_a, **_k: None)
+        monkeypatch.setattr(cli, "_reap_worktree", _reap)
 
-    def seed(self, wt_id: str = "wt1", *, status: str = "finalized", repo: str = "copilot-extensions") -> Path:
+    def seed(
+        self,
+        wt_id: str = "wt1",
+        *,
+        status: WorktreeStatus = "finalized",
+        repo: str = "copilot-extensions",
+    ) -> Path:
         wt_path = self.worktree_root / wt_id
         wt_path.mkdir(parents=True, exist_ok=True)
         rec = tracking.WorktreeRecord(
@@ -139,7 +157,9 @@ class _ScopedCleanupEnv:
         return path
 
 
-def test_reap_one_fetches_default_branch_and_records_freshness(monkeypatch, tmp_path):
+def test_reap_one_fetches_default_branch_and_records_freshness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     env = _ScopedCleanupEnv(monkeypatch, tmp_path, default_branch="dev")
     env.seed("wt1")
 
@@ -159,7 +179,9 @@ def test_reap_one_fetches_default_branch_and_records_freshness(monkeypatch, tmp_
     assert recorded == ["copilot-extensions"]
 
 
-def test_reap_one_untargeted_fetch_skips_freshness_stamp(monkeypatch, tmp_path):
+def test_reap_one_untargeted_fetch_skips_freshness_stamp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     env = _ScopedCleanupEnv(monkeypatch, tmp_path, default_branch="")
     env.seed("wt1")
 
@@ -179,11 +201,13 @@ def test_reap_one_untargeted_fetch_skips_freshness_stamp(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("force", [False, True])
-def test_reap_one_fetch_error_fails_closed_via_cli_json(capsys, monkeypatch, tmp_path, force):
+def test_reap_one_fetch_error_fails_closed_via_cli_json(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, force: bool,
+) -> None:
     env = _ScopedCleanupEnv(monkeypatch, tmp_path, default_branch="dev")
     yaml_path = env.seed("wt1")
 
-    def _boom(remote, *, cwd, branch=None, **_k):
+    def _boom(remote: str, *, cwd: str | Path, branch: str | None = None, **_k: Any) -> None:
         assert branch == "dev"
         raise git_ops.GitError(["git", "fetch", remote], 124, "fetch timed out")
 
@@ -213,7 +237,9 @@ def test_reap_one_fetch_error_fails_closed_via_cli_json(capsys, monkeypatch, tmp
     assert recorded == []
 
 
-def test_freshness_stamps_only_fetched_repo_and_supports_sole_entry_fallback(monkeypatch, tmp_path):
+def test_freshness_stamps_only_fetched_repo_and_supports_sole_entry_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     primary_repo = cfg.RepoConfig(
         anchor=str(tmp_path / "primary"),
         worktree_root=str(tmp_path / "wt-primary"),
@@ -252,7 +278,9 @@ def test_freshness_stamps_only_fetched_repo_and_supports_sole_entry_fallback(mon
     assert recorded == ["sole-repo"]
 
 
-def test_cmd_cleanup_fetches_default_branch_and_fails_closed_on_error(capsys, monkeypatch, tmp_path):
+def test_cmd_cleanup_fetches_default_branch_and_fails_closed_on_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     env = _ScopedCleanupEnv(monkeypatch, tmp_path, default_branch="dev")
     env.seed("wt1")
 
@@ -294,7 +322,9 @@ def test_cmd_cleanup_fetches_default_branch_and_fails_closed_on_error(capsys, mo
     assert recorded == []
 
 
-def test_cmd_gc_propagates_cleanup_fetch_failure_without_running_sweeps(monkeypatch, tmp_path):
+def test_cmd_gc_propagates_cleanup_fetch_failure_without_running_sweeps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     env = _ScopedCleanupEnv(monkeypatch, tmp_path, default_branch="dev")
     env.seed("wt1")
 
@@ -345,7 +375,9 @@ def test_cmd_gc_propagates_cleanup_fetch_failure_without_running_sweeps(monkeypa
     assert env.reaped == []
 
 
-def test_system_cleanup_scopes_fetch_and_handles_fetch_failures(monkeypatch, tmp_path):
+def test_system_cleanup_scopes_fetch_and_handles_fetch_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     env = _ScopedCleanupEnv(monkeypatch, tmp_path, default_branch="dev")
     env.seed("wt1")
 
@@ -372,7 +404,7 @@ def test_system_cleanup_scopes_fetch_and_handles_fetch_failures(monkeypatch, tmp
     pauses.clear()
     fetch_calls: list[str | None] = []
 
-    def _fail_second(remote, *, cwd, branch=None, **_k):
+    def _fail_second(remote: str, *, cwd: str | Path, branch: str | None = None, **_k: Any) -> None:
         fetch_calls.append(branch)
         if len(fetch_calls) == 2:
             raise git_ops.GitError(["git", "fetch"], 1, "second boom")
@@ -391,7 +423,9 @@ def test_system_cleanup_scopes_fetch_and_handles_fetch_failures(monkeypatch, tmp
     assert env.reaped == []
 
 
-def test_system_update_scopes_fetch_and_records_freshness_only_on_success(monkeypatch, tmp_path):
+def test_system_update_scopes_fetch_and_records_freshness_only_on_success(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     env = _ScopedCleanupEnv(monkeypatch, tmp_path, default_branch="dev")
     env.seed("wt1", status="active")
 
@@ -423,7 +457,9 @@ def test_system_update_scopes_fetch_and_records_freshness_only_on_success(monkey
     assert pauses == ["All worktrees are up to date."]
 
 
-def test_real_git_fetch_cleanup_target_fetches_only_default_branch_and_fails_closed(monkeypatch, tmp_path):
+def test_real_git_fetch_cleanup_target_fetches_only_default_branch_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """End-to-end local Git proof: only default_branch is fetched, and broken remote fails closed."""
     def _git(cwd: Path, *args: str) -> str:
         r = subprocess.run(
