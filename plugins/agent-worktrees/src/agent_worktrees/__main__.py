@@ -4561,8 +4561,9 @@ def reap_one(
             }
         )
 
-    if git_ops.has_remote(repo.remote, cwd=repo.anchor):
-        git_ops.fetch(repo.remote, cwd=repo.anchor)
+    from . import cleanup_reap
+    if fetch_err := cleanup_reap.fetch_cleanup_upstream(repo, repo_names=(rec.repo,) if rec.repo else ()):
+        return _result({"ok": False, "removed": False, "skipped": False, "reason": fetch_err})
     upstream = f"{repo.remote}/{repo.default_branch}"
 
     session_ctx = sessions.scan_sessions_fast([rec])

@@ -2,15 +2,52 @@
 
 from __future__ import annotations
 
+import inspect
 import shutil
 import time
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from typing import Any, cast
 
 from . import activity, config as cfg, disposition_history, git_ops, handoff_trace
 from . import permissions, procs, tracking, venv_reclaim
 from .checkout_data import preservation_hint, preservation_reason
 from .retirement_safety import retirement_blocker, same_pair
+
+
+def _fetch_accepts_branch(fetch_fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fetch_fn)
+    except (TypeError, ValueError):
+        return False
+    return "branch" in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
+def fetch_cleanup_upstream(
+    repo: cfg.RepoConfig,
+    *,
+    repo_names: Iterable[str] = (),
+) -> str | None:
+    """Refresh only ``repo.default_branch`` on ``repo.anchor`` for cleanup checks.
+
+    Returns ``None`` on success (or when ``repo.remote`` is absent) and an error
+    message on :class:`git_ops.GitError` so callers fail closed cleanly.
+    """
+    if not repo.remote or not git_ops.has_remote(repo.remote, cwd=repo.anchor):
+        return None
+    fetch_kwargs: dict[str, Any] = {"cwd": repo.anchor}
+    if repo.default_branch and _fetch_accepts_branch(git_ops.fetch):
+        fetch_kwargs["branch"] = repo.default_branch
+    try:
+        git_ops.fetch(repo.remote, **fetch_kwargs)
+    except git_ops.GitError as exc:
+        return f"fetch from '{repo.remote}' failed: {exc}"
+    record_confirmed = cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))
+    for name in dict.fromkeys(r for r in repo_names if r):
+        record_confirmed(name)
+    return None
 
 
 def reap_worktree(

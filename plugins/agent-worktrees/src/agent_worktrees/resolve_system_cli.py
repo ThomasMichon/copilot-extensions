@@ -106,7 +106,10 @@ def _system_cleanup(config: cfg.Config) -> int | None:
         _system_pause("No tracked worktrees.")
         return None
 
-    git_ops.fetch(repo.remote, cwd=repo.anchor)
+    from . import cleanup_reap
+    if fetch_err := cleanup_reap.fetch_cleanup_upstream(repo, repo_names={r.repo for r in records if r.repo}):
+        _system_pause(f"Cleanup aborted: {fetch_err}")
+        return None
     upstream = f"{repo.remote}/{repo.default_branch}"
     active_paths = _build_active_paths(records, copilot_only=False)
 
@@ -215,11 +218,11 @@ def _system_update(config: cfg.Config) -> int | None:
         _system_pause("No tracked worktrees.")
         return None
 
-    if git_ops.has_remote(repo.remote, cwd=repo.anchor):
-        try:
-            git_ops.fetch(repo.remote, cwd=repo.anchor)
-        except Exception:
-            pass
+    from . import cleanup_reap
+    try:
+        cleanup_reap.fetch_cleanup_upstream(repo, repo_names={r.repo for r in records if r.repo})
+    except Exception:
+        pass
 
     active_paths = _build_active_paths(records, copilot_only=False)
     eligible: list[tuple[tracking.WorktreeRecord, git_ops.WorktreeStateInfo]] = []

@@ -1,0 +1,9 @@
+{
+  "comment": "Scope cleanup fetches to repo.default_branch and fail closed cleanly on GitError (#17975)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
