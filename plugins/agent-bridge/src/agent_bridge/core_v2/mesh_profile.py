@@ -122,7 +122,10 @@ async def drain_venue_mesh_commands(
     async def settle() -> None:
         for close in tuple(transport._forwards):
             await close()
-        await transport.close_generated_profile_for_end()
+        try:
+            await transport.close_generated_profile_for_end()
+        except Exception as exc:
+            raise TransportUnavailableError("hosted-ssh-profile-cleanup-unconfirmed") from exc
 
     with transport._cleanup.draining(settle) as (task, commit):
         if not (await asyncio.wait({task}, timeout=timeout))[0]:

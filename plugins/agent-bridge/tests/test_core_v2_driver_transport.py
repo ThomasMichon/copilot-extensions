@@ -763,7 +763,7 @@ async def test_mesh_profile_close_refusal_is_retryable_without_changing_original
 
     monkeypatch.setattr(original, "close", close_once_refused)
     try:
-        with pytest.raises(OSError, match="private profile still held"):
+        with pytest.raises(TransportUnavailableError, match="ssh-profile-cleanup-unconfirmed"):
             async with drain_venue_mesh_commands(venue, timeout=1):
                 pytest.fail("placement release must wait for profile cleanup")
         assert old_path.is_file()
