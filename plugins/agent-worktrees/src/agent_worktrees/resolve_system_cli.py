@@ -11,7 +11,7 @@ import argparse
 
 from pathlib import Path
 
-from . import git_ops, sessions, tracking
+from . import cleanup_reap, git_ops, sessions, tracking
 from .checkout_hydration_catalog import is_dehydrated
 from . import config as cfg
 from . import worktree_git_facts
@@ -106,7 +106,9 @@ def _system_cleanup(config: cfg.Config) -> int | None:
         _system_pause("No tracked worktrees.")
         return None
 
-    git_ops.fetch(repo.remote, cwd=repo.anchor)
+    if fetch_err := cleanup_reap.fetch_cleanup_target(config, repo, require_remote=False):
+        _system_pause(fetch_err)
+        return None
     upstream = f"{repo.remote}/{repo.default_branch}"
     active_paths = _build_active_paths(records, copilot_only=False)
 
@@ -194,7 +196,9 @@ def _system_cleanup(config: cfg.Config) -> int | None:
         include_unused=include_unused,
         max_age_days=None,
     )
-    cmd_cleanup(cleanup_args)
+    if cmd_cleanup(cleanup_args) != 0:
+        _system_pause("Cleanup failed.")
+        return None
     _system_pause("Cleanup complete.")
     return None
 
@@ -216,10 +220,14 @@ def _system_update(config: cfg.Config) -> int | None:
         return None
 
     if git_ops.has_remote(repo.remote, cwd=repo.anchor):
+        branch = repo.default_branch or None
         try:
-            git_ops.fetch(repo.remote, cwd=repo.anchor)
+            git_ops.fetch(repo.remote, cwd=repo.anchor, branch=branch)
         except Exception:
             pass
+        else:
+            if branch:
+                cleanup_reap.record_cleanup_fetch_freshness(config, repo)
 
     active_paths = _build_active_paths(records, copilot_only=False)
     eligible: list[tuple[tracking.WorktreeRecord, git_ops.WorktreeStateInfo]] = []

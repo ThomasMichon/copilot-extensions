@@ -4526,6 +4526,7 @@ def reap_one(
     """
     # Import the owner directly so cleanup stays cluster-free.
     from . import cleanup_gc_cli as _cleanup_gc_cli
+    from . import cleanup_reap as _cleanup_reap
     from . import worktree_git_facts
 
     _revalidate_cleanup_safety = _self_override("_revalidate_cleanup_safety", _cleanup_gc_cli._revalidate_cleanup_safety)
@@ -4561,8 +4562,8 @@ def reap_one(
             }
         )
 
-    if git_ops.has_remote(repo.remote, cwd=repo.anchor):
-        git_ops.fetch(repo.remote, cwd=repo.anchor)
+    if fetch_err := _cleanup_reap.fetch_cleanup_target(config, repo):
+        return _result({"ok": False, "removed": False, "skipped": False, "reason": fetch_err})
     upstream = f"{repo.remote}/{repo.default_branch}"
 
     session_ctx = sessions.scan_sessions_fast([rec])

@@ -1,0 +1,9 @@
+{
+  "comment": "Scope cleanup fetches to default_branch, record confirmed fetch freshness, and fail closed cleanly on fetch error (#17975)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
