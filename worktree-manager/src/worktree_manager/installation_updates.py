@@ -83,6 +83,7 @@ def run_targeted_update(
     run = UpdateRun(trigger=trigger, automatic_trigger=automatic_trigger)
     try:
         if args.target == "worktree-manager":
+            from . import manager_update_check
             from .self_install import self_update
 
             with run.self_update_phase():
@@ -96,6 +97,10 @@ def run_targeted_update(
                 if failed:
                     run.say(f"Manager mux cutover failed: {cutover}", state="failed")
                 run.record_self_update(result.action, failed, str(cutover) if failed else result.reason)
+            try:
+                manager_update_check.invalidate()
+            except OSError:
+                pass
             return run.finish(0 if result.action in {"updated", "already-current"} and not failed else 1)
         from .update_orchestration import preflight_runtime_source
 
