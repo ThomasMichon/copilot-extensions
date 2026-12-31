@@ -1,0 +1,201 @@
+"""Local frontend custody for explicitly selected, newly registered far Hosts."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+import sys
+import threading
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar
+
+from zdd.diagnostics import process_start_time
+from zdd.private_peer import PeerProcess
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
+from zdd.private_unix import UnixChannel, UnixListener
+
+from . import host_registration as reg
+
+if sys.platform == "win32":  # pragma: no cover - native far-side placement is Linux-only
+    raise ImportError("far frontend placement requires a Linux registrar")
+
+if TYPE_CHECKING:
+    from .launch_v2 import LaunchRequest
+    from .launch_v2_host import Held
+
+CONTRACT = "copilot-driver.far-native-frontend"
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class FrontendPlacement:
+    """Trusted in-process launch selection, not a CLI, environment or wire option.
+
+    The receiving executable takes the private socket path, session ID and
+    launch ID as its final arguments. It receives no Host launch secret.
+    """
+
+    argv: tuple[str, ...] = field(repr=False)
+
+
+def _placement_directory(dirfd: int, request: LaunchRequest, held: Held) -> Path:
+    if not reg._str_match(request.session_id, reg._SID) or not reg._str_match(request.launch_id, reg._HEX32):
+        raise reg.RegistrationError("frontend-owner-refused")
+    try:
+        reg._check_dir(dirfd, 0o077)
+        directory = Path(os.readlink(f"/proc/self/fd/{dirfd}"))
+        actual = directory.stat(follow_symlinks=False)
+        pinned = os.fstat(dirfd)
+        lock = os.fstat(held.lock)
+        named_lock = os.stat(reg.HOST_LOCK, dir_fd=dirfd, follow_symlinks=False)
+        claim = reg.parse_claim(reg._read_entry(dirfd, f"{request.launch_id}.claim"))
+        if (
+            not directory.is_absolute()
+            or (actual.st_dev, actual.st_ino) != (pinned.st_dev, pinned.st_ino)
+            or not stat.S_ISREG(lock.st_mode)
+            or (lock.st_dev, lock.st_ino) != (named_lock.st_dev, named_lock.st_ino)
+            or not reg.same_instance(reg.instance_check(dirfd), request.recorded)
+            or held.host_pid != os.getpid() or held.host_sid != os.getsid(0)
+            or process_start_time(held.host_pid) != str(held.host_start_ticks)
+            or claim != {
+                "kind": "host", "host_pid": held.host_pid, "host_sid": held.host_sid,
+                "host_start_ticks": held.host_start_ticks, "boot_id": request.recorded["boot_id"],
+                "pidns": request.recorded["pidns"], "init_start": request.recorded["init_start"],
+            }
+        ):
+            raise reg.RegistrationError("frontend-owner-refused")
+        return directory
+    except (OSError, KeyError, TypeError, ValueError):
+        raise reg.RegistrationError("frontend-owner-refused") from None
+
+
+@dataclass(frozen=True, repr=False)
+class FrontendReceipt:
+    """Local placement evidence; no forwarded endpoint or ACP continuity claim."""
+
+    session_id: str
+    launch_id: str
+    boot_id: str
+    host_pid: int
+    host_start_ticks: int
+    frontend: PeerIdentity
+
+
+class PlacedFrontend:
+    """Retained exact frontend owned by the registering Host loop."""
+
+    def __init__(
+        self, dirfd: int, request: LaunchRequest, held: Held, reference: PeerProcess,
+    ) -> None:
+        self._dirfd, self._request, self._held = dirfd, request._replace(recorded=dict(request.recorded)), held
+        self._reference = reference
+        self._loop = asyncio.get_running_loop()
+
+    def receipt(self, deadline: Deadline) -> FrontendReceipt:
+        if asyncio.get_running_loop() is not self._loop:
+            raise reg.RegistrationError("frontend-owner-refused")
+        _placement_directory(self._dirfd, self._request, self._held)
+        if self._reference.exited(deadline):
+            raise reg.RegistrationError("frontend-peer-refused")
+        return FrontendReceipt(
+            self._request.session_id, self._request.launch_id, str(self._request.recorded["boot_id"]),
+            self._held.host_pid, self._held.host_start_ticks, self._reference.peer,
+        )
+
+    def close(self) -> None:
+        self._reference.close()
+
+
+_Spawn = Callable[..., Awaitable[asyncio.subprocess.Process]]
+
+
+async def _native_io(
+    worker: ThreadPoolExecutor, deadline: Deadline, cancellation: threading.Event,
+    operation: Callable[[], _T], *, discard: Callable[[_T], None] | None = None,
+) -> _T:
+    timeout = deadline.remaining()
+    pending = asyncio.get_running_loop().run_in_executor(worker, operation)
+    interrupted: asyncio.CancelledError | None = None
+    try:
+        ready, _ = await asyncio.wait({pending}, timeout=timeout)
+        if ready:
+            return pending.result()
+    except asyncio.CancelledError as error:
+        interrupted = error
+    cancellation.set()
+    while not pending.done():
+        try:
+            await asyncio.wait({pending})
+        except asyncio.CancelledError as error:
+            interrupted = error
+    if pending.exception() is None and discard is not None:
+        discard(pending.result())
+    if interrupted is not None:
+        raise interrupted
+    raise PrivateIPCError(Refusal.DEADLINE)
+
+
+async def place_frontend(
+    dirfd: int, request: LaunchRequest, held: Held, selection: FrontendPlacement, spawn: _Spawn,
+) -> PlacedFrontend:
+    """Launch one locally owned peer and consume one request bound to that launch."""
+    directory = _placement_directory(dirfd, request, held)
+    if (
+        type(selection) is not FrontendPlacement or type(selection.argv) is not tuple
+        or not selection.argv or any(type(arg) is not str or "\0" in arg for arg in selection.argv)
+        or not os.path.isabs(selection.argv[0])
+    ):
+        raise reg.RegistrationError("frontend-mode-refused")
+    endpoint = directory / "frontend.sock"
+    cancellation = threading.Event()
+    deadline = Deadline(5, cancelled=cancellation)
+    reference: PeerProcess | None = None
+    channel: UnixChannel | None = None
+    try:
+        with closing(UnixListener(endpoint)) as listener, ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="far-native-frontend",
+        ) as worker:
+            process = await asyncio.wait_for(
+                spawn(
+                    *selection.argv, str(endpoint), request.session_id, request.launch_id,
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL, env={"PATH": os.defpath},
+                ),
+                timeout=deadline.remaining(),
+            )
+            deadline.remaining()
+            birth = process_start_time(process.pid)
+            if birth is None or process.returncode is not None:
+                raise reg.RegistrationError("frontend-peer-refused")
+            peer = PeerIdentity(process.pid, birth, str(os.geteuid()))
+            accepted = await _native_io(
+                worker, deadline, cancellation, lambda: listener.accept(deadline, expected=peer),
+                discard=UnixChannel.close,
+            )
+            channel = accepted
+            wire = await _native_io(worker, deadline, cancellation, lambda: read_frame(accepted, deadline))
+            if type(wire) is not dict or type(wire.get("version")) is not int or wire != {
+                "contract": CONTRACT, "version": 1,
+                "session_id": request.session_id, "launch_id": request.launch_id,
+            }:
+                raise reg.RegistrationError("frontend-request-refused")
+            reference = channel.retain_peer(deadline)
+            placed = PlacedFrontend(dirfd, request, held, reference)
+            placed.receipt(deadline)
+            await _native_io(worker, deadline, cancellation, lambda: write_frame(accepted, {"placed": True}, deadline))
+            placed.receipt(deadline)
+            reference = None
+            return placed
+    except PrivateIPCError:
+        raise reg.RegistrationError("frontend-peer-refused") from None
+    finally:
+        cancellation.set()
+        if channel is not None:
+            channel.close()
+        if reference is not None:
+            reference.close()

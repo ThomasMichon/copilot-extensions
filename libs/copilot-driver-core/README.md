@@ -238,6 +238,25 @@ attachments do not expose this channel: their grants/tickets are not consumed
 and no legacy inspection fallback is attempted. This is source/artifact support,
 not native, installed or external-venue qualification.
 
+### Explicit far-side frontend placement
+
+The Linux v2 registrar's in-process `run_child(..., frontend=...)` seam can
+start one selected local frontend with a new launch. The registrar checks its
+original session-directory lock, claim and native Host incarnation, then
+authenticates the exact process it started over a one-shot Unix listener.
+The request names the original session and launch; it conveys no identity or
+authority by itself. Refusal leaves the new launch unpublished and keeps
+ordinary v2 behavior unchanged. The frontend lives under the same Host
+lifetime owner, not the SSH invocation.
+
+The placement reply acknowledges only a local native frontend. The exact
+receipt stays with the registrar; no launch credential, endpoint or
+callback state travels over the placement channel. The ordinary v2
+authenticated forward remains separate. No CLI switch, capability
+advertisement, live opt-in, incumbent retrofit, or ACP handback is wired
+by this seam. A future receiving owner must independently verify the data
+forward and exact near-side session, cursor and protected callback occurrence.
+
 Capability-selected ordinary Bridge receiving uses that already-joined public
 SDK session. It does not construct or reacquire a private headed/remote controller
 to deliver queue/steer input. Native target/loadout checks and original one-shot

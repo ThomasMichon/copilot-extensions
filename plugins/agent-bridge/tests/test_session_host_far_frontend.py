@@ -1,0 +1,182 @@
+"""Source-only far frontend placement under the real v2 launch registrar."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+pytestmark = [
+    pytest.mark.portfolio_tier("T2"),
+    pytest.mark.effect("filesystem"),
+    pytest.mark.effect("process"),
+    pytest.mark.effect("network"),
+    pytest.mark.contract("agent_remote_driver.session_host.far_frontend"),
+]
+
+if sys.platform != "linux":
+    pytest.skip("native far frontend custody is Linux-only", allow_module_level=True)
+
+from agent_remote_driver.session_host import host_registration as reg
+from agent_remote_driver.session_host import launch_v2, launch_v2_host
+from agent_remote_driver.session_host.far_frontend import FrontendPlacement, place_frontend
+from test_session_host_launch_v2 import (
+    _LAUNCH, _OTHER, _SID, _env, _inspect_and_terminate, _kill_host, _launch_args, _secret,
+    _session, _session_members, _wait_gone, _workspace,
+)
+
+_FRONTEND = """
+import os, signal, sys
+from contextlib import closing
+from pathlib import Path
+from zdd.diagnostics import process_start_time
+from zdd.private_protocol import Deadline, PeerIdentity, read_frame, write_frame
+from zdd.private_unix import connect
+mode, address, sid, launch = sys.argv[1:]
+parent = os.getppid()
+if mode == "foreign-peer":
+    helper = os.fork()
+    if helper:
+        os.waitpid(helper, 0)
+        signal.pause()
+deadline = Deadline(3)
+with closing(connect(Path(address), PeerIdentity(parent, process_start_time(parent), str(os.geteuid())), deadline)) as channel:
+    wire = {"contract": "copilot-driver.far-native-frontend", "version": 1, "session_id": sid, "launch_id": launch}
+    if mode == "foreign-launch":
+        wire["launch_id"] = "0" * 32
+    elif mode == "claim-continuity":
+        wire["callback"] = "unknown"
+    write_frame(channel, wire, deadline)
+    if read_frame(channel, deadline) != {"placed": True}:
+        raise SystemExit(2)
+signal.pause()
+"""
+
+_LAUNCH_WITH_FRONTEND = """
+import functools, json, sys
+from agent_remote_driver.session_host import launch_v2, launch_v2_host
+from agent_remote_driver.session_host.far_frontend import FrontendPlacement
+launch_v2_host.run_child = functools.partial(
+    launch_v2_host.run_child, frontend=FrontendPlacement((sys.executable, "-c", sys.argv[1], sys.argv[2])),
+)
+try:
+    print(json.dumps(launch_v2.launch(sys.argv[3:])), flush=True)
+except launch_v2.reg.RegistrationError as error:
+    print(json.dumps({"error": error.code}), flush=True)
+    raise SystemExit(2) from None
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["exact", "foreign-launch", "foreign-peer", "claim-continuity"])
+async def test_new_native_frontend_is_owned_before_v2_host_publication(
+    mode: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="fh-", dir="/tmp") as name:
+        home = Path(name)
+        monkeypatch.setenv("HOME", name)
+        instance = cast(dict[str, Any], reg.prepare_launch(_SID)["instance"])
+        key, stdin = _secret()
+        launched = None
+        try:
+            done = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-c", _LAUNCH_WITH_FRONTEND, _FRONTEND, mode,
+                 *_launch_args(instance, _workspace(home))[1:]],
+                env=_env(home), input=stdin, capture_output=True, timeout=15, start_new_session=True,
+            )
+            response = json.loads(done.stdout)
+            session = _session(home)
+            assert not (session / "frontend.sock").exists()
+            if mode != "exact":
+                reason = "frontend-peer-refused" if mode == "foreign-peer" else "frontend-request-refused"
+                assert done.returncode == 2 and response == {"error": reason}
+                assert not (session / f"{_LAUNCH}.json").exists()
+                claim = reg.parse_claim((session / f"{_LAUNCH}.claim").read_bytes())
+                assert claim is not None and _wait_gone(int(str(claim["host_pid"])))
+                return
+            assert done.returncode == 0
+            launched = response
+            proxy: list[int] = []
+
+            def check_frontend(ready: dict[str, Any], _: str, snapshot: dict[str, Any]) -> None:
+                proxies = set(_session_members(ready["host_sid"])) - {ready["host_pid"], snapshot["child_pid"]}
+                assert len(proxies) == 1
+                proxy.extend(proxies)
+                assert key.encode() not in Path(f"/proc/{proxy[0]}/environ").read_bytes()
+                assert snapshot["max_seq"] == snapshot["frontend_ack"] == 0
+
+            _, outcome = await _inspect_and_terminate(launched, key, before_stop=check_frontend)
+            assert outcome == ("complete", 0)
+            assert _wait_gone(launched["host_pid"]) and _wait_gone(proxy[0])
+            assert not (session / f"{_LAUNCH}.json").exists()
+        finally:
+            _kill_host(launched)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["missing", "foreign", "stale"])
+async def test_native_placement_refuses_unowned_launch_before_spawn(
+    owner: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    instance = cast(dict[str, Any], reg.prepare_launch(_SID)["instance"])
+    request = launch_v2.parse_request(_launch_args(instance, _workspace(tmp_path))[1:])
+
+    async def no_spawn(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
+        pytest.fail("unowned placement reached process creation")
+
+    with reg.session_dir(_SID, create=False) as dirfd:
+        assert dirfd is not None
+        held = launch_v2_host._acquire(dirfd, _LAUNCH, request.recorded, subreaper=lambda: True)
+        original_lock = held.lock
+        try:
+            if owner == "missing":
+                reg.remove_launch_files(dirfd, _LAUNCH)
+            elif owner == "foreign":
+                held = held._replace(host_pid=os.getppid())
+            else:
+                held = held._replace(host_start_ticks=held.host_start_ticks + 1)
+            with pytest.raises(reg.RegistrationError, match="frontend-owner-refused"):
+                await place_frontend(
+                    dirfd, request, held, FrontendPlacement((sys.executable, "-c", _FRONTEND)), no_spawn,
+                )
+            assert not (_session(home) / "frontend.sock").exists()
+        finally:
+            os.close(original_lock)
+
+
+def test_native_frontend_opt_in_cannot_enroll_an_incumbent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    instance = cast(dict[str, Any], reg.prepare_launch(_SID)["instance"])
+    _, stdin = _secret()
+    with reg.session_dir(_SID, create=False) as dirfd:
+        assert dirfd is not None
+        held = launch_v2_host._acquire(dirfd, _LAUNCH, instance, subreaper=lambda: True)
+        try:
+            session = _session(home)
+            original_claim = (session / f"{_LAUNCH}.claim").read_bytes()
+            done = subprocess.run(
+                [sys.executable, "-c", _LAUNCH_WITH_FRONTEND, _FRONTEND, "exact",
+                 *_launch_args(instance, _workspace(tmp_path), _OTHER)[1:]],
+                env=_env(home), input=stdin, capture_output=True, timeout=15, start_new_session=True,
+            )
+            assert done.returncode == 2 and json.loads(done.stdout) == {"error": "busy"}
+            assert (session / f"{_LAUNCH}.claim").read_bytes() == original_claim
+            assert not (session / f"{_OTHER}.claim").exists()
+            assert not (session / "frontend.sock").exists()
+        finally:
+            os.close(held.lock)
