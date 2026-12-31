@@ -189,7 +189,7 @@ unresolved mechanics rather than treat recommendations as settled API.
 ### Phase 5 - Prove the complete operator flow (#13785)
 
 - [x] Add `(D)`, visible hold/refusal reasons, auto/manual policy and manual Manager actions (#17274, #17688).
-- [ ] Qualify native Windows and Linux/WSL flows, storage reduction and resume cost with disposable fixtures (storage/latency/controls/agenda-doctor proved on Windows and WSL2 Linux; live native mux/Bridge concurrent-resume remains open).
+- [ ] Qualify native Windows and Linux/WSL flows, storage reduction and resume cost with disposable fixtures (Windows storage/latency/controls/agenda-doctor and hosted native PSMux+Bridge concurrent-resume qualified in run `52965117447`; WSL2 Linux storage/latency/controls/agenda-doctor proved; Linux `tmux` PTY concurrent-resume remains open).
 - [x] Publish implementation and update reality docs only after their actual behavior is proved.
 
 ## Validation Plan
@@ -213,7 +213,7 @@ unresolved mechanics rather than treat recommendations as settled API.
 - [x] Failure injection at each persisted transition is recoverable, including a failed final catalog removal.
 - [x] Removing operational tracking in an isolated fixture permits catalog-based reconstruction without fabricated authority.
 - [x] Passive reads never hydrate; no claim, PR, effort, session or pair is concluded by checkout absence.
-- [ ] Concurrent dehydration and real mux/Bridge entry cannot remove a live checkout or start duplicate agents.
+- [ ] Concurrent dehydration and real mux/Bridge entry cannot remove a live checkout or start duplicate agents (Windows native PSMux+Bridge qualified in hosted run `52965117447`; Linux `tmux` PTY follow-up remains open).
 - [x] Fresh native fixtures, supported mixed providers and rollback produce truthful results; measure bytes and cold/warm latency.
 
 ## Proposal
@@ -355,3 +355,4 @@ kickoff; the full capability remains future work under #13781.
   fixture results, not a native Linux/WSL qualification, an installed
   rollout or a storage/latency measurement; those remain with #13785.
 - 2026-12-31: [Phase 5 controls, native Windows + WSL2 Linux qualification, and regression fixes](journal/2026/12.31-phase5-native-qualification.md) (#13785).
+- 2026-12-31: [Hosted Windows native PSMux + Bridge concurrent-resume qualification (`run 52965117447`) and `code="busy"` CLI fix](journal/2026/12.31-hosted-windows-concurrent-resume-qualification.md) (#13784, #13785).
