@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -36,6 +38,8 @@ from agent_bridge.auto_adopt import (
 from agent_bridge.client import BridgeClient
 from agent_bridge.install_paths import CONFIG_DIR_ENV, INSTALL_DIR_ENV
 
+_DUMMY_RUNTIME_IDENTITY = f"{'a' * 32}:{'b' * 64}"
+
 
 def _make_complete_slot(
     install_root: Path,
@@ -49,13 +53,16 @@ def _make_complete_slot(
     receipt_state: str = "installed",
     with_interpreter: bool = True,
     supports_auto_adopt_request: bool = True,
+    with_retention_bootstrap: bool = True,
 ) -> Path:
     slot = install_root / "versions" / version
     slot.mkdir(parents=True, exist_ok=True)
     if with_complete:
         ver = version if complete_version is None else complete_version
+        payload_hash = hashlib.sha256(ver.encode("utf-8")).hexdigest()
         (slot / ".install-complete.json").write_text(
-            f'{{"version": "{ver}", "completed_at": "2026-12-30T00:00:00Z", "pid": 123}}',
+            f'{{"version": "{ver}", "completed_at": "2026-12-30T00:00:00Z", '
+            f'"pid": 123, "payload_hash": "{payload_hash}"}}',
             encoding="utf-8",
         )
     if with_receipt:
@@ -84,6 +91,12 @@ def _make_complete_slot(
         venue_cli.write_text('parser.add_argument("--auto-adopt-request")\n', encoding="utf-8")
     else:
         venue_cli.write_text('parser.add_argument("--reconcile-serving")\n', encoding="utf-8")
+    if with_retention_bootstrap:
+        bootstrap = slot / ".runtime-bootstrap"
+        bootstrap.mkdir(parents=True, exist_ok=True)
+        (bootstrap / "runtime_launcher.py").write_text("# stub launcher\n", encoding="utf-8")
+        (bootstrap / "versioned_runtime.py").write_text("# stub vr\n", encoding="utf-8")
+        (bootstrap / "runtime-generation").write_text("a" * 32 + "\n", encoding="utf-8")
     return slot
 
 
@@ -169,6 +182,205 @@ def test_pid_alive_uses_windows_safe_diagnostics_never_os_kill(
     assert auto_adopt._pid_alive(12345) is True
 
 
+def test_bridge_daemon_argv_recognizes_runtime_launcher_bootstrap(tmp_path: Path) -> None:
+    from agent_bridge.service_process_identity import bridge_daemon_argv
+
+    launcher = str((tmp_path / "runtime_launcher.py").resolve())
+    assert bridge_daemon_argv([
+        sys.executable, "-I", "-S", "-B", "-X", "utf8",
+        launcher, "--runtime-identity", _DUMMY_RUNTIME_IDENTITY,
+        "-m", "agent_bridge", "start", "--port", "9280", "--passive",
+    ]) is True
+    # Relative launcher path or non-start subcommand must be rejected.
+    assert bridge_daemon_argv([
+        sys.executable, "-I", "-S", "-B",
+        "runtime_launcher.py", "--runtime-identity", _DUMMY_RUNTIME_IDENTITY,
+        "-m", "agent_bridge", "start",
+    ]) is False
+    assert bridge_daemon_argv([
+        sys.executable, "-I", "-S", "-B",
+        launcher, "--runtime-identity", _DUMMY_RUNTIME_IDENTITY,
+        "-m", "agent_bridge", "deploy", "--reconcile-serving",
+    ]) is False
+
+
+def test_evaluate_defers_slot_without_retention_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    _, root = _setup_app_root(tmp_path, selected_version=None)
+    _make_complete_slot(
+        root, "1.99.1", platform_name="win32", with_retention_bootstrap=False,
+    )
+    (root / "current-version").write_text("1.99.1", encoding="utf-8")
+    ev = evaluate_auto_adopt_candidate(
+        running_version="1.99.0", install_root=root, config_root=root, platform_name="win32",
+    )
+    assert ev.state == "deferred"
+    assert ev.reason == "slot_retention_bootstrap_missing"
+    assert ev.plan is None
+
+
+def test_watcher_settles_uncertain_spawn_via_owned_handle_and_via_durable_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = AutoAdoptPlan(
+        install_root=tmp_path,
+        config_root=tmp_path,
+        target_version="1.99.1",
+        slot_dir=tmp_path / "versions" / "1.99.1",
+        slot_python=Path(sys.executable),
+        runtime_launcher=(
+            tmp_path / "versions" / "1.99.1" / ".runtime-bootstrap" / "runtime_launcher.py"
+        ),
+        runtime_identity=_DUMMY_RUNTIME_IDENTITY,
+        incumbent_pid=os.getpid(),
+        incumbent_process_start_time="123456789",
+        incumbent_generation=1,
+        incumbent_version="1.99.0",
+    )
+    settings = AutoAdoptSettings(
+        enabled=True,
+        initial_delay_seconds=0.05,
+        poll_seconds=0.05,
+        health_timeout_seconds=10.0,
+        drain_timeout_seconds=2.0,
+        backoff_base_seconds=10.0,
+        backoff_max_seconds=30.0,
+    )
+
+    # Case A: owned un-admitted child handle on uncertain error -> terminated & settled -> backoff.
+    class _OwnedChild:
+        def __init__(self) -> None:
+            self.exited = False
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return 1 if self.exited else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.exited = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 1
+
+    owned = _OwnedChild()
+
+    class _OwnedUncertainError(RuntimeError):
+        process_created = True
+        cleanup_confirmed = False
+        admission_sent = False
+        process = owned
+
+    attempt_ids: list[str] = []
+
+    def _spawn_a(_plan: AutoAdoptPlan, *, attempt_id: str, settings: AutoAdoptSettings) -> Any:
+        attempt_ids.append(attempt_id)
+        (tmp_path / f"auto-adopt-request-{attempt_id}.json").write_text("{}", encoding="utf-8")
+        raise _OwnedUncertainError("commit failed before admission")
+
+    monkeypatch.setattr(
+        auto_adopt,
+        "evaluate_auto_adopt_candidate",
+        lambda: AutoAdoptEvaluation("ready", None, target_version="1.99.1", plan=plan),
+    )
+    monkeypatch.setattr(auto_adopt, "spawn_auto_adopt_reconcile", _spawn_a)
+    app_a = SimpleNamespace(
+        state=SimpleNamespace(
+            ready=True,
+            shutting_down=False,
+            uvicorn_server=SimpleNamespace(should_exit=False),
+            session_manager=SimpleNamespace(is_draining=False),
+            auto_adopt_status=default_auto_adopt_status(enabled=True),
+        )
+    )
+
+    async def _run_case_a() -> None:
+        task = asyncio.create_task(run_auto_adopt_loop(cast(Any, app_a), None, settings=settings))
+        try:
+            deadline = time.monotonic() + 2.0
+            while (
+                app_a.state.auto_adopt_status["state"] != "backoff"
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.02)
+            assert owned.terminated is True
+            assert len(attempt_ids) == 1
+            assert app_a.state.auto_adopt_status["state"] == "backoff"
+            assert app_a.state.auto_adopt_status["last_reason"] == "spawn_recovered_after_exit"
+            assert not (tmp_path / f"auto-adopt-request-{attempt_ids[0]}.json").exists()
+        finally:
+            task.cancel()
+            await task
+
+    asyncio.run(_run_case_a())
+
+    # Case B: no owned handle, helper later writes durable rolled_back outcome -> clears block.
+    attempt_ids_b: list[str] = []
+
+    class _DetachedUncertainError(RuntimeError):
+        process_created = True
+        cleanup_confirmed = False
+        admission_sent = True
+
+    def _spawn_b(_plan: AutoAdoptPlan, *, attempt_id: str, settings: AutoAdoptSettings) -> Any:
+        attempt_ids_b.append(attempt_id)
+        (tmp_path / f"auto-adopt-request-{attempt_id}.json").write_text("{}", encoding="utf-8")
+        raise _DetachedUncertainError("broker dropped reply")
+
+    monkeypatch.setattr(auto_adopt, "spawn_auto_adopt_reconcile", _spawn_b)
+    app_b = SimpleNamespace(
+        state=SimpleNamespace(
+            ready=True,
+            shutting_down=False,
+            uvicorn_server=SimpleNamespace(should_exit=False),
+            session_manager=SimpleNamespace(is_draining=False),
+            auto_adopt_status=default_auto_adopt_status(enabled=True),
+        )
+    )
+
+    async def _run_case_b() -> None:
+        task = asyncio.create_task(run_auto_adopt_loop(cast(Any, app_b), None, settings=settings))
+        try:
+            deadline = time.monotonic() + 2.0
+            while (
+                app_b.state.auto_adopt_status["state"] != "blocked"
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.02)
+            assert app_b.state.auto_adopt_status["state"] == "blocked"
+            assert len(attempt_ids_b) == 1
+            # Helper later finishes and records a clean rollback outcome.
+            auto_adopt.write_auto_adopt_outcome(
+                tmp_path,
+                {
+                    "schema_version": 1,
+                    "attempt_id": attempt_ids_b[0],
+                    "target_version": "1.99.1",
+                    "outcome": "rolled_back",
+                    "rolled_back": True,
+                    "reason": "drain_timeout",
+                },
+            )
+            deadline = time.monotonic() + 2.0
+            while (
+                app_b.state.auto_adopt_status["state"] != "backoff"
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.02)
+            assert len(attempt_ids_b) == 1
+            assert app_b.state.auto_adopt_status["state"] == "backoff"
+            assert app_b.state.auto_adopt_status["last_outcome"] == "rolled_back"
+            assert app_b.state.auto_adopt_status["last_reason"] == "drain_timeout"
+            assert not (tmp_path / f"auto-adopt-request-{attempt_ids_b[0]}.json").exists()
+        finally:
+            task.cancel()
+            await task
+
+    asyncio.run(_run_case_b())
+
+
 def test_evaluate_defers_historical_slot_without_auto_adopt_request_support(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -199,6 +411,10 @@ def test_spawn_retains_request_on_uncertain_error_and_retries_confirmed_preadmis
         target_version="1.99.1",
         slot_dir=tmp_path / "versions" / "1.99.1",
         slot_python=Path(sys.executable),
+        runtime_launcher=(
+            tmp_path / "versions" / "1.99.1" / ".runtime-bootstrap" / "runtime_launcher.py"
+        ),
+        runtime_identity=_DUMMY_RUNTIME_IDENTITY,
         incumbent_pid=os.getpid(),
         incumbent_process_start_time="123456789",
         incumbent_generation=1,
@@ -427,6 +643,10 @@ def test_pre_spawn_error_backs_off_instead_of_permanent_block(
                 target_version="1.99.1",
                 slot_dir=tmp_path / "versions" / "1.99.1",
                 slot_python=Path(sys.executable),
+                runtime_launcher=(
+                    tmp_path / "versions" / "1.99.1" / ".runtime-bootstrap" / "runtime_launcher.py"
+                ),
+                runtime_identity=_DUMMY_RUNTIME_IDENTITY,
                 incumbent_pid=os.getpid(),
                 incumbent_process_start_time="start-1",
                 incumbent_generation=1,
@@ -827,6 +1047,10 @@ def test_watcher_loop_single_flight_non_adoption_backoff_and_target_reset(
                 target_version=ver,
                 slot_dir=tmp_path / "versions" / ver,
                 slot_python=Path(sys.executable),
+                runtime_launcher=(
+                    tmp_path / "versions" / ver / ".runtime-bootstrap" / "runtime_launcher.py"
+                ),
+                runtime_identity=_DUMMY_RUNTIME_IDENTITY,
                 incumbent_pid=os.getpid(),
                 incumbent_process_start_time="start-1",
                 incumbent_generation=1,
@@ -940,6 +1164,10 @@ def test_watcher_loop_blocks_on_uncertain_spawn(
                 target_version="1.99.1",
                 slot_dir=tmp_path / "versions" / "1.99.1",
                 slot_python=Path(sys.executable),
+                runtime_launcher=(
+                    tmp_path / "versions" / "1.99.1" / ".runtime-bootstrap" / "runtime_launcher.py"
+                ),
+                runtime_identity=_DUMMY_RUNTIME_IDENTITY,
                 incumbent_pid=os.getpid(),
                 incumbent_process_start_time="start-1",
                 incumbent_generation=1,
@@ -1000,19 +1228,11 @@ def test_pinned_auto_adopt_request_defers_under_lock_if_selection_changed(
 ) -> None:
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     _, root = _setup_app_root(tmp_path, incumbent_version="1.99.0", selected_version="1.99.1")
-    slot_dir = root / "versions" / "1.99.1"
-    plan = AutoAdoptPlan(
-        install_root=root.resolve(),
-        config_root=root.resolve(),
-        target_version="1.99.1",
-        slot_dir=slot_dir.resolve(),
-        slot_python=slot_dir / ".venv" / "Scripts" / "python.exe",
-        incumbent_pid=os.getpid(),
-        incumbent_process_start_time=diagnostics.process_start_time(os.getpid()) or "s",
-        incumbent_generation=1,
-        incumbent_version="1.99.0",
+    ev = evaluate_auto_adopt_candidate(
+        running_version="1.99.0", install_root=root, config_root=root, platform_name="win32",
     )
-    req_path = write_auto_adopt_request(plan, attempt_id="deadbeef01")
+    assert ev.plan is not None
+    req_path = write_auto_adopt_request(ev.plan, attempt_id="deadbeef01")
     req = auto_adopt.read_auto_adopt_request(req_path)
 
     # Simulate executing inside slot 1.99.1, then selection changes before cutover.
@@ -1166,17 +1386,78 @@ def _current_site_packages_paths() -> list[str]:
     return paths
 
 
+def _populate_immutable_site_packages(site_packages: Path) -> None:
+    """Copy self-contained runtime dependencies into *site_packages* (zero `.pth` redirects).
+
+    ``versioned_runtime.require_immutable_environment`` rejects `.pth` files or
+    editable redirects pointing outside the slot, so real-process slots receive
+    ordinary in-slot copies of the test venv's third-party & workspace sibling
+    distributions.
+    """
+    src_bridge_pkg = Path(agent_bridge.__file__).resolve().parent
+    src_bridge_root = src_bridge_pkg.parent
+    venv_sp = Path(sys.prefix).resolve() / "Lib" / "site-packages"
+    if venv_sp.is_dir():
+        for entry in venv_sp.iterdir():
+            name = entry.name
+            if name in ("__pycache__", "agent_bridge", "_pytest", "pytest", "pip"):
+                continue
+            if (
+                name.endswith(".pth")
+                or name.startswith("agent_bridge-")
+                or name.startswith("__editable__")
+            ):
+                continue
+            if name.endswith(".dist-info") and (entry / "direct_url.json").exists():
+                # Editable workspace dist-info is copied below without direct_url redirects.
+                dest_di = site_packages / name
+                shutil.copytree(
+                    entry,
+                    dest_di,
+                    ignore=shutil.ignore_patterns("direct_url.json", "__pycache__"),
+                )
+                continue
+            dest = site_packages / name
+            if entry.is_dir():
+                shutil.copytree(
+                    entry, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                )
+            elif entry.is_file():
+                shutil.copy2(entry, dest)
+    # Materialize workspace editable sibling libraries (`libs/*/src/*`) directly as
+    # ordinary packages inside the slot's site-packages.
+    repo_root = Path(__file__).resolve().parents[3]
+    libs_dir = repo_root / "libs"
+    if libs_dir.is_dir():
+        for lib_src in libs_dir.glob("*/src"):
+            if lib_src.resolve() == src_bridge_root:
+                continue
+            for pkg in lib_src.iterdir():
+                if pkg.name == "__pycache__" or pkg.name.endswith(".egg-info"):
+                    continue
+                dest = site_packages / pkg.name
+                if dest.exists():
+                    continue
+                if pkg.is_dir():
+                    shutil.copytree(
+                        pkg, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                    )
+                elif pkg.is_file() and pkg.suffix == ".py":
+                    shutil.copy2(pkg, dest)
+
+
 def _build_real_windows_slot(
     install_root: Path,
     version: str,
     *,
     extra_sitecustomize: str | None = None,
 ) -> tuple[Path, Path]:
-    """Build a genuine isolated Windows `.venv` slot with real `agent_bridge` package & metadata.
+    """Build a genuine isolated Windows `.venv` slot admitted by `versioned_runtime`.
 
-    Both `sys.prefix` and `agent_bridge.__file__` reside strictly inside
-    ``<install_root>/versions/<version>/.venv`` so ``-I -B -X utf8`` and
-    ``_executing_in_selected_slot`` run identically to production slots.
+    All packages and metadata reside strictly inside
+    ``<install_root>/versions/<version>/.venv`` (zero `.pth` redirects) with
+    canonical `.runtime-bootstrap` companions so ``runtime_launcher.py`` acquires
+    a real OS-backed ``retention_lease`` for both helper and passive successor.
     """
     slot = install_root / "versions" / version
     venv_dir = slot / ".venv"
@@ -1191,6 +1472,7 @@ def _build_real_windows_slot(
     assert slot_python.is_file()
 
     site_packages = venv_dir / "Lib" / "site-packages"
+    _populate_immutable_site_packages(site_packages)
     # Copy the real `agent_bridge` package into the slot's own site-packages.
     src_bridge_pkg = Path(agent_bridge.__file__).resolve().parent
     shutil.copytree(
@@ -1208,18 +1490,12 @@ def _build_real_windows_slot(
     (dist_info / "INSTALLER").write_text("uv\n", encoding="utf-8")
     (dist_info / "RECORD").write_text("", encoding="utf-8")
 
-    # Add the test environment's third-party & workspace sibling libs via a .pth
-    # file *after* slot site-packages so slot's own agent_bridge & dist-info win
-    # even under `-I` (isolated mode preserves site-packages .pth processing).
-    pth_lines = _current_site_packages_paths()
-    (site_packages / "zz_test_deps.pth").write_text(
-        "\n".join(pth_lines) + "\n", encoding="utf-8",
-    )
     if extra_sitecustomize:
         (site_packages / "sitecustomize.py").write_text(extra_sitecustomize, encoding="utf-8")
 
     complete_line = (
-        f'{{"version": "{version}", "completed_at": "2026-12-30T00:00:00Z", "pid": {os.getpid()}}}'
+        f'{{"version": "{version}", "completed_at": "2026-12-30T00:00:00Z", '
+        f'"pid": {os.getpid()}, "payload_hash": "{hashlib.sha256(version.encode()).hexdigest()}"}}'
     )
     (slot / ".install-complete.json").write_text(
         complete_line,
@@ -1229,6 +1505,30 @@ def _build_real_windows_slot(
         json.dumps({"state": "installed", "version": version}),
         encoding="utf-8",
     )
+    # Install the canonical slot-local `.runtime-bootstrap` companions so both
+    # helper and passive successor execute through `runtime_launcher.py` with
+    # independent OS-backed `retention_lease` protection.
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    bootstrap = slot / ".runtime-bootstrap"
+    bootstrap.mkdir(parents=True, exist_ok=True)
+    for helper in (
+        "runtime_launcher.py",
+        "_short_runtime_slot.py",
+        "versioned_runtime.py",
+        "versioned_runtime_cache.py",
+        "versioned_runtime_construction.py",
+        "versioned_runtime_fingerprint.py",
+        "versioned_runtime_identity.py",
+        "versioned_runtime_leases.py",
+        "versioned_runtime_publication.py",
+        "versioned_runtime_readiness.py",
+        "versioned_runtime_source.py",
+    ):
+        src_helper = scripts_dir / helper
+        if src_helper.is_file():
+            shutil.copy2(src_helper, bootstrap / helper)
+    gen_hex = hashlib.sha256(f"gen-{version}".encode()).hexdigest()[:32]
+    (bootstrap / "runtime-generation").write_text(gen_hex + "\n", encoding="utf-8")
     return slot, slot_python
 
 
@@ -1484,10 +1784,28 @@ def test_windows_real_process_auto_adopt_chain_and_session_continuity(tmp_path: 
             for m in msgs2.get("messages", [])
         )
 
-        # Third publication: prove the cutover-promoted (--passive) 1.99.1 daemon
-        # itself automatically adopts 1.99.2!
+        # Third publication: build 1.99.2, move BOTH selectors (`current-version`
+        # AND `last-known-good`) away from `1.99.1`, and prove canonical cleanup
+        # REFUSES to reclaim `versions/1.99.1` while the auto-adopted `1.99.1`
+        # successor holds its independent OS-backed `retention_lease`!
         _build_real_windows_slot(install_root, "1.99.2")
+        (install_root / "last-known-good").write_text("1.99.2", encoding="utf-8")
         _publish_selector(install_root, "1.99.2")
+
+        vr_path = (
+            install_root / "versions" / "1.99.2" / ".runtime-bootstrap" / "versioned_runtime.py"
+        )
+        vr_spec = importlib.util.spec_from_file_location("_test_vr_cleanup", vr_path)
+        assert vr_spec is not None and vr_spec.loader is not None
+        vr_mod = importlib.util.module_from_spec(vr_spec)
+        vr_spec.loader.exec_module(vr_mod)
+        # Canonical gc with keep=[], protect_pids=False, min_age_days=0.0 must
+        # refuse to reclaim 1.99.1 while its auto-adopted successor holds its
+        # independent OS-backed retention_lease!
+        removed = vr_mod.gc(install_root, keep=[], protect_pids=False, min_age_days=0.0)
+        assert "1.99.1" not in removed
+        assert (install_root / "versions" / "1.99.1").is_dir()
+        assert _http_health(gen2["active"]["port"], timeout=2.0)["version"] == "1.99.1"
 
         gen3 = _wait_for_active_version(
             install_root,

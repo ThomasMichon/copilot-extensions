@@ -236,9 +236,13 @@ def spawn_auto_adopt_reconcile(
     argv = [
         str(plan.slot_python),
         "-I",
+        "-S",
         "-B",
         "-X",
         "utf8",
+        str(plan.runtime_launcher),
+        "--runtime-identity",
+        plan.runtime_identity,
         "-m",
         "agent_bridge",
         "deploy",
@@ -307,6 +311,85 @@ async def _governance_blocks_auto_adopt(governance: LoopGovernance | None) -> bo
     return bool(result.get("status") != "ready")
 
 
+@dataclass
+class _UncertainAttempt:
+    """Retained context for an ambiguous spawn error until settlement is confirmed."""
+
+    error: BaseException
+    attempt_id: str
+    target_version: str
+    config_root: Path
+    process: Any | None
+    instance_receipt: Any | None
+    process_identity: tuple[int, str] | None
+    admission_sent: bool | None
+
+
+def _settle_uncertain_attempt(attempt: _UncertainAttempt) -> tuple[bool, str, str]:
+    """Observe or safely settle an uncertain spawn attempt without losing handles."""
+    from zdd import diagnostics
+
+    request_path = attempt.config_root / f"auto-adopt-request-{attempt.attempt_id}.json"
+
+    def _cleanup_request() -> None:
+        try:
+            request_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    owned_proc_exited = False
+    if attempt.process is not None:
+        rc = attempt.process.poll()
+        if rc is None and attempt.admission_sent is False:
+            # Child was created but never admitted: settle the owned handle cleanly.
+            for action in ("terminate", "kill"):
+                fn = getattr(attempt.process, action, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        wait_fn = getattr(attempt.process, "wait", None)
+                        if callable(wait_fn):
+                            wait_fn(timeout=5)
+                    except Exception:
+                        log.debug("Owned un-admitted child %s failed", action, exc_info=True)
+                rc = attempt.process.poll()
+                if rc is not None:
+                    break
+        if rc is None:
+            return False, "spawn_uncertain", "spawn_outcome_uncertain"
+        owned_proc_exited = True
+
+    outcome_doc = read_last_auto_adopt_outcome(attempt.config_root)
+    if (
+        isinstance(outcome_doc, dict)
+        and outcome_doc.get("attempt_id") == attempt.attempt_id
+        and outcome_doc.get("outcome") in ("deferred", "rolled_back", "failed")
+    ):
+        _cleanup_request()
+        outcome_label = str(outcome_doc["outcome"])
+        reason = sanitize_auto_adopt_reason(
+            str(outcome_doc.get("reason") or ""),
+            rolled_back=bool(outcome_doc.get("rolled_back", False)),
+        )
+        return True, outcome_label, reason
+
+    if owned_proc_exited:
+        _cleanup_request()
+        return True, "spawn_failed", "spawn_recovered_after_exit"
+
+    if attempt.process_identity is not None:
+        pid, birth = attempt.process_identity
+        try:
+            current_birth = diagnostics.process_start_time(pid)
+        except Exception:
+            current_birth = birth
+        if current_birth != birth:
+            _cleanup_request()
+            return True, "spawn_failed", "spawn_recovered_after_exit"
+
+    return False, "spawn_uncertain", "spawn_outcome_uncertain"
+
+
 async def run_auto_adopt_loop(
     app: FastAPI,
     governance: LoopGovernance | None,
@@ -330,7 +413,7 @@ async def run_auto_adopt_loop(
     backoff_target: str | None = None
     failure_count = 0
     next_allowed_monotonic = 0.0
-    uncertain_blocked = False
+    uncertain_attempt: _UncertainAttempt | None = None
 
     try:
         await asyncio.sleep(cfg.initial_delay_seconds)
@@ -340,13 +423,44 @@ async def run_auto_adopt_loop(
                 if getattr(server, "should_exit", False):
                     return
 
-                if uncertain_blocked:
-                    status.update(
-                        state="blocked",
-                        last_reason="spawn_outcome_uncertain",
-                        next_attempt_at=None,
+                if uncertain_attempt is not None:
+                    settled, outcome_label, reason = await asyncio.to_thread(
+                        _settle_uncertain_attempt, uncertain_attempt,
                     )
-                    await asyncio.sleep(cfg.poll_seconds)
+                    if not settled:
+                        status.update(
+                            state="blocked",
+                            target_version=uncertain_attempt.target_version,
+                            last_outcome="spawn_uncertain",
+                            last_reason="spawn_outcome_uncertain",
+                            next_attempt_at=None,
+                        )
+                        await asyncio.sleep(cfg.poll_seconds)
+                        continue
+                    settled_target = uncertain_attempt.target_version
+                    uncertain_attempt = None
+                    if settled_target == backoff_target:
+                        failure_count += 1
+                    else:
+                        backoff_target = settled_target
+                        failure_count = 1
+                    delay = compute_backoff_delay(
+                        cfg.backoff_base_seconds, cfg.backoff_max_seconds, failure_count,
+                    )
+                    next_allowed_monotonic = time.monotonic() + delay
+                    status.update(
+                        state="backoff",
+                        target_version=settled_target,
+                        last_outcome=outcome_label,
+                        last_reason=reason,
+                        next_attempt_at=_utc_iso(time.time() + delay),
+                    )
+                    log.info(
+                        "Settled uncertain auto-adopt attempt for %s (outcome=%s reason=%s); "
+                        "backing off %.1fs",
+                        settled_target, outcome_label, reason, delay,
+                    )
+                    await asyncio.sleep(min(cfg.poll_seconds, delay))
                     continue
 
                 if active_proc is not None:
@@ -509,7 +623,25 @@ async def run_auto_adopt_loop(
                     )
                 except Exception as exc:
                     if not _spawn_error_is_settled_no_effect(exc):
-                        uncertain_blocked = True
+                        raw_identity = getattr(exc, "process_identity", None)
+                        proc_identity = (
+                            (int(raw_identity[0]), str(raw_identity[1]))
+                            if isinstance(raw_identity, tuple)
+                            and len(raw_identity) == 2
+                            and isinstance(raw_identity[0], int)
+                            and isinstance(raw_identity[1], str)
+                            else None
+                        )
+                        uncertain_attempt = _UncertainAttempt(
+                            error=exc,
+                            attempt_id=attempt_id,
+                            target_version=plan.target_version,
+                            config_root=plan.config_root,
+                            process=getattr(exc, "process", None),
+                            instance_receipt=getattr(exc, "instance_receipt", None),
+                            process_identity=proc_identity,
+                            admission_sent=getattr(exc, "admission_sent", None),
+                        )
                         status.update(
                             state="blocked",
                             target_version=plan.target_version,
@@ -518,9 +650,9 @@ async def run_auto_adopt_loop(
                             next_attempt_at=None,
                         )
                         log.error(
-                            "Auto-adopt spawn outcome uncertain for %s; "
-                            "blocking further attempts: %s",
-                            plan.target_version, exc,
+                            "Auto-adopt spawn outcome uncertain for %s (attempt_id=%s); "
+                            "holding single-flight until settled: %s",
+                            plan.target_version, attempt_id, exc,
                         )
                     else:
                         failure_count += 1

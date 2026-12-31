@@ -328,8 +328,26 @@ def _cmd_deploy(
 
     def spawn_passive(port: int) -> Any:
         nonlocal candidate
-        py_flags = ["-I", "-B", "-X", "utf8"] if auto_adopt_request is not None else []
-        cmd = [sys.executable, *py_flags, "-m", "agent_bridge", "start", "--port", str(port), "--passive"]
+        if auto_adopt_request is not None:
+            cmd = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-X",
+                "utf8",
+                str(auto_adopt_request["expected_runtime_launcher"]),
+                "--runtime-identity",
+                str(auto_adopt_request["expected_runtime_identity"]),
+                "-m",
+                "agent_bridge",
+                "start",
+                "--port",
+                str(port),
+                "--passive",
+            ]
+        else:
+            cmd = [sys.executable, "-m", "agent_bridge", "start", "--port", str(port), "--passive"]
         if serving is not None:
             from .serving_candidate import ServingCandidate
 

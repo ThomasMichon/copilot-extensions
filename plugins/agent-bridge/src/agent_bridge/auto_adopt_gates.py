@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -44,6 +45,8 @@ _REQUEST_PREFIX = "auto-adopt-request-"
 _REQUEST_FILENAME_RE = re.compile(r"^auto-adopt-request-[0-9a-f]{32}\.json$")
 _LAST_OUTCOME_FILENAME = "auto-adopt-last.json"
 _FENCE_DIGITS_RE = re.compile(r"^\d+$")
+_RUNTIME_GEN_RE = re.compile(r"^[0-9a-f]{32}$")
+_RUNTIME_IDENTITY_RE = re.compile(r"^[0-9a-f]{32}:[0-9a-f]{64}$")
 _ALLOWED_OUTCOME_REASONS = frozenset({
     "cutover_lock_held",
     "cutover_failed",
@@ -64,12 +67,15 @@ _ALLOWED_OUTCOME_REASONS = frozenset({
     "publication_refused",
     "revalidation_failed",
     "rollback_completed",
+    "runtime_identity_changed",
     "selection_changed",
     "slot_dir_changed",
     "slot_incomplete",
     "slot_interpreter_missing",
     "slot_invalid",
     "slot_missing_or_invalid",
+    "slot_retention_bootstrap_missing",
+    "spawn_recovered_after_exit",
     "target_slot_unsupported",
     "update_in_progress",
     "retained_cutover_breadcrumb",
@@ -88,6 +94,8 @@ class AutoAdoptPlan:
     target_version: str
     slot_dir: Path
     slot_python: Path
+    runtime_launcher: Path
+    runtime_identity: str
     incumbent_pid: int
     incumbent_process_start_time: str
     incumbent_generation: int
@@ -177,6 +185,8 @@ def write_auto_adopt_request(plan: AutoAdoptPlan, *, attempt_id: str) -> Path:
         "config_root": str(plan.config_root.resolve()),
         "target_version": plan.target_version,
         "expected_slot_dir": str(plan.slot_dir.resolve()),
+        "expected_runtime_launcher": str(plan.runtime_launcher.resolve()),
+        "expected_runtime_identity": plan.runtime_identity,
         "incumbent_pid": plan.incumbent_pid,
         "incumbent_process_start_time": plan.incumbent_process_start_time,
         "incumbent_generation": plan.incumbent_generation,
@@ -214,17 +224,21 @@ def read_auto_adopt_request(path: Path) -> dict[str, Any]:
         "config_root",
         "target_version",
         "expected_slot_dir",
+        "expected_runtime_launcher",
+        "expected_runtime_identity",
         "incumbent_process_start_time",
         "incumbent_version",
     ):
         val = parsed.get(key)
         if not isinstance(val, str) or not val.strip():
             raise ValueError(f"auto-adopt request missing {key}")
+    if _RUNTIME_IDENTITY_RE.fullmatch(parsed["expected_runtime_identity"]) is None:
+        raise ValueError("auto-adopt request invalid expected_runtime_identity")
     for key in ("incumbent_pid", "incumbent_generation"):
         val = parsed.get(key)
         if type(val) is not int or val <= 0:
             raise ValueError(f"auto-adopt request invalid {key}")
-    for key in ("install_root", "config_root", "expected_slot_dir"):
+    for key in ("install_root", "config_root", "expected_slot_dir", "expected_runtime_launcher"):
         if not Path(parsed[key]).is_absolute():
             raise ValueError(f"auto-adopt request {key} must be absolute")
     return parsed
@@ -387,51 +401,88 @@ def _slot_supports_auto_adopt_request(slot: Path) -> bool:
     return False
 
 
+def _resolve_retention_bootstrap(slot: Path) -> tuple[Path | None, str | None, str | None]:
+    """Verify immutable slot-local ``.runtime-bootstrap`` and compute its build identity."""
+    bootstrap = slot / ".runtime-bootstrap"
+    launcher = bootstrap / "runtime_launcher.py"
+    vr_helper = bootstrap / "versioned_runtime.py"
+    gen_file = bootstrap / "runtime-generation"
+    complete_path = slot / ".install-complete.json"
+    if (
+        not _is_ordinary_dir(bootstrap)
+        or not _is_ordinary_file(launcher)
+        or not _is_ordinary_file(vr_helper)
+        or not _is_ordinary_file(gen_file)
+        or not _is_ordinary_file(complete_path)
+    ):
+        return None, None, "slot_retention_bootstrap_missing"
+    try:
+        if bootstrap.resolve() != slot.resolve() / ".runtime-bootstrap":
+            return None, None, "slot_retention_bootstrap_missing"
+        if gen_file.stat().st_size > 64 or complete_path.stat().st_size > 65536:
+            return None, None, "slot_retention_bootstrap_missing"
+        generation = gen_file.read_bytes().decode("ascii").strip()
+        if _RUNTIME_GEN_RE.fullmatch(generation) is None:
+            return None, None, "slot_retention_bootstrap_missing"
+        complete_bytes = complete_path.read_bytes()
+        parsed = json.loads(complete_bytes.decode("utf-8"))
+        if (
+            not isinstance(parsed, dict)
+            or not isinstance(parsed.get("payload_hash"), str)
+            or not parsed["payload_hash"]
+        ):
+            return None, None, "slot_retention_bootstrap_missing"
+        identity = f"{generation}:{hashlib.sha256(complete_bytes).hexdigest()}"
+    except (OSError, UnicodeError, ValueError):
+        return None, None, "slot_retention_bootstrap_missing"
+    return launcher.resolve(), identity, None
+
+
 def _verify_complete_slot(
     install_root: Path,
     version: str,
     *,
     platform_name: str | None = None,
-) -> tuple[Path | None, Path | None, str | None]:
-    """Verify slot completeness, receipt (app-footprint), interpreter, and capability."""
+) -> tuple[Path | None, Path | None, Path | None, str | None, str | None]:
+    """Verify slot completeness, receipt, interpreter, capability, and retention bootstrap."""
     plat = platform_name or sys.platform
     is_app = uses_application_install_dir(install_root)
     allow_short = not (plat == "win32" and is_app)
     slot = _resolve_slot_dir(install_root, version, allow_short_slot=allow_short)
     if slot is None or not _is_ordinary_dir(slot):
-        return None, None, "slot_missing_or_invalid"
+        return None, None, None, None, "slot_missing_or_invalid"
 
     complete_path = slot / ".install-complete.json"
     if not _is_ordinary_file(complete_path):
-        return None, None, "slot_incomplete"
+        return None, None, None, None, "slot_incomplete"
     try:
         if complete_path.stat().st_size > _MAX_CONTROL_BYTES:
-            return None, None, "slot_incomplete"
+            return None, None, None, None, "slot_incomplete"
         raw_complete = complete_path.read_text(encoding="utf-8")
         if _COMPLETE_RE.fullmatch(raw_complete) is None:
-            return None, None, "slot_incomplete"
+            return None, None, None, None, "slot_incomplete"
         parsed_complete = json.loads(raw_complete)
         if not isinstance(parsed_complete, dict) or parsed_complete.get("version") != version:
-            return None, None, "slot_incomplete"
+            return None, None, None, None, "slot_incomplete"
     except (OSError, UnicodeError, ValueError):
-        return None, None, "slot_incomplete"
+        return None, None, None, None, "slot_incomplete"
 
     if is_app:
         receipt_path = slot / "install-success.json"
         if not _is_ordinary_file(receipt_path):
-            return None, None, "install_receipt_missing"
+            return None, None, None, None, "install_receipt_missing"
         try:
             if receipt_path.stat().st_size > _MAX_RECEIPT_BYTES:
-                return None, None, "install_receipt_invalid"
+                return None, None, None, None, "install_receipt_invalid"
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
             if (
                 not isinstance(receipt, dict)
                 or receipt.get("state") != "installed"
                 or receipt.get("version") != version
             ):
-                return None, None, "install_receipt_invalid"
+                return None, None, None, None, "install_receipt_invalid"
         except (OSError, UnicodeError, ValueError):
-            return None, None, "install_receipt_invalid"
+            return None, None, None, None, "install_receipt_invalid"
 
     rel_py = ("Scripts", "python.exe") if plat == "win32" else ("bin", "python")
     candidates = (slot.joinpath(".venv", *rel_py), slot.joinpath(*rel_py))
@@ -449,10 +500,13 @@ def _verify_complete_slot(
             except OSError:
                 continue
     if slot_python is None:
-        return None, None, "slot_interpreter_missing"
+        return None, None, None, None, "slot_interpreter_missing"
     if not _slot_supports_auto_adopt_request(slot):
-        return None, None, "target_slot_unsupported"
-    return slot, slot_python, None
+        return None, None, None, None, "target_slot_unsupported"
+    launcher, runtime_id, boot_err = _resolve_retention_bootstrap(slot)
+    if boot_err is not None or launcher is None or runtime_id is None:
+        return None, None, None, None, boot_err or "slot_retention_bootstrap_missing"
+    return slot, slot_python, launcher, runtime_id, None
 
 
 def _check_host_guards(
@@ -593,8 +647,16 @@ def evaluate_auto_adopt_candidate(
     if blocked is not None:
         return AutoAdoptEvaluation(blocked[0], blocked[1], target_version=selected_ver)
 
-    slot_dir, slot_python, slot_err = _verify_complete_slot(root, selected_ver, platform_name=plat)
-    if slot_err is not None or slot_dir is None or slot_python is None:
+    slot_dir, slot_python, launcher, runtime_id, slot_err = _verify_complete_slot(
+        root, selected_ver, platform_name=plat,
+    )
+    if (
+        slot_err is not None
+        or slot_dir is None
+        or slot_python is None
+        or launcher is None
+        or runtime_id is None
+    ):
         return AutoAdoptEvaluation("deferred", slot_err, target_version=selected_ver)
 
     return AutoAdoptEvaluation(
@@ -607,6 +669,8 @@ def evaluate_auto_adopt_candidate(
             target_version=selected_ver,
             slot_dir=slot_dir.resolve(),
             slot_python=Path(os.path.abspath(slot_python)),
+            runtime_launcher=launcher,
+            runtime_identity=runtime_id,
             incumbent_pid=pid,
             incumbent_process_start_time=actual_start,
             incumbent_generation=generation,
@@ -647,13 +711,17 @@ def revalidate_auto_adopt_request(
     )
     if blocked is not None:
         return False, blocked[1]
-    slot_dir, _slot_python, slot_err = _verify_complete_slot(
+    slot_dir, _slot_python, launcher, runtime_id, slot_err = _verify_complete_slot(
         install_root, target_version, platform_name=plat,
     )
-    if slot_err is not None or slot_dir is None:
+    if slot_err is not None or slot_dir is None or launcher is None or runtime_id is None:
         return False, slot_err or "slot_invalid"
     if normalized_path(slot_dir.resolve()) != normalized_path(Path(req["expected_slot_dir"])):
         return False, "slot_dir_changed"
+    if normalized_path(launcher.resolve()) != normalized_path(
+        Path(req["expected_runtime_launcher"])
+    ) or runtime_id != str(req["expected_runtime_identity"]):
+        return False, "runtime_identity_changed"
     return True, None
 
 
