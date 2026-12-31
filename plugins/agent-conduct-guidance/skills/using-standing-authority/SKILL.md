@@ -63,9 +63,10 @@ pushed to the branch), required review and CI, and explicit holds. When a prior
 operation failed or its outcome is uncertain, capture diagnostic evidence (logs,
 stderr, exit status, process/custody state) and reconcile through its owner
 before restarting or retrying so recovery does not destroy what went wrong or
-duplicate an unverified non-idempotent write; once evidence is preserved and
-the prior run is confirmed not still active, proceed with supported recovery or
-a bounded retry rather than logging and stopping. Ask for intent-changing conflicts or
+duplicate a non-idempotent write; once evidence is preserved, an authorized
+lifecycle owner may restart its identity-verified live wedged target or run a
+bounded retry once no conflicting run/recovery is in flight (or use the owner's
+idempotency-key recovery) rather than logging and stopping. Ask for intent-changing conflicts or
 missing authority for destructive discard, deployment, access changes or
 unrelated service repair; ordinary PR maintenance does not waive those
 boundaries. Branches and PRs the agent did not create stay with their owners.
@@ -145,11 +146,12 @@ time window only when a real constraint requires one.
 Record actual use when the grant limits repetitions; do not reset it at a new
 session, branch or handoff. When a prior attempt failed or its outcome is
 uncertain, capture diagnostic evidence (logs, stderr, exit status,
-process/custody state) and verify via the existing owner that it is not still
-running or already committed before retrying or restarting -- avoiding blind
-replay means preserving failure evidence and not duplicating an unverified
-non-idempotent write, not refusing supported restarts or bounded retries once
-evidence is captured.
+process/custody state) and use the existing owner's observation/idempotency
+recovery before retrying or restarting -- avoiding blind replay means preserving
+failure evidence, not colliding with an in-flight run/recovery, and not
+duplicating a non-idempotent write, rather than refusing identity-verified
+restarts of live wedged services, idempotency-key retries after a lost
+acknowledgement, or bounded retries once evidence is captured.
 An operation outside the selector, a changed owner/information flow or increased
 blast radius needs the affected scope decision unless already covered.
 

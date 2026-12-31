@@ -154,11 +154,12 @@ cutover. Session hosts, keepers, session-owned processes and foreground clients
 are not central-service retirement targets. Before restarting a failed service
 or retrying a failed update, capture diagnostic evidence (logs, stderr, exit
 status, process/PID and custody state) so recovery does not destroy what went
-wrong the first time. Once evidence is preserved and the prior run is confirmed
-not still active, execute the supported restart, repair, or bounded retry
-within granted authority rather than logging the failure and stopping (still no
-broad name-based kills, unrequested all-agent-terminating restarts, forced
-updates or reboots without explicit authority).
+wrong the first time. Once evidence is preserved, execute the supported restart
+of an identity-verified wedged service or a bounded update/repair retry once no
+conflicting run/recovery is in flight within granted authority rather than
+logging the failure and stopping (still no broad name-based kills, unrequested
+all-agent-terminating restarts, forced updates or reboots without explicit
+authority).
 Preserve automatic-update inhibition and operator holds within their actual
 scope; automatic-only inhibition does not suppress an authorized explicit
 manual update. Real user revocation or a target exclusion still does.

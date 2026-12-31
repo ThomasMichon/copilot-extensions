@@ -109,8 +109,9 @@ def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str)
     (
         "A service or command fails under a cleared class and a restart or retry can restore it",
         "Capture diagnostic evidence (logs, stderr, exit status, process/custody state) first so "
-        "recovery does not destroy what failed, confirm the prior run is not still active, then "
-        "restart or retry through the supported path and route the root cause separately.",
+        "recovery does not destroy what failed; then let the authorized owner restart an "
+        "identity-verified live wedged target or run a bounded retry once no conflicting "
+        "run/recovery is in flight, and route the root cause separately.",
     ),
     (
         "Low-risk tooling approval is reused for a prototype that mutates personal archives",
