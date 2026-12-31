@@ -545,3 +545,110 @@ def test_default_discovery_scopes_scan_directory_indeterminate_findings_to_plugi
     assert verified2 is None
     assert err2 is not None
     assert "indeterminate" in err2
+
+
+def test_default_discovery_preserves_inactive_activation_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inactive activation decisions (e.g. root-ambiguous or missing-target)
+    preserve their source-scoped diagnostic findings instead of disappearing."""
+    _isolate_home(tmp_path, monkeypatch)
+
+    ambiguous_src = "agent-dispatch@copilot-extensions"
+    missing_src = "agent-codespaces@copilot-extensions"
+
+    def fake_resolve(**_kw: Any) -> ActivationReport:
+        return ActivationReport(
+            authority=ScanAuthority.COMPLETE,
+            decisions={
+                ambiguous_src: EntryDecision.inactive(
+                    Finding(
+                        registry="plugin-activation",
+                        entry="/copilot/settings.json",
+                        status="inactive",
+                        reason="root-ambiguous",
+                        target="/root-a, /root-b",
+                        owner=ambiguous_src,
+                    )
+                ),
+                missing_src: EntryDecision.inactive(
+                    Finding(
+                        registry="plugin-activation",
+                        entry="/copilot/settings.json",
+                        status="inactive",
+                        reason="missing-target",
+                        target=missing_src,
+                        owner=missing_src,
+                    )
+                ),
+            },
+        )
+
+    monkeypatch.setattr(cp, "resolve_active_plugins", fake_resolve)
+
+    providers, findings = cp.discover_claim_providers()
+    assert providers == {}
+    by_owner = {f.owner: f for f in findings}
+    assert set(by_owner) == {ambiguous_src, missing_src}
+    assert by_owner[ambiguous_src].registry == cp.REGISTRY_NAME
+    assert by_owner[ambiguous_src].reason == "root-ambiguous"
+    assert by_owner[missing_src].registry == cp.REGISTRY_NAME
+    assert by_owner[missing_src].reason == "missing-target"
+
+
+def test_default_discovery_retains_not_enabled_for_disabled_legacy_without_shadowing_active(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabled legacy plugins under ~/.copilot/installed-plugins still report
+    not-enabled diagnostics, while a stale legacy copy of an active directory
+    plugin is skipped with zero duplicate or identity-mismatch findings."""
+    home, copilot_home = _isolate_home(tmp_path, monkeypatch)
+
+    # Active plugin via directory marketplace, plus a stale legacy installed copy.
+    active_dir = home / ".copilot-extensions" / "main-marketplace" / "plugins" / "agent-dispatch"
+    stale_legacy = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-dispatch"
+    _write_binstub(active_dir, "agent-dispatch")
+    _write_manifest(active_dir, "dispatch-task", status_command=["agent-dispatch"])
+    _write_binstub(stale_legacy, "agent-dispatch")
+    _write_manifest(stale_legacy, "dispatch-task", status_command=["agent-dispatch"])
+
+    # Disabled legacy plugin absent from activation.decisions.
+    disabled_legacy = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-codespaces"
+    _write_binstub(disabled_legacy, "agent-codespaces")
+    _write_manifest(disabled_legacy, "codespace", status_command=["agent-codespaces"])
+
+    active_src = "agent-dispatch@copilot-extensions"
+
+    def fake_resolve(**_kw: Any) -> ActivationReport:
+        return ActivationReport(
+            authority=ScanAuthority.COMPLETE,
+            decisions={
+                active_src: EntryDecision.active(
+                    ActivePlugin(
+                        source=active_src,
+                        name="agent-dispatch",
+                        marketplace="copilot-extensions",
+                        root=active_dir.resolve(),
+                        scopes=("global",),
+                        roots=(
+                            ActivePluginRoot(
+                                root=active_dir.resolve(),
+                                scopes=("global",),
+                                kind="directory",
+                            ),
+                        ),
+                    )
+                ),
+            },
+        )
+
+    monkeypatch.setattr(cp, "resolve_active_plugins", fake_resolve)
+
+    providers, findings = cp.discover_claim_providers()
+    assert set(providers) == {"dispatch-task"}
+    assert providers["dispatch-task"].plugin_root == str(active_dir.resolve())
+    assert len(findings) == 1
+    assert findings[0].reason == "not-enabled"
+    assert "agent-codespaces@copilot-extensions" in (findings[0].detail or "")

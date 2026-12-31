@@ -236,6 +236,28 @@ def discover_active_claim_providers(
             decision.status not in (EntryStatus.ACTIVE, EntryStatus.ACTIVE_WITH_ADVISORY)
             or decision.value is None
         ):
+            if decision.findings:
+                for finding in decision.findings:
+                    source_findings.append(
+                        replace(
+                            finding,
+                            registry=registry_name,
+                            owner=finding.owner if finding.owner is not None else source,
+                            target=finding.target if finding.target is not None else source,
+                        )
+                    )
+            else:
+                source_findings.append(
+                    Finding(
+                        registry=registry_name,
+                        entry=source,
+                        status="inactive",
+                        reason="not-enabled",
+                        target=source,
+                        owner=source,
+                        detail=f"{source} is not enabled",
+                    )
+                )
             continue
         active = decision.value
         directory_roots = [
@@ -258,4 +280,35 @@ def discover_active_claim_providers(
         registry_name=registry_name,
         subdir=subdir,
     )
-    return providers, tuple([*source_findings, *scan_findings])
+
+    # Diagnostic-only pass for legacy installed-plugins entries whose source is
+    # absent from activation.decisions (disabled legacy plugins). Shadowed
+    # roots for any source already present in activation.decisions are skipped
+    # so they never supply providers or produce spurious duplicate/mismatch
+    # findings.
+    legacy_findings: list[Finding] = []
+    legacy_root = copilot_home / "installed-plugins"
+    try:
+        legacy_dirs = (
+            sorted(p for p in legacy_root.glob("*/*") if p.is_dir())
+            if legacy_root.is_dir()
+            else []
+        )
+    except OSError:
+        legacy_dirs = []
+    legacy_targets: list[tuple[Path, str | None, Path | None]] = []
+    for plugin_dir in legacy_dirs:
+        legacy_source = f"{plugin_dir.name}@{plugin_dir.parent.name}"
+        if legacy_source in activation.decisions:
+            continue
+        legacy_targets.append((plugin_dir, legacy_source, None))
+    if legacy_targets:
+        _ignored_providers, legacy_findings = _scan_claim_provider_targets(
+            legacy_targets,
+            lambda: activation,
+            classify_fn,
+            registry_name=registry_name,
+            subdir=subdir,
+        )
+
+    return providers, tuple([*source_findings, *scan_findings, *legacy_findings])
