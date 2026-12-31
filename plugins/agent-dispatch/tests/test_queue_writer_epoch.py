@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,9 +14,11 @@ import pytest
 from agent_dispatch import identity, queue_writer_epoch, tracking
 from agent_dispatch.coordinator_loops import _reap_orphans
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
+from agent_dispatch.pool_fit_snapshot import read_pool_fit
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_records import Status
+from agent_dispatch.standing_linked_wake import _event_transaction
 from agent_dispatch.queue_writer_epoch import (
     QueueWriterEpoch, QueueWriterLease, WriterEpochRefused, advance_writer_epoch, hold_queue_replacement,
 )
@@ -297,6 +300,59 @@ def test_epoch_checkout_durability_work_stays_constant_with_pool_reuse(
     finally:
         ordinary.close()
         guarded.close()
+
+
+def test_direct_pool_read_and_background_transaction_use_the_epoch(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    seed = TaskQueue(database)
+    repo = "example.invalid/fixture/queue"
+    task = seed.create("held", repo=repo, now=100)
+    assert isinstance(task, Task)
+    seed.close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    old = EpochTaskQueue(QueueWriterEpoch(database, 1))
+    try:
+        assert read_pool_fit(old, task.id, repo) is not None
+        with _event_transaction(old) as conn:
+            conn.execute("UPDATE tasks SET updated_at=200 WHERE id=?", (task.id,))
+        assert (after := old.get(task.id)) is not None and after.updated_at == 200
+        advance_writer_epoch(database, previous=1, successor=2)
+        with pytest.raises(WriterEpochRefused, match="stale"):
+            read_pool_fit(old, task.id, repo)
+        with pytest.raises(WriterEpochRefused, match="stale"):
+            with _event_transaction(old):
+                pytest.fail("stale direct connection reached the mutation")
+    finally:
+        old.close()
+
+
+def test_identity_handle_close_preserves_other_sqlite_process_locks(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    epoch = QueueWriterEpoch(database, 1)
+    queue = EpochTaskQueue(epoch, reuse_connections=True)
+    try:
+        with queue._connect() as conn:
+            conn.execute("BEGIN")
+            conn.execute("SELECT COUNT(*) FROM tasks").fetchone()
+            epoch.acquire().close()
+            result = subprocess.run(
+                [sys.executable, "-c", """
+import errno, fcntl, os, sys
+with open(sys.argv[1], 'rb+') as database:
+    try:
+        fcntl.lockf(database, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0x40000002, os.SEEK_SET)
+    except OSError as exc:
+        assert exc.errno in (errno.EACCES, errno.EAGAIN), exc
+        print('locked')
+    else:
+        print('unlocked')
+""", str(database)], capture_output=True, text=True, timeout=5, check=True,
+            )
+            assert result.stdout == "locked\n"
+    finally:
+        queue.close()
 
 
 def test_unqualified_cursor_factory_cannot_strand_writer_custody(tmp_path: Path) -> None:

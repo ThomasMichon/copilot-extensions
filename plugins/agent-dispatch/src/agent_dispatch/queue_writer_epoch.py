@@ -200,7 +200,11 @@ class QueueWriterEpoch:
         fd = _open_lock(lock, shared=True)
         database_fd = -1
         try:
-            database_fd = os.open(self.database, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            path_flag = getattr(os, "O_PATH", 0)
+            if not path_flag:
+                raise WriterEpochRefused("queue identity descriptors are unavailable")
+            # Closing a normal fd on this inode can drop SQLite's process locks.
+            database_fd = os.open(self.database, path_flag | os.O_NOFOLLOW)
             info = os.fstat(database_fd)
             if os.pread(fd, 2, 0) != b"A" or _read(lock.with_suffix("")) != (
                 self.generation, (info.st_dev, info.st_ino),

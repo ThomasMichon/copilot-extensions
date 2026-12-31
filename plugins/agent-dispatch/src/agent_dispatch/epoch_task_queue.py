@@ -17,13 +17,13 @@ from .queue_common import CreationOutcome, Task
 from .queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused
 
 _Cursor = TypeVar("_Cursor", bound=sqlite3.Cursor)
-_OPEN_LEASE: ContextVar[QueueWriterLease] = ContextVar("queue_open_lease")
+_OPEN_LEASE: ContextVar[tuple[TaskQueue, QueueWriterLease]] = ContextVar("queue_open_lease")
 
 
 class _EpochConnection(sqlite3.Connection):
     def __init__(self, _database: str, *args: Any, **kwargs: Any) -> None:
         # A previously prepared statement must not bypass checkout admission.
-        lease = _OPEN_LEASE.get()
+        _, lease = _OPEN_LEASE.get()
         lease.verify_database()
         kwargs["cached_statements"] = 0
         kwargs["uri"] = True
@@ -159,17 +159,26 @@ class EpochTaskQueue(TaskQueue):
         self, *, factory: type[sqlite3.Connection], check_same_thread: bool = True,
         configure_wal: bool = True,
     ) -> sqlite3.Connection:
-        connection = _EpochPooledConnection if factory is _PooledConnection else _EpochClosingConnection
-        return super()._open_connection(
-            factory=connection, check_same_thread=check_same_thread, configure_wal=configure_wal,
-        )
+        pending = _OPEN_LEASE.get(None)
+        inherited = pending is not None and pending[0] is self
+        connection = _EpochPooledConnection if inherited and factory is _PooledConnection else _EpochClosingConnection
+
+        def open_handle() -> sqlite3.Connection:
+            return super(EpochTaskQueue, self)._open_connection(
+                factory=connection, check_same_thread=check_same_thread, configure_wal=configure_wal,
+            )
+
+        return open_handle() if inherited else self._admit_connection(open_handle)
 
     def _connect(self) -> sqlite3.Connection:
+        return self._admit_connection(super()._connect)
+
+    def _admit_connection(self, connect: Callable[[], sqlite3.Connection]) -> sqlite3.Connection:
         # Hold authority even during the base connection setup's SQLite pragmas.
         lease = self._writer_epoch.acquire()
-        context = _OPEN_LEASE.set(lease)
+        context = _OPEN_LEASE.set((self, lease))
         try:
-            conn = super()._connect()
+            conn = connect()
             assert isinstance(conn, _EpochConnection)
             try:
                 lease.verify_database()
