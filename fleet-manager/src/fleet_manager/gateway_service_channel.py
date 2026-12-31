@@ -73,7 +73,7 @@ class ClientSocket(ClientWebSocketResponse):
             super().close(code=code, message=message), SEND_TIMEOUT)
 
 
-class ValueFreeLogger(logging.LoggerAdapter):
+class ValueFreeLogger(logging.LoggerAdapter[Any]):
     """aiohttp parser/handler diagnostics must not render supplied byte values."""
 
     def log(self, level: int, msg: object, *args: object, **kwargs: object) -> None:
@@ -153,7 +153,7 @@ def response_status(value: object) -> None:
     check(not 300 <= value <= 399 or value == 304, "invalid-backend-response", 502)
 
 
-def unpack(raw: object) -> dict:
+def unpack(raw: object) -> dict[str, Any]:
     check(isinstance(raw, str) and len(raw.encode("utf-8")) <= FRAME_BYTES)
     assert isinstance(raw, str)
     try:
@@ -161,15 +161,17 @@ def unpack(raw: object) -> dict:
     except planning.PlanError:
         raise TransportError("invalid-frame", 400) from None
     check(isinstance(value, dict))
+    assert isinstance(value, dict)
     return value
 
 
-def shape(value: dict, names: set[str]) -> None:
+def shape(value: dict[str, Any], names: set[str]) -> None:
     check(set(value) == names)
 
 
 def binary(value: object, maximum: int) -> bytes:
     check(isinstance(value, str) and len(value) <= 4 * ((maximum + 2) // 3))
+    assert isinstance(value, str)
     try:
         decoded = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError):
@@ -178,7 +180,7 @@ def binary(value: object, maximum: int) -> bytes:
     return decoded
 
 
-def encode_frame(value: dict) -> str:
+def encode_frame(value: dict[str, Any]) -> str:
     raw = planning.canonical(value).decode("utf-8")
     check(len(raw.encode("utf-8")) <= FRAME_BYTES, "frame-limit", 413)
     return raw
@@ -191,7 +193,7 @@ async def send_encoded(
 
 
 async def send(
-    ws: web.WebSocketResponse | ClientWebSocketResponse, value: dict
+    ws: web.WebSocketResponse | ClientWebSocketResponse, value: dict[str, Any]
 ) -> None:
     await send_encoded(ws, encode_frame(value))
 
@@ -217,7 +219,7 @@ class Pending:
     method: str
     target_uri: str
     id: str = field(default_factory=lambda: secrets.token_hex(24))
-    queue: asyncio.Queue[dict | TransportError] = field(
+    queue: asyncio.Queue[dict[str, Any] | TransportError] = field(
         default_factory=lambda: asyncio.Queue(QUEUE_SIZE))
     phase: str = "initial"
     sequence: int = 0
@@ -241,7 +243,8 @@ class Channel:
     def __init__(self, ws: web.WebSocketResponse, authority: ServiceAuthority,
                  grant: ServiceGrant, *, caller_context: bool = False,
                  services: tuple[ControllerService, ...] | None = None,
-                 websocket: bool = False) -> None:
+                 websocket: bool = False,
+                 ws_budget: Any = None) -> None:
         self.ws, self.authority, self.grant = ws, authority, grant
         self.caller_context = caller_context
         self.services = services
@@ -257,7 +260,7 @@ class Channel:
         self.writer: Any = None
         if websocket:
             from .gateway_service_ws import ChannelWriter, ReassemblyBudget
-            self.ws_budget = ReassemblyBudget()
+            self.ws_budget = ws_budget if ws_budget is not None else ReassemblyBudget()
             self.writer = ChannelWriter(ws)
         self.closed = False
 
@@ -285,7 +288,7 @@ class Channel:
         if send_close and not tunnel.close_sent:
             self.close_ws_nowait(tunnel, code, reason)
 
-    async def send_frame(self, value: dict, *, high_priority: bool = True) -> None:
+    async def send_frame(self, value: dict[str, Any], *, high_priority: bool = True) -> None:
         if self.writer is not None:
             await self.writer.send(value, high_priority=high_priority)
         else:
@@ -329,9 +332,10 @@ class Channel:
         self.authority.release_service(self.grant)
         await close_socket(self.ws, code=1001, message=code.encode("ascii"))
 
-    def receive(self, value: dict) -> None:
+    def receive(self, value: dict[str, Any]) -> None:
         kind, correlation = value.get("type"), value.get("id")
         check(isinstance(correlation, str) and len(correlation) == 48)
+        assert isinstance(correlation, str)
         pending = self.pending.get(correlation)
         if pending is None:
             check(correlation in self.retired, "unknown-correlation")
@@ -409,7 +413,7 @@ class Channel:
         finally:
             await self.close()
 
-    async def update_services(self, value: dict) -> None:
+    async def update_services(self, value: dict[str, Any]) -> None:
         from .gateway_controller_services import admitted_services, services
 
         shape(value, {"type", "revision", "services"})

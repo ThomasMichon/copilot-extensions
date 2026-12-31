@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import aiohttp
 import pytest
@@ -80,7 +80,7 @@ class _MachineGatewayRig:
         self.origin = ""
         self._connectors: list[tuple[ServiceConnector, asyncio.Event, asyncio.Task[None]]] = []
 
-    async def __aenter__(self) -> Self:
+    async def __aenter__(self) -> _MachineGatewayRig:  # noqa: PYI034
         listener = Listener(
             fleet="test-fleet",
             gateway="test-gw",
@@ -107,7 +107,7 @@ class _MachineGatewayRig:
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        for _, stop, task in self._connectors:
+        for _conn, stop, task in self._connectors:
             stop.set()
             task.cancel()
         if self._connectors:
@@ -485,10 +485,11 @@ def test_non_ws_slot_rejects_upgrade_and_profile_compatibility(tmp_path: Path) -
 def test_stalled_ws_tunnel_closes_without_blocking_http_or_healthy_ws(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(ws_mod, "WS_STALL_TIMEOUT", 0.35)
+    monkeypatch.setattr(ws_mod, "WS_STALL_TIMEOUT", 0.3)
 
     async def scenario() -> None:
-        stalled_closed = asyncio.Event()
+        stall_error_code: list[str] = []
+        stalled_timeout = asyncio.Event()
 
         async def http_handler(req: ServiceRequest) -> ServiceResponse:
             return ServiceResponse(200, (("content-type", "application/json"),), b'{"ok":true}')
@@ -497,15 +498,14 @@ def test_stalled_ws_tunnel_closes_without_blocking_http_or_healthy_ws(
             await session.accept()
             if session.target == "/flood":
                 try:
-                    # Push > WS_WINDOW chunks while client intentionally never reads or ACKs.
-                    payload = "X" * (16384 * 12)
-                    for _ in range(5):
+                    # Push enough multi-chunk frames to saturate WS_WINDOW and trigger ws-stalled.
+                    payload = "X" * (16384 * 20)
+                    for _ in range(10):
                         await session.send_text(payload)
-                except TransportError:
-                    stalled_closed.set()
-                    return
-                finally:
-                    stalled_closed.set()
+                except TransportError as exc:
+                    stall_error_code.append(exc.code)
+                    if exc.code == "ws-stalled":
+                        stalled_timeout.set()
                 return
             while True:
                 msg = await session.receive()
@@ -518,7 +518,6 @@ def test_stalled_ws_tunnel_closes_without_blocking_http_or_healthy_ws(
             await rig.attach("bridge", "fleet-bridge", binding)
             tls = verified_tls(str(rig.ca_path))
             async with aiohttp.ClientSession(trust_env=False) as client:
-                # Open healthy WS + stalled WS (never calls receive).
                 hdr_ok = await rig.auth_headers(
                     client,
                     principal="spoke-b",
@@ -536,6 +535,30 @@ def test_stalled_ws_tunnel_closes_without_blocking_http_or_healthy_ws(
                 async with client.ws_connect(
                     rig.origin + "/api/v1/bridge/healthy", headers=hdr_ok, ssl=tls, compress=0,
                 ) as ws_ok:
+                    # Block server -> client writes deterministically by withholding ws_ack on the
+                    # Gateway tunnel, simulating a completely stalled downstream peer while ws_ok
+                    # and HTTP keep flowing.
+                    orig_send_nowait = ws_mod.ChannelWriter.send_nowait
+
+                    def drop_flood_acks(
+                        self_writer: ws_mod.ChannelWriter,
+                        value: dict[str, Any],
+                        *,
+                        high_priority: bool = True,
+                    ) -> None:
+                        if value.get("type") == "ws_ack":
+                            tid = value.get("id")
+                            chan = rig.state.channels.get("bridge")
+                            if (
+                                chan is not None
+                                and isinstance(tid, str)
+                                and tid in chan.websockets
+                                and chan.websockets[tid].path.endswith("/flood")
+                            ):
+                                return
+                        orig_send_nowait(self_writer, value, high_priority=high_priority)
+
+                    monkeypatch.setattr(ws_mod.ChannelWriter, "send_nowait", drop_flood_acks)
                     ws_flood = await client.ws_connect(
                         rig.origin + "/api/v1/bridge/flood",
                         headers=hdr_flood,
@@ -543,10 +566,10 @@ def test_stalled_ws_tunnel_closes_without_blocking_http_or_healthy_ws(
                         compress=0,
                     )
                     try:
-                        # Pause reading on ws_flood by pausing its transport!
-                        if ws_flood._conn and ws_flood._conn.transport:
-                            ws_flood._conn.transport.pause_reading()
-                        # Meanwhile HTTP and ws_ok keep progressing with zero stall!
+                        # Stall timeout MUST fire BEFORE ws_flood is closed.
+                        await asyncio.wait_for(stalled_timeout.wait(), 3.0)
+                        assert stall_error_code == ["ws-stalled"]
+                        # Healthy WS and HTTP remain completely unblocked.
                         for i in range(5):
                             await ws_ok.send_str(f"m{i}")
                             assert await asyncio.wait_for(ws_ok.receive_str(), 2) == f"ok:m{i}"
@@ -564,10 +587,197 @@ def test_stalled_ws_tunnel_closes_without_blocking_http_or_healthy_ws(
                             ) as resp:
                                 assert resp.status == 200
                     finally:
-                        if ws_flood._conn and ws_flood._conn.transport:
-                            ws_flood._conn.transport.resume_reading()
                         await ws_flood.close()
-                    await asyncio.wait_for(stalled_closed.wait(), 3)
+
+    asyncio.run(scenario())
+
+
+def test_capacity_rejection_orderly_close_blocked_handler_and_concurrent_sends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ws_mod, "CHANNEL_WEBSOCKETS", 1)
+    monkeypatch.setattr(ws_mod, "WS_CLOSE_DRAIN_TIMEOUT", 0.25)
+
+    async def scenario() -> None:
+        blocked_cancelled = asyncio.Event()
+        client_final_received: list[str] = []
+
+        async def http_handler(req: ServiceRequest) -> ServiceResponse:
+            return ServiceResponse(200, (("content-type", "application/json"),), b'{"ok":true}')
+
+        async def ws_handler(session: WebSocketSession) -> None:
+            await session.accept()
+            if session.target == "/burst-close":
+                await session.send_text("final-before-close")
+                await session.close(4409, "done")
+                return
+            if session.target == "/blocked":
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    blocked_cancelled.set()
+                    raise
+            if session.target == "/concurrent":
+                big_a = "A" * 40000
+                big_b = "B" * 40000
+                big_bin = b"\x7f" * 40000
+                await asyncio.gather(
+                    session.send_text(big_a),
+                    session.send_text(big_b),
+                    session.send_bytes(big_bin),
+                )
+                await session.close(1000, "all-sent")
+                return
+            while True:
+                msg = await session.receive()
+                if msg is None:
+                    return
+                client_final_received.append(msg[1].decode("utf-8"))
+
+        binding = HandlerBinding("test-fleet", "test-gw", http_handler, websocket_handle=ws_handler)
+        async with _MachineGatewayRig(tmp_path) as rig:
+            connector = await rig.attach("bridge", "fleet-bridge", binding)
+            tls = verified_tls(str(rig.ca_path))
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                # 1. Capacity rejection (429) must NOT disconnect shared channel or incumbent WS/HTTP.
+                hdr_1 = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/drain",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/drain", headers=hdr_1, ssl=tls, compress=0,
+                ) as ws_1:
+                    hdr_2 = await rig.auth_headers(
+                        client,
+                        principal="spoke-b",
+                        slot="bridge",
+                        method="GET",
+                        path_and_query="/api/v1/bridge/drain",
+                    )
+                    with pytest.raises(aiohttp.WSServerHandshakeError) as cap_exc:
+                        async with client.ws_connect(
+                            rig.origin + "/api/v1/bridge/drain",
+                            headers=hdr_2,
+                            ssl=tls,
+                            compress=0,
+                        ):
+                            pass
+                    assert cap_exc.value.status == 429
+                    # Channel & incumbent WS & HTTP remain completely healthy!
+                    assert connector.connected.is_set()
+                    await ws_1.send_str("final-from-client")
+                    await ws_1.close(code=1000)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not client_final_received:
+                    await asyncio.sleep(0.02)
+                assert client_final_received == ["final-from-client"]
+
+                # 2. Orderly accept -> send_text -> close(4409) delivers final message and code.
+                hdr_burst = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/burst-close",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/burst-close",
+                    headers=hdr_burst,
+                    ssl=tls,
+                    compress=0,
+                ) as ws_burst:
+                    assert await ws_burst.receive_str() == "final-before-close"
+                    close_msg = await ws_burst.receive()
+                    assert close_msg.type == aiohttp.WSMsgType.CLOSE
+                    assert close_msg.data == 4409
+
+                # 3. Handler blocked outside receive() is cancelled and retired on remote close.
+                hdr_blk = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/blocked",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/blocked", headers=hdr_blk, ssl=tls, compress=0,
+                ) as ws_blk:
+                    await ws_blk.close(code=1000)
+                await asyncio.wait_for(blocked_cancelled.wait(), 3.0)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and connector.active_ws:
+                    await asyncio.sleep(0.02)
+                assert not connector.active_ws
+
+                # 4. Concurrent multi-chunk send_text + send_bytes do not interleave or corrupt.
+                hdr_conc = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/concurrent",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/concurrent",
+                    headers=hdr_conc,
+                    ssl=tls,
+                    compress=0,
+                ) as ws_conc:
+                    seen_text: set[str] = set()
+                    seen_bin: list[bytes] = []
+                    async for msg in ws_conc:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            seen_text.add(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            seen_bin.append(bytes(msg.data))
+                        elif msg.type == aiohttp.WSMsgType.CLOSE:
+                            break
+                    assert seen_text == {"A" * 40000, "B" * 40000}
+                    assert seen_bin == [b"\x7f" * 40000]
+
+    asyncio.run(scenario())
+
+
+def test_global_reassembly_budget_is_shared_across_multiple_slots(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async def http_handler(req: ServiceRequest) -> ServiceResponse:
+            return ServiceResponse(200, (("content-type", "application/json"),), b'{"ok":true}')
+
+        async def ws_handler(session: WebSocketSession) -> None:
+            await session.accept()
+            await asyncio.Event().wait()
+
+        from fleet_manager.gateway_bootstrap import GatewaySlotTemplate
+
+        extra_slot = GatewaySlotTemplate(
+            name="bridge-two",
+            role="bridge-two",
+            principal="fleet-bridge-two",
+            prefix="/api/v1/bridge-two",
+            methods=("GET", "POST"),
+            capabilities=("http", "websocket"),
+        )
+        async with _MachineGatewayRig(tmp_path) as rig:
+            add_slot_to_policy(
+                policy_path=rig.policy_path,
+                keys_dir=rig.keys_dir,
+                slot=extra_slot,
+                callers=[("spoke-two", ("GET", "POST"))],
+                now_epoch=rig.now + 5,
+            )
+            await rig.state.reload()
+            binding = HandlerBinding(
+                "test-fleet", "test-gw", http_handler, websocket_handle=ws_handler,
+            )
+            await rig.attach("bridge", "fleet-bridge", binding)
+            await rig.attach("bridge-two", "fleet-bridge-two", binding)
+            ch1 = rig.state.channels["bridge"]
+            ch2 = rig.state.channels["bridge-two"]
+            assert ch1.ws_budget is rig.state.ws_budget
+            assert ch2.ws_budget is rig.state.ws_budget
 
     asyncio.run(scenario())
 

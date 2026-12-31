@@ -40,11 +40,12 @@ from .gateway_controller_services import (
 )
 from .gateway_service_ws import (
     CHANNEL_WEBSOCKETS, WS_HANDLER_PROFILE, ChannelWriter, ReassemblyBudget,
-    WebSocketSession, run_ws_handler, sanitize_ws_reason, valid_ws_close_code,
+    WebSocketSession, is_orderly_ws_close_code, run_ws_handler,
+    sanitize_ws_reason, valid_ws_close_code,
 )
 
 LOG = logging.getLogger(__name__)
-canonical = cast(CanonicalJSON, legacy_canonical)
+canonical: CanonicalJSON = legacy_canonical
 RequestSpec = tuple[str, str, dict[str, str], bytes, float, ServiceRequest | None]
 
 def verified_tls(ca: str | None) -> ssl.SSLContext:
@@ -365,6 +366,24 @@ class ServiceConnector:
             del self.active_ws[tunnel_id]
             self.retired_ws.append(tunnel_id)
 
+    def _schedule_ws_drain_cancel(
+        self, ws_session: WebSocketSession, task: asyncio.Task[None], code: int, reason: str,
+    ) -> None:
+        from . import gateway_service_ws as _ws_mod
+
+        async def _watchdog() -> None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), _ws_mod.WS_CLOSE_DRAIN_TIMEOUT)
+            except (asyncio.TimeoutError, TimeoutError):
+                ws_session.disconnect(code, reason)
+                if not task.done():
+                    task.cancel()
+            except BaseException:
+                return
+
+        watchdog = asyncio.create_task(_watchdog())
+        watchdog.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+
     def _dispatch_ws_frame(self, kind: str, correlation: str, value: dict[str, Any]) -> None:
         check(self._websocket and self._channel_writer is not None
               and self._ws_budget is not None and self.handler is not None
@@ -401,7 +420,7 @@ class ServiceConnector:
         if entry is None:
             check(correlation in self.retired_ws, "unknown-ws-correlation")
             return
-        ws_session, _ = entry
+        ws_session, task = entry
         if kind == "ws_data":
             ws_session.enqueue_frame(value)
         elif kind == "ws_ack":
@@ -409,10 +428,16 @@ class ServiceConnector:
             ws_session.on_ack(value["seq"])
         elif kind == "ws_close":
             shape(value, {"type", "id", "code", "reason"})
-            ws_session.disconnect(
-                valid_ws_close_code(value["code"]),
-                sanitize_ws_reason(value["reason"]),
-            )
+            code = valid_ws_close_code(value["code"])
+            reason = sanitize_ws_reason(value["reason"])
+            if is_orderly_ws_close_code(code):
+                ws_session.enqueue_orderly_close(code, reason)
+                if not task.done():
+                    self._schedule_ws_drain_cancel(ws_session, task, code, reason)
+            else:
+                ws_session.disconnect(code, reason)
+                if not task.done():
+                    task.cancel()
 
     async def connect_once(self) -> None:
         """Serve one actual authenticated channel; close every owned request on exit."""

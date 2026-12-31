@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agent_procutil.daemon_instances import (
+from agent_procutil.daemon_instances import (  # type: ignore[import-untyped]
     DaemonInstanceGuard, admit_daemon_instance,
 )
 
@@ -44,7 +44,7 @@ from .gateway_controller_services import (
     PROFILE as CONTROLLER_PROFILE, ConnectedService, ControllerService, admitted_services, services,
 )
 from .gateway_service_ws import (
-    WS_HANDLER_PROFILE, checkpoint_ws, is_ws_upgrade_candidate, public_websocket,
+    WS_HANDLER_PROFILE, ReassemblyBudget, checkpoint_ws, is_ws_upgrade_candidate, public_websocket,
 )
 from .machine_identity import PROFILE as MACHINE_PROFILE
 from .ledger import OperationLedger
@@ -114,6 +114,7 @@ class ServiceRuntime:
         self.pending = 0
         self.opening_ws = 0
         self.active_ws = 0
+        self.ws_budget = ReassemblyBudget()
         self.budget, self.sampled = float(CONTROL_BURST), time.monotonic()
         self.request_budget, self.request_sampled = float(REQUEST_BURST), time.monotonic()
         self.stopping = False
@@ -505,7 +506,8 @@ class ServiceRuntime:
             grant = self.authority.promote_service(candidate)
             candidate = None
             channel = Channel(ws, self.authority, grant, caller_context=ticket.caller_context,
-                              services=ticket.services, websocket=ticket.websocket)
+                              services=ticket.services, websocket=ticket.websocket,
+                              ws_budget=self.ws_budget)
             previous = self.channels.get(grant.slot)
             self.channels[grant.slot] = channel
             if previous:

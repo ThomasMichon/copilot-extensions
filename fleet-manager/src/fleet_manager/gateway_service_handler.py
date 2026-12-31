@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from threading import Event
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientWebSocketResponse
 
@@ -71,12 +71,16 @@ class CallerContext:
         assert isinstance(value, dict)
         shape(value, {"fleet", "gateway", "slot", "principal", "expires_at"})
         try:
-            names = [identifier(value[name]) for name in ("fleet", "gateway", "slot", "principal")]
+            fleet = identifier(value["fleet"])
+            gateway = identifier(value["gateway"])
+            slot = identifier(value["slot"])
+            principal = identifier(value["principal"])
         except ServicePolicyError:
             raise TransportError("invalid-caller-context") from None
         expires = value["expires_at"]
         check(type(expires) is int and 0 < expires < 2**53, "invalid-caller-context")
-        return cls(*names, expires)
+        assert isinstance(expires, int)
+        return cls(fleet, gateway, slot, principal, expires)
 
 
 @dataclass(frozen=True)
@@ -92,19 +96,23 @@ class RelayOrigin:
         if value is None:
             return None
         check(type(value) is dict, "invalid-relay-origin")
+        assert isinstance(value, dict)
         shape(value, {"slot", "method", "target_uri"})
         try:
-            identifier(value["slot"])
-            check(value["method"] in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
-                  and type(value["target_uri"]) is str
-                  and len(value["target_uri"]) <= 4096, "invalid-relay-origin")
-            parsed = urlsplit(value["target_uri"])
+            slot = identifier(value["slot"])
+            method = value["method"]
+            target_uri = value["target_uri"]
+            check(method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+                  and type(target_uri) is str
+                  and len(target_uri) <= 4096, "invalid-relay-origin")
+            assert isinstance(method, str) and isinstance(target_uri, str)
+            parsed = urlsplit(target_uri)
             origin(parsed.scheme + "://" + parsed.netloc)
             target(parsed.path + ("?" + parsed.query if parsed.query else ""))
             check(not parsed.fragment, "invalid-relay-origin")
         except (ServicePolicyError, ValueError):
             raise TransportError("invalid-relay-origin") from None
-        return cls(**value)
+        return cls(slot=slot, method=method, target_uri=target_uri)
 
 
 @dataclass(frozen=True)
@@ -195,7 +203,7 @@ async def respond(
     *, writer: ChannelWriter | None = None,
 ) -> None:
     """One bounded response, using the same channel ACK/backpressure contract."""
-    async def emit(frame: dict) -> None:
+    async def emit(frame: dict[str, Any]) -> None:
         if writer is not None:
             await writer.send(frame, high_priority=True)
         else:

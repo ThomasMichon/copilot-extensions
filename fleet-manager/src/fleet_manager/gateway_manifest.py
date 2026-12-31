@@ -190,6 +190,7 @@ class GatewayManifest:
         _require(fields["schema"] == SCHEMA and type(fields["version"]) is int
                  and fields["version"] in (1, 2), "unsupported-schema")
         version = fields["version"]
+        assert isinstance(version, int)
         revision = fields["revision"]
         if type(revision) is not int or not 1 <= revision <= MAX_REVISION:
             raise ManifestError("invalid-revision")

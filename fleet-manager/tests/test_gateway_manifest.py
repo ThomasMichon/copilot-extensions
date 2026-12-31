@@ -49,7 +49,8 @@ def document() -> dict[str, Any]:
 
 
 def route(document: dict[str, Any]) -> dict[str, Any]:
-    return document["slots"][0]["routes"][0]
+    selected: dict[str, Any] = document["slots"][0]["routes"][0]
+    return selected
 
 
 def test_roundtrip_normalization_and_revision_identity(document: dict[str, Any]) -> None:
@@ -69,7 +70,8 @@ def test_roundtrip_normalization_and_revision_identity(document: dict[str, Any])
     assert manifest.slots[0].routes[1].methods == ("GET", "POST")
     assert manifest.slots[0].routes[1].capabilities == ("http", "response-stream")
     assert manifest.slots[0].configuration_ref is None
-    assert "configuration_ref" not in manifest.to_dict()["slots"][0]
+    manifest_dict: dict[str, Any] = manifest.to_dict()
+    assert "configuration_ref" not in manifest_dict["slots"][0]
     assert manifest.slots[1].configuration_ref == "config/assets@v1"
     for field in ("roles", "key_sources", "slots"):
         document[field].reverse()
@@ -105,7 +107,7 @@ def test_loaded_state_is_frozen_and_detached(document: dict[str, Any]) -> None:
     document["roles"].append("new-role")
     document["key_sources"][0]["reference"] = "new/reference"
     route(document)["methods"].append("DELETE")
-    fresh = manifest.to_dict()
+    fresh: dict[str, Any] = manifest.to_dict()
     fresh["roles"].append("other-role")
     fresh["key_sources"][0]["reference"] = "other/reference"
     fresh["slots"][0]["routes"][0]["methods"].append("DELETE")
