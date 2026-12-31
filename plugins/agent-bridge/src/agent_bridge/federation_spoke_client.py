@@ -17,9 +17,12 @@ import httpx
 from pydantic import ValidationError
 
 from . import __version__
+from .federation_bridge_projection import BridgeInventoryPublication
 from .federation_config import FederationSpokeConfig, build_federation_auth_headers
 from .federation_freshness import CAPABILITY, VERSION, CoveragePublication
 from .federation_wire import (
+    BRIDGE_INVENTORY_SNAPSHOTS,
+    BRIDGE_INVENTORY_SNAPSHOTS_VERSION,
     COLLECTION_SNAPSHOTS,
     COLLECTION_SNAPSHOTS_VERSION,
     FEDERATION_CAPABILITY,
@@ -107,6 +110,7 @@ class FederationSpokeClient:
         ws_send_timeout_s: float | None = None,
         command_read_timeout_s: float | None = None,
         publish_freshness: bool = False,
+        publish_bridge_inventory: bool = False,
     ) -> None:
         self.config = config
         self.spoke_id = spoke_id
@@ -127,6 +131,7 @@ class FederationSpokeClient:
         self._ws_send_timeout_s = ws_send_timeout_s
         self._command_read_timeout_s = command_read_timeout_s
         self._publish_freshness = publish_freshness
+        self._publish_bridge_inventory = publish_bridge_inventory
 
         self._outbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=self._max_queue_size
@@ -252,6 +257,27 @@ class FederationSpokeClient:
         ).model_dump(mode="json")
         return self.enqueue_frame({**frame, "_coverage_sampled_at": sampled_at})
 
+    def enqueue_bridge_inventory(
+        self,
+        publication: BridgeInventoryPublication,
+        *,
+        action: str = "upsert",
+        sampled_at: float | None = None,
+    ) -> bool:
+        if self._reconnect_event.is_set():
+            return False
+        frame = StateDeltaFrame(
+            spoke_id=self.spoke_id,
+            epoch=self.epoch,
+            kind="bridge_inventory",
+            action="remove" if action == "remove" else "upsert",
+            key=self.spoke_id,
+            item=publication.model_dump(mode="json", exclude_none=True),
+        ).model_dump(mode="json")
+        if sampled_at is not None and action != "remove":
+            frame["_bridge_inventory_sampled_at"] = sampled_at
+        return self.enqueue_frame(frame)
+
     @staticmethod
     def _prepare_outbound(payload: dict[str, Any]) -> dict[str, Any]:
         sampled_at = payload.pop("_coverage_sampled_at", None)
@@ -261,6 +287,11 @@ class FederationSpokeClient:
             payload["item"]["sources"] = [
                 source.aged(elapsed).model_dump(mode="json") for source in publication.sources
             ]
+        bi_sampled_at = payload.pop("_bridge_inventory_sampled_at", None)
+        if bi_sampled_at is not None and isinstance(payload.get("item"), dict):
+            queue_wait = max(0.0, time.monotonic() - bi_sampled_at)
+            base_elapsed = float(payload["item"].get("sample_elapsed_s") or 0.0)
+            payload["item"]["sample_elapsed_s"] = base_elapsed + queue_wait
         return payload
 
     def _build_hello(self) -> HelloFrame:
@@ -268,12 +299,18 @@ class FederationSpokeClient:
             spoke_id=self.spoke_id,
             machine=self.config.machine,
             environment=self.config.environment,
+            route_host=self.config.route_host,
             bridge_version=__version__,
             http_protocol_version=HTTP_PROTOCOL_VERSION,
             epoch=self.epoch,
             capabilities={
                 FEDERATION_CAPABILITY: FEDERATION_CAPABILITY_VERSION,
                 COLLECTION_SNAPSHOTS: COLLECTION_SNAPSHOTS_VERSION,
+                **(
+                    {BRIDGE_INVENTORY_SNAPSHOTS: BRIDGE_INVENTORY_SNAPSHOTS_VERSION}
+                    if self._publish_bridge_inventory
+                    else {}
+                ),
                 **({CAPABILITY: VERSION} if self._publish_freshness else {}),
             },
         )

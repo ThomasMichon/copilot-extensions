@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from .federation_bridge_publisher import BridgeInventoryPublisher
 from .federation_config import FederationSpokeConfig, build_federation_auth_headers
 from .federation_freshness import supports_freshness
 from .federation_freshness_publisher import CoveragePublisher
@@ -42,6 +43,7 @@ from .federation_wire import (
     SnapshotCompleteness,
     SnapshotFrame,
     StateDeltaFrame,
+    supports_bridge_inventory_snapshots,
     supports_collection_snapshots,
 )
 
@@ -98,6 +100,23 @@ def _permission_target_session(path: str) -> tuple[bool, str | None]:
     return False, None
 
 
+def _has_route_path(routes: Any, target: str, *, prefix: str = "") -> bool:
+    for route in routes or ():
+        path = getattr(route, "path", None)
+        if isinstance(path, str) and f"{prefix}{path}" == target:
+            return True
+        nested = getattr(route, "routes", None)
+        if nested and _has_route_path(nested, target, prefix=prefix):
+            return True
+        sub_router = getattr(route, "router", None) or getattr(route, "original_router", None)
+        if sub_router is not None:
+            ctx = getattr(route, "include_context", None)
+            sub_prefix = f"{prefix}{getattr(ctx, 'prefix', '') or ''}"
+            if _has_route_path(getattr(sub_router, "routes", None), target, prefix=sub_prefix):
+                return True
+    return False
+
+
 class FederationSpokeRuntime:
     """Bridge between a local ``agent-bridge`` FastAPI app and its ``FederationSpokeClient``."""
 
@@ -117,6 +136,7 @@ class FederationSpokeRuntime:
         max_concurrent_rpcs: int = 32,
         rpc_admission_cap: int = 64,
         enforce_active_routing: bool = False,
+        publish_bridge_inventory: bool | None = None,
     ) -> None:
         self._app = app
         self.config = config
@@ -157,6 +177,11 @@ class FederationSpokeRuntime:
         self._ending_live_sessions: dict[str, dict[str, Any]] = {}
         self._retiring_session_logs: dict[str, Any] = {}
 
+        has_bridges_route = (
+            publish_bridge_inventory
+            if publish_bridge_inventory is not None
+            else _has_route_path(getattr(app, "routes", ()), "/api/v1/bridges")
+        )
         self.client = FederationSpokeClient(
             config,
             spoke_id=self.spoke_id,
@@ -170,8 +195,10 @@ class FederationSpokeRuntime:
             max_concurrent_rpcs=max_concurrent_rpcs,
             rpc_admission_cap=rpc_admission_cap,
             publish_freshness=True,
+            publish_bridge_inventory=has_bridges_route,
         )
         self._freshness = CoveragePublisher(app, self.client)
+        self._bridge_inventory = BridgeInventoryPublisher(self.client)
 
     async def _should_reconnect(self) -> bool:
         """Yield spoke ownership once this daemon is draining, shutting down, or superseded."""
@@ -440,6 +467,7 @@ class FederationSpokeRuntime:
             "transport": self.client.transport_mode,
             "hub_id": self.client.hub_id,
             "hub_epoch": self.client.hub_epoch,
+            "bridge_inventory_snapshots": self._bridge_inventory.enabled,
             "last_error": self.client.last_error,
         }
 
@@ -553,6 +581,9 @@ class FederationSpokeRuntime:
         self._legacy_replay.pending.clear()
         negotiated = supports_freshness(ack.capabilities or {})
         self._collection_snapshots = supports_collection_snapshots(ack.capabilities)
+        self._bridge_inventory.attach(
+            enabled=supports_bridge_inventory_snapshots(ack.capabilities),
+        )
         self._freshness.attach(enabled=negotiated)
         self._snapshot_pending = negotiated
         # Align watermarks before waking the bounded event pump.
@@ -591,6 +622,15 @@ class FederationSpokeRuntime:
         if generation != self._connection_generation:
             return
         self._publish_snapshot(snap)
+        await self._sync_bridge_inventory(force_full=True)
+
+    async def _sync_bridge_inventory(self, *, force_full: bool = False) -> None:
+        await self._bridge_inventory.sync(
+            self._get_asgi_client(),
+            generation=self._connection_generation,
+            current_generation=lambda: self._connection_generation,
+            force_full=force_full,
+        )
 
     def _publish_snapshot(self, snap: SnapshotFrame) -> None:
         completeness = snap.completeness
@@ -647,6 +687,7 @@ class FederationSpokeRuntime:
             self._publish_snapshot(snap)
         else:
             self._publish_collection_deltas(snap)
+        await self._sync_bridge_inventory(force_full=False)
 
     def _publish_collection_deltas(
         self, snap: SnapshotFrame, *, replay: bool = False, emit: bool = True,
@@ -740,6 +781,7 @@ class FederationSpokeRuntime:
         self._live_cursors.clear()
         self._session_continuities.clear()
         self._live_continuities.clear()
+        self._bridge_inventory.reset_epoch()
         self._legacy_replay.reset_epoch()
         self.client.request_epoch_rotation(new_epoch)
 
@@ -908,6 +950,7 @@ def start_spoke_federation(
         app,
         fed_cfg,
         enforce_active_routing=getattr(app.state, "bound_port", None) is not None,
+        publish_bridge_inventory=True,
     )
     app.state.federation_spoke = runtime
     runtime.start()

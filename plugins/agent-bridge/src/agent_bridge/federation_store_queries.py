@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import time
+from dataclasses import replace
 from threading import Lock
 from typing import Any
 
 from .events import EventLog
+from .federation_bridge_projection import project_hub_bridges_report
 from .federation_store_models import (
     AmbiguousTargetError,
     SpokeRecord,
@@ -26,6 +29,9 @@ class _FederationHubQueriesMixin:
     _live_owner: dict[str, str]
     _worktree_owner: dict[str, str]
     _agent_owners: dict[str, list[str]]
+    hub_id: str
+    hub_epoch: str
+    fleet_event_log: EventLog
 
     def list_spokes(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -291,6 +297,53 @@ class _FederationHubQueriesMixin:
         with self._lock:
             spoke = self._spokes.get(spoke_id)
             return spoke is not None and spoke.epoch == epoch and spoke.status != "disconnected"
+
+    def project_bridges_fleet(
+        self,
+        *,
+        project: str | None = None,
+        machine: str | None = None,
+        namespace: str | None = None,
+        status: str | None = None,
+        live: bool = False,
+        active: bool = False,
+        excluded_hosts: tuple[str, ...] | list[str] = (),
+        exclude_spoke_id: str | None = None,
+        expected_hosts: tuple[str, ...] | list[str] = (),
+        now_mono: float | None = None,
+        now_wall: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically capture pushed spoke bridge inventory and its matching SSE cursor."""
+        with self._lock:
+            mono = time.monotonic() if now_mono is None else now_mono
+            wall = time.time() if now_wall is None else now_wall
+            cursor = self.fleet_event_log.latest_id
+            hub_id = self.hub_id
+            hub_epoch = self.hub_epoch
+            spokes = [
+                replace(
+                    spoke,
+                    bridge_inventory=replace(spoke.bridge_inventory),
+                )
+                for spoke in self._spokes.values()
+            ]
+        return project_hub_bridges_report(
+            spokes,
+            hub_id=hub_id,
+            hub_epoch=hub_epoch,
+            cursor=cursor,
+            now_mono=mono,
+            now_wall=wall,
+            project=project,
+            machine=machine,
+            namespace=namespace,
+            status=status,
+            live=live,
+            active=active,
+            excluded_hosts=excluded_hosts,
+            exclude_spoke_id=exclude_spoke_id,
+            expected_hosts=expected_hosts,
+        )
 
 
 __all__ = ["_FederationHubQueriesMixin"]
