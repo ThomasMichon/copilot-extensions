@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -41,6 +43,8 @@ from zdd.private_protocol import Deadline, PeerIdentity, read_frame, write_frame
 from zdd.private_unix import connect
 mode, address, sid, launch = sys.argv[1:]
 parent = os.getppid()
+if mode == "before-shutdown":
+    signal.signal(signal.SIGUSR1, lambda *_: sys.exit(17))
 if mode == "foreign-peer":
     helper = os.fork()
     if helper:
@@ -60,12 +64,49 @@ signal.pause()
 """
 
 _LAUNCH_WITH_FRONTEND = """
-import functools, json, sys
-from agent_remote_driver.session_host import launch_v2, launch_v2_host
+import asyncio, functools, json, sys
+from pathlib import Path
+from agent_remote_driver.session_host import host_registration, host_shutdown, launch_v2, launch_v2_host
 from agent_remote_driver.session_host.far_frontend import FrontendPlacement
 launch_v2_host.run_child = functools.partial(
     launch_v2_host.run_child, frontend=FrontendPlacement((sys.executable, "-c", sys.argv[1], sys.argv[2])),
 )
+if sys.argv[2] in ("before-shutdown", "during-shutdown"):
+    native_spawn, native_reap = asyncio.create_subprocess_exec, host_shutdown.reap_child
+    native_release, native_list = host_registration.remove_launch_files, host_shutdown.list_children
+    observed = {"process": None, "raw_reap": False, "waited": False}
+    audit = Path.home() / "frontend-audit"
+    async def spawn(*args, **kwargs):
+        process = await native_spawn(*args, **kwargs)
+        if sys.argv[1] in args:
+            observed["process"] = process
+            native_wait = process.wait
+            async def wait():
+                status = await native_wait()
+                await asyncio.sleep(.075)
+                observed["waited"] = True
+                return status
+            process.wait = wait
+        return process
+    def reap(pid):
+        if observed["process"] is not None and observed["process"].pid == pid:
+            observed["raw_reap"] = True
+        native_reap(pid)
+    def list_children():
+        audit.with_suffix(".scanned").touch()
+        return native_list()
+    def release(*args, **kwargs):
+        audit.write_text(json.dumps({
+            "returncode": observed["process"].returncode, "raw_reap": observed["raw_reap"],
+            "waited": observed["waited"],
+        }))
+        return native_release(*args, **kwargs)
+    asyncio.create_subprocess_exec = spawn
+    host_shutdown.reap_child = reap
+    host_shutdown.list_children = list_children
+    host_shutdown.has_exited_child = lambda: True
+    host_shutdown.ORPHAN_REAP_INTERVAL_S = .02
+    host_registration.remove_launch_files = release
 try:
     print(json.dumps(launch_v2.launch(sys.argv[3:])), flush=True)
 except launch_v2.reg.RegistrationError as error:
@@ -75,7 +116,9 @@ except launch_v2.reg.RegistrationError as error:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["exact", "foreign-launch", "foreign-peer", "claim-continuity"])
+@pytest.mark.parametrize("mode", [
+    "exact", "foreign-launch", "foreign-peer", "claim-continuity", "before-shutdown", "during-shutdown",
+])
 async def test_new_native_frontend_is_owned_before_v2_host_publication(
     mode: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -95,7 +138,7 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
             response = json.loads(done.stdout)
             session = _session(home)
             assert not (session / "frontend.sock").exists()
-            if mode != "exact":
+            if mode in ("foreign-launch", "foreign-peer", "claim-continuity"):
                 reason = "frontend-peer-refused" if mode == "foreign-peer" else "frontend-request-refused"
                 assert done.returncode == 2 and response == {"error": reason}
                 assert not (session / f"{_LAUNCH}.json").exists()
@@ -112,11 +155,25 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
                 proxy.extend(proxies)
                 assert key.encode() not in Path(f"/proc/{proxy[0]}/environ").read_bytes()
                 assert snapshot["max_seq"] == snapshot["frontend_ack"] == 0
+                if mode in ("before-shutdown", "during-shutdown"):
+                    limit = time.monotonic() + 2
+                    while not (home / "frontend-audit.scanned").exists() and time.monotonic() < limit:
+                        time.sleep(.01)
+                    assert (home / "frontend-audit.scanned").exists()
+                if mode == "before-shutdown":
+                    os.kill(proxy[0], signal.SIGUSR1)
+                    assert _wait_gone(proxy[0])
 
             _, outcome = await _inspect_and_terminate(launched, key, before_stop=check_frontend)
             assert outcome == ("complete", 0)
             assert _wait_gone(launched["host_pid"]) and _wait_gone(proxy[0])
             assert not (session / f"{_LAUNCH}.json").exists()
+            if mode in ("before-shutdown", "during-shutdown"):
+                assert json.loads((home / "frontend-audit").read_text()) == {
+                    "returncode": 17 if mode == "before-shutdown" else -signal.SIGKILL,
+                    "raw_reap": False,
+                    "waited": True,
+                }
         finally:
             _kill_host(launched)
 

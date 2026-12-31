@@ -85,11 +85,14 @@ class SessionHost:
                  v2_auth: host_auth.HostAuth | None = None,
                  replay_window: ReplayWindow | None = None,
                  drain_complete: Callable[[], None] | None = None,
+                 v2_additional_children: tuple[asyncio.subprocess.Process, ...] = (),
                  local_child_drain: Callable[[], Awaitable[None]] | None = None) -> None:
         if lifetime_policy not in {"legacy", "acp", "cli"}:
             raise ValueError("Unsupported Session Host lifetime policy")
         if v2_auth is not None and (not isinstance(v2_auth, host_auth.HostAuth) or nonce):
             raise ValueError("A v2 Session Host takes a HostAuth and no v1 connect nonce")
+        if v2_additional_children and v2_auth is None:
+            raise ValueError("Additional held children require v2 shutdown")
         if lifetime_policy == "cli" and not callable(getattr(child, "terminate", None)):
             raise ValueError("CLI lifetime requires its exact native termination owner")
         self._lifetime_policy = lifetime_policy
@@ -188,6 +191,7 @@ class SessionHost:
         self._shutdown = host_shutdown.Shutdown(
             child, stop_accepting=self._stop_accepting,
             terminate=self._terminate_child, drain_complete=drain_complete,
+            additional_children=v2_additional_children,
         ) if v2_auth is not None else None
         self._shutdown_watch: asyncio.Task[None] | None = None
 

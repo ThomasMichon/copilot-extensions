@@ -388,10 +388,12 @@ async def _serve(
             startup.close()
     child, launch_id = started.child, request.launch_id
     publication = _Publication(dirfd, launch_id)
+    held_frontend_children = tuple(process for process in started.held if process is not child) if frontend else ()
     host = started.host = SessionHost(
         child, preference_receipt=receipt, lifetime_policy="acp",
         v2_auth=HostAuth(bytes.fromhex(secret), request.session_id, launch_id),
         drain_complete=publication.release,
+        v2_additional_children=held_frontend_children,
     )
     uninstall_stop: Callable[[], None] | None = None
     try:
@@ -425,10 +427,8 @@ async def _serve(
             uninstall_stop()
     await host.close()
     await reap_child(child)
-    if started.frontend is not None:
-        for process in started.held:
-            if process is not child:
-                await reap_child(process)
+    for process in held_frontend_children:
+        await reap_child(process)
     await finish_stderr_capture(child)
 
 

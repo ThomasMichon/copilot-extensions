@@ -297,8 +297,10 @@ def has_exited_child() -> bool | None:
     return info is not None and bool(getattr(info, "si_pid", 0))
 
 
-def reap_orphans(exclude: int | None, *, _probed: bool = False) -> bool:
-    """Reap exited orphans by PID, leaving the asyncio-owned child alone.
+def reap_orphans(
+    exclude: int | None, *, held: frozenset[int] = frozenset(), _probed: bool = False,
+) -> bool:
+    """Reap exited orphans by PID, leaving asyncio-owned children alone.
 
     Returns ``False`` when child enumeration failed (``list_children() is None``)
     so callers can apply fallback rate-limiting before retrying.
@@ -311,7 +313,7 @@ def reap_orphans(exclude: int | None, *, _probed: bool = False) -> bool:
     if children is None:
         return False
     for pid in children:
-        if pid != exclude:
+        if pid != exclude and pid not in held:
             reap_child(pid)
     return True
 
@@ -400,8 +402,10 @@ class Shutdown:
         self, child: _Child, *, stop_accepting: Callable[[], None],
         terminate: Callable[[], Awaitable[None]],
         drain_complete: Callable[[], None] | None,
+        additional_children: tuple[asyncio.subprocess.Process, ...] = (),
     ) -> None:
         self._child = child
+        self._additional_children = additional_children
         self._stop_accepting = stop_accepting
         self._terminate = terminate
         self._drain_complete = drain_complete
@@ -586,12 +590,13 @@ class Shutdown:
             await asyncio.sleep(ORPHAN_REAP_INTERVAL_S)
             exited = has_exited_child()
             now = loop.time()
+            held = frozenset(child.pid for child in self._additional_children if child.returncode is None)
             if exited is True and now >= next_fallback_scan:
-                if not reap_orphans(self._child.pid, _probed=True):
+                if not reap_orphans(self._child.pid, held=held, _probed=True):
                     next_fallback_scan = now + ORPHAN_REAP_FALLBACK_INTERVAL_S
             elif exited is None and now >= next_fallback_scan:
                 next_fallback_scan = now + ORPHAN_REAP_FALLBACK_INTERVAL_S
-                reap_orphans(self._child.pid, _probed=True)
+                reap_orphans(self._child.pid, held=held, _probed=True)
             if self._child.returncode is not None:
                 self.start()
 
@@ -624,9 +629,24 @@ class Shutdown:
         # Shielded observers: a timeout abandons them without disturbing the
         # process object's own bookkeeping.
         child_wait = self._observe(self._child.wait())
+        additional_waits = [(self._observe(child.wait()), child) for child in self._additional_children]
+        for _, child in additional_waits:
+            if child.returncode is None:
+                try:
+                    child.kill()
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    self._failure = self._failure or "additional-child-stop"
         stopping = self._observe(self._terminate())
         await asyncio.wait((stopping,), timeout=max(0.0, deadline - loop.time()))
-        remaining = await drain([(child_wait, self._child.pid)], deadline, clock=loop.time)
+        remaining = await drain(
+            [(child_wait, self._child.pid), *((wait, child.pid) for wait, child in additional_waits)],
+            deadline, clock=loop.time,
+        )
+        if any(child.returncode is None or wait.cancelled() or (wait.done() and wait.exception() is not None)
+               for wait, child in additional_waits):
+            remaining = max(remaining, 1)
         if self._failure is not None:
             # A failed Host is never complete: its claim stays in place.
             remaining = max(remaining, 1)
