@@ -466,6 +466,33 @@ def test_passive_projection_does_not_retry_busy_hold_files(
     assert "sharing violation" in projected["hold_error"]
 
 
+@pytest.mark.parametrize("error_kind", ["timeout", "admission"])
+def test_cmd_hydration_maps_lock_timeout_and_admission_busy_to_busy_code(
+    env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error_kind: str,
+) -> None:
+    from agent_worktrees.launch_admission import LaunchAdmissionBusy
+
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: env.config)
+
+    def _raise_busy(*_a: object, **_k: object) -> object:
+        if error_kind == "timeout":
+            raise TimeoutError("Timed out waiting for finalization lock.")
+        raise LaunchAdmissionBusy("launch admission held by another caller")
+
+    monkeypatch.setattr(hydration, "dehydrate", _raise_busy)
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    hydration_cli.add_parsers(sub)
+    rc = hydration_cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--json"]))
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["complete"] is False
+    assert payload["code"] == "busy"
+
+
 def test_resident_current_row_projection_round_trips_held_and_dehydrated_rows(
     env: SimpleNamespace, tmp_path: Path,
 ) -> None:
