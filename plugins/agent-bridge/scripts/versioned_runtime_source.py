@@ -29,13 +29,14 @@ def fingerprint_entries(
     on_progress: Callable[[], object] | None = None,
     io_path: Callable[[Path], Path] = lambda path: path,
     reported_path: Callable[[Path], Path] = lambda path: path,
+    parallel_reads: bool = False,
 ) -> str:
     component = _runtime()._runtime_component("versioned_runtime_fingerprint")
     return cast(str, component.fingerprint_entries(
         entries, label=label, root_label=root_label, roots=roots,
         normalize_link=normalize_link, path_type=path_type, file_hashes=file_hashes,
         on_file=on_file, on_progress=on_progress, io_path=io_path, reported_path=reported_path,
-        _os_module=os,
+        _os_module=os, **({"parallel_reads": True} if parallel_reads else {}),
     ))
 
 
@@ -609,6 +610,7 @@ def fingerprint_source(
     on_progress: Callable[[], object] | None = None,
     file_hashes: MutableMapping[Path, str] | None = None,
     on_file: Callable[[Path, bytes], None] | None = None,
+    parallel_reads: bool = False,
 ) -> str:
     component = _runtime()._runtime_component("versioned_runtime_fingerprint")
     return cast(str, component.fingerprint_source(
@@ -616,4 +618,5 @@ def fingerprint_source(
         _native_path=_native_path, on_progress=on_progress, file_hashes=file_hashes,
         on_file=on_file, _fingerprint_entries=fingerprint_entries,
         _os_module=os,
+        **({"parallel_reads": True} if parallel_reads else {}),
     ))

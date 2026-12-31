@@ -936,3 +936,35 @@ def test_packaged_provider_completes_preparation_without_checkout_imports(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert Path(result.stdout.strip()).samefile(application["output"] / "snapshot")
+
+
+def test_move_payload_reaches_final_snapshot_without_copy_and_preserves_identity(
+    application: dict[str, Any], tmp_path: Path,
+) -> None:
+    """Disjoint closed-wheel payload move skips freeze_inputs copying while verifying integrity."""
+    prepared = closed.prepare(**application)
+    selected = profiles.source_inputs.select_project(prepared, "demo-app")
+    before_stat = (selected.payload / "src/demo_app/__init__.py").stat()
+    out_dir = tmp_path / "moved-out"
+    out_dir.mkdir()
+    with profiles._retain_wheels(
+        dict(application["archives"]), dict(application["digests"]),
+        deadline=application["deadline"], read_only=True,
+    ) as retained:
+        profile = profiles.complete_profile(
+            selected, application["target"], application["roots"], retained,
+            policy_id=application["policy_id"], acquisition_id=application["acquisition_id"],
+            deadline=application["deadline"],
+        )
+        moved = profiles._write_snapshot(
+            selected, out_dir, profile, retained,
+            deadline=application["deadline"], uv=application["uv"],
+            move_payload=True,
+        )
+    after_selected = profiles.source_inputs.select_project(moved, "demo-app")
+    after_stat = (after_selected.payload / "src/demo_app/__init__.py").stat()
+    assert (after_stat.st_dev, after_stat.st_ino) == (before_stat.st_dev, before_stat.st_ino)
+    assert after_selected.identity == selected.identity
+    assert not selected.payload.exists()
+    assert (moved / after_selected.project["application"] / "uv.lock").is_file()
+

@@ -209,3 +209,40 @@ def test_fingerprint_error_settles_outstanding_readers(
     assert reads.peak == 4
     assert reads.active == 0
     assert reads.completed == set(reads.paths[:4])
+
+
+def test_parallel_reads_opt_in_prefetches_concurrently_while_calling_on_file_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads = _GatedReads(tmp_path, monkeypatch)
+    owner_tid: list[int] = []
+    observed: list[tuple[str, bytes]] = []
+
+    def _on_file(path: Path, data: bytes) -> None:
+        assert threading.get_ident() == owner_tid[0]
+        observed.append((path.name, data))
+
+    def _run() -> str:
+        owner_tid.append(threading.get_ident())
+        return fingerprint.fingerprint_entries(
+            {path: "file" for path in reads.paths},
+            label=lambda path: path.name,
+            root_label=lambda path: path.as_posix(),
+            roots={path.parent for path in reads.paths},
+            normalize_link=lambda target: target,
+            path_type=Path,
+            file_hashes=None,
+            on_file=_on_file,
+            parallel_reads=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        result = callers.submit(_run)
+        try:
+            assert reads.initial_started.wait(5), "parallel_reads=True did not prefetch four readers"
+        finally:
+            reads.release_all()
+        assert result.result(timeout=10) == _expected_digest(reads.contents)
+    assert reads.peak == 4
+    assert observed == [(name, reads.contents[name]) for name in sorted(reads.contents)]
+

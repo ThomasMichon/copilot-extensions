@@ -291,7 +291,7 @@ def complete_profile(
 def _write_snapshot(
     selected: source_inputs.ProjectSource, output: Path, profile: RuntimeProfile,
     retained: WheelSnapshot, *, deadline: float, uv: str | None = None,
-    source_in_place: bool = False,
+    source_in_place: bool = False, move_payload: bool = False,
 ) -> Path:
     prepared = output / "snapshot"
     if prepared.exists() or prepared.is_symlink():
@@ -308,12 +308,13 @@ def _write_snapshot(
     def check_time() -> None:
         _check_deadline(deadline)
 
-    if source_in_place:
+    if source_in_place or move_payload:
         original_source = output / "source"
-        if (
-            not selected.closed_wheel_source
-            or selected.payload != source_inputs._member(output, relative)
-            or not selected.payload.is_relative_to(original_source)
+        if not selected.closed_wheel_source or (
+            source_in_place and (
+                selected.payload != source_inputs._member(output, relative)
+                or not selected.payload.is_relative_to(original_source)
+            )
         ):
             raise ProfileError("in-place snapshot requires its freshly composed closed-wheel Source")
         source_files = engine._source_input_files(
@@ -323,12 +324,20 @@ def _write_snapshot(
             source_files, (), on_progress=check_time,
         )
         prepared.mkdir()
-        original_source.rename(prepared / "source")
-        (output / source_inputs.MANIFEST).rename(prepared / source_inputs.MANIFEST)
-        packages = tuple(prepared / "source" / root.relative_to(original_source) for root in packages)
-        source_files = tuple(
-            prepared / "source" / path.relative_to(original_source) for path in source_files
-        )
+        if source_in_place:
+            original_source.rename(prepared / "source")
+            (output / source_inputs.MANIFEST).rename(prepared / source_inputs.MANIFEST)
+            packages = tuple(prepared / "source" / root.relative_to(original_source) for root in packages)
+            source_files = tuple(
+                prepared / "source" / path.relative_to(original_source) for path in source_files
+            )
+        else:
+            if packages != (selected.payload,):
+                raise ProfileError("in-place payload move requires a single closed-wheel package root")
+            payload.parent.mkdir(parents=True, exist_ok=True)
+            selected.payload.rename(payload)
+            packages = (payload,)
+            source_files = tuple(payload / path.relative_to(selected.payload) for path in source_files)
         frozen_plugin = payload
     else:
         common = Path(os.path.commonpath(packages))
@@ -428,7 +437,7 @@ def _write_snapshot(
             with _retain_wheels({n: source_inputs._member(prepared, directory + "/" + n) for n in digests}, dict(digests), deadline=deadline, read_only=True):
                 pass
         inputs.verify()
-    if source_in_place:
+    if source_in_place or move_payload:
         if (
             engine._package_roots(frozen_plugin, closed_wheels=True) != packages
             or engine._source_input_files(
@@ -561,6 +570,7 @@ def _prepare_profile(
     record: dict[str, Any], output: Path, transaction: dependencies.RetainedUVInstall,
     projections: Sequence[str], *,
     uv: str, download_origins: tuple[str, ...], deadline: float,
+    move_payload: bool = False,
 ) -> Path:
     import local_install_closed_wheels as batch
     from installer_wheel_acquisition import acquire_wheel_inputs
@@ -582,6 +592,7 @@ def _prepare_profile(
                 acquired_paths=dict(acquired.snapshot.paths) if acquired is not None else {},
                 acquisition_bytes=acquired.evidence_json if acquired is not None else None,
                 policy_id=policy["policyId"], acquisition_id=feed.policy_id, uv=uv, deadline=deadline,
+                move_payload=move_payload,
             )
 
 
@@ -592,11 +603,17 @@ def prepare_registry_lock(
     snapshot: Path, output: Path, *, uv: str, deadline: float,
     prepare_profile: bool = False, download_origins: tuple[str, ...] = (),
     component: str = "worktree-manager", extras: tuple[str, ...] = (),
+    move_closed_source: bool = False,
 ) -> dict[str, Any]:
     """Use the existing native compiler; never modify source or wheel metadata."""
     import local_install_closed_wheels as batch
 
     selected, wheels = first_party(snapshot, deadline=deadline, component=component)
+    can_move = bool(
+        prepare_profile and move_closed_source and selected.closed_wheel_source
+        and selected.payload.is_relative_to(snapshot / "source")
+        and engine._package_roots(selected.payload, closed_wheels=True) == (selected.payload,)
+    )
     with batch._compile_registry_lock(
         selected, wheels, output, uv=uv, deadline=deadline,
         prepare_profile=prepare_profile, download_origins=download_origins, extras=extras,
@@ -605,9 +622,10 @@ def prepare_registry_lock(
             prepared = _prepare_profile(
                 snapshot, selected, wheels, record, output, transaction, projections,
                 uv=uv, download_origins=download_origins, deadline=deadline,
+                move_payload=can_move,
             )
             record.update({"phase": "profile-prepared", "install_ready": True, "snapshot": str(prepared)})
-    if source_inputs.select_project(snapshot, component).identity != selected.identity:
+    if not can_move and source_inputs.select_project(snapshot, component).identity != selected.identity:
         raise ProfileError("selected source changed during native resolution")
     (output / "registry-lock.json").write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
     return record
@@ -666,6 +684,7 @@ def _verify_application(
 def prepare_applications(
     snapshot: Path, output: Path, components: list[str], *,
     extras: dict[str, list[str]], uv: str, deadline: float, source_record_sha256: str,
+    move_closed_source: bool = False,
 ) -> dict[str, str]:
     """Keep complete-profile inspection inside the existing dependency toolchain."""
     import prepare_runtime_source as preparation
@@ -690,6 +709,7 @@ def prepare_applications(
         import local_install_closed_wheels as batch
         snapshots = batch.prepare_applications_batch(
             snapshot, output, components, extras=extras, projects=projects, record=record, uv=uv, deadline=deadline,
+            move_closed_source=move_closed_source,
         )
         verify_record()
         preparation._remaining(deadline)
@@ -699,7 +719,8 @@ def prepare_applications(
         preparation._remaining(deadline)
         print(f"[prepare] ({index}/{len(components)}) {component}", file=sys.stderr, flush=True)
         profile_output = output / component
-        prepared = prepare_registry_lock(snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True, component=component, extras=tuple(extras.get(component, ())))
+        extra_kw = {"move_closed_source": True} if move_closed_source and len(components) == 1 and prepare_registry_lock is _DEFAULT_PREPARE_REGISTRY_LOCK else {}
+        prepared = prepare_registry_lock(snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True, component=component, extras=tuple(extras.get(component, ())), **extra_kw)
         path = profile_output / "snapshot"
         if prepared.get("phase") != "profile-prepared" or prepared.get("install_ready") is not True or prepared.get("snapshot") != str(path):
             raise ProfileError("application profile did not complete its selected snapshot")
