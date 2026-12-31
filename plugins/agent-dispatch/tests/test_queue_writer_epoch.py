@@ -7,12 +7,17 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
 from agent_dispatch import assignment_admission, identity, queue_writer_epoch, server, telemetry, tracking
+from agent_dispatch import queue as queue_module
 from agent_dispatch.config import Config
+from agent_dispatch.core_v2.admission import has_retained_v2_work
+from agent_dispatch.core_v2.lane_runner import run_local_headless_lane_v2
+from agent_dispatch.core_v2.store import TaskStoreV2
 from agent_dispatch.coordinator_loops import _reap_orphans
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
 from agent_dispatch.pool_fit_snapshot import read_pool_fit
@@ -77,6 +82,62 @@ def test_coordinator_refuses_an_epoch_for_another_database(tmp_path: Path) -> No
     with pytest.raises(WriterEpochRefused, match="does not match"):
         server.build_app(Config(db_path=str(unrelated)), writer_epoch=QueueWriterEpoch(database, 1))
     assert not unrelated.parent.exists()
+
+
+@pytest.mark.parametrize("markers", ["initialized", "lock-only", "state-only"])
+def test_legacy_startup_cannot_open_an_enrolled_queue(tmp_path: Path, markers: str) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    if markers == "initialized":
+        advance_writer_epoch(database, previous=None, successor=1)
+    else:
+        suffix = ".writer-epoch.lock" if markers == "lock-only" else ".writer-epoch"
+        database.with_name(f"{database.name}{suffix}").touch(mode=0o600)
+    database.chmod(0o644)
+    before = database.stat()
+    with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
+        server.build_app(Config(db_path=str(database)))
+    with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
+        TaskStoreV2(database)
+    after = database.stat()
+    assert (after.st_ino, after.st_mtime_ns, after.st_mode) == (before.st_ino, before.st_mtime_ns, before.st_mode)
+
+
+def test_retained_work_probe_cannot_migrate_an_enrolled_legacy_schema(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, lease_until REAL)")
+        advance_writer_epoch(database, previous=None, successor=1)
+        with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
+            has_retained_v2_work(database)
+        assert [row[1] for row in connection.execute("PRAGMA table_info(tasks)")] == ["id", "lease_until"]
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_headless_lane_refuses_epoch_enrollment_before_initializing_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initialized: bool,
+) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    if initialized:
+        advance_writer_epoch(database, previous=None, successor=1)
+    else:
+        database.with_name(f"{database.name}.writer-epoch.lock").touch(mode=0o600)
+    snapshot = database.read_bytes()
+
+    def unexpected_queue(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("guarded lane must refuse before constructing TaskQueue")
+
+    monkeypatch.setattr(queue_module, "TaskQueue", unexpected_queue)
+    with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
+        run_local_headless_lane_v2(
+            Namespace(), repo="example.invalid/fixture/queue", emit=lambda _: 0,
+            db_path=database, override_file=tmp_path / "overrides.json", machine="fixture",
+        )
+    assert database.read_bytes() == snapshot
 
 
 @pytest.mark.parametrize("operation", ["cached-handle", "heartbeat", "background-reap"])
