@@ -31,14 +31,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version-file: .python-version
-      - name: Install pytest
-        uses: astral-sh/setup-uv@v9.0.0
+      - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
-      - run: python tools/seasoned_uv.py --uv uv -- --system "pytest>=8.0"
+          enable-cache: true
+          cache-python: true
+      - name: Prepare the managed test interpreter
+        # Native standby fixtures bind the test interpreter's file identity.
+        run: |
+          uv venv --no-project --managed-python --python "$(cat .python-version)"
+          tools/run-python tools/seasoned_uv.py --uv uv -- "pytest>=8.0"
       - name: Run the full zdd singleton-manager suite
         # src/-layout package, not installed (editable or otherwise) in
         # this minimal job -- expose it on PYTHONPATH so collection can
@@ -50,4 +52,4 @@ jobs:
         # wiring is needed.
         env:
           PYTHONPATH: ${{ github.workspace }}/libs/zdd/src
-        run: python -m pytest -q libs/zdd/tests
+        run: tools/run-python -m pytest -q libs/zdd/tests
