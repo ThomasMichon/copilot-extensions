@@ -1,0 +1,9 @@
+{
+  "comment": "Add owner-led writer reconciliation (agent-bridge deploy --reconcile-writer) for retained stateful cutover breadcrumbs",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
