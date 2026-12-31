@@ -109,6 +109,24 @@ class _FacadeResumeMixin:
                     return True
         return False
 
+    def _require_current_end_replay(self, sid: str, dedup_key: str | None) -> None:
+        if dedup_key is None:
+            return
+        from .operations import OperationStatus
+        from .transports import TransportUnavailableError
+
+        facade = cast("CoreV2SessionFacade", self)
+        store = getattr(getattr(facade._engine, "_coordinator", None), "_store", None)
+        previous = store.get(scope=f"session:{sid}", dedup_key=dedup_key) if store is not None else None
+        if previous is None or previous.kind != "stop" or previous.status is not OperationStatus.SUCCEEDED:
+            return
+        record = facade._require_record(sid)
+        if record.launch_id is not None or record.state is not SessionState.STOPPED:
+            raise TransportUnavailableError("session-end-launch-changed")
+        actor = facade._engine.get_actor(sid)
+        if actor is not None:
+            self._require_stopped_end_snapshot(actor.snapshot(), actor)
+
     @contextlib.contextmanager
     def _stopping_scope(self, session_id: str, *, dedup_key: str | None = None) -> Iterator[None]:
         counts = self._stopping_counts()
