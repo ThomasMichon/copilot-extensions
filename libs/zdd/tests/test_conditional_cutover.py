@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import inspect
 import os
+import socket
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import pytest
 
@@ -19,6 +21,10 @@ from zdd.conditional import (
 )
 from zdd.cutover import CutoverOrchestrator, _Handle
 from zdd.cutover_lock import CutoverLock
+from zdd.native_activation import NativeActivation, NativeContinuity
+from zdd.native_passive import Preparation, SelectedService
+from zdd.native_passive_unit import NativeUnit
+from zdd.private_protocol import PeerIdentity
 from zdd.routing import Endpoint
 
 
@@ -225,6 +231,157 @@ def two_phase(
 
         object.__setattr__(two_stage, "activate_successor", malformed_activation)
     return replace(request, capture_runtime=lambda _: two_stage), orch
+
+
+@pytest.mark.parametrize("condition", [
+    "ready", "stage-open", "old-invocation", "old-process-not-exited", "same-port", "occupied-port",
+    "different-root", "different-generation", "different-routing-root", "unbound-receipt",
+    "pre-successor-writer", "pre-dual-writer", "pre-unavailable", "stale-disposal-proof",
+    "refused-transfer", "stale-restore-proof", "dual-writer", "lost-continuity", "changed-before-retire",
+])
+def test_native_activation_binds_fresh_invocation_and_fences_writers(
+    case: Case, monkeypatch: pytest.MonkeyPatch, condition: str, reserved_port: socket.socket,
+) -> None:
+    if sys.platform != "linux":
+        pytest.skip("native unit evidence is Linux-only")
+    root, old, events, handle, _, _, _ = case
+    request, _ = two_phase(case)
+    inherited = present(request.capture_runtime(old))
+    activate = present(inherited.activate_successor)
+    name = "agent-dispatch.service"
+    predecessor = PeerIdentity(101, "1010", "1000")
+    candidate = PeerIdentity(202, "2020", "1000")
+    staged = PeerIdentity(303, "3030", "1000")
+    selected = SelectedService(root, root, name, "2.0.0")
+    port = old.port if condition == "same-port" else int(reserved_port.getsockname()[1])
+    if condition != "occupied-port":
+        reserved_port.close()
+    receipt_selection = {
+        "different-root": replace(selected, root=root / "other-install"),
+        "different-generation": replace(selected, generation="1.5.0"),
+        "different-routing-root": replace(selected, routing_root=root / "other-routing"),
+        "unbound-receipt": None,
+    }.get(condition, selected)
+    preparation = Preparation("finite", old, port, staged, name, "1" * 32, 800, selection=receipt_selection)
+    manager = NativeUnit(
+        name, "active", "running", candidate.pid, "/" + name,
+        "1" * 32 if condition == "old-invocation" else "2" * 32, root / name, root,
+    )
+    writers: tuple[PeerIdentity, ...] = (predecessor,)
+    if condition == "pre-successor-writer":
+        writers = (candidate,)
+    if condition == "pre-dual-writer":
+        writers = (predecessor, candidate)
+    continuity = True
+    if condition == "stage-open":
+        selected.stage.mkdir(mode=0o700)
+
+    monkeypatch.setattr(NativeUnit, "peer", lambda _self: candidate)
+    monkeypatch.setattr(
+        "zdd.native_activation.process_exit.observe_original_exit",
+        lambda pid, birth: (pid, birth) == (staged.pid, staged.start_time) and condition != "old-process-not-exited",
+    )
+    if condition == "stale-disposal-proof":
+        refused = False
+        route_lock = routing.routing_lock
+
+        def refuse_publication(*_args: object, **_kwargs: object) -> tuple[Endpoint, Endpoint | None]:
+            nonlocal refused
+            refused = True
+            raise routing.ActivePublicationRefused("fixture publication refused")
+
+        @contextmanager
+        def change_writer_on_lock(config_dir: str | os.PathLike[str], *, deadline: float) -> Iterator[None]:
+            nonlocal writers
+            if refused:
+                # This would invalidate any observation taken before waiting
+                # for the generic disposal lock.
+                writers = (candidate,)
+            with route_lock(config_dir, deadline=deadline):
+                yield
+
+        monkeypatch.setattr(routing, "publish_active_with_previous_guarded", refuse_publication)
+        monkeypatch.setattr(routing, "routing_lock", change_writer_on_lock)
+    if condition == "stale-restore-proof":
+        publish = routing.publish_active_with_previous_guarded
+
+        def finish_transfer_during_restore(*args: Any, **kwargs: Any) -> tuple[Endpoint, Endpoint | None]:
+            nonlocal writers
+            if kwargs.get("pid") == old.pid:
+                writers = (candidate,)
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(routing, "publish_active_with_previous_guarded", finish_transfer_during_restore)
+
+    def observe(incumbent: Endpoint, successor: Endpoint, timeout: float) -> NativeContinuity:
+        assert incumbent == old and successor.pid == candidate.pid and 0 < timeout <= 3
+        if condition == "pre-unavailable":
+            raise RuntimeError("owner observation unavailable")
+        return NativeContinuity(incumbent, successor, writers, continuity)
+
+    def transfer(endpoint: Endpoint) -> None:
+        nonlocal writers, continuity
+        if condition in ("refused-transfer", "stale-restore-proof"):
+            events.append("transfer-refused")
+            raise RuntimeError("native writer transfer refused")
+        activate(endpoint)
+        writers = (candidate, predecessor) if condition == "dual-writer" else (candidate,)
+        continuity = condition != "lost-continuity"
+
+    def drain(incumbent: Endpoint, successor: Endpoint, timeout: float) -> dict[str, object]:
+        nonlocal manager
+        result = inherited.drain_predecessor(incumbent, successor, timeout)
+        if condition == "changed-before-retire":
+            manager = replace(manager, invocation="3" * 32)
+        return result
+
+    snapshot = replace(
+        inherited, activate_successor=transfer, drain_predecessor=drain,
+        native_activation=NativeActivation(selected, preparation, lambda *_: manager, observe),
+    )
+    class NoEphemeralSocket(socket.socket):
+        def bind(self, address: object) -> None:
+            assert isinstance(address, tuple) and address == ("127.0.0.1", port)
+            super().bind(address)
+
+    monkeypatch.setattr(socket, "socket", NoEphemeralSocket)
+    result = conditional.run_conditional_cutover(
+        root, version="2.0.0", request=replace(request, capture_runtime=lambda _: snapshot),
+    )
+    active = present(routing.read_active_endpoint(root, verify_listener=False))
+    if condition == "ready":
+        assert result.ok and result.retirement_confirmed and active.pid == candidate.pid
+        assert events == ["spawn", "prepare", "activate", "drain", "shutdown", "relay"]
+    else:
+        assert not result.ok and "shutdown" not in events
+        if condition in ("refused-transfer", "stale-restore-proof", "dual-writer", "lost-continuity", "changed-before-retire"):
+            assert active.pid == candidate.pid and "undrain" not in events and not handle.exited
+            assert result.serving_endpoint is None
+            assert breadcrumb.read_breadcrumb(root) is not None
+        else:
+            assert active.pid == predecessor.pid and "activate" not in events
+        if condition in (
+            "stage-open", "old-process-not-exited", "same-port", "occupied-port",
+            "different-root", "different-generation", "different-routing-root", "unbound-receipt",
+        ):
+            assert "spawn" not in events
+            assert breadcrumb.read_breadcrumb(root) is None
+        if condition == "stage-open":
+            assert selected.stage.is_dir()
+        if condition in ("pre-successor-writer", "pre-dual-writer", "pre-unavailable", "stale-disposal-proof"):
+            assert not handle.exited and "terminate" not in events and not result.rolled_back
+            assert breadcrumb.read_breadcrumb(root) is not None
+        if condition == "stale-disposal-proof":
+            assert "fixture publication refused" in (result.error or "")
+        if condition in ("refused-transfer", "stale-restore-proof"):
+            assert events[-1] == "transfer-refused"
+
+@pytest.fixture
+def reserved_port() -> Iterator[socket.socket]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        yield holder
+
 
 
 def test_two_phase_preparation_is_not_readiness_before_publication(case: Case) -> None:

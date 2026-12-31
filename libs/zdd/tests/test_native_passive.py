@@ -477,6 +477,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             assert child is not None and child.wait(timeout=1) == 0
             assert result.candidate.pid == child.pid and result.port == port and result.inode > 0
             assert result.predecessor == old and result.unit == unit
+            assert result.selection == selected
             assert routing.routing_table_path(root).read_bytes() == before
             assert not selected.stage.exists()
             assert stop_post_seen == (settlement == "stop-post")

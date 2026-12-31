@@ -136,7 +136,7 @@ exclude-newer = "7 days"
 
 [project]
 "name" = "agent-machines"
-"version" = "0.7.53-dev5"
+"version" = "0.7.53-dev6"
 "description" = "Portable machine setup and restore for Copilot CLI."
 "readme" = "README.md"
 "license" = "MIT"
