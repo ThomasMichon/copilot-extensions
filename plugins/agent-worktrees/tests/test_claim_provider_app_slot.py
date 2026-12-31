@@ -50,6 +50,27 @@ def _stage_standalone_app(
     )
     payload_root = suite / "main-marketplace" / "plugins" / plugin_id
     payload_root.mkdir(parents=True)
+    (payload_root / "application-source.json").write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.application-source",
+                "version": 1,
+                "name": plugin_id,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (payload_root / "payload-invocation.json").write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.payload-invocation",
+                "version": 2,
+                "command": command_name,
+                "payloadRootEnv": f"{plugin_id.upper().replace('-', '_')}_PAYLOAD_ROOT",
+            }
+        ),
+        encoding="utf-8",
+    )
     return suite, worktrees_root, app_root, python, entry, payload_root
 
 
@@ -228,4 +249,81 @@ def test_resolve_claim_status_app_slot_rejects_cross_slot_interpreter_redirect(
     result = cp.resolve_claim_status("dispatch-task:task-100")
     assert result == {"available": True, "exists": False}
     assert str(shim) in captured["cmd"]
+
+
+def test_resolve_claim_status_app_slot_falls_back_for_same_named_provider_without_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-named plugin from another marketplace that declares no application
+    route (or sets protectedConnectivity=true) must use its own verified binstub."""
+    suite, worktrees_root, _app_root, _python, _entry, _main_payload = _stage_standalone_app(
+        tmp_path,
+        "agent-dispatch",
+        "agent-dispatch",
+        root_env="AGENT_DISPATCH_INSTALL_DIR",
+    )
+    alt_payload = suite / "third-party-marketplace" / "plugins" / "agent-dispatch"
+    alt_payload.mkdir(parents=True)
+    alt_shim = alt_payload / "bin" / ("agent-dispatch.cmd" if os.name == "nt" else "agent-dispatch")
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_PLUGINS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
+    monkeypatch.setattr(app_footprint, "current", lambda: app_footprint.Layout(worktrees_root))
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"exists": True}), "")
+
+    def fake_discover(
+        _plugins_root: str | os.PathLike[str] | None = None,
+    ) -> tuple[dict[str, cp.ClaimProviderManifest], tuple[Any, ...]]:
+        provider = cp.ClaimProviderManifest(
+            namespace="dispatch-task",
+            plugin="agent-dispatch@third-party-marketplace",
+            plugin_root=str(alt_payload),
+            status_command=(str(alt_shim),),
+        )
+        return {"dispatch-task": provider}, ()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cp, "discover_claim_providers", fake_discover)
+
+    # 1. No application-source.json / payload-invocation.json on selected payload -> fallback.
+    result = cp.resolve_claim_status("dispatch-task:task-alt-1")
+    assert result == {"available": True, "exists": True}
+    assert str(alt_shim) in captured["cmd"]
+
+    # 2. protectedConnectivity: true also excludes the standalone app-slot shortcut.
+    (alt_payload / "application-source.json").write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.application-source",
+                "version": 1,
+                "name": "agent-dispatch",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (alt_payload / "payload-invocation.json").write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.payload-invocation",
+                "version": 2,
+                "command": "agent-dispatch",
+                "protectedConnectivity": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured.clear()
+    result_prot = cp.resolve_claim_status("dispatch-task:task-alt-2")
+    assert result_prot == {"available": True, "exists": True}
+    assert str(alt_shim) in captured["cmd"]
+
 

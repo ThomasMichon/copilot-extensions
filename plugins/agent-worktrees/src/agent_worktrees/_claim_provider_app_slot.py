@@ -16,6 +16,8 @@ from .claim_kinds_registry import PLUGINS_ROOT_ENV
 if TYPE_CHECKING:
     from .claim_providers import ClaimProviderManifest
 
+_PAYLOAD_INVOCATION_SCHEMA = "copilot-extensions.payload-invocation"
+_APPLICATION_SOURCE_SCHEMA = "copilot-extensions.application-source"
 _APP_SLOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _APP_SLOT_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z._+-]*\Z")
 _APP_SLOT_ROOT_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*\Z")
@@ -59,6 +61,59 @@ def _same_trimmed_path(left: str, right: str) -> bool:
     a = left.rstrip("\\/")
     b = right.rstrip("\\/")
     return a.casefold() == b.casefold() if os.name == "nt" else a == b
+
+
+def _load_payload_application_route(
+    payload_root: Path,
+    cmd_stem: str,
+) -> tuple[str, str | None] | None:
+    """Verify the selected payload itself declares an application route for ``cmd_stem``.
+
+    Mirrors ``libs/payload-invocation/generate.py`` and ``template_rendering.py``:
+    a same-named plugin from another marketplace that ships no application-source
+    declaration, sets ``protectedConnectivity: true``, or declares a different
+    command must never be redirected to ``<suite>/apps/<name>``.
+    """
+    if not _is_ordinary_path(payload_root, directory=True):
+        return None
+    inv_path = payload_root / "payload-invocation.json"
+    src_path = payload_root / "application-source.json"
+    if not _is_ordinary_path(inv_path, directory=False) or not _is_ordinary_path(src_path, directory=False):
+        return None
+    try:
+        canonical_payload = payload_root.resolve(strict=True)
+        canonical_inv = inv_path.resolve(strict=True)
+        canonical_src = src_path.resolve(strict=True)
+        canonical_inv.relative_to(canonical_payload)
+        canonical_src.relative_to(canonical_payload)
+        inv = json.loads(canonical_inv.read_text(encoding="utf-8-sig"))
+        src = json.loads(canonical_src.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+    if not isinstance(inv, dict) or inv.get("schema") != _PAYLOAD_INVOCATION_SCHEMA:
+        return None
+    if inv.get("protectedConnectivity") is True:
+        return None
+    if inv.get("command") != cmd_stem:
+        return None
+    payload_root_env = inv.get("payloadRootEnv")
+    if payload_root_env is not None and (
+        not isinstance(payload_root_env, str) or not _APP_SLOT_ROOT_ENV_RE.match(payload_root_env)
+    ):
+        return None
+
+    if (
+        not isinstance(src, dict)
+        or src.get("schema") != _APPLICATION_SOURCE_SCHEMA
+        or isinstance(src.get("version"), bool)
+        or src.get("version") != 1
+    ):
+        return None
+    app_name = src.get("name")
+    if not isinstance(app_name, str) or not _APP_SLOT_NAME_RE.match(app_name) or app_name.endswith("."):
+        return None
+    return app_name, payload_root_env
 
 
 def resolve_app_slot_launch(
@@ -109,19 +164,26 @@ def resolve_app_slot_launch(
     if not _APP_SLOT_NAME_RE.match(cmd_stem) or cmd_stem.endswith("."):
         return None
 
+    if not provider.plugin_root:
+        return None
+    payload_root = Path(provider.plugin_root)
+    route = _load_payload_application_route(payload_root, cmd_stem)
+    if route is None:
+        return None
+    app_name, payload_root_env = route
+
     apps_dir = suite / "apps"
-    app_root = apps_dir / plugin_id
+    app_root = apps_dir / app_name
     if not _is_ordinary_path(apps_dir, directory=True) or not _is_ordinary_path(app_root, directory=True):
         return None
 
-    if provider.plugin_root:
-        try:
-            payload_resolved = Path(provider.plugin_root).resolve(strict=True)
-            apps_resolved = apps_dir.resolve(strict=True)
-            if payload_resolved.is_relative_to(apps_resolved):
-                return None
-        except OSError:
+    try:
+        payload_resolved = payload_root.resolve(strict=True)
+        apps_resolved = apps_dir.resolve(strict=True)
+        if payload_resolved.is_relative_to(apps_resolved):
             return None
+    except OSError:
+        return None
 
     version_file = app_root / "current-version"
     if not _is_ordinary_path(version_file, directory=False):
@@ -184,7 +246,7 @@ def resolve_app_slot_launch(
     except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         return None
 
-    if not isinstance(meta, dict) or meta.get("name") != plugin_id:
+    if not isinstance(meta, dict) or meta.get("name") != app_name:
         return None
     commands = meta.get("commands")
     if not isinstance(commands, list) or cmd_stem not in commands:
@@ -209,7 +271,8 @@ def resolve_app_slot_launch(
     env = dict(os.environ) if base_env is None else base_env
     for key in _APP_SLOT_ENV_SCRUB:
         env.pop(key, None)
-    env.pop(f"{plugin_id.upper().replace('-', '_')}_PAYLOAD_ROOT", None)
+    if payload_root_env:
+        env.pop(payload_root_env, None)
     env["PYTHONUTF8"] = "1"
     if root_env:
         env[root_env] = str(app_root)
