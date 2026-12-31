@@ -1,9 +1,0 @@
-{
-  "comment": "Align has_mux_session_named with diagnostic PSMux observation and handle unavailable observations cleanly in pane-create",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

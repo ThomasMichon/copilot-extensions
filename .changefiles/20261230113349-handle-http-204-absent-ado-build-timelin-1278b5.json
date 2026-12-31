@@ -1,9 +1,0 @@
-{
-  "comment": "Handle HTTP 204 absent ADO build timelines cleanly, surface build validationResults errors, and identify build/endpoint on diagnostic failures",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

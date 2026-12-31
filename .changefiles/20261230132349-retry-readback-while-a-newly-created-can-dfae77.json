@@ -1,9 +1,0 @@
-{
-  "comment": "Retry readback while a newly created candidate release or its tag is not yet visible.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

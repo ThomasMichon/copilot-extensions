@@ -1,9 +1,0 @@
-{
-  "comment": "Update opentelemetry-api minimum requirement to >=1.46.2,<1.47.0 in agent-dispatch",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

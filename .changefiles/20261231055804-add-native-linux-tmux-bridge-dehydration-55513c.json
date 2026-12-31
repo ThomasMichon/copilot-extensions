@@ -1,9 +1,0 @@
-{
-  "comment": "Add native Linux tmux + Bridge dehydration concurrent-resume qualification test and workflow",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

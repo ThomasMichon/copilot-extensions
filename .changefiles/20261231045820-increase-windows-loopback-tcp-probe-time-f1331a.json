@@ -1,9 +1,0 @@
-{
-  "comment": "Increase Windows loopback TCP probe timeout in writer_reconcile._port_is_listening above the ~2s WSAECONNREFUSED retransmit window",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

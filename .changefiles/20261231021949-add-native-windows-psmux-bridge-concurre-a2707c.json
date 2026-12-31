@@ -1,9 +1,0 @@
-{
-  "comment": "Add native Windows PSMux+Bridge concurrent-resume dehydration qualification test and hosted native-worktrees-dehydration-resume packet (#13784, #13785)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

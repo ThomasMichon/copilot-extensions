@@ -1,9 +1,0 @@
-{
-  "comment": "Discover claim providers from active plugin live_roots (local directory marketplace) instead of only ~/.copilot/installed-plugins (#17911)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}
