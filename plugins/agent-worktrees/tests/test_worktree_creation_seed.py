@@ -333,3 +333,141 @@ def test_companion_trust_failure_cannot_return_a_successful_launch(
     assert len(retained) == 1
     staged = launch_seed_state.peek(retained[0].yaml_path)
     assert (staged.text if staged else None) == seed
+
+
+@pytest.mark.parametrize("malformed_ledger", [False, True])
+def test_missing_required_marketplace_cannot_return_a_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], malformed_ledger: bool,
+) -> None:
+    from agent_worktrees import local_marketplace_redirects, promoted_footprint_overlay, resolve_cli, tracking
+    from test_resolve_seed_delivery import _args
+
+    resolver_args = cast(Callable[..., argparse.Namespace], _args)
+    config = _create_config(tmp_path)
+    records = cfg.project_dir(config.repo_name) / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: records)
+    _stub_create_worktree_core_internals(monkeypatch, tmp_path, config)
+    monkeypatch.setattr(promoted_footprint_overlay, "default_suite_root", lambda: tmp_path / "suite")
+    if malformed_ledger:
+        ledger = promoted_footprint_overlay.ledger_path(tmp_path / "suite")
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text("{", encoding="utf-8")
+
+    def create(_anchor: str, path: str, *_args: Any, **_kwargs: Any) -> None:
+        checkout = Path(path)
+        settings = checkout / ".github" / "copilot" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"extraKnownMarketplaces": {
+            "suite": {"source": {"source": "github", "repo": "example-org/example-suite"}},
+        }}), encoding="utf-8")
+        policy = checkout / local_marketplace_redirects.POLICY_REL
+        policy.parent.mkdir(parents=True)
+        policy.write_text(json.dumps({"schema_version": 1, "redirects": [{
+            "id": "suite-local",
+            "match": {"source": "github", "repo": "example-org/example-suite"},
+            "target": {"local_source_id": "suite-local"},
+            "on_missing": "fail",
+        }]}), encoding="utf-8")
+
+    monkeypatch.setattr(git_ops, "create_worktree", create)
+    assert resolve_cli.cmd_resolve(resolver_args(new_worktree=True, worktree_id=None, seed="New task")) == 3
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["created"] is True
+    assert payload["recovery"]["repeat_new"] is False
+    expected = "Cannot read promoted-footprint overlay ledger" if malformed_ledger else "Local source 'suite-local' is not registered"
+    assert expected in payload["error"]
+    assert "launch" not in payload
+    retained = tracking.list_records(records)
+    assert len(retained) == 1
+    assert not (Path(retained[0].worktree_path) / ".github" / "copilot" / "settings.local.json").exists()
+
+
+@pytest.mark.parametrize(("deferred", "phase"), [
+    (False, "anchor"), (True, "anchor"), (True, "composition"), (True, "tracked-projection"),
+])
+def test_new_anchor_pair_cannot_launch_when_a_required_redirect_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    deferred: bool, phase: str,
+) -> None:
+    import subprocess
+
+    from agent_worktrees import knowledge_plugins, local_cache_refresh, local_marketplace_redirects, promoted_footprint_overlay
+    from agent_worktrees import repos, resolve_cli, tracking
+    from test_resolve_seed_delivery import _args
+
+    resolver_args = cast(Callable[..., argparse.Namespace], _args)
+    config = replace(_create_config(tmp_path), knowledge_repo="records")
+    records = cfg.project_dir(config.repo_name) / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: records)
+    _stub_create_worktree_core_internals(monkeypatch, tmp_path, config)
+    monkeypatch.setattr(promoted_footprint_overlay, "default_suite_root", lambda: tmp_path / "suite")
+
+    anchor = tmp_path / "records"
+    settings = anchor / ".github" / "copilot" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"extraKnownMarketplaces": {
+        "suite": {"source": {"source": "github", "repo": "example-org/example-suite"}},
+    }}), encoding="utf-8")
+    policy = anchor / local_marketplace_redirects.POLICY_REL
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({"schema_version": 1, "redirects": [{
+        "id": "suite-local",
+        "match": {"source": "github", "repo": "example-org/example-suite"},
+        "target": {"local_source_id": "suite-local"},
+        "on_missing": "preserve-remote" if phase == "composition" else "fail",
+    }]}), encoding="utf-8")
+    monkeypatch.setattr(state_root, "resolve_state_root", lambda *_a, **_kw: state_root.StateRoot(
+        path=str(anchor), source="knowledge_repo", repo="records", stateless=True,
+        requires_external=True, bound=True, error=None,
+    ))
+    monkeypatch.setattr(repos, "find_repo", lambda name: (
+        repos.RepoEntry(name="records", repo_class="singleton") if name == "records" else None
+    ))
+    if phase == "composition":
+        def fail_composition(**_kwargs: object) -> dict[str, Any]:
+            raise knowledge_plugins.KnowledgeRedirectError([
+                {"on_missing": "fail", "message": "required anchor composition failed"},
+            ])
+
+        monkeypatch.setattr(knowledge_plugins, "compose_from_pair", fail_composition)
+    if phase == "tracked-projection":
+        catalog = tmp_path / "catalog" / ".claude-plugin" / "marketplace.json"
+        catalog.parent.mkdir(parents=True)
+        catalog.write_text(json.dumps({"name": "suite", "plugins": []}), encoding="utf-8")
+        drop_in = tmp_path / "suite" / local_marketplace_redirects.REGISTRY_DIR / "suite-local.json"
+        drop_in.parent.mkdir(parents=True)
+        drop_in.write_text(json.dumps({
+            "schemaVersion": 1, "id": "suite-local", "path": str(catalog.parent.parent),
+            "owner": {"installer": "example", "suiteId": "example-suite"},
+            "updatedAt": "2026-01-01T00:00:00Z",
+        }), encoding="utf-8")
+
+        def create_tracked_checkout(_anchor: str, path: str, *_a: Any, **_kw: Any) -> None:
+            checkout = Path(path)
+            checkout.mkdir(parents=True)
+            subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, timeout=10)
+            relative = ".github/copilot/settings.local.json"
+            local = checkout / relative
+            local.parent.mkdir(parents=True)
+            local.write_text('{"enabledPlugins":{"keep@other":true}}', encoding="utf-8")
+            subprocess.run(["git", "-C", str(checkout), "add", "-f", "--", relative], check=True, timeout=10)
+
+        monkeypatch.setattr(git_ops, "create_worktree", create_tracked_checkout)
+        monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_kw: None)
+
+    assert resolve_cli.cmd_resolve(resolver_args(
+        new_worktree=True, worktree_id=None, seed="New task", defer_projections=deferred,
+    )) == 3
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["created"] is True
+    assert payload["recovery"]["repeat_new"] is False
+    expected = {
+        "anchor": "is not registered",
+        "composition": "required anchor composition failed",
+        "tracked-projection": "must be untracked",
+    }[phase]
+    assert expected in payload["error"]
+    assert "launch" not in payload
+    assert len(tracking.list_records(records)) == 1
+    if phase == "tracked-projection":
+        assert (anchor / ".github" / "copilot" / "settings.local.json").is_file()

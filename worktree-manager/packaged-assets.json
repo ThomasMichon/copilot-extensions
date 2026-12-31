@@ -34,7 +34,8 @@
     {
       "canonicalDir": "plugins/agent-worktrees/src/agent_worktrees",
       "payloadDir": "scripts/runtime-source-tools/knowledge_composition",
-      "files": ["knowledge_overlay.py", "knowledge_plugin_committed.py", "promoted_footprint_ledger.py"]
+      "files": ["knowledge_overlay.py", "knowledge_plugin_committed.py", "promoted_footprint_ledger.py",
+                "local_marketplace_redirects.py"]
     },
     {
       "canonicalDir": "tools",

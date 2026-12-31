@@ -91,9 +91,11 @@ def prepare_for_launch(
     from . import knowledge_overlay_refresh, local_cache_refresh, promoted_footprint_overlay
 
     local_cache_refresh.prepare_tool_roster(record.worktree_path, config=config)
-    promoted_footprint_overlay.sync_record_and_pair_overlays(
+    results = promoted_footprint_overlay.sync_record_and_pair_overlays(
         record, config=config, ensure_trust=False,
     )
-    knowledge_overlay_refresh.compose_for_record_best_effort(
-        record, config,
+    for result in results:
+        local_cache_refresh.require_redirect_admission(result)
+    local_cache_refresh.require_redirect_admission(
+        knowledge_overlay_refresh.compose_for_record_best_effort(record, config),
     )

@@ -22,6 +22,7 @@ from . import knowledge_overlay as overlay
 from .knowledge_overlay import (
     KnowledgePluginError as KnowledgePluginError,
     KnowledgePairIntegrityError as KnowledgePairIntegrityError,
+    KnowledgeRedirectError as KnowledgeRedirectError,
     _OVERLAY_KEY as _OVERLAY_KEY,
     _OVERLAY_VERSION as _OVERLAY_VERSION,
     _dict_setting as _dict_setting,
@@ -150,7 +151,7 @@ def _retire_invalid_pair_overlay_locked(
         result["enabledPlugins"] = enabled
     else:
         result.pop("enabledPlugins", None)
-    changed = _write_overlay(output_path, result)
+    changed = overlay._write_composed_overlay(output_path, existing, result, previous_marketplaces)
     return {
         "action": "retired",
         "paired": False,
@@ -220,6 +221,7 @@ def compose(
             legacy_knowledge_path=legacy_knowledge_path,
             validate_tool=validate_marker,
             origin_slug=origin_slug,
+            read_redirect_yaml=lambda path: cfg._load_yaml_safe(path, strict=True),
         )
 
 
@@ -339,6 +341,25 @@ def resolve_pair(
     return _validate_pair(resolution, loaded_config, config_error)
 
 
+def paired_redirect_failure(
+    record: tracking.WorktreeRecord, config: cfg.Config | None, error: Exception,
+) -> KnowledgeRedirectError | None:
+    """Classify a preparation failure using the verified companion's policy."""
+    if isinstance(error, KnowledgeRedirectError):
+        return error
+    try:
+        resolution, loaded, config_error = _resolve_pair_state(config=config, record=record)
+        pair = _validate_pair(resolution, loaded, config_error)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    repo_config = policy.repo_config_for(loaded, record.repo)
+    if repo_config is not None and not repo_config.compose_knowledge_plugins:
+        return None
+    if overlay.required_projection(pair.knowledge_path, lambda path: cfg._load_yaml_safe(path, strict=True)):
+        return overlay.redirect_projection_error(error)
+    return None
+
+
 def _is_tracked_harness(
     resolution: state_root.StatePair,
     loaded_config: cfg.Config | None,
@@ -396,7 +417,7 @@ def _retire_disabled_overlay(
             result["enabledPlugins"] = enabled
         else:
             result.pop("enabledPlugins", None)
-        changed = _write_overlay(output_path, result)
+        changed = overlay._write_composed_overlay(output_path, existing, result, previous_marketplaces)
         return completed(changed)
 
 
