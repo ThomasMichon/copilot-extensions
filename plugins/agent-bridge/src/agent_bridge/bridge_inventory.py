@@ -25,10 +25,8 @@ class BridgeSelectionError(ValueError):
         super().__init__(reason)
 
 
-def select_bridge(report: dict[str, Any], handle: str) -> dict[str, Any]:
-    """Select one projected conversation, never a profile or potential placement."""
-    if not isinstance(handle, str) or not handle.strip():
-        raise BridgeSelectionError(400, "invalid_bridge_selector")
+def match_bridges(report: dict[str, Any], handle: str) -> list[dict[str, Any]]:
+    """Return every projected conversation row matching an exact selector."""
     keys = (
         "handle",
         "worktree_id",
@@ -37,7 +35,7 @@ def select_bridge(report: dict[str, Any], handle: str) -> dict[str, Any]:
         "registered_session_id",
         "retained_managed_session_id",
     )
-    matches = [
+    return [
         row
         for row in report["bridges"]
         if any(row.get(key) == handle for key in keys)
@@ -46,6 +44,13 @@ def select_bridge(report: dict[str, Any], handle: str) -> dict[str, Any]:
             for key in ("observed_session_ids", "identity_aliases")
         )
     ]
+
+
+def select_bridge(report: dict[str, Any], handle: str) -> dict[str, Any]:
+    """Select one projected conversation, never a profile or potential placement."""
+    if not isinstance(handle, str) or not handle.strip():
+        raise BridgeSelectionError(400, "invalid_bridge_selector")
+    matches = match_bridges(report, handle)
     if len(matches) > 1 or any(
         row.get("control_reason") in ("identity_ambiguous", "retained_head_unknown")
         for row in matches
@@ -430,11 +435,15 @@ def _project(
         return None
     negative = owner_natives == set() or bound_live is False or (
         bool(session)
-        and (session.get("status") in _TERMINAL or session.get("session_live") is False)
+        and (
+            session.get("status") in _TERMINAL
+            or (session.get("status") != "starting" and session.get("session_live") is False)
+        )
     )
     is_live = True if positive else False if negative else None
     anchor = not worktree_id or metadata.get("kind") in {"anchor", "bare"}
     removed_worktree = not workspace and bool(worktree_id) and owner_current
+    active_unconfirmed_managed = bool(active_managed) and is_live is None
     archived = is_live is False and (
         anchor
         or retained_input
@@ -444,7 +453,8 @@ def _project(
     )
     if (
         not include_archived and not retained_input
-        and is_live is not True and (anchor or removed_worktree)
+        and is_live is not True and not active_unconfirmed_managed
+        and (anchor or removed_worktree)
     ):
         return None
     status = "running" if is_live else "dormant" if is_live is False else "retained"
@@ -757,12 +767,15 @@ async def inventory(
     manager = request.app.state.session_manager
     for session in manager.list_sessions():
         if session.session_id not in known:
+            info = _session_info(session, manager).model_dump(mode="json")
+            observed = getattr(getattr(session, "client", None), "is_running", None)
+            info["session_live"] = observed if type(observed) is bool else None
             targets.append(
                 {
                     "kind": "managed",
                     "handle": session.session_id,
                     "sources": ["managed"],
-                    "session": _session_info(session, manager).model_dump(mode="json"),
+                    "session": info,
                 }
             )
     resolver = getattr(request.app.state, "resolver", None)

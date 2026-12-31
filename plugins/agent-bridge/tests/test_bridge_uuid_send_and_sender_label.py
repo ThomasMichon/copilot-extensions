@@ -238,8 +238,8 @@ async def test_resolve_uuid_inventory_standalone_local_and_federated_routes(
     )
     monkeypatch.setattr(
         bridge_declared_fleet,
-        "declared_sources",
-        lambda _state, _excluded: (["local-box", "host-b"], {}, {"complete": True}),
+        "declared_bridge_routes",
+        lambda _state, _excluded: (["local-box", "host-b"], {}),
     )
 
     async def fake_observe(_req: Any, hosts: list[str], **_kw: Any) -> dict[str, dict[str, Any]]:
@@ -1217,8 +1217,8 @@ async def test_local_evidence_expiring_during_remote_collection_returns_503(
     monkeypatch.setattr(bridge_inventory, "inventory", fake_local)
     monkeypatch.setattr(
         bridge_declared_fleet,
-        "declared_sources",
-        lambda _state, _excluded: (["local-box", "host-b"], {}, {"complete": True}),
+        "declared_bridge_routes",
+        lambda _state, _excluded: (["local-box", "host-b"], {}),
     )
     monkeypatch.setattr(bridge_fleet_inventory, "_observe_hosts", fake_observe)
 
@@ -1514,8 +1514,8 @@ async def test_federated_retained_anchor_collision_and_missing_retained_coverage
     monkeypatch.setattr(bridge_inventory, "inventory", fake_local)
     monkeypatch.setattr(
         bridge_declared_fleet,
-        "declared_sources",
-        lambda _state, _excluded: (["local-box", "host-b"], {}, {"complete": True}),
+        "declared_bridge_routes",
+        lambda _state, _excluded: (["local-box", "host-b"], {}),
     )
 
     # 1. Remote host returns identity_version=2 (no retained expansion) -> 503 incomplete.
