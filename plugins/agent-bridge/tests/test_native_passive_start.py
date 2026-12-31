@@ -20,7 +20,7 @@ from agent_bridge.install_paths import systemd_unit_name
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected-unit entry")
 
 
-@pytest.mark.parametrize("case", ["prepared", "refused", "native-retry"])
+@pytest.mark.parametrize("case", ["prepared", "refused", "native-retry", "retired"])
 def test_staged_bridge_unit_never_constructs_ordinary_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
@@ -34,7 +34,7 @@ def test_staged_bridge_unit_never_constructs_ordinary_app(
     prepare = Mock(
         return_value=(
             RetryReadback("fixture", "exact-route-and-process-retained", "released", True)
-            if case == "native-retry" else True
+            if case == "native-retry" else case != "retired"
         ),
         side_effect=NativePreparationError(
             "fixture refusal", reason=PreparationReason.REQUEST_DEADLINE,
@@ -43,7 +43,7 @@ def test_staged_bridge_unit_never_constructs_ordinary_app(
     monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
     create_app = Mock(side_effect=AssertionError("preparation must never open the application"))
     monkeypatch.setattr("agent_bridge.app.create_app", create_app)
-    if case == "refused":
+    if case in ("refused", "retired"):
         with pytest.raises(SystemExit) as result:
             service_start_cli._run_start(Namespace())
         assert result.value.code == 78

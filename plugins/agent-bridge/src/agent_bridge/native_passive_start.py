@@ -43,6 +43,8 @@ def run_if_pending() -> bool:
         result = serve_requested_preparation(
             SelectedService(selected, selected, name, __version__),
         )
+        if result is False:
+            raise NativePreparationError("the bound Bridge preparation retired before startup")
         if isinstance(result, RetryReadback):
             print(json.dumps(result.report()), file=sys.stderr)
         return True

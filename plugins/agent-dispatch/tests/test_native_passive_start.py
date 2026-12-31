@@ -23,7 +23,7 @@ from agent_dispatch.install_paths import native_systemd_suffix
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected-unit entry")
 
 
-@pytest.mark.parametrize("case", ["prepared", "refused", "native-retry"])
+@pytest.mark.parametrize("case", ["prepared", "refused", "native-retry", "retired"])
 def test_staged_dispatch_unit_never_constructs_ordinary_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
@@ -40,7 +40,7 @@ def test_staged_dispatch_unit_never_constructs_ordinary_queue(
     prepare = Mock(
         return_value=(
             RetryReadback("fixture", "exact-route-and-process-retained", "released", True)
-            if case == "native-retry" else True
+            if case == "native-retry" else case != "retired"
         ),
         side_effect=NativePreparationError(
             "fixture refusal", reason=PreparationReason.NATIVE_INVOCATION,
@@ -50,7 +50,7 @@ def test_staged_dispatch_unit_never_constructs_ordinary_queue(
     serve = Mock(side_effect=AssertionError("preparation must never open the queue"))
     monkeypatch.setattr("agent_dispatch.server.serve", serve)
     serve_entry = unwrap(coordinator_cli._cmd_serve)
-    if case == "refused":
+    if case in ("refused", "retired"):
         with pytest.raises(SystemExit) as result:
             serve_entry(Namespace())
         assert result.value.code == 78

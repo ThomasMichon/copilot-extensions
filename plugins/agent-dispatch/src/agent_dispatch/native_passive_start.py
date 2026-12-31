@@ -54,6 +54,8 @@ def run_if_pending() -> bool:
         result = serve_requested_preparation(SelectedService(
             selected, config.routing_dir().resolve(strict=True), name, __version__,
         ))
+        if result is False:
+            raise NativePreparationError("the bound Dispatch preparation retired before startup")
         if isinstance(result, RetryReadback):
             print(json.dumps(result.report()), file=sys.stderr)
         return True
