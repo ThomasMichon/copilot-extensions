@@ -424,18 +424,18 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
         lambda **_kw: self_install.SelfUpdateResult(action="already-current", previous="1.0", version="1.0"),
     )
 
-    # 1. With --no-anchor-sync: still runs prune and integration (never skips non-runtime stages).
+    # 1. With --auto --no-anchor-sync: still runs prune and integration while preserving forwarded flags.
     monkeypatch.setattr(
         runtime_source_update, "prepare_suite",
         lambda *_a, **_kw: runtime_source_update.PreparedSuite(
-            ["--no-anchor-sync"], ["agent-worktrees"], all_runtimes_current=True,
+            ["--auto", "--no-anchor-sync"], ["agent-worktrees"], all_runtimes_current=True,
         ),
     )
-    rc = update_orchestration.run_update_steps(["--no-anchor-sync"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
+    rc = update_orchestration.run_update_steps(["--auto", "--no-anchor-sync"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
     assert rc == 0
     assert engine_calls == [
-        ["update", "--no-manager", "--phase", "prune"],
-        ["update", "--no-manager", "--phase", "integration"],
+        ["update", "--no-manager", "--auto", "--no-anchor-sync", "--phase", "prune"],
+        ["update", "--no-manager", "--auto", "--no-anchor-sync", "--phase", "integration"],
     ]
 
     # 2. Without --no-anchor-sync / --no-prune-pivots: runs anchors, prune, and integration.

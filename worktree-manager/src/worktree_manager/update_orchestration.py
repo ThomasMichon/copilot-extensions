@@ -619,7 +619,7 @@ def run_update_steps(
                 rc = 0
                 for phase_name in phases:
                     rc = ec.run_engine_passthrough(
-                        project, ["update", "--no-manager", "--phase", phase_name],
+                        project, ["update", "--no-manager", *prepared.arguments, "--phase", phase_name],
                         **options,
                     )
                     if rc != 0:
