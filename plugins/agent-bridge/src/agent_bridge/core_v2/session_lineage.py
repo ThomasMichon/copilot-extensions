@@ -17,12 +17,14 @@ def init_launch_lineage(conn: sqlite3.Connection) -> None:
         CREATE TRIGGER IF NOT EXISTS v2_launch_lineage_insert
         AFTER INSERT ON v2_sessions WHEN NEW.launch_id IS NOT NULL
         BEGIN
-            INSERT OR REPLACE INTO v2_launch_lineage VALUES (NEW.session_id, NEW.launch_id);
+            INSERT INTO v2_launch_lineage VALUES (NEW.session_id, NEW.launch_id)
+            ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id;
         END;
         CREATE TRIGGER IF NOT EXISTS v2_launch_lineage_update
         AFTER UPDATE OF launch_id ON v2_sessions WHEN NEW.launch_id IS NOT NULL
         BEGIN
-            INSERT OR REPLACE INTO v2_launch_lineage VALUES (NEW.session_id, NEW.launch_id);
+            INSERT INTO v2_launch_lineage VALUES (NEW.session_id, NEW.launch_id)
+            ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id;
         END;
         CREATE TRIGGER IF NOT EXISTS v2_launch_lineage_delete
         AFTER DELETE ON v2_sessions

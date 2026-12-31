@@ -464,6 +464,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
             from agent_bridge.core_v2.facade import CoreV2SessionFacade
             from agent_bridge.core_v2.facade_prompts import _TurnHandle
+            from agent_bridge.core_v2.session_lineage import last_launch
             from agent_bridge.session_manager import SessionBusyError
 
             assert close_calls == 1 and len(venue._retained_readback_tunnels) == 1
@@ -482,6 +483,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 session_id=sid, venue_id=venue.venue_id, secret_hex="fixture", cwd=str(tmp_path),
                 state=SessionState.IDLE, launch_id=registration.launch_id,
             )
+            registry.upsert(
+                session_id=sid, venue_id=venue.venue_id, secret_hex="fixture", cwd=str(tmp_path),
+                state=SessionState.IDLE, launch_id=registration.launch_id,
+            )
+            assert last_launch(registry, sid) == registration.launch_id
             record = SimpleNamespace(
                 session_id=sid, launch_id=registration.launch_id, state=SessionState.IDLE,
                 background_recovery_enabled=True, created_at=persisted.created_at, acp_session_id="synthetic-session",
@@ -658,7 +664,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
                         await facade._retire_ended_session(sid, stopped, native=True)
                     assert deletes == [(sid, True)] and facade._transports[sid] is venue
-                    registry.update_runtime(sid, state=SessionState.IDLE, launch_id="replacement-launch", last_acked=0)
+                    registry.upsert(
+                        session_id=sid, venue_id=venue.venue_id, secret_hex="fixture", cwd=str(tmp_path),
+                        state=SessionState.IDLE, launch_id="replacement-launch",
+                    )
+                    assert last_launch(registry, sid) == "replacement-launch"
                     registry.update_runtime(sid, state=SessionState.STOPPED, launch_id=None, last_acked=0)
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
@@ -751,6 +761,29 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     monkeypatch.setattr(facade, "_flush_meta_patches_sync", observe_removal, raising=False)
                     with pytest.raises(RemovalReached):
                         await facade.end_session_if_idle(sid, dedup_key="rediscovered-end")
+
+                    record.state, record.launch_id = SessionState.IDLE, "zero-turn-launch"
+                    record.venue_id, record.turn_count, record.updated_at = "local-fixture", 0, 0.0
+                    snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, record.launch_id, 0, 0, None)
+                    actor.driver = object()
+                    facade._legacy._idle_reap_ttl_seconds = 1.0
+                    monkeypatch.setattr(facade, "_peek_subscriber_state", lambda _: None, raising=False)
+                    monkeypatch.setattr(facade._registry, "list_all", lambda: [record], raising=False)
+                    monkeypatch.setattr(facade._registry, "get", lambda _: record, raising=False)
+
+                    async def stop_for_reaper(*, dedup_key: str | None, extra_busy_check: Callable[[], bool]) -> SessionSnapshot:
+                        nonlocal snapshot
+                        assert dedup_key is None and not extra_busy_check()
+                        actor.driver, snapshot = None, stopped
+                        return stopped
+
+                    def remove_for_reaper(*_args: object, **_kwargs: object) -> object:
+                        assert record.state is SessionState.STOPPED
+                        return object()
+
+                    actor.stop_if_idle = stop_for_reaper
+                    monkeypatch.setattr(facade, "_remove_ended_session", remove_for_reaper)
+                    assert await facade.sweep_idle_sessions(now=100.0) == 1
                 else:
                     finish_cleanup.set()
                     with pytest.raises(RemovalReached):

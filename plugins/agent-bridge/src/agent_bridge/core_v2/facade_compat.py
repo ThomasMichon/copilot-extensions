@@ -314,7 +314,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             return reaped
         eff_now = time.time() if now is None else float(now)
 
-        def _can_reap_v2(sid: str, *, zero_turn: bool, rec: Any = None) -> bool:
+        def _can_reap_v2(sid: str, *, zero_turn: bool, rec: Any = None, after_stop: bool = False) -> bool:
             """Whether ``sid`` is still an idle, unwatched local session past the TTL."""
             if zero_turn and session_host_reaping_tripped():
                 return False  # the KillSwitch restores the prior 0-turn skip
@@ -325,10 +325,11 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             updated = max(rec.updated_at, sub.last_activity_at if sub else 0.0)
             actor = facade._engine.get_actor(sid)
             return not (
-                rec.state is not SessionState.IDLE
+                (not after_stop and rec.state is not SessionState.IDLE)
                 or not rec.venue_id.startswith("local")
                 or (rec.turn_count <= 0 or not rec.acp_session_id) != zero_turn
-                or eff_now - updated < ttl
+                or (not after_stop and eff_now - updated < ttl)
+                or (after_stop and sub is not None and eff_now - sub.last_activity_at < ttl)
                 or (sub is not None and sub.subscriber_count > 0)
                 or facade._has_active_turn_task(sid)
                 or facade._registry.count_pending_prompts(sid) > 0
@@ -355,6 +356,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     await facade.end_session_if_idle(
                         sid,
                         extra_busy_check=lambda: not _can_reap_v2(sid, zero_turn=True),
+                        _after_stop_busy_check=lambda: not _can_reap_v2(sid, zero_turn=True, after_stop=True),
                     )
                 except (SessionBusyError, ValueError):
                     continue

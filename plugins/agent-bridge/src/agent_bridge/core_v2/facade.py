@@ -931,6 +931,7 @@ class CoreV2SessionFacade(
         force: bool = False,
         dedup_key: str | None = None,
         extra_busy_check: Callable[[], bool] | None = None,
+        _after_stop_busy_check: Callable[[], bool] | None = None,
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
@@ -948,6 +949,10 @@ class CoreV2SessionFacade(
         def check_idle() -> None:
             self._require_end_not_busy(sid, check_persisted=True, extra_busy_check=extra_busy_check)
 
+        def check_retirement() -> None:
+            mutable_check = extra_busy_check if _after_stop_busy_check is None else _after_stop_busy_check
+            self._require_end_not_busy(sid, check_persisted=True, extra_busy_check=mutable_check)
+
         def stop_busy_check() -> bool:
             check_idle()
             return False
@@ -961,7 +966,7 @@ class CoreV2SessionFacade(
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
                 if replay is not None:
-                    return await self._retire_ended_session(sid, replay, check_busy=check_idle)
+                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
                 actor = await self._ensure_actor_for_record(fresh)
                 if actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
@@ -982,12 +987,12 @@ class CoreV2SessionFacade(
                 if dedup_key is not None and discovered.launch_id is not None:
                     self._sync_record(discovered)
                 if replay := await self._require_current_end_replay(sid, dedup_key, require_known_target=True):
-                    return await self._retire_ended_session(sid, replay, check_busy=check_idle)
+                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
                 absence = {"require_absent": True} if dedup_key is not None and discovered.launch_id is None else {}
                 snap = await actor.stop_if_idle(dedup_key=dedup_key, extra_busy_check=stop_busy_check, **absence)
                 self._require_stopped_end_snapshot(snap, actor)
                 self._sync_record(snap, background_recovery_enabled=False)
-                return await self._retire_ended_session(sid, snap, check_busy=check_idle)
+                return await self._retire_ended_session(sid, snap, check_busy=check_retirement)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)
