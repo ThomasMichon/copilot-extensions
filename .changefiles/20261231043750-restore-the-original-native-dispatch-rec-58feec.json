@@ -1,0 +1,9 @@
+{
+  "comment": "Restore the original native Dispatch receiver through an authenticated owner-fenced handback",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
