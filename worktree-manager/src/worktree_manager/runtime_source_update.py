@@ -63,6 +63,7 @@ class PreparedSuite:
     promoted_footprint: Path | None = None
     payload_marketplace: Path | None = None
     all_runtimes_current: bool = False
+    reused_bridge_slot: Path | None = None
     _custody: ExitStack | None = field(default=None, repr=False, compare=False)
 
     def close(self) -> None:
@@ -603,6 +604,7 @@ def prepare_suite(
             raise
     payload_marketplace: Path | None = None
     from ._unchanged_app_reuse import (
+        _is_indirect,
         append_skip_modules,
         find_reusable_applications,
         parse_reuse_exclusions,
@@ -613,6 +615,7 @@ def prepare_suite(
     skip_unchanged: list[str] = []
     to_prepare: list[str] = []
     all_runtimes_current = False
+    reused_bridge_slot: Path | None = None
     with (nullcontext(runtime_source) if runtime_source is not None else _acquire_with_heartbeat(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
@@ -620,13 +623,29 @@ def prepare_suite(
             names, resolved, deadline=deadline, environment=environment,
         )
         profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
-        apps_parent = default_root().absolute().parent
+        wm_root = default_root().absolute()
+        apps_parent = wm_root.parent
         effective_env = environment if environment is not None else os.environ
-        if (
-            effective_env.get("WORKTREE_MANAGER_ROOT")
-            or effective_env.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
-        ):
+        if effective_env.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
             reuse_allowed = False
+        # Global launchers always export WORKTREE_MANAGER_ROOT pointing at the
+        # canonical profile root; only non-canonical or redirected overrides
+        # disable sibling-slot reuse.
+        env_wm_root = effective_env.get("WORKTREE_MANAGER_ROOT", "").strip()
+        if env_wm_root:
+            try:
+                env_path = Path(env_wm_root).expanduser()
+                canonical_root = (
+                    Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
+                ).resolve()
+                if (
+                    _is_indirect(env_path)
+                    or env_path.resolve() != wm_root.resolve()
+                    or env_path.resolve() != canonical_root
+                ):
+                    reuse_allowed = False
+            except OSError:
+                reuse_allowed = False
         if forced_components and not (forced_components <= set(prepared_names)):
             reuse_allowed = False
         if (
@@ -658,6 +677,8 @@ def prepare_suite(
             and bool(prepared_names)
             and all(name in reusable_apps for name in prepared_names)
         )
+        if "agent-bridge" in reusable_apps:
+            reused_bridge_slot = apps_parent / "agent-bridge" / "versions" / reusable_apps["agent-bridge"]
         if not all_runtimes_current:
             skip_unchanged = [
                 name for name in prepared_names
@@ -684,6 +705,7 @@ def prepare_suite(
             promoted_footprint=selected_footprint,
             payload_marketplace=payload_marketplace,
             all_runtimes_current=True,
+            reused_bridge_slot=reused_bridge_slot,
         )
     forwarded_args = append_skip_modules(arguments, skip_unchanged)
     records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in to_prepare}
@@ -697,4 +719,5 @@ def prepare_suite(
         command,
         promoted_footprint=selected_footprint,
         payload_marketplace=payload_marketplace,
+        reused_bridge_slot=reused_bridge_slot,
     )

@@ -110,10 +110,23 @@ def finish(
     *, manager_owned_by_controller: bool = False,
 ) -> bool:
     """Required local outputs cannot be downgraded to advisory skipped work."""
-    from . import manager_launch_cli, manager_recovery
+    from . import _update_parallel
 
     if type(manager_owned_by_controller) is not bool:
         raise ValueError("Manager ownership must be explicit")
+    update_events.enter("binstubs")
+    with _update_parallel.phase_heartbeat("binstubs"):
+        return _finish_binstubs(
+            payload, platform_name, environment,
+            manager_owned_by_controller=manager_owned_by_controller,
+        )
+
+
+def _finish_binstubs(
+    payload: Path, platform_name: str, environment: Mapping[str, str],
+    *, manager_owned_by_controller: bool = False,
+) -> bool:
+    from . import manager_launch_cli, manager_recovery
 
     def verify_selection(selection: Any) -> None:
         selection.verify()
@@ -126,7 +139,6 @@ def finish(
                 "Manager selection differs from the captured controller root"
             )
 
-    update_events.enter("binstubs")
     recovery_started = time.monotonic()
     selection = None
     controller_root = None
