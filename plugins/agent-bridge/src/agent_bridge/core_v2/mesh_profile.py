@@ -46,12 +46,24 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
         await close()
         await transport.aclose()
 
-    from agent_bridge.session_host.deferred_cleanup import retain_cleanup
+    from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT, retain_cleanup
+
+    async def settle_readbacks() -> None:
+        for sid in {sid for sid, _ in owner._retained_readback_tunnels.values()}:
+            await retry_readback_forwards(owner, sid)
+        if owner._retained_readback_tunnels:
+            raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
+
+    async def retire() -> None:
+        try:
+            await owner._readback_cleanup.retire(settle_readbacks, CLOSE_TIMEOUT)
+        finally:
+            await settle()
 
     owner._closing = True
     task = owner._close_task
     if task is None or task.done():
-        task = owner._close_task = retain_cleanup(asyncio.create_task(settle()))
+        task = owner._close_task = retain_cleanup(asyncio.create_task(retire()))
     await asyncio.shield(task)
 
 
@@ -65,21 +77,21 @@ def owns_generated_forward(owner: DriverRemoteVenueTransport, tunnel: TunnelHand
 
 
 async def close_readback_forward(owner: DriverRemoteVenueTransport, sid: str, tunnel: TunnelHandle) -> bool:
-    owner._retained_readback_tunnels[id(tunnel)] = tunnel
-    return await owner._close_or_retain(sid, tunnel)
+    owner._retained_readback_tunnels[id(tunnel)] = (sid, tunnel)
+    try:
+        await tunnel.close()
+    except Exception:
+        return False
+    owner._retained_readback_tunnels.pop(id(tunnel), None)
+    return True
 
 
 async def retry_readback_forwards(owner: DriverRemoteVenueTransport, sid: str) -> bool:
-    bucket = owner._unclosed_tunnels.get(sid, [])
-    for tunnel in tuple(bucket):
-        if owner._retained_readback_tunnels.get(id(tunnel)) is not tunnel:
-            continue
-        if not await close_readback_forward(owner, sid, tunnel):
-            return False
-        bucket[:] = [held for held in bucket if held is not tunnel]
-    if not bucket:
-        owner._unclosed_tunnels.pop(sid, None)
-    return not bucket
+    settled = True
+    for session, tunnel in tuple(owner._retained_readback_tunnels.values()):
+        if session == sid and not await close_readback_forward(owner, sid, tunnel):
+            settled = False
+    return settled and not owner._unclosed_tunnels.get(sid)
 
 
 @dataclass(frozen=True)
@@ -88,6 +100,7 @@ class ForwardReadback:
     generation: str = field(repr=False)
     child_pid: int
     cursor: int
+    attachment_epoch: int
     deadline: Deadline = field(repr=False)
 
 
@@ -132,9 +145,10 @@ async def establish_owned_forward(
                 await tunnel.establish()
             except BaseException:
                 if private.cleanup_pending:
-                    if readback is not None:
-                        owner._retained_readback_tunnels[id(tunnel)] = tunnel
-                    owner._retain_tunnel(reg.session_id, tunnel)
+                    if readback is None:
+                        owner._retain_tunnel(reg.session_id, tunnel)
+                    else:
+                        owner._retained_readback_tunnels[id(tunnel)] = (reg.session_id, tunnel)
                 elif tunnel.on_close is not None:
                     tunnel.on_close()
                 raise
@@ -144,25 +158,24 @@ async def establish_owned_forward(
                 factory(config, remote_port) if factory is not None
                 else create_tcp_forward(config, remote_port, owner._boundary == "ssh")
             )
+            if readback is not None and isinstance(readback.incumbent, ForwardTunnel) and forward is readback.incumbent._forward:
+                raise TransportUnavailableError("hosted-forward-not-independent")
             tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
             if generated:
                 tunnel.on_close = retain_forward(tunnel)
     except Exception as exc:
+        if readback is not None and type(exc) is TransportUnavailableError:
+            raise
         description = (
             "private tunnel establish failed" if use_private
             else f"tunnel establish failed for remote port {remote_port}"
         )
         raise TransportUnavailableError(f"{description} ({type(exc).__name__})") from None
     if generated:
-        aliases_incumbent = False
         try:
             if readback is not None and (
                 tunnel is readback.incumbent or tunnel_dial(tunnel) == tunnel_dial(readback.incumbent)
             ):
-                aliases_incumbent = True
-                release, tunnel.on_close = tunnel.on_close, None
-                if release is not None:
-                    release()
                 raise TransportUnavailableError("hosted-forward-not-independent")
             await verify_forward_peer(
                 tunnel, reg, owner._lookup_secret(reg.session_id, reg.launch_id), readback=readback,
@@ -171,11 +184,10 @@ async def establish_owned_forward(
                 raise TransportUnavailableError("forward-owner-closing")
             owner._admitted_generated_forwards[id(tunnel)] = (transport, tunnel, reg)
         except BaseException:
-            if not aliases_incumbent:
-                if readback is None:
-                    await owner._close_or_retain(reg.session_id, tunnel)
-                else:
-                    await close_readback_forward(owner, reg.session_id, tunnel)
+            if readback is None:
+                await owner._close_or_retain(reg.session_id, tunnel)
+            else:
+                await close_readback_forward(owner, reg.session_id, tunnel)
             raise
     return tunnel
 
@@ -254,6 +266,7 @@ async def verify_forward_peer(
             or type(snapshot) is not dict or snapshot.get("child_alive") is not True
             or snapshot.get("child_pid") != readback.child_pid or snapshot.get("frontend_ack") != readback.cursor
             or snapshot.get("max_seq") != readback.cursor
+            or snapshot.get("attachment_epoch") != readback.attachment_epoch
         ):
             raise TransportUnavailableError("hosted-forward-changed")
         return

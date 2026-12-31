@@ -730,7 +730,9 @@ attestation proofs;
 
 The explicit hosted connection readback checks a newly opened data forward
 against the original generated SSH profile, authenticated Host incarnation,
-and ACK cursor. It confirms the same in-process ACP callback is still waiting
+attachment epoch and ACK cursor. A Host that does not opt into attachment
+evidence remains unsupported for readback; existing v2 launches and callers
+are unchanged. It confirms the same in-process ACP callback is still waiting
 on the original streams before returning to that owner. It never replaces
 the incumbent forward, answers or replays a callback, or publishes hosted
 waiters through the ordinary observation API. This is data-route readback,

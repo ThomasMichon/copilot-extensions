@@ -57,9 +57,12 @@ def parse_pong(
     """A v2 inspection snapshot bound to the authenticated Host."""
     _require(len(payload) <= inspection.MAX_BYTES)
     try:
-        value = _obj(strict_loads(payload), _PONG_KEYS)
+        value = _obj(strict_loads(payload))
     except StrictJsonError:
         raise FarSideError("bad-reply") from None
+    epoch = value.get(inspection.ATTACHMENT_EPOCH)
+    _require(set(value) in (_PONG_KEYS, _PONG_KEYS | {inspection.ATTACHMENT_EPOCH})
+             and (epoch is None or _int_in(epoch, 1, (1 << 64) - 1)))
     age = value["last_child_frame_age_s"]
     _require(
         value["contract"] == inspection.CONTRACT
@@ -79,7 +82,10 @@ def parse_pong(
         )
         and (age is None or (type(age) in (int, float) and math.isfinite(age) and age >= 0))
     )
-    return {key: value[key] for key in _SNAPSHOT_KEYS}
+    snapshot = {key: value[key] for key in _SNAPSHOT_KEYS}
+    if inspection.ATTACHMENT_EPOCH in value:
+        snapshot[inspection.ATTACHMENT_EPOCH] = epoch
+    return snapshot
 
 
 def _failure(error: BaseException) -> str:
@@ -220,21 +226,30 @@ class Attachment:
     client: SessionHostClient = field(repr=False)
     hello: Hello
     generation: str
+    attachment_epoch: int | None = None
 
 
-def _parse_hello(payload: bytes) -> Hello:
+def _parse_hello(payload: bytes) -> tuple[Hello, int | None]:
     _require(len(payload) >= 16, "invalid")
     child_pid = proto.unpack_u64(payload[8:16])
     receipt = None
+    epoch: int | None = None
     if 16 < len(payload) <= 16 + MAX_RECEIPT_BYTES:
         # An optional receipt that fails validation in any way, including a field
         # of the wrong JSON type, is dropped rather than failing the attach.
         with contextlib.suppress(ValueError, TypeError, UnicodeError):
-            receipt = validate_receipt(strict_loads(payload[16:]), child_pid)
+            value = strict_loads(payload[16:])
+            if type(value) is dict and inspection.ATTACHMENT_EPOCH in value:
+                marker = value[inspection.ATTACHMENT_EPOCH]
+                _require(set(value) == {inspection.ATTACHMENT_EPOCH, "preference_receipt"}
+                         and _int_in(marker, 1, (1 << 64) - 1))
+                epoch = marker
+                value = value["preference_receipt"]
+            receipt = validate_receipt(value, child_pid)
     return Hello(
         max_seq=proto.unpack_u64(payload[:8]), child_pid=child_pid,
         preference_receipt=receipt,
-    )
+    ), epoch
 
 
 async def open_attach(
@@ -256,7 +271,8 @@ async def open_attach(
         if message is None:
             raise FarSideError("refused")
         _require(message[0] is proto.MsgType.HELLO, "invalid")
-        return Attachment(SessionHostClient(reader, writer), _parse_hello(message[1]), generation)
+        hello, epoch = _parse_hello(message[1])
+        return Attachment(SessionHostClient(reader, writer), hello, generation, epoch)
 
     return await _exchange(
         connect_host, connect_port, proto.MAX_MESSAGE_BYTES, timeout, body,

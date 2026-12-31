@@ -28,7 +28,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from ..session_preferences import MAX_RECEIPT_BYTES, validate_receipt
+from ..session_preferences import validate_receipt
 
 from . import host_auth
 from . import host_shutdown
@@ -36,6 +36,7 @@ from . import osutil
 from . import protocol as proto
 from .protocol import AcpFrontProtocol, Front, ReplayWindow, StreamFront as _Front
 from .host_custody import boot_id, process_start_ticks
+from .inspection import hello_payload, v2_snapshot
 from .host_peer import _peer_uid
 
 if TYPE_CHECKING:
@@ -83,6 +84,7 @@ class SessionHost:
                  preference_receipt: dict[str, Any] | None = None,
                  lifetime_policy: str = "legacy",
                  v2_auth: host_auth.HostAuth | None = None,
+                 v2_attachment_evidence: bool = False,
                  replay_window: ReplayWindow | None = None,
                  drain_complete: Callable[[], None] | None = None,
                  local_child_drain: Callable[[], Awaitable[None]] | None = None) -> None:
@@ -103,6 +105,7 @@ class SessionHost:
         # must complete the challenge-response; v1 PING/ATTACH and the private
         # attachment are refused.
         self._v2_auth = v2_auth
+        self._v2_attachment_evidence = v2_auth is not None and v2_attachment_evidence is True
         self._preauth = 0
         self._v2_start_ticks = process_start_ticks(os.getpid()) if v2_auth else ""
         self._v2_boot_id = boot_id() if v2_auth else ""
@@ -495,15 +498,12 @@ class SessionHost:
                 return
         purpose, last_acked = session.purpose, session.last_acked
         if purpose == "inspect":
-            from .inspection import CONTRACT, encode
-
             with contextlib.suppress(OSError, ConnectionError):
-                await proto.write_message(writer, proto.MsgType.PONG, encode({
-                    "contract": CONTRACT, "version": host_auth.VERSION,
-                    "launch_id": auth.launch_id, **self._inspection_snapshot(),
-                    "host_start_ticks": ident.host_start_ticks,
-                    "boot_id": ident.boot_id, "port": ident.port,
-                }))
+                await proto.write_message(writer, proto.MsgType.PONG, v2_snapshot(
+                    self._inspection_snapshot(), launch_id=auth.launch_id, host_ticks=ident.host_start_ticks,
+                    boot_id=ident.boot_id, port=ident.port, front=self._front,
+                    attachment_epoch=self._attachment_epoch if self._v2_attachment_evidence else None,
+                ))
             return
         if purpose == "attach" and last_acked is not None and self._accepting:
             await self._admit_front(_Front(reader, writer), last_acked)
@@ -533,12 +533,9 @@ class SessionHost:
     async def _serve_front(self, front: Front) -> None:
         writes = proto.ChildWritePump(self._on_write) if self._replay_window is not None else None
         try:
-            await self._safe_send(
-                front, proto.MsgType.HELLO,
-                proto.pack_u64(self._max_seq) + proto.pack_u64(self._child.pid or 0)
-                + (json.dumps(self._preference_receipt).encode("utf-8")[:MAX_RECEIPT_BYTES]
-                   if self._preference_receipt is not None else b""),
-            )
+            hello = hello_payload(self._max_seq, self._child.pid or 0, self._preference_receipt,
+                                  attachment_epoch=self._attachment_epoch if self._v2_attachment_evidence else None)
+            await self._safe_send(front, proto.MsgType.HELLO, hello)
             await self._flush_front(front)
             front.replay_ready = True
             if self._replay_window is not None and self._replay_window.expired:

@@ -36,6 +36,7 @@ class HostedConnectionReadback:
     acp_session_id: str = field(repr=False)
     launch_id: str = field(repr=False)
     generation: str = field(repr=False)
+    attachment_epoch: int
     last_acked: int
 
 
@@ -66,6 +67,7 @@ def _observe(driver: AcpSessionDriver) -> _Incumbent:
         type(client) is not AcpClient or type(streams) is not AcpStreams
         or type(connected) is not ConnectedHost or type(attachment) is not far_side_client.Attachment
         or type(registration) is not HostRegistration or registration.protocol_version != 2
+        or type(attachment.attachment_epoch) is not int or attachment.attachment_epoch <= 0
         or driver._closed or driver._client_closed or driver._streams_closed or driver._host_closed
         or driver._transport_lost_seen or connected._client_closed or connected._tunnel_closed
         or driver._tracking._inner is not attachment.client
@@ -85,7 +87,7 @@ def _observe(driver: AcpSessionDriver) -> _Incumbent:
         driver._tracking, client._connection, waiter, attachment.hello.child_pid,
         HostedConnectionReadback(
             occurrence, registration.session_id, client.acp_session_id, registration.launch_id,
-            attachment.generation, driver.last_acked,
+            attachment.generation, attachment.attachment_epoch, driver.last_acked,
         ),
     )
 
@@ -116,7 +118,7 @@ async def _export_resolution(
             def export() -> dict[str, Any]:
                 nonlocal started
                 with admission:
-                    if aborted:
+                    if aborted or owner._closing:
                         raise PrivateIPCError(Refusal.CANCELLED)
                     started = True
                 return _read_owner_export(mesh.host_alias, timeout=deadline.remaining())
@@ -162,7 +164,8 @@ async def readback_hosted_connection(
     if registration.boot_id is None or registration.host_start_ticks is None:
         raise TransportUnavailableError("hosted-forward-unqualified")
     probe = ForwardReadback(
-        original.tunnel, original.readback.generation, original.child_pid, original.readback.last_acked, deadline,
+        original.tunnel, original.readback.generation, original.child_pid, original.readback.last_acked,
+        original.readback.attachment_epoch, deadline,
     )
 
     def require_owner() -> None:

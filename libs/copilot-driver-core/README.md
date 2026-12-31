@@ -231,6 +231,13 @@ Host event loop and route, not child health, semantic progress or task completio
 If ACP bulk delivery blocks the child reader, the last-frame age and sequence
 describe only what the Host has observed, not unread child output.
 
+The explicit in-process v2 attachment-evidence mode places the new
+attachment epoch in the attached connection's HELLO. Authenticated
+inspection then echoes the epoch of the currently live frontend, or
+`null` when it is unavailable. The epoch is scoped by the already
+authenticated Host generation and does not attest a native process
+or move the attachment. The default v2 wire and CLI remain unchanged.
+
 Older H1 Hosts reject the unknown first message without changing their frontend;
 inspection reports unsupported. Ordinary H1 attachment and legacy receiving
 remain supported with unchanged lifetime semantics. Private native-authorized

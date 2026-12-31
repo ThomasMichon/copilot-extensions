@@ -71,6 +71,7 @@ _PROFILE = (
     "same-endpoint", "changed-host", "changed-cursor", "lost-owner",
     "changed-waiter", "slow-establishment", "slow-cleanup", "slow-export", "cleanup-retry",
     "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export",
+    "no-attachment-epoch", "detached-frontend", "replaced-frontend", "same-forward-object", "retire-queued-export",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: _Runner, case: str,
@@ -83,19 +84,23 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         stderr=asyncio.subprocess.DEVNULL,
     )
     auth = _auth()
-    server = SessionHost(child, v2_auth=auth, lifetime_policy="acp")
+    server = SessionHost(child, v2_auth=auth, lifetime_policy="acp", v2_attachment_evidence=case != "no-attachment-epoch")
     port = await server.serve()
 
     class Forward:
+        calls = 0
+
         async def establish(self) -> int:
+            self.calls += 1
             return port
 
         async def cancel(self) -> None:
             pass
 
+    incumbent_forward = Forward()
     venue = DriverRemoteVenueTransport(
         mesh, venue_id="fixture", child_argv=(sys.executable,),
-        forward_factory=None if case.startswith("unix-") else lambda *_: Forward(),
+        forward_factory=None if case.startswith("unix-") else lambda *_: incumbent_forward,
     )
     venue.register_secret(auth.sid, auth.launch_id, auth.key.hex())
     mesh._identity = ("/fixture", "a" * 32)
@@ -128,6 +133,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     pool_busy: asyncio.Future[bool] | None = None
     fail_close = case == "cleanup-retry"
     generation = server._inspection_generation
+    original_front = None
 
     async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer_reader, peer_writer = await asyncio.open_connection("127.0.0.1", port)
@@ -192,11 +198,12 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
             await asyncio.wait_for(expect_waiter(), 3)
         waiter = client._pending_permission_future
+        original_front = server._front
         assert client.current_requests.snapshot(client).availability == "unknown"
 
         def export(alias: str, *, timeout: float) -> dict[str, object]:
             assert alias == selected_mesh.host_alias
-            if case == "queued-export":
+            if case in ("queued-export", "retire-queued-export"):
                 export_started.set()
             if case == "slow-export" or (case == "slow-final-export" and opened):
                 assert 0 < timeout <= .4
@@ -235,6 +242,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 elif case == "lost-owner":
                     assert isinstance(incumbent, ForwardTunnel) and incumbent.on_close is not None
                     incumbent.on_close()
+                elif case == "detached-frontend":
+                    server._front = None
+                elif case == "replaced-frontend":
+                    server._attachment_epoch += 1
                 if case == "same-endpoint":
                     return port
                 relay = await asyncio.start_server(proxy, "127.0.0.1", 0)
@@ -250,6 +261,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     await finish_cleanup.wait()
                     cleanup_done.set()
                 closed += 1
+                if case == "same-endpoint":
+                    return
                 assert relay is not None
                 relay.close()
                 await relay.wait_closed()
@@ -264,10 +277,13 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
         monkeypatch.setattr(server, "_inspection_snapshot", inspection)
         if not case.startswith("unix-"):
-            monkeypatch.setattr(selected_venue, "_forward_factory", lambda *_: Candidate())
+            monkeypatch.setattr(
+                selected_venue, "_forward_factory",
+                lambda *_: incumbent_forward if case == "same-forward-object" else Candidate(),
+            )
         monkeypatch.setattr(readback, "_read_owner_export", export)
         monkeypatch.setattr(selected_mesh, "run", verify)
-        if case == "queued-export":
+        if case in ("queued-export", "retire-queued-export"):
             loop = asyncio.get_running_loop()
             loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
             pool_busy = loop.run_in_executor(None, pool_release.wait, 4)
@@ -277,6 +293,17 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert found is not None and result.occurrence == found[1] and found[0] is waiter
             assert result.acp_session_id == "synthetic-session"
             assert result.last_acked == server.ack_cursor == driver.last_acked
+        elif case == "retire-queued-export":
+            probing = asyncio.create_task(readback.readback_hosted_connection(venue, driver, Deadline(3)))
+
+            async def expect_queued() -> None:
+                while not venue._readback_export_lock.locked():
+                    await asyncio.sleep(.005)
+
+            await asyncio.wait_for(expect_queued(), 1)
+            await venue.aclose()
+            with pytest.raises(asyncio.CancelledError):
+                await probing
         else:
             with pytest.raises(TransportUnavailableError, match="hosted-"):
                 budget = .4 if case.startswith("slow-") or case == "queued-export" else 3.0
@@ -317,7 +344,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             async with venue._readback_export_lock:
                 assert not export_started.is_set()
         if case == "cleanup-retry":
-            assert len(venue._unclosed_tunnels[registration.session_id]) == 1 and closed == 0
+            assert not venue._unclosed_tunnels and len(venue._retained_readback_tunnels) == 1 and closed == 0
 
             class Unrelated(DirectTunnel):
                 async def close(self) -> None:
@@ -340,15 +367,19 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert runner.processes[0].returncode is None and runner.processes[1].returncode == 0
         expected = 0 if case in (
             "unknown", "changed-profile", "missing-profile", "foreign-owner", "slow-export",
-            "cancelled-budget", "expired-budget", "queued-export",
+            "cancelled-budget", "expired-budget", "queued-export", "retire-queued-export", "no-attachment-epoch",
+            "same-forward-object",
         ) else 2 if case == "cleanup-retry" else 1
-        assert opened == expected and verified == expected + int(case == "cleanup-retry")
+        assert opened == expected and verified == expected + int(case in ("cleanup-retry", "same-forward-object"))
+        assert incumbent_forward.calls == int(not case.startswith("unix-"))
         assert closed == opened - int(
-            case in ("same-endpoint", "slow-establishment") or case.startswith("unix-"),
+            case == "slow-establishment" or case.startswith("unix-"),
         )
         assert inspected == opened - int(case in ("same-endpoint", "changed-host", "slow-establishment"))
         assert driver.acp_client is client and driver._connected is connected
         assert connected.tunnel is incumbent and connected.attachment is attachment
+        if case == "detached-frontend":
+            server._front = original_front
         assert server._front is not None and not server._front.closed
         if waiter is not None and case != "changed-waiter":
             assert waiter is client._pending_permission_future and not waiter.done()
@@ -361,6 +392,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         finish_cleanup.set()
         export_release.set()
         pool_release.set()
+        if case == "detached-frontend" and server._front is None:
+            server._front = original_front
         server._inspection_generation = generation
         if relay is not None:
             relay.close()
