@@ -1362,8 +1362,16 @@ def test_reconcile_writer_retry_after_fence_failure_rechecks_late_receipt_port_a
         lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
     )
 
-    # 1. Malformed non-null predecessor rows are rejected before any mutation.
-    bad_olds: tuple[Any, ...] = ([], {}, {"bind": "127.0.0.1"}, {"port": "53970"}, {"port": 53971})
+    # 1. Malformed or PID-less non-null predecessor rows (including port-only rows whose port
+    #    refuses connections) are rejected before any mutation.
+    bad_olds: tuple[Any, ...] = (
+        [],
+        {},
+        {"bind": "127.0.0.1"},
+        {"bind": "127.0.0.1", "port": 53970},
+        {"port": "53970"},
+        {"port": 53971},
+    )
     for bad_old in bad_olds:
         rec = _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None, state="started")
         rec["old"] = bad_old

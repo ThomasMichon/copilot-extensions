@@ -281,57 +281,24 @@ def _verify_unlisted_predecessor_exited(
             continue
         old_pid = raw.get("pid")
         old_start = raw.get("process_start_time")
-        old_port = raw.get("port")
-        has_valid_pid = type(old_pid) is int and old_pid > 0
-        has_valid_port = type(old_port) is int and 0 < old_port < 65536
-        if old_pid is not None and not has_valid_pid:
+        if type(old_pid) is not int or old_pid <= 0:
             raise WriterReconcileError(
-                f"retained predecessor ({key}) has malformed pid ({old_pid!r}); "
+                f"retained predecessor ({key}) lacks a verifiable pid ({old_pid!r}); "
                 "single-writer custody unverified"
             )
-        if old_port is not None and not has_valid_port:
-            raise WriterReconcileError(
-                f"retained predecessor ({key}) has malformed port ({old_port!r}); "
-                "single-writer custody unverified"
-            )
-        if not has_valid_pid and not has_valid_port:
-            raise WriterReconcileError(
-                f"retained predecessor ({key}) lacks verifiable pid and port; "
-                "single-writer custody unverified"
-            )
-        if type(old_pid) is int and old_pid > 0:
-            if isinstance(old_start, str) and old_start:
-                if _process_confirmed_exited(old_pid, old_start):
-                    continue
-                raise WriterReconcileError(
-                    f"retained predecessor ({key} pid={old_pid}) has not positively exited; "
-                    "single-writer custody unverified"
-                )
-            if diagnostics._pid_alive(old_pid) is False:
+        if isinstance(old_start, str) and old_start:
+            if _process_confirmed_exited(old_pid, old_start):
                 continue
             raise WriterReconcileError(
-                f"retained predecessor ({key} pid={old_pid}) lacks birth proof and PID absence "
-                "is unconfirmed; single-writer custody unverified"
+                f"retained predecessor ({key} pid={old_pid}) has not positively exited; "
+                "single-writer custody unverified"
             )
-        if type(old_port) is int and 0 < old_port < 65536:
-            if old_port == active_ep.port:
-                raise WriterReconcileError(
-                    f"retained predecessor ({key} port={old_port}) shares active port without "
-                    "matching active identity; single-writer custody unverified"
-                )
-            raw_bind = raw.get("bind")
-            if raw_bind is not None and not isinstance(raw_bind, str):
-                raise WriterReconcileError(
-                    f"retained predecessor ({key}) has malformed bind ({raw_bind!r}); "
-                    "single-writer custody unverified"
-                )
-            bind = raw_bind or "127.0.0.1"
-            old_host = "::1" if bind == "::" else "127.0.0.1" if bind in ("0.0.0.0", "") else bind
-            if _port_is_listening(old_host, old_port):
-                raise WriterReconcileError(
-                    f"retained predecessor ({key} port={old_port}) is still listening; "
-                    "single-writer custody unverified"
-                )
+        if diagnostics._pid_alive(old_pid) is False:
+            continue
+        raise WriterReconcileError(
+            f"retained predecessor ({key} pid={old_pid}) lacks birth proof and PID absence "
+            "is unconfirmed; single-writer custody unverified"
+        )
 
 
 def _verify_active_writer(
