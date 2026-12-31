@@ -161,6 +161,45 @@ def test_windows_application_refuses_missing_or_ambiguous_interpreter_abi(tmp_pa
     assert not (tmp_path / "application").exists()
 
 
+def test_removal_refuses_a_bound_short_slot_before_inspecting_publication(
+    removal_plan_fixture: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = removal_plan_fixture
+    reader = engine.runtime._runtime_component("_short_runtime_slot")
+    logical = "2.0+source.fixture"
+    slot = fixture.slot.with_name(reader.short_runtime_name(logical))
+    slot.mkdir()
+    (slot / reader.SHORT_RUNTIME_OWNERSHIP_FILE).write_text(json.dumps({
+        "schema": "copilot-extensions.runtime-slot-ownership",
+        "version": 1,
+        "runtime": {"root": str(slot), "version": logical},
+    }), encoding="utf-8")
+    assert reader.short_runtime_version_for_selection(slot) == logical
+    assert not (slot / "install-success.json").exists()
+
+    def forbid_publication(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("A short slot without publication evidence reached publication inspection")
+
+    before = {
+        path: path.read_bytes()
+        for root in (fixture.root, fixture.global_bin)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    monkeypatch.setattr(runtime_application_install, "publication_directory", forbid_publication)
+    with pytest.raises(ValueError, match="requires an absolute numbered version slot"):
+        runtime_application_install.plan_application_removal(
+            slot, component="fixture-app", global_bin=fixture.global_bin,
+        )
+    after = {
+        path: path.read_bytes()
+        for root in (fixture.root, fixture.global_bin)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    assert after == before
+
+
 @pytest.mark.parametrize("damage", [
     "none", "missing", "extra", "bytes", "directory", "deadline", "permission",
 ])
