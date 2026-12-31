@@ -116,6 +116,8 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._confirmed_stopped = False
         self._preserve_end_ownership = False
         self._end_retirement_held = False
+        self._verified_launch_birth: HostRegistration | None = None
+        self._remember_launch_birth: Callable[[HostRegistration], None] | None = None
         self._end_retirement_released = asyncio.Event()
         self._end_retirement_released.set()
         self._end_local_teardown_receipt: tuple[str, str, str | None] | None = None
@@ -160,11 +162,15 @@ class SessionActor(_SessionActorLifecycleMixin):
         )
 
     def set_end_retirement_hold(self, held: bool) -> None:
+        was_held = self._end_retirement_held
         self._end_retirement_held = held
         if held:
             self._end_retirement_released.clear()
+            self._admit_event.set()
         else:
             self._end_retirement_released.set()
+            if was_held:
+                self._ensure_drain_running()
 
     async def pause_reconnect_for_end(self) -> None:
         """Park the worker and settle any attach attempt before persisting a hold."""
@@ -235,7 +241,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._connected = None
 
     def _ensure_drain_running(self) -> None:
-        if self._closing or not self._queue or self._driver is None:
+        if self._queue_dispatch_blocked() or not self._queue or self._driver is None:
             return
         if self._drain_task is not None and not self._drain_task.done():
             return
@@ -271,10 +277,16 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._finish_admission(seq)
         return effective_seq
 
+    def _queue_dispatch_blocked(self) -> bool:
+        return (
+            self._closing or self._stopping or self._end_retirement_held
+            or self._state is SessionState.STOPPED
+        )
+
     async def _drain_loop(self) -> None:
-        while not self._closing and self._queue and self._driver is not None:
+        while not self._queue_dispatch_blocked() and self._queue and self._driver is not None:
             head_seq = self._queue[0].seq
-            while not self._closing and any(p < head_seq for p in self._pending_admissions):
+            while not self._queue_dispatch_blocked() and any(p < head_seq for p in self._pending_admissions):
                 self._admit_event.clear()
                 if not any(p < head_seq for p in self._pending_admissions):
                     break
@@ -282,7 +294,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 if not self._queue or self._driver is None:
                     return
                 head_seq = self._queue[0].seq
-            if self._closing or not self._queue or self._driver is None:
+            if self._queue_dispatch_blocked() or not self._queue or self._driver is None:
                 return
 
             item = self._queue.popleft()
@@ -617,6 +629,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                     await self.on_disconnect(reason)
                 raise TransportUnavailableError(f"Launched SessionHost could not be attached: {reason}")
             self._bind_connected(attached.connected, reattached=False)
+            if self._remember_launch_birth is not None:
+                self._remember_launch_birth(attached.connected.registration)
             return self.snapshot()
 
     async def submit(
@@ -788,6 +802,15 @@ class SessionActor(_SessionActorLifecycleMixin):
             if self._end_retirement_held:
                 await self._end_retirement_released.wait()
                 continue
+            if self._unclosed_reconnects:
+                try:
+                    for retained, retained_driver in tuple(self._unclosed_reconnects.values()):
+                        await self._close_reconnect_result(retained, retained_driver)
+                except Exception:
+                    await self._sleep_fn(backoff)
+                    backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
+                    continue
+                continue
             probe = self._reconnect_probe = asyncio.create_task(
                 self._reconciler.wait_and_reconnect(
                     self._target(),
@@ -844,7 +867,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                 except Exception as exc:
                     self._reattached_host = False
                     self._last_error = f"adopt-failed:{exc}"
-                    await self._close_reconnect_result(connected, driver)
+                    with contextlib.suppress(Exception):
+                        await self._close_reconnect_result(connected, driver)
                     backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
                     await self._sleep_fn(backoff)
                     continue

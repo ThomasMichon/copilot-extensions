@@ -386,6 +386,64 @@ async def test_stop_joins_reconnect_adoption_and_settles_its_forward(
 
 
 @pytest.mark.asyncio
+async def test_failed_adoption_settles_the_same_candidate_before_opening_another_forward(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "retry-adoption-close"
+    backing_off, retry = asyncio.Event(), asyncio.Event()
+    candidates: list[ConnectedHost] = []
+    closes = 0
+
+    class RetryDriver(_FakeDriver):
+        async def connect(self, *, adopt: bool = False) -> str:
+            assert adopt
+            if self.connected is candidates[0]:
+                raise OSError("first adoption refused")
+            return await super().connect(adopt=adopt)
+
+        async def close(self) -> None:
+            nonlocal closes
+            if self.connected is candidates[0]:
+                closes += 1
+                if closes == 1:
+                    raise OSError("first candidate close refused")
+            await super().close()
+
+    def driver_factory(connected: ConnectedHost) -> RetryDriver:
+        if candidates:
+            assert candidates[0]._client_closed and candidates[0]._tunnel_closed
+        candidates.append(connected)
+        return RetryDriver(connected, facade._registry)
+
+    async def backoff(_delay: float) -> None:
+        backing_off.set()
+        await retry.wait()
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        monkeypatch.setattr(actor, "_driver_factory", driver_factory)
+        monkeypatch.setattr(actor, "_sleep_fn", backoff)
+        await actor.on_disconnect()
+        await asyncio.wait_for(backing_off.wait(), 2)
+        assert len(candidates) == 1 and closes == 1 and actor.driver is None
+        assert actor._unclosed_reconnects
+        retry.set()
+        worker = actor._reconnect_task
+        assert worker is not None
+        await asyncio.wait_for(worker, 2)
+        assert len(candidates) == 2 and closes == 2 and actor.driver is not None
+        assert not actor._unclosed_reconnects and transport.stop_calls == 0
+    finally:
+        retry.set()
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_empty_restart_listing_cannot_prove_a_known_launch_absent(
     reopen_facade: Any, tmp_path: Path,
 ) -> None:
@@ -406,6 +464,124 @@ async def test_empty_restart_listing_cannot_prove_a_known_launch_absent(
         assert db.get_worktree_ownership("retained") is not None and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_end_after_restart_can_prove_the_original_launch_birth_absent(
+    reopen_facade: Any, tmp_path: Path,
+) -> None:
+    class BirthCensus(_FakeTransport):
+        async def launch(self, **kwargs: Any) -> HostRegistration:
+            original = await super().launch(**kwargs)
+            verified = replace(
+                original, host_start_ticks=200, boot_id="12345678-4321-1234-3421-123456789abc",
+                pidns="pid:[1234]",
+            )
+            self.registrations[verified.session_id] = verified
+            return verified
+
+        async def confirm_end_absence(self, sid: str, original: HostRegistration) -> bool:
+            return original == replace(birth, remote_port=0) and sid not in self.registrations
+
+    transport = BirthCensus()
+    before, db = reopen_facade(transport)
+    sid = "verified-launch-birth"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        birth = transport.registrations.pop(sid)
+        actor = before.engine.get_actor(sid)
+        assert actor is not None
+        await actor.on_child_exit(0)
+        before._sync_record(actor.snapshot(), background_recovery_enabled=False)
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        ended = await after.end_session(sid, force=True, dedup_key="original")
+        assert ended.status.value == "ended" and transport.stop_calls == 0
+        assert db.get_worktree_ownership("retained") is None
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_end_hold_parks_queued_actor_work_until_withdrawal(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "queue-hold"
+    entered, finish = asyncio.Event(), asyncio.Event()
+    tasks: list[asyncio.Task[Any]] = []
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and actor.driver is not None
+        driver = actor.driver
+        run = driver.run_turn
+        dispatched: list[str] = []
+
+        async def held_turn(prompt: str, **kwargs: Any) -> Any:
+            dispatched.append(prompt)
+            if prompt == "first":
+                entered.set()
+                await finish.wait()
+            return await run(prompt, **kwargs)
+
+        async def queued() -> None:
+            while not actor._queue:
+                await asyncio.sleep(0)
+
+        monkeypatch.setattr(driver, "run_turn", held_turn)
+        tasks.append(first := asyncio.create_task(actor.submit("first")))
+        await asyncio.wait_for(entered.wait(), 2)
+        tasks.append(second := asyncio.create_task(actor.submit("second")))
+        await asyncio.wait_for(queued(), 2)
+        revision = await facade._hold_end_assignment(sid, (f"session:{sid}", "key"))
+        finish.set()
+        await asyncio.wait_for(first, 2)
+        assert not second.done() and dispatched == ["first"]
+        await facade._withdraw_end_assignment(sid, revision)
+        await asyncio.wait_for(second, 2)
+        assert dispatched == ["first", "second"]
+    finally:
+        finish.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_idle_end_does_not_change_an_unsettled_turn_receipt(
+    reopen_facade: Any, tmp_path: Path, native: bool,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "unsettled-turn-receipt"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        facade._registry.allocate_turn_index(
+            sid, prompt="synthetic", dedup_key="unsettled", initial_status="pending_receipt",
+        )
+        pending = facade._registry.list_pending_receipt_turns(sid)
+        if native:
+            with pytest.raises(ValueError, match="native_end_not_idle"):
+                await facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=True)
+        else:
+            with pytest.raises(SessionBusyError):
+                await facade.end_session_if_idle(sid, dedup_key="request")
+        assert pending and facade._registry.list_pending_receipt_turns(sid) == pending
+        assert transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
         db.close()
 
 

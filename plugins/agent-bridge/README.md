@@ -759,6 +759,9 @@ deletion transaction. If that commit succeeds but V2 removal does not, restart
 completes the V2 retirement without reattaching or stopping a Host.
 While retirement is unresolved, the current writer refuses cutover, and a
 previous reader cannot rebuild the held venue or move its worktree assignment.
+The drain contract does not authenticate a successor's ability to preserve
+those fences. Until it can, an unresolved retirement blocks cutover rather
+than assuming a version or a reachable endpoint is proof of safe ownership.
 Startup can defer a slow retirement check without unlocking its worker or
 allowing a retry to race the assignment hold. Remote recovery can revalidate
 the previously verified observer recorded in the fence after a bundle upgrade;
@@ -776,7 +779,9 @@ non-Linux bridges, where exact stop cannot retain the original forward scope.
 Retained V2 rows may still be read; exact retirement preserves the assignment
 if it cannot prove the original venue or Host identity. Do not bind a current
 alias to an old row or infer a known launch's absence from an empty directory
-without original process evidence.
+without original process evidence. New authenticated launches retain their
+process birth for read-only absence checks after restart, without a control
+address. Older records are not backfilled.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

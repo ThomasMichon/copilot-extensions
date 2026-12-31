@@ -648,6 +648,12 @@ class _FacadeResumeMixin:
             record = facade._registry.get(sid)
             actor.set_end_retirement_hold(record is not None and record.exact_end_phase is not None)
 
+    def _configure_end_launch_birth(self, actor: SessionActor, record: CoreV2SessionRecord) -> None:
+        from .session_lineage import configure_end_launch_birth
+
+        facade = cast("CoreV2SessionFacade", self)
+        configure_end_launch_birth(actor, facade._registry, record)
+
     def exact_end_cutover_blocked(self) -> bool:
         facade = cast("CoreV2SessionFacade", self)
         return (

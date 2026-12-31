@@ -59,7 +59,8 @@ class _FacadeNativeCompatMixin:
             except (TimeoutError, asyncio.TimeoutError) as exc:
                 raise ValueError("native_end_lifecycle_busy") from exc
 
-            facade._reconcile_pending_receipt_turns(sid)
+            if not if_idle:
+                facade._reconcile_pending_receipt_turns(sid)
             fresh = facade._registry.get(sid)
             if fresh is None:
                 raise KeyError(sid)

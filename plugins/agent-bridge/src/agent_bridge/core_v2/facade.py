@@ -397,7 +397,7 @@ class CoreV2SessionFacade(
                 initial_state=initial_state,
                 on_reconnected=self._on_actor_reconnected,
             )
-            actor.set_end_retirement_hold(record.exact_end_phase is not None)
+            self._configure_end_launch_birth(actor, record)
             return actor
 
     def _require_record(self, session_id: str) -> CoreV2SessionRecord:
@@ -962,7 +962,6 @@ class CoreV2SessionFacade(
                     sid, key, claim=self._require_record(sid).launch_id is not None,
                     require_known_target=True, internal=internal,
                 )
-                self._reconcile_pending_receipt_turns(sid)
                 fresh = self._require_record(sid)
                 if extra_busy_check is not None and extra_busy_check():
                     from agent_bridge.session_manager import SessionBusyError

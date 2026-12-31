@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import sqlite3
 import json
+import logging
 from typing import TYPE_CHECKING
 
+from .transports import HostRegistration
+
 if TYPE_CHECKING:
-    from .session_view import SessionRegistryStore
+    from .actor import SessionActor
+    from .session_view import CoreV2SessionRecord, SessionRegistryStore
+
+log = logging.getLogger(__name__)
 
 
 def init_launch_lineage(conn: sqlite3.Connection) -> None:
@@ -15,6 +21,16 @@ def init_launch_lineage(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS v2_launch_lineage (
             session_id TEXT PRIMARY KEY, launch_id TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS v2_verified_launch_births (
+            session_id TEXT NOT NULL, launch_id TEXT NOT NULL, created_at REAL NOT NULL,
+            venue_id TEXT NOT NULL, pid INTEGER NOT NULL, ticks INTEGER NOT NULL,
+            boot TEXT NOT NULL, pidns TEXT NOT NULL, PRIMARY KEY (session_id, launch_id)
+        );
+        CREATE TRIGGER IF NOT EXISTS v2_verified_launch_birth_delete
+        AFTER DELETE ON v2_sessions
+        BEGIN
+            DELETE FROM v2_verified_launch_births WHERE session_id = OLD.session_id;
+        END;
         CREATE TRIGGER IF NOT EXISTS v2_launch_lineage_insert
         AFTER INSERT ON v2_sessions WHEN NEW.launch_id IS NOT NULL
         BEGIN
@@ -35,6 +51,52 @@ def init_launch_lineage(conn: sqlite3.Connection) -> None:
         INSERT OR IGNORE INTO v2_launch_lineage
             SELECT session_id, launch_id FROM v2_sessions WHERE launch_id IS NOT NULL;
     """)
+
+
+def configure_end_launch_birth(
+    actor: SessionActor, registry: SessionRegistryStore, record: CoreV2SessionRecord,
+) -> None:
+    """Keep process birth evidence for new authenticated launches, never a stop address."""
+    actor.set_end_retirement_hold(record.exact_end_phase is not None)
+    sid, created, venue = record.session_id, record.created_at, record.venue_id
+
+    def remember(reg: HostRegistration) -> None:
+        if (
+            reg.session_id != sid or reg.host_pid <= 1 or not reg.host_start_ticks
+            or not reg.boot_id or not reg.pidns
+        ):
+            return
+        proof = HostRegistration(
+            sid, reg.launch_id, 0, reg.host_pid, reg.host_start_ticks, reg.boot_id, reg.pidns,
+        )
+        try:
+            with registry._lock:
+                registry._conn.execute(
+                    "INSERT OR IGNORE INTO v2_verified_launch_births "
+                    "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
+                    "WHERE EXISTS (SELECT 1 FROM v2_sessions "
+                    "WHERE session_id = ? AND created_at = ? AND venue_id = ?)",
+                    (
+                        sid, reg.launch_id, created, venue, reg.host_pid, reg.host_start_ticks,
+                        reg.boot_id, reg.pidns, sid, created, venue,
+                    ),
+                )
+        except sqlite3.Error:
+            log.warning("Verified launch birth could not be retained", exc_info=True)
+        actor._verified_launch_birth = proof
+
+    actor._remember_launch_birth = remember
+    if record.launch_id is not None:
+        with registry._lock:
+            row = registry._conn.execute(
+                "SELECT pid, ticks, boot, pidns FROM v2_verified_launch_births "
+                "WHERE session_id = ? AND launch_id = ? AND created_at = ? AND venue_id = ?",
+                (sid, record.launch_id, created, venue),
+            ).fetchone()
+        if row is not None:
+            actor._verified_launch_birth = HostRegistration(
+                sid, record.launch_id, 0, row["pid"], row["ticks"], row["boot"], row["pidns"],
+            )
 
 
 def last_launch(registry: SessionRegistryStore, session_id: str) -> str | None:

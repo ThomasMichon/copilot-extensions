@@ -471,12 +471,22 @@ class _SessionActorLifecycleMixin:
             or (actor._registration is not None and actor._registration != regs[0])
         ):
             raise TransportUnavailableError("session-end-launch-changed" if launch_id is not None else "session-end-target-unconfirmed")
+        proof = actor._verified_launch_birth
+        if regs and proof is not None and proof.launch_id == launch_id and (
+            regs[0].host_pid != proof.host_pid or regs[0].host_start_ticks != proof.host_start_ticks
+            or regs[0].boot_id != proof.boot_id or regs[0].pidns != proof.pidns
+        ):
+            raise TransportUnavailableError("session-end-launch-changed")
         if not regs and verify_cached_absence and (cached := actor._registration) is not None:
             await actor._confirm_previous_end(cached)
             verify()
             return None
         if not regs and launch_id is not None and actor._registration is None:
-            raise _EndListingUnavailable("session-end-original-registration-unconfirmed")
+            if proof is None or proof.launch_id != launch_id:
+                raise _EndListingUnavailable("session-end-original-registration-unconfirmed")
+            await actor._confirm_previous_end(proof)
+            verify()
+            return None
         return regs[0] if regs else actor._registration
 
     async def _list_end_registrations(self) -> list[HostRegistration]:
