@@ -49,6 +49,7 @@ class InventoryClientMixin:
         self: InventoryClient, handle: str, *, project: str | None = None, machine: str | None = None,
         namespace: str | None = None, all_projects: bool = False,
         hosts: list[str] | None = None, local_only: bool = False,
+        observe_activity: bool = False,
     ) -> dict[str, Any]:
         """Resolve exact aliases through the negotiated inventory without execution."""
         from .bridge_inventory import BridgeSelectionError, select_bridge
@@ -61,6 +62,7 @@ class InventoryClientMixin:
                     self, project=project, machine=machine, namespace=namespace,
                     all_projects=all_projects, hosts=hosts, local_only=local_only,
                     identity_version=3 if retained else 2, include_retained_managed=retained,
+                    activity_focus=handle if observe_activity else None,
                 )
             except BridgeClientError as error:
                 if (
@@ -436,7 +438,7 @@ class InventoryClientMixin:
         all_projects: bool = False, hosts: list[str] | None = None, local_only: bool = False,
         active: bool = False,
         fleet: bool = False, excluded_hosts: list[str] | None = None,
-        archived: bool = False,
+        archived: bool = False, activity_focus: str | None = None,
     ) -> dict[str, Any]:
         if fleet and project is None:
             all_projects = True
@@ -445,7 +447,7 @@ class InventoryClientMixin:
             live=live, all_projects=all_projects, hosts=hosts, local_only=local_only,
             active=active,
             fleet=fleet, excluded_hosts=excluded_hosts, archived=archived,
-            coverage=bool(fleet or hosts),
+            coverage=bool(fleet or hosts), activity_focus=activity_focus,
         )
 
     def _list_bridges(
@@ -457,7 +459,7 @@ class InventoryClientMixin:
         active: bool = False,
         fleet: bool = False, excluded_hosts: list[str] | None = None,
         archived: bool = False,
-        coverage: bool = False,
+        coverage: bool = False, activity_focus: str | None = None,
     ) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
         from .client import BridgeClientError
@@ -482,6 +484,7 @@ class InventoryClientMixin:
                 "include_retained_managed": "true" if include_retained_managed else None,
                 "archived": "true" if archived else None,
                 "coverage": "true" if coverage else None,
+                "activity_focus": activity_focus,
             }.items() if value is not None
         }
         capabilities = {

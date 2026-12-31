@@ -376,7 +376,8 @@ def same_host_observation(first: object, second: object) -> bool:
 async def inventory(
     request: Any, *, refresh: bool = False, local_only: bool = False,
     include_archived: bool = False, archive_project: str | None = None,
-    source_freshness: bool = False, transport_free: bool = False,
+    source_freshness: bool = False, transport_free: bool = False, turn_observations: bool = False,
+    activity_focus: str | None = None,
 ) -> dict[str, Any]:
     """Return addressable targets and honest, independent source observations."""
     from .bridge_observations import local_machine
@@ -572,6 +573,12 @@ async def inventory(
             local_host=local_machine(resolver),
             raw_registrations=raw_registrations,
             native_processes=observed_process_map,
+        )
+    if turn_observations:
+        from .bridge_runtime_activity import annotate_inventory_activity
+
+        await annotate_inventory_activity(
+            request.app.state, targets, raw_registrations, activity_focus=activity_focus,
         )
     if include_archived:
         history, sources["archived_history"] = await _archived_history_targets(

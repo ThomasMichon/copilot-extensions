@@ -7,7 +7,7 @@ import posixpath
 from typing import Any
 
 from .bridge_native_activity import (
-    native_activity, observed_native_sessions, recorded_native_sessions, registry_activity,
+    native_activity, observed_native_sessions, recorded_native_sessions, registry_activity, turn_activity,
     unlisted_live_candidate,
     workspace_native_identities,
 )
@@ -480,6 +480,16 @@ def _project(
     hosting, hosting_reason = _resolve_hosting(
         mode_session, host, metadata, registration, mux_obs, is_live=is_live,
     )
+    qualified = bool(is_live is True and not ambiguous and native and active is not False
+                     and activity_reason != "native_activity_conflict")
+    registered = registration if qualified else None
+    mux_turns = [
+        obs for item in group
+        if qualified and (
+            item.get("registration") is registration
+            or (item is workspace and owner_current and not registration)
+        ) and isinstance(obs := item.get("mux_activity"), dict) and obs.get("session_id") == native
+    ]
     return {
         "handle": handle,
         "session_id": None if ambiguous else native,
@@ -510,9 +520,9 @@ def _project(
         "live": is_live,
         "active": active,
         "activity_reason": activity_reason,
-        **registry_activity(
-            registration if is_live is True and not ambiguous and native else None,
-        ),
+        **registry_activity(registered),
+        **turn_activity(registered, current if qualified and current.get("acp_session_id") == native else None,
+                        *mux_turns),
         "hosting": hosting,
         "hosting_reason": hosting_reason,
         "transport": transport,
@@ -719,25 +729,29 @@ def project_bridges(
 
 
 async def inventory(
-    request: Any, *, local_only: bool = False, transport_free: bool = False, **scope: Any,
+    request: Any, *, local_only: bool = False, transport_free: bool = False,
+    activity_focus: str | None = None, **scope: Any,
 ) -> dict[str, Any]:
     """Project cached discovery and optional owner-backed native history."""
     from . import target_inventory
     from .bridge_observations import local_machine, normalize_targets
     from .routes.sessions import _session_info
 
+    turn_scope: dict[str, Any] = {"activity_focus": activity_focus} if activity_focus is not None else {}
     if scope.get("include_archived") is True:
         catalog = await target_inventory.inventory(
             request, refresh=False, local_only=local_only, include_archived=True,
-            archive_project=scope.get("project"),
+            archive_project=scope.get("project"), turn_observations=not transport_free, **turn_scope,
         )
     elif local_only:
         catalog = await target_inventory.inventory(
             request, refresh=False, local_only=True, source_freshness=True,
-            transport_free=transport_free,
+            transport_free=transport_free, turn_observations=not transport_free, **turn_scope,
         )
     else:
-        catalog = await target_inventory.inventory(request, refresh=False, source_freshness=True)
+        catalog = await target_inventory.inventory(
+            request, refresh=False, source_freshness=True, turn_observations=not transport_free, **turn_scope,
+        )
     targets = list(catalog["targets"])
     known = {item["handle"] for item in targets if item.get("kind") == "managed"}
     manager = request.app.state.session_manager
