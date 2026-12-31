@@ -2412,3 +2412,231 @@ def test_legacy_not_dehydrated_verifies_checkout_dir_and_partial_paired_cleanup_
     assert calls == [("cleanup-paired", "my-project", "wt-partial")]
 
 
+def test_worktrees_lifecycle_operations_use_release_timeout_and_respect_budget(
+    tmp_path: Path,
+) -> None:
+    """finalize, cleanup --paired, dehydrate, and rehydrate use _RELEASE_TIMEOUT_S (180s),
+    respect caller timeout_budget_s, and leave read-only record lookups on _DEFAULT_TIMEOUT_S."""
+    from agent_dispatch.core_v2.worktree_adapter import (
+        _DEFAULT_TIMEOUT_S,
+        _RELEASE_TIMEOUT_S,
+        WorktreesWorkspaceAuthority,
+    )
+
+    seen: list[tuple[str, float]] = []
+
+    def _runner(argv: Sequence[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+        if "record" in argv:
+            seen.append(("record", timeout_s))
+            wt_id = argv[argv.index("--worktree-id") + 1]
+            if wt_id == "wt-pair":
+                wt_obj = {
+                    "id": wt_id,
+                    "status": "active",
+                    "local_pair": {
+                        "verified": True,
+                        "project": "knowledge-repo",
+                        "worktree_id": "wt-pair-k",
+                    },
+                }
+            else:
+                wt_obj = {"id": wt_id, "status": "active"}
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"worktree": wt_obj}), "")
+        if "finalize" in argv:
+            seen.append(("finalize", timeout_s))
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"success": True, "status": "finalized"}), ""
+            )
+        if "cleanup" in argv:
+            seen.append(("cleanup-paired", timeout_s))
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"ok": True, "removed": True}), ""
+            )
+        if "dehydrate" in argv and "--capabilities" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({"automatic_paired_dehydrate": True, "paired_rehydrate": True}),
+                "",
+            )
+        if "dehydrate" in argv:
+            seen.append(("dehydrate", timeout_s))
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({"complete": True, "paired": {"complete": True}}),
+                "",
+            )
+        if "rehydrate" in argv:
+            seen.append(("rehydrate", timeout_s))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"already": False}), "")
+        return subprocess.CompletedProcess(argv, 1, "", "unexpected")
+
+    auth = WorktreesWorkspaceAuthority(launch_prefix=["agent-worktrees"], runner=_runner)
+    assert _RELEASE_TIMEOUT_S > _DEFAULT_TIMEOUT_S
+    assert auth.release_workspace("wt-pair", task_id="t1", repo="my-project") is True
+    assert auth.dehydrate_workspace("wt-pair", task_id="t1", repo="my-project") is True
+    assert auth.rehydrate_workspace("wt-pair", task_id="t1", repo="my-project") is True
+
+    by_op: dict[str, list[float]] = {}
+    for op, timeout_s in seen:
+        by_op.setdefault(op, []).append(timeout_s)
+    assert by_op["record"] and all(t == _DEFAULT_TIMEOUT_S for t in by_op["record"])
+    assert by_op["finalize"] == [_RELEASE_TIMEOUT_S, _RELEASE_TIMEOUT_S]
+    assert by_op["cleanup-paired"] == [_RELEASE_TIMEOUT_S]
+    assert by_op["dehydrate"] == [_RELEASE_TIMEOUT_S]
+    assert by_op["rehydrate"] == [_RELEASE_TIMEOUT_S]
+
+    # Caller timeout_budget_s still caps lifecycle subprocesses below _RELEASE_TIMEOUT_S.
+    seen.clear()
+    assert (
+        auth.dehydrate_workspace(
+            "wt-pair", task_id="t2", repo="my-project", timeout_budget_s=95.0,
+        )
+        is True
+    )
+    assert any(op == "dehydrate" and t <= 95.0 and t > _DEFAULT_TIMEOUT_S for op, t in seen)
+
+    # Explicit release_timeout_s overrides the default lifecycle timeout.
+    seen.clear()
+    custom = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"], runner=_runner, release_timeout_s=240.0,
+    )
+    assert custom.rehydrate_workspace("wt-pair", task_id="t3", repo="my-project") is True
+    assert any(op == "rehydrate" and t == 240.0 for op, t in seen)
+
+
+def test_supervisor_v2_omitted_budget_defaults_reach_workspace_authority_and_overrides_win(
+    tmp_path: Path,
+) -> None:
+    """Omitting cleanup/dehydration budgets on SupervisorV2 applies the platform defaults
+    and forwards them to the workspace authority, while explicit overrides still win."""
+    import sys
+
+    from agent_dispatch.core_v2.store import TaskStoreV2
+    from agent_dispatch.core_v2.supervisor import (
+        DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS,
+        BridgeSessionRef,
+        BridgeSessionStatus,
+        SupervisorV2,
+    )
+    from agent_dispatch.core_v2.supervisor_dehydration import (
+        DEFAULT_DEHYDRATION_CYCLE_BUDGET_SECONDS,
+    )
+
+    expected_cleanup = 180.0 if sys.platform == "win32" else 20.0
+    expected_dehydrate = 120.0 if sys.platform == "win32" else 15.0
+    assert DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS == expected_cleanup
+    assert DEFAULT_DEHYDRATION_CYCLE_BUDGET_SECONDS == expected_dehydrate
+
+    class _NoopBridge:
+        def ensure_session(self, **_kw: Any) -> BridgeSessionRef:
+            raise AssertionError("unused")
+
+        def get_session_status(self, _sid: str) -> BridgeSessionStatus | None:
+            return BridgeSessionStatus(session_id=_sid, state="stopped")
+
+        def stop_session(self, _sid: str, *, dedup_key: str) -> None:
+            return None
+
+        def stop_session_by_dedup_key(self, _dk: str, *, stop_dedup_key: str) -> bool:
+            return True
+
+    class _RecordingWorkspaces:
+        def __init__(self) -> None:
+            self.key_budgets: list[float | None] = []
+            self.dehyd_budgets: list[float | None] = []
+
+        def ensure_workspace(self, **_kw: Any) -> str:
+            raise AssertionError("unused")
+
+        def release_workspace(self, _wt: str, *, task_id: str, repo: str | None = None) -> bool:
+            return True
+
+        def release_workspace_by_dedup_key(
+            self,
+            _dk: str,
+            *,
+            task_id: str,
+            repo: str | None = None,
+            timeout_budget_s: float | None = None,
+        ) -> bool:
+            self.key_budgets.append(timeout_budget_s)
+            return True
+
+        def dehydrate_workspace(
+            self,
+            _wt: str,
+            *,
+            task_id: str,
+            repo: str | None = None,
+            timeout_budget_s: float | None = None,
+        ) -> bool:
+            self.dehyd_budgets.append(timeout_budget_s)
+            return True
+
+    def _run_once(
+        *,
+        db_name: str,
+        key_override: float | None,
+        dehyd_override: float | None,
+    ) -> _RecordingWorkspaces:
+        store = TaskStoreV2(tmp_path / db_name)
+        try:
+            task = store.create_task(repo="my-project", prompt="review", now=1000.0).task
+            claimed = store.claim_next("sup-1", lease_seconds=60.0, now=1001.0)
+            assert claimed is not None
+            store.attach_session(
+                task.id,
+                bridge_session_id="sid-1",
+                worktree_id="wt-1",
+                now=1002.0,
+            )
+            store.start_task(task.id, "sup-1", now=1003.0)
+            store.suspend_task(task.id, "sup-1", reason="wait", expected_attempt=1, now=1005.0)
+            store.mark_suspended_parked(task.id, expected_attempt=1, now=1006.0)
+
+            t_key = store.create_task(repo="my-project", prompt="key-cleanup", now=1007.0).task
+            claimed_key = store.claim_next("sup-1", lease_seconds=60.0, now=1008.0)
+            assert claimed_key is not None and claimed_key.id == t_key.id
+            store.yield_claimed_attempt(
+                t_key.id,
+                "sup-1",
+                expected_attempt=claimed_key.attempt,
+                retry_after=0.0,
+                preserve_pending=True,
+                launch_attempted=False,
+                note="ws_timeout",
+                now=1009.0,
+            )
+            store.abandon_task(t_key.id, now=1010.0)
+
+            ws = _RecordingWorkspaces()
+            sup_kwargs: dict[str, Any] = {
+                "store": store,
+                "bridge": _NoopBridge(),
+                "workspaces": ws,
+                "supervisor_id": "sup-1",
+                "monotonic_clock": lambda: 5000.0,
+            }
+            if key_override is not None:
+                sup_kwargs["workspace_key_cleanup_budget_seconds"] = key_override
+            if dehyd_override is not None:
+                sup_kwargs["dehydration_cycle_budget_seconds"] = dehyd_override
+            sup = SupervisorV2(**sup_kwargs)
+            sup.run_cycle(now=1006.0 + 3600.0)
+            return ws
+        finally:
+            store.close()
+
+    ws_default = _run_once(db_name="defaults.db", key_override=None, dehyd_override=None)
+    assert ws_default.key_budgets == [pytest.approx(expected_cleanup)]
+    assert ws_default.dehyd_budgets == [pytest.approx(expected_dehydrate)]
+
+    ws_override = _run_once(db_name="overrides.db", key_override=42.0, dehyd_override=33.0)
+    assert ws_override.key_budgets == [pytest.approx(42.0)]
+    assert ws_override.dehyd_budgets == [pytest.approx(33.0)]
+
+
+
+
