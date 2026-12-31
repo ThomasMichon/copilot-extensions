@@ -47,9 +47,9 @@ def is_local_route(resolver: Any, host: str) -> bool:
     )
 
 
-def declared_sources(
+def _declared_machine_routes(
     state: Any, excluded: list[str],
-) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, Any]]:
+) -> tuple[dict[str, str], dict[str, dict[str, Any]], set[str]]:
     resolver = state.resolver
     local = getattr(getattr(resolver, "_local_machine", None), "key", None)
     exclusions = {value.casefold() for value in excluded}
@@ -135,6 +135,29 @@ def declared_sources(
             "availability": "unavailable", "reason": "declared_topology_unavailable",
             "complete": False,
         }
+    return routes, observations, known_names
+
+
+def declared_bridge_routes(
+    state: Any, excluded: list[str],
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Return declared Bridge host routes without optional placement/namespace providers."""
+    exclusions = {value.casefold() for value in excluded}
+    routes, observations, known_names = _declared_machine_routes(state, excluded)
+    if any(value not in known_names for value in exclusions):
+        raise ValueError("fleet exclusion does not name a declared machine, route or venue")
+    return sorted(routes), observations
+
+
+def declared_sources(
+    state: Any, excluded: list[str],
+) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, Any]]:
+    resolver = state.resolver
+    exclusions = {value.casefold() for value in excluded}
+    routes, observations, known_names = _declared_machine_routes(state, excluded)
+    machines = getattr(resolver, "machines", {})
+    if not isinstance(machines, dict):
+        machines = {}
 
     if getattr(resolver, "namespace_resolvers", {}):
         from .potential_target_inventory import _namespaces

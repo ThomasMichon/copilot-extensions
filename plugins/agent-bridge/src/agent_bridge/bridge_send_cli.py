@@ -163,12 +163,17 @@ def resolve_send_target(
             effective_host = None
         return row, effective_host
 
-    location = {"hosts": [host]} if host else {"local_only": True}
+    from .bridge_cli_resolution import project_is_explicit, resolve_cli_bridge
+
+    scope = _scope(args)
     try:
-        row = client.resolve_bridge(
+        row = resolve_cli_bridge(
+            client,
             args.target,
-            **location,
-            **_scope(args),
+            scope=scope,
+            hosts=[host] if host else None,
+            local_only=not host,
+            project_inferred=not scope["all_projects"] and not project_is_explicit(args, core),
         )["bridge"]
     except (BridgeClientError, BridgeConnectionError) as exc:
         _refuse_selection_error(args, exc)

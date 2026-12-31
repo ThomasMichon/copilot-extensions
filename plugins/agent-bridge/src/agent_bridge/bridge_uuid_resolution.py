@@ -7,7 +7,7 @@ import time
 from typing import Any
 import uuid
 
-from .bridge_inventory import BridgeSelectionError, _scope_machine, _scope_path
+from .bridge_inventory import BridgeSelectionError, _scope_machine, _scope_path, _source_complete
 
 CAPABILITY = "bridge_uuid_resolution"
 _UUID_SCALAR_KEYS = (
@@ -92,6 +92,44 @@ def _same_passive_conversation(first: dict[str, Any], second: dict[str, Any]) ->
     return bool(first_wt or first_dir)
 
 
+def _active_local_owner_confirmed(
+    row: dict[str, Any],
+    target_uuid: str,
+    local_sources: dict[str, Any] | None,
+) -> bool:
+    """True only when target_uuid is bound to a fresh, current local owner on this daemon."""
+    if not isinstance(local_sources, dict):
+        return False
+    if row.get("control_reason") in ("identity_ambiguous", "retained_head_unknown"):
+        return False
+    needle = target_uuid.lower()
+    session_id = row.get("session_id")
+    session_matches = isinstance(session_id, str) and session_id.lower() == needle
+
+    managed_id = row.get("managed_session_id")
+    if isinstance(managed_id, str) and managed_id:
+        if (managed_id.lower() == needle or session_matches) and _source_complete(
+            local_sources.get("managed")
+        ):
+            return True
+
+    registered_id = row.get("registered_session_id")
+    if (
+        isinstance(registered_id, str)
+        and registered_id.lower() == needle
+        and row.get("live") is True
+        and _source_complete(local_sources.get("extension"))
+    ):
+        return True
+
+    row_sources = row.get("sources")
+    if isinstance(row_sources, list) and session_matches and row.get("live") is True:
+        for host_source in ("session_host", "standalone_session_host"):
+            if host_source in row_sources and _source_complete(local_sources.get(host_source)):
+                return True
+    return False
+
+
 def resolve_uuid_observations(
     target_uuid: str,
     observations: list[tuple[str | None, bool, dict[str, Any]]],
@@ -101,14 +139,16 @@ def resolve_uuid_observations(
     machine: str | None = None,
     namespace: str | None = None,
     sources: dict[str, Any] | None = None,
+    allow_local_active_fallback: bool = False,
 ) -> dict[str, Any]:
     """Resolve one bare UUID from pre-merge per-host observations.
 
     Fail-closed contract:
     - Two or more distinct matches (or an ambiguous row) -> 409 ambiguous_bridge_selector
       even if other sources were incomplete.
-    - Incomplete in-scope inventory -> 503 bridge_inventory_incomplete (even when one
-      reachable host matched, because an unobserved host could also hold the UUID).
+    - Incomplete in-scope inventory -> 503 bridge_inventory_incomplete, except when the
+      sole conflict-free match is bound to a fresh, current local owner on this daemon
+      (in which case complete/complete_strict remain False).
     - Zero matches with complete inventory -> 404 bridge_not_found.
     - Unique exact match with complete inventory -> resolved row plus exact route host.
     """
@@ -153,6 +193,25 @@ def resolve_uuid_observations(
     if len(candidates) > 1:
         raise BridgeSelectionError(409, "ambiguous_bridge_selector")
     if not complete_strict:
+        local_sources = (
+            sources.get("local")
+            if isinstance(sources, dict) and isinstance(sources.get("local"), dict)
+            else None
+        )
+        if allow_local_active_fallback and len(candidates) == 1:
+            _chosen_host, chosen_local, chosen_row = candidates[0]
+            if chosen_local and _active_local_owner_confirmed(
+                chosen_row, target_uuid, local_sources,
+            ):
+                return {
+                    "version": 1,
+                    "bridge": chosen_row,
+                    "resolved_host": None,
+                    "local": True,
+                    "complete": False,
+                    "complete_strict": False,
+                    "sources": sources if sources is not None else {},
+                }
         raise BridgeSelectionError(503, "bridge_inventory_incomplete")
     if not candidates:
         raise BridgeSelectionError(404, "bridge_not_found")
@@ -170,13 +229,12 @@ def resolve_uuid_observations(
 
 
 def _standalone_local_topology(resolver: Any) -> bool:
-    """True only when no federated machines, providers, or topology errors exist."""
+    """True only when no federated machines or topology errors exist."""
     if resolver is None:
         return True
     machines = getattr(resolver, "machines", None)
     topology_errors = getattr(resolver, "topology_errors", ())
-    namespace_resolvers = getattr(resolver, "namespace_resolvers", None)
-    return not machines and not topology_errors and not namespace_resolvers
+    return not machines and not topology_errors
 
 
 async def resolve_uuid_inventory(
@@ -189,7 +247,7 @@ async def resolve_uuid_inventory(
     host: str | None = None,
 ) -> dict[str, Any]:
     """Read configured local and federated inventory without launching or resuming."""
-    from .bridge_declared_fleet import declared_sources, is_local_route
+    from .bridge_declared_fleet import declared_bridge_routes, is_local_route
     from .bridge_fleet_coverage import CoverageRound
     from .bridge_fleet_inventory import FLEET_TIMEOUT, _observe_hosts
     from .bridge_inventory import inventory
@@ -203,10 +261,17 @@ async def resolve_uuid_inventory(
     if host is not None:
         local_route = is_local_route(resolver, host)
         if local_route:
+            local_started = time.monotonic()
             local_report = await inventory(
                 request, local_only=True, include_retained_managed=True,
             )
             strict = bool(local_report.get("complete_strict", local_report.get("complete")))
+            if local_report.get("source_freshness_version") == 1:
+                local_key = str(local_report.get("host") or host)
+                round_.started[local_key] = local_started
+                round_.observe_answer(local_key)
+                local_fresh, local_strict_fresh = round_.refresh_host(local_key, local_report)
+                strict = bool(strict and local_fresh and local_strict_fresh is not False)
             return resolve_uuid_observations(
                 session_uuid,
                 [(host, True, local_report)],
@@ -215,6 +280,7 @@ async def resolve_uuid_inventory(
                 machine=machine,
                 namespace=namespace,
                 sources={"local": local_report.get("sources", {})},
+                allow_local_active_fallback=True,
             )
         observed = await _observe_hosts(
             request, [host], coverage=round_, include_retained_managed=True,
@@ -251,10 +317,21 @@ async def resolve_uuid_inventory(
         )
 
     if _standalone_local_topology(resolver):
+        from .bridge_observations import local_machine
+
+        local_started = time.monotonic()
         local_report = await inventory(
-            request, local_only=False, include_retained_managed=True,
+            request,
+            local_only=local_machine(resolver) is not None,
+            include_retained_managed=True,
         )
         strict = bool(local_report.get("complete_strict", local_report.get("complete")))
+        if local_report.get("source_freshness_version") == 1:
+            local_key = str(local_report.get("host") or "__local__")
+            round_.started[local_key] = local_started
+            round_.observe_answer(local_key)
+            local_fresh, local_strict_fresh = round_.refresh_host(local_key, local_report)
+            strict = bool(strict and local_fresh and local_strict_fresh is not False)
         return resolve_uuid_observations(
             session_uuid,
             [(local_report.get("host"), True, local_report)],
@@ -263,9 +340,10 @@ async def resolve_uuid_inventory(
             machine=machine,
             namespace=namespace,
             sources={"local": local_report.get("sources", {})},
+            allow_local_active_fallback=True,
         )
 
-    routes, unavailable, providers = declared_sources(request.app.state, [])
+    routes, unavailable = declared_bridge_routes(request.app.state, [])
     remote_routes = [route for route in routes if not is_local_route(resolver, route)]
 
     local_started = time.monotonic()
@@ -289,20 +367,20 @@ async def resolve_uuid_inventory(
     remote_observed = await remote_task if remote_task is not None else {}
 
     local_strict = bool(local_report.get("complete_strict", local_report.get("complete")))
-    if local_strict and local_report.get("source_freshness_version") == 1:
+    if local_report.get("source_freshness_version") == 1:
         local_key = str(local_report.get("host") or "__local__")
         round_.started[local_key] = local_started
         round_.observe_answer(local_key)
         local_fresh, local_strict_fresh = round_.refresh_host(local_key, local_report)
-        local_strict = bool(local_fresh and local_strict_fresh is not False)
-    providers_complete = providers is None or providers.get("complete") is True
-    remote_strict = not unavailable and providers_complete
+        local_strict = bool(local_strict and local_fresh and local_strict_fresh is not False)
+    remote_strict = not unavailable
     observations: list[tuple[str | None, bool, dict[str, Any]]] = [
         (local_report.get("host"), True, local_report),
     ]
     sources_hosts: dict[str, Any] = {
         name: value for name, value in unavailable.items()
     }
+    remote_missing_retained = False
     for remote_host in remote_routes:
         evidence = remote_observed.get(remote_host, {})
         sources_hosts[remote_host] = {
@@ -319,6 +397,8 @@ async def resolve_uuid_inventory(
                 and evidence["identity_version"] >= 3
             )
         )
+        if not retained_ok:
+            remote_missing_retained = True
         host_ok = (
             evidence.get("complete") is True
             and evidence.get("identity_complete") is True
@@ -334,8 +414,6 @@ async def resolve_uuid_inventory(
         "local": local_report.get("sources", {}),
         "hosts": sources_hosts,
     }
-    if providers is not None:
-        sources["providers"] = providers
 
     return resolve_uuid_observations(
         session_uuid,
@@ -345,4 +423,5 @@ async def resolve_uuid_inventory(
         machine=machine,
         namespace=namespace,
         sources=sources,
+        allow_local_active_fallback=not remote_missing_retained,
     )

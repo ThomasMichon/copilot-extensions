@@ -84,6 +84,43 @@ class InventoryClientMixin:
             selected = result
         raise AssertionError("exact Bridge resolution has no remaining projection")
 
+    def resolve_projectless_managed_bridge(
+        self: InventoryClient,
+        handle: str,
+        *,
+        machine: str | None = None,
+        namespace: str | None = None,
+        observe_activity: bool = False,
+    ) -> dict[str, Any] | None:
+        """Resolve an exact, unique, projectless active local managed_session_id."""
+        from .bridge_inventory import BridgeSelectionError, match_bridges
+
+        if not isinstance(handle, str) or not handle.strip():
+            return None
+        report = InventoryClientMixin._list_bridges(
+            self, project=None, machine=machine, namespace=namespace,
+            all_projects=True, local_only=True,
+            identity_version=2, include_retained_managed=False,
+            activity_focus=handle if observe_activity else None,
+        )
+        matches = match_bridges(report, handle)
+        if len(matches) > 1 or any(
+            row.get("control_reason") in ("identity_ambiguous", "retained_head_unknown")
+            for row in matches
+        ):
+            raise BridgeSelectionError(409, "ambiguous_bridge_selector")
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        if row.get("project") is not None or row.get("managed_session_id") != handle:
+            return None
+        return {
+            "version": 1,
+            "bridge": row,
+            "sources": report["sources"],
+            "complete": report["complete"],
+        }
+
     def resolve_uuid_bridge(
         self: InventoryClient,
         session_uuid: str,

@@ -166,13 +166,19 @@ def command(args: argparse.Namespace) -> None:
 def show(args: argparse.Namespace) -> None:
     """Inspect one conversation through the same inventory and project scope as list."""
     from . import __main__ as core
+    from .bridge_cli_resolution import project_is_explicit, resolve_cli_bridge
     from .cli_ensure import resolve_ensure
 
     scope = _scope(args)
-    if getattr(args, "hosts", None):
-        scope["hosts"] = args.hosts
-    result = core._get_client(ensure=resolve_ensure(args, default=False)).resolve_bridge(
-        args.target, observe_activity=True, **scope,
+    hosts = getattr(args, "hosts", None) or None
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
+    result = resolve_cli_bridge(
+        client,
+        args.target,
+        scope=scope,
+        hosts=hosts,
+        observe_activity=True,
+        project_inferred=not scope["all_projects"] and not project_is_explicit(args, core),
     )
     if args.json:
         core._json_out(result)
