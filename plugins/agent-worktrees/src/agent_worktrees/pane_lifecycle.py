@@ -121,18 +121,36 @@ def pane_create(
     prompt_startup_grace: float = 3.5,
 ) -> dict[str, object]:
     """Create, confirm, and foreground a mux pane/session running ``cmd``."""
+    from agent_remote_driver.mux_observation_types import ObservationUnavailable
+
     from . import sessions
+    from .mux_list_result import MuxObservationUnavailable
 
     mux_bin = sessions._mux_bin(mux)
     resolved_session = (
         str(session_name).strip() if session_name else sessions.mux_session_name(worktree_id)
     )
-    if session_name:
-        has_target_session = sessions.has_mux_session_named(resolved_session, mux=mux)
-        create_kind = "new-window"
-    else:
-        has_target_session = sessions.has_mux_session(worktree_id)
-        create_kind = "new-window" if has_target_session else "new-session"
+    try:
+        if session_name:
+            has_target_session = sessions.has_mux_session_named(resolved_session, mux=mux)
+            create_kind = "new-window"
+        else:
+            has_target_session = sessions.has_mux_session(worktree_id)
+            create_kind = "new-window" if has_target_session else "new-session"
+    except (MuxObservationUnavailable, ObservationUnavailable) as exc:
+        return {
+            "ok": False,
+            "new_pane": None,
+            "pane_id": None,
+            "prompt_received": False,
+            "prompt_status": None,
+            "receipt_received": False,
+            "receipt_status": None,
+            "foregrounded": False,
+            "mux_session": resolved_session,
+            "error": str(exc),
+            "spawned_nothing": True,
+        }
     if session_name and not has_target_session:
         return {
             "ok": False,
