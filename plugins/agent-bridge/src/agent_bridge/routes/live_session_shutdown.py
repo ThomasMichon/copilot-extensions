@@ -39,6 +39,17 @@ def _require_finite(value: float | None, name: str = "process_started_at") -> No
         raise HTTPException(status_code=422, detail=f"{name} must be finite")
 
 
+def _live_sync_projection(row: dict[str, Any] | None) -> tuple[Any, ...]:
+    if row is None:
+        return ()
+    return (
+        row.get("turn_state"),
+        row.get("latest_progress"),
+        row.get("last_turn_completed_at"),
+        row.get("status"),
+    )
+
+
 def wake_federation(
     request: Request, *, sync: bool = False, events: bool = False
 ) -> None:

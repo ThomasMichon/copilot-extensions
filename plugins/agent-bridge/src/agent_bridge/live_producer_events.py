@@ -256,7 +256,9 @@ class ProducerTurnEvidence:
                 replace(selected, state=None) if withheld and selected is not None else selected
             )
             evidence.awaiting_drain = held_activity
-            if evidence.projection is None and (evidence.tools.incomplete or evidence.tools.open):
+            if evidence.projection is None and (
+                evidence.tools.incomplete or evidence.tools.open or evidence.tools.open_permissions
+            ):
                 self._clear_idle(db, pin, row)
             elif not held_activity:
                 self._reproject(db, pin, evidence)
@@ -280,7 +282,7 @@ class ProducerTurnEvidence:
         ).rowcount == 1
 
     def _invalidate_idle(self, db: Database, pin: ProducerPin, evidence: _TurnEvidence) -> None:
-        if not (evidence.tools.open or evidence.tools.incomplete):
+        if not (evidence.tools.open or evidence.tools.open_permissions or evidence.tools.incomplete):
             return
         row = db.get_live_session_exact(pin.session_id)
         anchor = evidence.projection
@@ -343,7 +345,13 @@ class ProducerTurnEvidence:
         with self._lock:
             previous = self._watermarks.get(pin.session_id)
             if alias_only and (previous is None or previous[0] != pin) and not any(
-                event["type"] in {"tool.execution_start", "tool.execution_complete"}
+                event["type"] in {
+                    "tool.execution_start",
+                    "tool.execution_complete",
+                    "permission.requested",
+                    "permission.completed",
+                    *_TURN_TERMINAL_SETTLE_TYPES,
+                }
                 and derive_turn_state([event])[0] is not None
                 for event in accepted_events
             ):

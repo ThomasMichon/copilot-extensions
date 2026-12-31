@@ -81,6 +81,7 @@ class EventLog:
         self._max_events = max_events
         self._events: list[SseEvent] = []
         self._open_tool_calls: dict[str, SseEvent] = {}
+        self._root_terminal_cutoff: float | None = None
         self._lock = Lock()
         self._next_id = 1
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
@@ -225,6 +226,9 @@ class EventLog:
             self._events, hydrated._events = hydrated._events, self._events
             self._next_id, hydrated._next_id = hydrated._next_id, self._next_id
             self._open_tool_calls, hydrated._open_tool_calls = hydrated._open_tool_calls, self._open_tool_calls
+            self._root_terminal_cutoff, hydrated._root_terminal_cutoff = (
+                hydrated._root_terminal_cutoff, self._root_terminal_cutoff
+            )
             self._tool_statistics, hydrated._tool_statistics = hydrated._tool_statistics, self._tool_statistics
             self._telemetry, hydrated._telemetry = hydrated._telemetry, self._telemetry
             self._observation_revision += 1
@@ -384,6 +388,7 @@ class EventLog:
             self._telemetry.begin_rebuild()
             self._events = []
             self._open_tool_calls = {}
+            self._root_terminal_cutoff = None
             self._next_id = 1
             self._reset_tool_statistics()
             for event_type, data in events:
@@ -672,6 +677,12 @@ class EventLog:
             return
         tool_call_id = event.data.get("tool_call_id") or ""
         if event.event == "tool_call_start":
+            if (
+                not is_nested_event_data(event.data)
+                and self._root_terminal_cutoff is not None
+                and event.timestamp <= self._root_terminal_cutoff
+            ):
+                return
             self._open_tool_calls.pop(tool_call_id, None)
             self._open_tool_calls[tool_call_id] = event
             while len(self._open_tool_calls) > _MAX_OPEN_TOOL_CALLS:
@@ -688,8 +699,11 @@ class EventLog:
                 in {"cancelled", "canceled", "interrupted", "autopilot_stopped"}
             )
         ):
+            cutoff = event.timestamp
+            if self._root_terminal_cutoff is None or cutoff > self._root_terminal_cutoff:
+                self._root_terminal_cutoff = cutoff
             for key, open_evt in list(self._open_tool_calls.items()):
-                if not is_nested_event_data(open_evt.data):
+                if not is_nested_event_data(open_evt.data) and open_evt.timestamp <= self._root_terminal_cutoff:
                     self._open_tool_calls.pop(key, None)
 
     async def wait_for_events(

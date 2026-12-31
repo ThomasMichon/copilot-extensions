@@ -61,7 +61,7 @@ def represented_pending_events(events: list[Any]) -> list[Any]:
         elif event.event == "permission_resolved":
             if obs_key:
                 pending_by_id.pop(obs_key, None)
-            if key:
+            elif key:
                 for pending_key, pending in list(pending_by_id.items()):
                     if pending.event == "permission_request" and key == str(
                         pending.data.get("tool_call_id") or pending.data.get("toolCallId") or ""

@@ -79,6 +79,7 @@ from ..result_snapshot import (
 from .sessions import _sse_event_stream
 from .live_message_receipts import router as receipt_router
 from .live_session_shutdown import (
+    _live_sync_projection,
     _require_finite as _require_finite_start,
     finish_live_session,
     router as shutdown_router,
@@ -515,6 +516,7 @@ async def ingest_live_events(
         raise HTTPException(status_code=404, detail="live session not found")
     ingress_session_id = session_id
     session_id = registration["session_id"]
+    prev_proj = _live_sync_projection(registration)
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
     from ..live_producer_events import ProducerPin
@@ -583,12 +585,14 @@ async def ingest_live_events(
     if replay:
         if pin is None:
             apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
-        wake_federation(request, sync=bool(accepted), events=ingested > 0)
+        cur_proj = _live_sync_projection(db.get_live_session(session_id))
+        wake_federation(request, sync=(bool(accepted) and cur_proj != prev_proj), events=ingested > 0)
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
     record_live_subagent_events(session_id, raw, already_seen=already_seen)
     if pin is not None and ingress_session_id != session_id:
-        wake_federation(request, sync=bool(raw), events=ingested > 0)
+        cur_proj = _live_sync_projection(db.get_live_session(session_id))
+        wake_federation(request, sync=(cur_proj != prev_proj), events=ingested > 0)
         return IngestLiveEventsResult(
             session_id=session_id, ingested=ingested, last_id=_backfill.latest_id(store, session_id),
         )
@@ -613,7 +617,8 @@ async def ingest_live_events(
             session_id, latest_progress=json.dumps(beat, separators=(",", ":")),
             now=time.time(),
         )
-    wake_federation(request, sync=bool(raw or beat is not None or admission.history_gap), events=ingested > 0)
+    cur_proj = _live_sync_projection(db.get_live_session(session_id))
+    wake_federation(request, sync=(cur_proj != prev_proj), events=ingested > 0)
     last_id = log.latest_id if log is not None else 0
     return IngestLiveEventsResult(
         session_id=session_id, ingested=ingested, last_id=last_id

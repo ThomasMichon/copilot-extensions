@@ -84,21 +84,49 @@ def settled_by_terminal_event(raw_events: list[dict[str, Any]]) -> bool:
 
 
 def _has_open_root_permission_before_turn_end(log: Any) -> bool:
-    """True when a root permission_request was open right before the trailing turn_complete."""
+    """True when a root permission_request remains unresolved across intermediate turn-ends."""
     from .events import is_nested_event_data
-    from .represented_pending import represented_pending_events
 
-    events = log.get_events(0)
-    last_tc = max(
-        (
-            idx
-            for idx, ev in enumerate(events)
-            if ev.event == "turn_complete" and not is_nested_event_data(ev.data)
-        ),
-        default=-1,
-    )
-    prefix = events[:last_tc] if last_tc >= 0 else events
-    return any(ev.event == "permission_request" for ev in represented_pending_events(prefix))
+    open_by_key: dict[str, Any] = {}
+    unkeyed = 0
+    for ev in log.get_events(0):
+        data = ev.data if isinstance(ev.data, dict) else {}
+        if is_nested_event_data(data):
+            continue
+        kind = ev.event
+        if kind in {"user_message", "error", "autopilot_stopped"} or (
+            kind == "turn_complete"
+            and str(data.get("stop_reason") or "").lower()
+            in {"cancelled", "canceled", "interrupted", "autopilot_stopped"}
+        ):
+            open_by_key.clear()
+            unkeyed = 0
+            continue
+        raw_obs = data.get("observation_key")
+        obs_key = f"perm:{raw_obs}" if isinstance(raw_obs, str) and raw_obs else ""
+        tool_id = data.get("tool_call_id") or data.get("toolCallId")
+        tkey = str(tool_id) if isinstance(tool_id, str) and tool_id else ""
+        if kind == "permission_request":
+            if obs_key:
+                open_by_key[obs_key] = tkey
+            elif tkey:
+                open_by_key[f"tool:{tkey}"] = tkey
+            else:
+                unkeyed += 1
+        elif kind == "permission_resolved":
+            if obs_key:
+                open_by_key.pop(obs_key, None)
+            elif tkey:
+                for k, v in list(open_by_key.items()):
+                    if v == tkey:
+                        open_by_key.pop(k, None)
+            elif unkeyed > 0:
+                unkeyed -= 1
+        elif kind in {"tool_call_start", "tool_call_update"} and tkey:
+            for k, v in list(open_by_key.items()):
+                if v == tkey:
+                    open_by_key.pop(k, None)
+    return bool(open_by_key) or unkeyed > 0
 
 
 def derive_turn_state(
@@ -163,12 +191,10 @@ def derive_turn_state(
                     open_unkeyed_permissions += 1
             elif etype == "permission.completed":
                 pkey = _permission_key(event)
-                if pkey is not None and pkey in open_permissions:
+                if pkey is not None:
                     open_permissions.discard(pkey)
                 elif open_unkeyed_permissions > 0:
                     open_unkeyed_permissions -= 1
-                elif open_permissions:
-                    open_permissions.pop()
             state = "running"
             saw_activity = True
     return state, saw_activity

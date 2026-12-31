@@ -551,7 +551,7 @@ export async function activateBridgeExtension({
       }
     } finally {
       state.flushing = false;
-      if (flushedOk && state.flushAgain && state.pendingEvents.length > 0 && !state.closing) {
+      if (flushedOk && state.pendingEvents.length > 0 && !state.closing) {
         state.flushAgain = false;
         scheduleFastFlush();
       }

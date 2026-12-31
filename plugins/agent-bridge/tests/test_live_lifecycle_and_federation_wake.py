@@ -123,6 +123,17 @@ def test_represented_pending_clears_exact_permission_and_preserves_others() -> N
     assert [e.event for e in remaining] == ["ask_user_request", "permission_request"]
     assert remaining[1].data.get("kind") == "write"
 
+    # Two requests sharing a toolCallId with distinct requestIds: completing one must NOT clear the other.
+    store.ingest("s2", [
+        {"type": "permission.requested", "id": "sh1", "data": {"requestId": "r-a", "permissionRequest": {"kind": "shell", "toolCallId": "tc-shared"}}},
+        {"type": "permission.requested", "id": "sh2", "data": {"requestId": "r-b", "permissionRequest": {"kind": "write", "toolCallId": "tc-shared"}}},
+        {"type": "permission.completed", "id": "sh3", "data": {"requestId": "r-a", "toolCallId": "tc-shared", "result": {"kind": "approved"}}},
+    ])
+    log2 = store.get("s2")
+    assert log2 is not None
+    rem2 = represented_pending_events(log2.get_events(0))
+    assert len(rem2) == 1 and rem2[0].data.get("kind") == "write"
+
     # Uncorrelated completion for an unseen request leaves req-2 intact.
     store.ingest("s1", [
         {"type": "permission.completed", "id": "c0", "data": {"requestId": "req-unseen", "result": {"kind": "approved"}}},
@@ -224,7 +235,7 @@ def test_cross_post_open_permission_prevents_false_idle_on_turn_end(
     client, _spoke = live_app_client
     now = time.time()
 
-    # Legacy cross-POST: permission.requested -> separate POST assistant.turn_end stays running.
+    # Legacy cross-POST: permission.requested -> TWO consecutive assistant.turn_end POSTs stay running.
     assert client.post("/api/v1/live-sessions", json={"session_id": "perm-leg"}).is_success
     assert client.post(
         "/api/v1/live-sessions/perm-leg/events",
@@ -233,6 +244,11 @@ def test_cross_post_open_permission_prevents_false_idle_on_turn_end(
     assert client.post(
         "/api/v1/live-sessions/perm-leg/events",
         json={"events": [{"type": "assistant.turn_end", "id": "pl2", "data": {}}]},
+    ).is_success
+    assert client.get("/api/v1/live-sessions/perm-leg").json()["turn_state"] == "running"
+    assert client.post(
+        "/api/v1/live-sessions/perm-leg/events",
+        json={"events": [{"type": "assistant.turn_end", "id": "pl3", "data": {}}]},
     ).is_success
     assert client.get("/api/v1/live-sessions/perm-leg").json()["turn_state"] == "running"
 
@@ -267,6 +283,13 @@ def test_derive_turn_state_prevents_false_idle_and_settles_on_terminal_controls(
     # Intermediate assistant.turn_end with an open root permission stays running.
     assert derive_turn_state([
         {"type": "permission.requested", "data": {"requestId": "p-1"}},
+        {"type": "assistant.turn_end", "data": {"turnId": "1"}},
+    ]) == ("running", True)
+
+    # Unmatched keyed permission.completed must NOT clear a different open permission.
+    assert derive_turn_state([
+        {"type": "permission.requested", "data": {"requestId": "p-1"}},
+        {"type": "permission.completed", "data": {"requestId": "p-unseen"}},
         {"type": "assistant.turn_end", "data": {"turnId": "1"}},
     ]) == ("running", True)
 
@@ -368,19 +391,34 @@ def test_live_session_routes_wake_federation_spoke_immediately(
     assert spoke.sync_wakes == 3
     assert spoke.event_wakes == 1
 
-    # Ingesting turn-only (untranslated) signal still wakes sync without unnecessary event pump wake
+    # Steady-state running events wake only event pump, NOT whole-roster sync.
+    wakes_before_burst = spoke.sync_wakes
+    ev_before_burst = spoke.event_wakes
+    for idx in range(5):
+        assert client.post(
+            "/api/v1/live-sessions/wake-1/events",
+            json={"events": [{"type": "assistant.message", "id": f"burst-{idx}", "data": {"content": "working"}}]},
+        ).is_success
+    assert spoke.sync_wakes == wakes_before_burst
+    assert spoke.event_wakes == ev_before_burst + 5
+
+    # Turn transition running -> idle wakes sync immediately.
     assert client.post(
         "/api/v1/live-sessions/wake-1/events",
         json={"events": [{"type": "session.idle", "id": "e3", "data": {}}]},
     ).is_success
-    assert spoke.sync_wakes == 4
-    assert spoke.event_wakes == 1
+    assert spoke.sync_wakes == wakes_before_burst + 1
+    assert spoke.event_wakes == ev_before_burst + 5
 
-    # Empty qualified history_gap invalidation also wakes sync.
+    # Empty qualified history_gap invalidation (idle -> None) also wakes sync.
     prod = {"pid": 7709, "process_started_at": time.time() - 5}
     assert client.post(
         "/api/v1/live-sessions",
         json={"session_id": "wake-gap", **prod, "qualified_events": True},
+    ).is_success
+    assert client.post(
+        "/api/v1/live-sessions/wake-gap/events",
+        json={"producer": prod, "events": [{"type": "session.idle", "id": "g0", "timestamp": 500, "data": {}}]},
     ).is_success
     wakes_before = spoke.sync_wakes
     assert client.post(
@@ -388,6 +426,140 @@ def test_live_session_routes_wake_federation_spoke_immediately(
         json={"producer": prod, "events": [], "history_gap": True},
     ).is_success
     assert spoke.sync_wakes == wakes_before + 1
+
+
+def test_event_log_terminal_cutoff_arrival_order_and_producer_permission_invariants(
+    live_app_client: tuple[TestClient, _StubFederationSpoke],
+    tmp_path: Path,
+) -> None:
+    from agent_bridge.events import EventLog
+    from agent_bridge.producer_tool_evidence import ProducerTools
+
+    # EventLog: start@110 then delayed abort@101 keeps newer tool active; abort@101 then delayed start@100 rejects old tool.
+    log = EventLog()
+    log.append("tool_call_start", {"tool_call_id": "tc-new", "title": "new"}, timestamp=110.0)
+    log.append("turn_complete", {"stop_reason": "cancelled"}, timestamp=101.0)
+    active = log.active_tool_call(include_nested=False)
+    assert active is not None and active["tool_call_id"] == "tc-new"
+    log.append("tool_call_start", {"tool_call_id": "tc-old", "title": "old"}, timestamp=100.0)
+    active2 = log.active_tool_call(include_nested=False)
+    assert active2 is not None and active2["tool_call_id"] == "tc-new"
+
+    # ProducerTools permission overflow marks census incomplete rather than manufacturing idle.
+    tools = ProducerTools()
+    for i in range(5):
+        tools.start_permission(f"p-{i}", 100.0 + i, cap=4)
+    assert tools.incomplete is True
+
+    # Qualified out-of-order cutoffs below watermark:
+    # 1) idle@200 -> abort@150 -> delayed tool start@100 stays idle.
+    client, _spoke = live_app_client
+    now = time.time()
+    prod = {"pid": 7711, "process_started_at": now - 10}
+    assert client.post("/api/v1/live-sessions", json={"session_id": "below-wm-1", **prod, "qualified_events": True}).is_success
+    assert client.post(
+        "/api/v1/live-sessions/below-wm-1/events",
+        json={"producer": prod, "events": [{"type": "assistant.idle", "id": "bw1", "timestamp": 200, "data": {}}]},
+    ).is_success
+    assert client.post(
+        "/api/v1/live-sessions/below-wm-1/events",
+        json={"producer": prod, "events": [{"type": "abort", "id": "bw2", "timestamp": 150, "data": {}}]},
+    ).is_success
+    assert client.post(
+        "/api/v1/live-sessions/below-wm-1/events",
+        json={"producer": prod, "events": [{"type": "tool.execution_start", "id": "bw3", "timestamp": 100, "data": {"toolCallId": "tc-late", "toolName": "run"}}]},
+    ).is_success
+    assert client.get("/api/v1/live-sessions/below-wm-1").json()["turn_state"] == "idle"
+
+    # 2) turn_end@200 -> permission.completed(p)@150 -> delayed permission.requested(p)@100 stays idle.
+    prod2 = {"pid": 7712, "process_started_at": now - 10}
+    assert client.post("/api/v1/live-sessions", json={"session_id": "below-wm-2", **prod2, "qualified_events": True}).is_success
+    assert client.post(
+        "/api/v1/live-sessions/below-wm-2/events",
+        json={"producer": prod2, "events": [{"type": "assistant.turn_end", "id": "bp1", "timestamp": 200, "data": {}}]},
+    ).is_success
+    assert client.post(
+        "/api/v1/live-sessions/below-wm-2/events",
+        json={"producer": prod2, "events": [{"type": "permission.completed", "id": "bp2", "timestamp": 150, "data": {"requestId": "p-early"}}]},
+    ).is_success
+    assert client.post(
+        "/api/v1/live-sessions/below-wm-2/events",
+        json={"producer": prod2, "events": [{"type": "permission.requested", "id": "bp3", "timestamp": 100, "data": {"requestId": "p-early"}}]},
+    ).is_success
+    assert client.get("/api/v1/live-sessions/below-wm-2").json()["turn_state"] == "idle"
+
+    # 3) Replay containing an unresolved root permission invalidates carried idle state.
+    from agent_bridge.live_backfill import HistoryBackfill
+
+    bf_db = Database(str(tmp_path / "replay_perm.db"))
+    try:
+        bf_app = FastAPI()
+        bf_app.state.db = bf_db
+        bf_app.state.live_event_store = LiveEventStore()
+        bf_app.state.history_backfill = HistoryBackfill(started_at=now + 10)
+        bf_app.include_router(live_sessions.router)
+        with TestClient(bf_app) as bf_client:
+            prod3 = {"pid": 7713, "process_started_at": now - 10}
+            assert bf_client.post(
+                "/api/v1/live-sessions",
+                json={"session_id": "replay-perm", **prod3, "qualified_events": True},
+            ).is_success
+            bf_db.update_live_turn_state("replay-perm", turn_state="idle", last_activity_at=300.0)
+            resp = bf_client.post(
+                "/api/v1/live-sessions/replay-perm/events?replay=true",
+                json={
+                    "producer": prod3,
+                    "replay_complete": True,
+                    "events": [{"type": "permission.requested", "id": "rp1", "timestamp": 310, "data": {"requestId": "p-open"}}],
+                },
+            )
+            assert resp.is_success and resp.json().get("replay_accepted") is True
+            assert bf_client.get("/api/v1/live-sessions/replay-perm").json()["turn_state"] is None
+    finally:
+        bf_db.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_inventory_loop_honors_retry_backoff_and_coalesces_wakes() -> None:
+    app = FastAPI()
+    runtime = FederationSpokeRuntime(
+        app,
+        FederationSpokeConfig(endpoint="http://127.0.0.1:19999", token="tok"),
+        sync_poll_interval_s=10.0,
+        publish_bridge_inventory=False,
+    )
+    runtime._bridge_inventory.enabled = True
+    runtime._bridge_inventory._prev_semantic = {"bridges": []}
+    runtime._bridge_inventory._last_push_mono = time.monotonic()
+    runtime._bridge_inventory._last_full_push_mono = time.monotonic()
+    runtime.client._connected_event.set()
+    sample_times: list[float] = []
+    done = asyncio.Event()
+
+    async def fake_sync_bi(*, force_full: bool = False) -> None:
+        _ = force_full
+        await asyncio.sleep(0)
+        sample_times.append(time.monotonic())
+        if len(sample_times) == 1:
+            # Simulate enqueue failure retry backoff (120ms) while wakes keep arriving.
+            runtime._bridge_inventory._retry_after_mono = time.monotonic() + 0.12
+            runtime._bi_wake.set()
+        else:
+            runtime._bridge_inventory._retry_after_mono = None
+            runtime._bridge_inventory._last_push_mono = time.monotonic()
+            done.set()
+
+    setattr(runtime, "_sync_bridge_inventory", fake_sync_bi)
+    task = asyncio.create_task(runtime._bridge_inventory_loop())
+    try:
+        runtime._bi_wake.set()
+        await asyncio.wait_for(done.wait(), timeout=1.5)
+        assert len(sample_times) >= 2
+        assert sample_times[1] - sample_times[0] >= 0.09
+    finally:
+        runtime._stop_event.set()
+        runtime._bi_wake.set()
+        await task
 
 
 @pytest.mark.asyncio
@@ -412,7 +584,7 @@ async def test_federation_sync_loop_retains_wakes_received_during_active_pass() 
         elif calls >= 2:
             second_done.set()
 
-    runtime._sync_once = fake_sync_once  # type: ignore[method-assign]
+    setattr(runtime, "_sync_once", fake_sync_once)
     task = asyncio.create_task(runtime._sync_loop())
     try:
         runtime.trigger_sync()
@@ -439,7 +611,7 @@ def test_federation_spoke_runtime_wakes_events_and_bridge_inventory_on_shutdown(
     runtime._sync_wake.clear()
     runtime._bi_wake.clear()
     runtime.client._connected_event.set()
-    runtime.client.enqueue_frame = lambda frame: True  # type: ignore[method-assign]
+    setattr(runtime.client, "enqueue_frame", lambda frame: True)
     runtime.notify_live_session_ended("ended-sid", worktree_id="wt-ended")
     assert runtime._sync_wake.is_set()
     assert runtime._bi_wake.is_set()
