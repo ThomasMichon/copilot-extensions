@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 from contextlib import ExitStack
+import math
 import os
 from pathlib import Path
 import select
@@ -146,9 +147,12 @@ class CommandPipe:
 
     def _frame(self, deadline: float) -> bytes:
         assert self._events is not None
+        poller = getattr(select, "poll")()
+        poller.register(self._events, getattr(select, "POLLIN"))
         while b"\n" not in self._frames:
-            if not select.select([self._events], [], [], self._remaining(deadline))[0]:
+            if not poller.poll(math.ceil(self._remaining(deadline) * 1000)):
                 raise TimeoutError("command guardian deadline")
+            self._remaining(deadline)
             chunk = os.read(self._events, 256)
             if not chunk or len(self._frames) + len(chunk) > 256:
                 raise RuntimeError("command guardian framing")
