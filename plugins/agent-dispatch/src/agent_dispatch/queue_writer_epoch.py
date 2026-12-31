@@ -34,11 +34,11 @@ def _namespace_lock(database: Path) -> Path:
     return database.with_name(f"{database.name}.writer-namespace.lock")
 
 
-def _cohort_seal(database: Path) -> Path:
-    return database.with_name(".dispatch-writer-cohort")
+def _cohort_seal(database: Path, attempt: str) -> Path:
+    return database.with_name(f".dispatch-writer-cohort-{attempt}")
 
 
-def _attempt_bytes(attempt: str) -> bytes:
+def enrollment_attempt_bytes(attempt: str) -> bytes:
     if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", attempt) is None:
         raise WriterEpochRefused("writer enrollment attempt is invalid")
     return attempt.encode("ascii") + b"\n"
@@ -116,16 +116,17 @@ def _read(path: Path) -> tuple[int, tuple[int, int]]:
 def _committed(fd: int, lock: Path, *, attempt: str | None = None) -> bool:
     if sys.platform != "linux":
         raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
-    marker = os.pread(fd, 2, 0)
-    if marker != b"C":
+    marker = os.pread(fd, 68, 0)
+    cohort = re.fullmatch(rb"C ([a-zA-Z0-9_-]{1,64})\n", marker)
+    if cohort is None:
         return marker == b"A" and attempt is None
-    seal = _cohort_seal(lock)
+    binding = cohort[1].decode("ascii")
+    if attempt is not None and binding != attempt:
+        return False
+    seal = _cohort_seal(lock, binding)
     seal_fd = _open_lock(seal, shared=True)
     try:
-        observed = os.pread(seal_fd, 66, 0)
-        if re.fullmatch(rb"[a-zA-Z0-9_-]{1,64}\n", observed) is None:
-            return False
-        if attempt is not None and observed != _attempt_bytes(attempt):
+        if os.pread(seal_fd, 68, 0) != marker:
             return False
         os.fsync(seal_fd)
         return True
@@ -238,12 +239,12 @@ def enroll_writer_epochs(
         or len({path.parent for path, _ in databases}) != 1
     ):
         raise WriterEpochRefused("writer enrollment requires a distinct canonical database set")
-    contents = _attempt_bytes(attempt)
-    seal = _cohort_seal(databases[0][0])
+    contents = b"C " + enrollment_attempt_bytes(attempt)
+    seal = _cohort_seal(databases[0][0], attempt)
     plans: list[tuple[Path, Path, tuple[int, int]]] = []
     try:
         if os.path.lexists(seal):
-            raise WriterEpochRefused("writer cohort is already sealed")
+            raise WriterEpochRefused("writer cohort attempt is already reserved")
         for database, identity in sorted(databases):
             lock = _lock_file(database)
             require_unenrolled_queue(database)
@@ -257,6 +258,11 @@ def enroll_writer_epochs(
         try:
             import fcntl
 
+            # Reserve the attempt before any member is bound to it; a different
+            # set cannot complete this seal even after interrupted publication.
+            seal_fd = os.open(seal, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            stack.callback(os.close, seal_fd)
+            fcntl.flock(seal_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             opened = []
             for database, lock, identity in plans:
                 fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -271,15 +277,13 @@ def enroll_writer_epochs(
                 opened.append((state, identity, fd))
             for state, identity, fd in opened:
                 _publish(state, generation, identity)
-                if os.pwrite(fd, b"C", 0) != 1:
+                if os.pwrite(fd, contents, 0) != len(contents):
                     raise WriterEpochRefused("writer enrollment marker is incomplete")
                 os.fsync(fd)
             # No individual marker admits checkout until every member is durable.
-            fd = os.open(seal, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            stack.callback(os.close, fd)
-            if os.write(fd, contents) != len(contents):
+            if os.write(seal_fd, contents) != len(contents):
                 raise WriterEpochRefused("writer cohort seal is incomplete")
-            os.fsync(fd)
+            os.fsync(seal_fd)
             _sync_parent(seal)
         except (OSError, WriterEpochRefused):
             raise WriterEpochTransferUnconfirmed("writer enrollment publication is unconfirmed") from None

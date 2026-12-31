@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-from .queue_writer_epoch import WriterEpochRefused
+from .queue_writer_epoch import WriterEpochRefused, enrollment_attempt_bytes
 
 if TYPE_CHECKING:
     from zdd.private_protocol import Deadline
@@ -45,7 +45,8 @@ class FirstEnrollmentAdmission:
     def close_admission(self, attempt: str, deadline: Deadline, close_owned_handles: Callable[[], None]) -> None:
         from zdd.private_protocol import deadline_lock
 
-        if not attempt or getattr(self._local, "admitted", False):
+        enrollment_attempt_bytes(attempt)
+        if getattr(self._local, "admitted", False):
             raise WriterEpochRefused("first enrollment requires a bound attempt outside a writer operation")
         with deadline_lock(self._changed, deadline):
             if self._attempt is None:

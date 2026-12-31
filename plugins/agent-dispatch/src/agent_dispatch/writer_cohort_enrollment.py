@@ -19,7 +19,7 @@ from zdd.private_unix import UnixChannel
 
 from .coordinator_writer_stores import CoordinatorWriterStores
 from .legacy_writer_admission import FirstEnrollmentAdmission
-from .queue_writer_epoch import WriterEpochRefused, enroll_writer_epochs
+from .queue_writer_epoch import WriterEpochRefused, enroll_writer_epochs, enrollment_attempt_bytes
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,7 @@ class CohortWriterFence:
 
 
 def _request(attempt: str, identities: tuple[tuple[int, int], ...]) -> dict[str, object]:
+    enrollment_attempt_bytes(attempt)
     return {
         "operation": "fence-first-writer-enrollment",
         "attempt": attempt,
@@ -95,11 +96,10 @@ def enroll_dispatch_cohort(
     guard: CutoverLock, observe: Callable[[float], ClosedWriterCohort], deadline: Deadline,
 ) -> None:
     """Enroll only after all known writers and their replacement admission are fenced."""
+    enrollment_attempt_bytes(attempt)
     route_pid, route_birth = route.pid, route.process_start_time
     if (
         sys.platform != "linux" or guard.path != lock_path(root)
-        or not attempt or len(attempt) > 64 or not attempt.isascii()
-        or not all(c.isalnum() or c in "-_" for c in attempt)
         or not expected or len(fences) != len(expected)
         or {fence.participant for fence in fences} != expected
         or route_pid is None or route_birth is None

@@ -127,6 +127,17 @@ def test_exact_cohort_reopens_same_store_without_replacing_work(tmp_path: Path, 
                 closing(UnixChannel(right, deadline, expected=owner)) as owner_server,
                 ThreadPoolExecutor(max_workers=1) as threads,
             ):
+                with pytest.raises(WriterEpochRefused, match="invalid"):
+                    request_cohort_fence(owner_client, owner, "fixture.invalid", identities, deadline)
+                with pytest.raises(WriterEpochRefused, match="invalid"):
+                    serve_cohort_fence(
+                        owner_server, owner=owner, root=tmp_path, attempt="fixture.invalid",
+                        identities=identities, admission=admission,
+                        close_owned_handles=store.close_for_first_enrollment, deadline=deadline,
+                    )
+                with pytest.raises(WriterEpochRefused, match="invalid"):
+                    admission.close_admission("fixture.invalid", deadline, store.close_for_first_enrollment)
+                assert store.get_task(task.id) == claimed
                 fence_reply = threads.submit(
                     serve_cohort_fence, owner_server, owner=owner, root=tmp_path, attempt=_ATTEMPT,
                     identities=identities, admission=admission, close_owned_handles=store.close_for_first_enrollment,
@@ -199,3 +210,17 @@ def test_partial_first_enrollment_never_admits_any_epoch(tmp_path: Path, monkeyp
             epoch.acquire()
     with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
         TaskStoreV2(writers.queue.database)
+
+    unrelated = tmp_path / "unrelated.db"
+    TaskQueue(unrelated).close()
+    members = ((unrelated, queue_writer_epoch._database_identity(unrelated)),)
+    with pytest.raises(WriterEpochRefused, match="already reserved"):
+        enroll_writer_epochs(members, generation=1, attempt=_ATTEMPT, authorize_enrollment=lambda: None)
+    assert not queue_writer_epoch._lock_file(unrelated).exists()
+    monkeypatch.setattr(queue_writer_epoch, "_publish", publish)
+    enroll_writer_epochs(members, generation=1, attempt="separate-cohort", authorize_enrollment=lambda: None)
+    with closing(QueueWriterEpoch(unrelated, 1).acquire()):
+        pass
+    for epoch in epochs:
+        with pytest.raises(WriterEpochRefused):
+            epoch.acquire()
