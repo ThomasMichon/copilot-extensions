@@ -34,6 +34,10 @@ def _namespace_lock(database: Path) -> Path:
     return database.with_name(f"{database.name}.writer-namespace.lock")
 
 
+def _legacy_writer_lock(database: Path) -> Path:
+    return database.with_name(f"{database.name}.legacy-writer.lock")
+
+
 def _cohort_seal(database: Path, attempt: str) -> Path:
     return database.with_name(f".dispatch-writer-cohort-{attempt}")
 
@@ -93,6 +97,19 @@ def _open_lock(path: Path, *, shared: bool, create: bool = False) -> int:
         if fd >= 0:
             os.close(fd)
         raise WriterEpochRefused("queue writer epoch custody is unavailable") from None
+
+
+def acquire_legacy_writer(database: Path) -> int:
+    """Keep cooperating first-enrollment owners out until SQLite closes."""
+    database = database.resolve()
+    require_unenrolled_queue(database)
+    fd = _open_lock(_legacy_writer_lock(database), shared=True, create=True)
+    try:
+        require_unenrolled_queue(database)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _read(path: Path) -> tuple[int, tuple[int, int]]:
@@ -191,25 +208,27 @@ def advance_writer_epoch(database: Path, *, previous: int | None, successor: int
         identity = _database_identity(database)
     except OSError:
         raise WriterEpochRefused("queue writer database is unavailable") from None
-    fd = _open_lock(lock, shared=False, create=previous is None)
-    try:
-        if _database_identity(database) != identity:
-            raise WriterEpochRefused("queue writer database changed")
-        committed = os.pread(fd, 2, 0)
+    with ExitStack() as stack:
         if previous is None:
-            if committed != b"" or (os.path.lexists(state) and _read(state) != (successor, identity)):
-                raise WriterEpochRefused("queue writer epoch initialization is unconfirmed or complete")
-        elif not _committed(fd, lock) or _read(state) != (previous, identity):
-            raise WriterEpochRefused("queue writer epoch changed")
-        _publish(state, successor, identity)
-        if previous is None:
-            if os.pwrite(fd, b"A", 0) != 1:
-                raise WriterEpochRefused("queue writer epoch initialization is unconfirmed")
-            os.fsync(fd)
-    except OSError:
-        raise WriterEpochRefused("queue writer epoch publication is unconfirmed") from None
-    finally:
-        os.close(fd)
+            stack.callback(os.close, _open_lock(_legacy_writer_lock(database), shared=False, create=True))
+        fd = _open_lock(lock, shared=False, create=previous is None)
+        stack.callback(os.close, fd)
+        try:
+            if _database_identity(database) != identity:
+                raise WriterEpochRefused("queue writer database changed")
+            committed = os.pread(fd, 2, 0)
+            if previous is None:
+                if committed != b"" or (os.path.lexists(state) and _read(state) != (successor, identity)):
+                    raise WriterEpochRefused("queue writer epoch initialization is unconfirmed or complete")
+            elif not _committed(fd, lock) or _read(state) != (previous, identity):
+                raise WriterEpochRefused("queue writer epoch changed")
+            _publish(state, successor, identity)
+            if previous is None:
+                if os.pwrite(fd, b"A", 0) != 1:
+                    raise WriterEpochRefused("queue writer epoch initialization is unconfirmed")
+                os.fsync(fd)
+        except OSError:
+            raise WriterEpochRefused("queue writer epoch publication is unconfirmed") from None
 
 
 def advance_enrolled_writer_epochs(
@@ -273,8 +292,14 @@ def enroll_writer_epochs(
             plans.append((database, lock, identity))
     except OSError:
         raise WriterEpochRefused("writer enrollment database set is unavailable") from None
-    authorize_enrollment()
     with ExitStack() as stack:
+        for database, _, identity in plans:
+            fd = _open_lock(_legacy_writer_lock(database), shared=False, create=True)
+            stack.callback(os.close, fd)
+            require_unenrolled_queue(database)
+            if _database_identity(database) != identity:
+                raise WriterEpochRefused("writer enrollment database identity changed")
+        authorize_enrollment()
         try:
             import fcntl
 

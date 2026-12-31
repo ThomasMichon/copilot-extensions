@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from .legacy_sqlite_connection import open_legacy_connection
 from .queue_writer_epoch import QueueWriterAccess, WriterEpochRefused, require_unenrolled_queue
 
 
@@ -18,7 +19,7 @@ def open_side_store(
     if epoch is None:
         require_unenrolled_queue(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(str(path), timeout=timeout, isolation_level=None)
+        connection = open_legacy_connection(path, timeout=timeout, isolation_level=None)
         with closing(connection), connection:
             yield connection
     else:

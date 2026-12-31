@@ -32,12 +32,11 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from .queue import TaskQueue
-    from .queue_common import WakeOperation
+    from .queue_common import RunWaiterWakeOperation
 
 from .monitors import DEFAULT_SUSPEND_COOLDOWN_SECONDS, MonitorKind, suspend_monitor_columns
 from .queue_common import (
@@ -49,6 +48,7 @@ from .queue_common import (
     _task_transition_spec,
 )
 from .queue_records import Status, TaskError
+from .queue_lifecycle_host import single_task
 from .pr_observation_store import observation_store_path
 from .reviewer_loops import (
     active_reviewer_loop_lifecycle_configs,
@@ -64,18 +64,19 @@ class QueueSuspendMixin:
     """Suspend, resume, and cooldown-monitor reconciliation for :class:`TaskQueue`."""
 
     if TYPE_CHECKING:
-        db_path: Path
+        db_path: str
         lease_seconds: int
         _now: Callable[[float | None], float]
         _connect: Callable[[], AbstractContextManager[sqlite3.Connection]]
         _fetch: Callable[[sqlite3.Connection, str], Task | None]
         _audit: Callable[..., None]
-        _transition: Callable[..., Task]
+        _transition: Callable[..., Task | tuple[Task, bool]]
         _notify_wake: Callable[[], None]
         _notify_owned_transition: Callable[[], None]
-        read_payload: Callable[[Task], str]
-        list_run_waiter_wakes: Callable[[str], list[WakeOperation]]
         supersede_run_waiter_with_wake: Callable[..., Any]
+
+        def read_payload(self, task_or_id: Task | str) -> str | None: ...
+        def list_run_waiter_wakes(self, task_id: str) -> list[RunWaiterWakeOperation]: ...
 
     def suspend(
         self,
@@ -153,7 +154,7 @@ class QueueSuspendMixin:
                 return result
             conn.execute("COMMIT")
         allowed, to = _task_transition_spec("suspend")
-        return self._transition(
+        return single_task(self._transition(
             task_id,
             allowed=allowed,
             to=to,
@@ -164,7 +165,7 @@ class QueueSuspendMixin:
             expected_generation=expected_generation,
             expected_owner_session_id=expected_owner_session_id,
             reject_pending_steer=reject_pending_steer,
-        )
+        ))
 
     def resume(
         self,
@@ -275,7 +276,7 @@ class QueueSuspendMixin:
             else None
         )
         allowed, to = _task_transition_spec("resume")
-        result = self._transition(
+        resumed = single_task(self._transition(
             task_id,
             allowed=allowed,
             to=to,
@@ -292,9 +293,9 @@ class QueueSuspendMixin:
             reject_if_held=True,
             idempotent_replay=adopt_owner_session_id is None,
             start_acquisition_authority=authority,
-        )
+        ))
         self._notify_owned_transition()
-        return result
+        return resumed
 
     def reconcile_cooldowns(self, *, now: float | None = None) -> int:
         """Auto-resume every ``suspended`` task whose cooldown has elapsed.

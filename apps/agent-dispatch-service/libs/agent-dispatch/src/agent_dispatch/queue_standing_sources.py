@@ -84,7 +84,8 @@ class QueueStandingSourcesMixin:
             self, conn: sqlite3.Connection, title: str, document: dict[str, Any], repo: str, ts: float,
         ) -> Task: ...
         def _change_standing(
-            self, conn: sqlite3.Connection, task: Task, updates: dict[str, Any], *, action: str, ts: float,
+            self, conn: sqlite3.Connection, task: Task, changes: dict[str, Any], *, action: str, ts: float,
+            unassigned_worker: str | None = None,
         ) -> Task: ...
 
     def standing_source_repositories(self, namespace: str) -> list[str]:

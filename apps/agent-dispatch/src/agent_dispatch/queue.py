@@ -40,6 +40,7 @@ from typing import Literal
 from .action_controls import InstallationWorkerAdmission
 
 from .identity import canonical_reviewer_target, canonicalize_remote  # noqa: F401 -- compatibility re-export
+from .legacy_sqlite_connection import LegacyConnection, open_legacy_connection
 from .payload import PayloadStore, is_blob_ref  # noqa: F401 -- compatibility re-export
 from .queue_claim_queries import QueueClaimQueriesMixin
 from .task_categories import CategoryQueueMixin
@@ -148,7 +149,7 @@ from .registrations import (  # noqa: F401 -- re-exported for existing call site
 )
 
 
-class _ClosingConnection(sqlite3.Connection):
+class _ClosingConnection(LegacyConnection):
     """Retain SQLite transaction handling, then release the operation's handle."""
 
     def __exit__(
@@ -163,7 +164,7 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
-class _PooledConnection(sqlite3.Connection):
+class _PooledConnection(LegacyConnection):
     """Thread-local reusable SQLite connection that commits/rolls back on exit."""
 
     _owner: TaskQueue | None = None
@@ -353,14 +354,19 @@ class TaskQueue(
 
     # -- connection / schema -------------------------------------------------
 
+    def _sqlite_connect(
+        self, *, factory: type[sqlite3.Connection], check_same_thread: bool,
+    ) -> sqlite3.Connection:
+        return open_legacy_connection(
+            self.db_path, timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None,
+            factory=factory, check_same_thread=check_same_thread,
+        )
+
     def _open_connection(
         self, *, factory: type[sqlite3.Connection], check_same_thread: bool = True,
         configure_wal: bool = True,
     ) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            self.db_path, timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None,
-            factory=factory, check_same_thread=check_same_thread,
-        )
+        conn = self._sqlite_connect(factory=factory, check_same_thread=check_same_thread)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")

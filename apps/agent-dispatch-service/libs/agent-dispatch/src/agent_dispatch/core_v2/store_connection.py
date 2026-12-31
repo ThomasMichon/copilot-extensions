@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..legacy_sqlite_connection import open_legacy_connection
 from ..queue_writer_epoch import require_unenrolled_queue
 from .schema import migrate_core_v2_schema
 
@@ -23,6 +24,12 @@ def _tighten_files(database: Path, suffixes: tuple[str, ...]) -> None:
 def open_ordinary_store(database: Path) -> sqlite3.Connection:
     require_unenrolled_queue(database)
     database.parent.mkdir(parents=True, exist_ok=True)
+    return open_legacy_connection(
+        database, isolation_level=None, check_same_thread=False, prepare=_prepare_ordinary_files,
+    )
+
+
+def _prepare_ordinary_files(database: Path) -> None:
     if sys.platform != "win32":
         if not database.exists():
             fd = os.open(database, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -30,7 +37,6 @@ def open_ordinary_store(database: Path) -> sqlite3.Connection:
         else:
             os.chmod(database, 0o600)
         _tighten_files(database, ("-wal", "-shm"))
-    return sqlite3.connect(str(database), isolation_level=None, check_same_thread=False)
 
 
 def tighten_ordinary_store(database: Path) -> None:
