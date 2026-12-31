@@ -1202,6 +1202,41 @@ async def test_local_teardown_crash_retains_custody_and_retries_without_a_stop(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dormant", [False, True])
+async def test_startup_reconciles_pending_receipts_without_attaching_or_waking_a_host(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dormant: bool,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "uncommitted-receipt-without-host"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        if dormant:
+            await before.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        else:
+            transport.registrations.pop(sid)
+        before._registry.allocate_turn_index(sid, prompt="lost", dedup_key="lost", initial_status="pending_receipt")
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        scheduled = Mock()
+        monkeypatch.setattr(after, "_schedule_pending_drain", scheduled)
+        monkeypatch.setattr(after, "_schedule_managed_message_drain", scheduled)
+        assert after._registry.list_pending_receipt_turns(sid)
+        assert await after.reattach_session_hosts() == 0
+        assert after._registry.list_pending_receipt_turns(sid) == []
+        assert after._registry.peek_next_admitted_turn(sid) is None
+        assert transport.launch_calls == 1
+        scheduled.assert_not_called()
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("local_turn_busy", [False, True])
 async def test_startup_reconciles_pending_receipts_only_before_retirement_can_take_admission(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

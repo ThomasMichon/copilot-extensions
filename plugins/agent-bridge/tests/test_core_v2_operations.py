@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,33 @@ from agent_bridge.core_v2 import (
     OperationStore,
     payload_hash,
 )
+from agent_bridge.core_v2.transports import TransportUnavailableError
+
+
+def test_demotion_closes_exact_preparation_for_the_old_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zdd import diagnostics, routing
+
+    who = os.getpid()
+    successor = who + 1
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    routing.publish_active(tmp_path, bind="127.0.0.1", port=41001, pid=who, process_start_time=str(who))
+    scope, alternate = "session:fixture", "unkeyed-end:fixture"
+    with OperationStore(tmp_path / "core_v2.db") as store:
+        store.end_writer_route = tmp_path
+        store.acquire(scope=scope, dedup_key="old", kind="end-stop")
+        assert store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="old", owner="original")
+        assert store.clear_end_preparation(scope=scope, dedup_key="old", owner="original")
+        routing.publish_active_with_previous(
+            tmp_path, bind="127.0.0.1", port=41002, pid=successor,
+            process_start_time=str(successor), demote_existing=True,
+        )
+        store.acquire(scope=scope, dedup_key="late", kind="end-stop")
+        with pytest.raises(TransportUnavailableError, match="session-end-writer-demoted"):
+            store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="late", owner="original")
+        late = store.get(scope=scope, dedup_key="late")
+        assert late is not None and late.result is None
 
 
 def test_acquire_complete_and_idempotent_replay(tmp_path: Path) -> None:

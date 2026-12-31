@@ -555,24 +555,20 @@ class _FacadeOpsMixin:
         deadline = _monotonic() + budget
         records = facade._registry.list_all()
         from .end_startup import (
-            reattach_admission, reconcile_reattached_receipts, startup_end_candidates, wait_startup_end_record,
+            reattach_admission, reconcile_startup_receipts, startup_end_candidates, startup_receipt_sessions,
+            wait_startup_end_record,
         )
-        preparations = await startup_end_candidates(facade, records, timeout=deadline - _monotonic())
+        preparations, receipt_sessions = await asyncio.gather(
+            startup_end_candidates(facade, records, timeout=deadline - _monotonic()),
+            startup_receipt_sessions(facade, records, timeout=deadline - _monotonic()),
+        )
         eligible_states: dict[str, SessionState] = {}
 
         async def _reattach_admitted(record: CoreV2SessionRecord) -> bool:
             from agent_bridge.placement_resume import v2_resume_placement_guard
 
             sid = record.session_id
-            facade._restore_progress_from_events(sid)
-            for turn in facade._registry.list_turns_by_status(sid, "dispatched"):
-                facade._registry.update_turn_status(sid, int(turn["turn_index"]), "unknown_interrupted")
-                facade._event_log_for(sid).append("turn_recovery_unknown", {
-                    "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
-                })
-            actor = await asyncio.wait_for(
-                facade._ensure_actor_for_record(record), max(0.0, deadline - _monotonic()),
-            )
+            actor = await asyncio.wait_for(facade._ensure_actor_for_record(record), max(0.0, deadline - _monotonic()))
             stop_seq = facade._stop_seqs().get(sid, 0)
             guard = v2_resume_placement_guard(facade, record, actor=actor) if claim_hosts else contextlib.nullcontext()
             with guard:
@@ -621,14 +617,20 @@ class _FacadeOpsMixin:
                     if recovered is None:
                         return False
                     record = recovered
-                if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
+                dormant = record.state is SessionState.STOPPED and not record.background_recovery_enabled
+                if dormant and sid not in receipt_sessions:
                     return False
-                eligible_states[sid] = record.state
-                facade._reattach_pending.add(sid)
+                if not dormant:
+                    eligible_states[sid] = record.state
+                    facade._reattach_pending.add(sid)
                 async with reattach_admission(facade, record, timeout=deadline - _monotonic()) as allowed:
-                    if not allowed or not await _reattach_admitted(record):
+                    if not allowed:
                         return False
-                    await reconcile_reattached_receipts(facade, sid, timeout=deadline - _monotonic())
+                    await reconcile_startup_receipts(
+                        facade, sid, restore_progress=not dormant, timeout=deadline - _monotonic(),
+                    )
+                    if dormant or not await _reattach_admitted(record):
+                        return False
                 facade._schedule_pending_drain(sid)
                 facade._schedule_managed_message_drain(sid)
                 return True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import contextlib
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -115,6 +116,45 @@ def read_fence(store: SessionRegistryStore, session_id: str) -> EndFence | None:
             "SELECT metadata_json FROM v2_sessions WHERE session_id=?", (session_id,),
         ).fetchone()
         return _decode(row[0])[1] if row is not None else None
+
+
+def retain_end_worktree(
+    facade: CoreV2SessionFacade, session_id: str, *, receipt: tuple[str, str] | None,
+) -> int:
+    from agent_bridge.db_end_retirement import exact_end_writer_admission
+    from .driver_transport import DriverRemoteVenueTransport
+
+    db = facade._legacy_db()
+    registry = facade._registry
+    record = registry.get(session_id)
+    if db is None or record is None or not callable(getattr(db, "retain_worktree_for_exact_end", None)):
+        return 0
+    if record.exact_end_phase == "deleting" and db.get_session(session_id) is None:
+        return 0
+    facade._ensure_db_session_row(db, record, session_id)
+    route = facade._engine._store.end_writer_route
+    transport = facade._transports.get(session_id)
+    observer = transport.end_observer if isinstance(transport, DriverRemoteVenueTransport) else None
+    newly_fenced = False
+    revision: int | None = None
+
+    def prepare() -> int:
+        nonlocal newly_fenced, revision
+        with exact_end_writer_admission(route):
+            newly_fenced = read_fence(registry, session_id) is None
+            revision = persist_fence(registry, session_id, "stopping", receipt=receipt, observer=observer)
+        return revision
+
+    try:
+        if route is None:
+            return int(db.retain_worktree_for_exact_end(session_id, revision=prepare()))
+        return int(db.retain_worktree_for_exact_end(session_id, prepare=prepare))
+    except Exception:
+        if newly_fenced and revision is not None:
+            with contextlib.suppress(Exception):
+                if not db.exact_end_worktree_held(session_id):
+                    persist_fence(registry, session_id, None, expected_revision=revision)
+        raise
 
 
 def persist_fence(

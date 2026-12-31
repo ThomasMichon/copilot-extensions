@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from agent_bridge.committed_cleanup import run_held
 
+from .actor_types import SessionState
 from .end_retirement import end_stop_scope, persist_fence, read_fence
 from .operations import OperationRecord, OperationStatus, OperationStore
 
@@ -40,6 +42,32 @@ async def startup_end_candidates(
         log.warning("Exact end preparation census deferred at startup", exc_info=True)
         return None
     return {scopes[scope] for scope in preparing}
+
+
+async def startup_receipt_sessions(
+    facade: CoreV2SessionFacade, records: list[CoreV2SessionRecord], *, timeout: float,
+) -> set[str]:
+    dormant = [
+        rec.session_id for rec in records if rec.state is SessionState.STOPPED and not rec.background_recovery_enabled
+    ]
+    if not dormant or timeout <= 0.0:
+        return set()
+
+    def pending() -> set[str]:
+        registry = facade._registry
+        with registry._lock:
+            rows = registry._conn.execute(
+                "SELECT DISTINCT t.session_id FROM json_each(?) wanted JOIN v2_turns t "
+                "ON t.session_id = wanted.value AND t.status = 'pending_receipt'", (json.dumps(dormant),),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    coordinator = facade._engine._coordinator
+    try:
+        return await asyncio.wait_for(coordinator._run_store(pending), timeout)
+    except Exception:
+        log.warning("Dormant receipt census deferred at startup", exc_info=True)
+        return set()
 
 
 @contextlib.asynccontextmanager
@@ -127,7 +155,9 @@ async def reattach_admission(
             await asyncio.wait({worker}, timeout=max(0.0, deadline - loop.time()))
 
 
-async def reconcile_reattached_receipts(facade: CoreV2SessionFacade, sid: str, *, timeout: float) -> None:
+async def reconcile_startup_receipts(
+    facade: CoreV2SessionFacade, sid: str, *, restore_progress: bool, timeout: float,
+) -> None:
     """Reconcile startup receipts under both the caller's lease and the local turn lock."""
     lock = facade._turn_lock_for(sid)
     if timeout <= 0 or lock.locked():
@@ -135,8 +165,16 @@ async def reconcile_reattached_receipts(facade: CoreV2SessionFacade, sid: str, *
 
     async def reconcile() -> None:
         async with lock:
-            if not facade._closed:
-                facade._reconcile_pending_receipt_turns(sid)
+            if facade._closed or facade._end_assignment_held(sid):
+                return
+            if restore_progress:
+                facade._restore_progress_from_events(sid)
+                for turn in facade._registry.list_turns_by_status(sid, "dispatched"):
+                    facade._registry.update_turn_status(sid, int(turn["turn_index"]), "unknown_interrupted")
+                    facade._event_log_for(sid).append("turn_recovery_unknown", {
+                        "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
+                    })
+            facade._reconcile_pending_receipt_turns(sid, schedule_drain=False)
 
     try:
         await asyncio.wait_for(reconcile(), timeout)

@@ -936,7 +936,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_oldest_legacy_managed_created_at", lambda _: None, raising=False)
             monkeypatch.setattr(facade, "_has_active_turn_task", lambda _: False, raising=False)
             monkeypatch.setattr(facade, "_active_async_busy_items", lambda *_args, **_kwargs: [], raising=False)
-            monkeypatch.setattr(facade, "_reconcile_pending_receipt_turns", lambda _: None, raising=False)
+            monkeypatch.setattr(facade, "_reconcile_pending_receipt_turns", lambda _, **_kw: None, raising=False)
             reconciler = RegistrationReconciler()
             monkeypatch.setattr(facade, "_engine", SimpleNamespace(
                 get_actor=lambda _: actor, _coordinator=coordinator, _reconciler=reconciler,

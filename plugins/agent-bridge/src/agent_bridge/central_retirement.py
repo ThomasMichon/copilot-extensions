@@ -46,7 +46,6 @@ def retire_predecessor(
     source_retirement_db: Path | None = None,
 ) -> dict[str, Any]:
     """Keep cleanup failure separate from the incoming generation's readiness."""
-    from contextlib import nullcontext
     from .db_end_retirement import source_retirement_admission
     from .service_process_cli import _pid_is_agent_bridge
 
@@ -105,17 +104,23 @@ def retire_predecessor(
             # native handle/pidfd prevents PID reuse; no group or tree is signaled.
             # The command line was checked after pinning (verify_previous above);
             # under the lock, re-check start time only so no slow query holds it.
-            custody = (
-                source_retirement_admission(source_retirement_db)
-                if source_retirement_db is not None else nullcontext(False)
-            )
-            with custody as held, routing.routing_lock(root, deadline=time.monotonic() + 2.0):
-                if held:
-                    raise RuntimeError(_EXACT_RETIREMENT_HELD)
-                verify_route()
-                verify_previous(command=False)
+            if source_retirement_db is not None:
                 verify_successor_health()
-                pinned.terminate(timeout=5.0)
+                with source_retirement_admission(source_retirement_db) as held:
+                    with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
+                        if held():
+                            raise RuntimeError(_EXACT_RETIREMENT_HELD)
+                        verify_route()
+                        verify_previous(command=False)
+                        pinned.request_termination()
+                if not pinned.exited(5.0):
+                    raise process_retirement.RetirementRefused("Central predecessor exit was not confirmed")
+            else:
+                with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
+                    verify_route()
+                    verify_previous(command=False)
+                    verify_successor_health()
+                    pinned.terminate(timeout=5.0)
             return {"exit_confirmed": True, "forced": True}
     except Exception as exc:
         return _failure(exc)

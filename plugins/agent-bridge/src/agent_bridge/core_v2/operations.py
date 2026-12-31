@@ -145,6 +145,7 @@ class OperationStore:
     """
 
     def __init__(self, db_path: Path | str, *, busy_timeout_ms: int = 5000) -> None:
+        self.end_writer_route: Path | None = None
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -348,6 +349,16 @@ class OperationStore:
         birth: dict[str, object] | None = None,
     ) -> bool:
         """One process and key own exact-stop preparation for a session."""
+        from agent_bridge.db_end_retirement import exact_end_writer_admission
+
+        with exact_end_writer_admission(self.end_writer_route):
+            return self._reserve_end_preparation(
+                scope=scope, alternate=alternate, dedup_key=dedup_key, owner=owner, birth=birth,
+            )
+
+    def _reserve_end_preparation(
+        self, *, scope: str, alternate: str, dedup_key: str, owner: str, birth: dict[str, object] | None,
+    ) -> bool:
         for candidate in (scope, alternate):
             if not self._settle_old_reattach(candidate):
                 return False

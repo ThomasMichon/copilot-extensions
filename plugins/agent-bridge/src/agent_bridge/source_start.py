@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import importlib.util
 import logging
 import os
@@ -290,8 +290,8 @@ def _publish_selected_route(
     port: int,
     pid: int,
     version: str,
+    source_retirement_db: Path,
     require_selector: bool = True,
-    source_retirement_db: Path | None = None,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Verify selection and publish ``active.json`` under the root publication lease."""
     from .db_end_retirement import source_retirement_admission
@@ -302,11 +302,7 @@ def _publish_selected_route(
             _check_selection(root, version)
         else:
             _check_ordinary_selection(root, version)
-        custody = (
-            source_retirement_admission(source_retirement_db)
-            if source_retirement_db is not None else nullcontext(False)
-        )
-        with custody as held:
+        with source_retirement_admission(source_retirement_db) as held:
             return publish_daemon_route_unless_forwarded(
                 cfg_dir, bind=bind, port=port, pid=pid, version=version, source_retirement_held=held,
             )

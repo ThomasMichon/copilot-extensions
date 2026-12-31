@@ -121,31 +121,9 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             return False
 
     def _retain_end_worktree(self, session_id: str, *, receipt: tuple[str, str] | None = None) -> int:
-        from .driver_transport import DriverRemoteVenueTransport
-        from .end_retirement import persist_fence, read_fence
+        from .end_retirement import retain_end_worktree
 
-        facade = cast("CoreV2SessionFacade", self)
-        db = facade._legacy_db()
-        record = facade._registry.get(session_id)
-        if db is not None and record is not None and callable(getattr(db, "retain_worktree_for_exact_end", None)):
-            if record.exact_end_phase == "deleting" and db.get_session(session_id) is None:
-                return 0
-            facade._ensure_db_session_row(db, record, session_id)
-            newly_fenced = read_fence(facade._registry, session_id) is None
-            transport = facade._transports.get(session_id)
-            observer = transport.end_observer if isinstance(transport, DriverRemoteVenueTransport) else None
-            revision = persist_fence(facade._registry, session_id, "stopping", receipt=receipt, observer=observer)
-            try:
-                return int(db.retain_worktree_for_exact_end(session_id, revision=revision))
-            except Exception:
-                if newly_fenced:
-                    with contextlib.suppress(Exception):
-                        if not db.exact_end_worktree_held(session_id):
-                            persist_fence(
-                                facade._registry, session_id, None, expected_revision=revision,
-                            )
-                raise
-        return 0
+        return retain_end_worktree(cast("CoreV2SessionFacade", self), session_id, receipt=receipt)
 
     def _sync_legacy_db_status(
         self,
@@ -452,7 +430,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             )
             return int(cur.rowcount or 0)
 
-    def _reconcile_pending_receipt_turns(self, session_id: str) -> None:
+    def _reconcile_pending_receipt_turns(self, session_id: str, *, schedule_drain: bool = True) -> None:
         """Promote ``pending_receipt`` reservations whose receipt committed; release uncommitted ones."""
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
@@ -486,7 +464,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 facade._registry.release_uncommitted_turn(
                     session_id, turn_index, dedup_key if isinstance(dedup_key, str) else None
                 )
-        if promoted:
+        if promoted and schedule_drain:
             facade._schedule_pending_drain(session_id)
 
     def heartbeat_work_pending(self) -> bool:

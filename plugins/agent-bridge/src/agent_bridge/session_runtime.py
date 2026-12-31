@@ -113,7 +113,7 @@ def session_manager_from_config(
         if private_legacy_runtime:
             return manager
 
-        from pathlib import Path
+        from .db_end_retirement import exact_end_operation_db
         from .core_v2.facade import (
             core_v2_enabled_from_env,
             create_core_v2_facade,
@@ -121,7 +121,7 @@ def session_manager_from_config(
         from .core_v2.session_view import SessionRegistryStore
 
         v2_enabled = core_v2_enabled_from_env()
-        v2_db_path = Path(db.db_path).expanduser().parent / "core_v2.db"
+        v2_db_path = exact_end_operation_db(db.db_path)
         should_wrap = v2_enabled
         if not should_wrap and v2_db_path.exists():
             probe = SessionRegistryStore(v2_db_path)
@@ -139,3 +139,11 @@ def session_manager_from_config(
                 ),
             )
         return manager
+
+
+def bind_exact_end_writer_route(manager: SessionManager) -> None:
+    from .config import config_dir
+    from .core_v2.facade import CoreV2SessionFacade
+
+    if isinstance(manager, CoreV2SessionFacade):
+        manager.engine._store.end_writer_route = config_dir()

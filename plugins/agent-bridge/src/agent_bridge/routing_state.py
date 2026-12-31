@@ -279,7 +279,7 @@ def publish_daemon_route_unless_forwarded(
     port: int,
     pid: int,
     version: str | None,
-    source_retirement_held: bool = False,
+    source_retirement_held: Callable[[], bool] | None = None,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Publish a local daemon route unless active.json is a venue forward.
 
@@ -294,7 +294,7 @@ def publish_daemon_route_unless_forwarded(
     def refuse_forward(active: dict[str, Any] | None) -> str | None:
         if active_route_is_forward(active):
             return "active route is a venue-forwarded host bridge"
-        if source_retirement_held:
+        if source_retirement_held is not None and source_retirement_held():
             from zdd import process_exit
             from .serving_reconcile import ServingReconcileError
 

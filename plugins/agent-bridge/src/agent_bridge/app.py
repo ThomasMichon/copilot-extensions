@@ -212,6 +212,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         mgr = session_manager_from_config(db, cfg, read_only_rehydrate=True)
     else:
         mgr = session_manager_from_config(db, cfg, defer_rehydrate=defer_sessions)
+    if independent_source or publish_on_ready or defer_sessions:
+        from .session_runtime import bind_exact_end_writer_route
+        bind_exact_end_writer_route(mgr)
     app.state.deferred_cold_start = None
     if defer_sessions:
         from .config import config_dir as _root
@@ -256,11 +259,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state._relay_needs_probe = True
     app.state._relay_recovery_task = None
 
-    # The launch path reserved the serving socket before entering lifespan.
-    # Publish that concrete endpoint before topology, relay, or remote recovery
-    # work so clients immediately follow this generation and the prior active
-    # daemon becomes legacy. A passive ZDD cutover instance stays silent: its
-    # orchestrator owns the health-gated routing flip.
+    # Publish the reserved socket before recovery; passive cutover leaves publication to its orchestrator.
     published_endpoint = None
     previous_endpoint = None
     if publish_on_ready:
@@ -276,6 +275,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             published_endpoint, previous_endpoint = await asyncio.to_thread(
                 _publish_selected_route, install_dir(), config_dir(), bind=cfg.bind,
                 port=_bound_port, pid=_os.getpid(), version=_ver, require_selector=False,
+                source_retirement_db=db_path,
             )
         except ForwardedRouteRefused as exc:
             await close_database(db)

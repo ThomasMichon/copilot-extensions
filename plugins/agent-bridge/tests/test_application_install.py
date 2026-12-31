@@ -740,14 +740,18 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proved_exit", [False, True])
+@pytest.mark.parametrize("custody", ["hold", "preparation"])
+@pytest.mark.parametrize("ordinary", [False, True])
 async def test_source_publication_preserves_a_held_predecessor_until_native_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proved_exit: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proved_exit: bool, custody: str, ordinary: bool,
 ) -> None:
     import time
     from unittest.mock import AsyncMock
 
     from agent_bridge import app as app_module, runtime_version, source_start
+    from agent_bridge.core_v2.operations import OperationStore
     from agent_bridge.db import Database
+    from agent_bridge.db_end_retirement import exact_end_operation_db
     from zdd import process_exit, routing
 
     monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
@@ -764,13 +768,38 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
     db = Database(config.db_path)
     try:
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
-        assert db.retain_worktree_for_exact_end("held")
+        if custody == "hold":
+            assert db.retain_worktree_for_exact_end("held")
+        else:
+            with OperationStore(exact_end_operation_db(config.db_path)) as store:
+                scope = "session:held"
+                store.acquire(scope=scope, dedup_key="key", kind="end-stop")
+                assert store.reserve_end_preparation(
+                    scope=scope, alternate="unkeyed-end:held", dedup_key="key", owner="incumbent",
+                )
 
         def proof(pid: int, birth: str) -> bool:
             assert (pid, birth) == (101, "101")
             return proved_exit
 
         monkeypatch.setattr(process_exit, "observe_original_exit", proof)
+        if ordinary:
+            monkeypatch.setattr(source_start, "_check_ordinary_selection", lambda *_: None)
+
+            def publish_ordinary() -> tuple[Endpoint, Endpoint | None]:
+                return source_start._publish_selected_route(
+                    tmp_path, tmp_path, bind="127.0.0.1", port=32001, pid=202, version=GENERATION,
+                    require_selector=False, source_retirement_db=config.db_path,
+                )
+
+            if proved_exit:
+                replacement, _ = publish_ordinary()
+                assert replacement.pid == 202
+            else:
+                with pytest.raises(ServingReconcileError, match="Exact retirement"):
+                    publish_ordinary()
+                assert (routing.read_table(tmp_path) or {})["active"] == old.to_dict()
+            return
         retirement = AsyncMock()
         monkeypatch.setattr(app_module, "_retire_previous_daemon", retirement)
         app = _app(
@@ -780,7 +809,7 @@ async def test_source_publication_preserves_a_held_predecessor_until_native_exit
         )
         published = asyncio.Event()
         await source_start.complete_source_start(app, published, None)
-        assert db.exact_end_worktree_held("held")
+        assert db.exact_end_worktree_held("held") is (custody == "hold")
         active = (routing.read_table(tmp_path) or {})["active"]
         if proved_exit:
             assert published.is_set() and active["version"] == GENERATION
@@ -838,7 +867,7 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     with pytest.raises(ServingReconcileError):
         source_start._publish_selected_route(
             tmp_path, tmp_path, bind="127.0.0.1", port=32002, pid=202,
-            version="0.4.1+repair.deadbeef", require_selector=False,
+            version="0.4.1+repair.deadbeef", require_selector=False, source_retirement_db=app.state.config.db_path,
         )
     assert (routing.read_table(tmp_path) or {})["active"]["version"] == "old"
 
@@ -851,7 +880,7 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     monkeypatch.setattr(source_start, "_publication_lease_for", lambda _root: nullcontext())
     published_ordinary, _ = source_start._publish_selected_route(
         tmp_path, tmp_path, bind="127.0.0.1", port=32003, pid=203,
-        version="0.4.1.dev3", require_selector=False,
+        version="0.4.1.dev3", require_selector=False, source_retirement_db=app.state.config.db_path,
     )
     assert published_ordinary.port == 32003
 

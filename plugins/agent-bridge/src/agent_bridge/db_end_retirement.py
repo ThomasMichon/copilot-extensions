@@ -2,34 +2,81 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 import time
+import os
 
 _HOLD_PATH = "$.exact_end_retirement"
 
 
 @contextmanager
-def source_retirement_admission(path: Path) -> Iterator[bool]:
+def source_retirement_admission(path: Path) -> Iterator[Callable[[], bool]]:
     """Keep assignment holds from changing during Source publication or a central-only signal."""
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=.25, isolation_level=None)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        # A guard and its matching assignment marker commit in the same transaction.
-        has_guard = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_end_legacy_guard'"
-        ).fetchone()
-        guarded = has_guard is not None and conn.execute(
-            "SELECT 1 FROM exact_end_legacy_guard LIMIT 1"
-        ).fetchone() is not None
-        retained = guarded or conn.execute(
-            f"SELECT 1 FROM sessions s WHERE {retirement_held_sql()} LIMIT 1"
-        ).fetchone() is not None
-        yield retained
+
+        def held() -> bool:
+            has_guard = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_end_legacy_guard'"
+            ).fetchone()
+            return (
+                (has_guard is not None and conn.execute("SELECT 1 FROM exact_end_legacy_guard LIMIT 1").fetchone() is not None)
+                or conn.execute(f"SELECT 1 FROM sessions s WHERE {retirement_held_sql()} LIMIT 1").fetchone() is not None
+                or _prepared_exact_end(path)
+            )
+
+        yield held
     finally:
         conn.close()
+
+
+def exact_end_operation_db(path: Path) -> Path:
+    return path.expanduser().parent / "core_v2.db"
+
+
+def _prepared_exact_end(legacy_path: Path) -> bool:
+    path = exact_end_operation_db(legacy_path)
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    reader = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=.25)
+    try:
+        if reader.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_operations'"
+        ).fetchone() is None:
+            return False
+        return reader.execute(
+            "SELECT 1 FROM v2_operations WHERE kind='end-stop' AND status='pending' "
+            "AND result_json IS NOT NULL LIMIT 1"
+        ).fetchone() is not None
+    finally:
+        reader.close()
+
+
+@contextmanager
+def exact_end_writer_admission(root: Path | None) -> Iterator[None]:
+    if root is None:
+        yield
+        return
+    from zdd import diagnostics, routing
+    from .core_v2.transports import TransportUnavailableError
+
+    with routing.routing_lock(root, deadline=time.monotonic() + 1.0):
+        table = routing.read_table(root, strict=True) or {}
+        raw = table.get("active")
+        endpoint = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+        pid = os.getpid()
+        if (
+            endpoint is None or endpoint.pid != pid or not endpoint.process_start_time
+            or diagnostics.process_start_time(pid) != endpoint.process_start_time
+        ):
+            raise TransportUnavailableError("session-end-writer-demoted")
+        yield
 
 
 def _ensure_rollback_guards(conn: sqlite3.Connection) -> None:

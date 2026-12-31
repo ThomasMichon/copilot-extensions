@@ -134,6 +134,53 @@ def test_source_fallback_refuses_retirement_hold_committed_during_native_wait(
         db.close()
 
 
+def test_source_fallback_keeps_the_writer_slot_only_during_the_central_signal(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from agent_bridge.central_retirement import retire_predecessor
+    from agent_bridge.db import Database
+    from agent_procutil import process_retirement
+
+    root, old, new, client, calls = generations
+    path = root / "bridge.db"
+    Database(path).close()
+    normal_health = client.health
+
+    def try_writer_slot() -> None:
+        conn = sqlite3.connect(path, timeout=.05)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        finally:
+            conn.close()
+
+    def health(instance: FixtureClient) -> dict[str, Any]:
+        try_writer_slot()
+        return normal_health(instance)
+
+    def signal(_pin: Any) -> None:
+        assert calls[-1] == ("wait", 5.0)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            try_writer_slot()
+        calls.append("source-central-signal")
+
+    def exited(_pin: Any, timeout: float = 0) -> bool:
+        if calls[-1] == "source-central-signal":
+            assert timeout == 5.0
+            try_writer_slot()
+            return True
+        calls.append(("wait", timeout))
+        return False
+
+    monkeypatch.setattr(client, "health", health)
+    monkeypatch.setattr(process_retirement.PinnedProcess, "request_termination", signal, raising=False)
+    monkeypatch.setattr(process_retirement.PinnedProcess, "exited", exited)
+    outcome = retire_predecessor(root, old, new, make_client=client, source_retirement_db=path)
+    assert outcome == {"exit_confirmed": True, "forced": True}
+    assert "source-central-signal" in calls
+
+
 @pytest.mark.parametrize("old_exited", [False, True])
 def test_missing_previous_row_only_allows_already_confirmed_native_exit(
     generations: Generations, monkeypatch: pytest.MonkeyPatch, old_exited: bool,

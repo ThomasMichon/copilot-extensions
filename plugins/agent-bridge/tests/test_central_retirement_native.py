@@ -26,11 +26,13 @@ pytestmark = [
 ]
 
 
+@pytest.mark.parametrize("source_start", [False, True])
 def test_native_central_retirement_preserves_child_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_start: bool,
 ) -> None:
     from agent_bridge import service_process_cli
     from agent_bridge.central_retirement import retire_predecessor
+    from agent_bridge.db import Database
 
     receipt = tmp_path / "processes.json"
     script = (
@@ -77,8 +79,12 @@ def test_native_central_retirement_preserves_child_identity(
             },
             shutdown=shutdown,
         )
+        authority_db = tmp_path / "bridge.db" if source_start else None
+        if authority_db is not None:
+            Database(authority_db).close()
         outcome = retire_predecessor(
             Path(tmp_path), old, current, make_client=lambda _: client, graceful_timeout=.01,
+            source_retirement_db=authority_db,
         )
         assert outcome == {"exit_confirmed": True, "forced": True}
         process.wait(timeout=5)
