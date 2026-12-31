@@ -119,7 +119,7 @@ def test_skill_retains_explicit_policy_decision_examples(situation: str, require
         "override a standing owner's operator-granted repair/retry authority unless relaying a verified applicable operator hold",
         "Once an ad-hoc rescue or incident session restores standing owners, explicitly hand custody back and stand down",
         "Never invent verifiers or freeze authorized diagnostic/source/PR work over bookkeeping gaps or missing receipts",
-        "Never require pre-publication interface acceptance, custodian confirmation, or peer sign-off before rebasing, pushing, or reviewing an authorized same-repo PR touching sibling directories or plugins",
+        "No pre-publication peer/interface acceptance on same-repo PRs; coordinate only active edits and let repo CI/review adjudicate",
         "Preserve Tier 1 limits, review/security gates, holds, and custody",
         "External domains start as proposals requiring explicit admission for both actions and information-flow direction",
     ],

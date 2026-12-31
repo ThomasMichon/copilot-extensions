@@ -142,6 +142,8 @@ def test_watchdog_checks_never_block_and_classify_waits() -> None:
         "**Actively unblock instead of inventing or preserving agent-authored gates.**",
         "Do not manufacture or enforce pre-publication peer sign-offs",
         "do not promote sub-agent caveats or private session-SQLite notes",
+        "Limit automatic withdrawal to verified invented or stale agent-authored waits",
+        "preserve explicit operator-set holds (lifted only by operator direction), unresolved prerequisites, and active-edit custody",
     ):
         assert requirement in checks, requirement
     for pattern in (

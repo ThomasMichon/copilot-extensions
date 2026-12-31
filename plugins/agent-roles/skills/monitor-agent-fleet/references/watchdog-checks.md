@@ -36,11 +36,13 @@ hold and record the withdrawal.
 Do not manufacture or enforce pre-publication peer sign-offs (such as
 cross-plugin "interface acceptance" or "custodian confirmation") on authorized
 same-repo PRs, and do not promote sub-agent caveats or private session-SQLite
-notes (`hard_gate`, `retain freeze`) into indefinite holds. Only an explicit
-operator hold or a real repository CI, review, CODEOWNERS, or branch-protection
-gate may hold PR rebase, push, or merge; when a recorded hold lacks that
-authority or its prerequisite has already landed, strip it immediately and
-drive the owner forward.
+notes (`hard_gate`, `retain freeze`) into indefinite holds. Limit automatic
+withdrawal to verified invented or stale agent-authored waits that lack an
+explicit operator hold, unresolved genuine prerequisite, active-edit custody
+wait, or real repository CI, review, CODEOWNERS, or branch-protection gate:
+preserve explicit operator-set holds (lifted only by operator direction),
+unresolved prerequisites, and active-edit custody, and strip only the invented
+or stale agent-authored gate so the owner can move forward.
 
 ## Inspect per agent, from persisted state
 
