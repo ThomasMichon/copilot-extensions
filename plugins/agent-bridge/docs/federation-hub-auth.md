@@ -129,8 +129,8 @@ agent-bridge config federation --file spoke.yaml --apply
 
 Confirm the spoke negotiated `fleet_bridge_reflection` and serves zero-SSH fleet
 discovery from its local mirror (checking `federation_feed.state == "ready"` and
-`federation_feed.ssh_probes == 0` in the JSON output, or `GET
-/api/v1/federation/status` on the local daemon):
+`federation_feed.ssh_probes == 0` in the JSON output, or `federation` on
+`GET /health` of the local daemon):
 
 ```bash
 agent-bridge list --fleet --transport federation --json

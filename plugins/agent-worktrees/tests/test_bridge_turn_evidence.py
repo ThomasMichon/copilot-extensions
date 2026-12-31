@@ -404,11 +404,17 @@ def test_observe_reads_local_bridge_loopback_http_without_spawning_subprocess(
             if self.path == "/health":
                 payload = json.dumps({
                     "service": "agent-bridge",
-                    "protocol_version": 52,
+                    "protocol_version": 53,
+                    "min_protocol_version": 1,
                     "capabilities": {
                         "bridge_inventory": 3,
                         "bridge_fleet": 1,
                         "bridge_fleet_transport": 1,
+                    },
+                    "federation": {
+                        "enabled": True,
+                        "connected": True,
+                        "fleet_bridge_reflection": {"enabled": True, "state": "ready"},
                     },
                 }).encode("utf-8")
             else:
@@ -488,11 +494,21 @@ def test_observe_falls_back_on_non_loopback_bind_unconfirmed_rows_and_http_budge
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
-                caps: dict[str, int] = {"bridge_inventory": 3}
-                if mode["kind"] != "no_fleet_transport":
-                    caps["bridge_fleet"] = 1
-                    caps["bridge_fleet_transport"] = 1
-                payload = json.dumps({"service": "agent-bridge", "capabilities": caps}).encode("utf-8")
+                caps: dict[str, int] = {"bridge_inventory": 3, "bridge_fleet": 1, "bridge_fleet_transport": 1}
+                health_body: dict[str, Any] = {
+                    "service": "agent-bridge",
+                    "protocol_version": 53,
+                    "min_protocol_version": 1,
+                    "capabilities": caps,
+                }
+                if mode["kind"] == "old_protocol":
+                    health_body["protocol_version"] = 43
+                elif mode["kind"] == "future_protocol":
+                    health_body["protocol_version"] = 54
+                    health_body["min_protocol_version"] = 54
+                elif mode["kind"] == "missing_protocol":
+                    health_body.pop("protocol_version")
+                payload = json.dumps(health_body).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -569,8 +585,8 @@ def test_observe_falls_back_on_non_loopback_bind_unconfirmed_rows_and_http_budge
         assert len(fallback_calls) == 2
         assert fallback_calls[1][1] > 0.25
 
-        # Without bridge_fleet_transport capability, fleet=True must NOT hit /api/v1/bridges.
-        mode["kind"] = "no_fleet_transport"
+        # Unenrolled daemon advertising both capabilities must NOT hit /api/v1/bridges on fleet=True.
+        mode["kind"] = "unenrolled"
         paths_before = len(bridge_paths)
         row3 = _roster_row("lab-wsl", "wsl", "head")
         turns.annotate_fleet([{
@@ -579,6 +595,15 @@ def test_observe_falls_back_on_non_loopback_bind_unconfirmed_rows_and_http_budge
         }], "example", 2.0)
         assert _fields(row3) == ("idle", _STAMP, 0, "registration")
         assert len(bridge_paths) == paths_before
+
+        # Missing or incompatible HTTP protocol metadata must fall back before requesting inventory.
+        for proto_mode in ("old_protocol", "future_protocol", "missing_protocol"):
+            mode["kind"] = proto_mode
+            paths_before = len(bridge_paths)
+            row_p = _roster_row("lab-wsl", "wsl", "head")
+            turns.annotate_list([row_p], Namespace(), deadline=time.monotonic() + 2.0)
+            assert _fields(row_p) == ("idle", _STAMP, 0, "registration")
+            assert len(bridge_paths) == paths_before
     finally:
         server.shutdown()
         server.server_close()

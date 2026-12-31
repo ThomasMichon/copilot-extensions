@@ -386,8 +386,24 @@ def _http_get_json(
         resp.close()
 
 
+_DIRECT_HTTP_PROTOCOL_FLOOR = 44  # PLUGIN_READINESS_PROTOCOL_VERSION
+_DIRECT_HTTP_PROTOCOL_MAX = 53  # HTTP_PROTOCOL_VERSION
+
+
 def _health_supports_fast_path(health: object, *, fleet: bool) -> bool:
     if not isinstance(health, dict) or health.get("service") != "agent-bridge":
+        return False
+    version = health.get("protocol_version")
+    if type(version) is not int or version < _DIRECT_HTTP_PROTOCOL_FLOOR:
+        return False
+    raw_min = health.get("min_protocol_version")
+    if raw_min is None:
+        peer_min = 0
+    elif type(raw_min) is int and 0 <= raw_min <= version:
+        peer_min = raw_min
+    else:
+        return False
+    if peer_min > _DIRECT_HTTP_PROTOCOL_MAX:
         return False
     caps = health.get("capabilities")
     if not isinstance(caps, dict):
@@ -399,7 +415,13 @@ def _health_supports_fast_path(health: object, *, fleet: bool) -> bool:
         return True
     if health.get("mode") == "hub":
         return True
-    return caps.get("bridge_fleet") == 1 and caps.get("bridge_fleet_transport") == 1
+    if not (caps.get("bridge_fleet") == 1 and caps.get("bridge_fleet_transport") == 1):
+        return False
+    fed = health.get("federation")
+    if not isinstance(fed, dict) or fed.get("connected") is not True:
+        return False
+    refl = fed.get("fleet_bridge_reflection")
+    return isinstance(refl, dict) and refl.get("state") == "ready"
 
 
 def _observe_loopback_http(

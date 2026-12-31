@@ -297,4 +297,9 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
         drain_status = getattr(mgr, "drain_status", None)
         if callable(drain_status):
             body["drain"] = drain_status()
+    fed_spoke = getattr(request.app.state, "federation_spoke", None)
+    if fed_spoke is not None:
+        fed_summary = getattr(fed_spoke, "status_summary", None)
+        if callable(fed_summary):
+            body["federation"] = fed_summary()
     return body
