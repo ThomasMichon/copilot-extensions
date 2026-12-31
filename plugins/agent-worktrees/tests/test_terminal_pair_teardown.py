@@ -532,6 +532,117 @@ def test_primary_retry_succeeds_after_retired_sibling_closes_last_artifact(
     assert tpp.gc_preservation_reason(env["k_yaml"]) is None
 
 
+def test_crash_between_sibling_retirement_and_receipt_discharge_recovers_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """If teardown crashes after tracking.retire_record() writes the archived
+    sibling YAML but before discharge_retired_receipt() unlinks its reciprocal
+    .terminal-pair.json, primary stays blocked until retry discharges that
+    stale receipt first and then removes primary."""
+    env = _setup_two_project_pair(tmp_path, monkeypatch, sibling_status="active")
+
+    def _call_producer(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return apply_resource_producer(
+            {
+                "schema": producer.SCHEMA,
+                "version": 1,
+                "yaml_path": str(env["k_yaml"]),
+                "owner_ref": env["k_ref"],
+                "operation": operation,
+                "input": payload,
+            }
+        )
+
+    reserved = _call_producer(
+        "reserve",
+        {
+            "kind": "artifact",
+            "namespace": "scratch",
+            "lifetime": producer.ARTIFACT_LIFETIME,
+            "recovery": {"allocation": "opaque"},
+        },
+    )
+    assert reserved.get("ok"), reserved
+    assert _call_producer("begin", {"token": reserved["token"]}).get("ok")
+    artifact_identity = {"immutable_id": "crash-discharge-1856", "daemon": "opaque"}
+    monkeypatch.setattr(
+        claim_providers,
+        "resolve_claim_status",
+        lambda ref: {
+            "available": True,
+            "exists": True,
+            "producer_verification": {
+                "version": 1,
+                "subject": ref,
+                "identity": copy.deepcopy(artifact_identity),
+                "allocation_finished": True,
+                "work_settled": True,
+                "retention": {
+                    "class": "disposable-scratch",
+                    "cleanup": "explicit-owner-pass",
+                },
+            },
+        },
+    )
+    bound = _call_producer(
+        "bind",
+        {"token": reserved["token"], "identity": artifact_identity},
+    )
+    assert bound.get("ok"), bound
+    assert _call_producer("retain", {"token": bound["token"]}).get("ok")
+    k_rec = tracking.load_record(env["k_yaml"])
+    k_rec.status = "finalized"
+    tracking.save_record(k_rec, env["k_yaml"])
+    h_rec = tracking.load_record(env["h_yaml"])
+    h_rec.resources[0].state = "at-rest"
+    tracking.save_record(h_rec, env["h_yaml"])
+
+    real_discharge = tpp.discharge_retired_receipt
+    injected = {"fired": False}
+
+    def fail_discharge(path: Path) -> None:
+        if not injected["fired"] and path == env["k_yaml"]:
+            injected["fired"] = True
+            raise RuntimeError("injected crash before sibling receipt discharge")
+        real_discharge(path)
+
+    monkeypatch.setattr(tpp, "discharge_retired_receipt", fail_discharge)
+    monkeypatch.setattr(cli, "sweep_managed_worktrees", reap_cli.sweep_managed_worktrees)
+    args = argparse.Namespace(
+        worktree_id=env["harness_id"],
+        session_id=None,
+        owner="agent-dispatch",
+        policy=tc.DISPATCH_ATTEMPT_POLICY,
+        reservation_key="res-1856",
+        creation_nonce=None,
+        remove=True,
+    )
+    # Attempt 1 retires sibling to archived YAML, then crashes before
+    # discharging sibling.terminal-pair.json.
+    assert cli.cmd_conclude_disposable(args) == 1
+    assert "injected crash before sibling receipt discharge" in json.loads(
+        capfd.readouterr().out
+    )["error"]
+    assert env["k_yaml"].exists()
+    assert tracking.load_record(env["k_yaml"]).status == "archived"
+    assert tpp.receipt_path(env["k_yaml"]).exists()
+    assert env["h_yaml"].exists()
+    # Read-only guard keeps primary blocked while stale sibling receipt exists.
+    assert tpp.gc_preservation_reason(env["h_yaml"]) == "terminal-pair-sibling-gc-pending"
+
+    # Attempt 2 reconciles and discharges the retired sibling's leftover
+    # receipt first, then removes primary cleanly.
+    assert cli.cmd_conclude_disposable(args) == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["action"] == "removed", payload
+    assert not tpp.receipt_path(env["k_yaml"]).exists()
+    assert not env["h_yaml"].exists()
+    assert env["k_yaml"].exists()
+    assert tpp.gc_preservation_reason(env["k_yaml"]) is None
+
+
 def test_pending_sibling_target_rejects_off_project_path_or_missing_reciprocal_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -24,6 +24,7 @@ def teardown_disposable_worktree(
     tampered siblings: when a sibling cannot be removed, the primary remains
     preserved and this raises with the concrete sibling skip reason.
     """
+    terminal_pair_progress.reconcile_retired_sibling_receipt(yaml_path)
     pending_sibling = terminal_pair_progress.pending_sibling_target(yaml_path)
     if pending_sibling is not None:
         sibling_repo, sibling_id, sibling_path = pending_sibling

@@ -280,9 +280,45 @@ def _inspect_primary_receipt(
             return None, None
         except OSError:
             return "terminal-pair-sibling-gc-pending", None
-    if _sibling_is_retired(other_path, receipt):
-        return None, None
+        if _sibling_is_retired(other_path, receipt):
+            return None, None
     return "terminal-pair-sibling-gc-pending", (sibling_repo, sibling_id, other_path, expected)
+
+
+def reconcile_retired_sibling_receipt(primary_path: Path) -> bool:
+    """Discharge a leftover reciprocal receipt on an already-retired sibling
+    after an interruption between ``tracking.retire_record()`` and
+    ``discharge_retired_receipt()``, before allowing primary GC."""
+    path = receipt_path(primary_path)
+    try:
+        path.lstat()
+        if path.is_symlink():
+            return False
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict) or receipt.get("receipt_role") != "primary":
+            return False
+        reason, target = _inspect_primary_receipt(primary_path, receipt)
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return False
+    if reason != "terminal-pair-sibling-gc-pending" or target is None:
+        return False
+    _sibling_repo, _sibling_id, other_path, _expected = target
+    try:
+        receipt_path(other_path).lstat()
+    except OSError:
+        return False
+    try:
+        with tracking._RecordLock(other_path, timeout=3, require_sidecar=True):
+            if not _sibling_is_retired(other_path, receipt):
+                return False
+            discharge_retired_receipt(other_path)
+            try:
+                receipt_path(other_path).lstat()
+            except FileNotFoundError:
+                return True
+            return False
+    except (OSError, TimeoutError):
+        return False
 
 
 def _missing_receipt_crash_recovery_valid(
