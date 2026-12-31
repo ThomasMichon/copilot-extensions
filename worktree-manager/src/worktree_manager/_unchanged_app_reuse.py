@@ -321,6 +321,23 @@ def _has_linux_systemd_unit(component: str, *, home: Path | None = None, platfor
     return False
 
 
+def _interpreter_ready(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size <= 0
+    ):
+        return False
+    if os.name != "nt":
+        return bool(info.st_mode & 0o111) and os.access(path, os.X_OK)
+    return True
+
+
 def _installed_module_present(venv_dir: Path, module_spec: object) -> bool:
     if not isinstance(module_spec, str) or not module_spec:
         return False
@@ -390,6 +407,10 @@ def installed_slot_if_reusable(
         return None
     if _is_indirect(app_root) or not app_root.is_dir():
         return None
+    # Conservatively fall back to full preparation whenever custom provider-roots
+    # selection metadata exists so canonical provider-root comparison always runs.
+    if os.path.lexists(app_root / "runtime-provider-roots.json"):
+        return None
     selected = _read_selector(app_root, "current-version")
     if (
         not selected
@@ -417,8 +438,7 @@ def installed_slot_if_reusable(
         or _is_indirect(venv_dir)
         or _ordinary_file(venv_dir / "pyvenv.cfg", max_bytes=65536) is None
         or _is_indirect(python_bin.parent)
-        or _is_indirect(python_bin)
-        or not python_bin.is_file()
+        or not _interpreter_ready(python_bin)
     ):
         return None
 

@@ -81,6 +81,8 @@ def _stamp_installed_app(
     py_rel = Path(".venv/Scripts/python.exe") if os.name == "nt" else Path(".venv/bin/python")
     (slot / py_rel).parent.mkdir(parents=True, exist_ok=True)
     (slot / py_rel).write_bytes(b"python")
+    if os.name != "nt":
+        (slot / py_rel).chmod(0o755)
     (slot / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
     (slot / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     (slot / "pyproject.toml").write_text(f'[project]\nname = "{component}"\nversion = "1.0.0"\n', encoding="utf-8")
@@ -347,6 +349,35 @@ def test_unhealthy_mismatched_or_forced_slots_never_reuse_and_never_veto(tmp_pat
     assert reuse._has_linux_systemd_unit("agent-vault", home=fake_home, platform_name="linux") is True
     assert reuse._has_linux_systemd_unit("agent-vault", home=fake_home, platform_name="win32") is False
 
+    # Empty interpreter binary (0 bytes) -> returns None.
+    py_rel = Path(".venv/Scripts/python.exe") if os.name == "nt" else Path(".venv/bin/python")
+    py_bin = slot_dir / py_rel
+    py_bin.write_bytes(b"")
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    py_bin.write_bytes(b"python")
+    if os.name != "nt":
+        py_bin.chmod(0o644)
+        assert reuse.installed_slot_if_reusable(
+            apps / "agent-vault", "agent-vault",
+            resolved=resolved, deadline=deadline,
+            is_complete_fn=always_complete, publication_current_fn=always_pub,
+        ) is None
+        py_bin.chmod(0o755)
+
+    # Presence of runtime-provider-roots.json -> conservatively falls back to full preparation.
+    provider_roots_file = apps / "agent-vault" / "runtime-provider-roots.json"
+    provider_roots_file.write_text('{"roots": ["extra-provider"]}\n', encoding="utf-8")
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    provider_roots_file.unlink()
+
     # Missing install-success.json -> returns None for non-Manager apps.
     (slot_dir / "install-success.json").unlink()
     assert reuse.installed_slot_if_reusable(
@@ -549,6 +580,7 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     monkeypatch.setattr(runtime_source_update, "resolve_leased_promoted_override", _no_override)
     monkeypatch.setattr(runtime_source_update, "prepare_applications", _fake_prepare_apps)
     monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(engine_client, "installed_engine_command", lambda _env: ["agent-worktrees"])
     monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory)
     monkeypatch.setattr(main_marketplace, "has_interrupted_mirror", lambda: False)
     monkeypatch.setattr(main_marketplace, "sync_main_marketplace", _fake_sync_marketplace)
@@ -600,4 +632,14 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
         suite_bad = runtime_source_update.prepare_suite(None, bad_args, runtime_source=resolved_c1)
         assert suite_bad.all_runtimes_current is False
         assert prepared_calls == [("agent-bridge", "agent-vault", "agent-worktrees")]
+
+    # 5. With WORKTREE_MANAGER_ROOT override in environment: disables sibling-root reuse.
+    prepared_calls.clear()
+    suite_override = runtime_source_update.prepare_suite(
+        None, ["--auto"],
+        environment={"WORKTREE_MANAGER_ROOT": str(wm_root)},
+        runtime_source=resolved_c1,
+    )
+    assert suite_override.all_runtimes_current is False
+    assert prepared_calls == [("agent-bridge", "agent-vault", "agent-worktrees")]
 
