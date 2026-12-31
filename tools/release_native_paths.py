@@ -260,8 +260,8 @@ _READ_HELPERS = {name for _, name in REGIONS} | {"lru_cache"}
 _REFLECTIVE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
 _REFLECTIVE_MEMBERS = {
     "__bases__", "__class__", "__closure__", "__code__", "__delattr__", "__dict__",
-    "__func__", "__getattribute__", "__globals__", "__mro__", "__setattr__",
-    "__args__", "__origin__", "__parameters__", "__type_params__", "get_args", "get_origin",
+    "__func__", "__getattribute__", "__globals__", "__mro__", "__self__", "__setattr__",
+    "__args__", "__origin__", "__parameters__", "__type_params__", "get_args", "get_origin", "get_type_hints",
     "_current_frames", "_getframe", "currentframe", "getouterframes", "getinnerframes",
     "f_back", "f_builtins", "f_globals", "f_locals", "gi_frame", "cr_frame", "ag_frame", "tb_frame",
 }
@@ -276,6 +276,10 @@ _PATH_CLASS_NAMES = {
 _PROTECTED_ATTR_READS = _REFLECTIVE_MEMBERS | _NATIVE_CACHE_NAMES
 _PROTECTED_REFLECTIVE_NAMES = _SHARED_NAMESPACE_MEMBERS | _PATH_CLASS_NAMES | _NATIVE_CACHE_NAMES
 _TYPE_CHECKS = {"isinstance": "builtins.isinstance", "issubclass": "builtins.issubclass"}
+_EAGER_BUILTIN_TYPES = {name: f"builtins.{name}" for name in ("dict", "list", "tuple")}
+_EAGER_GENERIC_ORIGINS = {*_EAGER_BUILTIN_TYPES.values(),
+    "collections.abc.Callable", "contextlib.AbstractContextManager", "typing.Callable", "typing.ContextManager",
+}
 
 
 def is_native_fragment(path: str) -> bool:
@@ -287,9 +291,10 @@ def is_native_fragment(path: str) -> bool:
 
 
 def native_initial_bindings(path: str) -> dict[str, str]:
+    safe_types = {**_TYPE_CHECKS, **_EAGER_BUILTIN_TYPES}
     if path != CONTEXT_BASE and is_native_fragment(path):
-        return {**_TYPE_CHECKS, **COMPOSED_IMPORTS}
-    return dict(_TYPE_CHECKS)
+        safe_types.update(COMPOSED_IMPORTS)
+    return safe_types
 
 
 def native_binding_allowed(
@@ -670,11 +675,38 @@ def _argparse_member_use(node: ast.Name | ast.Attribute, parents: dict[ast.AST, 
     parent = parents.get(child)
     if isinstance(parent, ast.Call) and parent.func is child:
         return _ordinary_path_result(parent, parents)
-    while isinstance(parent, (ast.Tuple, ast.Subscript, ast.BinOp)):
+    while isinstance(parent, (ast.Tuple, ast.List, ast.Subscript, ast.BinOp)):
         child, parent = parent, parents.get(parent)
     if isinstance(parent, (ast.arg, ast.AnnAssign)):
         return parent.annotation is child
     return isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent.returns is child
+
+
+def _type_origin(node: ast.expr, aliases: dict[str, str]) -> str:
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id, "")
+    if isinstance(node, ast.Attribute):
+        return f"{_type_origin(node.value, aliases)}.{node.attr}"
+    return ""
+
+
+def _bounded_eager_type(
+    path_class: ast.expr, expression: ast.AST, parents: dict[ast.AST, ast.AST], aliases: dict[str, str],
+) -> bool:
+    child: ast.AST = path_class
+    while child is not expression:
+        parent = parents.get(child)
+        if isinstance(parent, ast.Subscript):
+            if parent.slice is not child or _type_origin(parent.value, aliases) not in _EAGER_GENERIC_ORIGINS:
+                return False
+        elif isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.BitOr):
+            other = parent.right if parent.left is child else parent.left
+            if not isinstance(other, ast.Constant) or other.value is not None:
+                return False
+        elif not isinstance(parent, (ast.Tuple, ast.List)) or child not in parent.elts:
+            return False
+        child = parent
+    return True
 
 
 def _path_type_use(
@@ -702,7 +734,10 @@ def _path_type_use(
     if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name):
         binding = aliases.get(parent.func.id, "")
         index = {"typing.cast": 0, "builtins.isinstance": 1, "builtins.issubclass": 1}.get(binding)
-        return index is not None and len(parent.args) > index and parent.args[index] is child
+        return (
+            index is not None and len(parent.args) > index and parent.args[index] is child
+            and _bounded_eager_type(node, child, parents, aliases)
+        )
     if isinstance(parent, (ast.arg, ast.AnnAssign)):
         return parent.annotation is child
     if (
@@ -711,7 +746,7 @@ def _path_type_use(
         and isinstance(child.value, ast.Name) and child.value.id == "dict" and len(parent.targets) == 1
         and isinstance(target := parent.targets[0], ast.Name)
     ):
-        return (path, target.id) in {
+        return _bounded_eager_type(node, child, parents, aliases) and (path, target.id) in {
             (RUNTIME + "versioned_runtime_publication.py", "_RecoveryEntries"),
             (RUNTIME + "versioned_runtime_publication.py", "_PublicationProofs"),
             (RUNTIME + "standalone_build.py", "DirectoryIdentities"),

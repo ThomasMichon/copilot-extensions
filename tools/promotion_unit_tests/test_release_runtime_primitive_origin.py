@@ -288,6 +288,8 @@ def test_native_loader_rejects_class_recovery_from_stored_paths(body: str) -> No
     (RUNTIME + "versioned_runtime_source.py", "reader_type = getattr(_runtime(), 'Path')"),
     (RUNTIME + "versioned_runtime_publication.py", "type_inputs = _RecoveryEntries.__args__"),
     (RUNTIME + "versioned_runtime_publication.py", "from typing import get_args as type_inputs"),
+    (RUNTIME + "versioned_runtime_construction.py", "from typing import get_type_hints as type_metadata"),
+    (RUNTIME + "versioned_runtime_construction.py", "method_metadata = Path.cwd.__self__"),
     (RUNTIME + "versioned_runtime_publication.py", "provider = lease_component()\nresult = getattr(provider, member)"),
     (RUNTIME + "versioned_runtime_publication.py", "result = getattr(lease_component(), member)"),
     (RUNTIME + "versioned_runtime_construction.py", "value = fixture_frame.f_locals"),
@@ -327,6 +329,8 @@ def test_native_loader_rejects_unqualified_read_helper_reflection(relative: str,
     (RUNTIME + "versioned_runtime_source.py", "value = _runtime().sys",
      "native loader namespace is mutated"),
     (RUNTIME + "versioned_runtime_source.py", "runtime = _runtime()\nreader_type = runtime.Path",
+     "native loader namespace is mutated"),
+    (RUNTIME + "versioned_runtime_construction.py", "value = cast(FixtureGeneric[Path], None)",
      "native loader namespace is mutated"),
 ])
 def test_native_source_cannot_replace_shared_bindings(relative: str, body: str, reason: str) -> None:
