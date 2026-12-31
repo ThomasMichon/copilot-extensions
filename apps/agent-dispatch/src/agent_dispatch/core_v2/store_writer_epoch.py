@@ -3,12 +3,25 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import sys
 import threading
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
+from types import TracebackType
 
 from ..epoch_task_queue import open_epoch_store_connection
-from ..queue_writer_epoch import QueueWriterAccess, QueueWriterLease, WriterEpochRefused
+from ..legacy_writer_admission import FirstEnrollmentAdmission
+from ..queue_writer_epoch import (
+    QueueWriterAccess,
+    QueueWriterEpoch,
+    QueueWriterLease,
+    WriterEpochRefused,
+    _database_identity,
+)
+from .store_connection import configure_connection, open_ordinary_store
 
 
 def _tighten_file(fd: int, owner: int) -> None:
@@ -99,3 +112,76 @@ class StoreWriterEpoch:
             if not self._closed:
                 self.connection.close()
                 self._closed = True
+
+
+def _legacy_database_path(path: Path) -> Path:
+    if sys.platform != "linux" or path.resolve() != path.absolute():
+        raise WriterEpochRefused("first enrollment requires a canonical Linux supervisor database")
+    return path.absolute()
+
+
+class FirstEnrollmentStoreLock:
+    """Keep the store's existing lock boundary while replacing its SQLite handle."""
+
+    def __init__(self, path: Path, admission: FirstEnrollmentAdmission) -> None:
+        self._path = _legacy_database_path(path)
+        self._admission = admission
+        self._raw_lock = threading.RLock()
+        self._scopes: list[ExitStack] = []
+        self._epoch: StoreWriterEpoch | None = None
+        self._closed = False
+        self._legacy_identity = _database_identity(self._path)
+        self.connection = open_ordinary_store(self._path)
+        try:
+            if _database_identity(self._path) != self._legacy_identity:
+                raise WriterEpochRefused("legacy supervisor database changed during checkout")
+        except BaseException:
+            self.connection.close()
+            raise
+
+    def __enter__(self) -> None:
+        with ExitStack() as stack:
+            stack.enter_context(self._raw_lock)
+            if self._closed:
+                raise WriterEpochRefused("legacy supervisor queue handle is closed")
+            stack.enter_context(self._epoch if self._epoch is not None else self._admission.checkout())
+            self._scopes.append(stack.pop_all())
+
+    def __exit__(self, kind: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
+        self._scopes.pop().__exit__(kind, exc, tb)
+
+    def close(self) -> None:
+        with self._raw_lock:
+            if self._scopes:
+                raise WriterEpochRefused("supervisor queue operation is still active")
+            if self._closed:
+                return
+            if self._epoch is None:
+                self.connection.close()
+            else:
+                self._epoch.close()
+            self._closed = True
+
+    def close_for_enrollment(self) -> None:
+        self._admission.require_closing()
+        self.close()
+
+    @contextmanager
+    def transition(self, attempt: str, epoch: QueueWriterEpoch) -> Iterator[sqlite3.Connection]:
+        self._admission.require_closed(attempt)
+        with self._raw_lock:
+            if not self._closed or self._epoch is not None or epoch.database != self._path:
+                raise WriterEpochRefused("legacy supervisor is not closed for the selected writer epoch")
+            with closing(epoch.acquire()) as lease:
+                lease.confirm_first_enrollment(attempt, self._legacy_identity)
+                replacement = StoreWriterEpoch(epoch)
+                try:
+                    with replacement:
+                        configure_connection(replacement.connection)
+                        replacement.tighten_permissions()
+                    yield replacement.connection
+                except BaseException:
+                    replacement.close()
+                    raise
+                self._epoch = replacement
+                self._closed = False

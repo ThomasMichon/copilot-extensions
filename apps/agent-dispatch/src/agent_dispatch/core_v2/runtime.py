@@ -12,6 +12,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ..legacy_writer_admission import FirstEnrollmentAdmission
 from ..queue_writer_epoch import QueueWriterEpoch
 from .bridge_adapter import HttpKeyedBridgeClient
 from .models import TaskRecordV2
@@ -110,6 +111,7 @@ def create_supervisor_v2(
     bridge_model: str | None = None,
     bridge_effort: str | None = None,
     writer_epoch: QueueWriterEpoch | None = None,
+    first_enrollment: FirstEnrollmentAdmission | None = None,
 ) -> tuple[TaskStoreV2, SupervisorV2]:
     """Build a wired ``(TaskStoreV2, SupervisorV2)`` using concrete bridge and worktree adapters."""
     eff_bridge: KeyedBridgeClient = (
@@ -186,7 +188,7 @@ def create_supervisor_v2(
         max_closeout_redeliveries=max_closeout_redeliveries,
         suspended_dehydrate_after_seconds=eff_dehydrate_after,
     )
-    store = TaskStoreV2(db_path, writer_epoch=writer_epoch)
+    store = TaskStoreV2(db_path, writer_epoch=writer_epoch, first_enrollment=first_enrollment)
     try:
         supervisor = supervisor_factory(store=store)
     except BaseException:

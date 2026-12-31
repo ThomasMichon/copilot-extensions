@@ -65,7 +65,7 @@ import os
 import re
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -74,6 +74,7 @@ from dropin_registry import EntryDecision, EntryStatus, Finding
 from plugin_activation import ActivationReport, resolve_active_plugins
 
 from . import config as cfg
+from ._claim_provider_app_slot import resolve_app_slot_launch
 from ._claim_provider_discovery import discover_active_claim_providers
 from ._peer_launch import ContextRefused, PEERS
 from .claim_kinds_registry import PLUGINS_ROOT_ENV, installed_plugins_dir
@@ -83,7 +84,7 @@ log = logging.getLogger("agent-worktrees")
 
 CLAIM_PROVIDERS_SUBDIR = "claim-providers"
 REGISTRY_NAME = "claim-providers"
-_CALLBACK_TIMEOUT_SECONDS = 15.0
+_CALLBACK_TIMEOUT_SECONDS = 30.0 if os.name == "nt" else 15.0
 #: A reclaim (delete/destroy + provider-side pre-destroy safety steps, e.g.
 #: agent-codespaces' own pre-delete Copilot-session recovery) is inherently
 #: slower than a status check and typically crosses the network -- a 15s
@@ -153,6 +154,7 @@ class ClaimProviderManifest:
     description: str = ""
     source_path: str = ""
     no_self_provision_env: str | None = None
+    allow_app_slot: bool = True
 
 
 def parse_manifest(data: object, *, source_path: str = "") -> ClaimProviderManifest:
@@ -424,6 +426,7 @@ def _classify(
         description=manifest.description,
         source_path=manifest.source_path,
         no_self_provision_env=manifest.no_self_provision_env,
+        allow_app_slot=expected_root is not None,
     )
     return EntryDecision.active(resolved)
 
@@ -695,6 +698,31 @@ def _run_provider_process(
         if proc is None:
             _note_failure(failure, f"{plugin_id} is absent from this cell")
         return proc
+    app_launch = resolve_app_slot_launch(
+        provider,
+        command,
+        callback_args,
+        plugin_id=plugin_id,
+        cmd_name=_pure_path_name(command[0]),
+        peer_env_fn=peer_env,
+    )
+    if app_launch is not None:
+        argv, env = app_launch
+        try:
+            return subprocess.run(
+                list(argv),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                cwd=cwd,
+                **no_window_kwargs(),
+            )
+        except (subprocess.SubprocessError, OSError, ValueError) as error:
+            _note_failure(failure, f"provider launch failed: {type(error).__name__}: {error}")
+            return None
     return _run_legacy_command(
         legacy_command, timeout=timeout, cwd=cwd,
         no_self_provision_env=provider.no_self_provision_env,
@@ -821,6 +849,8 @@ def resolve_claim_status(
             "available": False,
             "reason": f"no claim provider registered for namespace '{namespace}:'",
         }
+    if plugins_root is not None and provider.allow_app_slot:
+        provider = replace(provider, allow_app_slot=False)
     if provider.status_command is None:
         return {
             "available": False,
@@ -891,6 +921,8 @@ def resolve_claim_reclaim(
             "available": False,
             "reason": f"no claim provider registered for namespace '{namespace}:'",
         }
+    if plugins_root is not None and provider.allow_app_slot:
+        provider = replace(provider, allow_app_slot=False)
     if provider.reclaim_command is None:
         return {
             "available": False,

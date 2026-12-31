@@ -31,6 +31,7 @@ from .worktree_adapter_lifecycle import (
 _DEFAULT_TIMEOUT_S = 60.0
 _RECONCILE_TIMEOUT_S = 15.0
 _CREATE_TIMEOUT_S = 180.0
+_RELEASE_TIMEOUT_S = 180.0
 _CAPABILITY_CACHE_TTL_S = 60.0
 _CAPABILITY_FAILURE_COOLDOWN_S = 15.0
 
@@ -218,6 +219,7 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
         runner: CommandRunner | None = None,
         timeout_s: float = _DEFAULT_TIMEOUT_S,
         create_timeout_s: float | None = None,
+        release_timeout_s: float | None = None,
         reconcile_timeout_s: float | None = None,
         no_pair: bool = True,
         default_project: str | None = None,
@@ -238,6 +240,11 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
             max(5.0, float(create_timeout_s))
             if create_timeout_s is not None
             else max(self._timeout_s, _CREATE_TIMEOUT_S)
+        )
+        self._release_timeout_s = (
+            max(5.0, float(release_timeout_s))
+            if release_timeout_s is not None
+            else max(self._timeout_s, _RELEASE_TIMEOUT_S)
         )
         self._reconcile_timeout_s = (
             max(5.0, float(reconcile_timeout_s))

@@ -18,11 +18,12 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from ..queue_writer_epoch import QueueWriterAccess, WriterEpochRefused
+from ..legacy_writer_admission import FirstEnrollmentAdmission
+from ..queue_writer_epoch import QueueWriterAccess, QueueWriterEpoch, WriterEpochRefused
 from .admission import (
     _cohort_revision_active_conn,
     has_table,
@@ -59,15 +60,14 @@ from .models import (
     parse_optional_json_dict,
     payload_hash,
 )
-from .schema import migrate_core_v2_schema
 from .store_attachments import _StoreAttachmentsMixin
 from .store_cleanups import _StoreCleanupsMixin
-from .store_connection import configure_connection, open_ordinary_store, tighten_ordinary_store
+from .store_connection import configure_connection, initialize_schema, open_ordinary_store, tighten_ordinary_store
 from .store_lifecycle import _StoreLifecycleMixin
 from .store_reclaim import _StoreReclaimMixin
 from .store_refresh import _StoreRefreshMixin
 from .store_rounds import _StoreRoundsMixin
-from .store_writer_epoch import StoreWriterEpoch
+from .store_writer_epoch import FirstEnrollmentStoreLock, StoreWriterEpoch
 
 __all__ = [
     "ACTIVE_DEDUP_STATUSES",
@@ -112,65 +112,67 @@ class TaskStoreV2(
 ):
     """Thread-safe SQLite store implementing ``agent-dispatch`` core_v2."""
 
-    def __init__(self, db_path: Path | str, *, writer_epoch: QueueWriterAccess | None = None) -> None:
+    def __init__(
+        self, db_path: Path | str, *,
+        writer_epoch: QueueWriterAccess | None = None,
+        first_enrollment: FirstEnrollmentAdmission | None = None,
+    ) -> None:
         self._db_path = Path(db_path)
         self._writer_scope: StoreWriterEpoch | None = None
-        if writer_epoch is None:
-            self._lock: AbstractContextManager[object] = threading.RLock()
-            self._conn = open_ordinary_store(self._db_path)
-        else:
-            if writer_epoch.database != self._db_path.absolute():
-                raise WriterEpochRefused("supervisor database does not match the selected writer epoch")
-            self._writer_scope = StoreWriterEpoch(writer_epoch)
-            self._lock = self._writer_scope
-            self._conn = self._writer_scope.connection
-        try:
-            with self._lock:
-                self._initialize()
-                if self._writer_scope is None:
-                    tighten_ordinary_store(self._db_path)
-                else:
-                    self._writer_scope.tighten_permissions()
-        except BaseException:
-            self.close()
-            raise
+        self._legacy_scope: FirstEnrollmentStoreLock | None = None
+        self._lock: AbstractContextManager[object]
+        if writer_epoch is not None and first_enrollment is not None:
+            raise WriterEpochRefused("supervisor cannot select legacy admission and a writer epoch together")
+        with first_enrollment.checkout() if first_enrollment is not None else nullcontext():
+            if first_enrollment is not None:
+                self._legacy_scope = FirstEnrollmentStoreLock(self._db_path, first_enrollment)
+                self._lock = self._legacy_scope
+                self._conn = self._legacy_scope.connection
+            elif writer_epoch is None:
+                self._lock = threading.RLock()
+                self._conn = open_ordinary_store(self._db_path)
+            else:
+                if writer_epoch.database != self._db_path.absolute():
+                    raise WriterEpochRefused("supervisor database does not match the selected writer epoch")
+                self._writer_scope = StoreWriterEpoch(writer_epoch)
+                self._lock = self._writer_scope
+                self._conn = self._writer_scope.connection
+            try:
+                with self._lock:
+                    self._initialize()
+                    if self._writer_scope is None:
+                        tighten_ordinary_store(self._db_path)
+                    else:
+                        self._writer_scope.tighten_permissions()
+            except BaseException:
+                self.close()
+                raise
+
+    def close_for_first_enrollment(self) -> None:
+        if self._legacy_scope is None:
+            raise WriterEpochRefused("supervisor did not opt into legacy writer admission")
+        self._legacy_scope.close_for_enrollment()
+
+    def adopt_first_writer_epoch(self, attempt: str, epoch: QueueWriterEpoch) -> None:
+        if self._legacy_scope is None:
+            raise WriterEpochRefused("supervisor did not opt into legacy writer admission")
+        with self._legacy_scope.transition(attempt, epoch) as connection:
+            self._conn = connection
 
     def _initialize(self) -> None:
         configure_connection(self._conn)
         with self._lock:
-            migrate_core_v2_schema(self._conn)
-            att_cols = {
-                str(r["name"]) for r in self._conn.execute("PRAGMA table_info(task_attachments)")
-            }
-            self._attachments_has_legacy_session_id = "session_id" in att_cols
-            task_cols = {
-                str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)")
-            }
-            self._legacy_task_cols: frozenset[str] = frozenset(
-                task_cols
-                & {"owner_session_id", "attempts", "lease_expires_at", "generation", "completed_by"}
-            )
-            self._admission_cols: frozenset[str] = frozenset(
-                task_cols
-                & {
-                    "hold_reason",
-                    "awaiting_steer",
-                    "kind",
-                    "execution_mode",
-                    "requires",
-                    "excludes",
-                    "target_worktree",
-                    "target_session_id",
-                }
-            )
-            self._has_relevance_closeouts_table = (
-                self._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                    "AND name = 'task_relevance_closeouts' LIMIT 1"
-                ).fetchone()
-                is not None
-            )
+            (
+                self._attachments_has_legacy_session_id,
+                self._legacy_task_cols,
+                self._admission_cols,
+                self._has_relevance_closeouts_table,
+            ) = initialize_schema(self._conn)
+
     def close(self) -> None:
+        if self._legacy_scope is not None:
+            self._legacy_scope.close()
+            return
         if self._writer_scope is not None:
             self._writer_scope.close()
             return

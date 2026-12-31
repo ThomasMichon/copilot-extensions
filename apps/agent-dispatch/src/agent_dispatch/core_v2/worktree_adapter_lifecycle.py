@@ -38,6 +38,7 @@ class _WorktreesLifecycleMixin:
     if TYPE_CHECKING:
         _runner: CommandRunner
         _timeout_s: float
+        _release_timeout_s: float
         _reconcile_timeout_s: float
         _capability_cache_ttl_s: float
         _capability_failure_cooldown_s: float
@@ -437,9 +438,9 @@ class _WorktreesLifecycleMixin:
 
         def _rem() -> float:
             if timeout_budget_s is None:
-                return self._timeout_s
+                return self._release_timeout_s
             left = float(timeout_budget_s) - max(0.0, self._clock() - started)
-            return min(self._timeout_s, max(1.0, left)) if left > 0.0 else 0.0
+            return min(self._release_timeout_s, max(1.0, left)) if left > 0.0 else 0.0
 
         argv = [*self._prefix(), "-p", project, "rehydrate", worktree_id]
         if paired:
@@ -577,9 +578,9 @@ class _WorktreesLifecycleMixin:
             "--json",
         ]
         eff_timeout = (
-            min(self._timeout_s, max(1.0, float(timeout_budget_s)))
+            min(self._release_timeout_s, max(1.0, float(timeout_budget_s)))
             if timeout_budget_s is not None
-            else self._timeout_s
+            else self._release_timeout_s
         )
         try:
             res = self._runner(argv, eff_timeout)
@@ -632,9 +633,9 @@ class _WorktreesLifecycleMixin:
 
         def _rem() -> float:
             if timeout_budget_s is None:
-                return self._timeout_s
+                return self._release_timeout_s
             left = float(timeout_budget_s) - max(0.0, self._clock() - started)
-            return min(self._timeout_s, max(1.0, left)) if left > 0.0 else 0.0
+            return min(self._release_timeout_s, max(1.0, left)) if left > 0.0 else 0.0
 
         argv = [
             *self._prefix(),
@@ -784,9 +785,9 @@ class _WorktreesLifecycleMixin:
             "--json",
         ]
         eff_timeout = (
-            min(self._timeout_s, max(1.0, float(timeout_budget_s)))
+            min(self._release_timeout_s, max(1.0, float(timeout_budget_s)))
             if timeout_budget_s is not None
-            else self._timeout_s
+            else self._release_timeout_s
         )
         res = self._runner(argv, eff_timeout)
         payload = _extract_last_json_object(res.stdout or "")
