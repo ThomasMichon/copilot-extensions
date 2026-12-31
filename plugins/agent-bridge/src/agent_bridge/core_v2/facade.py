@@ -954,7 +954,7 @@ class CoreV2SessionFacade(
 
         with self._exact_end_fence_scope(sid):
             async with self._turn_lock_for(sid):
-                replay = await self._require_current_end_replay(sid, dedup_key, claim=False)
+                replay = await self._require_current_end_replay(sid, dedup_key, claim=False, require_known_target=True)
                 self._reconcile_pending_receipt_turns(sid)
                 fresh = self._require_record(sid)
                 if extra_busy_check is not None and extra_busy_check():
@@ -981,9 +981,10 @@ class CoreV2SessionFacade(
                 discovered = actor.snapshot()
                 if dedup_key is not None and discovered.launch_id is not None:
                     self._sync_record(discovered)
-                if replay := await self._require_current_end_replay(sid, dedup_key):
+                if replay := await self._require_current_end_replay(sid, dedup_key, require_known_target=True):
                     return await self._retire_ended_session(sid, replay, check_busy=check_idle)
-                snap = await actor.stop_if_idle(dedup_key=dedup_key, extra_busy_check=stop_busy_check)
+                absence = {"require_absent": True} if dedup_key is not None and discovered.launch_id is None else {}
+                snap = await actor.stop_if_idle(dedup_key=dedup_key, extra_busy_check=stop_busy_check, **absence)
                 self._require_stopped_end_snapshot(snap, actor)
                 self._sync_record(snap, background_recovery_enabled=False)
                 return await self._retire_ended_session(sid, snap, check_busy=check_idle)

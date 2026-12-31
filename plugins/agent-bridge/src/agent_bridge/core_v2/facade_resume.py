@@ -128,7 +128,7 @@ class _FacadeResumeMixin:
 
         def require_known_launch(launch_id: str | None, actor: SessionActor | None) -> None:
             if require_known_target and launch_id is None and not (
-                actor is not None and actor._confirmed_stopped and actor.snapshot().launch_id is None
+                actor is not None and (actor._confirmed_stopped or actor.last_reattach_absent) and actor.snapshot().launch_id is None
                 and not self._is_starting(sid, actor=actor)
             ):
                 raise TransportUnavailableError("session-end-target-unconfirmed")

@@ -93,6 +93,32 @@ async def test_keyed_end_absence_guard_does_not_discover_an_unbound_host(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+async def test_keyed_idle_absence_guard_refuses_a_later_host(tmp_path: Path, pending: bool) -> None:
+    from agent_bridge.core_v2.engine import SessionEngine
+    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+
+    sid, key = "conditional-absent-end", "old-idle-end"
+    transport = _FakeVenueTransport()
+    engine = SessionEngine(tmp_path / "engine.db", driver_factory=_extract_driver)
+    try:
+        actor = engine.register_session(session_id=sid, transport=transport, secret_hex=_SECRET_A)
+        assert await actor.try_reattach(passive=True) is None and actor.last_reattach_absent
+        assert not actor._confirmed_stopped
+        if pending:
+            engine._store.acquire(scope=f"session:{sid}", dedup_key=key, kind="stop", payload={})
+        replacement = HostRegistration(sid, "new-host-after-absence", 51000, 2000)
+        transport.registrations.append(replacement)
+        with pytest.raises(RuntimeError, match="session-end-target-unconfirmed"):
+            await actor.stop_if_idle(dedup_key=key, require_absent=True)
+        assert transport.stops == 0 and transport.registrations == [replacement]
+        assert (await actor.stop()).state is SessionState.STOPPED
+        assert transport.stops == 1
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "same", "unknown", "changed-profile", "late-profile", "missing-profile", "foreign-owner",
     "same-endpoint", "changed-host", "changed-cursor", "lost-owner",
@@ -463,6 +489,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, registration.launch_id, 0, 0, None)
             actor = SimpleNamespace(
                 snapshot=lambda: snapshot, is_stopping=False, is_starting=False, driver=None, _confirmed_stopped=False,
+                last_reattach_absent=False,
             )
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
