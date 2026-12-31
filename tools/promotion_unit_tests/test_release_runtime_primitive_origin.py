@@ -33,6 +33,24 @@ def test_runtime_source_closure_includes_native_components() -> None:
     assert {RUNTIME + "versioned_runtime_leases.py", slot_binding} <= decisions
 
 
+@pytest.mark.parametrize(("entrypoint", "alternate"), [
+    ("versioned_runtime_source", "_versioned_runtime.py"),
+    ("versioned_runtime_construction", "installation-context/installation_context.py"),
+    ("versioned_runtime_construction", "installer_engine_footprint.py"),
+])
+def test_release_closure_rejects_packaged_only_origins_in_source(
+    tmp_path: Path, entrypoint: str, alternate: str,
+) -> None:
+    source = RUNTIME + entrypoint + ".py"
+    shadow = tmp_path / RUNTIME / alternate
+    shadow.parent.mkdir(parents=True)
+    (tmp_path / source).write_bytes((ROOT / source).read_bytes())
+    shadow.write_text("# packaged layout fixture\n", encoding="utf-8")
+    with pytest.raises(UnitEvidenceError, match="packaged-only release implementation shadows qualified source") as exc:
+        helper_closure(tmp_path, entrypoints=(entrypoint,))
+    assert str(exc.value).endswith(RUNTIME + alternate)
+
+
 def test_native_loader_keeps_execution_on_the_qualified_read_path() -> None:
     source = _loader('"component"', "source", "module", "ImportError()", read="native_path(source)")
     namespace, execution = ast.parse(source).body[-2:]
