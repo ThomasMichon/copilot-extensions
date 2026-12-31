@@ -31,6 +31,7 @@ from .config import (
 )
 from .control_authority import ControlAuthority, as_control_authority
 from .coordinator import create_app
+from .coordinator_writer_stores import require_ordinary_side_stores
 from .epoch_task_queue import EpochTaskQueue
 from .queue import TaskQueue
 from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, require_unenrolled_queue
@@ -126,6 +127,8 @@ def build_app(
     database = Path(cfg.db_path).expanduser()
     if native is not None and writer_epoch is not native.writer_epoch:
         raise WriterEpochRefused("native coordinator requires its admitted writer epoch")
+    if native is None:
+        require_ordinary_side_stores(database)
     if writer_epoch is None:
         require_unenrolled_queue(database)
     elif writer_epoch.database != database.absolute():
@@ -188,7 +191,7 @@ def build_app(
         ),
         consumer_telemetry=telemetry_policy,
         local_control_ipc=local_control_ipc,
-        native_lifecycle=native is not None,
+        native_writers=None if native is None else native.writer_stores,
     )
     from .source_start import behavior_identity, config_identity
 
@@ -565,16 +568,13 @@ def _serve(
         if native is None:
             app = build_app(cfg, local_control_ipc=_local_control_server is not None)
         else:
-            lease = native.writer_epoch.acquire()
-            try:
+            with native.writer_stores.checkout(native.database_identities):
                 if not native.owns_route():
                     raise WriterEpochRefused("native coordinator route changed before application startup")
                 app = build_app(
                     cfg, local_control_ipc=_local_control_server is not None,
                     writer_epoch=native.writer_epoch, native=native,
                 )
-            finally:
-                lease.close()
         if _local_control_server is not None:
             _local_control_server.set_app(app)
         # Stage C: pre-bind the listening socket ourselves so we can capture the

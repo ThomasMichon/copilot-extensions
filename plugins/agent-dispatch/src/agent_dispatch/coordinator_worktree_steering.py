@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -11,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .events import EventBus
 from .queue_records import TaskError
 from .queue_worktree_steering import WorktreeSteerStore
+from .queue_writer_epoch import WriterEpochRefused
 
 
 class PostWorktreeSteerBody(BaseModel):
@@ -80,6 +80,8 @@ class WithdrawWorktreeSteerBody(BaseModel):
 
 def _http_error(exc: TaskError) -> HTTPException:
     msg = str(exc)
+    if isinstance(exc, WriterEpochRefused):
+        return HTTPException(status_code=409, detail=msg)
     if msg.startswith("no active steering") or msg.startswith("no answered steering"):
         return HTTPException(status_code=404, detail=msg)
     if (
@@ -93,10 +95,9 @@ def _http_error(exc: TaskError) -> HTTPException:
 
 def register_worktree_steering_routes(
     app: FastAPI,
-    db_path: str | Path,
+    store: WorktreeSteerStore,
     bus: EventBus,
 ) -> None:
-    store = WorktreeSteerStore(db_path)
     app.state.worktree_steers = store
 
     def _emit(event_type: str, record: dict[str, Any]) -> None:
