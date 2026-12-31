@@ -48,7 +48,7 @@ def is_local_route(resolver: Any, host: str) -> bool:
 
 
 def _declared_machine_routes(
-    state: Any, excluded: list[str],
+    state: Any, excluded: list[str], *, require_ssh_ready: bool = True,
 ) -> tuple[dict[str, str], dict[str, dict[str, Any]], set[str]]:
     resolver = state.resolver
     local = getattr(getattr(resolver, "_local_machine", None), "key", None)
@@ -97,6 +97,7 @@ def _declared_machine_routes(
             reason = (
                 "excluded" if exclusions.intersection(route_names)
                 else None if local_route
+                else None if not require_ssh_ready
                 else "declared_route_unavailable" if not environments
                 else "declared_route_not_ready" if getattr(machine, "ssh_ready", False) is not True
                 else None
@@ -139,22 +140,31 @@ def _declared_machine_routes(
 
 
 def declared_bridge_routes(
-    state: Any, excluded: list[str],
+    state: Any, excluded: list[str], *, require_ssh_ready: bool = True,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """Return declared Bridge host routes without optional placement/namespace providers."""
     exclusions = {value.casefold() for value in excluded}
-    routes, observations, known_names = _declared_machine_routes(state, excluded)
+    routes, observations, known_names = _declared_machine_routes(
+        state, excluded, require_ssh_ready=require_ssh_ready,
+    )
     if any(value not in known_names for value in exclusions):
         raise ValueError("fleet exclusion does not name a declared machine, route or venue")
     return sorted(routes), observations
 
 
 def declared_sources(
-    state: Any, excluded: list[str],
+    state: Any,
+    excluded: list[str],
+    *,
+    require_ssh_ready: bool = True,
+    extra_known_names: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, Any]]:
     resolver = state.resolver
     exclusions = {value.casefold() for value in excluded}
-    routes, observations, known_names = _declared_machine_routes(state, excluded)
+    routes, observations, known_names = _declared_machine_routes(
+        state, excluded, require_ssh_ready=require_ssh_ready,
+    )
+    known_names.update(extra_known_names)
     machines = getattr(resolver, "machines", {})
     if not isinstance(machines, dict):
         machines = {}

@@ -1,0 +1,9 @@
+{
+  "comment": "Add authorized Hub-to-Spoke WebSocket fleet bridge inventory reflection and local-direct/Hub-reflected fleet discovery with zero SSH fan-out",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
