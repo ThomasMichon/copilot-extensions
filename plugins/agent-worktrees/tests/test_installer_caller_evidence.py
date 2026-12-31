@@ -533,14 +533,14 @@ def test_clipped_tail_boundary_cannot_spoof_terminal_phase(
     assert "installer_tail" not in caller["phases"]
 
 
-@pytest.mark.parametrize("header", [b"client_secret:\n", b"api_key:\n", b"access_token:\n", b"ret:\n"])
+@pytest.mark.parametrize("header", [b"client_secret:\n", b"client_secret:\x1b[0m\n", b"api_key:\n", b"access_token:\n", b"ret:\n"])
 def test_tail_boundary_credential_header_omits_value_after_blank_and_chain(
     tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
     header: bytes,
 ) -> None:
     monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
     ending = b"RuntimeError: safe final failure\n"
-    records = header + b"\napi_key:\n\nRuntimeError: leaked-boundary-value\n" + ending
+    records = header + b"\xff\napi_key:\x1b[0m\n\nRuntimeError: leaked-boundary-value\n" + ending
     padding = b"p" * (4096 - len(records))
     data = b"prefix\n" + padding + records
     with (tmp_path / "out-cred-boundary").open("wb") as stream:
@@ -555,6 +555,26 @@ def test_tail_boundary_credential_header_omits_value_after_blank_and_chain(
     diag = res.diagnostics["caller_output"]["diagnostic"]
     assert diag == "RuntimeError: safe final failure"
     assert "leaked-boundary-value" not in diag
+
+    # Prefix path: replacement-only record (\xff) and ANSI reset after credential header.
+    prefix_data = (
+        b"client_secret:\n\xff\nRuntimeError: confidential-value\n"
+        b"client_secret:\x1b[0m\nRuntimeError: ansi-hdr-value\n"
+        b"RuntimeError: safe prefix failure\n"
+    )
+    with (tmp_path / "out-cred-prefix").open("wb") as stream:
+        pres = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.buffer.write({prefix_data!r}); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-dispatch", output_fd=stream.fileno(),
+        )
+    assert pres.rc == 1
+    assert pres.diagnostics is not None
+    pdiag = pres.diagnostics["caller_output"]["diagnostic"]
+    assert pdiag == "RuntimeError: safe prefix failure"
+    assert "confidential-value" not in pdiag
+    assert "ansi-hdr-value" not in pdiag
 
 
 def test_unusable_tail_falls_back_to_usable_prefix_diagnostic(

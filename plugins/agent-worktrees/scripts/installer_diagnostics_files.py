@@ -230,14 +230,21 @@ def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
         handle.write(data)
 
 
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def _clean_hdr(r: str) -> str:
+    return _ANSI.sub("", r).replace("\ufffd", "").strip()
+
+
 def _tail_record_is_blank(r: str) -> bool:
-    return not r.replace("\ufffd", "").strip()
+    return not _clean_hdr(r)
 
 
 def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
     recs = iter(text.split("\n"))
     first = next((r for r in recs if not _tail_record_is_blank(r)), "")
-    c = "".join(first.casefold().split()).lstrip("\ufffd")
+    c = "".join(_clean_hdr(first).casefold().split())
     omit = split_header.search(first) is not None or (
         bool(c) and (c.endswith((":", "=")) or any(m.endswith(c) for m in ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")))
     )
@@ -245,7 +252,8 @@ def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
     for r in recs:
         if omit and _tail_record_is_blank(r):
             continue
-        hdr = split_header.search(r) is not None or (_CRED.search(r) is not None and r.rstrip().endswith((":", "=")))
+        p = _clean_hdr(r)
+        hdr = split_header.search(p) is not None or (_CRED.search(p) is not None and p.endswith((":", "=")))
         if not (omit or hdr):
             kept.append(r)
         omit = hdr
@@ -287,17 +295,18 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
                 continue
         if line[:1] in " \t" and idx + 1 < len(lines) and _CARET.match(lines[idx + 1]):
             continue
-        s = " ".join(line.split())
-        if not s:
+        if _tail_record_is_blank(line):
             continue
-        if _CRED.search(s):
-            cred_next = s.endswith((":", "="))
+        p = " ".join(_clean_hdr(line).split())
+        if _CRED.search(p):
+            cred_next = p.endswith((":", "="))
             continue
         if cred_next:
             cred_next = False
             continue
         if any(ord(ch) < 32 and ch != "\t" or ord(ch) == 127 for ch in line):
             continue
+        s = " ".join(line.split())
         if _SAFE_DIAG.fullmatch(s) and _KNOWN_DIAG.match(s):
             kept.append(s)
     return kept
