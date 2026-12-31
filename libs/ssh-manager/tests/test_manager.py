@@ -531,6 +531,38 @@ class TestConnectionManagerDirect:
         await manager.disconnect("no-such-host")
 
     @pytest.mark.asyncio
+    async def test_confirmed_disconnect_retries_cancelled_stdio_cleanup(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        info = await manager.ensure_connected("test-host", source)
+        process = SimpleNamespace(stdin=None, returncode=None, wait=AsyncMock(side_effect=TimeoutError))
+        child = cast(asyncio.subprocess.Process, process)
+        info.child_processes.append(child)
+        monkeypatch.setattr(manager_module, "terminate_ssh_process_tree", AsyncMock())
+        await manager.close_stdio_channel("test-host", child)
+        assert info.child_processes == [child]
+
+        async def exited(proc: asyncio.subprocess.Process, **_kwargs: object) -> None:
+            assert proc is child
+            process.returncode = 0
+
+        terminate = AsyncMock(side_effect=asyncio.CancelledError)
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        with pytest.raises(asyncio.CancelledError):
+            await manager.disconnect("test-host", require_exit=True)
+        with pytest.raises(RuntimeError, match="disconnect is pending"):
+            await manager.ensure_connected("test-host", source)
+        assert info.child_processes == [child] and not manager.list_connections()
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", exited)
+        await manager.disconnect("test-host", require_exit=True)
+        assert not info.child_processes
+        assert await manager.ensure_connected("test-host", source) is not info
+        await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
     async def test_list_connections(self, win_platform: PlatformInfo) -> None:
         """list_connections returns all active connections."""
         manager = ConnectionManager(platform=win_platform)

@@ -32,7 +32,7 @@ from .confirmed_forwards import (
     ForwardConfirmationError, confirm_session_forwards, session_forward_pairs,
 )
 from .connection_info import ConnectionInfo as ConnectionInfo
-from .connection_info import carrier_transport_identity as _carrier_transport_identity
+from .connection_info import DirectConnectionRetirement, carrier_transport_identity as _carrier_transport_identity
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .manager_redaction import (
     HostPolicy,
@@ -147,6 +147,7 @@ class ConnectionManager:
         # Host keys ever used under the policy: it stays on for them, whoever calls.
         self._redacted_hosts = frozenset()
         self._connections: dict[str, ConnectionInfo] = {}
+        self._direct_retirement = DirectConnectionRetirement()
         self._carriers: dict[str, PersistentCarrier] = {}
         self._carrier_hosts: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -192,6 +193,8 @@ class ConnectionManager:
         redact = redact_diagnostics
         lock = await self._get_lock(host)
         async with lock:
+            if host in self._direct_retirement.pending:
+                raise RuntimeError("SSH disconnect is pending")
             existing = self._connections.get(host)
             forwards = (
                 list(existing.port_forwards)
@@ -765,7 +768,7 @@ class ConnectionManager:
             except (TimeoutError, asyncio.TimeoutError):
                 await terminate_ssh_process_tree(proc)
         info = self._connections.get(host)
-        if info is not None and proc in info.child_processes:
+        if proc.returncode is not None and info is not None and proc in info.child_processes:
             info.child_processes.remove(proc)
 
     async def acquire_carrier(
@@ -899,12 +902,17 @@ class ConnectionManager:
         }
 
     @policy_exit("close")
-    async def disconnect(self, host: str, *, redact_diagnostics: Policy = False) -> None:
-        """Tear down the master connection for a host (``redact_diagnostics``:
-        see the class docstring)."""
+    async def disconnect(self, host: str, *, redact_diagnostics: Policy = False, require_exit: bool = False) -> None:
+        """Disconnect a host; require_exit retains a quiesced direct connection until reap."""
         lock = await self._get_lock(host)
         async with lock:
-            await self._disconnect_unlocked(host, redact=redact_diagnostics)
+            if require_exit or host in self._direct_retirement.pending:
+                await self._direct_retirement.disconnect(
+                    host, self._connections, self._carriers,
+                    functools.partial(_terminate_process_tree, redact=redact_diagnostics),
+                )
+            else:
+                await self._disconnect_unlocked(host, redact=redact_diagnostics)
 
     async def _disconnect_unlocked(self, host: str, *, redact: Policy = False) -> None:
         """Disconnect without acquiring the lock (caller holds it)."""
@@ -980,6 +988,6 @@ class ConnectionManager:
 
     async def disconnect_all(self) -> None:
         """Disconnect all hosts. Use during shutdown."""
-        hosts = list(self._connections.keys())
+        hosts = tuple(dict.fromkeys((*self._connections, *self._direct_retirement.pending)))
         for host in hosts:
             await self.disconnect(host)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -49,3 +50,31 @@ def carrier_transport_identity(info: ConnectionInfo) -> str:
         sort_keys=True,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+class DirectConnectionRetirement:
+    """Keep retired direct connections out of admission until their children exit."""
+
+    def __init__(self) -> None:
+        self.pending: dict[str, ConnectionInfo] = {}
+
+    async def disconnect(
+        self, host: str, active: dict[str, ConnectionInfo], carriers: Collection[str],
+        terminate: Callable[[asyncio.subprocess.Process], Awaitable[None]],
+    ) -> None:
+        info = self.pending.get(host)
+        if info is None:
+            info = active.get(host)
+            if info is None:
+                return
+            if info.multiplexed or info.master_process is not None or carrier_transport_identity(info) in carriers:
+                raise RuntimeError("Confirmed SSH disconnect requires an owned direct connection")
+            self.pending[host] = active.pop(host)
+        for child in tuple(info.child_processes):
+            if child.returncode is None:
+                await terminate(child)
+            if child.returncode is None:
+                raise TimeoutError("SSH child exit was not confirmed")
+            if child in info.child_processes:
+                info.child_processes.remove(child)
+        del self.pending[host]

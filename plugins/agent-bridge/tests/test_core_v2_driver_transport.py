@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -737,6 +737,51 @@ async def test_mesh_end_drain_joins_unwinding_command_and_can_roll_back(permanen
             commit()
     finally:
         finish.set()
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mesh_profile_remains_until_owned_ssh_child_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ssh_manager import manager as ssh_manager_module
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2.mesh_profile import drain_venue_mesh_commands
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64, b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    config = mesh.ssh_config().config_file
+    assert config is not None
+    filename = Path(config)
+    owner = await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+    child = SimpleNamespace(returncode=None)
+    owner.child_processes.append(cast(Any, child))
+    attempts = 0
+
+    async def terminate(proc: Any, **_kwargs: Any) -> None:
+        nonlocal attempts
+        assert proc is child and filename.is_file()
+        attempts += 1
+        if attempts == 2:
+            proc.returncode = 0
+
+    monkeypatch.setattr(ssh_manager_module, "_terminate_process_tree", terminate)
+    try:
+        with pytest.raises(TransportUnavailableError, match="ssh-profile-cleanup-unconfirmed"):
+            async with drain_venue_mesh_commands(venue, timeout=1):
+                pytest.fail("profile retirement advanced with a live SSH child")
+        assert filename.is_file() and child in owner.child_processes
+        with pytest.raises(RuntimeError):
+            await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+        async with drain_venue_mesh_commands(venue, timeout=1) as commit:
+            assert not filename.exists() and attempts == 2
+            assert commit is not None
+            commit()
+    finally:
+        child.returncode = 0
         await venue.aclose()
 
 
