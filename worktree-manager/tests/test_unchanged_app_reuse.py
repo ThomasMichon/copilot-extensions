@@ -92,6 +92,7 @@ def _stamp_installed_app(
     )
     (sp / top_mod).mkdir(parents=True, exist_ok=True)
     (sp / top_mod / "__init__.py").write_text("# pkg\n", encoding="utf-8")
+    (sp / top_mod / "__main__.py").write_text("def main(): return 0\n", encoding="utf-8")
     (app_root / "current-version").write_text(version + "\n", encoding="utf-8")
     (app_root / "last-known-good").write_text(version + "\n", encoding="utf-8")
     if component != "worktree-manager":
@@ -144,14 +145,15 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
     always_pub = lambda _s, _d: True
     deadline = time.monotonic() + 30.0
 
-    # 1. Exact commit match (no-op): every installed healthy component is reusable.
+    # 1. Exact commit match (no-op): universal/non-Bridge healthy apps are reusable;
+    #    agent-bridge is conservatively excluded so its __source-start reconciliation still runs.
     resolved_c1 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, t1, c1, main_head=c1)
     found_c1 = reuse.find_reusable_applications(
         apps, ("agent-vault", "agent-bridge", "agent-worktrees"),
         resolved=resolved_c1, extras={}, deadline=deadline,
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     )
-    assert set(found_c1) == {"agent-vault", "agent-bridge", "agent-worktrees"}
+    assert set(found_c1) == {"agent-vault", "agent-worktrees"}
 
     # 2. Cross-commit incremental update (only agent-bridge changed): vault & worktrees reusable, bridge NOT.
     resolved_c2 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c2, t2, c2, main_head=c2)
@@ -301,12 +303,22 @@ def test_unhealthy_mismatched_or_forced_slots_never_reuse_and_never_veto(tmp_pat
     ) is None
     uv_lock.write_text("version = 1\n", encoding="utf-8")
 
-    # Missing installed package in site-packages -> returns None.
+    # Missing declared entrypoint submodule (__main__.py) while __init__.py exists -> returns None.
     sp = (
         slot_dir / ".venv" / "Lib" / "site-packages"
         if os.name == "nt"
         else slot_dir / ".venv" / "lib" / "python3.12" / "site-packages"
     )
+    entry_mod = sp / "agent_vault" / "__main__.py"
+    entry_mod.unlink()
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    entry_mod.write_text("def main(): return 0\n", encoding="utf-8")
+
+    # Missing installed package __init__.py -> returns None.
     pkg_init = sp / "agent_vault" / "__init__.py"
     pkg_init.unlink()
     assert reuse.installed_slot_if_reusable(
@@ -315,6 +327,25 @@ def test_unhealthy_mismatched_or_forced_slots_never_reuse_and_never_veto(tmp_pat
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
     pkg_init.write_text("# pkg\n", encoding="utf-8")
+
+    # Empty distributions receipt -> rejected (returns None).
+    empty_dist = json.loads(saved_app_json)
+    empty_dist["construction"]["wheel_inputs"]["distributions"] = {}
+    app_json.write_text(json.dumps(empty_dist), encoding="utf-8")
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    app_json.write_text(saved_app_json, encoding="utf-8")
+
+    # Linux systemd user unit present for retirement-eligible machine-gated plugin -> blocks reuse.
+    fake_home = tmp_path / "linux-home"
+    unit_dir = fake_home / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "agent-vault.service").write_text("[Unit]\n", encoding="utf-8")
+    assert reuse._has_linux_systemd_unit("agent-vault", home=fake_home, platform_name="linux") is True
+    assert reuse._has_linux_systemd_unit("agent-vault", home=fake_home, platform_name="win32") is False
 
     # Missing install-success.json -> returns None for non-Manager apps.
     (slot_dir / "install-success.json").unlink()
@@ -533,8 +564,13 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     assert "--skip-modules" in suite_inc.arguments and "agent-vault" in suite_inc.arguments
     assert synced_commits == [c2]
 
-    # 2. No-op update (c1 -> c1, all apps healthy at exact commit): zero prepare_applications calls,
-    #    all_runtimes_current=True, main-marketplace still synced.
+    # 2. No-op update (c1 -> c1) when only universal/reusable apps are in inventory:
+    #    zero prepare_applications calls, all_runtimes_current=True, main-marketplace still synced.
+    inventory_no_bridge = {
+        **inventory,
+        "entries": [row for row in inventory["entries"] if row["id"] != "agent-bridge"],
+    }
+    monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory_no_bridge)
     prepared_calls.clear()
     synced_commits.clear()
     resolved_c1 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, t1, c1, main_head=c1)
@@ -542,6 +578,15 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     assert suite_noop.all_runtimes_current is True
     assert prepared_calls == []
     assert synced_commits == [c1]
+
+    # 2b. When agent-bridge is in inventory on a no-op commit, Bridge is excluded from reuse so
+    #     serving-state reconciliation still runs while agent-vault stays skipped.
+    monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory)
+    prepared_calls.clear()
+    suite_with_bridge = runtime_source_update.prepare_suite(None, ["--auto"], runtime_source=resolved_c1)
+    assert suite_with_bridge.all_runtimes_current is False
+    assert prepared_calls == [("agent-bridge", "agent-worktrees")]
+    assert "--skip-modules" in suite_with_bridge.arguments and "agent-vault" in suite_with_bridge.arguments
 
     # 3. With --force: disables reuse and prepares ALL 3 apps.
     prepared_calls.clear()

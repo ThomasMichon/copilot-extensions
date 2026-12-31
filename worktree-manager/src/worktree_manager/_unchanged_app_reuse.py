@@ -31,6 +31,16 @@ _DIST_SEP_RE = re.compile(r"[-_.]+")
 _SHARED_CHANGE_PREFIXES = ("libs/", "tools/")
 _SHARED_CHANGE_FILES = frozenset({"pyproject.toml"})
 _MAX_JSON_BYTES = 4 << 20
+# Bridge is explicitly excluded from current-version skips in update_runtime_plan.py
+# so its __source-start callback always reconciles serving state.
+_NON_REUSABLE_COMPONENTS = frozenset({"agent-bridge"})
+_LINUX_RETIREMENT_UNITS: Mapping[str, tuple[str, ...]] = {
+    "agent-codespaces": ("agent-codespaces-owner.service",),
+    "agent-bridge": ("agent-bridge.service",),
+    "agent-dispatch": ("agent-dispatch.service", "agent-dispatch-supervisor.service"),
+    "agent-vault": ("agent-vault.service",),
+    "agent-index": ("agent-index.service", "agent-index-engine.service"),
+}
 
 IsCompleteFn = Callable[[Path, str, str], bool]
 PublicationCurrentFn = Callable[[Path, dict[str, Any]], bool]
@@ -284,11 +294,39 @@ def _component_unchanged_across_commits(
     return True
 
 
+def _has_linux_systemd_unit(component: str, *, home: Path | None = None, platform_name: str | None = None) -> bool:
+    """True on Linux when any retirement-eligible systemd user unit for *component* exists."""
+    plat = sys.platform if platform_name is None else platform_name
+    if not plat.startswith("linux"):
+        return False
+    units = _LINUX_RETIREMENT_UNITS.get(component)
+    if not units:
+        return False
+    systemd_dir = (Path.home() if home is None else home) / ".config" / "systemd" / "user"
+    try:
+        if not os.path.lexists(systemd_dir):
+            return False
+        if _is_indirect(systemd_dir) or not systemd_dir.is_dir():
+            return True
+        for unit in units:
+            if os.path.lexists(systemd_dir / unit):
+                return True
+        for child in systemd_dir.iterdir():
+            if child.name.endswith(".wants") and child.is_dir():
+                for unit in units:
+                    if os.path.lexists(child / unit):
+                        return True
+    except OSError:
+        return True
+    return False
+
+
 def _installed_module_present(venv_dir: Path, module_spec: object) -> bool:
     if not isinstance(module_spec, str) or not module_spec:
         return False
-    top_module = module_spec.partition(":")[0].partition(".")[0]
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top_module):
+    module_path = module_spec.partition(":")[0]
+    parts = module_path.split(".")
+    if not parts or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) for part in parts):
         return False
     site_dirs: list[Path] = []
     if os.name == "nt":
@@ -307,14 +345,28 @@ def _installed_module_present(venv_dir: Path, module_spec: object) -> bool:
             except OSError:
                 return False
     for sp in site_dirs:
-        pkg_dir = sp / top_module
-        if (
-            not _is_indirect(pkg_dir)
-            and pkg_dir.is_dir()
-            and _ordinary_file(pkg_dir / "__init__.py", max_bytes=1 << 20) is not None
-        ):
+        cur = sp
+        parents_ok = True
+        for pkg in parts[:-1]:
+            cur = cur / pkg
+            if (
+                _is_indirect(cur)
+                or not cur.is_dir()
+                or _ordinary_file(cur / "__init__.py", max_bytes=1 << 20) is None
+            ):
+                parents_ok = False
+                break
+        if not parents_ok:
+            continue
+        leaf = parts[-1]
+        if _ordinary_file(cur / f"{leaf}.py", max_bytes=1 << 20) is not None:
             return True
-        if _ordinary_file(sp / f"{top_module}.py", max_bytes=1 << 20) is not None:
+        leaf_dir = cur / leaf
+        if (
+            not _is_indirect(leaf_dir)
+            and leaf_dir.is_dir()
+            and _ordinary_file(leaf_dir / "__init__.py", max_bytes=1 << 20) is not None
+        ):
             return True
     return False
 
@@ -334,6 +386,8 @@ def installed_slot_if_reusable(
     publication_current_fn: PublicationCurrentFn | None = None,
 ) -> str | None:
     """Return the selected installed slot version iff verified healthy and unchanged for *resolved*."""
+    if component in _NON_REUSABLE_COMPONENTS or _has_linux_systemd_unit(component):
+        return None
     if _is_indirect(app_root) or not app_root.is_dir():
         return None
     selected = _read_selector(app_root, "current-version")
@@ -414,7 +468,7 @@ def installed_slot_if_reusable(
         return None
     binding = wheel_inputs.get("binding")
     distributions = wheel_inputs.get("distributions")
-    if not isinstance(binding, dict) or not isinstance(distributions, dict):
+    if not isinstance(binding, dict) or not isinstance(distributions, dict) or not distributions:
         return None
     target = binding.get("target")
     if not isinstance(target, dict):
