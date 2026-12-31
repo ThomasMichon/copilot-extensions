@@ -33,6 +33,7 @@ from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, Tran
 from agent_bridge.session_host import far_side_client
 from agent_bridge.session_host import deferred_cleanup
 from agent_bridge.session_host.ssh_transport import MeshSshTransport
+from test_core_v2_actor import _FakeVenueTransport as _PermissiveVenue
 from test_session_host_v2_auth import _auth, _expected
 from test_private_ssh_forward import _ALIAS, _Runner, runner as runner
 
@@ -73,10 +74,15 @@ _PROFILE = (
 )
 
 
+class _FakeVenueTransport(_PermissiveVenue):
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id)
+
+
 @pytest.mark.asyncio
 async def test_keyed_end_absence_guard_does_not_discover_an_unbound_host(tmp_path: Path) -> None:
     from agent_bridge.core_v2.engine import SessionEngine
-    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+    from test_core_v2_actor import _SECRET_A, _extract_driver
 
     sid = "unbound-keyed-end"
     host = HostRegistration(sid, "different-discovered-host", 51000, 2000)
@@ -117,11 +123,91 @@ async def test_readback_refuses_default_tcp_before_creating_a_forward(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_keyed_end_refuses_a_venue_without_complete_discovery(tmp_path: Path) -> None:
+    from agent_bridge.core_v2.engine import SessionEngine
+    from test_core_v2_actor import _SECRET_A, _extract_driver
+
+    transport = _PermissiveVenue()
+    engine = SessionEngine(tmp_path / "engine.db", driver_factory=_extract_driver)
+    actor = engine.register_session(session_id="unproven-absence", transport=transport, secret_hex=_SECRET_A)
+    try:
+        with pytest.raises(TransportUnavailableError, match="complete-list-unavailable"):
+            await actor._stop_for_end(dedup_key="unproven", launch_id=None, admit=lambda: None)
+        assert not transport.stops
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_witness_is_withdrawn_before_releasing_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.engine import SessionEngine
+    from test_core_v2_actor import _SECRET_A, _extract_driver
+
+    original = HostRegistration("cancelled-witness", "original-launch", 51000, 2000)
+    writing, release_write = asyncio.Event(), asyncio.Event()
+    failed_setup = False
+
+    class HeldWitness(_FakeVenueTransport):
+        async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
+            nonlocal failed_setup
+            if not failed_setup:
+                failed_setup = True
+                witness = asyncio.ensure_future(before_dispatch())
+                try:
+                    await asyncio.wait_for(writing.wait(), 2)
+                    witness.cancel()
+                    await asyncio.sleep(0)
+                    release_write.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await witness
+                finally:
+                    release_write.set()
+                    await asyncio.gather(witness, return_exceptions=True)
+                raise TransportUnavailableError("fixture: stop expired before dispatch")
+            await before_dispatch()
+            return await self.stop_host(reg)
+
+    transport = HeldWitness(registrations=[original])
+    engine = SessionEngine(tmp_path / "engine.db", driver_factory=_extract_driver)
+    actor = engine.register_session(
+        session_id=original.session_id, transport=transport, secret_hex=_SECRET_A,
+        launch_id=original.launch_id, initial_state=SessionState.DISCONNECTED,
+    )
+    run_store = engine._coordinator._run_store
+
+    async def hold_write(operation: Callable[..., object], **kwargs: object) -> object:
+        if operation == engine._store.set_end_stop_attempted and kwargs.get("registration") and not writing.is_set():
+            writing.set()
+            await release_write.wait()
+        return await run_store(operation, **kwargs)
+
+    monkeypatch.setattr(engine._coordinator, "_run_store", hold_write)
+
+    async def end() -> SessionSnapshot:
+        return await actor._stop_for_end(
+            dedup_key="held-witness", launch_id=original.launch_id, admit=lambda: None, require_incumbent=False,
+        )
+
+    try:
+        with pytest.raises(TransportUnavailableError, match="expired before dispatch"):
+            await end()
+        current = engine._store.get(scope=f"session:{original.session_id}", dedup_key="held-witness")
+        assert current is not None and current.status.value == "pending" and current.result is None
+        assert transport.registrations == [original]
+        assert (await end()).state is SessionState.STOPPED and transport.stops == 1
+    finally:
+        release_write.set()
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("original", [False, True])
 async def test_unkeyed_idle_refusal_preserves_ownership_flag_during_lock_wait(tmp_path: Path, original: bool) -> None:
     from agent_bridge.core_v2.engine import SessionEngine
     from agent_bridge.session_manager import SessionBusyError
-    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+    from test_core_v2_actor import _SECRET_A, _extract_driver
 
     transport = _FakeVenueTransport()
     engine = SessionEngine(tmp_path / "engine.db", driver_factory=_extract_driver)
@@ -150,7 +236,7 @@ async def test_unkeyed_idle_refusal_preserves_ownership_flag_during_lock_wait(tm
 @pytest.mark.parametrize("pending", [False, True])
 async def test_keyed_idle_absence_guard_refuses_a_later_host(tmp_path: Path, pending: bool) -> None:
     from agent_bridge.core_v2.engine import SessionEngine
-    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+    from test_core_v2_actor import _SECRET_A, _extract_driver
 
     sid, key = "conditional-absent-end", "old-idle-end"
     transport = _FakeVenueTransport()
@@ -180,7 +266,7 @@ async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending
     from agent_bridge.core_v2.engine import SessionEngine
     from agent_bridge.core_v2.operations import OperationConflictError, OperationStatus
     from agent_bridge.session_manager import SessionBusyError
-    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+    from test_core_v2_actor import _SECRET_A, _extract_driver
 
     sid, key = "locked-end", "original-end"
     original = HostRegistration(sid, "original-launch", 51000, 2000)
@@ -261,7 +347,7 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
 ) -> None:
     from agent_bridge.core_v2.engine import SessionEngine
     from agent_bridge.core_v2.reconciler import RegistrationReconciler
-    from test_core_v2_actor import _FakeDriver, _FakeVenueTransport, _SECRET_A, _extract_driver
+    from test_core_v2_actor import _FakeDriver, _SECRET_A, _extract_driver
 
     transport = _FakeVenueTransport()
 
@@ -328,7 +414,7 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
 @pytest.mark.parametrize("gone", [False, True])
 async def test_keyed_end_retry_settles_an_unconfirmed_stop_without_stopping_again(tmp_path: Path, gone: bool) -> None:
     from agent_bridge.core_v2.engine import SessionEngine
-    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+    from test_core_v2_actor import _SECRET_A, _extract_driver
 
     original = HostRegistration("lost-stop-reply", "original-launch", 51000, 2000)
 
@@ -802,7 +888,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             async def absent(_sid: str) -> list[HostRegistration]:
                 return []
 
-            actor._transport = SimpleNamespace(list_registrations=absent)
+            actor._transport = SimpleNamespace(list_registrations_for_end=absent)
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
             admitted_queue: list[str] = []
@@ -985,7 +1071,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         cast(_SessionActorLifecycleMixin, actor), launch,
                     )
 
-                    actor._transport = SimpleNamespace(list_registrations=absent)
+                    actor._transport = SimpleNamespace(list_registrations_for_end=absent)
                     with pytest.raises(RemovalReached):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert actor._launch_id is None and actor._state is SessionState.STOPPED
@@ -995,7 +1081,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     async def unpersisted_replacement(_sid: str) -> list[HostRegistration]:
                         return [HostRegistration(sid, "unpersisted-later-launch", 51000, 2)]
 
-                    actor._transport = SimpleNamespace(list_registrations=unpersisted_replacement)
+                    actor._transport = SimpleNamespace(list_registrations_for_end=unpersisted_replacement)
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert not deletes and facade._transports[sid] is venue
@@ -1006,11 +1092,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         absence_reads += 1
                         return [] if absence_reads == 1 else await unpersisted_replacement(session_id)
 
-                    actor._transport = SimpleNamespace(list_registrations=replacement_at_retirement)
+                    actor._transport = SimpleNamespace(list_registrations_for_end=replacement_at_retirement)
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert absence_reads == 2 and not deletes and facade._transports[sid] is venue
-                    actor._transport = SimpleNamespace(list_registrations=absent)
+                    actor._transport = SimpleNamespace(list_registrations_for_end=absent)
                     monkeypatch.setattr(facade, "_flush_meta_patches_sync", lambda: None, raising=False)
 
                     class RetainedAttach(DirectTunnel):
@@ -1077,7 +1163,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         seen.append(later)
                         return [later]
 
-                    actor._transport = SimpleNamespace(list_registrations=list_later)
+                    actor._transport = SimpleNamespace(list_registrations_for_end=list_later)
                     managed_queue.append("later managed prompt")
                     legacy_queue.append("later legacy prompt")
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
@@ -1141,7 +1227,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                             }
                         snapshot = stopped
                         actor._launch_id, actor.driver = None, None
-                        actor._transport = SimpleNamespace(list_registrations=absent)
+                        actor._transport = SimpleNamespace(list_registrations_for_end=absent)
                         return stopped
 
                     actor.try_reattach, actor._stop_for_end = rediscover, stop_rediscovered

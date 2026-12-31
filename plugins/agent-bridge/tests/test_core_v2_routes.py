@@ -53,6 +53,9 @@ class _FakeTransport:
             return [reg] if reg is not None else []
         return list(self.registrations.values())
 
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id)
+
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return _FakeTunnel(local_port=reg.remote_port)
 

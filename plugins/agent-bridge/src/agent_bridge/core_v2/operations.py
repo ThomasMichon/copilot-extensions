@@ -181,6 +181,13 @@ class OperationStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if kind == "stop" and self._conn.execute(
+                    "SELECT 1 FROM v2_operations WHERE scope=? AND dedup_key=? AND kind='end-target'",
+                    (f"{scope}:end-target", dedup_key),
+                ).fetchone() is not None:
+                    raise OperationConflictError(
+                        scope=scope, dedup_key=dedup_key, existing_kind="end-stop", requested_kind=kind,
+                    )
                 cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO v2_operations
@@ -259,18 +266,35 @@ class OperationStore:
         kind, digest, ts = "end-target", payload_hash(target), time.time()
         _require_non_empty("scope", scope)
         _require_non_empty("dedup_key", dedup_key)
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO v2_operations
-                    (scope, dedup_key, kind, payload_hash, status, result_json, error, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'succeeded', ?, NULL, ?, ?)
-                """,
-                (scope, dedup_key, kind, digest, json.dumps(target), ts, ts),
-            )
-            row = self._conn.execute(
-                "SELECT * FROM v2_operations WHERE scope=? AND dedup_key=?", (scope, dedup_key),
-            ).fetchone()
+        operation_scope = scope.removesuffix(":end-target")
+        if operation_scope == scope:
+            raise ValueError("End binding requires an end-target scope")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                previous = self._conn.execute(
+                    "SELECT kind FROM v2_operations WHERE scope=? AND dedup_key=?", (operation_scope, dedup_key),
+                ).fetchone()
+                if previous is not None and previous[0] != "end-stop":
+                    raise OperationConflictError(
+                        scope=operation_scope, dedup_key=dedup_key, existing_kind=str(previous[0]), requested_kind="end-stop",
+                    )
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO v2_operations
+                        (scope, dedup_key, kind, payload_hash, status, result_json, error, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'succeeded', ?, NULL, ?, ?)
+                    """,
+                    (scope, dedup_key, kind, digest, json.dumps(target), ts, ts),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM v2_operations WHERE scope=? AND dedup_key=?", (scope, dedup_key),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
         if row is None:
             raise RuntimeError("End target binding vanished")
         return _row_to_record(row)

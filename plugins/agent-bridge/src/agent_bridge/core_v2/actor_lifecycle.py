@@ -72,13 +72,17 @@ class _SessionActorLifecycleMixin:
             actor._confirmed_stopped = True
             return actor.snapshot()
 
-    async def stop(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
+    async def stop(
+        self, *, dedup_key: str | None = None, retry_failed: bool = False, on_stop: Callable[[], None] | None = None,
+    ) -> SessionSnapshot:
         """Idempotently stop the SessionHost and transition to ``STOPPED``."""
         actor = cast("SessionActor", self)
         if actor._closing:
             raise RuntimeError(f"SessionActor {actor.session_id!r} is shutting down")
 
         async def _do_stop() -> dict[str, Any]:
+            if on_stop is not None:
+                on_stop()
             snap = await actor._stop_impl()
             return {"session_id": snap.session_id, "state": snap.state.value}
 
@@ -108,6 +112,8 @@ class _SessionActorLifecycleMixin:
                         actor._active_stops += 1
                         actor._stop_settled_event.clear()
                         try:
+                            if on_stop is not None:
+                                on_stop()
                             actor._stop_generation += 1
                             actor._state = SessionState.STOPPED
                             snap = await actor._stop_locked()
@@ -135,6 +141,8 @@ class _SessionActorLifecycleMixin:
                 return await recovery_task
             return actor.snapshot()
 
+        if on_stop is not None:
+            on_stop()
         return await actor._stop_impl()
 
     async def _stop_for_end(
@@ -142,6 +150,7 @@ class _SessionActorLifecycleMixin:
         admit: Callable[[], None], if_idle: bool = False, on_stop: Callable[[], None] | None = None,
         require_incumbent: bool = True,
     ) -> SessionSnapshot:
+        from agent_bridge.committed_cleanup import run_held
         from agent_bridge.session_manager import SessionBusyError
 
         actor = cast("SessionActor", self)
@@ -204,14 +213,25 @@ class _SessionActorLifecycleMixin:
                             check_incumbent()
                             verify_admission()
                             mark = coordinator._store.set_end_stop_attempted
-                            await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=asdict(reg))
+
+                            async def write_witness(registration: dict[str, Any] | None) -> bool:
+                                await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=registration)
+                                return True
+
                             try:
+                                recorded, interrupted = await run_held(
+                                    lambda: write_witness(asdict(reg)), "exact-stop-witness",
+                                )
+                                if interrupted:
+                                    raise asyncio.CancelledError
+                                if recorded is not True:
+                                    raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
                                 if actor._launch_id != reg.launch_id or actor._ensure_lock.locked():
                                     raise TransportUnavailableError("session-end-launch-changed")
                                 check_incumbent()
                                 verify_admission()
-                            except Exception:
-                                await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=None)
+                            except BaseException:
+                                await run_held(lambda: write_witness(None), "exact-stop-witness-withdrawal")
                                 raise
                         dispatched = True
                         actor._preserve_end_ownership = True
@@ -322,9 +342,9 @@ class _SessionActorLifecycleMixin:
     async def _list_end_registrations(self) -> list[HostRegistration]:
         actor = cast("SessionActor", self)
         strict = getattr(actor._transport, "list_registrations_for_end", None)
-        if callable(strict):
-            return cast(list[HostRegistration], await strict(actor.session_id))
-        return await actor._transport.list_registrations(actor.session_id)
+        if not callable(strict):
+            raise TransportUnavailableError("session-end-complete-list-unavailable")
+        return cast(list[HostRegistration], await strict(actor.session_id))
 
     async def detach(self, *, cancel_turn: bool = False, force_cancel: bool = False) -> SessionSnapshot:
         """Detach locally and transition to ``STOPPED`` without reaping the Host."""

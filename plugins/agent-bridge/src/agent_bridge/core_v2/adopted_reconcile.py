@@ -551,6 +551,16 @@ async def stop_session_if_quiescent(
             # Always confirm Host absence via transport rather than trusting _confirmed_stopped
             # (on_child_exit() sets _confirmed_stopped before Host retirement drains), revalidate
             # actor state/transition flags after awaiting, and persist durable STOPPED state.
+            if dedup_key is not None:
+                from .operations import OperationStatus
+
+                coordinator = actor._coordinator
+                scope = f"session:{sid}"
+                recorded = await coordinator._run_store(
+                    coordinator._store.acquire, scope=scope, dedup_key=dedup_key, kind="stop", payload={},
+                )
+                if recorded.record.status is OperationStatus.FAILED:
+                    raise RuntimeError(recorded.record.error or "stop failed")
             regs = await actor._transport.list_registrations(sid)
             snap_after = actor.snapshot()
             post_reason = _transition_busy_reason()
@@ -571,6 +581,11 @@ async def stop_session_if_quiescent(
             facade._adopted_hosts.discard(sid)
             facade._reattach_pending.discard(sid)
             facade._sync_record(snap_after, background_recovery_enabled=False)
+            if dedup_key is not None and recorded.record.status is OperationStatus.PENDING:
+                await coordinator._run_store(
+                    coordinator._store.complete, scope=scope, dedup_key=dedup_key,
+                    result={"session_id": sid, "state": snap_after.state.value},
+                )
             return facade._view_from_record(facade._require_record(sid), snapshot=snap_after)
         if snap_now.state is SessionState.DISCONNECTED or actor.driver is None:
             raise SessionBusyError(sid, ["disconnected"])

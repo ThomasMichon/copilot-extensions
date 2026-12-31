@@ -130,16 +130,6 @@ class _FacadeResumeMixin:
             async with facade._turn_lock_for(sid):
                 yield
 
-    async def _require_ordinary_stop_key(self, sid: str, dedup_key: str) -> None:
-        from .operations import OperationConflictError
-
-        facade = cast("CoreV2SessionFacade", self)
-        coordinator = facade._engine._coordinator
-        if await coordinator._run_store(coordinator._store.get, scope=f"session:{sid}:end-target", dedup_key=dedup_key):
-            raise OperationConflictError(
-                scope=f"session:{sid}", dedup_key=dedup_key, existing_kind="end-stop", requested_kind="stop",
-            )
-
     @staticmethod
     def _auto_retire_key(record: CoreV2SessionRecord, lineage: str | None) -> str:
         return f"idle-retire:{record.created_at.hex()}:{lineage or '-'}"

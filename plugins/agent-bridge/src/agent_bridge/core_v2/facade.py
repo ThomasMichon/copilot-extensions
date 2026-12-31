@@ -805,8 +805,6 @@ class CoreV2SessionFacade(
             await self._require_current_end_replay(sid, dedup_key, require_known_target=True)
             if _require_end_stop else None
         )
-        if reap_host and not _require_end_stop and dedup_key is not None:
-            await self._require_ordinary_stop_key(sid, dedup_key)
         can_adopt_for_stop = not reap_host and not _automatic_reap and cancel_turn
         if not force:
             from agent_bridge.session_manager import SessionBusyError
@@ -828,7 +826,8 @@ class CoreV2SessionFacade(
         )
         with self._stopping_scope(sid, dedup_key=dedup_key):
             keyed_end = _require_end_stop and dedup_key is not None
-            if not keyed_end:
+            keyed_reap = reap_host and dedup_key is not None and not _require_end_stop
+            if not keyed_end and not keyed_reap:
                 self._admit_stop_turn(sid, cancel_turn=cancel_turn, ending=_require_end_stop)
             if not reap_host:
                 if cancel_turn:
@@ -850,6 +849,12 @@ class CoreV2SessionFacade(
                 if keyed_end:
                     assert dedup_key is not None
                     snap = await self._stop_exact_end(sid, actor, dedup_key, force=force)
+                elif keyed_reap:
+                    def admit_reap() -> None:
+                        actor._preserve_end_ownership = False
+                        self._admit_stop_turn(sid, cancel_turn=cancel_turn, ending=False)
+
+                    snap = await actor.stop(dedup_key=dedup_key, on_stop=admit_reap)
                 else:
                     actor._preserve_end_ownership = _require_end_stop
                     snap = await actor.stop(dedup_key=dedup_key)
