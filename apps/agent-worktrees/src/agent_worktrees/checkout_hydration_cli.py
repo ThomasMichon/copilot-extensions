@@ -367,6 +367,7 @@ def cmd_hydration(args: argparse.Namespace) -> int:
     from . import checkout_hydration as hydration
     from . import checkout_hydration_controls as controls
     from . import git_ops
+    from .launch_admission import LaunchAdmissionBusy
 
     if args.capabilities:
         print(json.dumps(hydration.capabilities(), sort_keys=True))
@@ -426,6 +427,8 @@ def cmd_hydration(args: argparse.Namespace) -> int:
         return 2 if held else 0
     except hydration.HydrationRefused as exc:
         payload = {"schema": hydration.SCHEMA, "complete": False, **exc.to_dict()}
+    except (TimeoutError, LaunchAdmissionBusy) as exc:
+        payload = {"schema": hydration.SCHEMA, "complete": False, "code": "busy", "error": str(exc)}
     except (ValueError, OSError, RuntimeError, git_ops.GitError, YAMLError, subprocess.TimeoutExpired) as exc:
         payload = {"schema": hydration.SCHEMA, "complete": False, "code": "error", "error": str(exc)}
     if getattr(args, "json", False):
