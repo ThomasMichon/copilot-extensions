@@ -26,6 +26,8 @@ from acp.schema import (
     SessionConfigOptionsCapabilities,
 )
 
+from .armed_wait_evidence import TASK_RECEIPT_ID
+
 log = logging.getLogger("agent-bridge")
 
 
@@ -59,10 +61,10 @@ def background_task_text(content: list[str] | None, raw_output: Any) -> str:
 # is product copy that can drift); a missed completion only over-counts, which
 # `force` teardown overrides -- it never silently kills live work.
 BG_TASK_LAUNCH_RE = re.compile(
-    r"started in background with agent_id:\s*([A-Za-z0-9][\w-]*)",
+    rf"started in background with agent_id:\s*{TASK_RECEIPT_ID}",
     re.IGNORECASE,
 )
-BG_TASK_AGENT_ID_RE = re.compile(r"agent_id:\s*([A-Za-z0-9][\w-]*)")
+BG_TASK_AGENT_ID_RE = re.compile(rf"agent_id:\s*{TASK_RECEIPT_ID}")
 BG_TASK_STATUS_RE = re.compile(r"status:\s*([A-Za-z_]+)")
 # Sub-agent statuses that mean "no longer actively running background work".
 BG_TASK_INACTIVE_STATUSES = frozenset(

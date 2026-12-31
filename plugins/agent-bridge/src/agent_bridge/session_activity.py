@@ -22,6 +22,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from .armed_wait_evidence import (
+    Waiter, attributable_launches, attributable_settlement, could_arm_waiter,
+    last_nonempty_line, shell_launch_identity, structured_control_kind,
+)
 from .session_status import SessionStatus
 
 log = logging.getLogger("agent-bridge")
@@ -43,10 +47,6 @@ _NON_SHELL_TOOLS = frozenset({
 
 # Harness-emitted shell lifecycle markers appear ONLY as exact single-line
 # harness trailers (never interior lines or quoted strings inside command stdout).
-_BG_SHELL_LAUNCH_LINE_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^<?(?:Command\s+)?started in background with shellId:\s*([A-Za-z0-9][\w.-]*)>?\.?$", re.IGNORECASE),
-    re.compile(r"^<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:running|started)[^>]*>$", re.IGNORECASE),
-)
 _BG_SHELL_DONE_LINE_RE = re.compile(
     r"^<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:completed|exited|stopped|killed|failed|terminated)[^>]*>$",
     re.IGNORECASE,
@@ -63,14 +63,6 @@ BG_SHELL_INACTIVE_STATUSES = frozenset({
     "completed", "complete", "exited", "finished", "succeeded", "success",
     "stopped", "killed", "terminated", "failed", "error", "cancelled", "canceled",
 })
-
-
-def _last_nonempty_line(text: str) -> str:
-    for line in reversed(text.splitlines()):
-        s = line.strip()
-        if s:
-            return s
-    return ""
 
 
 def _tool_token(tool_title: str) -> str:
@@ -273,6 +265,8 @@ class SessionActivityTracker:
         self.active_schedules: dict[str, str] = {}
         self.pending_tool_starts: dict[str, tuple[str, Any]] = {}
         self.native_turn_active: bool = False
+        self.complete_waiter_history = False
+        self._attributable_waiters: set[Waiter] = set()
 
     def clear(self) -> None:
         self.background_tasks.clear()
@@ -281,6 +275,8 @@ class SessionActivityTracker:
         self.active_schedules.clear()
         self.pending_tool_starts.clear()
         self.native_turn_active = False
+        self.complete_waiter_history = False
+        self._attributable_waiters.clear()
 
     def restore_from_events(self, events: Any, *, expected_launch_id: str | None = None) -> None:
         """Rebuild in-process async activity from durable EventLog entries after reattach.
@@ -404,6 +400,23 @@ class SessionActivityTracker:
     def has_any_active(self) -> bool:
         return bool(self.background_tasks or self.background_shells or self.active_schedules)
 
+    def _waiters(self) -> set[Waiter]:
+        return {
+            (kind, ident, call)
+            for kind, entries in (
+                ("task", self.background_tasks), ("shell", self.background_shells),
+                ("schedule", self.active_schedules),
+            )
+            for ident, call in entries.items()
+        }
+
+    @property
+    def armed_waiting(self) -> bool | None:
+        current = self._waiters()
+        if self._attributable_waiters & current:
+            return True
+        return False if self.complete_waiter_history and not current else None
+
     def scan_settled_tool(
         self,
         tool_call_id: str,
@@ -422,11 +435,45 @@ class SessionActivityTracker:
         failed = bool(
             tool_status and tool_status.lower() in {"failed", "error", "cancelled", "canceled"}
         )
-        self._scan_subagents(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
-        self._scan_shells(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
+        previous = self._waiters()
+        tool = _tool_token(tool_title)
+        structured = structured_control_kind(tool, raw_output)
+        if structured and tool_status == "completed":
+            finish = self._finish_task if structured == "task" else self._finish_shell
+            for waiter in sorted(previous):
+                if waiter[0] == structured and attributable_settlement(waiter, tool, args=raw_input, result=raw_output):
+                    finish(waiter[1], raw_output["status"])
+        if structured != "task":
+            self._scan_subagents(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
+        if structured != "shell":
+            self._scan_shells(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, raw_output=raw_output, failed=failed)
         self._scan_schedules(
             tool_call_id, text, tool_title=tool_title, raw_input=raw_input, raw_output=raw_output, failed=failed,
         )
+        current = self._waiters()
+        launches = attributable_launches(
+            tool, tool_call_id, args=raw_input, result=raw_output, text=text,
+        ) & current if tool_status == "completed" else set()
+        self._attributable_waiters.update(launches)
+        if (
+            (current - previous - self._attributable_waiters)
+            or (not launches and could_arm_waiter(tool, raw_input))
+            or any(not attributable_settlement(
+                waiter, tool, args=raw_input, result=raw_output,
+            ) for waiter in previous - current)
+        ):
+            self.complete_waiter_history = False
+        self._attributable_waiters.intersection_update(current)
+
+    def _finish_task(self, agent_id: str, status: str) -> bool:
+        if self.background_tasks.pop(agent_id, None) is None:
+            return False
+        log.info("background sub-agent finished (%s): %s", status, agent_id)
+        self._emit("background_task_finished", {
+            "agent_id": agent_id, "status": status,
+            "active_background_tasks": self.active_background_tasks,
+        })
+        return True
 
     def _scan_subagents(
         self,
@@ -439,13 +486,7 @@ class SessionActivityTracker:
     ) -> None:
         if not failed and _is_stop_agent_tool(tool_title, raw_input) and isinstance(raw_input, Mapping):
             stopped_id = raw_input.get("agent_id")
-            if isinstance(stopped_id, str) and self.background_tasks.pop(stopped_id, None) is not None:
-                log.info("background sub-agent stopped: %s", stopped_id)
-                self._emit("background_task_finished", {
-                    "agent_id": stopped_id,
-                    "status": "stopped",
-                    "active_background_tasks": self.active_background_tasks,
-                })
+            if isinstance(stopped_id, str) and self._finish_task(stopped_id, "stopped"):
                 return
         if failed or not text:
             return
@@ -477,14 +518,18 @@ class SessionActivityTracker:
         if status not in BG_TASK_INACTIVE_STATUSES:
             return
         for id_match in BG_TASK_AGENT_ID_RE.finditer(text):
-            agent_id = id_match.group(1)
-            if self.background_tasks.pop(agent_id, None) is not None:
-                log.info("background sub-agent finished (%s): %s", status, agent_id)
-                self._emit("background_task_finished", {
-                    "agent_id": agent_id,
-                    "status": status,
-                    "active_background_tasks": self.active_background_tasks,
-                })
+            self._finish_task(id_match.group(1), status)
+
+    def _finish_shell(self, shell_id: str, status: str) -> bool:
+        self.detached_shells.discard(shell_id)
+        if self.background_shells.pop(shell_id, None) is None:
+            return False
+        log.info("background shell finished (%s): %s", status, shell_id)
+        self._emit("background_shell_finished", {
+            "shell_id": shell_id, "status": status,
+            "active_background_shells": self.active_background_shells,
+        })
+        return True
 
     def _scan_shells(
         self,
@@ -493,58 +538,34 @@ class SessionActivityTracker:
         *,
         tool_title: str,
         raw_input: Any,
+        raw_output: Any,
         failed: bool,
     ) -> None:
         if not _is_shell_tool(tool_title, raw_input):
             return
         if not failed and _is_stop_shell_tool(tool_title, raw_input) and isinstance(raw_input, Mapping):
             stopped_id = raw_input.get("shellId")
-            if isinstance(stopped_id, str):
-                self.detached_shells.discard(stopped_id)
-                if self.background_shells.pop(stopped_id, None) is not None:
-                    log.info("background shell stopped: %s", stopped_id)
-                    self._emit("background_shell_finished", {
-                        "shell_id": stopped_id,
-                        "status": "stopped",
-                        "active_background_shells": self.active_background_shells,
-                    })
-                    return
-        if failed or not text:
+            if isinstance(stopped_id, str) and self._finish_shell(stopped_id, "stopped"):
+                return
+        if failed:
             return
         detached = isinstance(raw_input, Mapping) and raw_input.get("detach") is True
-        last_line = _last_nonempty_line(text)
-        launched = False
-        if _is_shell_launch_tool(tool_title, raw_input) and last_line:
-            # Inspect ONLY the exact final harness trailer line (strictly anchored ^...$),
-            # handling async launches, sync timeout-to-background launches with prior stdout,
-            # and duplicated content/raw_output trailers while ignoring interior stdout.
-            for pat in _BG_SHELL_LAUNCH_LINE_RES:
-                m = pat.match(last_line)
-                if not m:
-                    continue
-                shell_id = m.group(1)
-                if detached:
-                    if shell_id not in self.detached_shells:
-                        self.detached_shells.add(shell_id)
-                        self.background_shells.pop(shell_id, None)
-                        self._emit("background_shell_detached", {
-                            "shell_id": shell_id,
-                            "tool_call_id": tool_call_id,
-                        })
-                    launched = True
-                else:
-                    self.detached_shells.discard(shell_id)
-                    if shell_id not in self.background_shells:
-                        self.background_shells[shell_id] = tool_call_id
-                        launched = True
-                        log.info("background shell started: %s", shell_id)
-                        self._emit("background_shell_started", {
-                            "shell_id": shell_id,
-                            "tool_call_id": tool_call_id,
-                            "active_background_shells": self.active_background_shells,
-                        })
-                break
-        if launched:
+        last_line = last_nonempty_line(text)
+        if _is_shell_launch_tool(tool_title, raw_input) and (shell_id := shell_launch_identity(last_line, raw_output)):
+            if detached:
+                if shell_id not in self.detached_shells:
+                    self.detached_shells.add(shell_id)
+                    self.background_shells.pop(shell_id, None)
+                    self._emit("background_shell_detached", {"shell_id": shell_id, "tool_call_id": tool_call_id})
+            else:
+                self.detached_shells.discard(shell_id)
+                if shell_id not in self.background_shells:
+                    self.background_shells[shell_id] = tool_call_id
+                    log.info("background shell started: %s", shell_id)
+                    self._emit("background_shell_started", {
+                        "shell_id": shell_id, "tool_call_id": tool_call_id,
+                        "active_background_shells": self.active_background_shells,
+                    })
             return
         # Completion markers are authoritative ONLY on the final harness trailer line
         # of shell-control/read tools (never interior command stdout from `bash`).
@@ -560,14 +581,7 @@ class SessionActivityTracker:
             if m := _BG_SHELL_STOPPED_LINE_RE.match(last_line):
                 done_ids.add(m.group(1))
         for shell_id in sorted(done_ids):
-            self.detached_shells.discard(shell_id)
-            if self.background_shells.pop(shell_id, None) is not None:
-                log.info("background shell finished: %s", shell_id)
-                self._emit("background_shell_finished", {
-                    "shell_id": shell_id,
-                    "status": "completed",
-                    "active_background_shells": self.active_background_shells,
-                })
+            self._finish_shell(shell_id, "completed")
 
     def _scan_schedules(
         self,
@@ -630,14 +644,20 @@ def active_status_subscriptions(
     acp_session_id: str | None = None,
 ) -> list[str]:
     """Return Bridge status-subscription IDs watched by ``session_id`` / ``acp_session_id``."""
+    return _status_subscription_ids(db, session_id, acp_session_id) or []
+
+
+def _status_subscription_ids(
+    db: Any, session_id: str, acp_session_id: str | None,
+) -> list[str] | None:
     if db is None:
-        return []
+        return None
     exec_read = getattr(db, "execute_read", None)
     if not callable(exec_read):
-        return []
+        return None
     watchers = [w for w in (session_id, acp_session_id) if isinstance(w, str) and w]
     if not watchers:
-        return []
+        return None
     placeholders = ",".join("?" for _ in watchers)
     try:
         rows = exec_read(
@@ -645,7 +665,7 @@ def active_status_subscriptions(
             tuple(watchers),
         )
     except Exception:
-        return []
+        return None
     out: list[str] = []
     for row in rows or ():
         sub_id = row["id"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
@@ -735,6 +755,7 @@ class SessionQuiescence:
     active_background_shells: list[str] = field(default_factory=list)
     active_schedules: list[str] = field(default_factory=list)
     active_subscriptions: list[str] = field(default_factory=list)
+    subscriptions_known: bool = False
     pending_tools: list[str] = field(default_factory=list)
     out_of_turn_continuation: bool = False
     busy_reasons: list[str] = field(default_factory=list)
@@ -856,7 +877,7 @@ def evaluate_session_quiescence(
         schedules = _string_list(getattr(client, "active_schedules", None))
 
     db = _resolve_db(manager)
-    subscriptions = active_status_subscriptions(db, sid, acp_sid)
+    subscriptions = _status_subscription_ids(db, sid, acp_sid)
 
     queued = int(getattr(session, "queued_prompts", 0) or 0)
     if queued <= 0 and db is not None and sid:
@@ -911,7 +932,8 @@ def evaluate_session_quiescence(
         active_background_tasks=bg_tasks,
         active_background_shells=bg_shells,
         active_schedules=schedules,
-        active_subscriptions=subscriptions,
+        active_subscriptions=subscriptions or [],
+        subscriptions_known=subscriptions is not None,
         pending_tools=pending_tools,
         out_of_turn_continuation=live_continuation,
         busy_reasons=reasons,

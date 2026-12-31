@@ -23,6 +23,7 @@ class Pane:
     dead: bool
     active: bool
     path: str
+    pid: int | None = None
 
 
 @dataclass(frozen=True)
