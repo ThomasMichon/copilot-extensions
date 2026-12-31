@@ -1483,6 +1483,56 @@ def test_non_finite_timestamps_and_budgets_rejected_and_isolated() -> None:
     assert body["complete"] is False
 
 
+def test_heartbeat_only_budget_expiry_emits_deduplicated_sse_event() -> None:
+    cfg = FederationHubConfig(
+        hub_id="hub-exp-sse",
+        caller_token="caller-secret",  # noqa: S106
+        spoke_token="spoke-secret",  # noqa: S106
+        heartbeat_timeout_s=30.0,
+    )
+    app = create_hub_app(cfg)
+    store: FederationHubStore = app.state.hub_store
+    _register_capable_spoke(store, spoke_id="spoke-hb", machine="box-hb", route_host="box-hb", now=100.0)
+    assert _push_inventory(
+        store,
+        spoke_id="spoke-hb",
+        epoch="ep-1",
+        revision=1,
+        report=_fresh_local_report(
+            host="box-hb",
+            machine="box-hb",
+            bridges=[_bridge_row(handle="wt-hb", machine="box-hb")],
+            age_s=0.5,
+            budget_s=5.0,
+        ),
+        now=100.0,
+    )
+
+    # Snapshot captures atomic cursor while report is fresh.
+    client = TestClient(app)
+    caller_headers = {"Authorization": "Bear" + "er caller-secret"}
+    snap = client.get("/api/v1/bridges", headers=caller_headers).json()
+    assert snap["complete"] is True
+    cursor = snap["federation_feed"]["cursor"]
+
+    # Spoke keeps heartbeating while sampling stalls -> reap_liveness emits ONE expired event.
+    recv_mono = store._spokes["spoke-hb"].bridge_inventory.received_mono
+    assert recv_mono is not None
+    assert store.record_heartbeat("spoke-hb", epoch="ep-1", now=106.0)
+    store.reap_liveness(now=106.0, now_mono=recv_mono + 6.0)
+    store.reap_liveness(now=107.0, now_mono=recv_mono + 7.0)  # deduplicated
+
+    after_events = store.fleet_event_log.get_events(after=cursor)
+    expired_events = [
+        ev for ev in after_events if ev.event == "bridge_inventory" and ev.data.get("action") == "expired"
+    ]
+    assert len(expired_events) == 1
+    assert expired_events[0].data["spoke_id"] == "spoke-hb"
+    assert expired_events[0].data["route_host"] == "box-hb"
+    assert store.project_bridges_fleet(now_mono=recv_mono + 6.0)["complete"] is False
+
+
+
 
 
 

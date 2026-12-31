@@ -37,6 +37,7 @@ class BridgeInventoryState:
     received_at: float | None = None
     last_valid_at: float | None = None
     error_reason: str | None = None
+    expired: bool = False
 
 
 class BridgeInventoryPublication(BaseModel):
@@ -319,6 +320,45 @@ def _normalize_spoke_observation(
     return normalized, elapsed_s
 
 
+def is_bridge_inventory_expired(state: BridgeInventoryState, now_mono: float) -> bool:
+    """True when retained bridge inventory has aged past an authoritative source budget."""
+    report = state.report
+    if report is None or state.received_mono is None:
+        return False
+    if report.get("source_freshness_version") != 1:
+        return False
+    sources = report.get("sources")
+    if not isinstance(sources, dict):
+        return False
+    elapsed_s = max(0.0, state.sample_elapsed_s) + max(0.0, now_mono - state.received_mono)
+
+    def _exceeded(src: object) -> bool:
+        if not isinstance(src, dict):
+            return False
+        age = src.get("age_seconds")
+        budget = src.get("budget_s")
+        if (
+            isinstance(age, (int, float))
+            and not isinstance(age, bool)
+            and isinstance(budget, (int, float))
+            and not isinstance(budget, bool)
+            and float(budget) > 0.0
+        ):
+            return float(age) + elapsed_s >= float(budget)
+        return False
+
+    for name in _REQUIRED_SNAPSHOTS:
+        if _exceeded(sources.get(name)):
+            return True
+    worktrees = sources.get("worktrees")
+    if isinstance(worktrees, dict) and isinstance(children := worktrees.get("sources"), dict):
+        for child in children.values():
+            if isinstance(child, dict) and child.get("authoritative") is not False:
+                if _exceeded(child):
+                    return True
+    return False
+
+
 def spoke_route_host(spoke: SpokeRecord) -> str:
     """Resolve the authoritative execution route key for a spoke."""
     if isinstance(spoke.route_host, str) and spoke.route_host.strip():
@@ -567,6 +607,7 @@ __all__ = [
     "apply_source_ages",
     "extract_source_ages",
     "extract_source_timestamps",
+    "is_bridge_inventory_expired",
     "normalize_semantic_report",
     "project_hub_bridges_report",
     "spoke_route_host",

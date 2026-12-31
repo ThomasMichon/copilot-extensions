@@ -17,6 +17,7 @@ from .federation_bridge_projection import (
     BridgeInventoryPublication,
     apply_source_ages,
     extract_source_ages,
+    is_bridge_inventory_expired,
     spoke_route_host,
     validate_bridge_inventory_report,
 )
@@ -306,6 +307,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                         existing.bridge_inventory.received_mono = None
                         existing.bridge_inventory.received_at = None
                         existing.bridge_inventory.error_reason = None
+                        existing.bridge_inventory.expired = False
                         existing.last_snapshot_at = None
                         existing.collection_completeness = None
                         existing.agents.clear()
@@ -701,6 +703,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     state.received_at = None
                     state.sample_elapsed_s = 0.0
                     state.error_reason = (pub.reason or "bridge_inventory_unavailable").strip()
+                    state.expired = False
                     event_action = "invalidated"
                 elif pub.lease_renew:
                     if state.report is None:
@@ -721,6 +724,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     state.received_at = ts
                     state.last_valid_at = ts
                     state.error_reason = None
+                    state.expired = False
                     event_action = "lease_renewed"
                 else:
                     if pub.report is None:
@@ -732,6 +736,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     state.received_at = ts
                     state.last_valid_at = ts
                     state.error_reason = None
+                    state.expired = False
                     event_action = "updated"
                 spoke.last_heartbeat_at = ts
                 self._emit_fleet(
@@ -813,6 +818,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 spoke.bridge_inventory.report = None
                 spoke.bridge_inventory.received_mono = None
                 spoke.bridge_inventory.received_at = None
+                spoke.bridge_inventory.expired = False
                 self._rebuild_indexes_locked()
                 spoke.coverage.retained = None
                 if supports_freshness(spoke.capabilities):
@@ -820,10 +826,12 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 self._emit_fleet("spoke_disconnected", {"spoke_id": spoke_id, "disconnected_at": ts})
             return True
 
-    def reap_liveness(self, *, now: float | None = None) -> dict[str, int]:
+    def reap_liveness(
+        self, *, now: float | None = None, now_mono: float | None = None
+    ) -> dict[str, int]:
         """Transition silent spokes to stale and evict expired disconnected spokes."""
         ts = time.time() if now is None else now
-        mono = time.monotonic()
+        mono = time.monotonic() if now_mono is None else now_mono
         stale_candidates: list[str] = []
         evict_candidates: list[str] = []
         staled = 0
@@ -841,11 +849,28 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     and ts - spoke.disconnected_at > self.disconnect_evict_s
                 ):
                     evict_candidates.append(spoke_id)
-                elif (coverage := spoke.coverage.retained) is not None:
-                    expired = coverage.expired_at(mono)
-                    if expired != coverage.expired:
-                        coverage.expired = expired
-                        self._emit_coverage_locked(spoke)
+                else:
+                    if (coverage := spoke.coverage.retained) is not None:
+                        expired = coverage.expired_at(mono)
+                        if expired != coverage.expired:
+                            coverage.expired = expired
+                            self._emit_coverage_locked(spoke)
+                    if (
+                        spoke.status == "connected"
+                        and not spoke.bridge_inventory.expired
+                        and is_bridge_inventory_expired(spoke.bridge_inventory, mono)
+                    ):
+                        spoke.bridge_inventory.expired = True
+                        self._emit_fleet(
+                            "bridge_inventory",
+                            {
+                                "spoke_id": spoke.spoke_id,
+                                "route_host": spoke_route_host(spoke),
+                                "epoch": spoke.epoch,
+                                "revision": spoke.bridge_inventory.revision,
+                                "action": "expired",
+                            },
+                        )
 
         # Serialize every liveness transition and its fleet notification under
         # the per-spoke lock so stale/evicted can never publish after recovery.
@@ -864,6 +889,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                         candidate.bridge_inventory.report = None
                         candidate.bridge_inventory.received_mono = None
                         candidate.bridge_inventory.received_at = None
+                        candidate.bridge_inventory.expired = False
                         self._rebuild_indexes_locked()
                         candidate.coverage.retained = None
                         if supports_freshness(candidate.capabilities):
