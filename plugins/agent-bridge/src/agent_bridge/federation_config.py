@@ -89,6 +89,12 @@ class FederationSpokeConfig(BaseModel):
         default=None,
         description="Optional environment label (e.g. linux, wsl, windows, container).",
     )
+    route_host: str | None = Field(
+        default=None,
+        description=(
+            "Optional explicit execution route alias for fleet projection (defaults to spoke_id)."
+        ),
+    )
     heartbeat_interval_s: float = Field(default=15.0, gt=0.0, allow_inf_nan=False)
     reconnect_min_s: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     reconnect_max_s: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)

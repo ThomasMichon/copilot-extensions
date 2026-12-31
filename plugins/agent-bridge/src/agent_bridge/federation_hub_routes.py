@@ -21,14 +21,17 @@ from .federation_hub_rpc import (
 )
 from .federation_hub_sse import (
     is_shutting_down as _is_shutting_down,
+)
+from .federation_hub_sse import (
     parse_after as _parse_after,
+)
+from .federation_hub_sse import (
     sse_from_log as _sse_from_log,
 )
 from .federation_store import AmbiguousTargetError, FederationHubStore
 from .federation_wire import (
-    FEDERATION_CAPABILITY,
-    FEDERATION_CAPABILITY_VERSION,
-    RpcResponseFrame,
+    BRIDGE_INVENTORY_SNAPSHOTS, BRIDGE_INVENTORY_SNAPSHOTS_VERSION,
+    FEDERATION_CAPABILITY, FEDERATION_CAPABILITY_VERSION, RpcResponseFrame,
 )
 from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
 
@@ -164,6 +167,8 @@ async def hub_health(request: Request, probe: str | None = None) -> dict[str, An
         "capabilities": {
             FEDERATION_CAPABILITY: FEDERATION_CAPABILITY_VERSION,
             CAPABILITY: VERSION,
+            BRIDGE_INVENTORY_SNAPSHOTS: BRIDGE_INVENTORY_SNAPSHOTS_VERSION,
+            "bridge_inventory": 2, "bridge_activity": 1, "bridge_fleet": 1,
         },
         "federation": store.summary_counts(),
     }
@@ -233,7 +238,7 @@ async def stream_fleet_events(
             start,
             is_disconnected=request.is_disconnected,
             filter_fn=_matches,
-            signal_gaps=start > 0 or with_coverage,
+            signal_gaps=start > 0 or with_coverage or expected_epoch is not None,
             expected_continuity_id=expected_epoch,
             get_continuity_id=lambda: store.hub_epoch,
         ),
@@ -245,12 +250,6 @@ async def stream_fleet_events(
             "X-Agent-Bridge-Continuity": store.hub_epoch,
         },
     )
-
-
-@router.get("/api/v1/federation/inventory-freshness")
-async def inventory_freshness_snapshot(request: Request) -> dict[str, Any]:
-    _require_caller_auth(request)
-    return _hub_store(request.app).inventory_freshness()
 
 
 @router.websocket("/api/v1/federation/stream")
