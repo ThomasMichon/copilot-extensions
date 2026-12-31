@@ -346,7 +346,15 @@ def test_legacy_selector_and_convergence_integration(
     assert wired["windows_autostart"] == {"state": "verified", "applications": []}
 
 
-@pytest.mark.parametrize("raw_output", ["", "{}", "null", '[{"name":"only"}]'])
+@pytest.mark.parametrize("raw_output", [
+    "",
+    "{}",
+    "null",
+    '[{"name":"only"}]',
+    '[{"path":"\\\\","name":"T","enabled":true}]',
+    '[{"path":"\\\\","name":"T","enabled":true,"actions":null}]',
+    '[{"path":"\\\\","name":"T","enabled":true,"actions":[{}]}]',
+])
 def test_malformed_task_scan_output_and_ledger_fail_closed(
     tmp_path: Path, raw_output: str,
 ) -> None:
@@ -363,6 +371,14 @@ def test_malformed_task_scan_output_and_ledger_fail_closed(
     assert any("scheduled-tasks" in err for err in report["scan_errors"])
     assert all(row["relaunch_selection"] == "unknown" for row in report["applications"])
 
+    # An explicit empty actions list for an actionless task is still accepted.
+    actionless = FakeTasks([{"path": "\\", "name": "NoOp", "enabled": True, "actions": []}])
+    ok_report = win_auto.inspect(
+        home, backend=backends.WindowsBackend(powershell=actionless, registry=reg),
+        enforce_length_limit=False,
+    )
+    assert ok_report["state"] == "verified"
+
     # Array-valued ledger must fail closed instead of raising AttributeError.
     ledger = regs.ledger_path(home)
     ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -375,9 +391,32 @@ def test_malformed_task_scan_output_and_ledger_fail_closed(
     assert any("registration-ledger" in err for err in ledger_report["scan_errors"])
 
 
-def test_dispatch_opt_out_and_vault_missing_config_root_block_verified(tmp_path: Path) -> None:
+def test_dispatch_opt_out_action_controls_and_vault_missing_config_root_block_verified(
+    tmp_path: Path,
+) -> None:
     home, reg = _setup_new_home(tmp_path)
     dispatch_root = home / ".copilot-extensions" / "apps" / "agent-dispatch"
+    # Even when installation.json is absent, action-controls.json inhibiting
+    # automatic-runtime-reconcile blocks Dispatch admission.
+    (dispatch_root / "action-controls.json").write_text(
+        json.dumps({"automatic-runtime-reconcile": {"disabled": True, "reason": "paused"}}),
+        encoding="utf-8",
+    )
+    inhibited_report = win_auto.inspect(
+        home, backend=backends.WindowsBackend(powershell=FakeTasks(), registry=reg),
+        enforce_length_limit=False,
+    )
+    assert _by_app(inhibited_report)["agent-dispatch"]["relaunch_selection"] == "admission-blocked"
+
+    # Malformed action-controls.json also fails closed to admission-blocked.
+    (dispatch_root / "action-controls.json").write_text("{broken", encoding="utf-8")
+    bad_ctrl_report = win_auto.inspect(
+        home, backend=backends.WindowsBackend(powershell=FakeTasks(), registry=reg),
+        enforce_length_limit=False,
+    )
+    assert _by_app(bad_ctrl_report)["agent-dispatch"]["relaunch_selection"] == "admission-blocked"
+    (dispatch_root / "action-controls.json").unlink()
+
     (dispatch_root / "installation.json").write_text(
         json.dumps({"version": 1, "installation": {"local": {"windows_scheduled_task": "absent"}}}),
         encoding="utf-8",
@@ -400,3 +439,69 @@ def test_dispatch_opt_out_and_vault_missing_config_root_block_verified(tmp_path:
     assert apps["agent-dispatch"]["relaunch_selection"] == "opted-out"
     assert apps["agent-vault"]["relaunch_selection"] == "admission-blocked"
     assert report["state"] == "attention-needed"
+
+
+def test_unexpired_fence_checks_owner_liveness(tmp_path: Path) -> None:
+    home, reg = _setup_new_home(tmp_path)
+    fence = home / ".copilot-extensions" / "footprint-migration" / "fence"
+    fence.parent.mkdir(parents=True, exist_ok=True)
+    fence.write_text("424242 9999999999 mig-fence\n", encoding="utf-8")
+    backend = backends.WindowsBackend(powershell=FakeTasks(), registry=reg)
+
+    dead = win_auto.inspect(
+        home, backend=backend, enforce_length_limit=False, pid_alive=lambda _pid: False,
+    )
+    assert dead["holds"] == []
+    assert dead["state"] == "verified"
+
+    live = win_auto.inspect(
+        home, backend=backend, enforce_length_limit=False, pid_alive=lambda _pid: True,
+    )
+    assert "migration-fence" in live["holds"]
+    assert _by_app(live)["agent-bridge"]["relaunch_selection"] == "held"
+
+    unknown = win_auto.inspect(
+        home, backend=backend, enforce_length_limit=False, pid_alive=lambda _pid: None,
+    )
+    assert "migration-fence-unverified" in unknown["holds"]
+    assert _by_app(unknown)["agent-bridge"]["relaunch_selection"] == "held"
+
+
+def test_admitted_lkg_fallback_for_dispatch_vault_and_receipt_enforcement(tmp_path: Path) -> None:
+    home, reg = _setup_new_home(tmp_path)
+    apps_root = home / ".copilot-extensions" / "apps"
+    backend = backends.WindowsBackend(powershell=FakeTasks(), registry=reg)
+
+    # Dispatch and Vault admit a complete, receipted last-known-good fallback.
+    for app in ("agent-dispatch", "agent-vault"):
+        _setup_slot(apps_root / app, "0.25.24-dev1", write_current=False, write_lkg=True)
+        (apps_root / app / "versions" / "0.25.25-dev1" / ".install-complete.json").unlink()
+    lkg_report = win_auto.inspect(home, backend=backend, enforce_length_limit=False)
+    lkg_apps = _by_app(lkg_report)
+    assert lkg_apps["agent-dispatch"]["slot"]["state"] == "lkg-fallback"
+    assert lkg_apps["agent-dispatch"]["relaunch_selection"] == "verified"
+    assert lkg_apps["agent-vault"]["slot"]["state"] == "lkg-fallback"
+    assert lkg_apps["agent-vault"]["relaunch_selection"] == "verified"
+    assert lkg_apps["agent-bridge"]["relaunch_selection"] == "verified"
+
+    # Missing or mismatched install-success.json prevents verified status.
+    bridge_receipt = apps_root / "agent-bridge" / "versions" / "0.25.25-dev1" / "install-success.json"
+    bridge_receipt.unlink()
+    missing_report = win_auto.inspect(home, backend=backend, enforce_length_limit=False)
+    assert _by_app(missing_report)["agent-bridge"]["relaunch_selection"] == "install-receipt-missing"
+
+    bridge_receipt.write_text(
+        json.dumps({"state": "installed", "version": "0.25.24-dev1"}), encoding="utf-8",
+    )
+    mismatch_report = win_auto.inspect(home, backend=backend, enforce_length_limit=False)
+    assert _by_app(mismatch_report)["agent-bridge"]["relaunch_selection"] == "install-receipt-mismatch"
+
+
+def test_bridge_adoption_diagnostics_canonical_logon_script_matches_renderer() -> None:
+    from agent_bridge import adoption_diagnostics as bridge_diag
+
+    bridge_spec = next(spec for spec in logon.RESIDENT_SERVICES if spec.app == "agent-bridge")
+    assert (
+        bridge_diag._CANONICAL_WINDOWS_BRIDGE_LOGON_BYTES
+        == logon.render_logon_script(bridge_spec).encode("utf-8")
+    )

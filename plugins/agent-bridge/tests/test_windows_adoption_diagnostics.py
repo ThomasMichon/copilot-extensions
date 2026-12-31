@@ -79,11 +79,7 @@ def _make_windows_new_bridge_root(
     )
     script = root / "logon.ps1"
     if write_logon:
-        script.write_text(
-            "# copilot-extensions-new-footprint-logon: 1\n"
-            "$cmdArgs = @('-I', '-B', '-X', 'utf8', '-m', 'agent_bridge') + @('__source-start')\n",
-            encoding="utf-8",
-        )
+        script.write_bytes(diag._CANONICAL_WINDOWS_BRIDGE_LOGON_BYTES)
     reg = _FakeWinreg()
     if register_run:
         cmd = (
@@ -196,6 +192,24 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
     )
     assert miss_info["status"] == "launcher-missing"
     assert miss_info["install_valid"] is False
+
+    # A no-op script carrying the marker and command strings in comments must be rejected.
+    root_noop, reg_noop = _make_windows_new_bridge_root(tmp_path / "noop")
+    (root_noop / "logon.ps1").write_bytes(
+        b"# copilot-extensions-new-footprint-logon: 1\n"
+        b"# 'agent_bridge' '__source-start'\n"
+        b"exit 0\n"
+    )
+    noop_info = diag.inspect_relaunch_selection(
+        root_noop, is_local=True, platform_name="win32", registry=reg_noop,
+    )
+    assert noop_info["launcher"]["script_state"] == "content-mismatch"
+    assert noop_info["status"] == "script-invalid"
+    assert noop_info["install_valid"] is False
+    noop_adopt = diag.evaluate_adoption(
+        relaunch=noop_info, live_state="serving", live_version="0.25.24-dev1",
+    )
+    assert noop_adopt["state"] == "unknown"
 
 
 def test_probe_adoption_reports_valid_install_with_serving_predecessor_as_deferred(

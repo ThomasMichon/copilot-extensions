@@ -13,10 +13,14 @@ never toggles or runs Scheduled Tasks, and never starts or signals daemons.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
 import stat
+import sys
 import time
 from typing import Any
 
@@ -35,6 +39,55 @@ _MAX_SCRIPT_BYTES = 64 * 1024
 _MAX_RECEIPT_BYTES = 16 * 1024
 _MAX_POLICY_BYTES = 65536
 _MAX_VAULT_CONFIG_BYTES = 4096
+_DISPATCH_ACTIONS = frozenset({
+    "coordinator-replacement",
+    "supervisor-self-update",
+    "worker-admission",
+    "automatic-runtime-reconcile",
+    "runtime-activation",
+    "supervisor-reconcile",
+})
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
+def _default_pid_alive(pid: int) -> bool | None:
+    """Read-only process liveness probe; returns ``None`` when liveness cannot be verified."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == 87:  # ERROR_INVALID_PARAMETER (PID does not exist)
+                    return False
+                if err == 5:  # ERROR_ACCESS_DENIED (process exists)
+                    return True
+                return None
+            try:
+                exit_code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return None
+                return exit_code.value == _STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - fail closed on unexpected ctypes error
+            return None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return False
+        if error.errno == errno.EPERM:
+            return True
+        return None
 
 
 def _read_footprint_selector(suite: Path) -> str:
@@ -84,13 +137,21 @@ def _scan_tasks_strict(
         name = item.get("name")
         if not isinstance(path, str) or not isinstance(name, str) or not name:
             return [], "scheduled task entry is missing path or name"
-        actions = item.get("actions")
-        if actions is None:
-            actions_list: list[dict[str, Any]] = []
-        elif isinstance(actions, list) and all(isinstance(a, dict) for a in actions):
-            actions_list = actions
-        else:
-            return [], "scheduled task entry has malformed actions"
+        if "actions" not in item or not isinstance(item["actions"], list):
+            return [], "scheduled task entry is missing explicit actions list"
+        actions_list: list[dict[str, Any]] = []
+        for action in item["actions"]:
+            if (
+                not isinstance(action, dict)
+                or not isinstance(action.get("execute"), str)
+                or not isinstance(action.get("arguments"), str)
+                or (
+                    action.get("directory") is not None
+                    and not isinstance(action.get("directory"), str)
+                )
+            ):
+                return [], "scheduled task entry has malformed action object"
+            actions_list.append(action)
         if "enabled" in item:
             if not isinstance(item["enabled"], bool):
                 return [], "scheduled task entry has non-boolean enabled field"
@@ -132,6 +193,36 @@ def _read_ledger_strict(home: Path) -> tuple[dict[str, dict[str, Any]], str | No
     return raw, None
 
 
+def _inspect_dispatch_action_controls(app_root: Path) -> tuple[str | None, str | None]:
+    """Read-only check mirroring ``agent_dispatch.action_policy.evaluate_action``."""
+    controls_path = app_root / "action-controls.json"
+    if not os.path.lexists(controls_path):
+        return None, None
+    if not _is_ordinary_file(controls_path):
+        return "admission-blocked", "action-controls.json is not an ordinary file"
+    try:
+        if controls_path.stat().st_size > _MAX_POLICY_BYTES:
+            return "admission-blocked", "action-controls.json exceeds byte bound"
+        doc = json.loads(controls_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError):
+        return "admission-blocked", "action-controls.json is unreadable or malformed"
+    if not isinstance(doc, dict):
+        return "admission-blocked", "action-controls.json is not an object"
+    for action, record in doc.items():
+        if action not in _DISPATCH_ACTIONS:
+            return "admission-blocked", f"action-controls.json contains unsupported action: {action}"
+        if not isinstance(record, dict) or type(record.get("disabled")) is not bool:
+            return "admission-blocked", f"action-controls.json entry for {action} is invalid"
+        if record.get("reason") is not None and not isinstance(record["reason"], str):
+            return "admission-blocked", f"action-controls.json reason for {action} is invalid"
+    target = doc.get("automatic-runtime-reconcile")
+    if isinstance(target, dict) and target.get("disabled") is True:
+        reason = target.get("reason")
+        detail = f"automatic-runtime-reconcile disabled ({reason})" if reason else "automatic-runtime-reconcile disabled"
+        return "admission-blocked", detail
+    return None, None
+
+
 def _inspect_app_admission(app: str, app_root: Path) -> tuple[str | None, str | None]:
     """Check app-specific local admission inputs that ``logon.ps1`` evaluates before launch.
 
@@ -139,26 +230,25 @@ def _inspect_app_admission(app: str, app_root: Path) -> tuple[str | None, str | 
     """
     if app == "agent-dispatch":
         policy_path = app_root / "installation.json"
-        if not os.path.lexists(policy_path):
-            return None, None
-        if not _is_ordinary_file(policy_path):
-            return "admission-blocked", "installation.json is not an ordinary file"
-        try:
-            if policy_path.stat().st_size > _MAX_POLICY_BYTES:
-                return "admission-blocked", "installation.json exceeds byte bound"
-            doc = json.loads(policy_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            return "admission-blocked", "installation.json is unreadable or malformed"
-        if not isinstance(doc, dict):
-            return "admission-blocked", "installation.json is not an object"
-        inst = doc.get("installation")
-        local = inst.get("local") if isinstance(inst, dict) else None
-        if isinstance(local, dict):
-            if local.get("windows_scheduled_task") == "absent":
-                return "opted-out", "windows_scheduled_task=absent"
-            if local.get("start_coordinator") is False and local.get("start_supervisor") is False:
-                return "opted-out", "start_coordinator=false and start_supervisor=false"
-        return None, None
+        if os.path.lexists(policy_path):
+            if not _is_ordinary_file(policy_path):
+                return "admission-blocked", "installation.json is not an ordinary file"
+            try:
+                if policy_path.stat().st_size > _MAX_POLICY_BYTES:
+                    return "admission-blocked", "installation.json exceeds byte bound"
+                doc = json.loads(policy_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                return "admission-blocked", "installation.json is unreadable or malformed"
+            if not isinstance(doc, dict):
+                return "admission-blocked", "installation.json is not an object"
+            inst = doc.get("installation")
+            local = inst.get("local") if isinstance(inst, dict) else None
+            if isinstance(local, dict):
+                if local.get("windows_scheduled_task") == "absent":
+                    return "opted-out", "windows_scheduled_task=absent"
+                if local.get("start_coordinator") is False and local.get("start_supervisor") is False:
+                    return "opted-out", "start_coordinator=false and start_supervisor=false"
+        return _inspect_dispatch_action_controls(app_root)
 
     if app == "agent-vault":
         cfg_path = app_root / logon.LOGON_CONFIG_NAME
@@ -269,7 +359,9 @@ def _classify_approval(
     return "malformed", None
 
 
-def _active_holds(suite: Path) -> list[str]:
+def _active_holds(
+    suite: Path, *, pid_alive: Callable[[int], bool | None] = _default_pid_alive,
+) -> list[str]:
     """Report active migration fence or maintenance holds that cause logon.ps1 to exit 0."""
     holds: list[str] = []
     fence = suite / "footprint-migration" / "fence"
@@ -282,7 +374,11 @@ def _active_holds(suite: Path) -> list[str]:
                 if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
                     holds.append("migration-fence-malformed")
                 elif int(time.time()) < int(parts[1]):
-                    holds.append("migration-fence")
+                    alive = pid_alive(int(parts[0]))
+                    if alive is True:
+                        holds.append("migration-fence")
+                    elif alive is None:
+                        holds.append("migration-fence-unverified")
         except (OSError, UnicodeError, ValueError):
             holds.append("migration-fence-unverified")
     if os.path.lexists(suite / "maintenance"):
@@ -467,6 +563,7 @@ def inspect(
     *,
     backend: backends.WindowsBackend | None = None,
     enforce_length_limit: bool = True,
+    pid_alive: Callable[[int], bool | None] = _default_pid_alive,
 ) -> dict[str, Any]:
     """Read-only verification of Windows ``install-footprint=new`` logon launchers."""
     suite = states.suite_root(home)
@@ -516,7 +613,7 @@ def inspect(
                     match,
                 ))
 
-    holds = _active_holds(suite)
+    holds = _active_holds(suite, pid_alive=pid_alive)
     app_reports: list[dict[str, Any]] = []
     scan_errors: list[str] = []
     if run_err:
@@ -569,6 +666,14 @@ def inspect(
         legacy_rows = _legacy_entries_for_app(spec.app, legacy_regs, held_ledger)
         has_legacy_conflict = any(row["state"] == "active-conflict" for row in legacy_rows)
         admission_verdict, admission_detail = _inspect_app_admission(spec.app, app_root)
+        effective_slot = (
+            slot_info["current_version"]
+            if slot_info["effective_selector"] == "current-version"
+            else slot_info["last_known_good"]
+        )
+        slot_admitted = slot_info["state"] in ("complete", "lkg-fallback")
+        receipt_matches = bool(effective_slot["install_success_matches"])
+        receipt_present = bool(effective_slot["install_success_present"])
 
         if scan_errors or cmd_error or (run_present and approval_state in ("unreadable", "malformed")):
             verdict = "unknown"
@@ -582,8 +687,10 @@ def inspect(
             verdict = "disabled-by-operator"
         elif script_state != "matches-canonical":
             verdict = "script-invalid"
-        elif slot_info["state"] != "complete":
+        elif not slot_admitted:
             verdict = "slot-unusable"
+        elif not receipt_matches:
+            verdict = "install-receipt-mismatch" if receipt_present else "install-receipt-missing"
         elif admission_verdict is not None:
             verdict = admission_verdict
         elif holds:

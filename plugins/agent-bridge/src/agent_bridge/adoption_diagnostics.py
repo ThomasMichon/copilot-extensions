@@ -34,7 +34,99 @@ from .install_paths import (
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 _BRIDGE_RUN_NAME = "copilot-extensions-agent-bridge"
-_LOGON_MARKER = "# copilot-extensions-new-footprint-logon: 1"
+_CANONICAL_WINDOWS_BRIDGE_LOGON_SCRIPT = (
+    "# copilot-extensions-new-footprint-logon: 1\n"
+    "$ErrorActionPreference = 'Stop'\n"
+    "function Test-OrdinaryPath {\n"
+    "    param([Parameter(Mandatory)][string]$Path, [switch]$Directory)\n"
+    "    try {\n"
+    "        $full = [IO.Path]::GetFullPath($Path)\n"
+    "        $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop\n"
+    "        if ($Directory) { if (-not $item.PSIsContainer) { return $false } } else { if ($item.PSIsContainer) { return $false } }\n"
+    "        $cur = $full\n"
+    "        while ($cur) {\n"
+    "            $attr = [IO.File]::GetAttributes($cur)\n"
+    "            if ($attr -band [IO.FileAttributes]::ReparsePoint) { return $false }\n"
+    "            $parent = [IO.Path]::GetDirectoryName($cur)\n"
+    "            if (-not $parent -or $parent -ceq $cur) { break }\n"
+    "            $cur = $parent\n"
+    "        }\n"
+    "        return $true\n"
+    "    } catch { return $false }\n"
+    "}\n"
+    "\n"
+    "$appRoot = $PSScriptRoot\n"
+    "if (-not (Test-OrdinaryPath $appRoot -Directory)) { exit 0 }\n"
+    "$appsDir = Split-Path -Parent $appRoot\n"
+    "$suite = Split-Path -Parent $appsDir\n"
+    "if ((Split-Path -Leaf $appsDir) -cne 'apps' -or (Split-Path -Leaf $suite) -cne '.copilot-extensions') { exit 0 }\n"
+    "\n"
+    "# 1. Fail closed unless install-footprint is strictly 'new' (also blocks unresolved recovery).\n"
+    "$selPath = Join-Path $suite 'install-footprint'\n"
+    "if (-not (Test-OrdinaryPath $selPath)) { exit 0 }\n"
+    "try {\n"
+    "    $selItem = Get-Item -LiteralPath $selPath -Force -ErrorAction Stop\n"
+    "    if ($selItem.Length -gt 64) { exit 0 }\n"
+    "    $selRaw = [IO.File]::ReadAllText($selItem.FullName)\n"
+    "} catch { exit 0 }\n"
+    "if ($selRaw -cne 'new' -and $selRaw -cne \"new`n\" -and $selRaw -cne \"new`r`n\") { exit 0 }\n"
+    "\n"
+    "# 2. Respect active footprint-migration copy-window fences.\n"
+    "$migDir = Join-Path $suite 'footprint-migration'\n"
+    "$fencePath = Join-Path $migDir 'fence'\n"
+    "if ([IO.File]::Exists($fencePath)) {\n"
+    "    try {\n"
+    "        $parts = [IO.File]::ReadAllText($fencePath).Split([char[]]\" `t`r`n\", [StringSplitOptions]::RemoveEmptyEntries)\n"
+    "        if ($parts.Count -ne 3 -or $parts[0] -cnotmatch '^\\d+$' -or $parts[1] -cnotmatch '^\\d+$') { exit 0 }\n"
+    "        if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt [long]$parts[1] -and (Get-Process -Id ([int]$parts[0]) -ErrorAction SilentlyContinue)) { exit 0 }\n"
+    "    } catch { exit 0 }\n"
+    "}\n"
+    "\n"
+    "# 3. Respect canonical enter_maintenance() marker/sidecar and active maintenance notices.\n"
+    "if (Test-Path -LiteralPath (Join-Path $suite 'maintenance')) { exit 0 }\n"
+    "$maintPath = Join-Path $suite 'maintenance.json'\n"
+    "if ([IO.File]::Exists($maintPath)) {\n"
+    "    try {\n"
+    "        $maint = [IO.File]::ReadAllText($maintPath) | ConvertFrom-Json -ErrorAction Stop\n"
+    "        if ($maint -is [pscustomobject] -and $maint.version -eq 1 -and ([string]$maint.status -ceq 'active' -or [string]$maint.schema -ceq 'copilot-extensions.installation-maintenance')) { exit 0 }\n"
+    "    } catch { exit 0 }\n"
+    "}\n"
+    "\n"
+    "# 4. Resolve a complete, non-reparse selected slot, completion marker, and interpreter.\n"
+    "$python = $null\n"
+    "foreach ($selName in @('current-version', 'last-known-good')) {\n"
+    "    $mPath = Join-Path $appRoot $selName\n"
+    "    if (-not (Test-OrdinaryPath $mPath)) { continue }\n"
+    "    try { $ver = [IO.File]::ReadAllText($mPath).Trim() } catch { continue }\n"
+    "    if (-not $ver -or $ver -cnotmatch '^[0-9][0-9A-Za-z._+-]*$') { continue }\n"
+    "    $slot = Join-Path (Join-Path $appRoot 'versions') $ver\n"
+    "    if (-not (Test-OrdinaryPath $slot -Directory)) { continue }\n"
+    "    $completePath = Join-Path $slot '.install-complete.json'\n"
+    "    if (-not (Test-OrdinaryPath $completePath)) { continue }\n"
+    "    try {\n"
+    "        $rawComplete = [IO.File]::ReadAllText($completePath)\n"
+    "        if ($rawComplete -cnotmatch '^\\{\"version\": \"[^\"\\\\]+\", \"completed_at\": \"[^\"\\\\]+\", \"pid\": (0|[1-9][0-9]*)(, \"payload_hash\": \"[^\"\\\\]+\")?\\}$') { continue }\n"
+    "        $completeDoc = $rawComplete | ConvertFrom-Json -ErrorAction Stop\n"
+    "        if (-not ($completeDoc -is [pscustomobject]) -or [string]$completeDoc.version -cne $ver) { continue }\n"
+    "    } catch { continue }\n"
+    "    foreach ($rel in @('.venv\\Scripts\\python.exe', 'Scripts\\python.exe')) {\n"
+    "        $cand = Join-Path $slot $rel\n"
+    "        if (Test-OrdinaryPath $cand) { $python = $cand; break }\n"
+    "    }\n"
+    "    if ($python) { break }\n"
+    "}\n"
+    "if (-not $python) { exit 0 }\n"
+    "\n"
+    "Remove-Item Env:PYTHONHOME, Env:PYTHONPATH, Env:VIRTUAL_ENV, Env:UV_PROJECT, Env:UV_PROJECT_ENVIRONMENT, Env:__PYVENV_LAUNCHER__ -ErrorAction SilentlyContinue\n"
+    "[Environment]::SetEnvironmentVariable('AGENT_BRIDGE_INSTALL_DIR', $appRoot)\n"
+    "$env:AGENT_RT_ROOT = $appRoot\n"
+    "$env:PYTHONUTF8 = '1'\n"
+    "$prefixArgs = @()\n"
+    "$cmdArgs = @('-I', '-B', '-X', 'utf8', '-m', 'agent_bridge') + $prefixArgs + @('__source-start')\n"
+    "& $python @cmdArgs\n"
+    "exit $LASTEXITCODE\n"
+)
+_CANONICAL_WINDOWS_BRIDGE_LOGON_BYTES = _CANONICAL_WINDOWS_BRIDGE_LOGON_SCRIPT.encode("utf-8")
 _VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z._+-]*$")
 _COMPLETE_RE = re.compile(
     r'^\{"version": "[^"\\]+", "completed_at": "[^"\\]+", "pid": (?:0|[1-9][0-9]*)(?:, "payload_hash": "[^"\\]+")?\}$'
@@ -266,11 +358,13 @@ def _inspect_windows_new_footprint_launcher(
                 if script_path.stat().st_size > _MAX_SCRIPT_BYTES:
                     script_state = "oversized"
                 else:
-                    text = script_path.read_text(encoding="utf-8")
-                    has_marker = text.startswith(_LOGON_MARKER)
-                    has_source_start = "'__source-start'" in text and "'agent_bridge'" in text
-                    script_state = "marker-present" if (has_marker and has_source_start) else "unrecognized"
-            except (OSError, UnicodeError):
+                    actual = script_path.read_bytes()
+                    script_state = (
+                        "matches-canonical"
+                        if actual == _CANONICAL_WINDOWS_BRIDGE_LOGON_BYTES
+                        else "content-mismatch"
+                    )
+            except OSError:
                 script_state = "unreadable"
 
     reg_mod = registry
@@ -446,11 +540,11 @@ def inspect_relaunch_selection(
                 status = "launcher-mismatch"
             elif launcher["enabled"] is False:
                 status = "disabled-by-operator"
-            elif launcher["script_state"] != "marker-present":
+            elif launcher["script_state"] != "matches-canonical":
                 status = "script-invalid"
             else:
-                # Registry + marker + slot check passed; full Task Scheduler & canonical
-                # script-byte verification remains with worktree-manager convergence.
+                # Registry + exact canonical script + slot check passed; full Task Scheduler
+                # legacy conflict verification remains with worktree-manager convergence.
                 status = "configured"
             install_valid: bool | None = (
                 None
@@ -461,7 +555,7 @@ def inspect_relaunch_selection(
                     and launcher["footprint_selector"] == "new"
                     and launcher["present"] is True
                     and launcher["matches_expected_command"] is True
-                    and launcher["script_state"] == "marker-present"
+                    and launcher["script_state"] == "matches-canonical"
                 )
             )
         else:
