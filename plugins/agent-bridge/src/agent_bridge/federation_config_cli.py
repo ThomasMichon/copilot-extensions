@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import yaml
+import yaml  # type: ignore[import-untyped]
 
 
 def _read_stanza(source: Path) -> dict[str, Any]:
@@ -18,10 +18,15 @@ def _read_stanza(source: Path) -> dict[str, Any]:
     if not isinstance(data, dict) or {"token", "token_env"} & data.keys():
         raise ValueError("the source must be a mapping without inline or environment credentials")
     cfg = FederationSpokeConfig.model_validate(data)
-    if not cfg.is_active or not cfg.verify_tls or not cfg.endpoint:
+    if not cfg.is_active or not cfg.verify_tls:
         raise ValueError("a live spoke needs an explicit identity and verified TLS")
     if not cfg.spoke_id or cfg.spoke_id != cfg.spoke_id.strip():
         raise ValueError("a spoke ID must be nonempty and have no surrounding whitespace")
+    if cfg.uses_gateway:
+        cfg.resolve_gateway_config()
+        return cfg.model_dump(exclude_none=True)
+    if not cfg.endpoint:
+        raise ValueError("a live spoke needs an explicit endpoint or shared Gateway config")
     url = urlsplit(cfg.endpoint)
     if url.scheme not in {"https", "wss"} or url.username is not None or url.query or url.fragment:
         raise ValueError("the endpoint must be HTTPS/WSS without user info, query or fragment")

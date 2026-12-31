@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agent_procutil.daemon_instances import daemon_entrypoint
+from agent_procutil.daemon_instances import daemon_entrypoint  # type: ignore[import-untyped]
 
 import argparse
 import asyncio
@@ -128,6 +128,35 @@ def _cmd_hub(args: argparse.Namespace) -> None:
     import sys
 
     from .federation_config import FederationHubConfig
+
+    gateway_config_path = getattr(args, "gateway_config", None)
+    if gateway_config_path is not None:
+        if (
+            args.caller_token is not None
+            or args.spoke_token is not None
+            or args.allow_insecure_no_auth
+            or getattr(args, "credentials_stdin", False)
+            or getattr(args, "reflection_allow_all_spokes", False)
+            or any(
+                name in os.environ
+                for name in (
+                    "AGENT_BRIDGE_HUB_CALLER_TOKEN",
+                    "AGENT_BRIDGE_HUB_SPOKE_TOKEN",
+                    "AGENT_BRIDGE_HUB_SPOKE_TOKENS",
+                )
+            )
+        ):
+            raise SystemExit(
+                "Hub --gateway-config cannot be combined with token, stdin, or insecure flags"
+            )
+        from .federation_hub_gateway import BridgeHubGatewayConfig, run_hub_gateway_server
+
+        try:
+            gw_cfg = BridgeHubGatewayConfig.load(gateway_config_path)
+        except ValueError as exc:
+            raise SystemExit(f"Hub gateway config refused: {exc}") from None
+        run_hub_gateway_server(gw_cfg)
+        return
 
     overrides: dict[str, Any] = {
         "host": args.host,

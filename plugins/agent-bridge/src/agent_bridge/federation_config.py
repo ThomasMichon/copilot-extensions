@@ -9,8 +9,10 @@ import subprocess
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
-from agent_procutil import no_window_kwargs
+from agent_procutil import no_window_kwargs  # type: ignore[import-untyped]
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .federation_gateway_client import FederationGatewayConfig
 
 _ALLOWED_ENDPOINT_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _TOKEN_COMMAND_TIMEOUT_S = 10.0
@@ -64,6 +66,17 @@ class FederationSpokeConfig(BaseModel):
     endpoint: str | None = Field(
         default=None,
         description="Base HTTP(S) or WS(S) URL of the federated hub endpoint.",
+    )
+    gateway: FederationGatewayConfig | None = Field(
+        default=None,
+        description="Optional shared Fleet Gateway configuration (machine-key-v1).",
+    )
+    gateway_federation_file: str | None = Field(
+        default=None,
+        description=(
+            "Optional absolute path to a copilot-extensions.service-federation/v1 "
+            "bridge envelope file."
+        ),
     )
     token: str | None = Field(
         default=None,
@@ -119,12 +132,38 @@ class FederationSpokeConfig(BaseModel):
     def _check_backoff_bounds(self) -> FederationSpokeConfig:
         if self.reconnect_max_s < self.reconnect_min_s:
             raise ValueError("reconnect_max_s must be >= reconnect_min_s")
+        if self.gateway is not None and self.gateway_federation_file is not None:
+            raise ValueError("gateway and gateway_federation_file are mutually exclusive")
+        if self.uses_gateway:
+            if not self.verify_tls:
+                raise ValueError("shared Fleet Gateway mode requires verify_tls=True")
+            if self.endpoint is not None or any(
+                val is not None for val in (self.token, self.token_env, self.token_command)
+            ):
+                raise ValueError(
+                    "shared Fleet Gateway mode cannot be combined with direct endpoint or tokens"
+                )
         return self
 
     @property
+    def uses_gateway(self) -> bool:
+        """True when spoke connects through the shared Fleet Gateway."""
+        return bool(self.gateway is not None or self.gateway_federation_file)
+
+    @property
     def is_active(self) -> bool:
-        """True when federation is enabled and an endpoint URL is configured."""
-        return bool(self.enabled and self.endpoint)
+        """True when federation is enabled and either endpoint or Gateway is configured."""
+        return bool(self.enabled and (self.endpoint or self.uses_gateway))
+
+    def resolve_gateway_config(self) -> FederationGatewayConfig:
+        """Resolve the active shared Fleet Gateway client configuration."""
+        if self.gateway is not None:
+            return self.gateway
+        if self.gateway_federation_file is not None:
+            return FederationGatewayConfig.from_service_federation_file(
+                self.gateway_federation_file
+            )
+        raise ValueError("shared Fleet Gateway configuration is not set")
 
     def http_base_url(self, ws_suffix: str = "/api/v1/federation/ws") -> str:
         """Return the normalized http(s) base URL for the hub."""
@@ -218,9 +257,23 @@ class FederationHubConfig(BaseModel):
         ),
     )
     allow_insecure_no_auth: bool = False
+    gateway_auth_only: bool = False
 
     def validate_auth_ready(self) -> None:
-        """Fail closed unless both caller and spoke auth are configured."""
+        """Fail closed unless explicit auth mode is configured cleanly."""
+        if self.gateway_auth_only:
+            if (
+                self.allow_insecure_no_auth
+                or self.reflection_allow_all_spokes
+                or self.caller_token
+                or self.caller_tokens
+                or self.spoke_token
+                or self.spoke_tokens
+            ):
+                raise ValueError(
+                    "gateway_auth_only cannot be combined with token auth or insecure flags"
+                )
+            return
         if self.allow_insecure_no_auth:
             return
         caller_secrets = self._caller_secrets()
@@ -254,6 +307,8 @@ class FederationHubConfig(BaseModel):
 
     def authorize_caller(self, provided_token: str) -> bool:
         """Verify a caller token in constant time."""
+        if self.gateway_auth_only:
+            return False
         if self.allow_insecure_no_auth:
             return True
         if not provided_token:
@@ -266,6 +321,8 @@ class FederationHubConfig(BaseModel):
 
     def authorize_spoke(self, provided_token: str, *, spoke_id: str | None = None) -> bool:
         """Verify a spoke token against per-spoke and shared tokens in constant time."""
+        if self.gateway_auth_only:
+            return False
         if self.allow_insecure_no_auth:
             return True
         if not provided_token:
@@ -285,7 +342,11 @@ class FederationHubConfig(BaseModel):
         return False
 
     def authorize_spoke_reflection(
-        self, spoke_id: str, *, provided_token: str | None = None
+        self,
+        spoke_id: str,
+        *,
+        provided_token: str | None = None,
+        gateway_authorized: bool = False,
     ) -> bool:
         """Fail closed unless *spoke_id* is explicitly authorized for fleet reflection.
 
@@ -293,8 +354,17 @@ class FederationHubConfig(BaseModel):
         from ``spoke_tokens`` that is distinct from any shared ``spoke_token`` or
         other spoke's token so an ingestion-only spoke cannot impersonate an
         allowlisted ID. Shared credentials are only accepted under the explicit
-        ``reflection_allow_all_spokes`` policy.
+        ``reflection_allow_all_spokes`` policy. In Gateway-only mode, a matched
+        ``GatewayVerifiedAuth`` identity satisfies identity binding while still
+        requiring *spoke_id* to appear in ``reflection_spokes``.
         """
+        if self.gateway_auth_only:
+            if not gateway_authorized:
+                return False
+            cleaned = spoke_id.strip()
+            return bool(cleaned) and any(
+                entry.strip() == cleaned for entry in self.reflection_spokes if entry.strip()
+            )
         if self.reflection_allow_all_spokes:
             return True
         cleaned = spoke_id.strip()

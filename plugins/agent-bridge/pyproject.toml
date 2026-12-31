@@ -144,6 +144,9 @@ agent-machine-transport = { path = "../../libs/machine-transport", editable = tr
 [project.scripts]
 agent-bridge = "agent_bridge.__main__:main"
 
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
+
 [tool.copilot-extensions.application]
 setup = []
 start = ["__source-start"]
@@ -174,6 +177,7 @@ target-version = "py310"
 line-length = 99
 
 [project.optional-dependencies]
+fleet = ["fleet-manager[service-gateway]>=0.1.0.dev1"]
 dev = [
     "setuptools>=83.0.0",
     "pytest>=9.1.1",

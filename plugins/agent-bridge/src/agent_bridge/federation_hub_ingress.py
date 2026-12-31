@@ -62,6 +62,17 @@ def _is_shutting_down(app: Any) -> bool:
 
 def _require_spoke_auth(request: Request, spoke_id: str | None = None) -> None:
     cfg = _hub_cfg(request.app)
+    if cfg.gateway_auth_only:
+        from .federation_hub_gateway import extract_gateway_auth
+
+        auth = extract_gateway_auth(request.scope)
+        if auth is None:
+            raise HTTPException(status_code=401, detail="Missing or expired Gateway authentication")
+        if not auth.allowed_spoke_id:
+            raise HTTPException(status_code=403, detail="Principal not authorized as spoke")
+        if spoke_id is not None and auth.allowed_spoke_id != spoke_id:
+            raise HTTPException(status_code=403, detail="Principal not authorized for spoke_id")
+        return
     if cfg.allow_insecure_no_auth:
         return
     token = extract_federation_token(request.headers.get("Authorization"))
@@ -84,14 +95,28 @@ async def _json_body_optional(request: Request) -> Any:
 @ingress_router.websocket("/api/v1/federation/ws")
 async def spoke_ws_ingress(ws: WebSocket) -> None:
     cfg = _hub_cfg(ws.app)
-    token = extract_federation_token(ws.headers.get("Authorization"))
-    if not cfg.allow_insecure_no_auth:
-        if not token:
-            await ws.close(code=4401, reason="Missing Authorization header")
+    gateway_allowed_spoke: str | None = None
+    token = ""
+    if cfg.gateway_auth_only:
+        from .federation_hub_gateway import extract_gateway_auth
+
+        auth = extract_gateway_auth(ws.scope)
+        if auth is None:
+            await ws.close(code=4401, reason="Missing or expired Gateway authentication")
             return
-        if not cfg.authorize_spoke(token):
-            await ws.close(code=4403, reason="Invalid spoke token")
+        if not auth.allowed_spoke_id:
+            await ws.close(code=4403, reason="Principal not authorized as spoke")
             return
+        gateway_allowed_spoke = auth.allowed_spoke_id
+    else:
+        token = extract_federation_token(ws.headers.get("Authorization"))
+        if not cfg.allow_insecure_no_auth:
+            if not token:
+                await ws.close(code=4401, reason="Missing Authorization header")
+                return
+            if not cfg.authorize_spoke(token):
+                await ws.close(code=4403, reason="Invalid spoke token")
+                return
 
     await ws.accept()
     store = _hub_store(ws.app)
@@ -117,7 +142,11 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
         if not isinstance(hello_frame, HelloFrame):
             await ws.close(code=4400, reason="First frame must be hello")
             return
-        if not cfg.authorize_spoke(token, spoke_id=hello_frame.spoke_id):
+        if cfg.gateway_auth_only:
+            if hello_frame.spoke_id != gateway_allowed_spoke:
+                await ws.close(code=4403, reason="Principal not authorized for spoke_id")
+                return
+        elif not cfg.authorize_spoke(token, spoke_id=hello_frame.spoke_id):
             await ws.close(code=4403, reason="Token not authorized for spoke_id")
             return
 
@@ -125,7 +154,11 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
         epoch = hello_frame.epoch
         reflection_allowed = (
             reflection is not None
-            and cfg.authorize_spoke_reflection(spoke_id, provided_token=token)
+            and cfg.authorize_spoke_reflection(
+                spoke_id,
+                provided_token=None if cfg.gateway_auth_only else token,
+                gateway_authorized=cfg.gateway_auth_only,
+            )
         )
         ack = store.register_spoke(hello_frame, allow_reflection=reflection_allowed)
         bound_spoke_id = spoke_id
