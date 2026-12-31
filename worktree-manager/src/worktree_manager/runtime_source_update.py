@@ -62,6 +62,7 @@ class PreparedSuite:
     engine_command: list[str] | None = None
     promoted_footprint: Path | None = None
     payload_marketplace: Path | None = None
+    all_runtimes_current: bool = False
     _custody: ExitStack | None = field(default=None, repr=False, compare=False)
 
     def close(self) -> None:
@@ -601,6 +602,17 @@ def prepare_suite(
             custody.close()
             raise
     payload_marketplace: Path | None = None
+    from ._unchanged_app_reuse import (
+        append_skip_modules,
+        find_reusable_applications,
+        parse_reuse_exclusions,
+    )
+
+    reuse_allowed, forced_components = parse_reuse_exclusions(arguments)
+    reusable_apps: dict[str, str] = {}
+    skip_unchanged: list[str] = []
+    to_prepare: list[str] = []
+    all_runtimes_current = False
     with (nullcontext(runtime_source) if runtime_source is not None else _acquire_with_heartbeat(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
@@ -608,14 +620,31 @@ def prepare_suite(
             names, resolved, deadline=deadline, environment=environment,
         )
         profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
-        try:
-            snapshots = prepare_applications(
-                tool, resolved, tuple(prepared_names), output, deadline=deadline,
-                environment=environment,
+        apps_parent = default_root().absolute().parent
+        effective_env = environment if environment is not None else os.environ
+        if (
+            effective_env.get("WORKTREE_MANAGER_ROOT")
+            or effective_env.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+        ):
+            reuse_allowed = False
+        if forced_components and not (forced_components <= set(prepared_names)):
+            reuse_allowed = False
+        if (
+            reuse_allowed
+            and _on_profile_new_footprint()
+            and selected_footprint is None
+            and apps_parent.name == "apps"
+            and apps_parent.is_dir()
+        ):
+            reusable_apps = find_reusable_applications(
+                apps_parent,
+                prepared_names,
+                resolved=resolved,
                 extras=prepared_extras,
+                forced_components=forced_components,
+                deadline=deadline,
+                environment=environment,
             )
-        except ValueError as error:
-            raise SuitePreparationError(str(error)) from error
         if (
             _on_profile_new_footprint()
             and selected_footprint is None
@@ -624,14 +653,47 @@ def prepare_suite(
         ):
             with _preparation_heartbeat("sync-main-marketplace"):
                 payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
-    records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in prepared_names}
+        all_runtimes_current = (
+            payload_marketplace is not None
+            and bool(prepared_names)
+            and all(name in reusable_apps for name in prepared_names)
+        )
+        if not all_runtimes_current:
+            skip_unchanged = [
+                name for name in prepared_names
+                if name != "agent-worktrees" and name in reusable_apps
+            ]
+            to_prepare = [name for name in prepared_names if name not in skip_unchanged]
+            prepare_extras = {
+                name: prepared_extras[name]
+                for name in to_prepare
+                if name in prepared_extras
+            }
+            try:
+                snapshots = prepare_applications(
+                    tool, resolved, tuple(to_prepare), output, deadline=deadline,
+                    environment=environment,
+                    extras=prepare_extras,
+                )
+            except ValueError as error:
+                raise SuitePreparationError(str(error)) from error
+    if all_runtimes_current:
+        return PreparedSuite(
+            list(arguments),
+            command,
+            promoted_footprint=selected_footprint,
+            payload_marketplace=payload_marketplace,
+            all_runtimes_current=True,
+        )
+    forwarded_args = append_skip_modules(arguments, skip_unchanged)
+    records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in to_prepare}
     packet = json.dumps({
         "schema": SCHEMA, "version": CONTRACT,
         "source": {"commit": resolved.commit, "tree": resolved.tree, "main_seed": resolved.main_head},
         "sources": records,
     }, sort_keys=True)
     return PreparedSuite(
-        [*arguments, "--runtime-sources", packet],
+        [*forwarded_args, "--runtime-sources", packet],
         command,
         promoted_footprint=selected_footprint,
         payload_marketplace=payload_marketplace,

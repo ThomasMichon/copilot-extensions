@@ -1,0 +1,9 @@
+{
+  "comment": "Add verified unchanged-application reuse fast path for no-op and incremental suite and Manager updates",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
