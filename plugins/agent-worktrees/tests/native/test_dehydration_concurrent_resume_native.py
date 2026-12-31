@@ -48,7 +48,7 @@ def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
         max_stdout_bytes=65536, max_stderr_bytes=65536,
     )
     assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stdout}{result.stderr}"
-    return result.stdout.strip()
+    return str(result.stdout).strip()
 
 
 def _parse_json_stdout(text: str) -> dict[str, Any]:
@@ -341,8 +341,6 @@ def qualify_dehydration_concurrent_resume(
         fresh_reply = _parse_json_stdout(fresh_proc.stdout)
         assert fresh_reply["ok"] is True and fresh_reply["created"] is True
         assert fresh_reply["launch_action"] == "create" and fresh_reply["session"] == target
-
-        fresh_attempts = set(record_path.parent.glob("launch-attempts/*"))
 
         def _fresh_broker() -> dict[str, Any] | None:
             brokers = running_brokers(set(record_path.parent.glob("launch-attempts/*")))

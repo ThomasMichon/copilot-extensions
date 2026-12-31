@@ -1597,12 +1597,12 @@ def _qualify_native_application(
         assert time.monotonic() < deadline, "Application construction exceeded 420 seconds"
         native_root = tmp_path / "native-dehyd"
         native_root.mkdir()
-        cleanup: list[InstanceCleanupResult] = []
+        dehyd_cleanup: list[InstanceCleanupResult] = []
         try:
             with daemon_test_lifecycle(
                 owner="worktrees-application-dehydration-fixture",
                 registry_root=tmp_path / "daemon-instances", deadline=time.monotonic() + 240,
-                cleanup_results=cleanup,
+                cleanup_results=dehyd_cleanup,
             ) as lifecycle:
                 qualified = run_caller_owned(
                     [sys.executable, "-I", "-B", "-X", "utf8", "-c",
@@ -1624,8 +1624,8 @@ def _qualify_native_application(
                 print(qualified.stdout, flush=True)
                 assert qualified.returncode == 0, qualified.stdout + qualified.stderr
         finally:
-            assert all(result.status == "settled" for result in cleanup), cleanup
-        assert cleanup, "The installed dehydration fixture did not admit its owned native processes"
+            assert all(result.status == "settled" for result in dehyd_cleanup), dehyd_cleanup
+        assert dehyd_cleanup, "The installed dehydration fixture did not admit its owned native processes"
     elif broker:
         assert time.monotonic() < deadline, "Application construction exceeded 300 seconds"
         native_root = tmp_path / "native-flow"
