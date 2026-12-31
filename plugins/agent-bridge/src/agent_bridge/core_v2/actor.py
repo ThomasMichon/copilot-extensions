@@ -113,6 +113,8 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._confirmed_stopped = False
         self._preserve_end_ownership = False
         self._end_retirement_held = False
+        self._end_retirement_released = asyncio.Event()
+        self._end_retirement_released.set()
         self._end_local_teardown_receipt: tuple[str, str, str | None] | None = None
         self._reattached_host = False
         self._last_reattach_absent = False
@@ -156,6 +158,10 @@ class SessionActor(_SessionActorLifecycleMixin):
 
     def set_end_retirement_hold(self, held: bool) -> None:
         self._end_retirement_held = held
+        if held:
+            self._end_retirement_released.clear()
+        else:
+            self._end_retirement_released.set()
 
     def snapshot(self) -> SessionSnapshot:
         """Return an immutable snapshot of current session state."""
@@ -745,7 +751,6 @@ class SessionActor(_SessionActorLifecycleMixin):
         return (
             self._closing
             or self._stopping
-            or self._end_retirement_held
             or self._state is SessionState.STOPPED
             or self._stop_generation != gen
         )
@@ -754,6 +759,9 @@ class SessionActor(_SessionActorLifecycleMixin):
         gen = self._stop_generation
         backoff = self._reconnect_initial_backoff_s
         while not self._reconnect_aborted(gen):
+            if self._end_retirement_held:
+                await self._end_retirement_released.wait()
+                continue
             result = await self._reconciler.wait_and_reconnect(
                 self._target(),
                 self._transport,
@@ -766,6 +774,10 @@ class SessionActor(_SessionActorLifecycleMixin):
                 if result.connected is not None:
                     await result.connected.close()
                 return
+            if self._end_retirement_held:
+                if result.connected is not None:
+                    await result.connected.close()
+                continue
             if result.outcome is ReconcileOutcome.RECONNECTED and result.connected is not None:
                 if self._connected is not None:
                     await result.connected.close()
@@ -786,10 +798,13 @@ class SessionActor(_SessionActorLifecycleMixin):
                         backoff = min(backoff * 2.0, self._reconnect_max_backoff_s)
                         await self._sleep_fn(backoff)
                         continue
-                if self._reconnect_aborted(gen) or self._connected is not None:
+                held = self._end_retirement_held
+                if held or self._reconnect_aborted(gen) or self._connected is not None:
                     if self._connected is None:
                         self._reattached_host = False
                     await close_driver_or_connected(driver, result.connected)
+                    if held and self._connected is None:
+                        continue
                     return
                 self._connected = result.connected
                 self._registration = result.connected.registration

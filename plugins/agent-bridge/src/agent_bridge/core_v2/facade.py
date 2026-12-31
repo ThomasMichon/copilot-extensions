@@ -959,7 +959,8 @@ class CoreV2SessionFacade(
                 internal = dedup_key is None
                 key = await self._internal_end_key(sid) if dedup_key is None else dedup_key
                 replay = await self._require_current_end_replay(
-                    sid, key, claim=False, require_known_target=True, internal=internal,
+                    sid, key, claim=self._require_record(sid).launch_id is not None,
+                    require_known_target=True, internal=internal,
                 )
                 self._reconcile_pending_receipt_turns(sid)
                 fresh = self._require_record(sid)

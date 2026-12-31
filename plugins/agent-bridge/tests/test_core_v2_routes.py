@@ -82,6 +82,12 @@ class _FakeTransport:
         self.registrations.pop(reg.session_id, None)
         return True
 
+    async def stop_exact_host(
+        self, reg: HostRegistration, *, before_dispatch: Callable[..., Awaitable[Any]],
+    ) -> bool:
+        await before_dispatch()
+        return await self.stop_host(reg)
+
     async def is_target_awake(self) -> bool:
         return True
 

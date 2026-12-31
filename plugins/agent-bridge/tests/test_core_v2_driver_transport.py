@@ -669,6 +669,35 @@ async def test_exact_discovery_refuses_an_unpinned_ssh_alias_before_using_remote
 
 
 @pytest.mark.asyncio
+async def test_windows_builder_keeps_unpinned_retained_mesh_rows_read_only_for_exact_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import transport_builder
+    from agent_bridge.transport import SpawnTarget
+
+    target = SpawnTarget(type="ssh", host="fixture", cwd="/fixture")
+    assert not transport_builder.supports_core_v2_target(target, platform="win32")
+    monkeypatch.setattr(transport_builder, "os", SimpleNamespace(name="nt", getcwd=os.getcwd))
+    monkeypatch.setattr(transport_builder, "sys", SimpleNamespace(platform="win32"))
+    venue = transport_builder.build_venue_transport(
+        "retained-windows", {"target": {"type": target.type, "host": target.host, "cwd": target.cwd}},
+    )
+    assert isinstance(venue, DriverRemoteVenueTransport)
+    remote = AsyncMock(side_effect=AssertionError("must not query unpinned SSH alias"))
+    monkeypatch.setattr(venue._transport, "run", remote)
+    try:
+        with pytest.raises(TransportUnavailableError, match="original-venue-unverified"):
+            await venue.list_registrations_for_end("retained-windows")
+        with pytest.raises(TransportUnavailableError, match="original-venue-unverified"):
+            await venue.launch(
+                session_id="retained-windows", launch_id=_LAUNCH_ID, secret_hex=_SECRET_HEX,
+            )
+        remote.assert_not_awaited()
+    finally:
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
 async def test_strict_end_discovery_does_not_install_a_missing_remote_observer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

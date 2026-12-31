@@ -771,9 +771,11 @@ off when a Host claim cannot be cleared. Native idle end keeps the assignment
 if a subscriber arrives during final cleanup. Linux SSH stop forwards are
 caller-owned; recovery verifies that their recorded local process scope is
 gone before releasing placement after a crash.
-Windows remote exact ends may verify absence without stopping a Host. They
-refuse a new SSH stop until the whole original Job can be proven settled after
-restart. Ordinary SSH forwarding is unchanged.
+Windows does not yet admit new V2 mesh SSH launches: its builder cannot pin the
+original venue. Ordinary legacy SSH forwarding is unchanged. For retained V2
+rows without that pin, exact retirement preserves the assignment and refuses an
+alias-only absence claim. Do not bind a current alias to an old row; recovering
+those rows requires separately qualified original-venue evidence.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -424,6 +424,12 @@ class _StubVenueTransport:
         self.stop_calls += 1
         self.live_regs = [r for r in self.live_regs if r.launch_id != reg.launch_id]
         return True
+
+    async def stop_exact_host(
+        self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]],
+    ) -> bool:
+        await before_dispatch()
+        return await self.stop_host(reg)
 
     async def aclose(self) -> None:
         self.aclose_calls += 1

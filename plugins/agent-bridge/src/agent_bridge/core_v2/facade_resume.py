@@ -297,6 +297,11 @@ class _FacadeResumeMixin:
         stop_sequence = self._stop_seqs().get(sid, 0)
         scope = end_stop_scope(sid, internal=internal)
         binding_scope = end_binding_scope(scope)
+        initial, initial_lineage = None, None
+        if claim:
+            with facade._registry._lock:
+                initial = facade._require_record(sid)
+                initial_lineage = last_launch(facade._registry, sid)
         previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
         binding = await coordinator._run_store(store.get, scope=binding_scope, dedup_key=dedup_key)
 
@@ -309,22 +314,23 @@ class _FacadeResumeMixin:
                 raise TransportUnavailableError("session-end-target-unconfirmed")
 
         if binding is None and previous is None:
-            if not claim:
+            if initial is None:
                 return None
-            record = facade._require_record(sid)
             actor = facade._engine.get_actor(sid)
-            if require_known_target and record.launch_id is None:
-                if actor is None and record.state is SessionState.STOPPED and not record.background_recovery_enabled:
-                    actor = await facade._ensure_actor_for_record(record)
+            if require_known_target and initial.launch_id is None:
+                if actor is None and initial.state is SessionState.STOPPED and not initial.background_recovery_enabled:
+                    actor = await facade._ensure_actor_for_record(initial)
                 require_known_launch(None, actor)
                 if actor is not None:
                     await actor._verify_unbound_end_absence(remember=False)
-            lineage = await coordinator._run_store(last_launch, facade._registry, sid)
-            if facade._require_record(sid).launch_id != record.launch_id or self._is_starting(sid):
-                raise TransportUnavailableError("session-end-launch-changed")
+                if (
+                    facade._require_record(sid).launch_id is not None or self._is_starting(sid)
+                    or last_launch(facade._registry, sid) != initial_lineage
+                ):
+                    raise TransportUnavailableError("session-end-launch-changed")
             binding = await coordinator._run_store(
                 store.bind_end_target, scope=binding_scope, dedup_key=dedup_key,
-                target={"launch_id": record.launch_id, "lineage": lineage, "created_at": record.created_at},
+                target={"launch_id": initial.launch_id, "lineage": initial_lineage, "created_at": initial.created_at},
             )
             previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
 

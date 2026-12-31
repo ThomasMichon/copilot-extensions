@@ -152,6 +152,17 @@ def test_a_malformed_dir_token_is_unreadable_not_replaced(home: Path, capsys: Ca
     status, reply = _cli(["--prepare-launch", "--session", _SID], capsys)
     assert (status, reply["error"]) == (2, "instance-unreadable")
     assert (_session(home) / reg.DIR_TOKEN).read_text() == "not-a-token"
+    status, reply = _cli(["--list-registrations", "--session", _SID, "--require-complete"], capsys)
+    assert (status, reply["error"]) == (2, "instance-unreadable")
+    assert (_session(home) / reg.DIR_TOKEN).read_text() == "not-a-token"
+
+
+def test_strict_list_refuses_a_directory_without_its_token(home: Path, capsys: Cap) -> None:
+    _cli(["--prepare-launch", "--session", _SID], capsys)
+    (_session(home) / reg.DIR_TOKEN).unlink()
+    status, reply = _cli(["--list-registrations", "--session", _SID, "--require-complete"], capsys)
+    assert (status, reply["error"]) == (2, "instance-unreadable")
+    assert not (_session(home) / reg.DIR_TOKEN).exists()
 
 
 @pytest.mark.parametrize("options", [[], ["--require-complete"]])

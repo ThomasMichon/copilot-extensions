@@ -799,6 +799,9 @@ class DriverRemoteVenueTransport:
         secret_hex: str,
         env: Mapping[str, str] | None = None,
     ) -> HostRegistration:
+        from .stop_forward_custody import require_original_ssh_venue
+
+        require_original_ssh_venue(self._transport)
         try:
             stdin = far_side_v2.launch_input(secret_hex)
         except far_side_v2.FarSideError as exc:

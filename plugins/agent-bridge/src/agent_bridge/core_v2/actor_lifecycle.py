@@ -234,6 +234,8 @@ class _SessionActorLifecycleMixin:
                             raise SessionBusyError(actor.session_id, ["hosted_activity_unavailable"])
 
                     if reg is not None:
+                        if not callable(getattr(actor._transport, "stop_exact_host", None)):
+                            raise _EndListingUnavailable("session-end-exact-stop-unavailable")
                         check_incumbent()
 
                     new_hold = 0
@@ -668,14 +670,14 @@ class _SessionActorLifecycleMixin:
                 preferred_launch_id=actor._launch_id,
             )
         if reg is not None:
-            exact_stop = getattr(actor._transport, "stop_exact_host", None)
             generation = actor._stop_generation
             try:
-                if before_dispatch is not None and callable(exact_stop):
+                if end_registration is not None:
+                    exact_stop = getattr(actor._transport, "stop_exact_host", None)
+                    if before_dispatch is None or not callable(exact_stop):
+                        raise TransportUnavailableError("session-end-exact-stop-unavailable")
                     stopped = await exact_stop(reg, before_dispatch=before_dispatch)
                 else:
-                    if before_dispatch is not None:
-                        await before_dispatch()
                     stopped = await actor._transport.stop_host(reg)
             except BaseException:
                 if end_registration is not None and actor._stop_generation != generation:

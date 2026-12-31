@@ -78,6 +78,12 @@ class _FakeVenueTransport(_PermissiveVenue):
     async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
         return await self.list_registrations(session_id)
 
+    async def stop_exact_host(
+        self, reg: HostRegistration, *, before_dispatch: Callable[..., Awaitable[Any]],
+    ) -> bool:
+        await before_dispatch()
+        return await self.stop_host(reg)
+
 
 @pytest.mark.asyncio
 async def test_keyed_end_absence_guard_does_not_discover_an_unbound_host(tmp_path: Path) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import types
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -123,6 +123,12 @@ class _Transport:
         self.stop_calls += 1
         self.live_regs = [r for r in self.live_regs if r.launch_id != reg.launch_id]
         return True
+
+    async def stop_exact_host(
+        self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]],
+    ) -> bool:
+        await before_dispatch()
+        return await self.stop_host(reg)
 
     async def aclose(self) -> None:
         return None
@@ -576,14 +582,14 @@ def test_transport_builder_guest_argv_env_and_launch_cursor_reset(tmp_path: Path
 async def test_round3_platform_driver_cleanup_reconnect_adopt_and_child_exit(
     tmp_path: Path,
 ) -> None:
-    # Round 3 #10: local targets delegate to legacy on non-Linux platforms; remote SSH stays supported.
+    # Windows delegates new unpinned SSH launches; retained rows can still be read.
     assert supports_core_v2_target(None, platform="win32") is False
     assert supports_core_v2_target(SpawnTarget(type="local", cwd="/ws"), platform="darwin") is False
     assert supports_core_v2_target(SpawnTarget(type="local", cwd="/ws"), platform="linux") is True
-    assert (
-        supports_core_v2_target(SpawnTarget(type="ssh", host="box", cwd="/ws"), platform="win32")
-        is True
-    )
+    ssh = SpawnTarget(type="ssh", host="box", cwd="/ws")
+    assert supports_core_v2_target(ssh, platform="linux")
+    assert not supports_core_v2_target(ssh, platform="win32")
+    assert supports_core_v2_target(ssh, platform="win32", retained_ssh=True)
 
     # Round 3 #11: AcpSessionDriver retains partially initialized resources when connect AND cleanup fail,
     # preserves cleanup failure, and allows retryable close() to finish cleanup.

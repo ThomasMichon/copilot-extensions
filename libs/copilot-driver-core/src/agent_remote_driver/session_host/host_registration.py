@@ -540,6 +540,8 @@ def prepare_launch(session_id: str) -> dict[str, object]:
 def list_registrations(session_id: str, *, require_complete: bool = False) -> dict[str, object]:
     with session_dir(session_id, create=False) as dirfd:
         instance = instance_check(dirfd)
+        if require_complete and dirfd is not None and instance["dir_token"] is None:
+            raise RegistrationError("instance-unreadable")
         found = scan(dirfd, session_id) if dirfd is not None else Scan([], [], [], True)
     if require_complete:
         if instance["boot_id"] is None or instance["pidns"] is None:

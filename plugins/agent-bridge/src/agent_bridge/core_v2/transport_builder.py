@@ -41,6 +41,7 @@ def supports_core_v2_target(
     *,
     extra_kwargs: Mapping[str, Any] | None = None,
     platform: str | None = None,
+    retained_ssh: bool = False,
 ) -> bool:
     """Return whether ``target`` and launch kwargs are supported natively by ``core_v2``.
 
@@ -49,7 +50,8 @@ def supports_core_v2_target(
     retained workspace-creation/parity callbacks, and local targets on
     non-Linux platforms where the v2 subreaper launcher is unavailable)
     delegate to the legacy ``SessionManager`` instead of silently failing or
-    changing execution venue.
+    changing execution venue. Windows cannot pin new V2 mesh SSH launches;
+    its retained rows may still rebuild their original transport for reads.
     """
     eff_platform = sys.platform if platform is None else platform
     if extra_kwargs:
@@ -77,7 +79,7 @@ def supports_core_v2_target(
             return False
         return isinstance(target.container.get("ssh"), dict)
     if target.type == "ssh":
-        if target.auth_hooks:
+        if target.auth_hooks or (eff_platform == "win32" and not retained_ssh):
             return False
         from agent_bridge.session_host.ssh_transport import far_side_ssh_supported
 
@@ -204,7 +206,7 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
     """
     fallback_cwd = str(metadata.get("cwd") or os.getcwd())
     target = deserialize_spawn_target(metadata.get("target"), fallback_cwd)
-    if not supports_core_v2_target(target):
+    if not supports_core_v2_target(target, retained_ssh=True):
         raise ValueError(
             f"Unsupported core_v2 target shape (type={target.type!r}, "
             f"elevated={target.elevated!r}, uses_worktree_owner={target.uses_worktree_owner!r})"
