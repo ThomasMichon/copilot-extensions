@@ -243,7 +243,11 @@ def test_cmd_peek_container_target_fails_closed_instead_of_reading_local(
         def list_sessions(self) -> list[dict[str, str]]:
             return [session]
 
-    monkeypatch.setattr(main_mod, "_get_client", lambda: FakeClient())
+    def get_client(*, ensure: bool) -> FakeClient:
+        assert ensure is False
+        return FakeClient()
+
+    monkeypatch.setattr(main_mod, "_get_client", get_client)
 
     def _forbidden_snapshot_local(*_args: Any, **_kwargs: Any) -> NoReturn:
         raise AssertionError(
@@ -647,7 +651,11 @@ def test_usage_is_found_beyond_the_presence_scan_cap(tmp_path: Path, monkeypatch
 def _set_client(monkeypatch: pytest.MonkeyPatch, **methods: Any) -> None:
     from agent_bridge import __main__ as core
 
-    monkeypatch.setattr(core, "_get_client", lambda: SimpleNamespace(**methods))
+    def get_client(*, ensure: bool) -> SimpleNamespace:
+        assert ensure is False
+        return SimpleNamespace(**methods)
+
+    monkeypatch.setattr(core, "_get_client", get_client)
 
 
 def _run_cli(*argv: str) -> None:
@@ -1062,6 +1070,21 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
     texts = [m["text"] for m in snap["recent_messages"]]
     assert texts[-1] == "Fresh live assistant update from driver-core"
     assert any(t["title"] == "powershell" for t in snap["recent_tool_calls"])
+
+
+@pytest.mark.parametrize(("current", "expected"), [("busy", "busy"), ("input_required", "awaiting_input")])
+def test_merge_live_snapshot_uses_exact_mux_state_over_the_idle_tail(current: str, expected: str) -> None:
+    disk = {
+        "ok": True,
+        "presence": {"state": "idle", "mode": "autopilot", "last_event_at": "2026-10-06T00:01:00Z"},
+    }
+    registration = {
+        "turn_state": current, "turn_state_source": "mux", "last_activity_at": "2026-10-06T00:01:01Z",
+    }
+    observed = ps.merge_live_represented_snapshot(
+        disk, {"state": {"at_rest": True, "session_status": "idle"}}, live_registration=registration,
+    )
+    assert observed["presence"]["state"] == expected
 
 
 def test_merge_live_snapshot_orders_chronologically_and_respects_unset_or_settled_state() -> None:

@@ -178,7 +178,7 @@ def wait(args: argparse.Namespace) -> None:
                         registration is None
                         or (
                             registration.get("status") == "live"
-                            and registration.get("turn_state") != "running"
+                            and registration.get("turn_state") not in ("running", "busy", "input_required")
                         )
                     )
                 ):

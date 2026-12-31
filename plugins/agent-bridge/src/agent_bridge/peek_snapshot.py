@@ -845,7 +845,9 @@ def merge_live_represented_snapshot(
     att_val = attention.get("value")
     at_rest = state.get("at_rest")
     turn_state = (live_registration or {}).get("turn_state")
-    has_live_busy = turn_state == "running" or active_tool is not None
+    has_live_busy = turn_state in ("running", "busy") or active_tool is not None
+    if att_val not in ("permission_required", "input_required") and turn_state == "input_required":
+        att_val = "input_required"
     live_presence: dict[str, Any] | None = None
     live_presence_ts: float | None = None
 
