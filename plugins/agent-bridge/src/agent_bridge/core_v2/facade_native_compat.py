@@ -59,8 +59,6 @@ class _FacadeNativeCompatMixin:
             except (TimeoutError, asyncio.TimeoutError) as exc:
                 raise ValueError("native_end_lifecycle_busy") from exc
 
-            if not if_idle:
-                facade._reconcile_pending_receipt_turns(sid)
             fresh = facade._registry.get(sid)
             if fresh is None:
                 raise KeyError(sid)
@@ -217,11 +215,13 @@ class _FacadeNativeCompatMixin:
 
         no_resume = bool(getattr(request, "no_resume", False))
 
+        def retiring() -> bool:
+            return facade._end_assignment_held(sid) or bool(
+                facade.__dict__.get("_exact_end_fence_counts", {}).get(sid),
+            )
+
         def require_not_retiring() -> None:
-            current = facade._registry.get(sid)
-            if (current is not None and current.exact_end_phase is not None) or (
-                facade.__dict__.get("_exact_end_fence_counts", {}).get(sid)
-            ):
+            if retiring():
                 raise NativeSendBusy("native_session_retiring")
 
         facade._active_v2_admissions += 1
@@ -269,7 +269,6 @@ class _FacadeNativeCompatMixin:
                             raise ValueError("turn_interrupted_during_recovery")
 
             async with facade._turn_lock_for(sid):
-                facade._reconcile_pending_receipt_turns(sid)
                 if facade._turn_generations.get(sid, 0) != gen_before:
                     raise ValueError("turn_interrupted_during_recovery")
                 if sid in facade._handoffs_in_progress:
@@ -279,8 +278,11 @@ class _FacadeNativeCompatMixin:
                     raise ValueError("expected_native_mismatch")
                 saved = stored_receipt(db, sid, request)
                 if saved is not None:
+                    if not retiring():
+                        facade._reconcile_pending_receipt_turns(sid)
                     return saved
                 require_not_retiring()
+                facade._reconcile_pending_receipt_turns(sid)
                 require_unsettled(db, request)
                 if facade._closed or facade._is_draining():
                     raise DaemonDrainingError("turn")

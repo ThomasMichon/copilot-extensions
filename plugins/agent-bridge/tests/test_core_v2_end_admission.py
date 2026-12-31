@@ -8,7 +8,7 @@ import shlex
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,9 +23,11 @@ from test_core_v2_routes import _FakeDriver, _FakeTransport, _FakeTunnel, _runni
 from agent_bridge.core_v2.actor import SessionActor, SessionState
 from agent_bridge.core_v2.end_retirement import persist_fence
 from agent_bridge.core_v2.reconciler import ConnectedHost, ReconcileOutcome, ReconcileResult
+from agent_bridge.core_v2.session_view import canonical_payload_hash
 from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
 from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_manager import SessionBusyError
+from agent_bridge.session_prompts import SessionStoppingError
 
 reopen_facade = _reopen_facade
 
@@ -582,6 +584,78 @@ async def test_idle_end_does_not_change_an_unsettled_turn_receipt(
         assert transport.stop_calls == 0
     finally:
         await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_native", [False, True])
+async def test_refused_non_idle_native_end_does_not_change_pending_receipts(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_native: bool,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "non-idle-pending-receipts"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        facade._registry.allocate_turn_index(
+            sid, prompt="synthetic", dedup_key="pending", initial_status="pending_receipt",
+        )
+        pending = facade._registry.list_pending_receipt_turns(sid)
+        if valid_native:
+            monkeypatch.setattr(transport, "list_registrations_for_end", AsyncMock(
+                side_effect=TransportUnavailableError("unreadable original venue"),
+            ))
+            with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
+                await facade.end_session_exact_v2(sid, f"acp-{sid}")
+        else:
+            with pytest.raises(ValueError, match="expected_native_mismatch"):
+                await facade.end_session_exact_v2(sid, "different-native")
+        assert pending and facade._registry.list_pending_receipt_turns(sid) == pending
+        assert transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_with_retirement_hold_replays_receipt_but_refuses_new_prompts(
+    reopen_facade: Any, tmp_path: Path,
+) -> None:
+    class LostStopReply(_FakeTransport):
+        async def stop_exact_host(
+            self, reg: HostRegistration, *, before_dispatch: Callable[..., Awaitable[Any]],
+        ) -> bool:
+            await before_dispatch()
+            return False
+
+    transport = LostStopReply()
+    before, db = reopen_facade(transport)
+    sid, prompt, key = "held-admission-restart", "synthetic receipt", "existing"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        original_turn, _ = before._registry.allocate_turn_index(
+            sid, prompt=prompt, dedup_key=key,
+            payload_hash=canonical_payload_hash({"prompt": prompt}),
+        )
+        with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
+            await before.end_session(sid, force=True, dedup_key="retire")
+        assert db.exact_end_worktree_held(sid)
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        replay = await after.submit_or_queue_prompt(sid, prompt, dedup_key=key)
+        assert replay["turn_index"] == original_turn and not replay["queued"]
+        assert await after.submit_prompt(sid, prompt, dedup_key=key) == original_turn
+        with pytest.raises(SessionStoppingError, match="session_stopping"):
+            await after.submit_or_queue_prompt(sid, "new work", dedup_key="new")
+        with pytest.raises(SessionStoppingError, match="session_stopping"):
+            await after.submit_prompt(sid, "new work", dedup_key="new")
+        assert after._registry.count_pending_prompts(sid) == 0
+        assert after._require_record(sid).turn_count == 1
+    finally:
+        await after.shutdown_core_v2()
         db.close()
 
 

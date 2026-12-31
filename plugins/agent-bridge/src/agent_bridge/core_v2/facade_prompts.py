@@ -459,6 +459,23 @@ class _FacadePromptsMixin:
             SessionStoppingError,
         )
 
+        def require_not_retiring() -> None:
+            if facade._end_assignment_held(sid):
+                raise SessionStoppingError(
+                    f"{SessionStoppingError.code}: Session {sid} has an unresolved retirement"
+                )
+
+        if facade._end_assignment_held(sid):
+            if dedup_key is not None and (
+                expected_native_session_id is None
+                or (expected_native_session_id and expected_native_session_id == record.acp_session_id)
+            ):
+                existing = facade._peek_existing_turn_key(
+                    sid, dedup_key, canonical_payload_hash({"prompt": prompt}),
+                )
+                if existing is not None:
+                    return existing
+            require_not_retiring()
         if facade._is_stopping(sid):
             raise SessionStoppingError(
                 f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
@@ -486,6 +503,7 @@ class _FacadePromptsMixin:
                     busy_after = await facade._is_adopted_turn_live(
                         sid, pre_actor, recover_disconnected=True
                     )
+                    require_not_retiring()
                     if facade._turn_generations.get(sid, 0) != admitted_gen:
                         turn_idx, _ = facade._registry.allocate_turn_index(
                             sid,
@@ -510,6 +528,7 @@ class _FacadePromptsMixin:
 
                     raise DaemonDrainingError("turn")
                 if facade._turn_generations.get(sid, 0) != admitted_gen:
+                    require_not_retiring()
                     turn_idx, _ = facade._registry.allocate_turn_index(
                         sid,
                         prompt=prompt,
@@ -542,6 +561,7 @@ class _FacadePromptsMixin:
                     if existing_turn is not None:
                         return existing_turn
 
+                require_not_retiring()
                 actor = await facade._ensure_actor_for_record(fresh)
                 snap = actor.snapshot()
                 if facade._is_stopping(sid, actor=actor):
@@ -562,6 +582,7 @@ class _FacadePromptsMixin:
                     from agent_bridge.adopted_turn import AdoptedTurnBusyError
 
                     raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
+                require_not_retiring()
                 snap = actor.snapshot()
                 if facade._is_stopping(sid, actor=actor):
                     raise SessionStoppingError(
@@ -643,7 +664,7 @@ class _FacadePromptsMixin:
                             "status": STATE_TO_STATUS[snap.state].value,
                             "session_id": sid,
                         }
-                if facade._is_stopping(sid, actor=actor):
+                if facade._is_stopping(sid, actor=actor) or facade._end_assignment_held(sid):
                     raise SessionStoppingError(
                         f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
                     )
@@ -654,7 +675,7 @@ class _FacadePromptsMixin:
                     )
                 adopted_busy = False if is_starting else await facade._is_adopted_turn_live(sid, actor)
                 snap = actor.snapshot()
-                if facade._is_stopping(sid, actor=actor):
+                if facade._is_stopping(sid, actor=actor) or facade._end_assignment_held(sid):
                     raise SessionStoppingError(
                         f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
                     )
