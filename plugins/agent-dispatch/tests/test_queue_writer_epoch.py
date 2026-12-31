@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_dispatch import assignment_admission, identity, queue_writer_epoch, server, tracking
+from agent_dispatch import assignment_admission, identity, queue_writer_epoch, server, telemetry, tracking
 from agent_dispatch.config import Config
 from agent_dispatch.coordinator_loops import _reap_orphans
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
@@ -37,7 +37,7 @@ def test_coordinator_embedding_fences_its_queue_and_retains_admission(
     monkeypatch.setattr(assignment_admission, "configured_writer", lambda *_: relationship_writer)
     checked: list[bool] = []
     monkeypatch.setattr(server, "require_worker_admission", lambda: checked.append(True))
-    monkeypatch.setattr(server.telemetry, "load_sink_from_config", lambda: True)
+    monkeypatch.setattr(telemetry, "load_sink_from_config", lambda: True)
     cfg = Config(db_path=str(database), relationship_admission="fixture:writer", relationship_authority="local")
     old = server.build_app(cfg, writer_epoch=QueueWriterEpoch(database, 1)).state.queue
     try:

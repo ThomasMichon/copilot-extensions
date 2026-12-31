@@ -143,6 +143,7 @@ def build_app(
     if telemetry_policy is LEGACY:
         if not telemetry.load_sink_from_config():
             telemetry.load_sink_from_env()
+    queue_factory: Callable[..., TaskQueue]
     if writer_epoch is None:
         database.parent.mkdir(parents=True, exist_ok=True)
         queue_factory = partial(TaskQueue, database)
