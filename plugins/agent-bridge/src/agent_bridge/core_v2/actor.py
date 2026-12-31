@@ -811,14 +811,13 @@ class SessionActor(_SessionActorLifecycleMixin):
 
     async def on_child_exit(self, exit_code: int, *, source: ConnectedHost | None = None) -> bool:
         """Close the exited attachment; report whether the stopped state may be published."""
-        if self._closing:
-            return False
         async with self._stop_lock:
-            if source is not None and self._connected is not source:
+            if self._closing or (source is not None and self._connected is not source):
                 return False
             await self._cancel_reconnect_task()
             if self._closing or (source is not None and self._connected is not source):
                 return False
+            launch, attachment = self._launch_id, self._connected
             self._last_error = f"child-exited:{exit_code}"
             publish_stopped = not self._end_retirement_held
             if publish_stopped:
@@ -827,7 +826,11 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} child exited (code={exit_code})"))
             with contextlib.suppress(Exception):
                 await self._close_local_connection()
-            return publish_stopped
+            return (
+                publish_stopped and not self._closing and not self._end_retirement_held
+                and self._state is SessionState.STOPPED and self._launch_id == launch
+                and (self._connected is None or self._connected is attachment)
+            )
 
     async def on_disconnect(self, reason: str | None = None) -> None:
         """Handle transport/SSH loss without stopping the remote SessionHost.

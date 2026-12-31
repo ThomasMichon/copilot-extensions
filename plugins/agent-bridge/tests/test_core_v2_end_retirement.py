@@ -141,6 +141,77 @@ async def test_child_exit_keeps_pending_exact_end_and_queue_until_receipt_settle
 
 
 @pytest.mark.asyncio
+async def test_old_child_exit_does_not_publish_over_concurrent_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import facade as facade_module, wiring
+
+    sid = "resume-during-old-child-close"
+    transport = _FakeTransport()
+    db = Database(tmp_path / "bridge.db")
+    closing, release, handled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    facade: CoreV2SessionFacade
+
+    class ObservedDriver(_FakeDriver):
+        def __init__(
+            self, connected: Any, _config: object, *, on_child_exit: Callable[[int], None], **_kwargs: Any,
+        ) -> None:
+            super().__init__(connected, facade._registry)
+            self.child_exit = on_child_exit
+
+    monkeypatch.setattr(facade_module, "supports_core_v2_target", lambda *_a, **_kw: True)
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wiring, "AcpSessionDriver", ObservedDriver)
+    facade = wiring.create_core_v2_facade(
+        legacy_manager=SessionManager(db, defer_rehydrate=True),
+        db_path=tmp_path / "registry.db", enabled=True, transport_factory=lambda *_: transport,
+    )
+    monkeypatch.setattr(facade.engine._reconciler, "_attach_fn", _fake_attach)
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and isinstance(actor.driver, ObservedDriver)
+        old_driver = actor.driver
+        old_launch = transport.registrations.pop(sid).launch_id
+        on_exit = actor.on_child_exit
+        log = facade._event_log_for(sid)
+        append = Mock(wraps=log.append)
+        monkeypatch.setattr(log, "append", append)
+
+        async def hold_close() -> None:
+            closing.set()
+            await release.wait()
+            await _FakeDriver.close(old_driver)
+
+        async def track_exit(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await on_exit(*args, **kwargs)
+            finally:
+                handled.set()
+
+        monkeypatch.setattr(old_driver, "close", hold_close)
+        monkeypatch.setattr(actor, "on_child_exit", track_exit)
+        old_driver.child_exit(17)
+        await asyncio.wait_for(closing.wait(), 2)
+        await asyncio.wait_for(facade.resume_session(sid), 2)
+        new_launch = facade._require_record(sid).launch_id
+        assert new_launch is not None and new_launch != old_launch and actor.driver is not old_driver
+        release.set()
+        await asyncio.wait_for(handled.wait(), 2)
+        record = facade._require_record(sid)
+        assert record.launch_id == new_launch and record.state is SessionState.IDLE
+        assert record.background_recovery_enabled and old_driver.closed
+        assert not any(call.args[0] == "session_state_changed" for call in append.call_args_list)
+    finally:
+        release.set()
+        if closing.is_set():
+            await asyncio.wait_for(handled.wait(), 2)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode", ["regular", "idle", "sweep", "public-delete", "native-exact", "native-idle"],
 )
