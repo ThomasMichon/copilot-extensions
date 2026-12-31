@@ -27,15 +27,21 @@ class _EpochConnection(sqlite3.Connection):
         lease.verify_database()
         kwargs["cached_statements"] = 0
         kwargs["uri"] = True
-        super().__init__(lease.database.as_uri() + "?mode=rw", *args, **kwargs)
+        namespace = lease.retain_namespace()
         try:
-            main = super().execute("PRAGMA database_list").fetchone()
-            if main is None or main[1] != "main" or Path(main[2]) != lease.database:
-                raise WriterEpochRefused("queue writer database changed")
-            lease.verify_database()
+            super().__init__(lease.database.as_uri() + "?mode=rw", *args, **kwargs)
+            try:
+                main = super().execute("PRAGMA database_list").fetchone()
+                if main is None or main[1] != "main" or Path(main[2]) != lease.database:
+                    raise WriterEpochRefused("queue writer database changed")
+                lease.verify_database()
+            except BaseException:
+                super().close()
+                raise
         except BaseException:
-            super().close()
+            os.close(namespace)
             raise
+        self._namespace_fd: int | None = namespace
         self._epoch_lock = threading.Lock()
         self._epoch_lease: QueueWriterLease | None = None
         self._epoch_owner: tuple[int, threading.Thread] | None = None
@@ -94,6 +100,10 @@ class _EpochConnection(sqlite3.Connection):
     def close(self) -> None:
         self.finish_cursors()
         super().close()
+        with self._epoch_lock:
+            namespace, self._namespace_fd = self._namespace_fd, None
+            if namespace is not None:
+                os.close(namespace)
         self.release_epoch()
 
 

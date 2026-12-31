@@ -25,6 +25,10 @@ def _lock_file(database: Path) -> Path:
     return database.with_name(f"{database.name}.writer-epoch.lock")
 
 
+def _namespace_lock(database: Path) -> Path:
+    return database.with_name(f"{database.name}.writer-namespace.lock")
+
+
 def _database_identity(database: Path) -> tuple[int, int]:
     info = database.lstat()
     if not stat.S_ISREG(info.st_mode):
@@ -149,7 +153,11 @@ def hold_queue_replacement(database: Path, *, expected_epoch: int) -> Iterator[N
                 raise WriterEpochRefused("queue replacement writer epoch changed")
         except OSError:
             raise WriterEpochRefused("queue replacement custody is unavailable") from None
-        yield
+        namespace = _open_lock(_namespace_lock(database), shared=False, create=True)
+        try:
+            yield
+        finally:
+            os.close(namespace)
     finally:
         os.close(fd)
 
@@ -159,6 +167,10 @@ class QueueWriterLease:
     database: Path
     lock_fd: int
     database_fd: int
+
+    def retain_namespace(self) -> int:
+        """Pin the SQLite/WAL namespace until the native connection actually closes."""
+        return _open_lock(_namespace_lock(self.database), shared=True, create=True)
 
     def verify_database(self) -> None:
         try:

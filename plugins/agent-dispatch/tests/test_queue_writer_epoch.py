@@ -108,12 +108,17 @@ def test_epoch_cannot_authorize_a_replacement_database(tmp_path: Path) -> None:
     database = tmp_path / "tasks.db"
     TaskQueue(database).close()
     advance_writer_epoch(database, previous=None, successor=1)
-    queue = EpochTaskQueue(QueueWriterEpoch(database, 1))
+    queue = EpochTaskQueue(QueueWriterEpoch(database, 1), reuse_connections=True)
     try:
-        with queue._connect():
+        with queue._connect() as pooled:
+            pooled.execute("SELECT COUNT(*) FROM tasks").fetchone()
             with pytest.raises(WriterEpochRefused, match="custody"):
                 with hold_queue_replacement(database, expected_epoch=1):
                     pytest.fail("replacement admitted during a queue operation")
+        with pytest.raises(WriterEpochRefused, match="custody"):
+            with hold_queue_replacement(database, expected_epoch=1):
+                pytest.fail("replacement admitted while a real idle WAL handle survived")
+        queue.close()
         with hold_queue_replacement(database, expected_epoch=1):
             database.rename(tmp_path / "prior.db")
             TaskQueue(database).close()

@@ -951,7 +951,9 @@ explicit writer epoch for the existing database inode. Ordinary, pooled, and
 re-entrant handles borrow that epoch until their SQLite operation closes.
 Fresh SQLite connections check the pinned database identity and main pathname
 before setup. SQLite still opens a pathname; the owner must serialize any
-replacement under `hold_queue_replacement`, which excludes admitted checkouts.
+replacement under `hold_queue_replacement`, which excludes admitted checkouts
+and native SQLite/WAL handles, including idle pooled handles. Close the prior
+owner's opted-in queue and all its handles before changing the namespace.
 A replacement cannot reuse the old inode's epoch. Uncoordinated pathname
 replacement is unsupported.
 An unfinished cursor is finalized before releasing the checkout, including
