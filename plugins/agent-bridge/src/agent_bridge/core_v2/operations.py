@@ -326,16 +326,22 @@ class OperationStore:
             ts=ts,
         )
 
-    def set_end_stop_attempted(self, *, scope: str, dedup_key: str, registration: dict[str, Any] | None) -> None:
+    def set_end_stop_attempted(
+        self, *, scope: str, dedup_key: str, registration: dict[str, Any] | None,
+        forward: dict[str, object] | None = None,
+    ) -> None:
         """Durably distinguish an exact stop that may have acted from pre-admission deferral."""
         with self._lock:
             previous_sync = int(self._conn.execute("PRAGMA synchronous").fetchone()[0])
             self._conn.execute("PRAGMA synchronous=FULL")
             try:
+                witness = {"attempted": registration} if registration is not None else None
+                if witness is not None and forward is not None:
+                    witness["forward"] = forward
                 cursor = self._conn.execute(
                     "UPDATE v2_operations SET result_json = ?, updated_at = ? "
                     "WHERE scope = ? AND dedup_key = ? AND kind = 'end-stop' AND status = 'pending'",
-                    (json.dumps({"attempted": registration}) if registration is not None else None, time.time(), scope, dedup_key),
+                    (json.dumps(witness) if witness is not None else None, time.time(), scope, dedup_key),
                 )
                 if cursor.rowcount != 1:
                     raise RuntimeError("End stop receipt changed before dispatch")

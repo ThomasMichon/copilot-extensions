@@ -65,14 +65,19 @@ def retirement_held(
     return row is not None
 
 
-def retain_assignment(conn: sqlite3.Connection, session_id: str) -> int:
+def retain_assignment(conn: sqlite3.Connection, session_id: str, *, revision: int | None = None) -> int:
     _ensure_rollback_guards(conn)
     conn.execute(
         "INSERT OR IGNORE INTO exact_end_legacy_guard (session_id) VALUES (?)", (session_id,),
     )
     if retirement_held(conn, session_id=session_id):
+        if revision is not None and conn.execute(
+            "SELECT 1 FROM sessions WHERE id=? AND json_extract(config_json, ?)=?",
+            (session_id, _HOLD_PATH, revision),
+        ).fetchone() is None:
+            raise RuntimeError("Retained worktree assignment belongs to another exact end")
         return 0
-    revision = time.time_ns()
+    revision = time.time_ns() if revision is None else revision
     config = "COALESCE(NULLIF(config_json, ''), '{}')"
     cursor = conn.execute(
         f"UPDATE sessions SET config_json=json_set({config}, ?, ?) WHERE id=? "

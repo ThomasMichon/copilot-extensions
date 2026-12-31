@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from agent_remote_driver.session_host.host import SessionHost
@@ -471,7 +471,7 @@ async def test_keyed_end_retry_settles_an_unconfirmed_stop_without_stopping_agai
     "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export", "late-host-cursor",
     "no-attachment-epoch", "detached-frontend", "replaced-frontend", "same-forward-object", "retire-queued-export",
     "retire-slow-tcp-probe", "retire-active-probe", "end-session-residue", "end-session-pending",
-    "retire-spawning-probe", "rebound-client",
+    "retire-spawning-probe", "rebound-client", "lost-owner-before-return",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: _Runner, case: str,
@@ -731,6 +731,15 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(venue, "_forward_factory", lambda *_: SharedForward())
         monkeypatch.setattr(readback, "_read_owner_export", export)
         monkeypatch.setattr(selected_mesh, "run", verify)
+        if case == "lost-owner-before-return":
+            within = venue._readback_cleanup.within
+
+            async def finish_read_then_lose_owner(operation: Awaitable[Any], timeout: float) -> Any:
+                result = await within(operation, timeout)
+                venue._admitted_generated_forwards.pop(id(incumbent))
+                return result
+
+            monkeypatch.setattr(venue._readback_cleanup, "within", finish_read_then_lose_owner)
         if case in ("queued-export", "retire-queued-export"):
             loop = asyncio.get_running_loop()
             loop.set_default_executor(ThreadPoolExecutor(max_workers=1))

@@ -554,21 +554,55 @@ class _FacadeResumeMixin:
             self._complete_end_retirement(sid)
             return True
 
+    async def _prepare_startup_end_record(self, record: CoreV2SessionRecord) -> CoreV2SessionRecord | None:
+        from .end_retirement import persist_fence, read_fence
+        from .operations import OperationStatus
+
+        if await self._recover_deleted_end_retirement(record):
+            return None
+        if record.exact_end_phase != "stopping":
+            return record
+        facade = cast("CoreV2SessionFacade", self)
+        sid = record.session_id
+        db = facade._legacy_db()
+        coordinator = facade._engine._coordinator
+
+        def reopen_if_undispatched() -> CoreV2SessionRecord | None:
+            fence = read_fence(facade._registry, sid)
+            if fence is not None and fence.phase == "stopping" and fence.receipt is not None and db is not None:
+                scope, key = fence.receipt
+                op = coordinator._store.get(scope=scope, dedup_key=key)
+                if op is not None and op.kind == "end-stop" and op.status is OperationStatus.PENDING and op.result is None:
+                    db.withdraw_exact_end_worktree_hold(sid, fence.revision)
+                    if not db.exact_end_worktree_held(sid):
+                        persist_fence(facade._registry, sid, None, expected_revision=fence.revision)
+            return facade._registry.get(sid)
+
+        async with self._end_turn_scope(sid):
+            if coordinator.has_pending_end_stop():
+                return facade._registry.get(sid)
+            return await asyncio.to_thread(reopen_if_undispatched)
+
     async def _stop_exact_end(
         self, sid: str, actor: SessionActor, dedup_key: str | None, *, force: bool,
         check_idle: Callable[[], None] | None = None, absence_only: bool = False, internal: bool = False,
+        deadline: float | None = None,
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
+        from .end_retirement import end_stop_scope
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
         record = facade._require_record(sid)
         record_launch_id, created_at = record.launch_id, record.created_at
+        receipt = (end_stop_scope(sid, internal=internal), dedup_key) if dedup_key is not None else None
         sequence = self._stop_seqs().get(sid, 0)
         attempted_launch = await self._end_stop_attempt(sid, dedup_key, internal=internal)
         launch_id = record_launch_id if record_launch_id is not None else attempted_launch
 
         def admit() -> None:
+            if deadline is not None and attempted_launch is None and asyncio.get_running_loop().time() >= deadline:
+                raise TransportUnavailableError("native_end_unconfirmed")
             current = facade._require_record(sid)
             if (
                 facade._engine.get_actor(sid) is not actor or current.created_at != created_at
@@ -599,18 +633,18 @@ class _FacadeResumeMixin:
             absence_only=absence_only or (check_idle is not None and actor.driver is None),
             internal=internal, on_stop=on_stop,
             require_incumbent=not force and (check_idle is not None or (dedup_key is not None and not internal)),
-            retain_assignment=lambda: self._hold_end_assignment(sid),
+            retain_assignment=lambda: self._hold_end_assignment(sid, receipt),
             withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),
         )
 
-    async def _hold_end_assignment(self, sid: str) -> int:
+    async def _hold_end_assignment(self, sid: str, receipt: tuple[str, str] | None) -> int:
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
         if facade._is_draining():
             raise TransportUnavailableError("session-end-draining")
         try:
-            return await asyncio.to_thread(facade._retain_end_worktree, sid)
+            return await asyncio.to_thread(facade._retain_end_worktree, sid, receipt=receipt)
         finally:
             self._sync_actor_end_hold(sid)
 
@@ -628,6 +662,11 @@ class _FacadeResumeMixin:
             or any(record.exact_end_phase is not None for record in facade._registry.list_all())
         )
 
+    def _graceful_retirement_refusal(self) -> dict[str, Any] | None:
+        if self.exact_end_cutover_blocked():
+            return {"drained": False, "clean": False, "forced": False, "reason": "exact_end_retirement_pending"}
+        return None
+
     def _end_assignment_held(self, sid: str) -> bool:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._registry.get(sid)
@@ -644,7 +683,7 @@ class _FacadeResumeMixin:
         if db is not None and callable(getattr(db, "withdraw_exact_end_worktree_hold", None)):
             await asyncio.to_thread(db.withdraw_exact_end_worktree_hold, sid, revision)
             if not await asyncio.to_thread(db.exact_end_worktree_held, sid):
-                await asyncio.to_thread(persist_fence, facade._registry, sid, None)
+                await asyncio.to_thread(persist_fence, facade._registry, sid, None, expected_revision=revision)
                 self._sync_actor_end_hold(sid)
 
     def _require_end_not_busy(

@@ -558,9 +558,10 @@ class _FacadeOpsMixin:
         deadline = _monotonic() + budget
         eligible = []
         for record in facade._registry.list_all():
-            sid = record.session_id
-            if claim_hosts and recover_cold and await facade._recover_deleted_end_retirement(record):
+            current = await facade._prepare_startup_end_record(record) if claim_hosts and recover_cold else record
+            if current is None:
                 continue
+            record, sid = current, current.session_id
             facade._restore_progress_from_events(sid)
             for unknown_turn in facade._registry.list_turns_by_status(sid, "dispatched"):
                 facade._registry.update_turn_status(
@@ -749,6 +750,8 @@ class _FacadeOpsMixin:
     ) -> dict[str, Any]:
         """Open the reversible drain gate across v2 and legacy without closing stores."""
         facade = cast("CoreV2SessionFacade", self)
+        if refusal := facade._graceful_retirement_refusal():
+            return refusal
         v2_error: BaseException | None = None
         legacy_result: dict[str, Any] = {"drained": True}
         legacy_error: BaseException | None = None
@@ -825,7 +828,7 @@ class _FacadeOpsMixin:
             raise legacy_error
         if v2_error is not None:
             raise v2_error
-        return legacy_result
+        return facade._graceful_retirement_refusal() or legacy_result
 
     def has_v2_sessions(self) -> bool:
         """True when any ``core_v2``-owned session exists or is mid-start/mid-admission."""

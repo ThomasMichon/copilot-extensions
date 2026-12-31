@@ -24,6 +24,7 @@ class CommandPipe:
         self.deadline = float("inf")
         self.process: Any = None
         self.job: Any = None
+        self.native_pid: int | None = None
         self._lifetime: int | None = None
         self._control: int | None = None
         self._events: int | None = None
@@ -133,6 +134,7 @@ class CommandPipe:
             native = self._frame(deadline)
             if not native.startswith(b"native ") or not native[7:].isdigit():
                 raise RuntimeError("command identity unavailable")
+            self.native_pid = int(native[7:])
             os.write(control, b"g")
             if self._frame(deadline) != b"running":
                 raise RuntimeError("command admission unavailable")

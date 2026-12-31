@@ -1,8 +1,32 @@
 {
-  "comment": "Add a restricted readback that checks a fresh authenticated data forward without replacing the original hosted callback.",
+  "comment": "Keep hosted readback and exact retirement bound to their original owners, including crash-owned SSH stop forwards.",
   "changes": [
     {
       "plugin": "agent-bridge",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-index",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-logger",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-machines",
       "type": "dev"
     },
     {
@@ -10,11 +34,35 @@
       "type": "dev"
     },
     {
+      "plugin": "agent-pull-requests",
+      "type": "dev"
+    },
+    {
       "plugin": "agent-remote-driver",
       "type": "dev"
     },
     {
+      "plugin": "agent-ssh",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-vault",
+      "type": "dev"
+    },
+    {
       "plugin": "agent-worktrees",
+      "type": "dev"
+    },
+    {
+      "plugin": "fleet-manager",
+      "type": "dev"
+    },
+    {
+      "plugin": "services/chat",
+      "type": "dev"
+    },
+    {
+      "plugin": "services/ssh",
       "type": "dev"
     },
     {

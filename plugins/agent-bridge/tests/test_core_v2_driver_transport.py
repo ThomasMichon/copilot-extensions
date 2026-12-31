@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -537,6 +538,29 @@ async def test_strict_listing_never_filters_live_hints_using_a_different_namespa
         with pytest.raises(TransportUnavailableError, match="instance-unreadable"):
             await venue.list_registrations_for_end("sess-1")
         assert not inspected
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the local procfs observer")
+@pytest.mark.parametrize(("boot", "confirmed"), [
+    ("11111111-2222-4333-8444-555555555555", True),
+    (None, False),
+    ("unknown", False),
+    (_BOOT_ID, False),
+])
+async def test_exact_local_end_absence_requires_verified_reboot_or_same_namespace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, boot: str | None, confirmed: bool,
+) -> None:
+    from agent_bridge.core_v2 import local_driver_transport
+
+    reg = HostRegistration(
+        "reboot-test", _LAUNCH_ID, 43001, 4111,
+        host_start_ticks=200, boot_id=_BOOT_ID, pidns="pid:[1]",
+    )
+    transport = LocalDriverVenueTransport(child_argv=["copilot"], bundle_path=tmp_path / "fake.pyz")
+    monkeypatch.setattr(local_driver_transport, "_read_local_boot_id", lambda: boot)
+    monkeypatch.setattr(local_driver_transport, "os", SimpleNamespace(readlink=lambda _path: "pid:[2]"))
+    assert await transport.confirm_end_absence(reg.session_id, reg) is confirmed
 
 
 @pytest.mark.asyncio

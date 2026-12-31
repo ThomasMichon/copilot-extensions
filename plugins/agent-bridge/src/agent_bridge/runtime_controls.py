@@ -202,7 +202,16 @@ class RuntimeControls:
         }
 
     def _drain(self) -> dict[str, object]:
-        self._app.state.session_manager.set_private_draining(True)
+        manager = self._app.state.session_manager
+        blocked = getattr(manager, "exact_end_cutover_blocked", None)
+        if callable(blocked) and blocked():
+            raise PrivateIPCError(Refusal.CAPACITY)
+        already_draining = manager.is_draining
+        manager.set_private_draining(True)
+        if callable(blocked) and blocked():
+            if not already_draining:
+                manager.set_private_draining(False)
+            raise PrivateIPCError(Refusal.CAPACITY)
         return {"draining": True}
 
     def _activate_resources(self) -> dict[str, object]:

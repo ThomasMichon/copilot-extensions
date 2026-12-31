@@ -321,12 +321,12 @@ class _SessionsMixin:
                 membership=True,
             )
 
-    def retain_worktree_for_exact_end(self, session_id: str) -> int:
+    def retain_worktree_for_exact_end(self, session_id: str, *, revision: int | None = None) -> int:
         from .db_end_retirement import retain_assignment
 
         self = cast("Database", self)
         with self._runtime_transaction(write=True, full_sync=True, membership=True) as conn:
-            return retain_assignment(conn, session_id)
+            return retain_assignment(conn, session_id, revision=revision)
 
     def withdraw_exact_end_worktree_hold(self, session_id: str, revision: int) -> None:
         from .db_end_retirement import withdraw_assignment

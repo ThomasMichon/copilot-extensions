@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from agent_procutil.command_pipe import CommandPipe
+
 from .redaction import redacted_call
 
 _SOCKET_NAME = "s"
@@ -72,6 +74,7 @@ class _SocketLease:
     birth: tuple[int, int] = field(repr=False)
     stamp: tuple[int, int, int] | None = field(default=None, repr=False)
     process: asyncio.subprocess.Process | None = field(default=None, repr=False)
+    caller_owned: CommandPipe | None = field(default=None, repr=False)
     admitted: bool = False
 
     @classmethod
@@ -115,9 +118,14 @@ class _SocketLease:
         return identity
 
     def require_live(self) -> None:
-        if not self.admitted or self.process is None or self.process.returncode is not None:
+        if not self.admitted or not self.process_alive():
             raise ConnectionError("Private SSH forward generation is not live")
         self.probe_identity()
+
+    def process_alive(self) -> bool:
+        if self.caller_owned is not None:
+            return self.caller_owned.process is not None and not self.caller_owned.exited()
+        return self.process is not None and self.process.returncode is None
 
     def dispose(self, *, settled_process: bool) -> None:
         self.check_directory()

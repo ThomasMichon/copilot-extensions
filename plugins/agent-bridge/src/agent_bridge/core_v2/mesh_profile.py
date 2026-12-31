@@ -131,14 +131,15 @@ class ForwardReadback:
     before_sample: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
 
 
-def _new_private_tunnel(config: SSHConfig, port: int) -> UnixForwardTunnel:
+def _new_private_tunnel(config: SSHConfig, port: int, *, caller_owned: bool = False) -> UnixForwardTunnel:
     from ssh_manager import PrivateUnixForward
 
-    return UnixForwardTunnel(PrivateUnixForward(config, port))
+    return UnixForwardTunnel(PrivateUnixForward(config, port, caller_owned=caller_owned))
 
 
 async def establish_owned_forward(
-    owner: DriverRemoteVenueTransport, reg: HostRegistration, *, readback: ForwardReadback | None = None,
+    owner: DriverRemoteVenueTransport, reg: HostRegistration, *,
+    readback: ForwardReadback | None = None, caller_owned: bool = False,
 ) -> TunnelHandle:
     """Establish and authenticate a route while the caller holds its session lock."""
     from .driver_transport import ForwardTunnel
@@ -175,7 +176,10 @@ async def establish_owned_forward(
                 await ensure()
         config = transport.ssh_config()
         if use_private:
-            tunnel = _new_private_tunnel(config, remote_port)
+            tunnel = (
+                _new_private_tunnel(config, remote_port, caller_owned=True)
+                if caller_owned else _new_private_tunnel(config, remote_port)
+            )
             if generated:
                 tunnel.on_close = retain_forward(tunnel)
             try:

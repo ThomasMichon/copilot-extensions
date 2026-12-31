@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import time
 from typing import TypeVar, cast
 
+from agent_procutil.command_pipe import CommandPipe
 from .config_sources import SSHConfig
 from .forward import build_forward_ssh_args
 from .local_endpoint import UnixEndpoint, _SocketLease
@@ -49,7 +51,7 @@ class PrivateUnixForward:
 
     def __init__(
         self, config: SSHConfig, remote_port: int, *,
-        ready_timeout: float = 40.0, probe_interval: float = .25,
+        ready_timeout: float = 40.0, probe_interval: float = .25, caller_owned: bool = False,
     ) -> None:
         if type(remote_port) is not int or not 0 < remote_port <= 65535:
             raise ValueError("Invalid far-side port")
@@ -57,12 +59,19 @@ class PrivateUnixForward:
         self._remote_port = remote_port
         self._ready_timeout = ready_timeout
         self._probe_interval = probe_interval
+        self._caller_owned = caller_owned
         self._lock = asyncio.Lock()
         self._lease: _SocketLease | None = None
 
     @property
     def cleanup_pending(self) -> bool:
         return self._lease is not None
+
+    def owned_process_ids(self) -> tuple[int, int] | None:
+        owner = self._lease.caller_owned if self._lease is not None else None
+        if owner is None or owner.process is None or owner.native_pid is None:
+            return None
+        return owner.process.pid, owner.native_pid
 
     @redacted_exit("private local forward establish")
     async def establish(self) -> UnixEndpoint:
@@ -78,21 +87,32 @@ class PrivateUnixForward:
             args = build_forward_ssh_args(
                 self._config, None, self._remote_port, _unix_lease=lease,
             )
-            spawning = asyncio.ensure_future(redacted_body(True, "private forward spawn", lambda:
-                create_ssh_subprocess(
-                    *args, config=self._config, env=ssh_process_env(self._config),
-                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL, redact_diagnostics=True,
-                ),
-            ))
-            try:
-                lease.process = await asyncio.shield(spawning)
-            except asyncio.CancelledError:
-                await _join_owned(spawning)
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    lease.process = spawning.result()
-                    lease.stamp = lease.probe_identity()
-                raise
+            if self._caller_owned:
+                lease.caller_owned = CommandPipe()
+                startup = asyncio.create_task(asyncio.to_thread(
+                    lease.caller_owned.start, args, os.getcwd(), ssh_process_env(self._config) or dict(os.environ),
+                ))
+                if await _join_owned(startup):
+                    if not startup.cancelled():
+                        startup.exception()
+                    raise asyncio.CancelledError
+                startup.result()
+            else:
+                spawning = asyncio.ensure_future(redacted_body(True, "private forward spawn", lambda:
+                    create_ssh_subprocess(
+                        *args, config=self._config, env=ssh_process_env(self._config),
+                        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL, redact_diagnostics=True,
+                    ),
+                ))
+                try:
+                    lease.process = await asyncio.shield(spawning)
+                except asyncio.CancelledError:
+                    await _join_owned(spawning)
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        lease.process = spawning.result()
+                        lease.stamp = lease.probe_identity()
+                    raise
             await self._wait_ready(lease, lease.process)
             lease.admitted = True
             return UnixEndpoint(lease)
@@ -101,13 +121,15 @@ class PrivateUnixForward:
                 await self._retire_owned(lease)
             raise
 
-    async def _wait_ready(self, lease: _SocketLease, process: asyncio.subprocess.Process) -> None:
+    async def _wait_ready(
+        self, lease: _SocketLease, process: asyncio.subprocess.Process | None,
+    ) -> None:
         loop = asyncio.get_running_loop()
         open_unix_connection = getattr(asyncio, "open_unix_connection", None)
         if not callable(open_unix_connection):
             raise ConnectionError("Private Unix sockets are unsupported")
         deadline = loop.time() + self._ready_timeout
-        while process.returncode is None and (remaining := deadline - loop.time()) > 0:
+        while lease.process_alive() and (remaining := deadline - loop.time()) > 0:
             try:
                 stamp = lease.probe_identity()
             except FileNotFoundError:
@@ -128,7 +150,7 @@ class PrivateUnixForward:
                     except (OSError, TimeoutError, asyncio.TimeoutError):
                         writer.transport.abort()
                     lease.probe_identity()
-                    if process.returncode is None:
+                    if lease.process_alive():
                         return
             await asyncio.sleep(min(self._probe_interval, max(0, deadline - loop.time())))
         raise ConnectionError("Private SSH forward did not become ready")
@@ -161,9 +183,11 @@ class PrivateUnixForward:
     async def _retire(self, lease: _SocketLease) -> None:
         lease.admitted = False
         process = lease.process
+        if lease.caller_owned is not None:
+            await asyncio.to_thread(lease.caller_owned.close, time.monotonic() + 4)
         if process is not None and process.returncode is None:
             await terminate_ssh_process_tree(process)
         if process is not None and not _process_scope_settled(process):
             raise ConnectionError("Private SSH forward process scope is unsettled")
-        lease.dispose(settled_process=process is not None)
+        lease.dispose(settled_process=process is not None or lease.caller_owned is not None)
         self._lease = None

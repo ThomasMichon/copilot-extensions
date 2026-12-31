@@ -110,11 +110,11 @@ class _FacadeNativeCompatMixin:
                     with facade._stopping_scope(sid, dedup_key=key):
                         return await facade._stop_exact_end(
                             sid, actor, key, force=False, check_idle=check_idle,
-                            absence_only=absence_only, internal=True,
+                            absence_only=absence_only, internal=True, deadline=deadline,
                         )
                 await facade.stop_session(
                     sid, force=False, reap_host=True, cancel_turn=True, allow_background_recovery=False,
-                    dedup_key=key, _require_end_stop=True, _internal_end=True,
+                    dedup_key=key, _require_end_stop=True, _internal_end=True, _end_deadline=deadline,
                 )
                 actor_after = facade._engine.get_actor(sid)
                 return (

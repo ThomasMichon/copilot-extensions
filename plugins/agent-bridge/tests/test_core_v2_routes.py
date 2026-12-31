@@ -1022,7 +1022,7 @@ async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
         monkeypatch.setattr(transport, "confirm_end_absence", confirm, raising=False)
         if sweep:
             assert db.reserve_worktree_ownership("attempted-sweep-fixture", sid, now=time.time())
-            db.retain_worktree_for_exact_end(sid)
+            facade._retain_end_worktree(sid, receipt=(scope, key))
             legacy._idle_reap_ttl_seconds = 1.0
             transport.registrations.clear()
             assert await facade.sweep_idle_sessions(now=time.time() + 120.0) == 1

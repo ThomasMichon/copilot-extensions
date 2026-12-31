@@ -113,6 +113,7 @@ class _SessionActorLifecycleMixin:
                         actor._active_stops += 1
                         actor._stop_settled_event.clear()
                         try:
+                            actor._require_ordinary_reap_allowed()
                             if on_stop is not None:
                                 on_stop()
                             actor._stop_generation += 1
@@ -187,6 +188,11 @@ class _SessionActorLifecycleMixin:
                             raise TransportUnavailableError("session-end-target-unconfirmed")
                         if fresh.result is not None:
                             attempted = actor._recorded_end_attempt(fresh.result, launch_id)
+                            if "forward" in fresh.result:
+                                from .stop_forward_custody import stop_forward_absent
+
+                                if not await asyncio.to_thread(stop_forward_absent, fresh.result["forward"]):
+                                    raise _EndStopUnconfirmed("hosted-stop-forward-cleanup-pending")
                     other_attempt, other_completed = await coordinator._run_store(
                         coordinator._store.competing_end_witnesses, scope=scope, alternate=alternate,
                         dedup_key=dedup_key, target_hash=payload_hash(payload),
@@ -230,19 +236,24 @@ class _SessionActorLifecycleMixin:
                     if reg is not None:
                         check_incumbent()
 
-                    async def before_dispatch() -> None:
+                    async def admit_teardown(*, sends_stop: bool) -> None:
                         nonlocal dispatched
-                        if reg is not None:
+                        if sends_stop:
                             check_incumbent()
                         verify_admission()
-                        key = dedup_key if reg is not None else None
+                        key = dedup_key if sends_stop else None
                         mark = coordinator._store.set_end_stop_attempted
                         new_hold = 0
                         witness_started = False
 
                         async def write_witness(registration: dict[str, Any] | None) -> bool:
                             assert key is not None
-                            await coordinator._run_store(mark, scope=scope, dedup_key=key, registration=registration)
+                            observe = getattr(actor._transport, "stop_forward_witness", None)
+                            forward = observe(actor.session_id) if registration is not None and callable(observe) else None
+                            await coordinator._run_store(
+                                mark, scope=scope, dedup_key=key, registration=registration,
+                                **({"forward": forward} if forward is not None else {}),
+                            )
                             return True
 
                         try:
@@ -264,7 +275,7 @@ class _SessionActorLifecycleMixin:
                                     raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
                             if actor._launch_id not in (launch_id, None) or actor._ensure_lock.locked():
                                 raise TransportUnavailableError("session-end-launch-changed")
-                            if reg is not None:
+                            if sends_stop and reg is not None:
                                 if actor._launch_id != reg.launch_id:
                                     raise TransportUnavailableError("session-end-launch-changed")
                                 check_incumbent()
@@ -274,6 +285,7 @@ class _SessionActorLifecycleMixin:
                                     on_stop()
                                 except Exception as exc:
                                     raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
+                            verify_admission()
                         except BaseException:
                             interrupted = False
                             if witness_started:
@@ -296,9 +308,15 @@ class _SessionActorLifecycleMixin:
                         actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
 
                     try:
-                        if reg is None:
-                            await before_dispatch()
-                        snap = await actor._stop_locked(end_registration=(reg,), before_dispatch=before_dispatch)
+                        async def finish_without_dispatch() -> None:
+                            if not dispatched:
+                                await admit_teardown(sends_stop=False)
+
+                        snap = await actor._stop_locked(
+                            end_registration=(reg,),
+                            before_dispatch=lambda: admit_teardown(sends_stop=True),
+                            before_local_teardown=finish_without_dispatch,
+                        )
                     except Exception as exc:
                         if dispatched or attempted is not None or isinstance(exc, (TransportUnavailableError, OSError)):
                             raise _EndStopUnconfirmed(str(exc)) from exc
@@ -542,15 +560,13 @@ class _SessionActorLifecycleMixin:
         actor = cast("SessionActor", self)
         actor._active_stops += 1
         actor._stop_settled_event.clear()
-        if on_stop is None:
-            actor._stop_generation += 1
-            actor._state = SessionState.STOPPED
         try:
             async with actor._stop_lock:
+                actor._require_ordinary_reap_allowed()
                 if on_stop is not None:
                     on_stop()
-                    actor._stop_generation += 1
-                    actor._state = SessionState.STOPPED
+                actor._stop_generation += 1
+                actor._state = SessionState.STOPPED
                 await actor._stop_locked()
         finally:
             actor._active_stops -= 1
@@ -558,9 +574,17 @@ class _SessionActorLifecycleMixin:
                 actor._stop_settled_event.set()
         return actor.snapshot()
 
+    def _require_ordinary_reap_allowed(self) -> None:
+        from agent_bridge.session_manager import SessionBusyError
+
+        actor = cast("SessionActor", self)
+        if actor._end_retirement_held:
+            raise SessionBusyError(actor.session_id, ["exact_end_retirement"])
+
     async def _stop_locked(
         self, *, end_registration: tuple[HostRegistration | None] | None = None,
         before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        before_local_teardown: Callable[[], Awaitable[None]] | None = None,
     ) -> SessionSnapshot:
         actor = cast("SessionActor", self)
 
@@ -611,6 +635,8 @@ class _SessionActorLifecycleMixin:
                     f"SessionHost stop was not confirmed for launch {reg.launch_id}"
                 )
         if end_registration is not None:
+            if before_local_teardown is not None:
+                await before_local_teardown()
             actor._preserve_end_ownership = True
             await quiesce()
             await actor._close_local_connection()

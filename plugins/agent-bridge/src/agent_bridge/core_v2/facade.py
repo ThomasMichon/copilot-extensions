@@ -778,7 +778,7 @@ class CoreV2SessionFacade(
         cancel_turn: bool = True, allow_background_recovery: bool | None = None,
         _automatic_reap: bool = False, expected_native_session_id: str | None = None,
         _pending_retry: bool = False, dedup_key: str | None = None, if_quiescent: bool = False,
-        _require_end_stop: bool = False, _internal_end: bool = False,
+        _require_end_stop: bool = False, _internal_end: bool = False, _end_deadline: float | None = None,
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
@@ -836,8 +836,7 @@ class CoreV2SessionFacade(
         )
         with self._stopping_scope(sid, dedup_key=dedup_key):
             exact_end = _require_end_stop and reap_host
-            keyed_reap = reap_host and dedup_key is not None and not _require_end_stop
-            if not exact_end and not keyed_reap:
+            if not exact_end and not reap_host:
                 self._admit_stop_turn(sid, cancel_turn=cancel_turn, ending=_require_end_stop)
             if not reap_host:
                 if cancel_turn:
@@ -857,17 +856,16 @@ class CoreV2SessionFacade(
                 self._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
                 if exact_end:
-                    snap = await self._stop_exact_end(sid, actor, dedup_key, force=force, internal=_internal_end)
-                elif keyed_reap:
+                    snap = await self._stop_exact_end(
+                        sid, actor, dedup_key, force=force, internal=_internal_end, deadline=_end_deadline,
+                    )
+                else:
                     def admit_reap() -> None:
                         require_stop_not_busy()
                         actor._preserve_end_ownership = False
                         self._admit_stop_turn(sid, cancel_turn=cancel_turn, ending=False)
 
                     snap = await actor.stop(dedup_key=dedup_key, on_stop=admit_reap)
-                else:
-                    actor._preserve_end_ownership = _require_end_stop
-                    snap = await actor.stop(dedup_key=dedup_key)
                 if _require_end_stop:
                     self._require_stopped_end_snapshot(snap, actor)
                 self._event_log_for(sid).append("host_child_retired", {"launch_id": record.launch_id})

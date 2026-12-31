@@ -211,7 +211,9 @@ async def readback_hosted_connection(
 
     try:
         timeout = deadline.remaining()
-        return await transport._readback_cleanup.within(attempt(), timeout)
+        result = await transport._readback_cleanup.within(attempt(), timeout)
+        require_owner()
+        return result
     except (TimeoutError, asyncio.TimeoutError):
         raise TransportUnavailableError("hosted-forward-deadline") from None
     except PrivateIPCError as error:

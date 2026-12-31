@@ -395,6 +395,7 @@ class DriverRemoteVenueTransport:
         self._bundle_lock = asyncio.Lock()
         self._remote_bundle_path: str | None = None
         self._secrets: dict[tuple[str, str], str] = {}
+        self._stop_forward_witnesses: dict[str, dict[str, object]] = {}
         self._admitted_generated_forwards: dict[int, tuple[object, TunnelHandle, HostRegistration]] = {}
         self._readback_cleanup = DeferredCleanup()
         self._readback_export_lock = asyncio.Lock()
@@ -796,7 +797,7 @@ class DriverRemoteVenueTransport:
         # A dead registrar can still have an undrained child; only its own drain removes the claim.
         return regs if require_complete else await self._filter_live_remote_registrations(regs)
 
-    async def _open_forward(self, reg: HostRegistration) -> TunnelHandle:
+    async def _open_forward(self, reg: HostRegistration, *, caller_owned: bool = False) -> TunnelHandle:
         lock = self._borrow_cleanup_lock(reg.session_id)
         try:
             async with lock:
@@ -806,7 +807,7 @@ class DriverRemoteVenueTransport:
                     raise TransportUnavailableError("pending-tunnel-cleanup")
                 from .mesh_profile import establish_owned_forward
 
-                return await establish_owned_forward(self, reg)
+                return await establish_owned_forward(self, reg, caller_owned=caller_owned)
         finally:
             self._release_cleanup_lock(reg.session_id)
 
@@ -902,6 +903,9 @@ class DriverRemoteVenueTransport:
     async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]]) -> bool:
         return await self.stop_host(reg, before_dispatch=before_dispatch)
 
+    def stop_forward_witness(self, session_id: str) -> dict[str, object] | None:
+        return self._stop_forward_witnesses.get(session_id)
+
     async def confirm_end_absence(self, session_id: str, reg: HostRegistration | None) -> bool:
         if not await self._settle_unclosed_tunnels(session_id):
             return False
@@ -927,12 +931,18 @@ class DriverRemoteVenueTransport:
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
             from .mesh_profile import GeneratedForwardUnavailable
+            from .stop_forward_custody import capture_stop_forward
 
+            caller_owned = require_identity and os.name == "posix" and self._forward_factory is None
+            if caller_owned and sys.platform != "linux":
+                raise TransportUnavailableError("stop-forward-custody-unsupported")
             tunnel = None
             unavailable = False
             complete = False
             try:
-                tunnel = await self._open_forward(reg)
+                tunnel = await self._open_forward(reg, caller_owned=True) if caller_owned else await self._open_forward(reg)
+                if caller_owned:
+                    self._stop_forward_witnesses[reg.session_id] = capture_stop_forward(tunnel)
                 connect_host, connect_port = tunnel_dial(tunnel)
                 complete = await _terminate_via_protocol(
                     connect_host,
@@ -949,6 +959,7 @@ class DriverRemoteVenueTransport:
                     return False
                 unavailable = True
             finally:
+                self._stop_forward_witnesses.pop(reg.session_id, None)
                 closed = (
                     await self._close_or_retain(reg.session_id, tunnel)
                     if tunnel is not None else not self._unclosed_tunnels.get(reg.session_id)

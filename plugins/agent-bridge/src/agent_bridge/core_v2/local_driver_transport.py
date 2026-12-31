@@ -363,9 +363,18 @@ class LocalDriverVenueTransport:
             pidns = os.readlink("/proc/self/ns/pid")
         except OSError:
             return False
+        current_boot = _read_local_boot_id()
+        if current_boot is None or reg.boot_id is None or reg.host_start_ticks is None:
+            return False
+        if reg.boot_id != current_boot:
+            from uuid import UUID
+
+            try:
+                return UUID(reg.boot_id) != UUID(current_boot)
+            except ValueError:
+                return False
         return (
-            reg.boot_id is not None and reg.boot_id == _read_local_boot_id() and reg.host_start_ticks is not None
-            and reg.pidns == pidns and not _filter_live_local_registrations([reg])
+            reg.pidns == pidns and not _filter_live_local_registrations([reg])
         )
 
     async def list_registrations(self, session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:

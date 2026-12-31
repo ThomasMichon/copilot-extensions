@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -15,11 +17,18 @@ _UNSUPPORTED_TARGET = {
 }
 
 
+@dataclass(frozen=True)
+class EndFence:
+    phase: str
+    revision: int
+    receipt: tuple[str, str] | None
+
+
 def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
 
 
-def decode_metadata(raw: str) -> tuple[dict[str, Any], str | None]:
+def _decode(raw: str) -> tuple[dict[str, Any], EndFence | None]:
     try:
         value = json.loads(raw)
     except ValueError:
@@ -28,14 +37,38 @@ def decode_metadata(raw: str) -> tuple[dict[str, Any], str | None]:
     fence = meta.pop(_FENCE, None)
     if fence is None:
         return meta, None
-    phase = fence["phase"]
-    if phase not in ("stopping", "deleting") or meta.get("target") != _UNSUPPORTED_TARGET:
+    phase, revision, receipt = fence["phase"], fence["revision"], fence.get("receipt")
+    if (
+        phase not in ("stopping", "deleting") or meta.get("target") != _UNSUPPORTED_TARGET
+        or type(revision) is not int or revision <= 0
+        or (receipt is not None and (
+            type(receipt) is not list or len(receipt) != 2
+            or not all(type(part) is str and part for part in receipt)
+        ))
+    ):
         raise ValueError("Invalid exact-end retirement fence")
     meta["target"] = fence["target"]
-    return meta, phase
+    owner = (receipt[0], receipt[1]) if receipt is not None else None
+    return meta, EndFence(phase, revision, owner)
 
 
-def persist_fence(store: SessionRegistryStore, session_id: str, phase: str | None) -> None:
+def decode_metadata(raw: str) -> tuple[dict[str, Any], str | None]:
+    meta, fence = _decode(raw)
+    return meta, fence.phase if fence is not None else None
+
+
+def read_fence(store: SessionRegistryStore, session_id: str) -> EndFence | None:
+    with store._lock:
+        row = store._conn.execute(
+            "SELECT metadata_json FROM v2_sessions WHERE session_id=?", (session_id,),
+        ).fetchone()
+        return _decode(row[0])[1] if row is not None else None
+
+
+def persist_fence(
+    store: SessionRegistryStore, session_id: str, phase: str | None, *,
+    receipt: tuple[str, str] | None = None, expected_revision: int | None = None,
+) -> int:
     with store._lock:
         conn = store._conn
         previous_sync = int(conn.execute("PRAGMA synchronous").fetchone()[0])
@@ -47,17 +80,30 @@ def persist_fence(store: SessionRegistryStore, session_id: str, phase: str | Non
             ).fetchone()
             if row is None:
                 raise KeyError(session_id)
-            meta, existing = decode_metadata(row[0])
-            if existing != phase and existing != "deleting":
+            meta, old = _decode(row[0])
+            existing = old.phase if old is not None else None
+            revision = old.revision if old is not None else time.time_ns()
+            if old is not None and receipt is not None and old.receipt != receipt:
+                raise RuntimeError("Retirement fence belongs to another stop")
+            if old is not None:
+                receipt = old.receipt
+            if existing != phase and existing != "deleting" and (
+                expected_revision is None
+                or (old is not None and old.revision == expected_revision)
+            ):
                 if phase is not None:
                     # The prior runtime cannot construct a transport for this target.
-                    meta[_FENCE] = {"phase": phase, "target": meta.get("target")}
+                    meta[_FENCE] = {
+                        "phase": phase, "target": meta.get("target"),
+                        "revision": revision, "receipt": receipt,
+                    }
                     meta["target"] = _UNSUPPORTED_TARGET
                 conn.execute(
                     "UPDATE v2_sessions SET metadata_json=? WHERE session_id=?",
                     (json.dumps(meta, separators=(",", ":"), sort_keys=True), session_id),
                 )
             conn.commit()
+            return revision
         except BaseException:
             conn.rollback()
             raise

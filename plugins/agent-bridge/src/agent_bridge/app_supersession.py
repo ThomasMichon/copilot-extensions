@@ -190,6 +190,10 @@ async def source_self_retire_ready(
             "pre-mutation:self-retire", loop_name="Source self-retire handoff",
         ):
             return False
+        blocked = getattr(manager, "exact_end_cutover_blocked", None)
+        if callable(blocked) and blocked():
+            release_drain()
+            return False
         if not current["draining"]:
             manager.set_draining(
                 True, source=_SOURCE_RETIRE_DRAIN,
@@ -206,6 +210,9 @@ async def source_self_retire_ready(
             app.state.source_retire_drain = None
             return False
         if not await asyncio.to_thread(observe, successor):
+            release_drain()
+            return False
+        if result.get("reason") == "exact_end_retirement_pending":
             release_drain()
             return False
         return result.get("drained") is True

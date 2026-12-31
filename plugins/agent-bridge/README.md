@@ -761,7 +761,9 @@ zero-turn sweeps reconcile an attempted stop through read-only absence checks
 even when restart marked the session for reattachment. Switching caller keys
 or end routes cannot bypass an unresolved stop witness. Automatic retries back
 off when a Host claim cannot be cleared. Native idle end keeps the assignment
-if a subscriber arrives during final cleanup.
+if a subscriber arrives during final cleanup. Linux SSH stop forwards are
+caller-owned; recovery verifies that their recorded local process scope is
+gone before releasing placement after a crash.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.
