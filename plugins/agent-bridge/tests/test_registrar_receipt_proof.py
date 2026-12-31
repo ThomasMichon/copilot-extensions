@@ -16,8 +16,10 @@ import select
 import socket
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -28,6 +30,8 @@ import pytest
 
 if sys.platform != "linux":
     pytest.skip("the proof fixture uses native Unix peer custody", allow_module_level=True)
+
+import fcntl
 
 from agent_remote_driver.session_host.far_frontend import FrontendReceipt
 from zdd.diagnostics import process_start_time
@@ -56,6 +60,20 @@ class _HarnessSignal(Protocol):
     def recv(self) -> object: ...
     def poll(self, timeout: float) -> bool: ...
     def close(self) -> None: ...
+
+
+class _HarnessEvent(Protocol):
+    def set(self) -> None: ...
+    def clear(self) -> None: ...
+    def is_set(self) -> bool: ...
+    def wait(self, timeout: float) -> bool: ...
+
+
+@dataclass(frozen=True)
+class _FixtureSignals:
+    request_prefix: _HarnessEvent
+    release_reply_trailer: _HarnessEvent
+    placement_live: _HarnessEvent
 
 
 @dataclass(frozen=True)
@@ -101,13 +119,24 @@ def _native_peer_custody_is_available() -> None:
         os.close(peer_fd)
 
 
-def _require_message_end(channel: UnixChannel, deadline: Deadline) -> None:
+def _require_message_end(
+    channel: UnixChannel, deadline: Deadline, prefix_read: Callable[[], None] | None = None,
+) -> None:
     # Inspect the test socket's read half without closing its reply half on EOF.
+    poller = select.poll()
+    poller.register(channel._socket, select.POLLIN)
+    if prefix_read is not None:
+        prefix_read()
     while True:
         channel.check_peer(deadline)
-        readable, _, _ = select.select([channel._socket], [], [], deadline.wait_slice())
-        if readable:
-            if channel._socket.recv(1, socket.MSG_PEEK):
+        if poller.poll(max(1, int(deadline.wait_slice() * 1000))):
+            try:
+                extra = channel._socket.recv(1, socket.MSG_PEEK)
+            except BlockingIOError:
+                continue
+            except OSError:
+                raise PrivateIPCError(Refusal.IO) from None
+            if extra:
                 raise PrivateIPCError(Refusal.PROTOCOL)
             channel.check_peer(deadline)
             return
@@ -115,7 +144,7 @@ def _require_message_end(channel: UnixChannel, deadline: Deadline) -> None:
 
 def _registrar(
     path: Path, grant: _Grant, observed: FrontendReceipt | None, exchanges: int, report: _HarnessSignal,
-    wrong_echo: bool, trailing_reply: bool,
+    wrong_echo: bool, trailing_reply: bool, signals: _FixtureSignals,
 ) -> None:
     looked_up = 0
     used = False
@@ -128,7 +157,7 @@ def _registrar(
                     if channel.read_exact(len(_REQUEST_SIZE), budget) != _REQUEST_SIZE:
                         raise PrivateIPCError(Refusal.PROTOCOL)
                     correlation = channel.read_exact(_CORRELATION_SIZE, budget)
-                    _require_message_end(channel, budget)
+                    _require_message_end(channel, budget, signals.request_prefix.set)
                     if correlation != grant.correlation or used:
                         verdict = _Verdict.REFUSED
                     elif time.monotonic() >= grant.valid_until:
@@ -136,14 +165,19 @@ def _registrar(
                     else:
                         used = True
                         looked_up += 1
-                        if observed is None or time.monotonic() >= grant.valid_until:
+                        current = observed if signals.placement_live.is_set() else None
+                        if current is None or time.monotonic() >= grant.valid_until:
                             verdict = _Verdict.UNKNOWN
                         else:
-                            verdict = _Verdict.MATCH if observed == grant.expected else _Verdict.REFUSED
+                            verdict = _Verdict.MATCH if current == grant.expected else _Verdict.REFUSED
                     channel.check_peer(budget)
                     if wrong_echo:
                         correlation = _different_correlation(correlation)
-                    channel.write_all(correlation + verdict.value + (b"x" if trailing_reply else b""), budget)
+                    channel.write_all(correlation + verdict.value, budget)
+                    if trailing_reply:
+                        if not signals.release_reply_trailer.wait(budget.remaining()):
+                            raise PrivateIPCError(Refusal.DEADLINE)
+                        channel.write_all(b"x", budget)
                     channel._socket.shutdown(socket.SHUT_WR)
             except PrivateIPCError:
                 continue
@@ -156,6 +190,7 @@ class _Endpoint:
     path: Path
     peer: PeerIdentity
     report: _HarnessSignal = field(repr=False)
+    signals: _FixtureSignals = field(repr=False)
 
 
 @contextmanager
@@ -167,15 +202,17 @@ def _fixture(
     with tempfile.TemporaryDirectory(prefix="receipt-proof-", dir="/tmp") as directory:
         path = Path(directory) / "proof.sock"
         parent, child = context.Pipe()
+        signals = _FixtureSignals(context.Event(), context.Event(), context.Event())
+        signals.placement_live.set()
         process = context.Process(
-            target=_registrar, args=(path, grant, observed, exchanges, child, wrong_echo, trailing_reply),
+            target=_registrar, args=(path, grant, observed, exchanges, child, wrong_echo, trailing_reply, signals),
         )
         process.start()
         child.close()
         try:
             assert parent.poll(5) and parent.recv() == "ready"
             assert process.pid is not None
-            yield _Endpoint(path, _peer(process.pid), parent)
+            yield _Endpoint(path, _peer(process.pid), parent, signals)
             parent.send("close")
             process.join(5)
             assert process.exitcode == 0
@@ -192,6 +229,7 @@ def _fixture(
 
 def _qualify(
     path: Path, issuer: PeerIdentity, correlation: bytes, observe_near: Callable[[], _NearObservation],
+    *, reply_prefix: Callable[[], None] | None = None,
 ) -> _Verdict:
     before = observe_near()
     budget = Deadline(2)
@@ -200,7 +238,7 @@ def _qualify(
             channel.write_all(_REQUEST_SIZE + correlation, budget)
             channel._socket.shutdown(socket.SHUT_WR)
             reply = channel.read_exact(_CORRELATION_SIZE + 1, budget)
-            _require_message_end(channel, budget)
+            _require_message_end(channel, budget, reply_prefix)
             if reply[:-1] != correlation:
                 return _Verdict.REFUSED
             verdict = _Verdict(reply[-1:])
@@ -240,7 +278,6 @@ def test_native_receipt_matches_once_and_never_acts() -> None:
     [
         ("wrong-correlation", _Verdict.REFUSED, 0),
         ("wrong-reply-correlation", _Verdict.REFUSED, 1),
-        ("trailing-reply-data", _Verdict.REFUSED, 1),
         ("unbound-native-frontend", _Verdict.REFUSED, 1),
         ("wrong-launch", _Verdict.REFUSED, 1),
         ("expired", _Verdict.UNKNOWN, 0),
@@ -279,9 +316,7 @@ def test_receipt_requires_fresh_authority_binding_and_the_same_near_observation(
     elif case == "near-cursor-changed":
         after = replace(incumbent, cursor=18)
     witnesses = iter((incumbent, after))
-    with _fixture(
-        grant, observed, wrong_echo=case == "wrong-reply-correlation", trailing_reply=case == "trailing-reply-data",
-    ) as endpoint:
+    with _fixture(grant, observed, wrong_echo=case == "wrong-reply-correlation") as endpoint:
         issuer = _different_birth(endpoint.peer) if case == "wrong-issuer" else endpoint.peer
         assert _qualify(endpoint.path, issuer, correlation, lambda: next(witnesses)) is verdict
         assert endpoint.report.poll(2) and endpoint.report.recv() == lookups
@@ -294,13 +329,67 @@ def test_extra_bytes_are_not_a_proof_request(valid_prefix: bool) -> None:
         budget = Deadline(2)
         with closing(connect(endpoint.path, endpoint.peer, budget)) as channel:
             prefix = _REQUEST_SIZE if valid_prefix else bytes([_CORRELATION_SIZE + 1])
-            extra = b"x" if valid_prefix else b""
-            channel.write_all(prefix + grant.correlation + extra, budget)
+            channel.write_all(prefix + grant.correlation, budget)
+            if valid_prefix:
+                assert endpoint.signals.request_prefix.wait(2) and not endpoint.report.poll(0)
+                channel.write_all(b"x", budget)
             channel._socket.shutdown(socket.SHUT_WR)
             with pytest.raises(PrivateIPCError) as refused:
                 channel.read_exact(1, budget)
             assert refused.value.reason in (Refusal.CLOSED, Refusal.IO)
         assert endpoint.report.poll(2) and endpoint.report.recv() == 0
+
+
+def test_trailing_reply_refuses_even_if_prefix_is_already_waiting() -> None:
+    grant = _sample_grant()
+    incumbent = _NearObservation(object(), object(), 17)
+    prefix_received = threading.Event()
+    with _fixture(grant, grant.expected, trailing_reply=True) as endpoint, ThreadPoolExecutor(max_workers=1) as pool:
+        proof = pool.submit(
+            _qualify, endpoint.path, endpoint.peer, grant.correlation, lambda: incumbent,
+            reply_prefix=prefix_received.set,
+        )
+        try:
+            assert prefix_received.wait(2) and not proof.done()
+        finally:
+            endpoint.signals.release_reply_trailer.set()
+        assert proof.result(timeout=3) is _Verdict.REFUSED
+        assert endpoint.report.poll(2) and endpoint.report.recv() == 1
+
+
+def test_placement_lost_during_authenticated_exchange_never_matches() -> None:
+    grant = _sample_grant()
+    with _fixture(grant, grant.expected) as endpoint:
+        budget = Deadline(3)
+        with closing(connect(endpoint.path, endpoint.peer, budget)) as channel:
+            channel.write_all(_REQUEST_SIZE + grant.correlation, budget)
+            assert endpoint.signals.request_prefix.wait(2)
+            endpoint.signals.placement_live.clear()
+            channel._socket.shutdown(socket.SHUT_WR)
+            reply = channel.read_exact(_CORRELATION_SIZE + 1, budget)
+            _require_message_end(channel, budget)
+            assert reply == grant.correlation + _Verdict.UNKNOWN.value
+        assert endpoint.report.poll(2) and endpoint.report.recv() == 1
+
+
+def test_request_end_check_accepts_a_high_socket_descriptor() -> None:
+    grant = _sample_grant()
+    with _fixture(grant, grant.expected) as endpoint:
+        budget = Deadline(3)
+        with closing(connect(endpoint.path, endpoint.peer, budget)) as original:
+            try:
+                descriptor = fcntl.fcntl(original._socket, fcntl.F_DUPFD_CLOEXEC, 1024)
+            except OSError as exc:
+                if exc.errno in (errno.EINVAL, errno.EMFILE, errno.ENFILE):
+                    pytest.skip("descriptor budget is below the high-fd control")
+                raise
+            with closing(UnixChannel(socket.socket(fileno=descriptor), budget, expected=endpoint.peer)) as channel:
+                channel.write_all(_REQUEST_SIZE + grant.correlation, budget)
+                channel._socket.shutdown(socket.SHUT_WR)
+                reply = channel.read_exact(_CORRELATION_SIZE + 1, budget)
+                _require_message_end(channel, budget)
+                assert reply == grant.correlation + _Verdict.MATCH.value
+        assert endpoint.report.poll(2) and endpoint.report.recv() == 1
 
 
 def test_unavailable_registrar_does_not_prove_native_absence(tmp_path: Path) -> None:
