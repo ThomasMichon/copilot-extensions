@@ -1,0 +1,9 @@
+{
+  "comment": "Sweep verified pending terminal-pair sibling before primary in conclude-disposable --remove (#17927)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
