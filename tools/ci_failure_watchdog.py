@@ -107,6 +107,7 @@ _JOB_ERROR_RE = re.compile(
     r"^(?:##\[error\]|::error(?: |::)|ERROR[: ]|[\w.]*(?:Error|Exception):)", re.IGNORECASE
 )
 _PROCESS_EXIT_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.?$")
+_GUARD_EXIT_RE = re.compile(r"^(?:##\[error\]|::error::)(tools/[^\s]+\.py) exited with status \d+$")
 _CONSUMER_EXIT_RE = re.compile(r"^(RuntimeError: Consumer exited \d+ before [^:]+):.*$")
 _TRACEBACK_CHAIN_MARKERS = {
     "The above exception was the direct cause of the following exception:",
@@ -188,7 +189,8 @@ def _excerpt_around(log_text: str, needle: str, before: int = 15, after: int = 3
 def _whole_job_evidence(log_text: str) -> tuple[str, str]:
     raw = log_text.splitlines()
     diagnostic: tuple[int, str] | None = None
-    exit_status = upload_start = continuation_end = None
+    exit_status = upload_start = continuation_end = stderr_start = None
+    guard_group = diagnostic_guard = None
     end = len(raw)
     excerpt_limit = end
     command_echo = False
@@ -201,7 +203,7 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
             upload_start = None
         if line in _TRACEBACK_CHAIN_MARKERS and diagnostic is not None:
             continuation_end = i if continuation_end is None else continuation_end
-        if line.startswith("##[group]Run "):
+        if line.startswith(("##[group]Run ", "::group::Run ")):
             is_upload = line.startswith("##[group]Run actions/upload-artifact@")
             if is_upload and exit_status is not None:
                 end = i
@@ -210,28 +212,41 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
                 excerpt_limit = min(excerpt_limit, i)
             upload_start = i if is_upload else None
             command_echo = True
-        elif line == "##[endgroup]":
+            guard_group = None
+        elif line.startswith(("##[group]tools/", "::group::tools/")):
+            guard_group = line[line.index("tools/"):]
+        elif line in ("##[endgroup]", "::endgroup::"):
             command_echo = False
+            guard_group = None
         elif not command_echo:
+            guard_exit = _GUARD_EXIT_RE.fullmatch(line)
             if _PROCESS_EXIT_RE.fullmatch(line):
                 exit_status = i
             elif diagnostic is not None and continuation_end is None and _CONSUMER_EXIT_RE.match(diagnostic[1]):
                 continue
+            elif guard_exit is not None and guard_exit[1] == diagnostic_guard:
+                exit_status = i
             elif _JOB_ERROR_RE.match(line):
                 if diagnostic is None or continuation_end is not None or _CONSUMER_EXIT_RE.match(line):
                     diagnostic = i, line
+                    diagnostic_guard = guard_group
                     continuation_end = None
+                    stderr_start = None
                     excerpt_limit = end
-        if diagnostic is not None and i > diagnostic[0] and line.startswith("##"):
-            continuation_end = i if continuation_end is None else continuation_end
+        if diagnostic is not None and i > diagnostic[0] and continuation_end is None:
+            if line.startswith(("##", "::group::", "::endgroup::", "::error")):
+                continuation_end = i
+            elif line == "[command stderr]":
+                stderr_start = i
 
     anchor = diagnostic[0] if diagnostic is not None else exit_status
     if anchor is None:
         end = upload_start if upload_start is not None else end
         start = max(0, end - 40)
+        excerpt = "\n".join(raw[start:end])
     else:
-        start, end = max(0, anchor - 15), min(end, excerpt_limit, anchor + 4)
-    excerpt = "\n".join(raw[start:end])
+        end = min(end, excerpt_limit)
+        excerpt = "\n".join(raw[max(0, anchor - 15):min(end, anchor + 4)])
     if diagnostic is not None:
         # The installed terminal witness appends a variable console snapshot.
         consumer = _CONSUMER_EXIT_RE.match(diagnostic[1])
@@ -239,10 +254,13 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
             message = consumer[1]
         else:
             limit = min(end, continuation_end if continuation_end is not None else end)
-            lines = "\n".join(raw[diagnostic[0] + 1:limit])
+            context_start = stderr_start + 1 if stderr_start is not None else diagnostic[0] + 1
+            lines = "\n".join(raw[context_start:limit])
             continuation = _ACTIONS_LINE_PREFIX_RE.sub("", _strip_ansi(lines)).strip()
             head = _VOLATILE_JOB_TEXT_RE.sub("<run-id>", diagnostic[1])
             detail = _VOLATILE_JOB_TEXT_RE.sub("<run-id>", continuation)
+            if stderr_start is not None and stderr_start < limit:
+                excerpt = "\n".join([raw[diagnostic[0]], *raw[stderr_start:min(limit, stderr_start + 19)]])
             return excerpt, f"{head[:300]}\n{detail[:199]}" if detail else head
     else:
         message = _ACTIONS_LINE_PREFIX_RE.sub("", _strip_ansi(excerpt))[-500:]

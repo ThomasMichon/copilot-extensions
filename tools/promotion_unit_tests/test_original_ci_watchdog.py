@@ -27,6 +27,8 @@ _SELECTED = (
     "test_whole_job_signature_can_report_an_artifact_upload_failure",
     "test_whole_job_signature_can_report_a_post_action_failure",
     "test_whole_job_signature_distinguishes_multiline_diagnostics",
+    "test_whole_job_signature_prefers_stderr_beyond_the_excerpt_window",
+    "test_whole_job_signature_preserves_grouped_guard_errors",
     "test_whole_job_signature_uses_terminal_exception_in_a_chain",
     "test_extract_failed_test_ids_ignores_run_plugin_tests_wrapper_summary",
     "test_build_signatures_falls_back_to_whole_job_for_the_wrapper_summary_alone",

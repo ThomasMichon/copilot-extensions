@@ -173,6 +173,36 @@ def test_whole_job_signature_distinguishes_multiline_diagnostics(watchdog: Modul
     assert first.key != other.key
 
 
+def test_whole_job_signature_prefers_stderr_beyond_the_excerpt_window(watchdog: ModuleType) -> None:
+    prefix = "\n".join([
+        "RuntimeError: external command failed",
+        "[command stdout]",
+        *(f"Common stdout line {i}" for i in range(8)),
+        "[command stderr]",
+    ])
+    suffix = "\n##[error]Process completed with exit code 1."
+    [first] = watchdog.build_signatures("external command", prefix + "\nPort already in use" + suffix)
+    [other] = watchdog.build_signatures("external command", prefix + "\nConfiguration missing" + suffix)
+
+    assert first.key != other.key
+    assert "Port already in use" in first.excerpt
+    assert "Configuration missing" in other.excerpt
+
+
+def test_whole_job_signature_preserves_grouped_guard_errors(watchdog: ModuleType) -> None:
+    prefix = "##[group]tools/check-example.py\n"
+    summary = "\n##[endgroup]\n##[error]tools/check-example.py exited with status 1"
+    first_log = prefix + "ERROR: invalid rule A" + summary
+    [first] = watchdog.build_signatures("guards", first_log)
+    [other] = watchdog.build_signatures("guards", prefix + "ERROR: invalid rule B" + summary)
+    [later] = watchdog.build_signatures("guards", first_log + "\n##[error]Independent guard failed")
+
+    assert first.key != other.key
+    assert "invalid rule A" in first.excerpt
+    assert first.key != later.key
+    assert "Independent guard failed" in later.excerpt
+
+
 @pytest.mark.parametrize("separator", [
     "The above exception was the direct cause of the following exception:",
     "During handling of the above exception, another exception occurred:",
