@@ -335,8 +335,9 @@ def test_companion_trust_failure_cannot_return_a_successful_launch(
     assert (staged.text if staged else None) == seed
 
 
+@pytest.mark.parametrize("malformed_ledger", [False, True])
 def test_missing_required_marketplace_cannot_return_a_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], malformed_ledger: bool,
 ) -> None:
     from agent_worktrees import local_marketplace_redirects, promoted_footprint_overlay, resolve_cli, tracking
     from test_resolve_seed_delivery import _args
@@ -347,6 +348,10 @@ def test_missing_required_marketplace_cannot_return_a_launch(
     monkeypatch.setattr(cfg, "tracking_dir", lambda: records)
     _stub_create_worktree_core_internals(monkeypatch, tmp_path, config)
     monkeypatch.setattr(promoted_footprint_overlay, "default_suite_root", lambda: tmp_path / "suite")
+    if malformed_ledger:
+        ledger = promoted_footprint_overlay.ledger_path(tmp_path / "suite")
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text("{", encoding="utf-8")
 
     def create(_anchor: str, path: str, *_args: Any, **_kwargs: Any) -> None:
         checkout = Path(path)
@@ -369,7 +374,8 @@ def test_missing_required_marketplace_cannot_return_a_launch(
     payload = json.loads(capfd.readouterr().out)
     assert payload["created"] is True
     assert payload["recovery"]["repeat_new"] is False
-    assert "Local source 'suite-local' is not registered" in payload["error"]
+    expected = "Cannot read promoted-footprint overlay ledger" if malformed_ledger else "Local source 'suite-local' is not registered"
+    assert expected in payload["error"]
     assert "launch" not in payload
     retained = tracking.list_records(records)
     assert len(retained) == 1

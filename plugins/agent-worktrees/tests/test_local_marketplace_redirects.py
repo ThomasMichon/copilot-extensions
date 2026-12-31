@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import pytest
 
-from plugin_resolve import PromotedMarketplaceOverride
+from plugin_resolve import PromotedMarketplaceOverride, PromotedOverrideError
 
 from agent_worktrees import config, knowledge_overlay, knowledge_overlay_refresh, knowledge_plugins
 from agent_worktrees import local_cache_refresh, resolve_launch_cli, tracking, worktree_trust
@@ -572,9 +572,19 @@ def test_paired_operator_directory_requires_untracked_ignored_settings(tmp_path:
         assert settings["enabledPlugins"] == {"keep@other": True}
 
 
-@pytest.mark.parametrize(("paired", "required"), [(False, True), (True, True), (False, False)])
+def _write_malformed_ledger(suite: Path) -> None:
+    path = ledger.ledger_path(suite)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{", encoding="utf-8")
+
+
+@pytest.mark.parametrize(("paired", "required", "fault"), [
+    (False, True, "source"), (True, True, "source"), (False, False, "source"),
+    (False, True, "ledger"), (True, True, "ledger"), (False, False, "ledger"),
+    (True, True, "promoted"),
+])
 def test_required_redirect_controls_existing_worktree_launch(
-    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, paired: bool, required: bool,
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, paired: bool, required: bool, fault: str,
 ) -> None:
     checkout = tmp_path / "worktree"
     checkout.mkdir()
@@ -593,9 +603,19 @@ def test_required_redirect_controls_existing_worktree_launch(
     composed: list[str] = []
     monkeypatch.setattr(knowledge_overlay_refresh, "compose_for_record_best_effort",
                         lambda *_a: composed.append(record.worktree_id))
+    expected_error = "is not registered"
+    if fault == "ledger":
+        _write_malformed_ledger(suite)
+        expected_error = "Cannot read promoted-footprint overlay ledger"
+    elif fault == "promoted":
+        def fail_promoted(*_a: object, **_kw: object) -> None:
+            raise PromotedOverrideError("cannot resolve promoted override")
+
+        monkeypatch.setattr(overlay, "resolve_promoted_marketplace_override", fail_promoted)
+        expected_error = "cannot resolve promoted override"
 
     if required:
-        with pytest.raises(local_cache_refresh.RequiredMarketplaceRedirectError, match="is not registered"):
+        with pytest.raises(local_cache_refresh.RequiredMarketplaceRedirectError, match=expected_error):
             worktree_trust.prepare_for_launch(record, cfg, defer_projections=True)
         assert not composed
     else:
@@ -604,26 +624,48 @@ def test_required_redirect_controls_existing_worktree_launch(
     assert not (knowledge / LOCAL).exists()
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-def test_required_redirect_blocks_base_launch_even_with_deferred_projections(
-    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool,
+@pytest.mark.parametrize(("deferred", "fault"), [
+    (False, "source"), (True, "source"), (False, "ledger"), (True, "ledger"),
+    (False, "optional-ledger"), (True, "unmatched-ledger"),
+    (False, "policy"), (True, "policy-ledger"),
+])
+def test_required_redirect_admission_at_base_launch(
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool, fault: str,
 ) -> None:
     import agent_killswitch
 
     checkout = tmp_path / "anchor"
-    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
-    _policy(checkout, on_missing="fail")
+    repository = "example-org/other" if fault == "unmatched-ledger" else REPO
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote(repository)}})
+    _policy(checkout, on_missing="preserve-remote" if fault == "optional-ledger" else "fail")
+    if "ledger" in fault:
+        _write_malformed_ledger(suite)
+    if fault.startswith("policy"):
+        (checkout / redirect.POLICY_REL).write_text("redirects: [", encoding="utf-8")
     monkeypatch.setattr(agent_killswitch, "breakglass_active", lambda: False)
     monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_kw: None)
-    monkeypatch.setattr(
-        local_cache_refresh, "refresh_local_cache",
-        lambda *_a, **_kw: pytest.fail("refresh must not continue after a required redirect failure"),
-    )
+    refreshed: list[Path] = []
+
+    def refresh(path: Path, **_kw: object) -> local_cache_refresh.RefreshResult:
+        refreshed.append(path)
+        return local_cache_refresh.RefreshResult("ready")
+
+    monkeypatch.setattr(local_cache_refresh, "refresh_local_cache", refresh)
     cfg = config.Config(machine="local", platform="windows", srcroot=str(tmp_path), repo_name="demo")
     args = argparse.Namespace(dry_run=False, defer_projections=deferred)
 
     error = resolve_launch_cli.prepare_base_admitted_launch(str(checkout), args, cfg)
-    assert error == f"Local source {LOCAL_ID!r} is not registered"
+    if fault in {"optional-ledger", "unmatched-ledger"}:
+        assert error is None
+        assert bool(refreshed) is not deferred
+    else:
+        expected = (
+            "Cannot read promoted-footprint overlay ledger" if "ledger" in fault
+            else "Invalid redirect policy" if fault == "policy"
+            else f"Local source {LOCAL_ID!r} is not registered"
+        )
+        assert error is not None and expected in error
+        assert not refreshed
     assert not (checkout / LOCAL).exists()
 
 

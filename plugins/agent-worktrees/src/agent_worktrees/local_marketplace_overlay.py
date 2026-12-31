@@ -17,6 +17,36 @@ _UNSET = object()
 _ACTIVE_ACTIONS = {"stamped", "updated", "unchanged"}
 
 
+def _read_rules(checkout: Path) -> dict[str, redirect.Redirect]:
+    return redirect.load_redirect_policy(checkout, lambda path: config._load_yaml_safe(path, strict=True))
+
+
+def _match_rules(
+    checkout: Path, rules: Mapping[str, redirect.Redirect],
+) -> dict[str, redirect.Redirect]:
+    if not rules:
+        return {}
+    declarations = overlay._read_repo_settings_strict(
+        checkout, source_name="redirect source", native_local={},
+    ).marketplaces
+    return {
+        alias: rule
+        for alias, definition in declarations.items()
+        if (rule := redirect.matching_redirect(definition, rules)) is not None
+    }
+
+
+def redirect_admission_required(checkout: Path) -> bool:
+    """Classify a failed repair without consulting the ledger or mutating settings."""
+    try:
+        required = {repo: rule for repo, rule in _read_rules(checkout).items() if rule.on_missing == "fail"}
+        return bool(_match_rules(checkout, required))
+    except (redirect.MarketplaceRedirectError, overlay.KnowledgePluginError):
+        # An unreadable policy, or unreadable declarations with a required rule,
+        # cannot establish that the checkout has no required source.
+        return True
+
+
 def sync_checkout_overlay(
     checkout_path: str | Path,
     *,
@@ -84,11 +114,12 @@ def _sync_redirects(
     prefix = ledger.redirect_key_prefix(settings_path)
     base = {"checkout": str(checkout), "settings_local": str(settings_path), "changed": False, "trusted": False}
     try:
-        rules = redirect.load_redirect_policy(checkout, lambda path: config._load_yaml_safe(path, strict=True))
+        rules = _read_rules(checkout)
     except redirect.MarketplaceRedirectError as exc:
-        return {**base, "action": "error", "error": str(exc), "redirect_diagnostics": [
-            {"code": exc.code, "message": str(exc)},
-        ]}
+        return {
+            **base, "action": "error", "error": str(exc), "required_redirect_failed": True,
+            "redirect_diagnostics": [{"code": exc.code, "message": str(exc)}],
+        }
 
     if not rules:
         if isinstance(snapshot, ledger.OverlayLedgerSnapshot):
@@ -104,16 +135,7 @@ def _sync_redirects(
         legacy_key = ledger._normalize_key(settings_path)
         existing = overlay._load_json_object(settings_path)
         current = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
-        matches: dict[str, redirect.Redirect] = {}
-        if rules:
-            declarations = overlay._read_repo_settings_strict(
-                checkout, source_name="redirect source", native_local={},
-            ).marketplaces
-            matches = {
-                alias: rule
-                for alias, definition in declarations.items()
-                if (rule := redirect.matching_redirect(definition, rules)) is not None
-            }
+        matches = _match_rules(checkout, rules)
         resolver = redirect.LocalMarketplaceResolver(suite_root)
         marker_names = _contributor_aliases(existing)
 
@@ -146,7 +168,10 @@ def _sync_redirects(
         diagnostics, transferred_legacy = planned.diagnostics, planned.transferred_legacy
         failures = [item["message"] for item in diagnostics if item["on_missing"] == "fail"]
         if failures:
-            return {**base, "action": "error", "error": "; ".join(failures), "redirect_diagnostics": diagnostics}
+            return {
+                **base, "action": "error", "error": "; ".join(failures),
+                "required_redirect_failed": True, "redirect_diagnostics": diagnostics,
+            }
 
         if records:
             from repository_policy import AgentHostingError

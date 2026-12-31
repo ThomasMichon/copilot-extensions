@@ -49,6 +49,7 @@ from . import git_ops, output, permissions, tracking
 from . import knowledge_overlay as overlay
 from . import knowledge_plugins as kp
 from .local_marketplace_overlay import _UNSET as _UNSET, sync_checkout_overlay as sync_checkout_overlay
+from .local_marketplace_overlay import redirect_admission_required
 from .local_marketplace_redirects import REGISTRY_DIR
 from . import promoted_footprint_ledger as _ledger
 from ._promoted_overlay_discovery import (
@@ -584,7 +585,7 @@ def sync_checkout_overlay_best_effort(
             ensure_trust=ensure_trust,
             lock_timeout=lock_timeout,
         )
-        if summary["action"] == "error":
+        if summary.get("action") == "error":
             print(f"[marketplace-overlay] skipped repair for {checkout_path}: {summary['error']}", file=sys.stderr)
         return summary
     except (
@@ -606,6 +607,7 @@ def sync_checkout_overlay_best_effort(
             "changed": False,
             "trusted": False,
             "error": str(exc),
+            "required_redirect_failed": redirect_admission_required(Path(checkout_path)),
         }
 
 
@@ -623,21 +625,12 @@ def sync_record_and_pair_overlays(
     if not record.worktree_path or not Path(record.worktree_path).is_dir():
         return []
     effective_suite_root = default_suite_root() if suite_root is None else Path(suite_root)
+    resolved_override: PromotedMarketplaceOverride | None | object
     try:
         resolved_override = resolve_promoted_marketplace_override(root=effective_suite_root, env=env)
-    except (PromotedOverrideError, OSError) as exc:
-        print(
-            f"[promoted-overlay] skipped repair for {record.worktree_path}: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return [{
-            "action": "error",
-            "checkout": str(record.worktree_path),
-            "changed": False,
-            "trusted": False,
-            "error": str(exc),
-        }]
+    except (PromotedOverrideError, OSError):
+        # Let the per-checkout wrapper classify failures for both checkouts.
+        resolved_override = _UNSET
     results = [
         sync_checkout_overlay_best_effort(
             record.worktree_path,

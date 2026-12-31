@@ -81,17 +81,17 @@ def _checkout_root(path: str | Path) -> Path:
 
 
 def require_redirect_admission(summary: Mapping[str, Any]) -> None:
-    if summary.get("action") == "error" and any(
-        entry.get("on_missing") == "fail" for entry in summary.get("redirect_diagnostics", ())
-    ):
+    if summary.get("required_redirect_failed") is True:
         raise RequiredMarketplaceRedirectError(str(summary["error"]))
 
 
-def _prepare_checkout_overlay(repo_root: str | Path) -> None:
+def prepare_checkout_overlay(
+    repo_root: str | Path, *, ensure_trust: bool = False, lock_timeout: float = 2.0,
+) -> None:
     from . import promoted_footprint_overlay
 
     require_redirect_admission(promoted_footprint_overlay.sync_checkout_overlay_best_effort(
-        _checkout_root(repo_root), ensure_trust=False,
+        _checkout_root(repo_root), ensure_trust=ensure_trust, lock_timeout=lock_timeout,
     ))
 
 
@@ -122,7 +122,7 @@ def prepare_for_launch(
                 print(result.diagnostic, file=sys.stderr, flush=True)
                 return _report(result)
         try:
-            _prepare_checkout_overlay(repo_root)
+            prepare_checkout_overlay(repo_root)
         except RequiredMarketplaceRedirectError as exc:
             return _report(RefreshResult("failed", blocking=1, detail=str(exc), required_redirect_blocked=True))
         from . import guarded_anchors
@@ -155,7 +155,7 @@ def prepare_admitted_launch(
     tool_options = {"checked_profile": checked_profile} if checked_profile is not None else {}
     if defer_projections:
         prepare_tool_roster(repo_root, config=config, **tool_options)
-        _prepare_checkout_overlay(repo_root)
+        prepare_checkout_overlay(repo_root)
         return
     options: _LaunchOptions = {}
     if compose_pair:
