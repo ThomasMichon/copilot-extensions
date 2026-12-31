@@ -522,7 +522,10 @@ def test_deploy_records_post_cutover_relay_outcome_without_rollback(
         assert result.steps[-1].startswith("credential relay degraded:")
 
 
-@pytest.mark.parametrize("initial", ["none", "slot_mismatch", "missing_slot", "missing_relay_ready"])
+@pytest.mark.parametrize(
+    "initial",
+    ["none", "slot_mismatch", "missing_slot", "missing_relay_ready", "not_ready", "draining"],
+)
 @pytest.mark.parametrize("recovers", [False, True])
 def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: str, recovers: bool,
@@ -556,11 +559,15 @@ def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfir
         if k != "slot"
     }
     missing_relay_health = dict(live_health(endpoint))
+    not_ready_health = {**live_health(endpoint), "ready": False, "credential_relay_ready": True}
+    draining_health = {**live_health(endpoint), "draining": True, "credential_relay_ready": True}
     bad_responses: dict[str, dict[str, Any] | None] = {
         "none": None,
         "slot_mismatch": mismatched_health,
         "missing_slot": missing_slot_health,
         "missing_relay_ready": missing_relay_health,
+        "not_ready": not_ready_health,
+        "draining": draining_health,
     }
     calls = 0
 

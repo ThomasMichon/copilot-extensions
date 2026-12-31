@@ -522,7 +522,11 @@ def verify_cutover_relay(endpoint: routing.Endpoint, *, health_timeout: float) -
             return None
         slot = health.get("slot")
         if (
-            not isinstance(slot, dict)
+            health.get("status") != "ok"
+            or health.get("service") != "agent-bridge"
+            or health.get("ready") is not True
+            or health.get("draining") is True
+            or not isinstance(slot, dict)
             or slot.get("active") != endpoint.to_dict()
             or slot.get("role") != "active"
             or slot.get("pid") != endpoint.pid
