@@ -572,7 +572,7 @@ class _FacadeOpsMixin:
             stop_seq = facade._stop_seqs().get(sid, 0)
             guard = v2_resume_placement_guard(facade, record, actor=actor) if claim_hosts else contextlib.nullcontext()
             with guard:
-                snap = await asyncio.wait_for(actor.try_reattach(passive=True), max(0.0, deadline - _monotonic()))
+                snap = await asyncio.wait_for(actor.try_reattach(background_retry=False), max(0.0, deadline - _monotonic()))
                 if snap is None:
                     if (
                         actor.last_reattach_absent

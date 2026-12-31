@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1095,6 +1096,89 @@ async def test_retirement_hold_does_not_consume_either_queued_input(
         assert not facade._has_active_turn_task(sid)
     finally:
         await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_background_reattach_retries_only_through_readmission(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import adopted_turn
+    from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "retry-under-admission"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        listing = transport.list_registrations
+        unavailable = AsyncMock(side_effect=TransportUnavailableError("fixture Host temporarily unreachable"))
+        monkeypatch.setattr(transport, "list_registrations", unavailable)
+        assert await after.reattach_session_hosts() == 0
+        actor = after.engine.get_actor(sid)
+        assert actor is not None and actor._reconnect_task is None and sid in after._reattach_pending
+        await inspect_adopted_hosts_due(after, budget_seconds=1)
+        assert unavailable.await_count == 2 and actor._reconnect_task is None
+        monkeypatch.setattr(adopted_turn, "backed_off", lambda _: False)
+        monkeypatch.setattr(transport, "list_registrations", listing)
+        await inspect_adopted_hosts_due(after, budget_seconds=1)
+        assert actor.driver is not None and actor._reconnect_task is None and transport.launch_calls == 1
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned_origin", [False, True])
+async def test_first_successful_reattach_retains_birth_only_for_an_owned_new_launch(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owned_origin: bool,
+) -> None:
+    from agent_bridge.core_v2.session_lineage import retained_launch_birth
+    from agent_bridge.session_host import far_side_v2
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "first-authentication-on-reattach"
+    try:
+        monkeypatch.setattr(before.engine._reconciler, "_attach_fn", AsyncMock(
+            side_effect=far_side_v2.FarSideError("identity-refused"),
+        ))
+        with pytest.raises(TransportUnavailableError, match="could not be attached"):
+            await before.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = before.engine.get_actor(sid)
+        assert actor is not None
+        launch = transport.registrations[sid].launch_id
+        before._sync_record(actor.snapshot(), background_recovery_enabled=True)
+        assert retained_launch_birth(before._registry, before._require_record(sid), launch) is None
+        if not owned_origin:
+            before._registry._conn.execute("DELETE FROM v2_owned_launch_origins WHERE session_id=?", (sid,))
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        assert await after.reattach_session_hosts() == 1
+        birth = retained_launch_birth(after._registry, after._require_record(sid), launch)
+        if owned_origin:
+            original = transport.registrations[sid]
+            assert birth is not None and birth.remote_port == 0 and birth.host_pid == original.host_pid
+            assert birth.host_start_ticks == original.host_start_ticks and birth.pidns == original.pidns
+            actor = after.engine.get_actor(sid)
+            assert actor is not None and actor._remember_launch_birth is not None
+            actor._remember_launch_birth(replace(original, host_pid=original.host_pid + 1))
+            assert actor._verified_launch_birth == birth
+        else:
+            assert birth is None
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
         db.close()
 
 

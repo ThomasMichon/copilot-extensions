@@ -293,8 +293,9 @@ def _retirement_publication_refusal(
 class RetirementPublicationRouting:
     """Keep the assignment admission across ordinary deploy's guarded routing write."""
 
-    def __init__(self, routing: Any, root: Path, database: Path, published: Callable[[], bool]) -> None:
-        self._wrapped, self._root, self._db, self._published = routing, root, database, published
+    def __init__(self, routing: Any, root: Path, database: Path) -> None:
+        self._wrapped, self._root, self._db = routing, root, database
+        self._published = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._wrapped, name)
@@ -302,7 +303,7 @@ class RetirementPublicationRouting:
     def publish_active_with_previous_guarded(self, *args: Any, **kwargs: Any) -> Any:
         from .db_end_retirement import source_retirement_admission
 
-        if self._published():
+        if self._published:
             return self._wrapped.publish_active_with_previous_guarded(*args, **kwargs)
         prior_guard = kwargs.pop("refuse_current", None)
         with source_retirement_admission(self._db) as held:
@@ -310,7 +311,9 @@ class RetirementPublicationRouting:
                 reason = prior_guard(active) if prior_guard is not None else None
                 return reason or _retirement_publication_refusal(self._root, active, held)
 
-            return self._wrapped.publish_active_with_previous_guarded(*args, refuse_current=refuse, **kwargs)
+            result = self._wrapped.publish_active_with_previous_guarded(*args, refuse_current=refuse, **kwargs)
+            self._published = True
+            return result
 
 
 def publish_daemon_route_unless_forwarded(

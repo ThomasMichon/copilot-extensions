@@ -336,7 +336,7 @@ async def inspect_adopted_hosts_due(
             eff_actor = await facade._ensure_actor_for_record(rec)
             retry_stop_seq = facade._stop_seqs().get(sid, 0)
             with v2_resume_placement_guard(facade, rec, actor=eff_actor):
-                snap = await eff_actor.try_reattach(passive=True)
+                snap = await eff_actor.try_reattach(passive=True, background_retry=False)
                 if snap is not None:
                     reattached_driver = eff_actor.driver
                     acp_sid, adopted_ok = await complete_reattached_host_adoption(

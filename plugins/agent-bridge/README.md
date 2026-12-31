@@ -799,9 +799,10 @@ non-Linux bridges, where exact stop cannot retain the original forward scope.
 Retained V2 rows may still be read; exact retirement preserves the assignment
 if it cannot prove the original venue or Host identity. Do not bind a current
 alias to an old row or infer a known launch's absence from an empty directory
-without original process evidence. New authenticated launches retain their
-process birth for read-only absence checks after restart, without a control
-address. Older records are not backfilled.
+without original process evidence. New owned launches retain their process
+birth at first successful authentication, including on reattach. The proof
+supports read-only absence checks without a control address. Older records
+are not backfilled.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

@@ -612,7 +612,6 @@ def _cmd_deploy(
 
             routing_adapter = RetirementPublicationRouting(
                 routing_adapter or routing, Path(config_dir()), Path(cfg.db_path).expanduser(),
-                lambda: ordinary_successor is not None,
             )
 
         orch_routing_kwargs: dict[str, Any] = (

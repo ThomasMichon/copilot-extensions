@@ -26,6 +26,14 @@ def init_launch_lineage(conn: sqlite3.Connection) -> None:
             venue_id TEXT NOT NULL, pid INTEGER NOT NULL, ticks INTEGER NOT NULL,
             boot TEXT NOT NULL, pidns TEXT NOT NULL, PRIMARY KEY (session_id, launch_id)
         );
+        CREATE TABLE IF NOT EXISTS v2_owned_launch_origins (
+            session_id TEXT PRIMARY KEY, launch_id TEXT NOT NULL, created_at REAL NOT NULL, venue_id TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS v2_owned_launch_origin_delete
+        AFTER DELETE ON v2_sessions
+        BEGIN
+            DELETE FROM v2_owned_launch_origins WHERE session_id = OLD.session_id;
+        END;
         CREATE TRIGGER IF NOT EXISTS v2_verified_launch_birth_delete
         AFTER DELETE ON v2_sessions
         BEGIN
@@ -60,6 +68,19 @@ def configure_end_launch_birth(
     actor.set_end_retirement_hold(record.exact_end_phase is not None)
     sid, created, venue = record.session_id, record.created_at, record.venue_id
 
+    def own_launch(launch_id: str) -> None:
+        try:
+            with registry._lock:
+                registry._conn.execute(
+                    "INSERT INTO v2_owned_launch_origins SELECT ?, ?, ?, ? "
+                    "WHERE EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=? AND created_at=? AND venue_id=?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id, "
+                    "created_at=excluded.created_at, venue_id=excluded.venue_id",
+                    (sid, launch_id, created, venue, sid, created, venue),
+                )
+        except sqlite3.Error:
+            log.warning("Owned launch origin could not be retained", exc_info=True)
+
     def remember(reg: HostRegistration) -> None:
         if (
             reg.session_id != sid or reg.host_pid <= 1 or not reg.host_start_ticks
@@ -71,7 +92,13 @@ def configure_end_launch_birth(
         )
         try:
             with registry._lock:
-                registry._conn.execute(
+                owned = registry._conn.execute(
+                    "SELECT 1 FROM v2_owned_launch_origins WHERE session_id=? AND launch_id=? "
+                    "AND created_at=? AND venue_id=?", (sid, reg.launch_id, created, venue),
+                ).fetchone()
+                if owned is None:
+                    return
+                inserted = registry._conn.execute(
                     "INSERT OR IGNORE INTO v2_verified_launch_births "
                     "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
                     "WHERE EXISTS (SELECT 1 FROM v2_sessions "
@@ -81,10 +108,14 @@ def configure_end_launch_birth(
                         reg.boot_id, reg.pidns, sid, created, venue,
                     ),
                 )
+                recorded = proof if inserted.rowcount == 1 else retained_launch_birth(registry, record, reg.launch_id)
         except sqlite3.Error:
             log.warning("Verified launch birth could not be retained", exc_info=True)
-        actor._verified_launch_birth = proof
+            return
+        if recorded is not None:
+            actor._verified_launch_birth = recorded
 
+    actor._record_launch_origin = own_launch
     actor._remember_launch_birth = remember
     if record.launch_id is not None:
         actor._verified_launch_birth = retained_launch_birth(registry, record, record.launch_id)

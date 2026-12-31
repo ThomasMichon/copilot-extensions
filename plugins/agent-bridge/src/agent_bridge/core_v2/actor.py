@@ -118,6 +118,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._end_retirement_held = False
         self._verified_launch_birth: HostRegistration | None = None
         self._remember_launch_birth: Callable[[HostRegistration], None] | None = None
+        self._record_launch_origin: Callable[[str], None] | None = None
         self._end_retirement_released = asyncio.Event()
         self._end_retirement_released.set()
         self._end_local_teardown_receipt: tuple[str, str, str | None] | None = None
@@ -215,6 +216,8 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._driver = self._driver_factory(connected)
         self._last_error = None
         self._state = SessionState.IDLE
+        if self._remember_launch_birth is not None:
+            self._remember_launch_birth(connected.registration)
         self._ensure_drain_running()
 
     async def _close_local_connection(self) -> None:
@@ -401,7 +404,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         )
         return self.snapshot()
 
-    async def try_reattach(self, *, passive: bool = True) -> SessionSnapshot | None:
+    async def try_reattach(self, *, passive: bool = True, background_retry: bool = True) -> SessionSnapshot | None:
         """Passively rediscover and attach an existing live Host without ever launching one."""
         admitted_gen = self._stop_generation
         admitted_detach_gen = self._detach_generation
@@ -429,6 +432,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             if (
                 self._closing
                 or self._stopping
+                or self._end_retirement_held
                 or self._active_detaches > 0
                 or self._confirmed_stopped
                 or self._stop_generation != admitted_gen
@@ -448,6 +452,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             if (
                 self._closing
                 or self._stopping
+                or self._end_retirement_held
                 or self._active_detaches > 0
                 or self._stop_generation != admitted_gen
                 or self._detach_generation != admitted_detach_gen
@@ -473,7 +478,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                 was_reconnecting or reconcile.outcome is ReconcileOutcome.UNREACHABLE
             ) and self._state is not SessionState.STOPPED:
                 self._last_error = reconcile.reason or reconcile.outcome.value
-                self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+                if background_retry:
+                    self._reconnect_task = asyncio.create_task(self._reconnect_loop())
             return None
 
     async def _ensure_impl(
@@ -579,6 +585,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                     launch_id=new_launch_id,
                     secret_hex=self._secret_hex,
                 )
+                if self._record_launch_origin is not None and reg.session_id == self.session_id and reg.launch_id == new_launch_id:
+                    self._record_launch_origin(new_launch_id)
             finally:
                 if self._in_flight_launch is launch_done:
                     self._in_flight_launch = None
@@ -630,8 +638,6 @@ class SessionActor(_SessionActorLifecycleMixin):
                     await self.on_disconnect(reason)
                 raise TransportUnavailableError(f"Launched SessionHost could not be attached: {reason}")
             self._bind_connected(attached.connected, reattached=False)
-            if self._remember_launch_birth is not None:
-                self._remember_launch_birth(attached.connected.registration)
             return self.snapshot()
 
     async def submit(
@@ -888,6 +894,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._last_error = None
                 self._confirmed_stopped = False
                 self._state = SessionState.IDLE
+                if self._remember_launch_birth is not None:
+                    self._remember_launch_birth(connected.registration)
                 self._ensure_drain_running()
                 if self._on_reconnected is not None:
                     with contextlib.suppress(Exception):
