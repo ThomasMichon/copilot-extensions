@@ -789,6 +789,15 @@ def test_reconcile_writer_rejects_live_unlisted_old_invalid_new_port_and_delayed
             writer_reconcile.reconcile_writer(tmp_path)
         assert (tmp_path / "cutover.json").exists()
 
+    # 2b. Malformed non-null new_pid ("2002", 0, False, -1) refuses before probing!
+    for bad_pid in ("2002", 0, False, -1):
+        rec = _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None)
+        rec["new_pid"] = bad_pid
+        (tmp_path / "cutover.json").write_text(json.dumps(rec), encoding="utf-8")
+        with pytest.raises(writer_reconcile.WriterReconcileError, match="malformed new_pid"):
+            writer_reconcile.reconcile_writer(tmp_path)
+        assert (tmp_path / "cutover.json").exists()
+
     # 3. Fence-publication failure MUST preserve cutover.json on disk!
     delayed_id = "e" * 32
     register_pending_launch(tmp_path, delayed_id)

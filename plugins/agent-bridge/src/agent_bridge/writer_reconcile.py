@@ -185,6 +185,11 @@ def _verify_unlisted_predecessor_exited(
             continue
         old_pid = raw.get("pid")
         old_start = raw.get("process_start_time")
+        if old_pid is not None and (type(old_pid) is not int or old_pid <= 0):
+            raise WriterReconcileError(
+                f"retained predecessor ({key}) has malformed pid ({old_pid!r}); "
+                "single-writer custody unverified"
+            )
         if type(old_pid) is int and old_pid > 0:
             if isinstance(old_start, str) and old_start:
                 if _process_confirmed_exited(old_pid, old_start):
@@ -358,6 +363,11 @@ def _probe_passive_candidate(
         raise WriterReconcileError(
             f"cutover breadcrumb has missing or invalid new_port ({new_port!r}); "
             "cannot exclude an abandoned successor"
+        )
+    if new_pid_rec is not None and (type(new_pid_rec) is not int or new_pid_rec <= 0):
+        raise WriterReconcileError(
+            f"cutover breadcrumb has malformed new_pid ({new_pid_rec!r}); "
+            "refusing to probe or clear breadcrumb"
         )
 
     if new_port == active_ep.port:

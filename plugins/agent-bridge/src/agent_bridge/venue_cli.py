@@ -552,7 +552,7 @@ def _cmd_deploy(
             ordinary_predecessor = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
             if ordinary_predecessor is None and isinstance(table.get("previous"), dict):
                 unconfirmed_previous = table["previous"]
-        routing_adapter: Any = routing
+        routing_adapter: Any = None
         if auto_adopt_request is not None:
             from .auto_adopt_gates import revalidate_auto_adopt_request
             from .install_paths import install_dir
@@ -595,6 +595,9 @@ def _cmd_deploy(
 
             routing_adapter = _LeasedRoutingProxy()
 
+        orch_routing_kwargs: dict[str, Any] = (
+            {"routing_mod": routing_adapter} if routing_adapter is not None else {}
+        )
         orch = CutoverOrchestrator(
             config_dir(),
             bind=cfg.bind,
@@ -603,7 +606,7 @@ def _cmd_deploy(
             health_check=health_check,
             make_client=make_client,
             pick_free_port=pick_free_port,
-            routing_mod=routing_adapter,
+            **orch_routing_kwargs,
             refuse_old=refuse_serving if serving is not None else refuse_ordinary,
             expected_old=predecessor if serving is not None else ordinary_predecessor,
             on_published=(
