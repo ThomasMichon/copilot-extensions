@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
@@ -249,6 +249,42 @@ def _claim_data(request: _Request, peer: PeerIdentity, unit: NativeUnit) -> dict
     }
 
 
+def _recorded_retry_exited(
+    request: _Request, unit: NativeUnit, old: object, claim: dict[str, object], outcome: str,
+) -> bool:
+    if not isinstance(old, dict) or old.get("previous") != claim or old.get("outcome") != outcome:
+        return False
+    retry = old.get("retry")
+    if not isinstance(retry, dict):
+        return False
+    pid, birth, invocation, restarts = (retry.get(key) for key in ("pid", "birth", "invocation", "restarts"))
+    prior_restarts = claim.get("restarts")
+    if (
+        type(pid) is not int or pid <= 0 or not isinstance(birth, str)
+        or not isinstance(invocation, str) or re.fullmatch(r"[a-f0-9]{32}", invocation) is None
+        or invocation in (claim.get("invocation"), unit.invocation)
+        or type(prior_restarts) is not int or type(restarts) is not int or not prior_restarts < restarts < unit.restarts
+    ):
+        return False
+    peer = PeerIdentity(pid, birth, str(linux_uid()))
+    prior_unit = replace(unit, main_pid=pid, invocation=invocation, restarts=restarts)
+    return retry == _claim_data(request, peer, prior_unit) and process_exit.observe_original_exit(pid, birth)
+
+
+def _publish_retry(selected: SelectedService, request: _Request, record: dict[str, object]) -> None:
+    # A crash while writing must not leave partial or extra files in the active stage.
+    pending = selected.root / f".native-passive-retry-{request.id}"
+    if os.path.lexists(pending):
+        info = pending.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != linux_uid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise NativePreparationError("native retry staging ownership is unavailable")
+        pending.unlink()
+    _write_new(pending, record)
+    pending.replace(selected.stage / "retry.json")
+    sync_directory(selected.stage)
+    sync_directory(selected.root)
+
+
 def _retry_readback(
     selected: SelectedService, request: _Request, unit: NativeUnit, peer: PeerIdentity,
 ) -> RetryReadback:
@@ -289,12 +325,16 @@ def _retry_readback(
             "previous": claim, "retry": _claim_data(request, peer, unit), "outcome": previous,
         }
         try:
-            _write_new(selected.stage / "retry.json", evidence)
-        except FileExistsError:
-            if _read_private(selected.stage / "retry.json") == evidence:
-                repair_evidence = True
-        else:
+            recorded = _read_private(selected.stage / "retry.json")
+        except FileNotFoundError:
+            _publish_retry(selected, request, evidence)
             repair_evidence = True
+        else:
+            if recorded == evidence:
+                repair_evidence = True
+            elif _recorded_retry_exited(request, unit, recorded, claim, previous):
+                _publish_retry(selected, request, evidence)
+                repair_evidence = True
     return RetryReadback(request.id, incumbent, previous, repair_evidence)
 
 

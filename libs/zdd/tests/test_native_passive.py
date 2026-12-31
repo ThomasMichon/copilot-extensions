@@ -37,6 +37,7 @@ from zdd.private_protocol import PeerIdentity
 root = Path(sys.argv[1])
 unit = sys.argv[2]
 retry = len(sys.argv) > 3
+attempt = int(sys.argv[4]) if len(sys.argv) > 4 else int(retry)
 selected = native_passive.SelectedService(root, root, unit, "1.2.3")
 NativeUnit.peer = lambda self: PeerIdentity(
     self.main_pid, diagnostics.process_start_time(self.main_pid), str(os.getuid()),
@@ -44,8 +45,8 @@ NativeUnit.peer = lambda self: PeerIdentity(
 def inspect(name, timeout):
     pair = ("agent_bridge", "start") if name.startswith("agent-bridge") else ("agent_dispatch", "serve")
     return NativeUnit(
-        name, "active", "running", os.getpid(), "/" + name, ("2" if retry else "1") * 32,
-        root / name, root, restarts=int(retry),
+        name, "active", "running", os.getpid(), "/" + name, str(attempt + 1) * 32,
+        root / name, root, restarts=attempt,
         entrypoint=(sys.executable, "-I", "-B", "-m", *pair),
     )
 if unit == "agent-bridge.service":
@@ -62,6 +63,8 @@ except NativePreparationError as error:
     raise SystemExit(REFUSED_EXIT) from None
 if retry:
     assert isinstance(result, native_passive.RetryReadback)
+    if len(sys.argv) > 5 and sys.argv[5] == "interrupt":
+        os._exit(79)
     print(json.dumps(result.report()), flush=True)
 else:
     assert result is True
@@ -576,9 +579,20 @@ def test_native_manager_retry_diagnoses_a_refused_bind_without_replaying_it(
         assert len(attempts) == 1 and attempts[0].returncode == 78
         claim = (selected.stage / "claim.json").read_bytes()
         assert not (selected.stage / "readback.sock").exists()
-        retry = subprocess.run(
-            [str(root / "versions/1.2.3/bin/python"), "-c", _CHILD, str(root), name, "retry"],
+        executable = root / "versions/1.2.3/bin/python"
+        interrupted = subprocess.run(
+            [str(executable), "-c", _CHILD, str(root), name, "retry", "1", "interrupt"],
             env={**os.environ, "INVOCATION_ID": "2" * 32},
+            capture_output=True, timeout=3, check=False,
+        )
+        assert interrupted.returncode == 79
+        previous = json.loads((selected.stage / "retry.json").read_text(encoding="utf-8"))
+        pending = root / f".native-passive-retry-{previous['previous']['id']}"
+        pending.write_text('{"interrupted', encoding="utf-8")
+        pending.chmod(0o600)
+        retry = subprocess.run(
+            [str(executable), "-c", _CHILD, str(root), name, "retry", "2"],
+            env={**os.environ, "INVOCATION_ID": "3" * 32},
             capture_output=True, timeout=3, check=True,
         )
         report = json.loads(retry.stdout)
@@ -590,8 +604,11 @@ def test_native_manager_retry_diagnoses_a_refused_bind_without_replaying_it(
         assert not (selected.stage / "readback.sock").exists()
         assert routing.routing_table_path(root).read_bytes() == before
         retained = json.loads((selected.stage / "retry.json").read_text(encoding="utf-8"))
+        assert retained["previous"] == previous["previous"] and retained["outcome"] == previous["outcome"]
+        assert retained["retry"]["invocation"] == "3" * 32 and retained["retry"]["pid"] != previous["retry"]["pid"]
+        assert not pending.exists()
         settled = NativeUnit(
-            name, "inactive", "dead", 0, "", "", root / name, root, restarts=1,
+            name, "inactive", "dead", 0, "", "", root / name, root, restarts=2,
             result="success", exec_main_pid=retained["retry"]["pid"], exec_code=1,
         )
         with CutoverLock(root) as lease:

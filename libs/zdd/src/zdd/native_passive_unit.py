@@ -161,8 +161,8 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
             or not Path(values["WorkingDirectory"]).is_absolute()
         ):
             raise ValueError
-        for field in ("MainPID", "Job", "NRestarts", "ExecMainPID", "ExecMainCode", "ExecMainStatus"):
-            value = (values[field] or "0") if field == "Job" else values[field]
+        for key in ("MainPID", "Job", "NRestarts", "ExecMainPID", "ExecMainCode", "ExecMainStatus"):
+            value = (values[key] or "0") if key == "Job" else values[key]
             if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) > 2**32 - 1:
                 raise ValueError
         return NativeUnit(
