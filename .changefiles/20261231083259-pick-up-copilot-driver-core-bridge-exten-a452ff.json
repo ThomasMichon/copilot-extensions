@@ -1,0 +1,9 @@
+{
+  "comment": "Pick up copilot-driver-core bridge extension micro-flush and lifecycle/permission event forwarding",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
