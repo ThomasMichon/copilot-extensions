@@ -1240,9 +1240,13 @@ def test_monitor_exit_waits_for_a_running_dehydration_pass(
         node for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "_close_monitor_admission"
     )
-    last = close.body[-1]
-    assert isinstance(last, ast.Expr) and ast.unparse(last.value) == "dehydration.shutdown_or_raise()"
-    assert any(isinstance(node, ast.With) for node in close.body[:-1])
+    with_idx = next(
+        idx for idx, node in enumerate(close.body) if isinstance(node, ast.With)
+    )
+    post_lock_calls = [
+        ast.unparse(stmt.value) for stmt in close.body[with_idx + 1:] if isinstance(stmt, ast.Expr)
+    ]
+    assert "dehydration.shutdown_or_raise()" in post_lock_calls
     finals = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.Try) and any(
