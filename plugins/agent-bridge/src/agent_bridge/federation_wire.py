@@ -34,7 +34,12 @@ FEDERATION_PROTOCOL_VERSION = 1
 FEDERATION_CAPABILITY = "agent_bridge_federation"
 FEDERATION_CAPABILITY_VERSION = 1
 
-_PERMISSION_EVENT_NAMES = frozenset({"permission_request", "permission.requested"})
+_PERMISSION_EVENT_NAMES = frozenset({
+    "permission_request",
+    "permission.requested",
+    "permission_resolved",
+    "permission.completed",
+})
 _FORBIDDEN_REPRESENTED_PERMISSION_KEYS = frozenset(
     {"requestId", "request_id", "correlation_id", "correlationId"}
 )

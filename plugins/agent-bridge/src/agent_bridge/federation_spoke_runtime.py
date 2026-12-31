@@ -60,6 +60,7 @@ log = logging.getLogger("agent-bridge.federation.runtime")
 
 _SYNC_POLL_INTERVAL_S = 1.0
 _EVENT_POLL_INTERVAL_S = 0.2
+_BI_COALESCE_S = 0.05
 _EVENT_BATCH_LIMIT = 200
 
 
@@ -292,6 +293,10 @@ class FederationSpokeRuntime:
         self._sync_wake.set()
         self._bi_wake.set()
 
+    def trigger_events(self) -> None:
+        """Wake the event pump immediately after new represented/managed events arrive."""
+        self._event_wake.set()
+
     def _drain_ending_live_session(self, session_id: str, pending: dict[str, Any]) -> bool:
         """Drain remaining EventLog output for an ending live session before emitting session_ended.
 
@@ -444,6 +449,7 @@ class FederationSpokeRuntime:
         if not finished:
             self._event_wake.set()
         self._sync_wake.set()
+        self._bi_wake.set()
 
     def status_summary(self) -> dict[str, Any]:
         return {
@@ -623,6 +629,7 @@ class FederationSpokeRuntime:
             self._publish_snapshot(snap)
         else:
             self._publish_collection_deltas(snap)
+            self._event_wake.set()
 
     def _publish_collection_deltas(
         self, snap: SnapshotFrame, *, replay: bool = False, emit: bool = True,
@@ -687,16 +694,36 @@ class FederationSpokeRuntime:
 
     async def _bridge_inventory_loop(self) -> None:
         """Schedule bridge-inventory sampling against remaining-validity deadlines."""
+        last_sample_mono = 0.0
         while not self._stop_event.is_set():
-            self._bi_wake.clear()
+            now_mono = time.monotonic()
             delay = self._bridge_inventory.next_deadline_delay(
-                time.monotonic(), self._sync_poll_interval_s,
+                now_mono, self._sync_poll_interval_s,
             )
+            woken = False
             if delay > 0.0:
-                with contextlib.suppress(asyncio.TimeoutError):
+                try:
                     await asyncio.wait_for(self._bi_wake.wait(), timeout=delay)
+                    woken = True
+                except asyncio.TimeoutError:
+                    pass
             if self._stop_event.is_set():
                 return
+            backoff = self._bridge_inventory.retry_backoff_delay(time.monotonic())
+            if backoff > 0.0:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+                if self._stop_event.is_set():
+                    return
+            elif woken and last_sample_mono > 0.0:
+                coalesce_rem = _BI_COALESCE_S - (time.monotonic() - last_sample_mono)
+                if coalesce_rem > 0.0:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=coalesce_rem)
+                    if self._stop_event.is_set():
+                        return
+            self._bi_wake.clear()
+            last_sample_mono = time.monotonic()
             try:
                 await self._sync_bridge_inventory(force_full=False)
             except asyncio.CancelledError:
@@ -705,14 +732,27 @@ class FederationSpokeRuntime:
                 log.debug("Federation bridge inventory pass failed", exc_info=True)
 
     async def _sync_loop(self) -> None:
+        last_sync_mono = 0.0
         while not self._stop_event.is_set():
-            self._sync_wake.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
+            woken = False
+            try:
                 await asyncio.wait_for(
                     self._sync_wake.wait(), timeout=self._sync_poll_interval_s
                 )
+                woken = True
+            except asyncio.TimeoutError:
+                pass
             if self._stop_event.is_set():
                 return
+            if woken and last_sync_mono > 0.0:
+                coalesce_rem = _BI_COALESCE_S - (time.monotonic() - last_sync_mono)
+                if coalesce_rem > 0.0:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=coalesce_rem)
+                    if self._stop_event.is_set():
+                        return
+            self._sync_wake.clear()
+            last_sync_mono = time.monotonic()
             try:
                 await self._sync_once()
             except asyncio.CancelledError:

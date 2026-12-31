@@ -129,6 +129,12 @@ class BridgeInventoryPublisher:
         self._last_remaining_s = None
         self._retry_after_mono = None
 
+    def retry_backoff_delay(self, now_mono: float) -> float:
+        """Remaining retry backoff after an enqueue failure (0.0 when no retry is pending)."""
+        if self._retry_after_mono is None:
+            return 0.0
+        return max(0.0, self._retry_after_mono - now_mono)
+
     def next_deadline_delay(self, now_mono: float, max_wait_s: float) -> float:
         """Return seconds until the next scheduled bridge-inventory renewal/refresh."""
         if not self.enabled or not self._client.connected:

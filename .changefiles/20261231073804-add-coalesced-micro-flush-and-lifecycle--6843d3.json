@@ -1,0 +1,9 @@
+{
+  "comment": "Add coalesced micro-flush and lifecycle/permission event forwarding in bridge extension, fix live turn-state false-idle and terminal settling, and wake federation spoke immediately on live-session mutations",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
