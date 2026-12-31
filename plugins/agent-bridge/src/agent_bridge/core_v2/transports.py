@@ -186,8 +186,12 @@ class DispatchGuardedLaunch(Protocol):
 
     async def launch(
         self, *, session_id: str, launch_id: str, secret_hex: str,
-        before_dispatch: Callable[[], Awaitable[None]],
+        before_dispatch: LaunchAdmission,
     ) -> HostRegistration: ...
+
+
+LaunchWithdrawal = Callable[[], Awaitable[None]]
+LaunchAdmission = Callable[[], Awaitable[LaunchWithdrawal | None]]
 
 
 def _as_int(value: object) -> int | None:

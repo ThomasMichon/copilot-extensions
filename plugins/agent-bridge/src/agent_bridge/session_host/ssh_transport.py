@@ -79,7 +79,7 @@ from ssh_manager import (
     get_default_manager,
     is_transient_ssh_failure,
 )
-from ssh_manager.connection_info import GuardedInputUnavailable, InputAdmission
+from ssh_manager.connection_info import BeforeInput, GuardedInputUnavailable, InputAdmission
 from ssh_manager.generated_profile import GeneratedHostProfile, RetainedGeneratedProfile
 
 from .deferred_cleanup import CLOSE_TIMEOUT, DeferredCleanup
@@ -238,7 +238,7 @@ class MeshSshTransport:
         *,
         timeout: float = 60.0,
         input_bytes: bytes | None = None,
-        before_input: Callable[[], Awaitable[None]] | None = None,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         """Run ``command`` on the far side within ``timeout`` seconds overall.
 
@@ -260,7 +260,7 @@ class MeshSshTransport:
 
     async def _run_until(
         self, command: str, deadline: float, *, input_bytes: bytes | None = None,
-        before_input: Callable[[], Awaitable[None]] | None = None,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         await self._establish(deadline)
         return await self._exec(command, deadline, input_bytes=input_bytes, guarded=True, before_input=before_input)
@@ -293,7 +293,7 @@ class MeshSshTransport:
         *,
         input_bytes: bytes | None = None,
         guarded: bool = False,
-        before_input: Callable[[], Awaitable[None]] | None = None,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         """Run one far-side command; ``guarded`` prefixes :func:`~.ssh_remote_scripts.identity_guard`.
 

@@ -17,12 +17,11 @@ import re
 import shlex
 import time
 from pathlib import Path
-from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 from ssh_manager import ConnectionManager, SSHConfig
-from ssh_manager.connection_info import InputAdmission
+from ssh_manager.connection_info import BeforeInput, InputAdmission
 
 from .container_ssh_refresh import (
     host_alias_id_prefix,
@@ -457,7 +456,7 @@ class ContainerTransport:
         *,
         timeout: float = 60.0,
         input_bytes: bytes | None = None,
-        before_input: Callable[[], Awaitable[None]] | None = None,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         await self.ensure_route()
         admission: InputAdmission = {"before_input": before_input} if before_input is not None else {}

@@ -33,7 +33,7 @@ from .confirmed_forwards import (
 )
 from .connection_info import ConnectionInfo as ConnectionInfo
 from .connection_info import DirectConnectionRetirement, carrier_transport_identity as _carrier_transport_identity
-from .connection_info import GuardedInputDeadline, capture_before_deadline, hangup_stdio, write_guarded_input
+from .connection_info import BeforeInput, GuardedInputDeadline, capture_before_deadline, hangup_stdio, write_guarded_input
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .manager_redaction import (
     HostPolicy,
@@ -499,7 +499,7 @@ class ConnectionManager:
         command: str,
         timeout: float | None = 60.0,
         input_bytes: bytes | None = None,
-        before_input: Callable[[], Awaitable[None]] | None = None,
+        before_input: BeforeInput | None = None,
         *,
         on_output: Callable[[str, bytes], None] | None = None,
         redact_diagnostics: Policy = False,
@@ -569,7 +569,7 @@ class ConnectionManager:
                 raise
             except (TimeoutError, asyncio.TimeoutError):
                 await _terminate_process_tree(proc, redact=redact)
-                stdout_bytes, stderr_bytes = await proc.communicate()
+                stdout_bytes, stderr_bytes = (b"", b"") if deadline is not None else await proc.communicate()
                 timed_out = True
             except asyncio.CancelledError:
                 await _terminate_process_tree(proc, redact=redact)

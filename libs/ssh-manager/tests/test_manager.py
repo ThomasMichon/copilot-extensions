@@ -559,6 +559,39 @@ class TestConnectionManagerDirect:
         await manager.disconnect("test-host")
 
     @pytest.mark.asyncio
+    async def test_guarded_output_timeout_does_not_wait_again_for_unconfirmed_child(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        owner = await manager.ensure_connected("test-host", source)
+        writes: list[bytes] = []
+        pipe = SimpleNamespace(write=writes.append, close=lambda: None, is_closing=lambda: False)
+
+        async def broken_output(input: bytes | None = None) -> tuple[bytes, bytes]:
+            assert input is None
+            await asyncio.Event().wait()
+            return b"", b""
+
+        process = SimpleNamespace(stdin=pipe, returncode=None, communicate=AsyncMock(side_effect=broken_output))
+        terminate = AsyncMock()
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        try:
+            result = await asyncio.wait_for(
+                manager.exec_command("test-host", "fixture", timeout=.1, input_bytes=b"data", before_input=AsyncMock()),
+                2,
+            )
+            assert result.timed_out and result.exit_code == -1
+            assert writes == [b"data"] and process in owner.child_processes
+            process.communicate.assert_awaited_once()
+            terminate.assert_awaited_once()
+        finally:
+            process.returncode = 0
+            await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
     async def test_guarded_exec_timeout_ends_child_wait_without_sending_input(
         self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

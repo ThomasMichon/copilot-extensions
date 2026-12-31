@@ -2,14 +2,95 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, cast
 
-from ssh_manager.connection_info import GuardedInputUnavailable
+from agent_bridge.committed_cleanup import run_held
 
-from .transports import LaunchNotStarted, TransportUnavailableError
+from .actor_types import SessionStoppedError
+from .transports import (
+    DispatchGuardedLaunch,
+    HostRegistration,
+    LaunchAdmission,
+    LaunchNotStarted,
+    LaunchOriginUnconfirmed,
+    LaunchWithdrawal,
+    TransportUnavailableError,
+)
+
+if TYPE_CHECKING:
+    from .actor import SessionActor
+
+
+async def launch_with_origin(actor: SessionActor, launch_id: str, stop_gen: int, detach_gen: int) -> HostRegistration:
+    prior = actor._launch_id, actor._registration, actor._last_acked
+
+    def stale() -> bool:
+        return bool(
+            actor._closing or actor._stopping or actor._end_retirement_held or actor._active_detaches
+            or actor._stop_generation != stop_gen or actor._detach_generation != detach_gen
+        )
+
+    async def withdraw_unsent() -> None:
+        cleared, interrupted = actor._record_launch_origin is None, False
+        if (discard := actor._discard_launch_origin) is not None:
+            result, interrupted = await run_held(lambda: discard(launch_id), "undispatched-launch")
+            cleared = result is True
+        if cleared and actor._launch_id == launch_id:
+            actor._launch_id, actor._registration, actor._last_acked = prior
+        if interrupted:
+            raise asyncio.CancelledError
+
+    async def before_dispatch() -> LaunchWithdrawal:
+        if stale():
+            raise SessionStoppedError(f"Session {actor.session_id!r} stopped before launch")
+        if (record := actor._record_launch_origin) is not None:
+            retained, interrupted = await run_held(lambda: record(launch_id), "launch-origin")
+            changed = stale()
+            if retained and (interrupted or changed):
+                await withdraw_unsent()
+            if interrupted:
+                raise asyncio.CancelledError
+            if changed:
+                raise SessionStoppedError(f"Session {actor.session_id!r} stopped before launch")
+            if not retained:
+                raise LaunchOriginUnconfirmed("launch-origin-unconfirmed")
+        actor._launch_id, actor._registration, actor._last_acked = launch_id, None, 0
+        return withdraw_unsent
+
+    transport = actor._transport
+    if isinstance(transport, DispatchGuardedLaunch) and transport.launch_dispatch_guard:
+        guarded = cast(DispatchGuardedLaunch, transport)
+        return await guarded.launch(
+            session_id=actor.session_id, launch_id=launch_id, secret_hex=actor._secret_hex,
+            before_dispatch=before_dispatch,
+        )
+    await before_dispatch()
+    return await transport.launch(session_id=actor.session_id, launch_id=launch_id, secret_hex=actor._secret_hex)
+
+
+def remember_admission(
+    before_dispatch: LaunchAdmission | None, secrets: dict[tuple[str, str], str],
+    key: tuple[str, str], secret: str,
+) -> LaunchAdmission:
+    async def admit() -> LaunchWithdrawal:
+        withdrawal = await before_dispatch() if before_dispatch is not None else None
+        secrets[key] = secret
+
+        async def withdraw() -> None:
+            secrets.pop(key, None)
+            if withdrawal is not None:
+                await withdrawal()
+
+        return withdraw
+
+    return admit
 
 
 def remote_exec_failure(exc: Exception) -> TransportUnavailableError:
+    from ssh_manager.connection_info import GuardedInputUnavailable
+
     if isinstance(exc, GuardedInputUnavailable):
         return LaunchNotStarted("driver SSH launch helper closed before input")
     return TransportUnavailableError(f"remote exec failed ({type(exc).__name__})")
@@ -17,7 +98,7 @@ def remote_exec_failure(exc: Exception) -> TransportUnavailableError:
 
 async def dispatch_remote_launch(
     run: Callable[..., Awaitable[tuple[int, str, str]]], command: str, timeout: float,
-    input_bytes: bytes, admit: Callable[[], Awaitable[None]], *, guarded: bool,
+    input_bytes: bytes, admit: LaunchAdmission, *, guarded: bool,
 ) -> tuple[int, str, str]:
     if not guarded:
         await admit()
@@ -25,10 +106,10 @@ async def dispatch_remote_launch(
 
     refusal: Exception | None = None
 
-    async def before_input() -> None:
+    async def before_input() -> LaunchWithdrawal | None:
         nonlocal refusal
         try:
-            await admit()
+            return await admit()
         except Exception as exc:
             refusal = exc
             raise

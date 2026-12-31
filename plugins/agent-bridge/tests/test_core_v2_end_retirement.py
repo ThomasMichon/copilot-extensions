@@ -1779,7 +1779,7 @@ async def test_known_unsent_launch_leaves_no_origin_after_reopen(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [
     "local-detach", "ssh-detach", "ssh-retire", "local-exited", "ssh-exited", "local-exits-during-admit",
-    "ssh-exits-during-admit", "local-write-ambiguous", "ssh-write-ambiguous",
+    "ssh-exits-during-admit", "local-write-ambiguous", "ssh-write-ambiguous", "ssh-cancel-after-admit",
 ])
 async def test_lost_admission_before_launcher_input_never_starts_host(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -1857,6 +1857,28 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
 
         monkeypatch.setattr(ssh_manager_module, "create_ssh_subprocess", spawn)
         monkeypatch.setattr(ssh_manager_module, "_terminate_process_tree", kill_ssh_helper)
+        if mode == "ssh-cancel-after-admit":
+            execute = mesh._manager.exec_command
+
+            async def cancel_after_admit(
+                host: str, command: str, *, before_input: Any = None, **kwargs: Any,
+            ) -> Any:
+                running_exec = asyncio.current_task()
+                assert running_exec is not None
+                if before_input is None:
+                    return await execute(host, command, **kwargs)
+
+                async def admit() -> Any:
+                    withdrawal = await before_input()
+                    gate = asyncio.current_task()
+                    assert gate is not None
+                    gate.add_done_callback(lambda _: running_exec.cancel())
+                    return withdrawal
+
+                kwargs["before_input"] = admit
+                return await execute(host, command, **kwargs)
+
+            monkeypatch.setattr(mesh._manager, "exec_command", cancel_after_admit)
 
     try:
         record = facade._registry.upsert(
@@ -1888,7 +1910,10 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
         elif mode.endswith("exited"):
             helper.returncode = 1
         release.set()
-        error = SessionStoppedError if mode.endswith("detach") else TransportUnavailableError
+        error = {
+            "ssh-cancel-after-admit": asyncio.CancelledError, "ssh-detach": SessionStoppedError,
+            "local-detach": SessionStoppedError,
+        }.get(mode, TransportUnavailableError)
         with pytest.raises(error):
             await running
         if mode.endswith("exited"):

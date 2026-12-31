@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ from agent_bridge.core_v2 import (
 )
 from agent_bridge.core_v2.transport_builder import supports_core_v2_target
 from agent_bridge.core_v2.reconciler import ConnectedHost
-from agent_bridge.core_v2.transports import DirectTunnel, VenueCapabilities
+from agent_bridge.core_v2.transports import DirectTunnel, LaunchAdmission, VenueCapabilities
 from agent_bridge.db import Database
 from agent_bridge.models import ServiceConfig
 from zdd.private_protocol import Deadline, PrivateIPCError
@@ -637,7 +637,7 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
                 launch_id: str,
                 secret_hex: str,
                 env: Mapping[str, str] | None = None,
-                before_dispatch: Callable[[], Awaitable[None]] | None = None,
+                before_dispatch: LaunchAdmission | None = None,
             ) -> HostRegistration:
                 cached = self._prepared_once
                 self._prepared_once = None

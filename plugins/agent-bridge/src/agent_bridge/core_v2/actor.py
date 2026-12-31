@@ -31,6 +31,7 @@ from .actor_types import (
     invoke_driver_interrupt,
     invoke_driver_turn,
 )
+from .launch_input import launch_with_origin
 from .operations import (
     AsyncOperationCoordinator,
     OperationStatus,
@@ -623,7 +624,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             launch_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._in_flight_launch = launch_done
             try:
-                reg = await self._launch_with_origin(new_launch_id, admitted_gen, eff_detach_gen)
+                reg = await launch_with_origin(self, new_launch_id, admitted_gen, eff_detach_gen)
             except LaunchNotStarted as exc:
                 if self._launch_id != new_launch_id:
                     raise

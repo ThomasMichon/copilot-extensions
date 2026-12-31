@@ -37,7 +37,7 @@ from urllib.parse import quote
 
 from agent_procutil import no_window_flags
 from ssh_manager import CodespaceConfigSource, ConnectionManager, SSHConfig
-from ssh_manager.connection_info import InputAdmission
+from ssh_manager.connection_info import BeforeInput, InputAdmission
 
 from .runtime_state import (
     RuntimeState,
@@ -248,7 +248,7 @@ class CodeSpaceTransport:
 
     async def run(
         self, command: str, *, timeout: float = 60.0, input_bytes: bytes | None = None,
-        before_input: Callable[[], Awaitable[None]] | None = None,
+        before_input: BeforeInput | None = None,
     ) -> tuple[int, str, str]:
         await self._ensure()
         if input_bytes is not None:

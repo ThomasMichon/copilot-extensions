@@ -39,6 +39,7 @@ from .driver_transport import (
 from .transports import (
     DirectTunnel,
     HostRegistration,
+    LaunchAdmission,
     LaunchNotStarted,
     TransportUnavailableError,
     TunnelHandle,
@@ -514,7 +515,7 @@ class LocalDriverVenueTransport:
         launch_id: str,
         secret_hex: str,
         env: Mapping[str, str] | None = None,
-        before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        before_dispatch: LaunchAdmission | None = None,
     ) -> HostRegistration:
         try:
             stdin = far_side_v2.launch_input(secret_hex)

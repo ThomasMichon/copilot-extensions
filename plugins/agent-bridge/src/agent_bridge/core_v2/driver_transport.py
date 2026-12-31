@@ -29,10 +29,11 @@ from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 
 from .end_observer import ObserverBundle, ensure_bundle
-from .launch_input import dispatch_remote_launch, remote_exec_failure
+from .launch_input import dispatch_remote_launch, remember_admission, remote_exec_failure
 from .transports import (
     REMOTE_PID_OBSERVER,
     HostRegistration,
+    LaunchAdmission,
     LaunchNotStarted,
     TransportUnavailableError,
     TunnelHandle,
@@ -698,7 +699,7 @@ class DriverRemoteVenueTransport:
         *,
         timeout: float,
         input_bytes: bytes | None = None,
-        before_input: Callable[[], Awaitable[None]] | None = None,
+        before_input: LaunchAdmission | None = None,
     ) -> tuple[int, str, str]:
         admission = {"before_input": before_input} if before_input is not None else {}
         try:
@@ -800,7 +801,7 @@ class DriverRemoteVenueTransport:
         launch_id: str,
         secret_hex: str,
         env: Mapping[str, str] | None = None,
-        before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        before_dispatch: LaunchAdmission | None = None,
     ) -> HostRegistration:
         from .stop_forward_custody import require_original_ssh_venue
 
@@ -851,11 +852,7 @@ class DriverRemoteVenueTransport:
         launch_cmd = _prefix_posix_env(raw_launch_cmd, merged_env)
         if self._login_shell is not None:
             launch_cmd = wrap_login_shell(launch_cmd, shell=self._login_shell)
-        async def admit_launch() -> None:
-            if before_dispatch is not None:
-                await before_dispatch()
-            self._secrets[(session_id, launch_id)] = secret_hex
-
+        admit_launch = remember_admission(before_dispatch, self._secrets, (session_id, launch_id), secret_hex)
         rc, out, _err = await dispatch_remote_launch(
             self._run_remote, launch_cmd, self._launch_timeout_s, stdin, admit_launch,
             guarded=getattr(self._transport, "guards_launch_input", False) is True,
