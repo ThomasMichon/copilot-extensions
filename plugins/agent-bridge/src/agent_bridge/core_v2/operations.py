@@ -463,8 +463,9 @@ class AsyncOperationCoordinator:
         payload: Any,
         fn: Callable[[], Awaitable[dict[str, Any] | None]],
         retry_failed: bool = False,
+        defer_on: tuple[type[Exception], ...] = (),
     ) -> ExecuteResult:
-        """Acquire or converge on ``(scope, dedup_key)`` and run ``fn`` if won."""
+        """Acquire or converge on the key; leave pre-effect ``defer_on`` refusals pending."""
         if self._closing:
             raise RuntimeError("AsyncOperationCoordinator is shutting down")
         key = (scope, dedup_key)
@@ -497,6 +498,8 @@ class AsyncOperationCoordinator:
                     async def _execute() -> OperationRecord:
                         try:
                             result = await fn()
+                        except defer_on:
+                            raise
                         except Exception as exc:
                             return await self._run_store(
                                 self._store.fail,

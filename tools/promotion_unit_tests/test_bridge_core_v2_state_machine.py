@@ -303,7 +303,7 @@ def test_keyed_idle_absence_does_not_stop_a_later_host(tmp_path: Path, pending: 
                 engine._store.acquire(scope=f"session:{sid}", dedup_key=key, kind="stop", payload={})
             later = await transport.launch(session_id=sid, launch_id="b" * 32, secret_hex="a" * 64)
             with pytest.raises(RuntimeError, match="session-end-target-unconfirmed"):
-                await actor.stop_if_idle(dedup_key=key, require_absent=True)
+                await actor._stop_for_end(dedup_key=key, launch_id=None, admit=lambda: None, if_idle=True)
             assert transport.live_regs == [later] and transport.stop_count == 0
         finally:
             await engine.shutdown()

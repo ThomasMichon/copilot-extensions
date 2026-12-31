@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -108,6 +108,27 @@ class _FacadeResumeMixin:
                 if existing is not None and getattr(existing, "kind", None) == "stop":
                     return True
         return False
+
+    @contextlib.contextmanager
+    def _exact_end_fence_scope(self, session_id: str) -> Iterator[None]:
+        facade = cast("CoreV2SessionFacade", self)
+        counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
+        counts[session_id] = counts.get(session_id, 0) + 1
+        try:
+            yield
+        finally:
+            rem = counts.get(session_id, 1) - 1
+            if rem <= 0:
+                counts.pop(session_id, None)
+            else:
+                counts[session_id] = rem
+
+    @contextlib.asynccontextmanager
+    async def _end_turn_scope(self, sid: str) -> AsyncIterator[None]:
+        facade = cast("CoreV2SessionFacade", self)
+        with facade._exact_end_fence_scope(sid):
+            async with facade._turn_lock_for(sid):
+                yield
 
     async def _require_current_end_replay(
         self, sid: str, dedup_key: str | None, *, claim: bool = True, require_known_target: bool = False,
@@ -249,12 +270,15 @@ class _FacadeResumeMixin:
 
         if (
             snap.state is not SessionState.STOPPED or snap.launch_id is not None
-            or (actor is not None and (actor.is_starting or actor.driver is not None or actor._ensure_lock.locked()))
+            or (actor is not None and (
+                actor.is_starting or actor.is_stopping or actor.driver is not None or actor._ensure_lock.locked()
+            ))
         ):
             raise TransportUnavailableError("session-end-launch-changed")
 
     async def _retire_ended_session(
-        self, sid: str, snap: SessionSnapshot, *, native: bool = False, check_busy: Callable[[], None] | None = None,
+        self, sid: str, snap: SessionSnapshot, *, native: bool = False,
+        check_busy: Callable[[], None] | None = None, verify_absence: bool = False,
     ) -> CoreV2SessionView:
         """Only remove the exact stopped session after its owned probe cleanup."""
         from .driver_transport import DriverRemoteVenueTransport
@@ -277,17 +301,85 @@ class _FacadeResumeMixin:
         require_stopped_launch()
         record = facade._require_record(sid)
         if record.state is not SessionState.STOPPED or record.launch_id is not None or record.background_recovery_enabled:
-            facade._sync_record(snap, background_recovery_enabled=False)
-        if type(transport) is DriverRemoteVenueTransport:
+            facade._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
+        if verify_absence or type(transport) is DriverRemoteVenueTransport:
             with self._stopping_scope(sid):
                 try:
-                    await retire_venue_readbacks(transport)
+                    if type(transport) is DriverRemoteVenueTransport:
+                        await retire_venue_readbacks(transport)
+                    if verify_absence:
+                        if actor is None:
+                            raise TransportUnavailableError("session-end-target-unconfirmed")
+                        await actor._verify_unbound_end_absence(remember=False)
                     require_stopped_launch()
                     return facade._remove_ended_session(sid, snap, native=native)
                 except BaseException:
                     self._cancel_queued_resume(sid)
                     raise
         return facade._remove_ended_session(sid, snap, native=native)
+
+    def _remove_ended_session(self, sid: str, snap: SessionSnapshot, *, native: bool = False) -> CoreV2SessionView:
+        from agent_bridge.session_status import SessionStatus
+
+        facade = cast("CoreV2SessionFacade", self)
+        self._cancel_queued_resume(sid)
+        facade._flush_meta_patches_sync()
+        final_view = facade._view_from_record(facade._require_record(sid), snapshot=snap)
+        final_view.status = SessionStatus.ENDED
+        db = facade._legacy_db()
+        if db is not None and callable(getattr(db, "delete_session", None)):
+            try:
+                db.delete_session(sid, release_ownership=True)
+            except Exception as exc:
+                if native:
+                    raise RuntimeError("native_end_unconfirmed") from exc
+                raise
+        facade._registry.remove_session(sid)
+        facade._engine.unregister_session(sid)
+        facade._transports.pop(sid, None)
+        facade._retire_event_log(sid)
+        facade._pop_subscriber_state(sid)
+        facade._permission_callbacks.pop(sid, None)
+        facade._progress.pop(sid, None)
+        facade._usage_cache.pop(sid, None)
+        facade._last_output_at.pop(sid, None)
+        facade._pending_meta_patches.pop(sid, None)
+        facade._crossed_thresholds.pop(sid, None)
+        facade._adopted_hosts.discard(sid)
+        facade._reattach_pending.discard(sid)
+        return final_view
+
+    async def _stop_exact_end(
+        self, sid: str, actor: SessionActor, dedup_key: str, *, force: bool,
+        check_idle: Callable[[], None] | None = None,
+    ) -> SessionSnapshot:
+        from agent_bridge.session_manager import SessionBusyError
+        from .transports import TransportUnavailableError
+
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._require_record(sid)
+        launch_id, created_at = record.launch_id, record.created_at
+        sequence = self._stop_seqs().get(sid, 0)
+
+        def admit() -> None:
+            current = facade._require_record(sid)
+            if (
+                facade._engine.get_actor(sid) is not actor or current.created_at != created_at
+                or current.launch_id != launch_id or self._stop_seqs().get(sid, 0) != sequence
+            ):
+                raise TransportUnavailableError("session-end-launch-changed")
+            if check_idle is not None:
+                check_idle()
+            else:
+                if not force:
+                    busy = facade._active_async_busy_items(sid, actor, include_in_flight=True)
+                    if sid in facade._reattach_pending:
+                        busy = [*busy, "reattach_pending"]
+                    if busy:
+                        raise SessionBusyError(sid, busy)
+                self._admit_stop_turn(sid, cancel_turn=True, ending=True)
+
+        return await actor._stop_for_end(dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None)
 
     def _require_end_not_busy(
         self, sid: str, *, check_persisted: bool, extra_busy_check: Callable[[], bool] | None = None,
@@ -308,11 +400,18 @@ class _FacadeResumeMixin:
         )):
             raise SessionBusyError(sid, busy)
 
-    def _clear_ending_turn_queue(self, sid: str) -> None:
+    def _admit_stop_turn(self, sid: str, *, cancel_turn: bool, ending: bool) -> None:
         facade = cast("CoreV2SessionFacade", self)
-        cleared = facade._registry.clear_pending_prompts(sid) + facade._clear_legacy_managed_queue(sid)
-        if cleared:
-            facade._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
+        if ending:
+            cleared = facade._registry.clear_pending_prompts(sid) + facade._clear_legacy_managed_queue(sid)
+            if cleared:
+                facade._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
+        facade._turn_generations[sid] = facade._turn_generations.get(sid, 0) + 1
+        handle = facade._turn_handles.get(sid)
+        if handle is not None and (cancel_turn or not handle.dispatched):
+            handle.interrupted = True
+            if not handle.dispatched:
+                facade._registry.update_turn_status(sid, handle.turn_index, "interrupted")
 
     @contextlib.contextmanager
     def _starting_scope(

@@ -75,20 +75,6 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         facade = cast("CoreV2SessionFacade", self)
         facade._legacy._active_acquisitions = int(value)
 
-    @contextlib.contextmanager
-    def _exact_end_fence_scope(self, session_id: str) -> Any:
-        facade = cast("CoreV2SessionFacade", self)
-        counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
-        counts[session_id] = counts.get(session_id, 0) + 1
-        try:
-            yield
-        finally:
-            rem = counts.get(session_id, 1) - 1
-            if rem <= 0:
-                counts.pop(session_id, None)
-            else:
-                counts[session_id] = rem
-
     def owns_core_v2_session(self, session_id: str) -> bool:
         """Return whether canonical Bridge ``session_id`` is managed by ``core_v2`` (no native aliases)."""
         facade = cast("CoreV2SessionFacade", self)
@@ -125,6 +111,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         status: str,
         *,
         acp_session_id: str | None = None,
+        preserve_ownership: bool = False,
     ) -> None:
         """Keep the history-parent row in legacy ``sessions.db`` aligned with ``core_v2`` state."""
         facade = cast("CoreV2SessionFacade", self)
@@ -139,7 +126,11 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if callable(update_status):
             with contextlib.suppress(Exception):
                 update_status(session_id, status, now)
-        if status == "stopped" and callable(getattr(db, "release_worktree_ownership", None)):
+        end_in_progress = bool(facade.__dict__.get("_exact_end_fence_counts", {}).get(session_id))
+        if (
+            status == "stopped" and not preserve_ownership and not end_in_progress
+            and callable(getattr(db, "release_worktree_ownership", None))
+        ):
             with contextlib.suppress(Exception):
                 db.release_worktree_ownership(session_id=session_id)
         eff_native = acp_session_id or (record.acp_session_id if record is not None else None)

@@ -86,7 +86,7 @@ async def test_keyed_end_absence_guard_does_not_discover_an_unbound_host(tmp_pat
         actor = engine.register_session(session_id=sid, transport=transport, secret_hex=_SECRET_A)
         assert actor.snapshot().launch_id is None and actor.driver is None
         with pytest.raises(RuntimeError, match="session-end-target-unconfirmed"):
-            await actor.stop(dedup_key="end-without-target", require_absent=True)
+            await actor._stop_for_end(dedup_key="end-without-target", launch_id=None, admit=lambda: None)
         assert transport.stops == 0 and transport.registrations == [host]
         assert (await actor.stop()).state is SessionState.STOPPED
         assert transport.stops == 1 and not transport.registrations
@@ -134,11 +134,83 @@ async def test_keyed_idle_absence_guard_refuses_a_later_host(tmp_path: Path, pen
         replacement = HostRegistration(sid, "new-host-after-absence", 51000, 2000)
         transport.registrations.append(replacement)
         with pytest.raises(RuntimeError, match="session-end-target-unconfirmed"):
-            await actor.stop_if_idle(dedup_key=key, require_absent=True)
+            await actor._stop_for_end(dedup_key=key, launch_id=None, admit=lambda: None, if_idle=True)
         assert transport.stops == 0 and transport.registrations == [replacement]
         assert (await actor.stop()).state is SessionState.STOPPED
         assert transport.stops == 1
     finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("change", ["different-host", "late-busy"])
+async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending: bool, change: str) -> None:
+    from agent_bridge.core_v2.actor import SessionState
+    from agent_bridge.core_v2.engine import SessionEngine
+    from agent_bridge.core_v2.operations import OperationStatus
+    from agent_bridge.session_manager import SessionBusyError
+    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+
+    sid, key = "locked-end", "original-end"
+    original = HostRegistration(sid, "original-launch", 51000, 2000)
+    later = HostRegistration(sid, "later-launch", 51001, 2001)
+    entered, finish_read = asyncio.Event(), asyncio.Event()
+
+    class HeldTransport(_FakeVenueTransport):
+        async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+            assert actor._stop_lock.locked()
+            entered.set()
+            await finish_read.wait()
+            return await super().list_registrations(session_id)
+
+    transport = HeldTransport(registrations=[original])
+    engine = SessionEngine(tmp_path / "engine.db", driver_factory=_extract_driver)
+    actor = engine.register_session(
+        session_id=sid, transport=transport, secret_hex=_SECRET_A,
+        launch_id=original.launch_id, initial_state=SessionState.DISCONNECTED,
+    )
+    scope = f"session:{sid}"
+    if pending:
+        engine._store.acquire(scope=scope, dedup_key=key, kind="stop", payload={})
+    busy = False
+    effects: list[str] = []
+
+    def admit() -> None:
+        if busy:
+            raise SessionBusyError(sid, ["pending_interaction"])
+        effects.append("admitted")
+
+    async def exact_end() -> SessionSnapshot:
+        return await actor._stop_for_end(dedup_key=key, launch_id=original.launch_id, admit=admit, if_idle=True)
+
+    stopping = asyncio.create_task(exact_end())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if change == "different-host":
+            transport.registrations[:] = [later]
+            finish_read.set()
+            with pytest.raises(RuntimeError, match="session-end-launch-changed"):
+                await stopping
+            assert transport.registrations == [later]
+        else:
+            busy = True
+            finish_read.set()
+            with pytest.raises(SessionBusyError, match="pending_interaction"):
+                await stopping
+            assert transport.registrations == [original]
+        assert not effects and not transport.stops
+        assert actor.snapshot().state is SessionState.DISCONNECTED
+        assert actor.snapshot().launch_id == original.launch_id
+        if change == "late-busy":
+            receipt = engine._store.get(scope=scope, dedup_key=key)
+            assert receipt is not None and receipt.status is OperationStatus.PENDING
+            busy = False
+            assert (await exact_end()).state is SessionState.STOPPED
+            assert not transport.registrations and effects == ["admitted"]
+    finally:
+        finish_read.set()
+        await asyncio.gather(stopping, return_exceptions=True)
         await engine.shutdown()
 
 
@@ -569,7 +641,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
             monkeypatch.setattr(facade, "_execute_resume_v2", no_resume, raising=False)
 
-            def persist_stopped(snap: SessionSnapshot, *, background_recovery_enabled: bool | None = None) -> None:
+            def persist_stopped(
+                snap: SessionSnapshot, *, background_recovery_enabled: bool | None = None, preserve_ownership: bool = False,
+            ) -> None:
+                assert snap.state is not SessionState.STOPPED or preserve_ownership
                 record.state, record.launch_id = snap.state, snap.launch_id
                 if background_recovery_enabled is not None:
                     record.background_recovery_enabled = background_recovery_enabled
@@ -595,6 +670,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 store.complete(scope=f"session:{sid}", dedup_key="end-request", result={"state": "stopped"})
                 snapshot = stopped
                 actor._confirmed_stopped = True
+                actor._launch_id = None
 
             class RemovalReached(Exception):
                 pass
@@ -711,6 +787,17 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert not deletes and facade._transports[sid] is venue
+                    absence_reads = 0
+
+                    async def replacement_at_retirement(session_id: str) -> list[HostRegistration]:
+                        nonlocal absence_reads
+                        absence_reads += 1
+                        return [] if absence_reads == 1 else await unpersisted_replacement(session_id)
+
+                    actor._transport = SimpleNamespace(list_registrations=replacement_at_retirement)
+                    with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
+                        await facade.end_session(sid, force=True, dedup_key="end-request")
+                    assert absence_reads == 2 and not deletes and facade._transports[sid] is venue
                     actor._transport = SimpleNamespace(list_registrations=absent)
                     monkeypatch.setattr(facade, "_flush_meta_patches_sync", lambda: None, raising=False)
                     with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
@@ -803,6 +890,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         nonlocal snapshot
                         assert passive
                         snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "rediscovered", 0, 0, None)
+                        actor._launch_id = snapshot.launch_id
                         return object()
 
                     async def adopt(*_args: object, **_kwargs: object) -> None:
@@ -811,9 +899,12 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     async def no_inflight(*_args: object) -> bool:
                         return False
 
-                    async def stop_rediscovered(*, dedup_key: str, extra_busy_check: Callable[[], bool]) -> SessionSnapshot:
+                    async def stop_rediscovered(
+                        *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
+                    ) -> SessionSnapshot:
                         nonlocal snapshot
-                        assert not extra_busy_check()
+                        assert if_idle and launch_id == "rediscovered"
+                        admit()
                         with OperationStore(tmp_path / "end-operations.db") as reopened:
                             receipt = reopened.get(scope=target_scope, dedup_key=dedup_key)
                             assert receipt is not None and receipt.status.value == "succeeded"
@@ -821,9 +912,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                                 "launch_id": "rediscovered", "lineage": "rediscovered", "created_at": record.created_at,
                             }
                         snapshot = stopped
+                        actor._launch_id = None
+                        actor._transport = SimpleNamespace(list_registrations=absent)
                         return stopped
 
-                    actor.try_reattach, actor.stop_if_idle = rediscover, stop_rediscovered
+                    actor.try_reattach, actor._stop_for_end = rediscover, stop_rediscovered
                     monkeypatch.setattr(facade, "_adopt_if_reattached", adopt, raising=False)
                     monkeypatch.setattr(facade, "_is_adopted_turn_live", no_inflight, raising=False)
 

@@ -143,12 +143,6 @@ class _FacadeNativeCompatMixin:
                 except (TimeoutError, asyncio.TimeoutError) as exc:
                     raise RuntimeError("native_end_unconfirmed") from exc
             else:
-                cleared = (
-                    facade._registry.clear_pending_prompts(sid)
-                    + facade._clear_legacy_managed_queue(sid)
-                )
-                if cleared > 0:
-                    facade._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
                 try:
                     await asyncio.wait_for(
                         facade.stop_session(
@@ -157,6 +151,7 @@ class _FacadeNativeCompatMixin:
                             reap_host=True,
                             cancel_turn=True,
                             allow_background_recovery=False,
+                            _require_end_stop=True,
                         ),
                         timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
                     )

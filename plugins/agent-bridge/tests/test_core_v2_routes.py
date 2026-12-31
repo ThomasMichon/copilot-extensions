@@ -122,8 +122,8 @@ class _FakeRawHostClient:
 
 
 async def _fake_attach(
-    host: str,
-    port: int,
+    host: object,
+    port: object,
     reg: HostRegistration,
     target: Any,
 ) -> Any:
@@ -479,12 +479,30 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
         )
         assert r_bad_end.status_code == 409
 
+        db = _facade._legacy.db
+        assert db.reserve_worktree_ownership("exact-end-worktree", sid, now=time.time())
+        db.execute_write(
+            "CREATE TRIGGER refuse_session_deletion BEFORE DELETE ON sessions "
+            "BEGIN SELECT RAISE(ABORT, 'fixture: session deletion rolled back'); END"
+        )
+        refused = client.post(
+            f"/api/v1/sessions/{sid}/end/exact",
+            json={"native_session_id": native_id, "if_idle": True},
+        )
+        assert refused.status_code == 502 and refused.json()["detail"]["code"] == "native_end_unconfirmed"
+        row = db.get_session(sid)
+        assert row is not None and row["status"] == "stopped"
+        assignment = db.get_worktree_ownership("exact-end-worktree")
+        assert assignment is not None and assignment["session_id"] == sid
+        db.execute_write("DROP TRIGGER refuse_session_deletion")
+
         r_end = client.post(
             f"/api/v1/sessions/{sid}/end/exact",
             json={"native_session_id": native_id, "if_idle": True},
         )
         assert r_end.status_code == 200, r_end.text
         assert r_end.json()["status"] == "ended"
+        assert db.get_session(sid) is None and db.get_worktree_ownership("exact-end-worktree") is None
     finally:
         client.__exit__(None, None, None)
 
