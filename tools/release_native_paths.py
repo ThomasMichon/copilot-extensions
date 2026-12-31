@@ -235,6 +235,11 @@ _REFLECTIVE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
 _REFLECTIVE_MEMBERS = {
     "__bases__", "__class__", "__closure__", "__code__", "__delattr__", "__dict__",
     "__func__", "__getattribute__", "__globals__", "__mro__", "__setattr__",
+    "_current_frames", "_getframe", "currentframe", "getouterframes", "getinnerframes",
+    "f_back", "f_builtins", "f_globals", "f_locals", "gi_frame", "cr_frame", "ag_frame", "tb_frame",
+}
+_SHARED_NAMESPACE_MEMBERS = {
+    "argparse", "builtins", "functools", "importlib", "io", "_io", "os", "pathlib", "runpy", "stat", "sys",
 }
 _TYPE_CHECKS = {"isinstance": "builtins.isinstance", "issubclass": "builtins.issubclass"}
 
@@ -284,6 +289,8 @@ def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], 
             return False
     if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in _REFLECTIVE_MEMBERS:
         return False
+    if isinstance(node, ast.alias) and node.name.rsplit(".", 1)[-1] in _REFLECTIVE_MEMBERS:
+        return False
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and _read_helper(node):
         parent = parents.get(node)
         if isinstance(parent, ast.Call) and parent.func is node:
@@ -310,6 +317,8 @@ def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], 
             node.func.id in {"setattr", "delattr"} and isinstance(member, ast.Constant)
             and isinstance(member.value, str) and member.value in PROTECTED_GLOBALS
         ):
+            return False
+        if isinstance(member, ast.Constant) and isinstance(member.value, str) and member.value in _SHARED_NAMESPACE_MEMBERS:
             return False
         if path in {_SOURCE, _PRIMITIVE, _CONSTRUCTION}:
             return isinstance(member, ast.Constant) and isinstance(member.value, str)
@@ -509,11 +518,11 @@ def native_namespace_allowed(
     while isinstance(root, ast.Attribute):
         members.append(root.attr)
         root = root.value
-    if not isinstance(root, ast.Name):
-        return True
-    bases = {origins.get(root.id, ""), *imports.get(root.id, ())}
-    if path.startswith(CONTEXT + "_installation_context_") and root.id in COMPOSED_IMPORTS:
-        bases.add(COMPOSED_IMPORTS[root.id])
+    bases: set[str] = set()
+    if isinstance(root, ast.Name):
+        bases.update({origins.get(root.id, ""), *imports.get(root.id, ())})
+        if path.startswith(CONTEXT + "_installation_context_") and root.id in COMPOSED_IMPORTS:
+            bases.add(COMPOSED_IMPORTS[root.id])
     targets = set()
     for base in bases:
         module, separator, tail = base.partition(".")
@@ -524,6 +533,11 @@ def native_namespace_allowed(
         for alias, origin in _PATH_NAMESPACE_ALIASES.items():
             if target == alias or target.startswith(alias + "."):
                 targets.add(origin + target[len(alias):])
+    if isinstance(node, ast.Attribute) and node.attr in _SHARED_NAMESPACE_MEMBERS and not (
+        targets & _PATH_NAMESPACE_ALIASES.keys()
+    ):
+        parent = parents.get(node)
+        return node.attr == "stat" and isinstance(parent, ast.Call) and parent.func is node
     owned = {target for target in targets if target.partition(".")[0] in _PATH_NAMESPACES}
     if any(member.startswith("__") for target in owned for member in target.split(".")[1:]):
         return False
