@@ -36,12 +36,13 @@ from test_session_host_launch_v2 import (
 )
 
 _FRONTEND = """
-import os, signal, sys, time
+import ctypes, os, signal, sys, time
 from contextlib import closing
 from pathlib import Path
 from zdd.diagnostics import process_start_time
-from zdd.private_protocol import Deadline, PeerIdentity, read_frame, write_frame
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, read_frame, write_frame
 from zdd.private_unix import connect
+from agent_remote_driver.session_host.far_frontend import frontend_placement_request
 mode, trigger, address, sid, launch = sys.argv[1:]
 parent = os.getppid()
 if mode == "foreign-peer":
@@ -50,8 +51,18 @@ if mode == "foreign-peer":
         os.waitpid(helper, 0)
         signal.pause()
 deadline = Deadline(3)
-with closing(connect(Path(address), PeerIdentity(parent, process_start_time(parent), str(os.geteuid())), deadline)) as channel:
-    wire = {"contract": "copilot-driver.far-native-frontend", "version": 1, "session_id": sid, "launch_id": launch}
+expected = PeerIdentity(parent, process_start_time(parent), str(os.geteuid()))
+with closing(connect(Path(address), expected, deadline)) as channel:
+    if mode == "missing-final-binding":
+        assert ctypes.CDLL("libc.so.6").prctl(1, 0, 0, 0, 0) == 0
+        try:
+            frontend_placement_request(expected, sid, launch)
+        except PrivateIPCError:
+            wire = {"contract": "copilot-driver.far-native-frontend", "version": 1, "session_id": sid, "launch_id": launch}
+        else:
+            raise AssertionError("post-exec binding check accepted a cleared signal")
+    else:
+        wire = frontend_placement_request(expected, sid, launch)
     if mode == "foreign-launch":
         wire["launch_id"] = "0" * 32
     elif mode == "claim-continuity":
@@ -134,7 +145,7 @@ def _owned_ready(response: object, launch: str) -> dict[str, Any] | None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [
     "exact", "foreign-launch", "foreign-peer", "claim-continuity", "before-shutdown", "during-shutdown",
-    "long-home", "stale-socket", "registrar-death",
+    "long-home", "stale-socket", "registrar-death", "missing-final-binding",
 ])
 async def test_new_native_frontend_is_owned_before_v2_host_publication(
     mode: str, monkeypatch: pytest.MonkeyPatch,
@@ -168,7 +179,7 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
                 assert not stale.exists()
             else:
                 assert stale.lstat().st_ino == stale_inode
-            if mode in ("foreign-launch", "foreign-peer", "claim-continuity"):
+            if mode in ("foreign-launch", "foreign-peer", "claim-continuity", "missing-final-binding"):
                 reason = "frontend-peer-refused" if mode == "foreign-peer" else "frontend-request-refused"
                 assert done.returncode == 2 and response == {"error": reason}
                 assert not (session / f"{_LAUNCH}.json").exists()

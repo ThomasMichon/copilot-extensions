@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import os
+import signal
 import stat
 import sys
 import tempfile
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
     from .launch_v2_host import Held
 
 CONTRACT = "copilot-driver.far-native-frontend"
+_LIFETIME = "linux-stable-credentials-v1"
 _T = TypeVar("_T")
 
 
@@ -38,11 +41,33 @@ _T = TypeVar("_T")
 class FrontendPlacement:
     """Trusted in-process launch selection, not a CLI, environment or wire option.
 
-    The receiving executable takes the private socket path, session ID and
-    launch ID as its final arguments. It receives no Host launch secret.
+    The trusted executable takes the private socket path, session ID and
+    launch ID as its final arguments, not a Host launch secret. It must
+    register after its last exec and credential transition, and may not
+    exec or change credentials again after registration.
     """
 
     argv: tuple[str, ...] = field(repr=False)
+
+
+def frontend_placement_request(parent: PeerIdentity, session_id: str, launch_id: str) -> dict[str, object]:
+    """Build the trusted companion's request after checking its final native binding."""
+    number = ctypes.c_int()
+    try:
+        control = ctypes.CDLL("libc.so.6", use_errno=True).prctl
+        if (
+            sys.platform != "linux" or control(2, ctypes.byref(number), 0, 0, 0) != 0
+            or number.value != signal.SIGKILL or os.getppid() != parent.pid
+            or str(os.geteuid()) != parent.principal
+            or process_start_time(parent.pid) != parent.start_time
+        ):
+            raise PrivateIPCError(Refusal.AUTHORITY)
+    except (OSError, AttributeError):
+        raise PrivateIPCError(Refusal.AUTHORITY) from None
+    return {
+        "contract": CONTRACT, "version": 1, "session_id": session_id, "launch_id": launch_id,
+        "lifetime": _LIFETIME,
+    }
 
 
 def _require_placement_owner(dirfd: int, request: LaunchRequest, held: Held) -> None:
@@ -209,6 +234,7 @@ async def place_frontend(
             if type(wire) is not dict or type(wire.get("version")) is not int or wire != {
                 "contract": CONTRACT, "version": 1,
                 "session_id": request.session_id, "launch_id": request.launch_id,
+                "lifetime": _LIFETIME,
             }:
                 raise reg.RegistrationError("frontend-request-refused")
             reference = channel.retain_peer(deadline)

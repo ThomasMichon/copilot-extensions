@@ -248,7 +248,10 @@ The request names the original session and launch; it conveys no identity or
 authority by itself. Refusal leaves the new launch unpublished and keeps
 ordinary v2 behavior unchanged. The frontend lives under the same Host
 lifetime owner, not the SSH invocation. On Linux its launch refuses unless
-the kernel binds the frontend's lifetime to that exact registrar.
+the selected trusted frontend confirms its kernel parent-death binding
+after its final exec and credential transition. The registrar accepts that
+contract only over the original native child channel. A participating
+frontend must not exec or transition credentials again after registering.
 
 The placement reply acknowledges only a local native frontend. The exact
 receipt stays with the registrar; no launch credential, endpoint or
