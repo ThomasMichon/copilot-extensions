@@ -497,12 +497,13 @@ class SessionHost:
                 await shutdown.acknowledge(writer, session, auth)
                 return
         purpose, last_acked = session.purpose, session.last_acked
-        if purpose == "inspect":
+        attachment_inspection = purpose == host_auth.ATTACHMENT_INSPECTION and self._v2_attachment_evidence
+        if purpose == "inspect" or attachment_inspection:
             with contextlib.suppress(OSError, ConnectionError):
                 await proto.write_message(writer, proto.MsgType.PONG, v2_snapshot(
                     self._inspection_snapshot(), launch_id=auth.launch_id, host_ticks=ident.host_start_ticks,
                     boot_id=ident.boot_id, port=ident.port, front=self._front,
-                    attachment_epoch=self._attachment_epoch if self._v2_attachment_evidence else None,
+                    attachment_epoch=self._attachment_epoch if attachment_inspection else None,
                 ))
             return
         if purpose == "attach" and last_acked is not None and self._accepting:

@@ -184,6 +184,7 @@ async def _exchange(
 async def inspect(
     connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, timeout: float = INSPECT_TIMEOUT_S,
+    include_attachment: bool = False,
 ) -> dict[str, Any]:
     """One authenticated inspection over an existing route; never retries.
 
@@ -198,7 +199,7 @@ async def inspect(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     ) -> tuple[str, dict[str, Any]]:
         generation = await host_auth.client_handshake(
-            reader, writer, auth, expected, purpose="inspect",
+            reader, writer, auth, expected, purpose=host_auth.ATTACHMENT_INSPECTION if include_attachment else "inspect",
         )
         reply = await proto.read_message(reader, max_bytes=inspection.MAX_BYTES + 1)
         if reply is None:
@@ -241,10 +242,10 @@ def _parse_hello(payload: bytes) -> tuple[Hello, int | None]:
             value = strict_loads(payload[16:])
             if type(value) is dict and inspection.ATTACHMENT_EPOCH in value:
                 marker = value[inspection.ATTACHMENT_EPOCH]
-                _require(set(value) == {inspection.ATTACHMENT_EPOCH, "preference_receipt"}
-                         and _int_in(marker, 1, (1 << 64) - 1))
-                epoch = marker
-                value = value["preference_receipt"]
+                if set(value) == {inspection.ATTACHMENT_EPOCH, "preference_receipt"}:
+                    if _int_in(marker, 1, (1 << 64) - 1):
+                        epoch = marker
+                    value = value["preference_receipt"]
             receipt = validate_receipt(value, child_pid)
     return Hello(
         max_seq=proto.unpack_u64(payload[:8]), child_pid=child_pid,

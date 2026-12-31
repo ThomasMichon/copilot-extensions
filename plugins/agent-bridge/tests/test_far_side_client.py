@@ -203,6 +203,41 @@ def _pong(**changes: Any) -> bytes:
     return json.dumps(value).encode()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opted_in", [False, True])
+async def test_attachment_inspection_does_not_change_standard_v2_pong(opted_in: bool) -> None:
+    async with _host(v2_attachment_evidence=opted_in) as (_host_instance, port):
+        auth, expected = _auth(), _expected(port)
+        ordinary = await client.inspect(_LOOPBACK, port, auth, expected)
+        assert ordinary["state"] == "responsive"
+        assert set(ordinary["snapshot"]) == set(client._SNAPSHOT_KEYS)
+        extension = await client.inspect(_LOOPBACK, port, auth, expected, include_attachment=True)
+        if opted_in:
+            assert extension["state"] == "responsive"
+            assert extension["snapshot"][inspection.ATTACHMENT_EPOCH] is None
+        else:
+            assert extension["state"] != "responsive"
+
+
+def test_optional_hello_epoch_preserves_receipt_and_prefix() -> None:
+    from agent_remote_driver.session_preferences import MAX_RECEIPT_BYTES, execution_receipt
+
+    receipt = execution_receipt([], None, 4242)
+    padding = MAX_RECEIPT_BYTES - len(json.dumps({**receipt, "reason": ""}))
+    large = {**receipt, "reason": "x" * padding}
+    old_wire = inspection.hello_payload(3, 4242, large, attachment_epoch=None)
+    assert len(old_wire) == MAX_RECEIPT_BYTES + 16
+    hello, epoch = client._parse_hello(inspection.hello_payload(3, 4242, large, attachment_epoch=1))
+    assert (hello.max_seq, hello.child_pid, hello.preference_receipt, epoch) == (3, 4242, large, None)
+
+    malformed = old_wire[:16] + json.dumps({
+        inspection.ATTACHMENT_EPOCH: True,
+        "preference_receipt": receipt,
+    }).encode()
+    hello, epoch = client._parse_hello(malformed)
+    assert (hello.max_seq, hello.child_pid, hello.preference_receipt, epoch) == (3, 4242, receipt, None)
+
+
 def _pong_expected() -> host_auth.HostIdentity:
     return fs.expected_identity(
         port=40000, host_pid=4000, host_start_ticks=77,

@@ -56,7 +56,7 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
 
     async def retire() -> None:
         try:
-            await owner._readback_cleanup.retire(settle_readbacks, CLOSE_TIMEOUT)
+            await owner._readback_cleanup.retire(settle_readbacks, None)
         finally:
             await settle()
 
@@ -64,7 +64,9 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
     task = owner._close_task
     if task is None or task.done():
         task = owner._close_task = retain_cleanup(asyncio.create_task(retire()))
-    await asyncio.shield(task)
+    done, _ = await asyncio.wait({task}, timeout=CLOSE_TIMEOUT)
+    if done:
+        task.result()
 
 
 class GeneratedForwardUnavailable(TransportUnavailableError):
@@ -273,7 +275,9 @@ async def verify_forward_peer(
     if readback is None:
         result = await far_side_client.inspect(host, port, auth, expected)
     else:
-        result = await far_side_client.inspect(host, port, auth, expected, timeout=readback.deadline.remaining())
+        result = await far_side_client.inspect(
+            host, port, auth, expected, timeout=readback.deadline.remaining(), include_attachment=True,
+        )
         snapshot = result.get("snapshot")
         if (
             result.get("state") != "responsive" or result.get("generation") != readback.generation

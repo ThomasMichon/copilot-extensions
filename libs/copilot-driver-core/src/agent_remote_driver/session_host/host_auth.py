@@ -52,7 +52,8 @@ MAC_BYTES = 32
 MAX_PREAUTH_FRAME = 512
 PREAUTH_DEADLINE_S = 5.0
 MAX_PREAUTH = 8
-PURPOSES = frozenset({"inspect", "attach", "terminate"})
+ATTACHMENT_INSPECTION = "inspect-attachment"
+PURPOSES = frozenset({"inspect", ATTACHMENT_INSPECTION, "attach", "terminate"})
 TERM_STATUSES = frozenset({"complete", "incomplete"})
 
 _LEN = struct.Struct(">I")
@@ -196,7 +197,7 @@ def op_args(purpose: str, last_acked: int | None) -> bytes:
         if type(last_acked) is not int or not 0 <= last_acked < 2**64:
             raise ValueError("attach needs a last-acked cursor")
         return str(last_acked).encode("ascii")
-    if purpose in ("inspect", "terminate") and last_acked is None:
+    if purpose in ("inspect", ATTACHMENT_INSPECTION, "terminate") and last_acked is None:
         return b""
     raise ValueError("unsupported purpose or arguments")
 

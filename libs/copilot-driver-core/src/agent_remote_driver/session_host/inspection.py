@@ -46,9 +46,8 @@ def hello_payload(
     if attachment_epoch is not None:
         value = {ATTACHMENT_EPOCH: attachment_epoch, "preference_receipt": receipt}
         payload = json.dumps(value, separators=(",", ":")).encode()
-        if len(payload) > MAX_RECEIPT_BYTES:
-            payload = json.dumps({**value, "preference_receipt": None}, separators=(",", ":")).encode()
-        return wire + payload
+        if len(payload) <= MAX_RECEIPT_BYTES:
+            return wire + payload
     return wire + (json.dumps(receipt).encode("utf-8")[:MAX_RECEIPT_BYTES] if receipt is not None else b"")
 
 

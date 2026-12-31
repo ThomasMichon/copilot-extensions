@@ -232,11 +232,12 @@ If ACP bulk delivery blocks the child reader, the last-frame age and sequence
 describe only what the Host has observed, not unread child output.
 
 The explicit in-process v2 attachment-evidence mode places the new
-attachment epoch in the attached connection's HELLO. Authenticated
-inspection then echoes the epoch of the currently live frontend, or
-`null` when it is unavailable. The epoch is scoped by the already
-authenticated Host generation and does not attest a native process
-or move the attachment. The default v2 wire and CLI remain unchanged.
+attachment epoch in the attached connection's HELLO when it fits with the
+original preference receipt; otherwise it preserves the legacy HELLO.
+Only an authenticated `inspect-attachment` request can observe a live epoch,
+or `null` when the frontend is unavailable. The epoch is scoped by the
+authenticated Host generation and does not attest a native process or move
+the attachment. Standard v2 inspection and the CLI remain unchanged.
 
 Older H1 Hosts reject the unknown first message without changing their frontend;
 inspection reports unsupported. Ordinary H1 attachment and legacy receiving

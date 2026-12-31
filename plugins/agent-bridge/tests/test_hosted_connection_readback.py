@@ -73,7 +73,7 @@ _PROFILE = (
     "changed-waiter", "slow-establishment", "slow-cleanup", "slow-export", "cleanup-retry",
     "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export",
     "no-attachment-epoch", "detached-frontend", "replaced-frontend", "same-forward-object", "retire-queued-export",
-    "retire-slow-tcp-probe",
+    "retire-slow-tcp-probe", "retire-active-probe",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: _Runner, case: str,
@@ -260,7 +260,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 if fail_close:
                     fail_close = False
                     raise OSError("fixture: candidate close refused")
-                if case in ("slow-cleanup", "retire-slow-tcp-probe"):
+                if case in ("slow-cleanup", "retire-slow-tcp-probe", "retire-active-probe"):
                     cleanup_started.set()
                     await finish_cleanup.wait()
                     cleanup_done.set()
@@ -297,6 +297,19 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert found is not None and result.occurrence == found[1] and found[0] is waiter
             assert result.acp_session_id == "synthetic-session"
             assert result.last_acked == server.ack_cursor == driver.last_acked
+        elif case == "retire-active-probe":
+            probing = asyncio.create_task(readback.readback_hosted_connection(venue, driver, Deadline(3)))
+            await asyncio.wait_for(cleanup_started.wait(), 1)
+            monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .04)
+            await asyncio.wait_for(venue.aclose(), 1)
+            assert venue._cleanup_locks[registration.session_id][0].locked()
+            assert not cleanup_done.is_set() and close_calls == 1
+            assert venue._close_task is not None and not venue._close_task.done()
+            finish_cleanup.set()
+            with pytest.raises(asyncio.CancelledError):
+                await probing
+            await asyncio.wait_for(asyncio.shield(venue._close_task), 1)
+            assert cleanup_done.is_set() and close_calls == 1
         elif case == "retire-queued-export":
             probing = asyncio.create_task(readback.readback_hosted_connection(venue, driver, Deadline(3)))
 
