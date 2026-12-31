@@ -8,7 +8,10 @@ import os
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+
+from zdd.private_protocol import Deadline
 
 from .transports import (
     HostRegistration, TransportUnavailableError, TunnelHandle, UnixForwardTunnel,
@@ -61,14 +64,25 @@ def owns_generated_forward(owner: DriverRemoteVenueTransport, tunnel: TunnelHand
     return entry is not None and entry[0] is owner._transport and entry[1] is tunnel and entry[2] is reg
 
 
+@dataclass(frozen=True)
+class ForwardReadback:
+    incumbent: TunnelHandle = field(repr=False)
+    generation: str = field(repr=False)
+    child_pid: int
+    cursor: int
+    deadline: Deadline = field(repr=False)
+
+
 async def establish_owned_forward(
-    owner: DriverRemoteVenueTransport, reg: HostRegistration,
+    owner: DriverRemoteVenueTransport, reg: HostRegistration, *, readback: ForwardReadback | None = None,
 ) -> TunnelHandle:
     """Establish and authenticate a route while the caller holds its session lock."""
     from .driver_transport import ForwardTunnel
 
     transport = owner._transport
     generated = bool(getattr(transport, "requires_forward_identity", False))
+    if readback is not None and not generated:
+        raise TransportUnavailableError("hosted-forward-unqualified")
     remote_port = reg.remote_port
     use_private = owner._forward_factory is None and os.name == "posix"
     tunnel: ForwardTunnel | UnixForwardTunnel
@@ -119,13 +133,25 @@ async def establish_owned_forward(
         )
         raise TransportUnavailableError(f"{description} ({type(exc).__name__})") from None
     if generated:
+        aliases_incumbent = False
         try:
-            await verify_forward_peer(tunnel, reg, owner._lookup_secret(reg.session_id, reg.launch_id))
+            if readback is not None and (
+                tunnel is readback.incumbent or tunnel_dial(tunnel) == tunnel_dial(readback.incumbent)
+            ):
+                aliases_incumbent = True
+                release, tunnel.on_close = tunnel.on_close, None
+                if release is not None:
+                    release()
+                raise TransportUnavailableError("hosted-forward-not-independent")
+            await verify_forward_peer(
+                tunnel, reg, owner._lookup_secret(reg.session_id, reg.launch_id), readback=readback,
+            )
             if owner._closing or owner._transport is not transport:
                 raise TransportUnavailableError("forward-owner-closing")
             owner._admitted_generated_forwards[id(tunnel)] = (transport, tunnel, reg)
         except BaseException:
-            await owner._close_or_retain(reg.session_id, tunnel)
+            if not aliases_incumbent:
+                await owner._close_or_retain(reg.session_id, tunnel)
             raise
     return tunnel
 
@@ -179,7 +205,8 @@ async def prepare_mesh_profile(metadata: dict[str, Any]) -> None:
 
 
 async def verify_forward_peer(
-    tunnel: TunnelHandle, registration: HostRegistration, secret: str | None,
+    tunnel: TunnelHandle, registration: HostRegistration, secret: str | None, *,
+    readback: ForwardReadback | None = None,
 ) -> None:
     """Authenticate the forwarded endpoint, not a separate SSH command route."""
     from agent_bridge.session_host import far_side_client, far_side_v2
@@ -190,9 +217,22 @@ async def verify_forward_peer(
     expected = far_side_v2.expected_identity(
         port=registration.remote_port, host_pid=registration.host_pid,
         host_start_ticks=registration.host_start_ticks, boot_id=registration.boot_id,
+        host_generation=readback.generation if readback is not None else None,
     )
     host, port = tunnel_dial(tunnel)
-    result = await far_side_client.inspect(host, port, auth, expected)
+    if readback is None:
+        result = await far_side_client.inspect(host, port, auth, expected)
+    else:
+        result = await far_side_client.inspect(host, port, auth, expected, timeout=readback.deadline.remaining())
+        snapshot = result.get("snapshot")
+        if (
+            result.get("state") != "responsive" or result.get("generation") != readback.generation
+            or type(snapshot) is not dict or snapshot.get("child_alive") is not True
+            or snapshot.get("child_pid") != readback.child_pid or snapshot.get("frontend_ack") != readback.cursor
+            or snapshot.get("max_seq") != readback.cursor
+        ):
+            raise TransportUnavailableError("hosted-forward-changed")
+        return
     if result.get("state") == "unavailable":
         raise GeneratedForwardUnavailable("Generated mesh forward could not reach the recorded Host")
     if result.get("state") != "responsive":

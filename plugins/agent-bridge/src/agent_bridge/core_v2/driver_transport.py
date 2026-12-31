@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from remote_login_shell import is_posix_login_shell, wrap_login_shell
 
 from agent_bridge.session_host import far_side_client, far_side_v2
+from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 
 from .transports import (
     HostRegistration,
@@ -421,6 +422,7 @@ class DriverRemoteVenueTransport:
         self._remote_bundle_path: str | None = None
         self._secrets: dict[tuple[str, str], str] = {}
         self._admitted_generated_forwards: dict[int, tuple[object, TunnelHandle, HostRegistration]] = {}
+        self._readback_cleanup = DeferredCleanup()
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None

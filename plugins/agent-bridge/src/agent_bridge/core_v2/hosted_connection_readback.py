@@ -11,15 +11,16 @@ from zdd.private_protocol import Deadline
 
 from ..acp_client import AcpClient
 from ..acp_current_requests import PendingOccurrence
-from ..session_host import far_side_client, far_side_v2
+from ..committed_cleanup import run_held
+from ..session_host import far_side_client
 from ..session_host.acp_adapter import AcpStreams
 from ..session_host.ssh_destination import SshDestinationError, SshTransportError
 from ..session_host.ssh_transport import MeshSshTransport
 from .acp_driver import AcpSessionDriver
 from .driver_transport import DriverRemoteVenueTransport
-from .mesh_profile import _read_owner_export, establish_owned_forward, owns_generated_forward
+from .mesh_profile import ForwardReadback, _read_owner_export, establish_owned_forward, owns_generated_forward
 from .reconciler import ConnectedHost
-from .transports import HostRegistration, TransportUnavailableError, TunnelHandle, tunnel_dial
+from .transports import HostRegistration, TransportUnavailableError, TunnelHandle
 
 
 @dataclass(frozen=True)
@@ -126,65 +127,48 @@ async def readback_hosted_connection(
         raise TransportUnavailableError("hosted-forward-owner-mismatch")
     if registration.boot_id is None or registration.host_start_ticks is None:
         raise TransportUnavailableError("hosted-forward-unqualified")
-    secret = transport._lookup_secret(registration.session_id, registration.launch_id)
-    if secret is None:
-        raise TransportUnavailableError("hosted-forward-unqualified")
-    auth = far_side_v2.make_auth(secret, registration.session_id, registration.launch_id)
-    expected = far_side_v2.expected_identity(
-        port=registration.remote_port, host_pid=registration.host_pid,
-        host_start_ticks=registration.host_start_ticks, boot_id=registration.boot_id,
-        host_generation=original.readback.generation,
+    probe = ForwardReadback(
+        original.tunnel, original.readback.generation, original.child_pid, original.readback.last_acked, deadline,
     )
-    lock = transport._borrow_cleanup_lock(registration.session_id)
-    try:
-        await asyncio.wait_for(lock.acquire(), deadline.remaining())
+
+    async def attempt() -> HostedConnectionReadback:
+        lock = transport._borrow_cleanup_lock(registration.session_id)
         try:
-            if transport._closing or transport._unclosed_tunnels.get(registration.session_id):
-                raise TransportUnavailableError("hosted-forward-unqualified")
-            profile = await _export_resolution(mesh, deadline)
-            try:
-                await mesh.verify_generated_resolution(profile, timeout=deadline.remaining())
-            except (SshDestinationError, SshTransportError):
-                raise TransportUnavailableError("hosted-forward-resolution-changed") from None
-            _require_same(driver, original)
-            if transport._closing or transport._transport is not mesh or not owns_generated_forward(
-                transport, original.tunnel, registration,
-            ):
-                raise TransportUnavailableError("hosted-forward-unqualified")
-            candidate = await asyncio.wait_for(
-                establish_owned_forward(transport, registration), deadline.remaining(),
-            )
-            if candidate is original.tunnel:
-                raise TransportUnavailableError("hosted-forward-not-independent")
-            independent = True
-            try:
-                host, port = tunnel_dial(candidate)
-                independent = (host, port) != tunnel_dial(original.tunnel)
-                if not independent:
-                    raise TransportUnavailableError("hosted-forward-not-independent")
-                result = await far_side_client.inspect(host, port, auth, expected, timeout=deadline.remaining())
-                snapshot = result.get("snapshot")
-                if (
-                    result.get("state") != "responsive" or result.get("generation") != original.readback.generation
-                    or type(snapshot) is not dict or snapshot.get("child_alive") is not True
-                    or snapshot.get("child_pid") != original.child_pid
-                    or snapshot.get("frontend_ack") != original.readback.last_acked
-                    or snapshot.get("max_seq") != original.readback.last_acked
+            async with lock:
+                if transport._closing or transport._unclosed_tunnels.get(registration.session_id):
+                    raise TransportUnavailableError("hosted-forward-unqualified")
+                profile = await _export_resolution(mesh, deadline)
+                try:
+                    await mesh.verify_generated_resolution(profile, timeout=deadline.remaining())
+                except (SshDestinationError, SshTransportError):
+                    raise TransportUnavailableError("hosted-forward-resolution-changed") from None
+                _require_same(driver, original)
+                if transport._closing or transport._transport is not mesh or not owns_generated_forward(
+                    transport, original.tunnel, registration,
                 ):
-                    raise TransportUnavailableError("hosted-forward-changed")
-            finally:
-                if independent and not await transport._close_or_retain(registration.session_id, candidate):
+                    raise TransportUnavailableError("hosted-forward-unqualified")
+                candidate = await establish_owned_forward(transport, registration, readback=probe)
+                closed, interrupted = await run_held(
+                    lambda: transport._close_or_retain(registration.session_id, candidate), "hosted-readback",
+                )
+                if interrupted:
+                    raise asyncio.CancelledError
+                if not closed:
                     raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
-            if await _export_resolution(mesh, deadline) != profile:
-                raise TransportUnavailableError("hosted-forward-resolution-changed")
-            deadline.remaining()
-            if transport._closing or transport._transport is not mesh or not owns_generated_forward(
-                transport, original.tunnel, registration,
-            ):
-                raise TransportUnavailableError("hosted-forward-unqualified")
-            _require_same(driver, original)
-            return original.readback
+                if await _export_resolution(mesh, deadline) != profile:
+                    raise TransportUnavailableError("hosted-forward-resolution-changed")
+                deadline.remaining()
+                if transport._closing or transport._transport is not mesh or not owns_generated_forward(
+                    transport, original.tunnel, registration,
+                ):
+                    raise TransportUnavailableError("hosted-forward-unqualified")
+                _require_same(driver, original)
+                return original.readback
         finally:
-            lock.release()
-    finally:
-        transport._release_cleanup_lock(registration.session_id)
+            transport._release_cleanup_lock(registration.session_id)
+
+    timeout = deadline.remaining()
+    try:
+        return await transport._readback_cleanup.within(attempt(), timeout)
+    except (TimeoutError, asyncio.TimeoutError):
+        raise TransportUnavailableError("hosted-forward-deadline") from None

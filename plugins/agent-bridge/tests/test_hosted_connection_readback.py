@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -18,10 +19,9 @@ from agent_bridge.core_v2 import hosted_connection_readback as readback, mesh_pr
 from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, ForwardTunnel
 from agent_bridge.core_v2.reconciler import ConnectedHost
-from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TransportUnavailableError
+from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
 from agent_bridge.session_host import far_side_client
 from agent_bridge.session_host.ssh_transport import MeshSshTransport
-from test_acp_current_requests import permission
 from test_session_host_v2_auth import _auth, _expected
 
 pytestmark = [
@@ -33,11 +33,26 @@ pytestmark = [
 
 _ACP = """
 import json, sys
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+prompt = None
 for raw in sys.stdin:
     request = json.loads(raw)
     if request.get("method") == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
-            "result": {"protocolVersion": 1, "agentCapabilities": {}}}), flush=True)
+        send({"id": request["id"], "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif request.get("method") == "session/prompt":
+        prompt = request["id"]
+        send({"id": "original-permission", "method": "session/request_permission", "params": {
+            "sessionId": "synthetic-session",
+            "toolCall": {"toolCallId": "permission-tool", "title": "Synthetic permission"},
+            "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}],
+        }})
+    elif request.get("id") == "original-permission":
+        with open(sys.argv[1], "a", encoding="utf-8") as evidence:
+            evidence.write(json.dumps(request) + "\\n")
+        if prompt is not None:
+            send({"id": prompt, "result": {"stopReason": "end_turn"}})
+            prompt = None
 """
 
 _PROFILE = (
@@ -50,15 +65,16 @@ _PROFILE = (
 @pytest.mark.parametrize("case", [
     "same", "unknown", "changed-profile", "late-profile", "missing-profile", "foreign-owner",
     "same-endpoint", "changed-host", "changed-cursor", "lost-owner",
-    "changed-waiter",
+    "changed-waiter", "slow-establishment", "slow-cleanup",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     profile = GeneratedHostProfile("mesh-fixture", "a" * 64, _PROFILE)
     mesh = MeshSshTransport("mesh-fixture", generated=profile)
+    replies = tmp_path / "child-replies"
     child = await asyncio.create_subprocess_exec(
-        sys.executable, "-c", _ACP, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        sys.executable, "-c", _ACP, str(replies), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
     auth = _auth()
@@ -89,12 +105,16 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         )
         selected_venue.register_secret(auth.sid, auth.launch_id, auth.key.hex())
     driver: AcpSessionDriver | None = None
-    waiter_task: asyncio.Task[object] | None = None
+    prompt_task: asyncio.Task[object] | None = None
     opened = 0
     verified = 0
-    closed: list[DirectTunnel] = []
+    inspected = 0
+    closed = 0
     relay: asyncio.Server | None = None
     relay_done = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    cleanup_done = asyncio.Event()
     generation = server._inspection_generation
     try:
         attachment = await far_side_client.open_attach("127.0.0.1", port, auth, _expected(port), last_acked=0)
@@ -111,18 +131,21 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         client = driver.acp_client
         assert type(client) is AcpClient
         if case != "unknown":
-            waiter_task = await permission(client)
+            async def prompt() -> object:
+                return await client.send_prompt("proof")
+
+            prompt_task = asyncio.create_task(prompt())
+
+            async def expect_waiter() -> None:
+                while (
+                    client._pending_permission_future is None
+                    or server.ack_cursor != server.max_seq or driver.last_acked != server.ack_cursor
+                ):
+                    await asyncio.sleep(.005)
+
+            await asyncio.wait_for(expect_waiter(), 3)
         waiter = client._pending_permission_future
         assert client.current_requests.snapshot(client).availability == "unknown"
-
-        class Candidate(DirectTunnel):
-            async def close(self) -> None:
-                closed.append(self)
-                assert relay is not None
-                relay.close()
-                await relay.wait_closed()
-                if case != "same-endpoint":
-                    await asyncio.wait_for(relay_done.wait(), 2)
 
         async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             peer_reader, peer_writer = await asyncio.open_connection("127.0.0.1", port)
@@ -157,26 +180,54 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             verified += 1
             return 0, "", ""
 
-        async def open_forward(owner: DriverRemoteVenueTransport, reg: HostRegistration) -> DirectTunnel:
-            nonlocal opened, relay
-            assert owner is selected_venue and reg is registration
-            opened += 1
-            if case == "changed-host":
-                server._inspection_generation = "0" * 32
-            elif case == "changed-cursor":
-                server._ack_cursor += 1
-            elif case == "changed-waiter":
-                assert client._pending_permission_id is not None
-                client.resolve_permission(client._pending_permission_id, "allow")
-            elif case == "lost-owner":
-                assert isinstance(incumbent, ForwardTunnel) and incumbent.on_close is not None
-                incumbent.on_close()
-            if case == "same-endpoint":
-                return Candidate("127.0.0.1", port)
-            relay = await asyncio.start_server(proxy, "127.0.0.1", 0)
-            return Candidate("127.0.0.1", int(relay.sockets[0].getsockname()[1]))
+        class Candidate:
+            async def establish(self) -> int:
+                nonlocal opened, relay
+                opened += 1
+                if case == "slow-establishment":
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        cleanup_started.set()
+                        await finish_cleanup.wait()
+                        cleanup_done.set()
+                        raise
+                if case == "changed-host":
+                    server._inspection_generation = "0" * 32
+                elif case == "changed-cursor":
+                    server._ack_cursor += 1
+                elif case == "changed-waiter":
+                    assert client._pending_permission_id is not None
+                    client.resolve_permission(client._pending_permission_id, "allow")
+                elif case == "lost-owner":
+                    assert isinstance(incumbent, ForwardTunnel) and incumbent.on_close is not None
+                    incumbent.on_close()
+                if case == "same-endpoint":
+                    return port
+                relay = await asyncio.start_server(proxy, "127.0.0.1", 0)
+                return int(relay.sockets[0].getsockname()[1])
 
-        monkeypatch.setattr(readback, "establish_owned_forward", open_forward)
+            async def cancel(self) -> None:
+                nonlocal closed
+                if case == "slow-cleanup":
+                    cleanup_started.set()
+                    await finish_cleanup.wait()
+                    cleanup_done.set()
+                closed += 1
+                assert relay is not None
+                relay.close()
+                await relay.wait_closed()
+                await asyncio.wait_for(relay_done.wait(), 2)
+
+        original_inspection = server._inspection_snapshot
+
+        def inspection() -> dict[str, object]:
+            nonlocal inspected
+            inspected += 1
+            return original_inspection()
+
+        monkeypatch.setattr(server, "_inspection_snapshot", inspection)
+        monkeypatch.setattr(selected_venue, "_forward_factory", lambda *_: Candidate())
         monkeypatch.setattr(readback, "_read_owner_export", export)
         monkeypatch.setattr(selected_mesh, "run", verify)
         if case == "same":
@@ -187,22 +238,39 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert result.last_acked == server.ack_cursor == driver.last_acked
         else:
             with pytest.raises(TransportUnavailableError, match="hosted-"):
-                await readback.readback_hosted_connection(selected_venue, driver, Deadline(3))
+                budget = .4 if case.startswith("slow-") else 3.0
+                await asyncio.wait_for(readback.readback_hosted_connection(selected_venue, driver, Deadline(budget)), 1.5)
+        if case.startswith("slow-"):
+            await asyncio.wait_for(cleanup_started.wait(), 2)
+            remaining_lock = venue._cleanup_locks[registration.session_id][0]
+            assert remaining_lock.locked()
+            assert not cleanup_done.is_set() and venue._readback_cleanup.pending == 1
+            finish_cleanup.set()
+            await asyncio.wait_for(cleanup_done.wait(), 2)
+            async with remaining_lock:
+                pass
         assert opened == verified == int(case not in ("unknown", "changed-profile", "missing-profile", "foreign-owner"))
-        assert len(closed) == opened - int(case == "same-endpoint")
+        assert closed == opened - int(case in ("same-endpoint", "slow-establishment"))
+        assert inspected == opened - int(case in ("same-endpoint", "changed-host", "slow-establishment"))
         assert driver.acp_client is client and driver._connected is connected
         assert connected.tunnel is incumbent and connected.attachment is attachment
         assert server._front is not None and not server._front.closed
         if waiter is not None and case != "changed-waiter":
             assert waiter is client._pending_permission_future and not waiter.done()
+            assert not replies.exists() and client._pending_permission_id is not None
+            assert client.resolve_permission(client._pending_permission_id, "allow")
+        if prompt_task is not None:
+            await asyncio.wait_for(prompt_task, 3)
+            assert [json.loads(line)["id"] for line in replies.read_text().splitlines()] == ["original-permission"]
     finally:
+        finish_cleanup.set()
         server._inspection_generation = generation
         if relay is not None:
             relay.close()
             await relay.wait_closed()
-        if waiter_task is not None:
-            waiter_task.cancel()
-            await asyncio.gather(waiter_task, return_exceptions=True)
+        if prompt_task is not None:
+            prompt_task.cancel()
+            await asyncio.gather(prompt_task, return_exceptions=True)
         if driver is not None:
             await driver.close()
         if selected_venue is not venue:
