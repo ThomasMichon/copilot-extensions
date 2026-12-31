@@ -791,7 +791,11 @@ def _resolve_app_slot_launch(
     python: Path | None = None
     for sub in ("Scripts/python.exe", "bin/python") if os.name == "nt" else ("bin/python", "Scripts/python.exe"):
         candidate = venv_dir / sub
-        if _is_ordinary_path(candidate, directory=False) and (os.name == "nt" or os.access(candidate, os.X_OK)):
+        if (
+            _is_ordinary_path(candidate.parent, directory=True)
+            and _is_ordinary_path(candidate, directory=False)
+            and (os.name == "nt" or os.access(candidate, os.X_OK))
+        ):
             python = candidate
             break
     if python is None:
@@ -801,12 +805,16 @@ def _resolve_app_slot_launch(
 
     try:
         canonical_root = app_root.resolve(strict=True)
+        canonical_slot = slot_dir.resolve(strict=True)
+        canonical_venv = venv_dir.resolve(strict=True)
         canonical_python = python.resolve(strict=True)
         canonical_entry = entry_script.resolve(strict=True)
         canonical_app_json = app_json_path.resolve(strict=True)
-        canonical_python.relative_to(canonical_root)
-        canonical_entry.relative_to(canonical_root)
-        canonical_app_json.relative_to(canonical_root)
+        canonical_slot.relative_to(canonical_root)
+        canonical_venv.relative_to(canonical_slot)
+        canonical_python.relative_to(canonical_venv)
+        canonical_entry.relative_to(canonical_slot)
+        canonical_app_json.relative_to(canonical_slot)
         meta = json.loads(canonical_app_json.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         return None
