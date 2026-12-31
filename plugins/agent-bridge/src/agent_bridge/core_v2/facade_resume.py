@@ -446,7 +446,8 @@ class _FacadeResumeMixin:
                         raise SessionBusyError(sid, busy)
         on_stop = None if check_idle is not None else lambda: self._admit_stop_turn(sid, cancel_turn=True, ending=True)
         return await actor._stop_for_end(
-            dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None, on_stop=on_stop,
+            dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
+            on_stop=on_stop, require_incumbent=not force,
         )
 
     def _require_end_not_busy(

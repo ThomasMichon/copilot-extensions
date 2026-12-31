@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -605,6 +606,87 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="the native Host handshake requires Linux identity")
+async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.acp_client import AcpClient
+    from agent_bridge.db import Database
+    from agent_bridge.session_host import far_side_client
+    from agent_bridge.session_manager import SessionBusyError, SessionManager
+    from agent_remote_driver.session_host.host import SessionHost
+    from test_far_side_client import _auth, _expected, _LOOPBACK
+    from test_session_host import _as_child, _FakeChild
+    from test_session_host_v2_shutdown import _subreaper
+    from test_session_quiescence_and_reattach import _emit_settled_tool
+
+    _stub_v2_platform(monkeypatch)
+    _subreaper(monkeypatch, set())
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    db = Database(tmp_path / "bridge.db")
+    registry = SessionRegistryStore(tmp_path / "registry.db")
+    incumbent = AcpClient()
+    child = _FakeChild()
+    arriving = True
+    server = SessionHost(_as_child(child), v2_auth=_auth())
+    try:
+        port = await server.serve(port=0)
+        class TrackedDriver(_FakeDriver):
+            acp_client = incumbent
+
+            async def close(self) -> None:
+                incumbent._activity.clear()
+                await super().close()
+
+        class LateActivity(_FakeTransport):
+            async def stop_exact_host(
+                self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]],
+            ) -> bool:
+                async def on_authenticated() -> None:
+                    nonlocal arriving
+                    if arriving:
+                        arriving = False
+                        _emit_settled_tool(
+                            incumbent, tool_call_id="late-shell", title="bash",
+                            raw_input={"command": "fixture", "mode": "async"},
+                            output_text="Command started in background with shellId: late",
+                        )
+                    await before_dispatch()
+
+                if await far_side_client.terminate(
+                    _LOOPBACK, port, _auth(), _expected(port), before_dispatch=on_authenticated,
+                ) != ("complete", 0):
+                    return False
+                return await self.stop_host(reg)
+
+        transport = LateActivity()
+        engine = SessionEngine(
+            tmp_path / "ops.db", reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+            driver_factory=lambda connected: TrackedDriver(connected, registry),
+        )
+        facade = CoreV2SessionFacade(
+            legacy_manager=SessionManager(db, defer_rehydrate=True), engine=engine, registry=registry,
+            transport_factory=lambda _sid, _meta: transport, enabled=True,
+        )
+        try:
+            sid = (await facade.start_session(session_id="late-authenticated-activity", cwd=str(tmp_path))).session_id
+            with pytest.raises(SessionBusyError, match="shell:late"):
+                await facade.end_session_if_idle(sid, dedup_key="late-activity")
+            receipt = engine._store.get(scope=f"session:{sid}", dedup_key="late-activity")
+            assert receipt is not None and receipt.status.value == "pending" and receipt.result is None
+            assert incumbent.active_background_shells == ["late"] and not child.killed and sid in transport.registrations
+            incumbent._activity.clear()
+            assert (await facade.end_session_if_idle(sid, dedup_key="late-activity")).status.value == "ended"
+            assert transport.stop_calls == 1 and sid not in transport.registrations
+        finally:
+            await facade.shutdown_core_v2()
+    finally:
+        await server.close()
         db.close()
 
 

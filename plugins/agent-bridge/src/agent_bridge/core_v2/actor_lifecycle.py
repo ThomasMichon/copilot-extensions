@@ -140,6 +140,7 @@ class _SessionActorLifecycleMixin:
     async def _stop_for_end(
         self, *, dedup_key: str, launch_id: str | None,
         admit: Callable[[], None], if_idle: bool = False, on_stop: Callable[[], None] | None = None,
+        require_incumbent: bool = True,
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
 
@@ -177,16 +178,31 @@ class _SessionActorLifecycleMixin:
                     verify_admission()
                     actor._preserve_end_ownership = True
                     dispatched = False
+                    incumbent = actor.driver
+                    client = getattr(incumbent, "acp_client", None)
+                    connection = getattr(client, "_connection", None)
+
+                    def check_incumbent() -> None:
+                        if require_incumbent and incumbent is not None and (
+                            actor.driver is not incumbent or getattr(incumbent, "acp_client", None) is not client
+                            or getattr(client, "_connection", None) is not connection
+                            or any(getattr(incumbent, flag, False) for flag in (
+                                "_closed", "_client_closed", "_streams_closed", "_transport_lost_seen",
+                            ))
+                        ):
+                            raise SessionBusyError(actor.session_id, ["hosted_activity_unavailable"])
 
                     async def before_dispatch() -> None:
                         nonlocal dispatched
                         if reg is not None:
+                            check_incumbent()
                             verify_admission()
                             mark = coordinator._store.set_end_stop_attempted
                             await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=asdict(reg))
                             try:
                                 if actor._launch_id != reg.launch_id or actor._ensure_lock.locked():
                                     raise TransportUnavailableError("session-end-launch-changed")
+                                check_incumbent()
                                 verify_admission()
                             except Exception:
                                 await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=None)
@@ -445,7 +461,8 @@ class _SessionActorLifecycleMixin:
 
         # A keyed end may prove absence; unlike ordinary stop it must not rediscover a Host.
         reg = actor._registration if end_registration is None else end_registration[0]
-        await actor._close_local_connection()
+        if end_registration is None or reg is None:
+            await actor._close_local_connection()
         if end_registration is None and reg is None and (
             actor._launch_id is not None or actor._ensure_lock.locked() or not actor._confirmed_stopped
         ):
@@ -476,6 +493,8 @@ class _SessionActorLifecycleMixin:
                 raise TransportUnavailableError(
                     f"SessionHost stop was not confirmed for launch {reg.launch_id}"
                 )
+            if end_registration is not None:
+                await actor._close_local_connection()
         actor._registration = None
         actor._launch_id = None
         actor._state = SessionState.STOPPED

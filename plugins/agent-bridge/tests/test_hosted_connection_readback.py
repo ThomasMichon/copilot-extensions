@@ -249,17 +249,17 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
         async def empty(_session_id: str) -> list[HostRegistration]:
             return []
 
-        async def close_not_yet() -> None:
-            raise OSError("fixture: incumbent close is pending")
+        async def setup_not_yet(*_args: object, **_kwargs: object) -> bool:
+            raise OSError("fixture: forward setup is pending")
 
         monkeypatch.setattr(transport, "list_registrations", empty)
         with monkeypatch.context() as patch:
-            patch.setattr(actor.driver, "close", close_not_yet, raising=False)
-            with pytest.raises(TransportUnavailableError, match="incumbent close is pending"):
+            patch.setattr(transport, "stop_exact_host", setup_not_yet, raising=False)
+            with pytest.raises(TransportUnavailableError, match="forward setup is pending"):
                 await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
             pending = engine._store.get(scope="session:known-end", dedup_key="known-end")
             assert pending is not None and pending.status.value == "pending" and pending.result is None
-            assert not transport.stops
+            assert not transport.stops and actor.driver is not None
         snap = await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
         assert snap.state is SessionState.STOPPED and not transport.registrations
     finally:
@@ -1054,10 +1054,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
                     async def stop_rediscovered(
                         *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
-                        on_stop: Callable[[], None] | None,
+                        on_stop: Callable[[], None] | None, require_incumbent: bool,
                     ) -> SessionSnapshot:
                         nonlocal snapshot
-                        assert if_idle and launch_id == "rediscovered" and on_stop is None
+                        assert if_idle and launch_id == "rediscovered" and on_stop is None and require_incumbent
                         admit()
                         with OperationStore(tmp_path / "end-operations.db") as reopened:
                             receipt = reopened.get(scope=target_scope, dedup_key=dedup_key)
@@ -1093,10 +1093,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
                     async def stop_for_reaper(
                         *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
-                        on_stop: Callable[[], None] | None,
+                        on_stop: Callable[[], None] | None, require_incumbent: bool,
                     ) -> SessionSnapshot:
                         nonlocal snapshot
-                        assert dedup_key.startswith("idle-retire:") and launch_id == "zero-turn-launch" and if_idle and on_stop is None
+                        assert dedup_key.startswith("idle-retire:") and launch_id == "zero-turn-launch"
+                        assert if_idle and on_stop is None and require_incumbent
                         admit()
                         actor.driver, snapshot = None, stopped
                         return stopped
