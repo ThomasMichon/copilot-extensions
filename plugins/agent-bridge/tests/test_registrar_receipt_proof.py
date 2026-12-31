@@ -11,6 +11,8 @@ from __future__ import annotations
 import multiprocessing
 import os
 import secrets
+import select
+import socket
 import sys
 import tempfile
 import time
@@ -26,7 +28,7 @@ import pytest
 from agent_remote_driver.session_host.far_frontend import FrontendReceipt
 from zdd.diagnostics import process_start_time
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
-from zdd.private_unix import UnixListener, connect
+from zdd.private_unix import UnixChannel, UnixListener, connect
 
 pytestmark = [
     pytest.mark.portfolio_tier("T2"),
@@ -83,6 +85,18 @@ def _different_correlation(correlation: bytes) -> bytes:
     return bytes([correlation[0] ^ 1]) + correlation[1:]
 
 
+def _require_request_end(channel: UnixChannel, deadline: Deadline) -> None:
+    # Inspect the test socket's read half without closing its reply half on EOF.
+    while True:
+        channel.check_peer(deadline)
+        readable, _, _ = select.select([channel._socket], [], [], deadline.wait_slice())
+        if readable:
+            if channel._socket.recv(1, socket.MSG_PEEK):
+                raise PrivateIPCError(Refusal.PROTOCOL)
+            channel.check_peer(deadline)
+            return
+
+
 def _registrar(
     path: Path, grant: _Grant, observed: FrontendReceipt | None, exchanges: int, report: _HarnessSignal,
     wrong_echo: bool,
@@ -98,7 +112,7 @@ def _registrar(
                     if channel.read_exact(len(_REQUEST_SIZE), budget) != _REQUEST_SIZE:
                         raise PrivateIPCError(Refusal.PROTOCOL)
                     correlation = channel.read_exact(_CORRELATION_SIZE, budget)
-                    channel.check_peer(budget)
+                    _require_request_end(channel, budget)
                     if correlation != grant.correlation or used:
                         verdict = _Verdict.REFUSED
                     elif time.monotonic() >= grant.valid_until:
@@ -164,6 +178,7 @@ def _qualify(
     try:
         with closing(connect(path, issuer, budget)) as channel:
             channel.write_all(_REQUEST_SIZE + correlation, budget)
+            channel._socket.shutdown(socket.SHUT_WR)
             reply = channel.read_exact(_CORRELATION_SIZE + 1, budget)
             channel.check_peer(budget)
             if reply[:-1] != correlation:
@@ -242,12 +257,15 @@ def test_receipt_requires_fresh_authority_binding_and_the_same_near_observation(
         assert endpoint.report.poll(2) and endpoint.report.recv() == lookups
 
 
-def test_extra_bytes_are_not_a_proof_request() -> None:
+@pytest.mark.parametrize("valid_prefix", [False, True])
+def test_extra_bytes_are_not_a_proof_request(valid_prefix: bool) -> None:
     grant = _sample_grant()
     with _fixture(grant, grant.expected) as endpoint:
         budget = Deadline(2)
         with closing(connect(endpoint.path, endpoint.peer, budget)) as channel:
-            channel.write_all(bytes([_CORRELATION_SIZE + 1]) + grant.correlation + b"x", budget)
+            prefix = _REQUEST_SIZE if valid_prefix else bytes([_CORRELATION_SIZE + 1])
+            channel.write_all(prefix + grant.correlation + b"x", budget)
+            channel._socket.shutdown(socket.SHUT_WR)
             with pytest.raises(PrivateIPCError) as refused:
                 channel.read_exact(1, budget)
             assert refused.value.reason in (Refusal.CLOSED, Refusal.IO)
