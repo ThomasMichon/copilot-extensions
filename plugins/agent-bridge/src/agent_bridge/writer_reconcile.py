@@ -42,7 +42,7 @@ from zdd.cutover_lock import CutoverLock, CutoverLockedError
 from .client import BridgeClient
 from .config import config_dir
 from .routing_state import active_route_is_forward
-from .serving_reconcile import _previous_has_exited, existing_auth_token
+from .serving_reconcile import ServingReconcileError, existing_auth_token
 
 
 def _core() -> ModuleType:
@@ -59,13 +59,35 @@ _SUPPORTED_STATES = frozenset({"started", "draining", "flipped", "rolled_back", 
 
 
 def _process_confirmed_exited(pid: int, start_time: str) -> bool:
+    """Read-only original-identity exit proof; distinguishes exit/PID reuse from unavailable evidence."""
     try:
-        with process_exit.open_process(pid, start_time, allow_exited=True) as ref:
-            return ref.wait(0)
-    except OSError as exc:
-        if exc.errno == errno.ESRCH or getattr(exc, "winerror", None) == 87:
-            return True
-        raise
+        return process_exit.observe_original_exit(pid, start_time) is True
+    except (OSError, ValueError, RuntimeError, NotImplementedError):
+        return False
+
+
+def _previous_confirmed_exited(previous: object) -> bool:
+    ep = routing.Endpoint.from_dict(previous) if isinstance(previous, dict) else None
+    if ep is None or type(ep.pid) is not int or ep.pid <= 0 or not ep.process_start_time:
+        return False
+    return _process_confirmed_exited(ep.pid, ep.process_start_time)
+
+
+def _read_auth_token(root: Path) -> str:
+    try:
+        return existing_auth_token(root)
+    except ServingReconcileError as exc:
+        raise WriterReconcileError(str(exc)) from exc
+
+
+def _cutover_requested_drain(record: dict[str, Any]) -> bool:
+    """True only when the retained breadcrumb proves this cutover requested predecessor drain."""
+    req = record.get("predecessor_drain_requested")
+    if req is False:
+        return False
+    if req is True:
+        return True
+    return record.get("state") in {"draining", "flipped"}
 
 
 def _port_is_listening(host: str, port: int, *, timeout: float = 1.0) -> bool:
@@ -122,7 +144,8 @@ def _verify_active_writer(
     record: dict[str, Any],
     core: ModuleType,
 ) -> tuple[routing.Endpoint, process_exit.ProcessExitReference, bool]:
-    """Verify the single local active writer and undrain only a proven stranded old survivor."""
+    """Read-only active writer check; returns ``(endpoint, native_ref, needs_undrain)`` without mutating."""
+    _ = root
     active_raw = table.get("active")
     if active_route_is_forward(active_raw):
         raise WriterReconcileError("active route is forwarded; no local writer to reconcile")
@@ -148,7 +171,7 @@ def _verify_active_writer(
         raise WriterReconcileError("active daemon native process identity is unverified")
 
     previous_raw = table.get("previous")
-    if previous_raw is not None and not _previous_has_exited(previous_raw):
+    if previous_raw is not None and not _previous_confirmed_exited(previous_raw):
         raise WriterReconcileError(
             "previous generation daemon has not positively exited; single-writer custody unverified"
         )
@@ -172,40 +195,57 @@ def _verify_active_writer(
         ):
             raise WriterReconcileError("active daemon health or slot ownership is unverified")
 
-        undrained = False
+        needs_undrain = False
         if health.get("draining") is True:
             if not _endpoint_matches_old(active_ep, record.get("old")):
                 raise WriterReconcileError(
                     "active daemon is draining but does not match this cutover's old survivor"
                 )
-            token = existing_auth_token(root)
-            client = BridgeClient(active_ep.base_url, token, timeout=10, connect_grace=0)
-            resp = client.undrain()
-            if not isinstance(resp, dict) or resp.get("draining") is not False:
-                raise WriterReconcileError("stranded active survivor did not acknowledge undrain")
-            health_after = core._service_health_on_port(active_ep.port, host=active_ep.client_host)
-            if not isinstance(health_after, dict) or health_after.get("draining") is not False:
-                raise WriterReconcileError("stranded active survivor remained draining after undrain")
-            undrained = True
+            if not _cutover_requested_drain(record):
+                raise WriterReconcileError(
+                    "active daemon is draining, but this cutover did not request predecessor drain"
+                )
+            needs_undrain = True
         elif health.get("draining") is not False:
             raise WriterReconcileError("active daemon drain state is unknown")
-        return active_ep, active_ref, undrained
+        return active_ep, active_ref, needs_undrain
     except Exception:
         active_ref.close()
         raise
 
 
-def _retire_verified_passive(
+def _undrain_active_survivor(
     root: Path,
+    table: dict[str, Any],
+    active_ep: routing.Endpoint,
+    core: ModuleType,
+) -> None:
+    """Reopen admission on a proven cutover-drained old survivor after preflight checks pass."""
+    if routing.read_table(root, strict=True) != table:
+        raise WriterReconcileError("active routing changed before undraining stranded survivor")
+    token = _read_auth_token(root)
+    client = BridgeClient(active_ep.base_url, token, timeout=10, connect_grace=0)
+    resp = client.undrain()
+    if not isinstance(resp, dict) or resp.get("draining") is not False:
+        raise WriterReconcileError("stranded active survivor did not acknowledge undrain")
+    health_after = core._service_health_on_port(active_ep.port, host=active_ep.client_host)
+    if not isinstance(health_after, dict) or health_after.get("draining") is not False:
+        raise WriterReconcileError("stranded active survivor remained draining after undrain")
+
+
+def _probe_passive_candidate(
     table: dict[str, Any],
     record: dict[str, Any],
     active_ep: routing.Endpoint,
     receipts: list[tuple[Path, int, str]],
     core: ModuleType,
-    *,
-    shutdown_timeout: float = 10.0,
-) -> dict[str, Any] | None:
-    """Verify and retire any abandoned never-promoted passive daemon on ``new_port`` / ``new_pid``."""
+) -> tuple[int, str, int] | None:
+    """Read-only verification of any abandoned passive candidate on ``new_port`` / ``new_pid``.
+
+    Returns ``(passive_pid, passive_start, new_port)`` when a verified unpromoted passive
+    is live on ``new_port`` and safe to retire, or ``None`` when no passive remains live.
+    Fails closed without mutation on any unverified listener or live unverified ``new_pid``.
+    """
     new_port = record.get("new_port")
     new_pid_rec = record.get("new_pid")
     new_start_rec = record.get("new_process_start_time")
@@ -267,81 +307,94 @@ def _retire_verified_passive(
                 raise WriterReconcileError(
                     f"passive pid {passive_pid} on port {new_port} cannot be proven never-published"
                 )
-            with process_exit.open_process(passive_pid, passive_start) as passive_ref:
-                if routing.read_table(root, strict=True) != table:
-                    raise WriterReconcileError("active routing changed before passive retirement")
-                token = existing_auth_token(root)
-                passive_url = f"http://{routing.format_authority(host, new_port)}"
-                method = "shutdown"
-                try:
-                    BridgeClient(passive_url, token, timeout=5, connect_grace=0).shutdown()
-                except Exception:
-                    method = "terminate"
-                exited = passive_ref.wait(shutdown_timeout) if method == "shutdown" else False
-                if not exited:
-                    method = "terminate"
-                    term = diagnostics.terminate_pid_if_identity(
-                        passive_pid, passive_start, exit_timeout=5.0,
-                    )
-                    if not all(
-                        term.get(key) is True
-                        for key in ("killed", "identity_verified", "exit_confirmed")
-                    ):
-                        raise WriterReconcileError(
-                            f"identity-bound retirement of passive pid {passive_pid} was unconfirmed"
-                        )
-                    if not passive_ref.wait(1.0):
-                        raise WriterReconcileError(
-                            f"native exit of passive pid {passive_pid} was unconfirmed"
-                        )
-            return {
-                "pid": passive_pid,
-                "port": new_port,
-                "method": method,
-                "exit_confirmed": True,
-            }
+            return passive_pid, passive_start, new_port
 
-    # No listener on new_port: if breadcrumb recorded a passive PID, verify it exited
-    # or retire it with full identity-bound proof.
+    # No verified passive listener on new_port: require positive exit/absence evidence
+    # for any recorded new_pid; never force-terminate without verified worker health.
     if type(new_pid_rec) is int and new_pid_rec > 0:
         if new_pid_rec == active_ep.pid:
             raise WriterReconcileError(
                 "breadcrumb new_pid matches the active daemon -- it was promoted"
             )
-        if not isinstance(new_start_rec, str) or not new_start_rec:
-            if core._pid_is_agent_bridge(new_pid_rec):
-                raise WriterReconcileError(
-                    f"recorded passive pid {new_pid_rec} is alive without native birth proof"
-                )
-            return None
-        if _process_confirmed_exited(new_pid_rec, new_start_rec):
-            return None
-        if not core._pid_is_agent_bridge(new_pid_rec):
+        if isinstance(new_start_rec, str) and new_start_rec:
+            if _process_confirmed_exited(new_pid_rec, new_start_rec):
+                return None
             raise WriterReconcileError(
-                f"recorded passive pid {new_pid_rec} is alive as an unverified process"
+                f"recorded passive pid {new_pid_rec} is still live without verified worker health; "
+                "refusing termination"
             )
-        if not publication_history.never_published(
-            table, witness, pid=new_pid_rec, port=new_port if type(new_port) is int else None,
-        ):
-            raise WriterReconcileError(
-                f"recorded passive pid {new_pid_rec} cannot be proven never-published"
-            )
-        term = diagnostics.terminate_pid_if_identity(
-            new_pid_rec, new_start_rec, exit_timeout=5.0,
+        if diagnostics._pid_alive(new_pid_rec) is False:
+            return None
+        raise WriterReconcileError(
+            f"recorded passive pid {new_pid_rec} has no native birth proof and PID absence is unconfirmed"
         )
-        if not all(
-            term.get(key) is True for key in ("killed", "identity_verified", "exit_confirmed")
-        ):
-            raise WriterReconcileError(
-                f"identity-bound retirement of recorded passive pid {new_pid_rec} was unconfirmed"
-            )
-        return {
-            "pid": new_pid_rec,
-            "port": new_port if type(new_port) is int else None,
-            "method": "terminate",
-            "exit_confirmed": True,
-        }
     return None
+
+
+def _preflight_launch_receipts(
+    receipts: list[tuple[Path, int, str]],
+    active_ep: routing.Endpoint,
+    *,
+    allowed_passive: tuple[int, str] | None,
+) -> None:
+    """Verify no unrelated live serving-launch worker exists BEFORE any mutation or undrain."""
+    for path, pid, start in receipts:
+        if pid == active_ep.pid and start == active_ep.process_start_time:
+            continue
+        if allowed_passive is not None and (pid, start) == allowed_passive:
+            continue
+        if _process_confirmed_exited(pid, start):
+            continue
+        raise WriterReconcileError(
+            f"another live serving-launch worker (pid={pid}, receipt={path.name}) "
+            "is still running; single-writer custody unverified"
+        )
+
+
+def _retire_verified_passive(
+    root: Path,
+    table: dict[str, Any],
+    active_ep: routing.Endpoint,
+    passive: tuple[int, str, int],
+    *,
+    shutdown_timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Retire a health-verified, never-published passive daemon and confirm native exit."""
+    passive_pid, passive_start, new_port = passive
+    host = active_ep.client_host
+    with process_exit.open_process(passive_pid, passive_start) as passive_ref:
+        if routing.read_table(root, strict=True) != table:
+            raise WriterReconcileError("active routing changed before passive retirement")
+        token = _read_auth_token(root)
+        passive_url = f"http://{routing.format_authority(host, new_port)}"
+        method = "shutdown"
+        try:
+            BridgeClient(passive_url, token, timeout=5, connect_grace=0).shutdown()
+        except Exception:
+            method = "terminate"
+        exited = passive_ref.wait(shutdown_timeout) if method == "shutdown" else False
+        if not exited:
+            method = "terminate"
+            term = diagnostics.terminate_pid_if_identity(
+                passive_pid, passive_start, exit_timeout=5.0,
+            )
+            if not all(
+                term.get(key) is True
+                for key in ("killed", "identity_verified", "exit_confirmed")
+            ):
+                raise WriterReconcileError(
+                    f"identity-bound retirement of passive pid {passive_pid} was unconfirmed"
+                )
+            if not passive_ref.wait(1.0):
+                raise WriterReconcileError(
+                    f"native exit of passive pid {passive_pid} was unconfirmed"
+                )
+    return {
+        "pid": passive_pid,
+        "port": new_port,
+        "method": method,
+        "exit_confirmed": True,
+    }
 
 
 def _reconcile_launch_receipts(
@@ -418,12 +471,28 @@ def reconcile_writer(
             raise WriterReconcileError("active routing table is absent; cannot verify active writer")
 
         receipts = _parse_launch_receipts(root)
-        active_ep, active_ref, undrained = _verify_active_writer(root, table, record, core)
+        active_ep, active_ref, needs_undrain = _verify_active_writer(root, table, record, core)
         try:
-            retired_passive = _retire_verified_passive(
-                root, table, record, active_ep, receipts, core,
-                shutdown_timeout=shutdown_timeout,
+            # Preflight passive candidate AND all serving-launch receipts BEFORE any mutation
+            # (never reopen admission on a draining active daemon if another worker blocks custody).
+            passive_candidate = _probe_passive_candidate(table, record, active_ep, receipts, core)
+            allowed_passive = (
+                (passive_candidate[0], passive_candidate[1]) if passive_candidate is not None else None
             )
+            _preflight_launch_receipts(receipts, active_ep, allowed_passive=allowed_passive)
+
+            retired_passive = (
+                _retire_verified_passive(
+                    root, table, active_ep, passive_candidate, shutdown_timeout=shutdown_timeout,
+                )
+                if passive_candidate is not None
+                else None
+            )
+            undrained = False
+            if needs_undrain:
+                _undrain_active_survivor(root, table, active_ep, core)
+                undrained = True
+
             cleaned_receipts = _reconcile_launch_receipts(receipts, active_ep)
 
             # Re-verify single-writer custody & breadcrumb identity immediately before clearing.
@@ -455,7 +524,11 @@ def reconcile_writer(
                 raise WriterReconcileError(
                     "cutover breadcrumb changed during reconciliation; clearance refused"
                 )
-            cleared = breadcrumb.clear_breadcrumb(root)
+            if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
+                raise WriterReconcileError(
+                    "failed to clear retained cutover breadcrumb; file remains on disk"
+                )
+            cleared = True
         finally:
             active_ref.close()
 
@@ -498,7 +571,7 @@ def reconcile_writer_cli(args: argparse.Namespace) -> None:
                 f"port={active['port']} gen={active['generation']}{extra}."
             )
         sys.exit(0)
-    except (WriterReconcileError, OSError, ValueError) as exc:
+    except (WriterReconcileError, ServingReconcileError, OSError, ValueError) as exc:
         if getattr(args, "json", False):
             core._json_out({"ok": False, "error": str(exc)})
         else:

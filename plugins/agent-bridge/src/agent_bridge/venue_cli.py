@@ -220,11 +220,14 @@ def _cmd_deploy(
             or getattr(args, "recover", False)
             or getattr(args, "reconcile_serving", False)
             or getattr(args, "probe_serving", False)
+            or getattr(args, "probe_adoption", False)
+            or getattr(args, "probe_native_owner", False)
             or getattr(args, "require_live_predecessor", False)
         ):
             raise ValueError(
                 "writer reconciliation cannot be combined with force, recover, reconcile-serving, "
-                "probe-serving, require-live-predecessor, auto-adopt-request, or conditional cutover"
+                "probe-serving, probe-adoption, probe-native-owner, require-live-predecessor, "
+                "auto-adopt-request, or conditional cutover"
             )
         from .writer_reconcile import reconcile_writer_cli
 

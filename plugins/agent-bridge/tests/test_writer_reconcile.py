@@ -168,6 +168,11 @@ def test_reconcile_writer_retires_unpromoted_passive_and_unblocks_observe_servin
     monkeypatch.setattr(serving_reconcile, "_core", lambda: core)
     monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
     monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: starts.get(pid))
+    monkeypatch.setattr(
+        process_exit,
+        "observe_original_exit",
+        lambda pid, _start: passive_exited[0] if pid == 2002 else active_exited[0],
+    )
 
     def _open_proc(pid: int, start: str, *, allow_exited: bool = False) -> MagicMock:
         _ = allow_exited
@@ -225,7 +230,7 @@ def test_reconcile_writer_falls_back_to_identity_bound_terminate_and_undrains_ol
     active = _active_row()
     _write_table(tmp_path, active)
     (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
-    _write_cutover(tmp_path, old=active.copy(), new_port=63248)
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="draining")
 
     active_exited = [False]
     passive_exited = [False]
@@ -362,6 +367,11 @@ def test_reconcile_writer_fails_closed_and_preserves_breadcrumb(
     )
     monkeypatch.setattr(
         process_exit,
+        "observe_original_exit",
+        lambda pid, _start: False if pid in (1001, 888, 3003) else True,
+    )
+    monkeypatch.setattr(
+        process_exit,
         "open_process",
         lambda pid, start, **_kw: _make_ref(
             pid, start, exited_ref=active_exited if pid in (1001, 888) else extra_exited,
@@ -381,10 +391,176 @@ def test_reconcile_writer_fails_closed_and_preserves_breadcrumb(
             held.release()
 
 
+def test_reconcile_writer_refuses_predrain_undrain_and_preflights_extra_workers_before_undrain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-drain startup failure never reopens an operator drain, and extra live launch
+    workers fail preflight BEFORE any undrain mutation runs."""
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+    undrain_calls: list[str] = []
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active, draining=True) if port == 53971 else None
+    )
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_a, **_k: False)
+
+    class _SpyClient:
+        def __init__(self, base_url: str, _token: str, **_kw: Any) -> None:
+            self.base_url = base_url
+
+        def undrain(self) -> dict[str, Any]:
+            undrain_calls.append(self.base_url)
+            return {"draining": False}
+
+    monkeypatch.setattr(writer_reconcile, "BridgeClient", _SpyClient)
+
+    # 1. state="started" (pre-drain failure) must NOT reopen admission on a draining active daemon.
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="started")
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="did not request predecessor drain"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert undrain_calls == []
+    assert (tmp_path / "cutover.json").exists()
+
+    # 2. state="draining" with an extra live launch worker must refuse BEFORE undraining!
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="draining")
+    (tmp_path / "serving-launch-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json").write_text(
+        json.dumps({"launch_id": "b" * 32, "pid": 4004, "process_start_time": "134431500000000009"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="another live serving-launch worker"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert undrain_calls == []
+    assert (tmp_path / "cutover.json").exists()
+
+
+def test_reconcile_writer_refuses_unverified_no_listener_new_pid_without_terminating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No-listener recorded new_pid refuses without calling terminate_pid_if_identity when
+    live (or when birth token is missing and PID absence is not positively proven)."""
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+
+    core = Mock()
+    core._pid_is_agent_bridge.side_effect = lambda pid: pid == 1001
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active) if port == 53971 else None
+    )
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+    term_spy = Mock()
+    monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", term_spy)
+
+    # 1. Live recorded new_pid with birth token but no health listener -> refuse, zero termination!
+    _write_cutover(
+        tmp_path, old=active.copy(), new_port=63248, new_pid=2002, new_start="134430942830221941",
+    )
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_a, **_k: False)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="without verified worker health"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    term_spy.assert_not_called()
+    assert (tmp_path / "cutover.json").exists()
+
+    # 2. Missing birth token + ambiguous _pid_alive (None) even when _pid_is_agent_bridge is False -> refuse!
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=2002, new_start=None)
+    monkeypatch.setattr(diagnostics, "_pid_alive", lambda _pid: None)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="PID absence is unconfirmed"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    term_spy.assert_not_called()
+    assert (tmp_path / "cutover.json").exists()
+
+
+def test_reconcile_writer_handles_pid_reuse_clear_failure_and_cli_credential_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """PID reuse on an exited receipt succeeds via observe_original_exit, clear_breadcrumb failure
+    raises WriterReconcileError, and missing auth.yaml returns structured JSON from the CLI."""
+    active = _active_row()
+    _write_table(tmp_path, active)
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="draining")
+    reused_receipt = tmp_path / "serving-launch-cccccccccccccccccccccccccccccccc.json"
+    reused_receipt.write_text(
+        json.dumps({"launch_id": "c" * 32, "pid": 5005, "process_start_time": "134430000000000001"}),
+        encoding="utf-8",
+    )
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._json_out.side_effect = lambda payload: print(json.dumps(payload))
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active, draining=True) if port == 53971 else None
+    )
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(writer_reconcile, "config_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+    # observe_original_exit proves pid 5005 exited even if PID 5005 was reused!
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _s: pid == 5005)
+
+    # 1. Missing auth.yaml -> CLI emits structured JSON failure and exits 1 (no traceback).
+    with pytest.raises(SystemExit) as exc_info:
+        writer_reconcile.reconcile_writer_cli(argparse.Namespace(json=True))
+    assert exc_info.value.code == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["ok"] is False and "credential" in err_payload["error"].lower()
+
+    # 2. Failed clear_breadcrumb raises WriterReconcileError instead of reporting ok=True.
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active, draining=False) if port == 53971 else None
+    )
+    real_clear = breadcrumb.clear_breadcrumb
+    monkeypatch.setattr(breadcrumb, "clear_breadcrumb", lambda _root: False)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="failed to clear"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert not reused_receipt.exists()
+
+    # 3. With real clear_breadcrumb restored, reconciliation succeeds cleanly.
+    monkeypatch.setattr(breadcrumb, "clear_breadcrumb", real_clear)
+    res = writer_reconcile.reconcile_writer(tmp_path)
+    assert res["ok"] is True and res["breadcrumb_cleared"] is True
+    assert not (tmp_path / "cutover.json").exists()
+
+
 def test_deploy_cli_rejects_incompatible_reconcile_writer_flag_combinations() -> None:
     parser = argparse.ArgumentParser()
     venue_cli.add_deploy_cutover_flags(parser, include_recover=True)
-    for extra in (["--force"], ["--recover"], ["--reconcile-serving"], ["--require-live-predecessor"]):
+    for extra in (
+        ["--force"],
+        ["--recover"],
+        ["--reconcile-serving"],
+        ["--probe-serving"],
+        ["--probe-adoption"],
+        ["--probe-native-owner"],
+        ["--require-live-predecessor"],
+    ):
         args = parser.parse_args(["--reconcile-writer", *extra])
         with pytest.raises(ValueError, match="writer reconciliation cannot be combined"):
             venue_cli._cmd_deploy(args)
