@@ -1418,6 +1418,72 @@ async def test_hosts_selector_detects_ambiguous_route_and_http_fallback_resyncs(
         await runtime.stop()
 
 
+def test_non_finite_timestamps_and_budgets_rejected_and_isolated() -> None:
+    # 1. Non-finite source_timestamps in compact renewal are rejected by model validation.
+    with pytest.raises(ValueError, match="finite"):
+        BridgeInventoryPublication(
+            revision=2,
+            lease_renew=True,
+            source_ages={"managed": 0.1},
+            source_timestamps={"managed": {"last_success_at": float("inf")}},
+        )
+    with pytest.raises(ValueError, match="finite"):
+        BridgeInventoryPublication(
+            revision=2,
+            lease_renew=True,
+            source_ages={"managed": 0.1},
+            source_timestamps={"managed": {"last_attempt_at": float("nan")}},
+        )
+
+    # 2. Full report with NaN budget_s is rejected at ingress AND isolated if present in memory.
+    cfg = FederationHubConfig(
+        hub_id="hub-nan",
+        caller_token="caller-secret",  # noqa: S106
+        spoke_token="spoke-secret",  # noqa: S106
+    )
+    app = create_hub_app(cfg)
+    store: FederationHubStore = app.state.hub_store
+    _register_capable_spoke(store, spoke_id="spoke-ok", machine="box-ok", route_host="box-ok")
+    _register_capable_spoke(store, spoke_id="spoke-nan", machine="box-nan", route_host="box-nan")
+    ok_report = _fresh_local_report(
+        host="box-ok",
+        machine="box-ok",
+        bridges=[_bridge_row(handle="wt-ok", machine="box-ok")],
+    )
+    assert _push_inventory(store, spoke_id="spoke-ok", epoch="ep-1", revision=1, report=ok_report)
+
+    nan_report = _fresh_local_report(
+        host="box-nan",
+        machine="box-nan",
+        bridges=[_bridge_row(handle="wt-nan", machine="box-nan")],
+    )
+    nan_report["sources"]["managed"]["budget_s"] = float("nan")
+    assert not store.apply_delta(
+        StateDeltaFrame(
+            spoke_id="spoke-nan",
+            epoch="ep-1",
+            kind="bridge_inventory",
+            action="upsert",
+            key="spoke-nan",
+            item={"revision": 1, "report": nan_report},
+        )
+    )
+
+    # Even if mutated directly in memory, Hub HTTP /api/v1/bridges isolates spoke-nan & returns 200.
+    store._spokes["spoke-nan"].bridge_inventory.report = nan_report
+    store._spokes["spoke-nan"].bridge_inventory.received_mono = time.monotonic()
+    client = TestClient(app)
+    resp = client.get(
+        "/api/v1/bridges", headers={"Authorization": "Bear" + "er caller-secret"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [row["handle"] for row in body["bridges"]] == ["wt-ok"]
+    assert body["sources"]["hosts"]["box-nan"]["reason"] == "invalid_bridge_inventory"
+    assert body["complete"] is False
+
+
+
 
 
 

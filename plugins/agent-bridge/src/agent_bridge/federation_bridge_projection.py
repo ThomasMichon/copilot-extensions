@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import json
+import math
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -74,6 +76,8 @@ class BridgeInventoryPublication(BaseModel):
                         raise ValueError(f"unsupported source_timestamps field: {field_name}")
                     if isinstance(field_val, bool):
                         raise ValueError("source_timestamps value cannot be bool")
+                    if isinstance(field_val, (int, float)) and not math.isfinite(float(field_val)):
+                        raise ValueError("source_timestamps numeric value must be finite")
         return self
 
 
@@ -274,6 +278,10 @@ def validate_bridge_inventory_report(report: Any) -> dict[str, Any]:
         disp = row.get("disposition")
         if disp is not None and not isinstance(disp, dict):
             raise ValueError("invalid_disposition_field")
+    try:
+        json.dumps(validated, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("non_finite_or_unserializable_bridge_inventory") from exc
     return validated
 
 
