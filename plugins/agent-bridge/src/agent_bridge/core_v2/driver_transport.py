@@ -420,6 +420,7 @@ class DriverRemoteVenueTransport:
         self._bundle_lock = asyncio.Lock()
         self._remote_bundle_path: str | None = None
         self._secrets: dict[tuple[str, str], str] = {}
+        self._admitted_generated_forwards: dict[int, tuple[object, TunnelHandle, HostRegistration]] = {}
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None

@@ -14,9 +14,9 @@ from ssh_manager.generated_profile import GeneratedHostProfile
 from zdd.private_protocol import Deadline
 
 from agent_bridge.acp_client import AcpClient
-from agent_bridge.core_v2 import hosted_connection_readback as readback
+from agent_bridge.core_v2 import hosted_connection_readback as readback, mesh_profile
 from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
-from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, ForwardTunnel
 from agent_bridge.core_v2.reconciler import ConnectedHost
 from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TransportUnavailableError
 from agent_bridge.session_host import far_side_client
@@ -48,7 +48,8 @@ _PROFILE = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
-    "same", "unknown", "changed-profile", "late-profile", "missing-profile", "same-endpoint", "changed-host", "changed-cursor",
+    "same", "unknown", "changed-profile", "late-profile", "missing-profile", "foreign-owner",
+    "same-endpoint", "changed-host", "changed-cursor", "lost-owner",
     "changed-waiter",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
@@ -63,9 +64,30 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     auth = _auth()
     server = SessionHost(child, v2_auth=auth, lifetime_policy="acp")
     port = await server.serve()
-    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=(sys.executable,))
+
+    class Forward:
+        async def establish(self) -> int:
+            return port
+
+        async def cancel(self) -> None:
+            pass
+
+    venue = DriverRemoteVenueTransport(
+        mesh, venue_id="fixture", child_argv=(sys.executable,), forward_factory=lambda *_: Forward(),
+    )
     venue.register_secret(auth.sid, auth.launch_id, auth.key.hex())
     mesh._identity = ("/fixture", "a" * 32)
+    selected_profile, selected_mesh, selected_venue = profile, mesh, venue
+    if case == "foreign-owner":
+        selected_profile = GeneratedHostProfile(
+            "other-fixture", "e" * 64, _PROFILE.replace(b"mesh-fixture", b"other-fixture"),
+        )
+        selected_mesh = MeshSshTransport("other-fixture", generated=selected_profile)
+        selected_mesh._identity = mesh._identity
+        selected_venue = DriverRemoteVenueTransport(
+            selected_mesh, venue_id="other-fixture", child_argv=(sys.executable,),
+        )
+        selected_venue.register_secret(auth.sid, auth.launch_id, auth.key.hex())
     driver: AcpSessionDriver | None = None
     waiter_task: asyncio.Task[object] | None = None
     opened = 0
@@ -80,7 +102,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             auth.sid, auth.launch_id, port, os.getpid(),
             int(process_start_ticks(os.getpid())), boot_id(),
         )
-        incumbent = DirectTunnel("127.0.0.1", port)
+        incumbent = await mesh_profile.establish_owned_forward(venue, registration)
         connected = ConnectedHost(registration, incumbent, attachment)
         driver = AcpSessionDriver(
             connected, AcpDriverConfig(str(tmp_path), acp_session_id="synthetic-session", auto_approve=False),
@@ -123,11 +145,11 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 relay_done.set()
 
         def export(alias: str) -> dict[str, object]:
-            assert alias == "mesh-fixture"
+            assert alias == selected_mesh.host_alias
             if case == "missing-profile":
                 raise TransportUnavailableError("missing fixture profile")
             return (GeneratedHostProfile("mesh-fixture", "b" * 64, _PROFILE)
-                    if case == "changed-profile" or (case == "late-profile" and opened) else profile).payload()
+                    if case == "changed-profile" or (case == "late-profile" and opened) else selected_profile).payload()
 
         async def verify(command: str, *, timeout: float) -> tuple[int, str, str]:
             nonlocal verified
@@ -137,7 +159,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
         async def open_forward(owner: DriverRemoteVenueTransport, reg: HostRegistration) -> DirectTunnel:
             nonlocal opened, relay
-            assert owner is venue and reg is registration
+            assert owner is selected_venue and reg is registration
             opened += 1
             if case == "changed-host":
                 server._inspection_generation = "0" * 32
@@ -146,6 +168,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             elif case == "changed-waiter":
                 assert client._pending_permission_id is not None
                 client.resolve_permission(client._pending_permission_id, "allow")
+            elif case == "lost-owner":
+                assert isinstance(incumbent, ForwardTunnel) and incumbent.on_close is not None
+                incumbent.on_close()
             if case == "same-endpoint":
                 return Candidate("127.0.0.1", port)
             relay = await asyncio.start_server(proxy, "127.0.0.1", 0)
@@ -153,7 +178,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
         monkeypatch.setattr(readback, "establish_owned_forward", open_forward)
         monkeypatch.setattr(readback, "_read_owner_export", export)
-        monkeypatch.setattr(mesh, "run", verify)
+        monkeypatch.setattr(selected_mesh, "run", verify)
         if case == "same":
             result = await readback.readback_hosted_connection(venue, driver, Deadline(3))
             found = client.current_requests.hosted_waiter(client)
@@ -162,8 +187,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert result.last_acked == server.ack_cursor == driver.last_acked
         else:
             with pytest.raises(TransportUnavailableError, match="hosted-"):
-                await readback.readback_hosted_connection(venue, driver, Deadline(3))
-        assert opened == verified == int(case not in ("unknown", "changed-profile", "missing-profile"))
+                await readback.readback_hosted_connection(selected_venue, driver, Deadline(3))
+        assert opened == verified == int(case not in ("unknown", "changed-profile", "missing-profile", "foreign-owner"))
         assert len(closed) == opened - int(case == "same-endpoint")
         assert driver.acp_client is client and driver._connected is connected
         assert connected.tunnel is incumbent and connected.attachment is attachment
@@ -180,6 +205,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             await asyncio.gather(waiter_task, return_exceptions=True)
         if driver is not None:
             await driver.close()
+        if selected_venue is not venue:
+            await selected_venue.aclose()
         await venue.aclose()
         await server.close()
         if child.returncode is None:

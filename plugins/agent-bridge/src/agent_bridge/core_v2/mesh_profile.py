@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from .transports import (
@@ -56,6 +56,11 @@ class GeneratedForwardUnavailable(TransportUnavailableError):
     """The forward could not see a Host; guarded rediscovery may prove absence."""
 
 
+def owns_generated_forward(owner: DriverRemoteVenueTransport, tunnel: TunnelHandle, reg: HostRegistration) -> bool:
+    entry = owner._admitted_generated_forwards.get(id(tunnel))
+    return entry is not None and entry[0] is owner._transport and entry[1] is tunnel and entry[2] is reg
+
+
 async def establish_owned_forward(
     owner: DriverRemoteVenueTransport, reg: HostRegistration,
 ) -> TunnelHandle:
@@ -67,6 +72,16 @@ async def establish_owned_forward(
     remote_port = reg.remote_port
     use_private = owner._forward_factory is None and os.name == "posix"
     tunnel: ForwardTunnel | UnixForwardTunnel
+
+    def retain_forward(tunnel: TunnelHandle) -> Callable[[], None]:
+        release: Callable[[], None] = transport.hold_forward(tunnel.close)
+
+        def closed() -> None:
+            owner._admitted_generated_forwards.pop(id(tunnel), None)
+            release()
+
+        return closed
+
     try:
         for name in ("ensure_gh_env", "ensure_route"):
             ensure = getattr(transport, name, None)
@@ -79,7 +94,7 @@ async def establish_owned_forward(
             private = PrivateUnixForward(config, remote_port)
             tunnel = UnixForwardTunnel(private)
             if generated:
-                tunnel.on_close = transport.hold_forward(tunnel.close)
+                tunnel.on_close = retain_forward(tunnel)
             try:
                 await tunnel.establish()
             except BaseException:
@@ -96,7 +111,7 @@ async def establish_owned_forward(
             )
             tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
             if generated:
-                tunnel.on_close = transport.hold_forward(tunnel.close)
+                tunnel.on_close = retain_forward(tunnel)
     except Exception as exc:
         description = (
             "private tunnel establish failed" if use_private
@@ -106,8 +121,9 @@ async def establish_owned_forward(
     if generated:
         try:
             await verify_forward_peer(tunnel, reg, owner._lookup_secret(reg.session_id, reg.launch_id))
-            if owner._closing:
+            if owner._closing or owner._transport is not transport:
                 raise TransportUnavailableError("forward-owner-closing")
+            owner._admitted_generated_forwards[id(tunnel)] = (transport, tunnel, reg)
         except BaseException:
             await owner._close_or_retain(reg.session_id, tunnel)
             raise

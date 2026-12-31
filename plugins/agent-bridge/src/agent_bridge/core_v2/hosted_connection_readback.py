@@ -17,7 +17,7 @@ from ..session_host.ssh_destination import SshDestinationError, SshTransportErro
 from ..session_host.ssh_transport import MeshSshTransport
 from .acp_driver import AcpSessionDriver
 from .driver_transport import DriverRemoteVenueTransport
-from .mesh_profile import _read_owner_export, establish_owned_forward
+from .mesh_profile import _read_owner_export, establish_owned_forward, owns_generated_forward
 from .reconciler import ConnectedHost
 from .transports import HostRegistration, TransportUnavailableError, TunnelHandle, tunnel_dial
 
@@ -122,6 +122,8 @@ async def readback_hosted_connection(
     mesh = transport._transport
     original = _observe(driver)
     registration = original.registration
+    if not owns_generated_forward(transport, original.tunnel, registration):
+        raise TransportUnavailableError("hosted-forward-owner-mismatch")
     if registration.boot_id is None or registration.host_start_ticks is None:
         raise TransportUnavailableError("hosted-forward-unqualified")
     secret = transport._lookup_secret(registration.session_id, registration.launch_id)
@@ -145,7 +147,9 @@ async def readback_hosted_connection(
             except (SshDestinationError, SshTransportError):
                 raise TransportUnavailableError("hosted-forward-resolution-changed") from None
             _require_same(driver, original)
-            if transport._closing or transport._transport is not mesh:
+            if transport._closing or transport._transport is not mesh or not owns_generated_forward(
+                transport, original.tunnel, registration,
+            ):
                 raise TransportUnavailableError("hosted-forward-unqualified")
             candidate = await asyncio.wait_for(
                 establish_owned_forward(transport, registration), deadline.remaining(),
@@ -174,7 +178,9 @@ async def readback_hosted_connection(
             if await _export_resolution(mesh, deadline) != profile:
                 raise TransportUnavailableError("hosted-forward-resolution-changed")
             deadline.remaining()
-            if transport._closing or transport._transport is not mesh:
+            if transport._closing or transport._transport is not mesh or not owns_generated_forward(
+                transport, original.tunnel, registration,
+            ):
                 raise TransportUnavailableError("hosted-forward-unqualified")
             _require_same(driver, original)
             return original.readback
