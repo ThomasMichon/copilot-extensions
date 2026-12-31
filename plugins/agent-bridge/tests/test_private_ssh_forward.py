@@ -25,6 +25,7 @@ from agent_bridge.core_v2.transports import (
 )
 from agent_bridge.session_host import far_side_client, far_side_v2
 from ssh_manager import PrivateUnixForward, SSHConfig, UnixEndpoint, private_forward
+from ssh_manager import local_endpoint
 from ssh_manager.redaction import RedactedSSHConnectionError
 
 pytestmark = [
@@ -122,6 +123,30 @@ def _owner() -> PrivateUnixForward:
         }),
         43126, ready_timeout=.20, probe_interval=.01,
     )
+
+
+@pytest.mark.parametrize(("ancestor_state", "settled"), [
+    ("trusted", True), ("symlink", False), ("untrusted", False),
+])
+def test_missing_private_socket_root_requires_trusted_ancestor(
+    monkeypatch: pytest.MonkeyPatch, ancestor_state: str, settled: bool,
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="bridge-lease-root-", dir="/tmp") as scratch:
+        parent = Path(scratch) / "parent"
+        ephemeral = parent / "ephemeral"
+        parent.mkdir(mode=0o700)
+        ephemeral.mkdir(mode=0o700)
+        monkeypatch.setattr(local_endpoint, "_trusted_temporary_root", lambda: ephemeral)
+        lease = local_endpoint._SocketLease.allocate()
+        witness = lease.directory_witness()
+        lease.dispose(settled_process=True)
+        ephemeral.rmdir()
+        if ancestor_state == "symlink":
+            ephemeral.symlink_to(parent / "absent-target", target_is_directory=True)
+        elif ancestor_state == "untrusted":
+            parent.chmod(0o777)
+        assert local_endpoint.settle_private_socket_directory(witness) is settled
+        assert ephemeral.is_symlink() is (ancestor_state == "symlink")
 
 
 @pytest.mark.asyncio

@@ -46,26 +46,25 @@ def _directory_id(st: os.stat_result) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
-def _trusted_root(root: Path) -> bool:
-    if len(os.fsencode(root / "sf-xxxxxxxx" / _SOCKET_NAME)) > _MAX_ADDRESS_BYTES:
-        return False
-    if any(character in str(root) for character in ":\\\n\r"):
-        return False
-    for path in (root, *root.parents):
-        st = path.stat()
-        if (
-            not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, _uid())
-            or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX)
-        ):
-            return False
-    return True
+def _short_socket_root(root: Path) -> bool:
+    return (
+        len(os.fsencode(root / "sf-xxxxxxxx" / _SOCKET_NAME)) <= _MAX_ADDRESS_BYTES
+        and not any(character in str(root) for character in ":\\\n\r")
+    )
+
+
+def _trusted_directory(st: os.stat_result) -> bool:
+    return (
+        stat.S_ISDIR(st.st_mode) and st.st_uid in (0, _uid())
+        and (not (st.st_mode & 0o022) or bool(st.st_mode & stat.S_ISVTX))
+    )
 
 
 def _trusted_temporary_root() -> Path:
     for candidate in (Path(tempfile.gettempdir()), Path("/tmp")):
         try:
             root = candidate.resolve(strict=True)
-            if _trusted_root(root):
+            if _short_socket_root(root) and all(_trusted_directory(path.stat()) for path in (root, *root.parents)):
                 return root
         except (OSError, RuntimeError):
             continue
@@ -154,6 +153,26 @@ class _SocketLease:
         os.close(self.fd)
 
 
+def _open_cleanup_directory(directory: Path, flags: int) -> int | None:
+    """Treat ENOENT as absence only below a trusted, symlink-free path."""
+    fd = os.open(directory.anchor, flags)
+    try:
+        for component in directory.parts[1:]:
+            if not _trusted_directory(os.fstat(fd)):
+                raise ConnectionError("Private SSH forward ancestor is untrusted")
+            try:
+                child = os.open(component, flags, dir_fd=fd)
+            except FileNotFoundError:
+                return None
+            os.close(fd)
+            fd = child
+        result, fd = fd, -1
+        return result
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def settle_private_socket_directory(witness: object) -> bool:
     """Dispose only a verified lease after its owning process session is proven gone."""
     if not isinstance(witness, dict) or set(witness) != {"path", "dev", "ino"}:
@@ -162,19 +181,19 @@ def settle_private_socket_directory(witness: object) -> bool:
     if type(path) is not str or type(dev) is not int or type(ino) is not int or dev < 0 or ino <= 0:
         return False
     directory = Path(path)
-    if not directory.is_absolute() or re.fullmatch(r"sf-[a-z0-9_]{8}", directory.name) is None:
+    if (
+        directory.anchor != "/" or ".." in directory.parts or str(directory) != path
+        or not _short_socket_root(directory.parent)
+        or re.fullmatch(r"sf-[a-z0-9_]{8}", directory.name) is None
+    ):
         return False
     directory_flag, nofollow_flag = getattr(os, "O_DIRECTORY", None), getattr(os, "O_NOFOLLOW", None)
     if not isinstance(directory_flag, int) or not isinstance(nofollow_flag, int):
         return False
-    root = directory.parent
     fd = None
     try:
-        if root.resolve(strict=True) != root or not _trusted_root(root):
-            return False
-        try:
-            fd = os.open(directory, os.O_RDONLY | directory_flag | nofollow_flag)
-        except FileNotFoundError:
+        fd = _open_cleanup_directory(directory, os.O_RDONLY | directory_flag | nofollow_flag)
+        if fd is None:
             return True
         owned = os.fstat(fd)
         if not _directory_is_owned(owned) or _directory_id(owned) != (dev, ino):
