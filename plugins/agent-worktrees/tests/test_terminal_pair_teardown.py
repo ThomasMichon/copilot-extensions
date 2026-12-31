@@ -420,27 +420,54 @@ def test_pending_sibling_target_rejects_off_project_path_or_missing_reciprocal_r
         env["k_yaml"].resolve(),
     )
 
-    # Case 1: missing reciprocal sibling receipt -> refuse destructive target.
+    # Case 1: missing reciprocal sibling receipt WITHOUT matching digest (or
+    # modified sibling YAML) -> refuse destructive target; primary stays blocked.
     sibling_receipt = tpp.receipt_path(env["k_yaml"])
     saved_sibling_receipt = sibling_receipt.read_bytes()
+    primary_receipt = tpp.receipt_path(env["h_yaml"])
+    saved_primary_receipt = primary_receipt.read_bytes()
     sibling_receipt.unlink()
+    primary_without_digest = json.loads(saved_primary_receipt.decode("utf-8"))
+    primary_without_digest.pop("sibling_digest", None)
+    primary_receipt.write_text(json.dumps(primary_without_digest), encoding="utf-8")
     assert tpp.pending_sibling_target(env["h_yaml"]) is None
     assert tpp.gc_preservation_reason(env["h_yaml"]) == "terminal-pair-sibling-gc-pending"
+    primary_receipt.write_bytes(saved_primary_receipt)
+    # Even with sibling_digest present, modifying the sibling YAML invalidates
+    # crash-recovery when its reciprocal receipt is missing.
+    saved_sibling_yaml = env["k_yaml"].read_bytes()
+    env["k_yaml"].write_text(
+        saved_sibling_yaml.decode("utf-8") + "\ntitle: tampered\n",
+        encoding="utf-8",
+    )
+    assert tpp.pending_sibling_target(env["h_yaml"]) is None
+    env["k_yaml"].write_bytes(saved_sibling_yaml)
     sibling_receipt.write_bytes(saved_sibling_receipt)
     assert tpp.pending_sibling_target(env["h_yaml"]) is not None
 
-    # Case 2: tampered sibling_record_path outside canonical project dir -> refuse.
+    # Case 2: tampered sibling_record_path outside canonical project dir
+    # (including an archived off-project copy) -> refuse both pending target
+    # AND primary GC eligibility.
     rogue_dir = tmp_path / "rogue"
     rogue_dir.mkdir()
     rogue_yaml = rogue_dir / f"{env['sibling_id']}.yaml"
     rogue_yaml.write_bytes(env["k_yaml"].read_bytes())
     tpp.receipt_path(rogue_yaml).write_bytes(saved_sibling_receipt)
-    primary_receipt = tpp.receipt_path(env["h_yaml"])
     receipt_data = json.loads(primary_receipt.read_text(encoding="utf-8"))
     receipt_data["sibling_record_path"] = str(rogue_yaml.resolve())
     primary_receipt.write_text(json.dumps(receipt_data), encoding="utf-8")
 
     assert tpp.pending_sibling_target(env["h_yaml"]) is None
+    assert tpp.gc_preservation_reason(env["h_yaml"]) == "terminal-pair-sibling-unverified"
+
+    # Even if the off-project copy is archived with reaped_at, _inspect_primary_receipt
+    # rejects the off-project path before accepting retirement.
+    rogue_rec = tracking.load_record(rogue_yaml)
+    rogue_rec.status = "archived"
+    rogue_rec.reaped_at = "2026-01-01T00:00:01"
+    tracking.save_record(rogue_rec, rogue_yaml)
+    assert tpp.gc_preservation_reason(env["h_yaml"]) == "terminal-pair-sibling-unverified"
+
     # And teardown refuses to remove either the rogue path or the primary.
     swept: list[set[str]] = []
 
@@ -448,7 +475,7 @@ def test_pending_sibling_target_rejects_off_project_path_or_missing_reciprocal_r
         swept.append(set(kwargs["worktree_ids"]))
         return reap_cli.sweep_managed_worktrees(**kwargs)
 
-    with pytest.raises(RuntimeError, match="terminal-pair-sibling-gc-pending"):
+    with pytest.raises(RuntimeError, match="terminal-pair-sibling-unverified"):
         _terminal_pair_teardown.teardown_disposable_worktree(
             env["h_yaml"],
             tracking.load_record(env["h_yaml"]),
@@ -459,3 +486,56 @@ def test_pending_sibling_target_rejects_off_project_path_or_missing_reciprocal_r
     assert swept == [{env["harness_id"]}]
     assert rogue_yaml.exists()
     assert env["h_yaml"].exists()
+
+
+def test_crash_between_sibling_receipt_unlink_and_yaml_unlink_recovers_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """If the process crashes after launch_seed_state._remove_record_state
+    unlinks sibling.terminal-pair.json but before sibling.yaml is unlinked,
+    a retry verifies sibling.yaml against primary.terminal-pair.json's
+    sibling_digest, completes sibling removal, and then removes primary."""
+    env = _setup_two_project_pair(tmp_path, monkeypatch)
+    result = tc.conclude_disposable_worktree(
+        env["h_yaml"],
+        env["h_repo"],
+        session_id=None,
+        owner="agent-dispatch",
+        policy=tc.DISPATCH_ATTEMPT_POLICY,
+        reservation_key="res-1856",
+    )
+    assert result["managed_gc_eligible"] is True
+
+    # Simulate an abrupt process exit right after unlinking sibling.terminal-pair.json
+    # while sibling.yaml remains intact on disk.
+    sibling_receipt = tpp.receipt_path(env["k_yaml"])
+    assert sibling_receipt.exists()
+    sibling_receipt.unlink()
+    assert env["k_yaml"].exists()
+    assert not sibling_receipt.exists()
+
+    # Verified crash-recovery target matches the exact canonical sibling YAML.
+    assert tpp.pending_sibling_target(env["h_yaml"]) == (
+        "knowledge",
+        env["sibling_id"],
+        env["k_yaml"].resolve(),
+    )
+
+    monkeypatch.setattr(cli, "sweep_managed_worktrees", reap_cli.sweep_managed_worktrees)
+    args = argparse.Namespace(
+        worktree_id=env["harness_id"],
+        session_id=None,
+        owner="agent-dispatch",
+        policy=tc.DISPATCH_ATTEMPT_POLICY,
+        reservation_key="res-1856",
+        creation_nonce=None,
+        remove=True,
+    )
+    assert cli.cmd_conclude_disposable(args) == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["action"] == "removed", payload
+    assert not env["k_yaml"].exists()
+    assert not env["h_yaml"].exists()
+    assert not tpp.receipt_path(env["h_yaml"]).exists()

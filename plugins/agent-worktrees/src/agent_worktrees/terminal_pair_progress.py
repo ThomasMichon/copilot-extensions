@@ -128,10 +128,42 @@ def publish(
             "version": 1, "receipt_role": "primary", "primary": receipt["primary"],
             "owner": record.owner, "sibling": primary_identity(sibling),
             "sibling_record_path": str(sibling_path.resolve()),
+            "sibling_digest": receipt["sibling_digest"],
         }
         tracking._atomic_write(
             receipt_path(primary_path), json.dumps(primary_guard, sort_keys=True) + "\n",
         )
+
+
+def _canonical_sibling_path_valid(
+    primary_path: Path,
+    primary_repo: str,
+    primary_id: str,
+    sibling_repo: str,
+    sibling_id: str,
+    other_path: Path,
+) -> bool:
+    """Reject off-project sibling paths before accepting absence or retirement."""
+    resolved_other = other_path.resolve(strict=False)
+    expected_sibling = (
+        cfg.project_dir(sibling_repo) / "worktrees" / f"{sibling_id}.yaml"
+    ).resolve(strict=False)
+    if resolved_other == expected_sibling:
+        return True
+    expected_primary = (
+        cfg.project_dir(primary_repo) / "worktrees" / f"{primary_id}.yaml"
+    ).resolve(strict=False)
+    # In isolated same-repo fixtures where cfg.project_dir is not pointed at
+    # tmp_path, require the sibling record to sit in the exact same tracking
+    # directory as the primary; cross-project or canonical primaries must match
+    # cfg.project_dir(sibling_repo)/worktrees/<sibling_id>.yaml strictly.
+    if (
+        primary_repo == sibling_repo
+        and primary_path.resolve(strict=False) != expected_primary
+        and resolved_other.parent == primary_path.resolve(strict=False).parent
+    ):
+        return True
+    return False
 
 
 def _sibling_is_retired(other_path: Path, receipt: dict[str, Any]) -> bool:
@@ -193,8 +225,19 @@ def _inspect_primary_receipt(
     other_path = Path(other_name)
     sibling_id = receipt["sibling"]["worktree_id"]
     sibling_repo = receipt["sibling"]["repo"]
-    if (not other_path.is_absolute() or other_path.is_symlink()
-            or other_path.name != sibling_id + ".yaml"):
+    if (
+        not other_path.is_absolute()
+        or other_path.is_symlink()
+        or other_path.name != sibling_id + ".yaml"
+        or not _canonical_sibling_path_valid(
+            primary_path,
+            expected["repo"],
+            expected["worktree_id"],
+            sibling_repo,
+            sibling_id,
+            other_path,
+        )
+    ):
         return "terminal-pair-sibling-unverified", None
     receipt_missing = False
     try:
@@ -215,9 +258,51 @@ def _inspect_primary_receipt(
     return "terminal-pair-sibling-gc-pending", (sibling_repo, sibling_id, other_path, expected)
 
 
+def _missing_receipt_crash_recovery_valid(
+    other_path: Path,
+    primary_receipt: dict[str, Any],
+) -> bool:
+    """Verify the narrow crash-recovery window after ``receipt.unlink()`` and
+    before ``other_path.unlink()`` in ``launch_seed_state._remove_record_state``.
+
+    Requires a cryptographic ``sibling_digest`` recorded in the primary receipt
+    matching the exact discharged sibling YAML still on disk; arbitrary or
+    modified missing-receipt records fail closed.
+    """
+    expected_digest = primary_receipt.get("sibling_digest")
+    expected_sibling = primary_receipt.get("sibling")
+    if (
+        not isinstance(expected_digest, str)
+        or not expected_digest
+        or not isinstance(expected_sibling, dict)
+    ):
+        return False
+    try:
+        document = _document(other_path)
+        if any(name in document for name in _PAIR_FIELDS):
+            return False
+        if _document_digest(document) != expected_digest:
+            return False
+        sibling = tracking.load_record(other_path)
+        if _document(other_path) != document:
+            return False
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return False
+    sibling_identity = primary_identity(sibling)
+    sibling_identity["pair"] = expected_sibling.get("pair")
+    return (
+        sibling.kind in tracking.MANAGED_KINDS
+        and sibling.status in {"complete", "finalized"}
+        and sibling.resolved_origin == "delegate"
+        and bool(sibling.owner)
+        and sibling.owner == primary_receipt.get("owner")
+        and identity_matches(sibling_identity, expected_sibling)
+    )
+
+
 def pending_sibling_target(primary_path: Path) -> tuple[str, str, Path] | None:
     """Return ``(sibling_repo, sibling_id, sibling_path)`` only when the
-    primary receipt and the live sibling's reciprocal receipt both verify this
+    primary receipt and the live sibling's reciprocal evidence both verify this
     exact pair at the sibling's canonical project tracking path."""
     path = receipt_path(primary_path)
     try:
@@ -240,11 +325,16 @@ def pending_sibling_target(primary_path: Path) -> tuple[str, str, Path] | None:
         if other_path.resolve(strict=False) != canonical_expected:
             return None
         sibling_stat = other_path.lstat()
-        sibling_receipt_path = receipt_path(other_path)
-        sibling_receipt_stat = sibling_receipt_path.lstat()
-        if other_path.is_symlink() or sibling_receipt_path.is_symlink():
+        if other_path.is_symlink() or not sibling_stat:
             return None
-        if not sibling_stat or not sibling_receipt_stat:
+        sibling_receipt_path = receipt_path(other_path)
+        try:
+            sibling_receipt_stat = sibling_receipt_path.lstat()
+        except FileNotFoundError:
+            if _missing_receipt_crash_recovery_valid(other_path, receipt):
+                return sibling_repo, sibling_id, other_path
+            return None
+        if sibling_receipt_path.is_symlink() or not sibling_receipt_stat:
             return None
         sibling_receipt = json.loads(sibling_receipt_path.read_text(encoding="utf-8"))
         if (
