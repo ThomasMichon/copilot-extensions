@@ -462,7 +462,7 @@ async def test_inferred_cwd_project_resolves_projectless_local_managed_id_across
     from agent_bridge import target_inventory
 
     manager = session_manager
-    target = SpawnTarget(type="command", spawn_command=["echo", "hi"], container="example-box")
+    target = SpawnTarget(type="command", spawn_command=["echo", "hi"], container={"name": "example-box"})
     starting_session = Session("mgd-a1b2c3d4", "container-box", target, agent_name="container:example-box")
     starting_session.status = SessionStatus.STARTING
     starting_session.acp_session_id = None

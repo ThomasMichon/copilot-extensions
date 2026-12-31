@@ -178,7 +178,7 @@ def show(args: argparse.Namespace) -> None:
         scope=scope,
         hosts=hosts,
         observe_activity=True,
-        project_inferred=not scope["all_projects"] and not project_is_explicit(args, core),
+        project_inferred=not scope.get("all_projects") and not project_is_explicit(args, core),
     )
     if args.json:
         core._json_out(result)
