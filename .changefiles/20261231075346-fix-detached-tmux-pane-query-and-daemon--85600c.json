@@ -1,0 +1,9 @@
+{
+  "comment": "Fix detached tmux pane query and daemon cleanup settlement in POSIX dehydration concurrent-resume test",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}

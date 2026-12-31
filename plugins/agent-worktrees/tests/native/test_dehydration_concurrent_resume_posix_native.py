@@ -410,7 +410,6 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
     assert init_proc.returncode == 0, init_proc.stdout + init_proc.stderr
     init_info = json.loads(init_proc.stdout)
     record_path = Path(init_info["record"])
-    project_state_dir = Path(init_info["project_dir"])
 
     native_sid = str(uuid4())
     prompts = [
@@ -498,11 +497,12 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
             diagnostic=lambda: diagnostic_snapshot("fresh-turn"),
         )
 
-        pane_info = query_mux("display-message", "-p", "-t", f"={target}", "#{pane_id}")
-        assert pane_info.returncode == 0 and pane_info.stdout.strip(), pane_info.stderr
+        pane_info = query_mux("list-panes", "-t", f"={target}", "-F", "#{pane_id}")
+        pane_ids = [line.strip() for line in pane_info.stdout.splitlines() if line.strip()]
+        assert pane_info.returncode == 0 and len(pane_ids) == 1, f"{pane_info.stdout}{pane_info.stderr}"
         bind_proc = run_aw(
             "bind-session", "--worktree-id", worktree_id, "--session-id", native_sid,
-            "--pane", pane_info.stdout.strip(), "--pid", str(fresh_state["child_pid"]),
+            "--pane", pane_ids[0], "--pid", str(fresh_state["child_pid"]),
             cwd=checkout,
         )
         assert bind_proc.returncode == 0, bind_proc.stdout + bind_proc.stderr
@@ -736,17 +736,25 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
             "continuous_user_prompts": len(observed_user_prompts),
         }, indent=2), flush=True)
     finally:
-        if active_state is not None and pid_alive(active_state["child_pid"]):
-            try:
-                asyncio.run(_stop_native(active_state))
-            except Exception:
-                pass
+        if active_state is not None:
+            if pid_alive(active_state["child_pid"]):
+                try:
+                    asyncio.run(_stop_native(active_state))
+                except Exception:
+                    pass
             deadline = time.monotonic() + 15
-            while pid_alive(active_state["child_pid"]) and time.monotonic() < deadline:
+            while (
+                pid_alive(active_state["child_pid"]) or pid_alive(active_state["pid"])
+            ) and time.monotonic() < deadline:
                 time.sleep(0.1)
         if query_mux("has-session", "-t", f"={target}").returncode == 0:
             query_mux("kill-session", "-t", f"={target}")
+            mux_deadline = time.monotonic() + 10
+            while query_mux("has-session", "-t", f"={target}").returncode == 0 and time.monotonic() < mux_deadline:
+                time.sleep(0.1)
         provider.shutdown()
         provider.server_close()
-        shutil.rmtree(project_state_dir, ignore_errors=True)
+        # Leave project_state_dir (under disposable RUNNER_TEMP) intact until
+        # run-plugin-tests.py's post-pytest daemon_instance_store.cleanup() finishes
+        # verifying launch-attempts/*/runtime directories.
         shutil.rmtree(mux_root, ignore_errors=True)
