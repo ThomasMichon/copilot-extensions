@@ -946,6 +946,29 @@ config switch.
 
 ## The engine (`agent_dispatch.queue`)
 
+For the opt-in Linux native handoff, a receiver can use `EpochTaskQueue` with an
+explicit writer epoch for the existing database inode. Ordinary, pooled, and
+re-entrant handles borrow that epoch until their SQLite operation closes.
+Fresh SQLite connections check the pinned database identity and main pathname
+before setup. SQLite still opens a pathname; the owner must serialize any
+replacement under `hold_queue_replacement`, which excludes admitted checkouts
+and native SQLite/WAL handles, including idle pooled handles. Close the prior
+owner's opted-in queue and all its handles before changing the namespace.
+A replacement cannot reuse the old inode's epoch. Uncoordinated pathname
+replacement is unsupported.
+An unfinished cursor is finalized before releasing the checkout, including
+an autocommit statement with unconsumed `RETURNING` rows.
+The owner cannot advance it while an operation is admitted, and a stale
+receiver cannot use a cached handle or write through background queue cleanup.
+Task creation holds admission through any post-commit payload spill and its
+final result read. Initialization can resume an owner-validated empty lock
+with missing or exactly matching evidence; an initialized lock with missing
+or conflicting state refuses rather than allowing a reset.
+The same task, reservation and worker lease remain in that database across the
+change. Ordinary coordinator startup does not enable this source path. It
+does not fence separate stores such as `WorktreeSteerStore`, unqualified
+clients, or native services, and is not authority to transfer a live writer.
+
 ```python
 from agent_dispatch import TaskQueue
 

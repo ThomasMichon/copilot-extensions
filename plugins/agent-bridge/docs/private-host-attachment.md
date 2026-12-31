@@ -30,8 +30,15 @@ the bounded private frames. `handle(channel, deadline)` serves one registered
 request, using off-loop framing I/O and an owner-loop synchronous mutation.
 It returns fixed, redacted refusal reasons. This component creates no native
 listener and does not discover or authenticate a caller by TCP port or nonce.
-The integrating launcher still owns endpoint creation, native accept/connect,
-independent peer registration and complete channel cleanup.
+The optional Linux `serve_registered_attachment` binder accepts one native peer
+for one already registered grant. The socket is restricted to an owned private
+directory, acceptance uses the exact registered peer, and failure or
+cancellation expires the selected grant and closes the socket without touching
+other grants or the original front. It does not enroll or retrofit a host.
+The integrating launcher still owns placement, independent peer registration,
+and delivering the grant through the existing private bootstrap. Independent
+SSH control/forward re-resolution and protected callback handback remain
+separate from this local listener and from relay qualification.
 
 ## Separate grants
 
