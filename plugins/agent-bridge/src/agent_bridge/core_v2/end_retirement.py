@@ -16,8 +16,7 @@ _UNSUPPORTED_TARGET = {
 
 
 def end_stop_scope(session_id: str, *, internal: bool) -> str:
-    scope = f"session:{session_id}"
-    return f"{scope}:unkeyed-end" if internal else scope
+    return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
 
 
 def decode_metadata(raw: str) -> tuple[dict[str, Any], str | None]:

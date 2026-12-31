@@ -159,8 +159,11 @@ class _SessionActorLifecycleMixin:
         actor = cast("SessionActor", self)
         coordinator = actor._coordinator
         scope = end_stop_scope(actor.session_id, internal=internal)
+        alternate = end_stop_scope(actor.session_id, internal=not internal)
         payload = {"launch_id": launch_id}
         idle_driver = actor.driver if if_idle else None
+        idle_client = getattr(idle_driver, "acp_client", None)
+        idle_connection = getattr(idle_client, "_connection", None)
 
         def verify_admission() -> None:
             if if_idle and actor.has_pending_work():
@@ -184,11 +187,19 @@ class _SessionActorLifecycleMixin:
                             raise TransportUnavailableError("session-end-target-unconfirmed")
                         if fresh.result is not None:
                             attempted = actor._recorded_end_attempt(fresh.result, launch_id)
+                    other_attempt, other_completed = await coordinator._run_store(
+                        coordinator._store.competing_end_witnesses, scope=scope, alternate=alternate,
+                        dedup_key=dedup_key, target_hash=payload_hash(payload),
+                    )
+                    if other_attempt:
+                        raise _EndStopUnconfirmed("session-end-another-attempt-pending")
                     if attempted is not None:
                         await actor._confirm_previous_end(attempted)
                         reg = None
                     else:
-                        reg = await actor._verify_end_target(launch_id)
+                        reg = await actor._verify_end_target(launch_id, verify_cached_absence=if_idle)
+                        if reg is not None and other_completed:
+                            raise _EndStopUnconfirmed("session-end-conflicts-with-completed-stop")
                     verify_admission()
                     dispatched = False
                     incumbent = actor.driver
@@ -196,7 +207,9 @@ class _SessionActorLifecycleMixin:
                     connection = getattr(client, "_connection", None)
 
                     def check_incumbent() -> None:
-                        if absence_only or (idle_driver is not None and actor.driver is not idle_driver):
+                        if absence_only or (idle_driver is not None and (
+                            actor.driver is not idle_driver or client is not idle_client or connection is not idle_connection
+                        )):
                             raise SessionBusyError(actor.session_id, ["hosted_activity_unavailable"])
                         if not require_incumbent:
                             return
@@ -357,7 +370,9 @@ class _SessionActorLifecycleMixin:
             raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
         verify()
 
-    async def _verify_end_target(self, launch_id: str | None) -> HostRegistration | None:
+    async def _verify_end_target(
+        self, launch_id: str | None, *, verify_cached_absence: bool = False,
+    ) -> HostRegistration | None:
         actor = cast("SessionActor", self)
 
         def verify() -> None:
@@ -382,6 +397,10 @@ class _SessionActorLifecycleMixin:
             or (actor._registration is not None and actor._registration != regs[0])
         ):
             raise TransportUnavailableError("session-end-launch-changed" if launch_id is not None else "session-end-target-unconfirmed")
+        if not regs and verify_cached_absence and (cached := actor._registration) is not None:
+            await actor._confirm_previous_end(cached)
+            verify()
+            return None
         return regs[0] if regs else actor._registration
 
     async def _list_end_registrations(self) -> list[HostRegistration]:

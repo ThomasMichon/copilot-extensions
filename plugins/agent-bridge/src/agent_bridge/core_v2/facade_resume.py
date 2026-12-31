@@ -286,7 +286,7 @@ class _FacadeResumeMixin:
         if dedup_key is None:
             return None
         from .end_retirement import end_stop_scope
-        from .operations import OperationStatus, payload_hash
+        from .operations import OperationStatus, end_binding_scope, payload_hash
         from .session_lineage import last_launch
         from .transports import TransportUnavailableError
 
@@ -295,7 +295,7 @@ class _FacadeResumeMixin:
         store = coordinator._store
         stop_sequence = self._stop_seqs().get(sid, 0)
         scope = end_stop_scope(sid, internal=internal)
-        binding_scope = f"{scope}:end-target"
+        binding_scope = end_binding_scope(scope)
         previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
         binding = await coordinator._run_store(store.get, scope=binding_scope, dedup_key=dedup_key)
 
@@ -577,6 +577,8 @@ class _FacadeResumeMixin:
                 raise TransportUnavailableError("session-end-launch-changed")
             if sequence in (self._starting_entries().get(sid) or ()):
                 raise SessionBusyError(sid, ["starting"])
+            if facade._is_draining():
+                raise SessionBusyError(sid, ["draining"])
             if attempted_launch is not None:
                 # The actor reaches admission for an attempted key only after
                 # read-only proof that the original launch is absent.
@@ -595,7 +597,8 @@ class _FacadeResumeMixin:
         return await actor._stop_for_end(
             dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
             absence_only=absence_only or (check_idle is not None and actor.driver is None),
-            internal=internal, on_stop=on_stop, require_incumbent=not force and dedup_key is not None and not internal,
+            internal=internal, on_stop=on_stop,
+            require_incumbent=not force and (check_idle is not None or (dedup_key is not None and not internal)),
             retain_assignment=lambda: self._hold_end_assignment(sid),
             withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),
         )
@@ -619,8 +622,10 @@ class _FacadeResumeMixin:
 
     def exact_end_cutover_blocked(self) -> bool:
         facade = cast("CoreV2SessionFacade", self)
-        return bool(facade.__dict__.get("_exact_end_fence_counts")) or any(
-            record.exact_end_phase is not None for record in facade._registry.list_all()
+        return (
+            bool(facade.__dict__.get("_exact_end_fence_counts"))
+            or facade._engine._coordinator.has_pending_end_stop()
+            or any(record.exact_end_phase is not None for record in facade._registry.list_all())
         )
 
     def _end_assignment_held(self, sid: str) -> bool:

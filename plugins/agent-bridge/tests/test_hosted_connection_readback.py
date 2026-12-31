@@ -1020,7 +1020,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     assert not deletes
                     assert managed_queue == ["replacement managed prompt"] and legacy_queue == ["replacement legacy prompt"]
                     assert facade._turn_generations[sid] == 7 and not turn.interrupted
-                    target_scope = f"session:{sid}:end-target"
+                    target_scope = f"end-target:session:{sid}"
                     original_target = {
                         "launch_id": registration.launch_id, "lineage": registration.launch_id,
                         "created_at": record.created_at,

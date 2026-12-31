@@ -84,6 +84,10 @@ def payload_hash(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def end_binding_scope(operation_scope: str) -> str:
+    return f"end-target:{operation_scope}"
+
+
 def _require_non_empty(name: str, value: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty string")
@@ -128,6 +132,9 @@ class OperationStore:
     );
     CREATE INDEX IF NOT EXISTS idx_v2_operations_updated_at
         ON v2_operations (updated_at);
+    CREATE INDEX IF NOT EXISTS idx_v2_end_stop_witness
+        ON v2_operations (scope, status, payload_hash, dedup_key)
+        WHERE kind = 'end-stop' AND result_json IS NOT NULL;
     """
 
     def __init__(self, db_path: Path | str, *, busy_timeout_ms: int = 5000) -> None:
@@ -183,7 +190,7 @@ class OperationStore:
             try:
                 if kind == "stop" and self._conn.execute(
                     "SELECT 1 FROM v2_operations WHERE scope=? AND dedup_key=? AND kind='end-target'",
-                    (f"{scope}:end-target", dedup_key),
+                    (end_binding_scope(scope), dedup_key),
                 ).fetchone() is not None:
                     raise OperationConflictError(
                         scope=scope, dedup_key=dedup_key, existing_kind="end-stop", requested_kind=kind,
@@ -266,8 +273,8 @@ class OperationStore:
         kind, digest, ts = "end-target", payload_hash(target), time.time()
         _require_non_empty("scope", scope)
         _require_non_empty("dedup_key", dedup_key)
-        operation_scope = scope.removesuffix(":end-target")
-        if operation_scope == scope:
+        operation_scope = scope.removeprefix("end-target:")
+        if not operation_scope or operation_scope == scope:
             raise ValueError("End binding requires an end-target scope")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -346,6 +353,19 @@ class OperationStore:
                 (json.dumps(keyed_scopes),),
             ).fetchall()
         return {str(row[0]) for row in rows}
+
+    def competing_end_witnesses(
+        self, *, scope: str, alternate: str, dedup_key: str | None, target_hash: str,
+    ) -> tuple[bool, bool]:
+        """Find another unresolved attempt or a completed stop for this exact launch."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(status='pending'), MAX(status='succeeded' AND payload_hash=?) "
+                "FROM v2_operations WHERE scope IN (?, ?) AND NOT (scope=? AND dedup_key IS ?) "
+                "AND kind='end-stop' AND result_json IS NOT NULL",
+                (target_hash, scope, alternate, scope, dedup_key),
+            ).fetchone()
+        return bool(row[0]), bool(row[1])
 
     def fail(
         self,
@@ -474,6 +494,7 @@ class AsyncOperationCoordinator:
         self._in_flight: dict[tuple[str, str], asyncio.Task[OperationRecord]] = {}
         self._register_locks: dict[tuple[str, str], list[Any]] = {}
         self._registrations: set[asyncio.Task[Any]] = set()
+        self._end_stop_tasks: set[asyncio.Task[Any]] = set()
         self._store_futures: set[asyncio.Future[Any]] = set()
         self._closing = False
 
@@ -586,6 +607,18 @@ class AsyncOperationCoordinator:
         )
         self._registrations.add(reg_task)
         reg_task.add_done_callback(self._registrations.discard)
+        if kind == "end-stop":
+            self._end_stop_tasks.add(reg_task)
+
+            def track_end_execution(done: asyncio.Task[Any]) -> None:
+                self._end_stop_tasks.discard(done)
+                if not done.cancelled() and done.exception() is None:
+                    execution = done.result()[1]
+                    if execution is not None and not execution.done():
+                        self._end_stop_tasks.add(execution)
+                        execution.add_done_callback(self._end_stop_tasks.discard)
+
+            reg_task.add_done_callback(track_end_execution)
 
         executed, task_to_await, initial_record = await asyncio.shield(reg_task)
         if task_to_await is None:
@@ -593,6 +626,9 @@ class AsyncOperationCoordinator:
 
         record = await asyncio.shield(task_to_await)
         return ExecuteResult(executed=executed, record=record)
+
+    def has_pending_end_stop(self) -> bool:
+        return bool(self._end_stop_tasks)
 
     async def shutdown(self) -> None:
         """Close admission, cancel in-flight tasks, and drain all SQLite worker futures."""
@@ -608,3 +644,4 @@ class AsyncOperationCoordinator:
         self._registrations.clear()
         self._in_flight.clear()
         self._register_locks.clear()
+        self._end_stop_tasks.clear()

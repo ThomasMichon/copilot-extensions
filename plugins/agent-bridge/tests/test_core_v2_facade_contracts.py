@@ -993,7 +993,13 @@ async def test_round3_db_exclusion_interrupt_fence_resume_adopted_usage_native_i
                 break
             await asyncio.sleep(0.01)
         assert "never-sent-before-crash" in run_turn_calls
-        ended = await facade2.end_session_if_idle("s-r3")
+        from test_core_v2_routes import _running_incumbent
+
+        actor2 = engine2.get_actor("s-r3")
+        assert actor2 is not None and actor2.driver is not None
+        async with _running_incumbent() as incumbent:
+            setattr(actor2.driver, "acp_client", incumbent)
+            ended = await facade2.end_session_if_idle("s-r3")
         assert ended.status is SessionStatus.ENDED
         assert facade2.get_session("s-r3") is None
         assert all(s.session_id != "s-r3" for s in facade2.list_sessions())

@@ -85,16 +85,17 @@ def test_end_attempt_witness_syncs_before_returning_and_restores_prior_mode(tmp_
 
 def test_end_binding_and_ordinary_stop_reservation_exclude_each_other(tmp_path: Path) -> None:
     scope = "session:exact"
+    binding_scope = f"end-target:{scope}"
     with OperationStore(tmp_path / "ops.db") as store:
-        store.bind_end_target(scope=f"{scope}:end-target", dedup_key="end-first", target={"launch_id": "original"})
+        store.bind_end_target(scope=binding_scope, dedup_key="end-first", target={"launch_id": "original"})
         with pytest.raises(OperationConflictError):
             store.acquire(scope=scope, dedup_key="end-first", kind="stop", payload={})
         assert store.acquire(scope=scope, dedup_key="end-first", kind="end-stop", payload={"launch_id": "original"}).acquired
 
         assert store.acquire(scope=scope, dedup_key="stop-first", kind="stop", payload={}).acquired
         with pytest.raises(OperationConflictError):
-            store.bind_end_target(scope=f"{scope}:end-target", dedup_key="stop-first", target={"launch_id": "original"})
-        assert store.get(scope=f"{scope}:end-target", dedup_key="stop-first") is None
+            store.bind_end_target(scope=binding_scope, dedup_key="stop-first", target={"launch_id": "original"})
+        assert store.get(scope=binding_scope, dedup_key="stop-first") is None
 
 
 def test_bulk_end_scan_excludes_other_stops_and_nonmatching_keys(tmp_path: Path) -> None:

@@ -758,7 +758,8 @@ While retirement is unresolved, the current writer refuses cutover, and a
 previous reader cannot rebuild the held venue or move its worktree assignment.
 Same-key retries, ordinary DELETE retries, native exact-end retries and
 zero-turn sweeps reconcile an attempted stop through read-only absence checks
-even when restart marked the session for reattachment. Automatic retries back
+even when restart marked the session for reattachment. Switching caller keys
+or end routes cannot bypass an unresolved stop witness. Automatic retries back
 off when a Host claim cannot be cleared. Native idle end keeps the assignment
 if a subscriber arrives during final cleanup.
 

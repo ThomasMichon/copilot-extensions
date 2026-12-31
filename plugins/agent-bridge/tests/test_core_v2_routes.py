@@ -402,6 +402,7 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, _facade, _transport, drivers = _make_v2_client(tmp_path, monkeypatch)
+    observers = AsyncExitStack()
     try:
         r_create = client.post("/api/v1/sessions", json={"target_dir": str(tmp_path)})
         assert r_create.status_code == 201
@@ -519,6 +520,10 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
         assert db.reserve_worktree_ownership("exact-end-worktree", sid, now=time.time())
         from agent_bridge import managed_exact_end
 
+        assert client.portal is not None
+        cast(Any, drivers[-1]).acp_client = client.portal.call(
+            observers.enter_async_context, _running_incumbent(),
+        )
         release_close = threading.Event()
 
         class HeldAttachForward(DirectTunnel):
@@ -598,6 +603,8 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
         assert r_end.json()["status"] == "ended"
         assert db.get_session(sid) is None and db.get_worktree_ownership("exact-end-worktree") is None
     finally:
+        if client.portal is not None:
+            client.portal.call(observers.aclose)
         client.__exit__(None, None, None)
 
 
@@ -724,6 +731,7 @@ async def test_unkeyed_end_retains_worktree_through_final_absence(
     inside_dispatch, release_dispatch = asyncio.Event(), asyncio.Event()
     inside_cleanup, release_cleanup = asyncio.Event(), asyncio.Event()
     ending: asyncio.Task[Any] | None = None
+    observers = AsyncExitStack()
 
     class HeldTransport(_FakeTransport):
         async def stop_exact_host(
@@ -752,6 +760,10 @@ async def test_unkeyed_end_retains_worktree_through_final_absence(
     try:
         sid = (await facade.start_session(session_id="unkeyed-end-dispatch", cwd=str(tmp_path))).session_id
         assert db.reserve_worktree_ownership("unkeyed-end-worktree", sid, now=time.time())
+        if if_idle:
+            actor = engine.get_actor(sid)
+            assert actor is not None and actor.driver is not None
+            cast(Any, actor.driver).acp_client = await observers.enter_async_context(_running_incumbent())
         if replacement:
             engine._reconciler._retain_tunnel(sid, HeldForward("127.0.0.1", 1))
         if native:
@@ -787,6 +799,7 @@ async def test_unkeyed_end_retains_worktree_through_final_absence(
         if ending is not None:
             await asyncio.gather(ending, return_exceptions=True)
         await facade.shutdown_core_v2()
+        await observers.aclose()
         db.close()
 
 
@@ -989,7 +1002,7 @@ async def test_keyed_idle_end_recovers_an_attempt_without_reattaching(
         scope = f"session:{sid}"
         key = facade._auto_retire_key(record, original.launch_id) if sweep else "attempted-end"
         engine._store.bind_end_target(
-            scope=f"{scope}:end-target", dedup_key=key,
+            scope=f"end-target:{scope}", dedup_key=key,
             target={"launch_id": original.launch_id, "lineage": original.launch_id, "created_at": record.created_at},
         )
         engine._store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": original.launch_id})
