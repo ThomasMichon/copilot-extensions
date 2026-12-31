@@ -628,6 +628,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 async with facade._turn_lock_for(sid):
                     if facade._closed or facade._is_draining() or facade._end_assignment_held(sid):
                         return
+                    if sid in facade._reattach_pending:
+                        return
                     facade._reconcile_pending_receipt_turns(sid)
                     if sid in facade._handoffs_in_progress:
                         next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
@@ -677,6 +679,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         return
 
                     actor = await facade._ensure_actor_for_record(fresh)
+                    if actor.awaiting_passive_retry:
+                        return
                     snap = actor.snapshot()
                     if snap.state is SessionState.RUNNING:
                         return
@@ -686,8 +690,10 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
 
                 # Recover outside the turn lock; recheck the interrupt generation before admission.
                 if need_recovery:
+                    if sid in facade._reattach_pending or actor.awaiting_passive_retry:
+                        return
                     try:
-                        snap = await actor.ensure()
+                        snap = await actor.ensure(background_drain=True)
                         facade._sync_record(snap)
                         await facade._adopt_if_reattached(
                             sid, actor, acp_session_id=rec_acp_sid
@@ -704,6 +710,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     if facade._turn_generations.get(sid, 0) != gen_before:
                         return
                     if facade._closed or facade._is_draining() or facade._end_assignment_held(sid):
+                        return
+                    if sid in facade._reattach_pending or actor.awaiting_passive_retry:
                         return
                     if sid in facade._handoffs_in_progress:
                         next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
@@ -732,7 +740,10 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                         return
                     if facade._closed or facade._is_draining() or facade._turn_generations.get(sid, 0) != gen_before:
                         return
-                    if facade._end_assignment_held(sid):
+                    if (
+                        facade._end_assignment_held(sid)
+                        or sid in facade._reattach_pending or actor.awaiting_passive_retry
+                    ):
                         return
                     if sid in facade._handoffs_in_progress:
                         next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)

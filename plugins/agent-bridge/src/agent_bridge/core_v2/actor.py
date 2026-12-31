@@ -142,6 +142,10 @@ class SessionActor(_SessionActorLifecycleMixin):
     def is_starting(self) -> bool:
         return self._active_ensures > 0
 
+    @property
+    def awaiting_passive_retry(self) -> bool:
+        return self._admission_gated_retry and (self._state is SessionState.DISCONNECTED or self._passive_cleanup_active)
+
     async def wait_stop_settled(self) -> None:
         while self.is_stopping:
             await self._stop_settled_event.wait()
@@ -349,7 +353,9 @@ class SessionActor(_SessionActorLifecycleMixin):
         if self._reconnect_task is task:
             self._reconnect_task = None
 
-    async def ensure(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
+    async def ensure(
+        self, *, dedup_key: str | None = None, retry_failed: bool = False, background_drain: bool = False,
+    ) -> SessionSnapshot:
         """Ensure a live, connected SessionHost exists, rediscovering survivors first."""
         if self._closing:
             raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
@@ -363,6 +369,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 admitted_gen=admitted_gen,
                 admitted_detach_gen=admitted_detach_gen,
                 allow_launch=True,
+                background_drain=background_drain,
             )
             return {
                 "session_id": snap.session_id,
@@ -400,6 +407,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                         admitted_gen=admitted_gen,
                         admitted_detach_gen=admitted_detach_gen,
                         allow_launch=False,
+                        background_drain=background_drain,
                     )
             return self.snapshot()
 
@@ -407,6 +415,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             admitted_gen=admitted_gen,
             admitted_detach_gen=admitted_detach_gen,
             allow_launch=True,
+            background_drain=background_drain,
         )
         return self.snapshot()
 
@@ -497,6 +506,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         admitted_gen: int,
         admitted_detach_gen: int | None = None,
         allow_launch: bool,
+        background_drain: bool = False,
     ) -> SessionSnapshot:
         eff_detach_gen = self._detach_generation if admitted_detach_gen is None else admitted_detach_gen
         self._active_ensures += 1
@@ -505,6 +515,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 admitted_gen=admitted_gen,
                 eff_detach_gen=eff_detach_gen,
                 allow_launch=allow_launch,
+                background_drain=background_drain,
             )
         finally:
             self._active_ensures -= 1
@@ -515,10 +526,13 @@ class SessionActor(_SessionActorLifecycleMixin):
         admitted_gen: int,
         eff_detach_gen: int,
         allow_launch: bool,
+        background_drain: bool,
     ) -> SessionSnapshot:
         async with self._ensure_lock:
             if self._closing:
                 raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
+            if background_drain and self.awaiting_passive_retry:
+                raise TransportUnavailableError("session-awaiting-passive-reattach")
             if (
                 self._stopping
                 or self._end_retirement_held
@@ -533,6 +547,8 @@ class SessionActor(_SessionActorLifecycleMixin):
             self._confirmed_stopped = False
             self._last_reattach_absent = False
             await self._cancel_reconnect_task()
+            if background_drain and self.awaiting_passive_retry:
+                raise TransportUnavailableError("session-awaiting-passive-reattach")
             if (
                 self._closing
                 or self._stopping

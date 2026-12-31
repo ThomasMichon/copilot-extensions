@@ -61,6 +61,17 @@ def init_launch_lineage(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _write_custody(registry: SessionRegistryStore, statement: str, args: tuple[object, ...]) -> int:
+    with registry._lock:
+        conn = registry._conn
+        previous = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+        conn.execute("PRAGMA synchronous=FULL")
+        try:
+            return conn.execute(statement, args).rowcount
+        finally:
+            conn.execute(f"PRAGMA synchronous={previous:d}")
+
+
 def configure_end_launch_birth(
     actor: SessionActor, registry: SessionRegistryStore, record: CoreV2SessionRecord,
 ) -> None:
@@ -70,15 +81,14 @@ def configure_end_launch_birth(
 
     def own_launch(launch_id: str) -> bool:
         try:
-            with registry._lock:
-                inserted = registry._conn.execute(
-                    "INSERT INTO v2_owned_launch_origins SELECT ?, ?, ?, ? "
-                    "WHERE EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=? AND created_at=? AND venue_id=?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id, "
-                    "created_at=excluded.created_at, venue_id=excluded.venue_id",
-                    (sid, launch_id, created, venue, sid, created, venue),
-                )
-            return inserted.rowcount == 1
+            return _write_custody(
+                registry,
+                "INSERT INTO v2_owned_launch_origins SELECT ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM v2_sessions WHERE session_id=? AND created_at=? AND venue_id=?) "
+                "ON CONFLICT(session_id) DO UPDATE SET launch_id=excluded.launch_id, "
+                "created_at=excluded.created_at, venue_id=excluded.venue_id",
+                (sid, launch_id, created, venue, sid, created, venue),
+            ) == 1
         except sqlite3.Error:
             log.warning("Owned launch origin could not be retained", exc_info=True)
             return False
@@ -100,17 +110,20 @@ def configure_end_launch_birth(
                 ).fetchone()
                 if owned is None:
                     return
-                inserted = registry._conn.execute(
-                    "INSERT OR IGNORE INTO v2_verified_launch_births "
-                    "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
-                    "WHERE EXISTS (SELECT 1 FROM v2_sessions "
-                    "WHERE session_id = ? AND created_at = ? AND venue_id = ?)",
-                    (
-                        sid, reg.launch_id, created, venue, reg.host_pid, reg.host_start_ticks,
-                        reg.boot_id, reg.pidns, sid, created, venue,
-                    ),
-                )
-                recorded = proof if inserted.rowcount == 1 else retained_launch_birth(registry, record, reg.launch_id)
+                recorded = retained_launch_birth(registry, record, reg.launch_id)
+                if recorded is None:
+                    inserted = _write_custody(
+                        registry,
+                        "INSERT OR IGNORE INTO v2_verified_launch_births "
+                        "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM v2_sessions s "
+                        "JOIN v2_owned_launch_origins o USING (session_id, created_at, venue_id) "
+                        "WHERE s.session_id=? AND s.created_at=? AND s.venue_id=? AND o.launch_id=?)",
+                        (
+                            sid, reg.launch_id, created, venue, reg.host_pid, reg.host_start_ticks,
+                            reg.boot_id, reg.pidns, sid, created, venue, reg.launch_id,
+                        ),
+                    )
+                    recorded = proof if inserted == 1 else retained_launch_birth(registry, record, reg.launch_id)
         except sqlite3.Error:
             log.warning("Verified launch birth could not be retained", exc_info=True)
             return

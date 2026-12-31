@@ -1136,9 +1136,10 @@ async def test_failed_background_reattach_retries_only_through_readmission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during_adoption", [False, True])
+@pytest.mark.parametrize("managed", [False, True])
 async def test_gated_reattach_stream_loss_returns_to_shared_admission(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_adoption: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_adoption: bool, managed: bool,
 ) -> None:
     from agent_bridge.core_v2 import wiring
 
@@ -1191,6 +1192,27 @@ async def test_gated_reattach_stream_loss_returns_to_shared_admission(
             await asyncio.wait_for(disconnected(), 1)
         actor = after.engine.get_actor(sid)
         assert actor is not None and actor._reconnect_task is None and sid in after._reattach_pending
+        scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+        store = after.engine._store
+        store.acquire(scope=scope, dedup_key="end", kind="end-stop", payload={})
+        assert store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key="end", owner="competing")
+        assert not after._end_assignment_held(sid)
+        # A drain may have started before the loss callback marks adoption pending.
+        after._reattach_pending.discard(sid)
+        if managed:
+            db.enqueue_prompt(sid, "retain managed work", time.time())
+            await after.kick_managed_messages(sid)
+            assert db.count_pending_prompts(sid) == 1
+        else:
+            after._registry.enqueue_pending_prompt(sid, "retain direct work", caller_id=None)
+            after._schedule_pending_drain(sid)
+            drains = tuple(after._drain_tasks)
+            assert drains
+            await asyncio.wait_for(asyncio.gather(*drains), 1)
+            assert after._registry.count_pending_prompts(sid) == 1
+        with pytest.raises(TransportUnavailableError, match="awaiting-passive-reattach"):
+            await actor.ensure(background_drain=True)
+        assert actor.driver is None and len(drops) == 1
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
@@ -1216,9 +1238,19 @@ async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
     transport = LostLaunchReply()
     sid = "new-owned-host-with-lost-launch-reply"
     before, db = reopen_facade(transport)
+    statements: list[str] = []
+
+    def assert_full_write(table: str, restored: int) -> None:
+        write = next(i for i, stmt in enumerate(statements) if stmt.startswith("INSERT") and table in stmt)
+        assert statements[write - 1] == "PRAGMA synchronous=FULL"
+        assert statements[write + 1] == f"PRAGMA synchronous={restored}"
+
     try:
+        sync = before._registry._conn.execute("PRAGMA synchronous").fetchone()[0]
+        before._registry._conn.set_trace_callback(statements.append)
         with pytest.raises(TransportUnavailableError, match="launched Host reply was lost"):
             await before.start_session(session_id=sid, cwd=str(tmp_path))
+        assert_full_write("v2_owned_launch_origins", sync)
         original = transport.registrations[sid]
         assert retained_launch_birth(before._registry, before._require_record(sid), original.launch_id) is None
     finally:
@@ -1226,10 +1258,14 @@ async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
         db.close()
     after, db = reopen_facade(transport)
     try:
+        statements.clear()
+        sync = after._registry._conn.execute("PRAGMA synchronous").fetchone()[0]
+        after._registry._conn.set_trace_callback(statements.append)
         await after.resume_session(sid)
         record = after._require_record(sid)
         birth = retained_launch_birth(after._registry, record, original.launch_id)
         assert birth == replace(original, remote_port=0)
+        assert_full_write("v2_verified_launch_births", sync)
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()

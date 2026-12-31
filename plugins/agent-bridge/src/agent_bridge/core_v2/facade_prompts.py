@@ -197,7 +197,7 @@ class _FacadePromptsMixin:
         )
         if not has_work:
             return
-        if facade._has_active_turn_task(session_id):
+        if facade._has_active_turn_task(session_id) or session_id in facade._reattach_pending:
             return
 
         async def _drain_next() -> None:
@@ -207,7 +207,10 @@ class _FacadePromptsMixin:
             try:
                 async with facade._turn_lock_for(session_id):
                     while True:
-                        if facade._closed or facade._is_draining() or facade._end_assignment_held(session_id):
+                        if (
+                            facade._closed or facade._is_draining() or facade._end_assignment_held(session_id)
+                            or session_id in facade._reattach_pending
+                        ):
                             return
                         if facade._is_stopping(session_id) or facade._is_starting(session_id):
                             return
@@ -235,6 +238,8 @@ class _FacadePromptsMixin:
                                 facade._schedule_managed_message_drain(session_id)
                                 return
                         actor = await facade._ensure_actor_for_record(record)
+                        if actor.awaiting_passive_retry:
+                            return
                         snap = actor.snapshot()
                         if snap.state is SessionState.RUNNING:
                             return
@@ -242,7 +247,7 @@ class _FacadePromptsMixin:
                         # so a recovery failure never discards the prompt.
                         if snap.state is SessionState.DISCONNECTED or actor.driver is None:
                             try:
-                                snap = await actor.ensure()
+                                snap = await actor.ensure(background_drain=True)
                                 facade._sync_record(snap)
                                 await facade._adopt_if_reattached(
                                     session_id,
@@ -260,7 +265,10 @@ class _FacadePromptsMixin:
                             next_delay = min(max(delay * 2.0, 0.25), 5.0)
                             facade._schedule_pending_drain(session_id, delay=next_delay)
                             return
-                        if facade._closed or facade._is_draining() or facade._end_assignment_held(session_id):
+                        if (
+                            facade._closed or facade._is_draining() or facade._end_assignment_held(session_id)
+                            or session_id in facade._reattach_pending or actor.awaiting_passive_retry
+                        ):
                             return
                         if admitted is not None:
                             facade._start_turn_task(
