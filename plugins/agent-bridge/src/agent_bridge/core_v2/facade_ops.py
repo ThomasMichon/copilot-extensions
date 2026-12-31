@@ -547,6 +547,7 @@ class _FacadeOpsMixin:
         remote_recovery_timeout: float = 60.0,
         claim_hosts: bool = True,
         recover_cold: bool = True,
+        recover_exact_ends: bool = False,
     ) -> int:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
@@ -562,7 +563,7 @@ class _FacadeOpsMixin:
         async def _reattach_one(record: Any) -> bool:
             sid = record.session_id
             try:
-                if record.exact_end_phase is not None and claim_hosts and recover_cold:
+                if record.exact_end_phase is not None and claim_hosts and (recover_cold or recover_exact_ends):
                     from .end_startup import wait_startup_end_record
                     record = await wait_startup_end_record(
                         facade, record, timeout=min(1.0, deadline - _monotonic()),

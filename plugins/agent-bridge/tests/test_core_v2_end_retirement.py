@@ -540,7 +540,9 @@ async def test_restart_clears_only_the_unattempted_fence_and_its_matching_hold(
         assert after._require_record(sid).exact_end_phase == "stopping"
         assert db.exact_end_worktree_held(sid) == legacy_committed
         after.mark_startup_reattach_pending()
-        assert await after.reattach_session_hosts() == 1
+        assert await after.reattach_session_hosts(recover_cold=False) == 0
+        assert after._require_record(sid).exact_end_phase == "stopping"
+        assert await after.reattach_session_hosts(recover_cold=False, recover_exact_ends=True) == 1
         assert after._require_record(sid).exact_end_phase is None
         assert not db.exact_end_worktree_held(sid)
         assert db.get_worktree_ownership("retained") is not None

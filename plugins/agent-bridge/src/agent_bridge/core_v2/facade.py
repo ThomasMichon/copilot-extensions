@@ -900,7 +900,7 @@ class CoreV2SessionFacade(
             replay = await self._require_current_end_replay(sid, key, require_known_target=True, internal=internal)
 
             def check_replay_busy() -> None:
-                self._require_end_not_busy(sid, check_persisted=True)
+                self._require_end_not_busy(sid, check_persisted=False)
 
             if replay is not None:
                 return await self._retire_ended_session(

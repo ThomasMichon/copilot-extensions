@@ -802,6 +802,8 @@ class DriverRemoteVenueTransport:
         from .stop_forward_custody import require_original_ssh_venue
 
         require_original_ssh_venue(self._transport)
+        if self._boundary in {"ssh", "container"} and self._forward_factory is None and not sys.platform.startswith("linux"):
+            raise TransportUnavailableError("stop-forward-custody-unsupported")
         try:
             stdin = far_side_v2.launch_input(secret_hex)
         except far_side_v2.FarSideError as exc:

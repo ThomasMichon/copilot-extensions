@@ -771,11 +771,12 @@ off when a Host claim cannot be cleared. Native idle end keeps the assignment
 if a subscriber arrives during final cleanup. Linux SSH stop forwards are
 caller-owned; recovery verifies that their recorded local process scope is
 gone before releasing placement after a crash.
-Windows does not yet admit new V2 mesh SSH launches: its builder cannot pin the
-original venue. Ordinary legacy SSH forwarding is unchanged. For retained V2
-rows without that pin, exact retirement preserves the assignment and refuses an
-alias-only absence claim. Do not bind a current alias to an old row; recovering
-those rows requires separately qualified original-venue evidence.
+New mesh SSH and SSH-backed container sessions use the legacy manager on
+non-Linux bridges, where exact stop cannot retain the original forward scope.
+Retained V2 rows may still be read; exact retirement preserves the assignment
+if it cannot prove the original venue or Host identity. Do not bind a current
+alias to an old row or infer a known launch's absence from an empty directory
+without original process evidence.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

@@ -85,6 +85,10 @@ async def drain_venue_readbacks(
         await _settle_readbacks(owner)
         if not await owner._settle_unclosed_tunnels(sid):
             raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
+        try:
+            await owner.close_relays()
+        except Exception as exc:
+            raise TransportUnavailableError("hosted-relay-cleanup-unconfirmed") from exc
 
     with owner._readback_cleanup.draining(settle) as (task, commit):
         if not (await asyncio.wait({task}, timeout=CLOSE_TIMEOUT if timeout is None else timeout))[0]:

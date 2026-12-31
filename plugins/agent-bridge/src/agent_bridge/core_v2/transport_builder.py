@@ -50,8 +50,8 @@ def supports_core_v2_target(
     retained workspace-creation/parity callbacks, and local targets on
     non-Linux platforms where the v2 subreaper launcher is unavailable)
     delegate to the legacy ``SessionManager`` instead of silently failing or
-    changing execution venue. Windows cannot pin new V2 mesh SSH launches;
-    its retained rows may still rebuild their original transport for reads.
+    changing execution venue. Non-Linux bridges lack recoverable exact-stop
+    forwards; retained SSH rows can still rebuild their transport for reads.
     """
     eff_platform = sys.platform if platform is None else platform
     if extra_kwargs:
@@ -77,9 +77,9 @@ def supports_core_v2_target(
     if isinstance(target.container, dict) and target.container.get("name"):
         if target.plugin_policy == "isolated" or target.subdir:
             return False
-        return isinstance(target.container.get("ssh"), dict)
+        return isinstance(target.container.get("ssh"), dict) and (eff_platform.startswith("linux") or retained_ssh)
     if target.type == "ssh":
-        if target.auth_hooks or (eff_platform == "win32" and not retained_ssh):
+        if target.auth_hooks or (not eff_platform.startswith("linux") and not retained_ssh):
             return False
         from agent_bridge.session_host.ssh_transport import far_side_ssh_supported
 

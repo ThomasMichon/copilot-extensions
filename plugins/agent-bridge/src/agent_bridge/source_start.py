@@ -117,7 +117,9 @@ async def complete_source_start(
         if previous is not None:
             if app.state.cold_recovery_ready and not app.state.shutting_down:
                 try:
-                    await app.state.session_manager.reattach_session_hosts(recover_cold=False)
+                    await app.state.session_manager.reattach_session_hosts(
+                        recover_cold=False, recover_exact_ends=True,
+                    )
                 except Exception:
                     log.warning("Post-retirement Session Host reattach deferred", exc_info=True)
     except asyncio.CancelledError:

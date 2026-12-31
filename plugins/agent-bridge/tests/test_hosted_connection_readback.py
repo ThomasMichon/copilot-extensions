@@ -1074,8 +1074,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         continue_start.set()
                         await starting
                     record.state, record.launch_id = SessionState.IDLE, registration.launch_id
-                    with pytest.raises(SessionBusyError):
-                        await facade.end_session(sid, dedup_key="end-request")
+                    with monkeypatch.context() as patch:
+                        patch.setattr(facade, "_active_async_busy_items", lambda *_a, **_kw: ["active_turn"])
+                        with pytest.raises(SessionBusyError, match="active_turn"):
+                            await facade.end_session(sid, dedup_key="end-request")
                     assert managed_queue == ["replacement managed prompt"]
                     managed_queue.clear()
                     admitted_queue.append("retained admitted turn")

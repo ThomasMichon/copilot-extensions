@@ -103,6 +103,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._reconnect_task: asyncio.Task[None] | None = None
         self._reconnect_probe: asyncio.Task[ReconcileResult] | None = None
         self._paused_reconnect_probe: asyncio.Task[ReconcileResult] | None = None
+        self._unclosed_reconnects: dict[int, ConnectedHost] = {}
         self._ensure_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
         self._stop_generation = 0
@@ -211,6 +212,8 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._ensure_drain_running()
 
     async def _close_local_connection(self) -> None:
+        for orphan in tuple(self._unclosed_reconnects.values()):
+            await self._close_reconnect_result(orphan)
         driver = self._driver
         connected = self._connected
         self._reattached_host = False
@@ -766,6 +769,11 @@ class SessionActor(_SessionActorLifecycleMixin):
             or self._stop_generation != gen
         )
 
+    async def _close_reconnect_result(self, connected: ConnectedHost) -> None:
+        self._unclosed_reconnects[id(connected)] = connected
+        await connected.close()
+        self._unclosed_reconnects.pop(id(connected), None)
+
     async def _reconnect_loop(self) -> None:
         gen = self._stop_generation
         backoff = self._reconnect_initial_backoff_s
@@ -785,6 +793,13 @@ class SessionActor(_SessionActorLifecycleMixin):
             )
             try:
                 result, = await asyncio.gather(probe, return_exceptions=True)
+            except asyncio.CancelledError:
+                if probe.done() and not probe.cancelled() and probe.exception() is None:
+                    if (orphan := probe.result().connected) is not None:
+                        from agent_bridge.committed_cleanup import run_held
+
+                        await run_held(lambda: self._close_reconnect_result(orphan), "reconnect-custody")
+                raise
             finally:
                 self._reconnect_probe = None
                 paused = self._paused_reconnect_probe is probe
@@ -796,15 +811,15 @@ class SessionActor(_SessionActorLifecycleMixin):
                 raise result
             if self._reconnect_aborted(gen):
                 if result.connected is not None:
-                    await result.connected.close()
+                    await self._close_reconnect_result(result.connected)
                 return
             if self._end_retirement_held:
                 if result.connected is not None:
-                    await result.connected.close()
+                    await self._close_reconnect_result(result.connected)
                 continue
             if result.outcome is ReconcileOutcome.RECONNECTED and result.connected is not None:
                 if self._connected is not None:
-                    await result.connected.close()
+                    await self._close_reconnect_result(result.connected)
                     return
                 self._reattached_host = True
                 driver = self._driver_factory(result.connected)

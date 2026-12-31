@@ -512,7 +512,10 @@ class TestCoreV2SubtreeTargeting:
                 "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
             },
         )
-        assert supports_core_v2_target(plain_container) is True
+        assert supports_core_v2_target(plain_container, platform="linux")
+        for platform in ("win32", "darwin"):
+            assert not supports_core_v2_target(plain_container, platform=platform)
+            assert supports_core_v2_target(plain_container, platform=platform, retained_ssh=True)
 
         sub = tmp_path / "sub" / "app"
         sub.mkdir(parents=True)

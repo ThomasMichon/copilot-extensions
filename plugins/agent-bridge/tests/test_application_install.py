@@ -699,8 +699,8 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
     routing.publish_active(tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old")
     calls = []
 
-    async def reattach(*, recover_cold: bool) -> int:
-        assert recover_cold is False
+    async def reattach(*, recover_cold: bool, recover_exact_ends: bool) -> int:
+        assert not recover_cold and recover_exact_ends
         calls.append("reattach")
         if reattach_error:
             raise OSError("host temporarily unavailable")

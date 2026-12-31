@@ -11,16 +11,18 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from test_core_v2_driver_transport import _FakeRemoteTransport, _list_json
 from test_core_v2_end_retirement import reopen_facade as _reopen_facade
-from test_core_v2_routes import _FakeTransport, _running_incumbent
+from test_core_v2_routes import _FakeTransport, _FakeTunnel, _running_incumbent
 
 from agent_bridge.core_v2.actor import SessionActor, SessionState
 from agent_bridge.core_v2.end_retirement import persist_fence
+from agent_bridge.core_v2.reconciler import ConnectedHost, ReconcileOutcome, ReconcileResult
 from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
 from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_manager import SessionBusyError
@@ -275,6 +277,135 @@ async def test_passive_reconnect_resumes_when_undispatched_hold_withdraws(
         finish_cancel.set()
         if holding is not None:
             await asyncio.gather(holding, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_failure", [False, True])
+async def test_reconnect_cancellation_closes_a_probe_result_not_yet_adopted(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, close_failure: bool,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "lost-probe-handoff"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        original = transport.registrations[sid]
+        tunnel = _FakeTunnel(original.remote_port)
+        close_tunnel = AsyncMock(
+            side_effect=[OSError("close refused"), None] if close_failure else None,
+        )
+        close_client = AsyncMock()
+        monkeypatch.setattr(tunnel, "close", close_tunnel)
+        connected = ConnectedHost(original, tunnel, SimpleNamespace(aclose=close_client))
+
+        async def lose_handoff(*_args: Any, **_kwargs: Any) -> ReconcileResult:
+            worker = actor._reconnect_task
+            assert worker is not None
+            asyncio.get_running_loop().call_soon(worker.cancel)
+            return ReconcileResult(ReconcileOutcome.RECONNECTED, connected, original)
+
+        monkeypatch.setattr(actor._reconciler, "wait_and_reconnect", lose_handoff)
+        await actor.on_disconnect()
+        worker = actor._reconnect_task
+        assert worker is not None
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        assert actor.driver is None
+        close_client.assert_awaited_once()
+        close_tunnel.assert_awaited_once()
+        if close_failure:
+            assert actor._unclosed_reconnects == {id(connected): connected}
+            await actor._close_local_connection()
+            assert close_tunnel.await_count == 2 and close_client.await_count == 1
+        assert not actor._unclosed_reconnects
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_restart_listing_cannot_prove_a_known_launch_absent(
+    reopen_facade: Any, tmp_path: Path,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "unverified-original-host"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        transport.registrations.pop(sid)
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        with pytest.raises(TransportUnavailableError, match="original-registration-unconfirmed"):
+            await after.end_session(sid, force=True, dedup_key="original")
+        assert db.get_worktree_ownership("retained") is not None and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_regular_end_replays_with_an_admitted_turn_but_idle_end_still_refuses(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "queued-replay-end"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        facade._registry.allocate_turn_index(sid, prompt="queued but not dispatched")
+        settle = AsyncMock(side_effect=[False, True])
+        monkeypatch.setattr(facade.engine._reconciler, "settle_retained_tunnels", settle)
+        with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+            await facade.end_session(sid)
+        assert db.exact_end_worktree_held(sid)
+        assert facade._registry.peek_next_admitted_turn(sid) is not None
+        with pytest.raises(SessionBusyError):
+            await facade.end_session_if_idle(sid)
+        ended = await facade.end_session(sid)
+        assert ended.status.value == "ended" and transport.stop_calls == 1
+        assert db.get_worktree_ownership("retained") is None
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_venue_and_assignment_remain_until_relay_cleanup_succeeds(
+    reopen_facade: Any, tmp_path: Path,
+) -> None:
+    from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "relay-cleanup-end"
+    venue = DriverRemoteVenueTransport(
+        _FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"],
+    )
+    close_relay = AsyncMock(side_effect=[OSError("relay close refused"), None])
+    relay = Mock(stop=close_relay)
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        facade._transports[sid] = venue
+        venue._relays["fixture"] = relay
+        with pytest.raises(TransportUnavailableError, match="relay-cleanup-unconfirmed"):
+            await facade.end_session(sid)
+        assert facade._transports[sid] is venue and db.exact_end_worktree_held(sid)
+        assert relay in venue._unclosed_relays
+        ended = await facade.end_session(sid)
+        assert ended.status.value == "ended" and transport.stop_calls == 1
+        assert close_relay.await_count == 2 and not venue._unclosed_relays
+        assert sid not in facade._transports and db.get_worktree_ownership("retained") is None
+    finally:
         await facade.shutdown_core_v2()
         db.close()
 

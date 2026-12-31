@@ -475,6 +475,8 @@ class _SessionActorLifecycleMixin:
             await actor._confirm_previous_end(cached)
             verify()
             return None
+        if not regs and launch_id is not None and actor._registration is None:
+            raise _EndListingUnavailable("session-end-original-registration-unconfirmed")
         return regs[0] if regs else actor._registration
 
     async def _list_end_registrations(self) -> list[HostRegistration]:

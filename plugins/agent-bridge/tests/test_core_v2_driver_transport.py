@@ -676,7 +676,9 @@ async def test_windows_builder_keeps_unpinned_retained_mesh_rows_read_only_for_e
     from agent_bridge.transport import SpawnTarget
 
     target = SpawnTarget(type="ssh", host="fixture", cwd="/fixture")
-    assert not transport_builder.supports_core_v2_target(target, platform="win32")
+    for platform in ("win32", "darwin"):
+        assert not transport_builder.supports_core_v2_target(target, platform=platform)
+        assert transport_builder.supports_core_v2_target(target, platform=platform, retained_ssh=True)
     monkeypatch.setattr(transport_builder, "os", SimpleNamespace(name="nt", getcwd=os.getcwd))
     monkeypatch.setattr(transport_builder, "sys", SimpleNamespace(platform="win32"))
     venue = transport_builder.build_venue_transport(

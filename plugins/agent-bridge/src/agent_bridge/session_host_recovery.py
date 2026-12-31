@@ -113,6 +113,7 @@ class _SessionHostRecoveryMixin:
         remote_recovery_timeout: float = 60.0,
         claim_hosts: bool = True,
         recover_cold: bool = True,
+        recover_exact_ends: bool = False,
     ) -> int:
         """Reconnect to every surviving Session Host on startup (goal 3).
 
