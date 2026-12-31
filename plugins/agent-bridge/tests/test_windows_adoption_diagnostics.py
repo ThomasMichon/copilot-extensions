@@ -126,7 +126,9 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
     tmp_path: Path,
 ) -> None:
     root, reg = _make_windows_new_bridge_root(tmp_path)
-    info = diag.inspect_relaunch_selection(root, is_local=True, platform_name="win32", registry=reg)
+    info = diag.inspect_relaunch_selection(
+        root, is_local=True, platform_name="win32", registry=reg, enforce_length_limit=False,
+    )
     assert info["status"] == "configured"
     assert info["install_valid"] is True
     assert info["selected_version"] == "0.25.25-dev1"
@@ -142,6 +144,7 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
     )
     dis_info = diag.inspect_relaunch_selection(
         root_dis, is_local=True, platform_name="win32", registry=reg_dis,
+        enforce_length_limit=False,
     )
     assert dis_info["status"] == "disabled-by-operator"
     assert dis_info["install_valid"] is True
@@ -158,6 +161,7 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
     )
     bad_info = diag.inspect_relaunch_selection(
         root_bad, is_local=True, platform_name="win32", registry=reg_bad,
+        enforce_length_limit=False,
     )
     assert bad_info["status"] == "unknown"
     assert bad_info["install_valid"] is None
@@ -167,6 +171,7 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
     (root_norec / "versions" / "0.25.25-dev1" / "install-success.json").unlink()
     norec_info = diag.inspect_relaunch_selection(
         root_norec, is_local=True, platform_name="win32", registry=reg_norec,
+        enforce_length_limit=False,
     )
     assert norec_info["status"] == "install-receipt-missing"
     assert norec_info["install_valid"] is False
@@ -180,6 +185,7 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
     (root_cr.parent.parent / "install-footprint").write_bytes(b"new\r")
     cr_info = diag.inspect_relaunch_selection(
         root_cr, is_local=True, platform_name="win32", registry=reg_cr,
+        enforce_length_limit=False,
     )
     assert cr_info["launcher"]["footprint_selector"] == "invalid"
     assert cr_info["status"] == "footprint-not-new"
@@ -189,6 +195,7 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
     root_miss, reg_miss = _make_windows_new_bridge_root(tmp_path / "miss", register_run=False)
     miss_info = diag.inspect_relaunch_selection(
         root_miss, is_local=True, platform_name="win32", registry=reg_miss,
+        enforce_length_limit=False,
     )
     assert miss_info["status"] == "launcher-missing"
     assert miss_info["install_valid"] is False
@@ -202,6 +209,7 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
     )
     noop_info = diag.inspect_relaunch_selection(
         root_noop, is_local=True, platform_name="win32", registry=reg_noop,
+        enforce_length_limit=False,
     )
     assert noop_info["launcher"]["script_state"] == "content-mismatch"
     assert noop_info["status"] == "script-invalid"
@@ -210,6 +218,29 @@ def test_relaunch_selection_windows_new_footprint_distinguishes_registry_states(
         relaunch=noop_info, live_state="serving", live_version="0.25.24-dev1",
     )
     assert noop_adopt["state"] == "unknown"
+
+    # A Run command exceeding Windows' 260 UTF-16 code-unit limit is rejected.
+    deep_base = tmp_path / ("a" * 60) / ("b" * 60) / ("c" * 60)
+    root_long, reg_long = _make_windows_new_bridge_root(deep_base)
+    long_info = diag.inspect_relaunch_selection(
+        root_long, is_local=True, platform_name="win32", registry=reg_long,
+        enforce_length_limit=True,
+    )
+    assert long_info["launcher"]["command_length_exceeded"] is True
+    assert long_info["launcher"]["matches_expected_command"] is False
+    assert long_info["status"] == "launcher-mismatch"
+    assert long_info["install_valid"] is False
+
+    # Windows app-footprint logon.ps1 only resolves versions/<version>, never short slots (~s-...).
+    root_short, reg_short = _make_windows_new_bridge_root(tmp_path / "short")
+    short_dir = root_short / "versions" / "~s-1234567890abcdef"
+    (root_short / "versions" / "0.25.25-dev1").rename(short_dir)
+    short_info = diag.inspect_relaunch_selection(
+        root_short, is_local=True, platform_name="win32", registry=reg_short,
+        enforce_length_limit=False,
+    )
+    assert short_info["status"] == "slot-unusable"
+    assert short_info["install_valid"] is False
 
 
 def test_probe_adoption_reports_valid_install_with_serving_predecessor_as_deferred(
@@ -222,7 +253,9 @@ def test_probe_adoption_reports_valid_install_with_serving_predecessor_as_deferr
     monkeypatch.setattr(agent_bridge, "__version__", "0.25.25-dev1")
     monkeypatch.setattr(
         diag, "inspect_relaunch_selection",
-        lambda **kw: _orig_inspect(root, is_local=True, platform_name="win32", registry=reg),
+        lambda **kw: _orig_inspect(
+            root, is_local=True, platform_name="win32", registry=reg, enforce_length_limit=False,
+        ),
     )
     deploy = Mock(side_effect=AssertionError("read-only adoption probe must not deploy"))
     monkeypatch.setattr(venue_cli, "_cmd_deploy", deploy)
@@ -245,7 +278,8 @@ def test_probe_adoption_reports_valid_install_with_serving_predecessor_as_deferr
     assert payload["adoption"]["state"] == "deferred"
     assert payload["adoption"]["reason"] == "predecessor_still_serving"
     assert payload["adoption"]["install_valid"] is True
-    assert payload["adoption"]["owner_action"] == "agent-bridge deploy --reconcile-serving"
+    # Running from the test checkout (not inside the selected slot) routes through worktree-manager.
+    assert payload["adoption"]["owner_action"] == "worktree-manager update"
 
 
 _orig_inspect = diag.inspect_relaunch_selection
@@ -260,11 +294,13 @@ def test_probe_adoption_compares_against_selected_target_not_incidental_cli_vers
     monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
     # Even when an older CLI (__version__ < serving < selected) executes the probe,
     # adoption compares live serving against the verified installed selected slot (0.25.25-dev1)
-    # rather than falsely failing with serving_newer_than_selected.
+    # and routes recovery through worktree-manager update rather than the stale CLI.
     monkeypatch.setattr(agent_bridge, "__version__", "0.24.0-dev1")
     monkeypatch.setattr(
         diag, "inspect_relaunch_selection",
-        lambda **kw: _orig_inspect(root, is_local=True, platform_name="win32", registry=reg),
+        lambda **kw: _orig_inspect(
+            root, is_local=True, platform_name="win32", registry=reg, enforce_length_limit=False,
+        ),
     )
 
     with pytest.raises(SystemExit) as result:
@@ -277,6 +313,68 @@ def test_probe_adoption_compares_against_selected_target_not_incidental_cli_vers
     assert payload["serving_reconcile"] == "older"
     assert payload["adoption"]["state"] == "deferred"
     assert payload["adoption"]["reason"] == "predecessor_still_serving"
+    assert payload["adoption"]["owner_action"] == "worktree-manager update"
+
+
+def test_probe_adoption_handles_standalone_profile_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    profile_ver = "0.25.25-dev1.profile.aaaaaaaaaaaaaaaa"
+    root, reg = _make_windows_new_bridge_root(tmp_path, version=profile_ver)
+    _mock_live_predecessor(root, monkeypatch, running_version="0.25.24-dev1")
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(root))
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
+    monkeypatch.setattr(agent_bridge, "__version__", "0.25.25-dev1")
+    monkeypatch.setattr(
+        diag, "inspect_relaunch_selection",
+        lambda **kw: _orig_inspect(
+            root, is_local=True, platform_name="win32", registry=reg, enforce_length_limit=False,
+        ),
+    )
+
+    # Older serving daemon against standalone profile target -> deferred (exit 10).
+    with pytest.raises(SystemExit) as result:
+        reconcile.reconcile_serving(Namespace(
+            force=False, recover=False, json=True, probe_serving=True, probe_adoption=True,
+        ))
+    assert result.value.code == 10
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["serving_reconcile"] == "older"
+    assert payload["adoption"]["state"] == "deferred"
+
+    # Bare same-version serving against standalone profile target -> profile_unconfirmed (unknown).
+    _mock_live_predecessor(root, monkeypatch, running_version="0.25.25-dev1")
+    with pytest.raises(SystemExit) as bare_res:
+        reconcile.reconcile_serving(Namespace(
+            force=False, recover=False, json=True, probe_serving=True, probe_adoption=True,
+        ))
+    assert bare_res.value.code == 1
+    bare_payload = json.loads(capsys.readouterr().out)
+    assert bare_payload["ok"] is False
+    assert bare_payload["adoption"]["state"] == "unknown"
+    assert bare_payload["adoption"]["reason"] == "serving_profile_unconfirmed"
+
+
+def test_legacy_installation_accepts_usable_lkg_fallback(tmp_path: Path) -> None:
+    root = tmp_path / ".agent-bridge"
+    lkg = root / "versions" / "0.25.24-dev1"
+    py = lkg / ".venv" / "Scripts" / "python.exe"
+    py.parent.mkdir(parents=True)
+    py.write_bytes(b"fake-python")
+    (lkg / ".install-complete.json").write_text(
+        json.dumps({"version": "0.25.24-dev1", "completed_at": "2026-12-30T00:00:00Z", "pid": 1}),
+        encoding="utf-8",
+    )
+    (root / "current-version").write_text("0.25.25-dev1\n", encoding="utf-8")
+    (root / "last-known-good").write_text("0.25.24-dev1\n", encoding="utf-8")
+    info = diag.inspect_relaunch_selection(root, is_local=True, platform_name="win32")
+    assert info["effective_selector"] == "last-known-good"
+    assert info["selected_version"] == "0.25.24-dev1"
+    assert info["status"] == "slot-selected"
+    assert info["install_valid"] is True
+    adopt = diag.evaluate_adoption(relaunch=info, live_state="serving", live_version="0.25.24-dev1")
+    assert adopt["state"] == "current"
 
 
 @pytest.mark.parametrize(("route_body", "expected_state"), [
@@ -301,7 +399,9 @@ def test_probe_adoption_distinguishes_inactive_and_forwarded_without_creating_di
     monkeypatch.setenv(CONFIG_DIR_ENV, str(cfg))
     monkeypatch.setattr(
         diag, "inspect_relaunch_selection",
-        lambda **kw: _orig_inspect(root, is_local=True, platform_name="win32", registry=reg),
+        lambda **kw: _orig_inspect(
+            root, is_local=True, platform_name="win32", registry=reg, enforce_length_limit=False,
+        ),
     )
 
     with pytest.raises(SystemExit) as result:
@@ -330,7 +430,9 @@ def test_probe_adoption_preserves_relaunch_selection_on_retained_breadcrumb_and_
     monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
     monkeypatch.setattr(
         diag, "inspect_relaunch_selection",
-        lambda **kw: _orig_inspect(root, is_local=True, platform_name="win32", registry=reg),
+        lambda **kw: _orig_inspect(
+            root, is_local=True, platform_name="win32", registry=reg, enforce_length_limit=False,
+        ),
     )
 
     with pytest.raises(SystemExit) as result:
@@ -378,6 +480,7 @@ def test_status_serving_identity_exposes_distinct_relaunch_and_adoption_fields(
         diag, "inspect_relaunch_selection",
         lambda **kw: _orig_inspect(
             root, is_local=kw.get("is_local", True), platform_name="win32", registry=reg,
+            enforce_length_limit=False,
         ),
     )
     # Predecessor still serving -> deferred adoption, install_valid=True, health preserved verbatim.

@@ -373,6 +373,7 @@ def reconcile_serving(args: argparse.Namespace) -> None:
                         "protocol_version": None,
                     }
             target_version = __version__
+            use_profile_compare = False
             if (
                 adoption_probe
                 and relaunch_info is not None
@@ -380,10 +381,28 @@ def reconcile_serving(args: argparse.Namespace) -> None:
                 and relaunch_info.get("status") in ("configured", "slot-selected")
             ):
                 target_version = relaunch_info["selected_version"]
-            state = (
-                compare_serving_version(serving.version, target_version)
-                if serving is not None else "inactive-or-forwarded"
-            )
+                use_profile_compare = True
+            adoption_relation: str | None = None
+            if serving is None:
+                state = "inactive-or-forwarded"
+            elif use_profile_compare:
+                from .daemon_skew import _compare_versions
+
+                adoption_relation = _compare_versions(serving.version, target_version)
+                if adoption_relation == "current":
+                    state = "current"
+                elif adoption_relation == "older":
+                    state = "older"
+                elif adoption_relation == "different_build":
+                    state = "different-source"
+                elif adoption_relation == "newer":
+                    state = "newer"
+                elif adoption_relation == "profile_unconfirmed":
+                    raise ServingReconcileError("serving profile identity is unconfirmed")
+                else:
+                    raise ServingReconcileError("serving version could not be verified")
+            else:
+                state = compare_serving_version(serving.version, target_version)
             if state == "newer":
                 raise ServingReconcileError("serving daemon is newer than the selected runtime")
             if state == "current" and serving is not None:
@@ -393,13 +412,29 @@ def reconcile_serving(args: argparse.Namespace) -> None:
             }
             if adoption_probe and relaunch_info is not None and live_info is not None:
                 from .adoption_diagnostics import evaluate_adoption
+                from .daemon_skew import _compare_versions as _cmp_ver
+                from .daemon_skew import _executing_in_selected_slot
+                from .install_paths import install_dir
 
+                sel_ver = relaunch_info.get("selected_version")
+                cli_matches_selected = (
+                    isinstance(sel_ver, str)
+                    and _cmp_ver(__version__, sel_ver) == "current"
+                    and _executing_in_selected_slot(install_dir(), sel_ver)
+                )
+                qualified_action = (
+                    "agent-bridge deploy --reconcile-serving"
+                    if cli_matches_selected
+                    else "worktree-manager update"
+                )
                 result["relaunch_selection"] = relaunch_info
                 result["live_serving"] = live_info
                 result["adoption"] = evaluate_adoption(
                     relaunch=relaunch_info,
                     live_state=live_info["state"],
                     live_version=live_info["version"],
+                    comparison_relation=adoption_relation,
+                    owner_action=qualified_action,
                 )
             if native_probe:
                 from .native_serving_owner import verify_native_serving_owner

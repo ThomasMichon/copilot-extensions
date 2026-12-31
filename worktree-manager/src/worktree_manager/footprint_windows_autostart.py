@@ -522,14 +522,29 @@ def _inspect_script(spec: logon.ResidentServiceSpec, script_path: Path) -> str:
     return "matches-canonical" if actual == expected else "content-mismatch"
 
 
+def _legacy_apps_in_command(matcher: registrations_mod.Matcher, command: str) -> tuple[str, ...]:
+    """Return only the apps whose legacy root appears in ``command`` (including MIXED commands)."""
+    match = matcher.match(command)
+    if match is None or match.side not in (registrations_mod.LEGACY, registrations_mod.MIXED):
+        return ()
+    if match.side == registrations_mod.LEGACY:
+        return match.apps
+    normalized = matcher.normalize(command)
+    return tuple(sorted({
+        app
+        for root, app, side in matcher.roots
+        if side == registrations_mod.LEGACY and matcher._names(normalized, root)
+    }))
+
+
 def _legacy_entries_for_app(
     app: str,
-    matched_legacy: list[tuple[backends.Registration, registrations_mod.Match]],
+    matched_legacy: list[tuple[backends.Registration, tuple[str, ...], str]],
     held_ledger: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for reg, _match in matched_legacy:
-        if app not in _match.apps:
+    for reg, legacy_apps, match_side in matched_legacy:
+        if app not in legacy_apps:
             continue
         ledger_entry = held_ledger.get(reg.key)
         migration_held = (
@@ -549,6 +564,7 @@ def _legacy_entries_for_app(
             "kind": reg.kind,
             "name": reg.name,
             "enabled": reg.enabled,
+            "side": match_side,
             "state": state,
             "ledger_provenance": provenance,
             "held_in_ledger": migration_held,
@@ -593,24 +609,30 @@ def inspect(
     held_ledger, ledger_error = _read_ledger_strict(home)
 
     matcher = registrations_mod.Matcher(home, windows=True)
-    legacy_regs: list[tuple[backends.Registration, registrations_mod.Match]] = []
+    legacy_regs: list[tuple[backends.Registration, tuple[str, ...], str]] = []
     for reg in tasks:
         match = matcher.match(reg.command)
-        if match is not None and match.side == registrations_mod.LEGACY:
-            legacy_regs.append((reg, match))
+        if match is not None and match.side in (registrations_mod.LEGACY, registrations_mod.MIXED):
+            legacy_apps = _legacy_apps_in_command(matcher, reg.command)
+            if legacy_apps:
+                legacy_regs.append((reg, legacy_apps, match.side))
     if run_map is not None:
         for _folded, (orig_name, data, kind) in run_map.items():
             if kind not in _REG_SZ_KINDS or not isinstance(data, str):
                 continue
             match = matcher.match(data)
-            if match is not None and match.side == registrations_mod.LEGACY:
+            if match is not None and match.side in (registrations_mod.LEGACY, registrations_mod.MIXED):
+                legacy_apps = _legacy_apps_in_command(matcher, data)
+                if not legacy_apps:
+                    continue
                 _app_state, enabled = _classify_approval(approval_map, approval_err, orig_name)
                 legacy_regs.append((
                     backends.Registration(
                         backends.RUN_VALUE, orig_name, data,
                         enabled=True if enabled is None else enabled,
                     ),
-                    match,
+                    legacy_apps,
+                    match.side,
                 ))
 
     holds = _active_holds(suite, pid_alive=pid_alive)

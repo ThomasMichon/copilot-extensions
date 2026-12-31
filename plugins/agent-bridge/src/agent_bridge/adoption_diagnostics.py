@@ -139,6 +139,7 @@ _ENABLED_FIRST_BYTES = frozenset({0x02, 0x06})
 _DISABLED_FIRST_BYTES = frozenset({0x03, 0x07})
 _MAX_SCRIPT_BYTES = 64 * 1024
 _MAX_RECEIPT_BYTES = 16 * 1024
+_RUN_MAX_UTF16_UNITS = 260
 _WINDOWS_CONVERGENCE_CMD = (
     "worktree-manager footprint convergence --inspect-windows-autostart --json"
 )
@@ -184,20 +185,25 @@ def _read_selector(root: Path, filename: str) -> str | None:
     return value if _VERSION_RE.fullmatch(value) else None
 
 
-def _resolve_slot_dir(root: Path, version: str) -> Path | None:
+def _resolve_slot_dir(root: Path, version: str, *, allow_short_slot: bool = True) -> Path | None:
     versions = root / "versions"
-    try:
-        from ._installation_slot_binding import find_short_runtime_slot
+    if allow_short_slot:
+        try:
+            from ._installation_slot_binding import find_short_runtime_slot
 
-        short = find_short_runtime_slot(versions, version)
-    except (OSError, ValueError):
-        return None
-    except ImportError:
-        short = None
-    return short if short is not None else versions / version
+            short = find_short_runtime_slot(versions, version)
+        except (OSError, ValueError):
+            return None
+        except ImportError:
+            short = None
+        if short is not None:
+            return short
+    return versions / version
 
 
-def _inspect_slot(root: Path, version: str | None, *, platform_name: str) -> dict[str, Any]:
+def _inspect_slot(
+    root: Path, version: str | None, *, platform_name: str, allow_short_slot: bool = True,
+) -> dict[str, Any]:
     if version is None:
         return {
             "version": None,
@@ -206,7 +212,7 @@ def _inspect_slot(root: Path, version: str | None, *, platform_name: str) -> dic
             "install_success_present": False,
             "install_success_matches": False,
         }
-    slot = _resolve_slot_dir(root, version)
+    slot = _resolve_slot_dir(root, version, allow_short_slot=allow_short_slot)
     if slot is None or not _is_ordinary_dir(slot):
         return {
             "version": version,
@@ -343,7 +349,7 @@ def _expected_windows_run_command(script_path: Path) -> str:
 
 
 def _inspect_windows_new_footprint_launcher(
-    root: Path, *, registry: Any = None,
+    root: Path, *, registry: Any = None, enforce_length_limit: bool = True,
 ) -> dict[str, Any]:
     """Fast, zero-subprocess inspection of the authoritative Windows HKCU Run launcher."""
     suite_root = root.parent.parent
@@ -412,11 +418,14 @@ def _inspect_windows_new_footprint_launcher(
         }
 
     expected_cmd = _expected_windows_run_command(script_path)
+    utf16_units = len(expected_cmd.encode("utf-16-le")) // 2
+    command_too_long = enforce_length_limit and utf16_units > _RUN_MAX_UTF16_UNITS
     entry = run_map.get(_BRIDGE_RUN_NAME.casefold())
     present = entry is not None
     value_name = entry[0] if entry is not None else _BRIDGE_RUN_NAME
     matches = (
-        entry is not None
+        not command_too_long
+        and entry is not None
         and entry[2] in _REG_SZ_KINDS
         and isinstance(entry[1], str)
         and entry[1].replace("/", "\\").casefold() == expected_cmd.replace("/", "\\").casefold()
@@ -433,6 +442,7 @@ def _inspect_windows_new_footprint_launcher(
         "footprint_selector": footprint_selector,
         "present": present,
         "matches_expected_command": matches,
+        **({"command_length_exceeded": True} if command_too_long else {}),
         "approval_state": approval_state,
         "enabled": enabled,
         "script_path": str(script_path),
@@ -468,6 +478,7 @@ def inspect_relaunch_selection(
     is_local: bool = True,
     platform_name: str | None = None,
     registry: Any = None,
+    enforce_length_limit: bool = True,
 ) -> dict[str, Any]:
     """Read-only observation of installed slot selection and registered launcher."""
     if not is_local:
@@ -491,10 +502,18 @@ def inspect_relaunch_selection(
             "launcher": None,
         }
 
+    is_app_footprint = uses_application_install_dir(root)
+    # Windows app-footprint logon.ps1 only resolves versions/<selected-version>,
+    # never short slots (~s-<hash>); inspect the exact physical path it uses.
+    allow_short = not (plat == "win32" and is_app_footprint)
     current_ver = _read_selector(root, "current-version")
     lkg_ver = _read_selector(root, "last-known-good")
-    current_slot = _inspect_slot(root, current_ver, platform_name=plat)
-    lkg_slot = _inspect_slot(root, lkg_ver, platform_name=plat)
+    current_slot = _inspect_slot(
+        root, current_ver, platform_name=plat, allow_short_slot=allow_short,
+    )
+    lkg_slot = _inspect_slot(
+        root, lkg_ver, platform_name=plat, allow_short_slot=allow_short,
+    )
     current_usable = current_slot["complete"] and current_slot["interpreter_present"]
     lkg_usable = lkg_slot["complete"] and lkg_slot["interpreter_present"]
 
@@ -507,8 +526,9 @@ def inspect_relaunch_selection(
         effective_selector = "last-known-good"
         selected_version = lkg_ver
         slot_summary = lkg_slot
-        # Bridge's __source-start requires current-version to match.
-        slot_valid = current_ver == lkg_ver
+        # Application-footprint launch uses __source-start (_check_selection), which
+        # strictly requires current-version; legacy ordinary startup admits LKG.
+        slot_valid = (current_ver == lkg_ver) if is_app_footprint else True
     else:
         effective_selector = None
         selected_version = current_ver or lkg_ver
@@ -516,13 +536,14 @@ def inspect_relaunch_selection(
         slot_valid = False
 
     launcher: dict[str, Any] | None = None
-    is_app_footprint = uses_application_install_dir(root)
     receipt_required_ok = (
         bool(slot_summary["install_success_matches"]) if is_app_footprint else True
     )
     if plat == "win32":
         if is_app_footprint:
-            launcher = _inspect_windows_new_footprint_launcher(root, registry=registry)
+            launcher = _inspect_windows_new_footprint_launcher(
+                root, registry=registry, enforce_length_limit=enforce_length_limit,
+            )
             approval_ok = launcher["approval_state"] not in (
                 "unreadable", "malformed", "unavailable",
             )
@@ -599,6 +620,8 @@ def classify_observation_error(error: str) -> str:
         return "serving_newer_than_selected"
     if "protocol version" in lowered:
         return "serving_protocol_mismatch"
+    if "profile identity is unconfirmed" in lowered:
+        return "serving_profile_unconfirmed"
     if "service markers exist" in lowered:
         return "service_markers_without_route"
     if "credential" in lowered:
@@ -662,12 +685,9 @@ def evaluate_adoption(
 
     relation = comparison_relation
     if relation is None and live_version is not None:
-        from .serving_reconcile import ServingReconcileError, compare_serving_version
+        from .daemon_skew import _compare_versions
 
-        try:
-            relation = compare_serving_version(live_version, selected_version)
-        except ServingReconcileError:
-            relation = "incomparable"
+        relation = _compare_versions(live_version, selected_version)
 
     if relation == "current":
         return {
@@ -683,12 +703,19 @@ def evaluate_adoption(
             "state": "deferred",
             "reason": "predecessor_still_serving",
             "install_valid": install_valid,
-            "owner_action": owner_action or "agent-bridge deploy --reconcile-serving",
+            "owner_action": owner_action or "worktree-manager update",
         }
     if relation == "newer":
         return {
             "state": "unknown",
             "reason": "serving_newer_than_selected",
+            "install_valid": install_valid,
+            "owner_action": None,
+        }
+    if relation == "profile_unconfirmed":
+        return {
+            "state": "unknown",
+            "reason": "serving_profile_unconfirmed",
             "install_valid": install_valid,
             "owner_action": None,
         }

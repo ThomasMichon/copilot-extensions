@@ -196,6 +196,7 @@ def test_verified_new_footprint_supersedes_disabled_legacy_bridge_task(tmp_path:
         "kind": backends.TASK,
         "name": "\\Agent Bridge",
         "enabled": False,
+        "side": regs.LEGACY,
         "state": "disabled-superseded",
         "ledger_provenance": "migration-held",
         "held_in_ledger": True,
@@ -505,3 +506,44 @@ def test_bridge_adoption_diagnostics_canonical_logon_script_matches_renderer() -
         bridge_diag._CANONICAL_WINDOWS_BRIDGE_LOGON_BYTES
         == logon.render_logon_script(bridge_spec).encode("utf-8")
     )
+
+
+def test_mixed_task_and_chained_run_conflicts_target_only_legacy_apps(tmp_path: Path) -> None:
+    home, reg = _setup_new_home(tmp_path)
+    # Multi-action Scheduled Task mixing legacy agent-bridge + new agent-vault.
+    # Only agent-bridge should be flagged as legacy-conflict; agent-vault stays verified.
+    tasks = FakeTasks([
+        {
+            "path": "\\",
+            "name": "Mixed Bridge Task",
+            "state": "Ready",
+            "enabled": True,
+            "actions": [
+                {
+                    "execute": "powershell.exe",
+                    "arguments": f'-File "{home}\\.agent-bridge\\start-agent-bridge.ps1"',
+                },
+                {
+                    "execute": "powershell.exe",
+                    "arguments": f'-File "{home}\\.copilot-extensions\\apps\\agent-vault\\logon.ps1"',
+                },
+            ],
+        },
+    ])
+    # Chained Run command mixing legacy agent-dispatch + new agent-vault.
+    reg.keys[backends.RUN_KEY]["mixed-chained-run"] = (
+        f'cmd.exe /c "{home}\\.agent-dispatch\\serve-service.ps1" && '
+        f'"{home}\\.copilot-extensions\\apps\\agent-vault\\logon.ps1"',
+        FakeWinreg.REG_SZ,
+    )
+    report = win_auto.inspect(
+        home, backend=backends.WindowsBackend(powershell=tasks, registry=reg),
+        enforce_length_limit=False,
+    )
+    apps = _by_app(report)
+    assert apps["agent-bridge"]["relaunch_selection"] == "legacy-conflict"
+    assert apps["agent-bridge"]["legacy_registrations"][0]["side"] == regs.MIXED
+    assert apps["agent-dispatch"]["relaunch_selection"] == "legacy-conflict"
+    assert apps["agent-dispatch"]["legacy_registrations"][0]["side"] == regs.MIXED
+    assert apps["agent-vault"]["relaunch_selection"] == "verified"
+    assert apps["agent-vault"]["legacy_registrations"] == []
