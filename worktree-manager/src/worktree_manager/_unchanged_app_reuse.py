@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -565,23 +566,32 @@ def installed_slot_if_reusable(
     return selected
 
 
+@dataclass(frozen=True)
+class BridgeReconcileResult:
+    returncode: int
+    detail: str | None = None
+
+
 def reconcile_reused_bridge(
     slot: Path,
     *,
     environment: Mapping[str, str] | None = None,
     timeout: float | None = None,
-) -> int:
+    heartbeat_interval_s: float = 15.0,
+) -> BridgeReconcileResult:
     """Reconcile serving state for a verified reused ``agent-bridge`` slot via ``__source-start``."""
+    from .runtime_source_prepare import _preparation_heartbeat
+
     if _is_indirect(slot) or not slot.is_dir() or slot.parent.name != "versions":
-        return 1
+        return BridgeReconcileResult(1, "invalid agent-bridge slot directory")
     app_root = slot.parent.parent
     if _is_indirect(app_root) or not app_root.is_dir() or _is_indirect(slot.parent):
-        return 1
+        return BridgeReconcileResult(1, "invalid agent-bridge application root")
     if (
         _read_selector(app_root, "current-version") != slot.name
         or _read_selector(app_root, "last-known-good") != slot.name
     ):
-        return 1
+        return BridgeReconcileResult(1, "selected agent-bridge slot changed before reconciliation")
     app_doc = _read_json(slot / "application.json")
     if (
         app_doc is None
@@ -590,19 +600,19 @@ def reconcile_reused_bridge(
         or app_doc.get("setup") != []
         or app_doc.get("start") != ["__source-start"]
     ):
-        return 1
+        return BridgeReconcileResult(1, "agent-bridge application declaration mismatch")
     module_spec = app_doc.get("module")
     if not isinstance(module_spec, str) or not module_spec:
-        return 1
+        return BridgeReconcileResult(1, "missing agent-bridge module declaration")
     venv_dir = slot / ".venv"
     python_rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
     python_bin = venv_dir / python_rel
     if _is_indirect(venv_dir) or _is_indirect(python_bin.parent) or not _interpreter_ready(python_bin):
-        return 1
+        return BridgeReconcileResult(1, "agent-bridge slot interpreter unavailable")
     if ":" in module_spec:
         entry = slot / "agent-bridge.py"
         if not _ordinary_file(entry, max_bytes=65536):
-            return 1
+            return BridgeReconcileResult(1, "agent-bridge slot launcher script missing")
         target = [str(entry)]
     else:
         target = ["-m", module_spec]
@@ -638,10 +648,14 @@ def reconcile_reused_bridge(
 
         kwargs.update(no_window_kwargs())
     try:
-        completed = subprocess.run(argv, **kwargs)
-    except (OSError, subprocess.SubprocessError):
-        return 1
-    return int(completed.returncode)
+        with _preparation_heartbeat("reconcile-reused-bridge", interval_s=heartbeat_interval_s):
+            completed = subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        return BridgeReconcileResult(1, f"timed out after {effective_timeout:.0f}s: {exc}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return BridgeReconcileResult(1, f"launch failed: {exc}")
+    code = int(completed.returncode)
+    return BridgeReconcileResult(code, None if code == 0 else f"exited {code}")
 
 
 def parse_reuse_exclusions(arguments: Sequence[str]) -> tuple[bool, frozenset[str]]:

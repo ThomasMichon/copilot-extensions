@@ -620,11 +620,13 @@ def run_update_steps(
 
                     assert prepared.reused_bridge_slot is not None
                     run.say("Reconciling reused agent-bridge serving state")
-                    rc = reconcile_reused_bridge(
+                    bridge_res = reconcile_reused_bridge(
                         prepared.reused_bridge_slot, environment=passthrough_env,
                     )
+                    rc = bridge_res.returncode
                     if rc != 0:
-                        msg = f"Reused agent-bridge serving reconciliation exited {rc}"
+                        detail = bridge_res.detail or f"exited {rc}"
+                        msg = f"Reused agent-bridge serving reconciliation failed: {detail}"
                         run.say(msg, state="failed")
                         run.record_engine_error(msg, missing=False)
                 if rc == 0:
@@ -646,18 +648,21 @@ def run_update_steps(
                     project, ["update", "--no-manager", *prepared.arguments],
                     **options,
                 )
-                if rc == 0 and should_reconcile_bridge:
+                if should_reconcile_bridge:
                     from ._unchanged_app_reuse import reconcile_reused_bridge
 
                     assert prepared.reused_bridge_slot is not None
                     run.say("Reconciling reused agent-bridge serving state")
-                    rc = reconcile_reused_bridge(
+                    bridge_res = reconcile_reused_bridge(
                         prepared.reused_bridge_slot, environment=passthrough_env,
                     )
-                    if rc != 0:
-                        msg = f"Reused agent-bridge serving reconciliation exited {rc}"
+                    if bridge_res.returncode != 0:
+                        detail = bridge_res.detail or f"exited {bridge_res.returncode}"
+                        msg = f"Reused agent-bridge serving reconciliation failed: {detail}"
                         run.say(msg, state="failed")
-                        run.record_engine_error(msg, missing=False)
+                        if rc == 0:
+                            run.record_engine_error(msg, missing=False)
+                            rc = bridge_res.returncode
         except ec.EngineError as error:
             run.say(str(error), state="failed")
             run.record_engine_error(

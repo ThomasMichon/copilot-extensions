@@ -643,9 +643,9 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
     bridge_calls: list[Path] = []
     bridge_slot = Path("/fake/apps/agent-bridge/versions/1.0.0+source.deadbeef")
 
-    def _record_bridge(slot: Path, **_kw: Any) -> int:
+    def _record_bridge(slot: Path, **_kw: Any) -> reuse.BridgeReconcileResult:
         bridge_calls.append(slot)
-        return 0
+        return reuse.BridgeReconcileResult(0)
 
     monkeypatch.setattr(engine_client, "run_engine_passthrough", _fake_passthrough)
     monkeypatch.setattr(reuse, "reconcile_reused_bridge", _record_bridge)
@@ -664,42 +664,104 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
         ["update", "--no-manager", "--no-anchor-sync", "--no-prune-pivots", "--phase", "integration"],
     ]
 
-    # 4b. Failure in reconcile_reused_bridge aborts before post-runtime phases and returns non-zero.
+    # 4b. Failure in reconcile_reused_bridge aborts before post-runtime phases, preserves detail, and returns non-zero.
     engine_calls.clear()
-    monkeypatch.setattr(reuse, "reconcile_reused_bridge", lambda _slot, **_kw: 9)
-    rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
+    recorded_errors: list[str] = []
+
+    class _CapturingRun(_FakeRun):
+        def record_engine_error(self, message: str, **_kw: Any) -> None:
+            recorded_errors.append(message)
+
+    monkeypatch.setattr(
+        reuse, "reconcile_reused_bridge",
+        lambda _slot, **_kw: reuse.BridgeReconcileResult(9, "timed out after 180s"),
+    )
+    rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _CapturingRun(), version="1.0")  # type: ignore[arg-type]
     assert rc == 9
     assert engine_calls == []
+    assert any("timed out after 180s" in msg for msg in recorded_errors)
+
+    # 4c. On an incremental update where the engine fails (e.g., unrelated integration failure),
+    #     reused Bridge reconciliation still runs while preserving the original engine failure code.
+    bridge_calls.clear()
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", lambda *_a, **_kw: 5)
+    monkeypatch.setattr(reuse, "reconcile_reused_bridge", _record_bridge)
+    monkeypatch.setattr(
+        runtime_source_update, "prepare_suite",
+        lambda *_a, **_kw: runtime_source_update.PreparedSuite(
+            ["--auto"], ["agent-worktrees"],
+            all_runtimes_current=False, reused_bridge_slot=bridge_slot,
+        ),
+    )
+    rc = update_orchestration.run_update_steps(["--auto"], _CapturingRun(), version="1.0")  # type: ignore[arg-type]
+    assert rc == 5
+    assert bridge_calls == [bridge_slot]
 
 
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from worktree_manager import runtime_source_prepare
+
     repo, c1, t1, _c2, _t2 = _init_repo(tmp_path)
     apps = tmp_path / "apps"
     app_root = _stamp_installed_app(apps, "agent-bridge", commit=c1, tree=t1)
     slot = app_root / "versions" / "1.0.0+source.deadbeef"
 
     captured: dict[str, Any] = {}
+    heartbeat_messages: list[str] = []
+
+    class _FakeOp:
+        def progress(self, msg: str, **_kw: Any) -> None:
+            heartbeat_messages.append(msg)
+
+    from update_telemetry import human as human_telemetry
+
+    monkeypatch.setattr(human_telemetry, "current_operation", lambda: _FakeOp())
 
     def _fake_run(argv: list[str], **kwargs: Any) -> Any:
         captured["argv"] = list(argv)
         captured["env"] = dict(kwargs["env"])
         captured["timeout"] = kwargs["timeout"]
+        time.sleep(0.06)
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
-    rc = reuse.reconcile_reused_bridge(slot, environment={"PYTHONPATH": "/bad", "KEEP": "1"})
-    assert rc == 0
+    res = reuse.reconcile_reused_bridge(
+        slot, environment={"PYTHONPATH": "/bad", "KEEP": "1"}, heartbeat_interval_s=0.02,
+    )
+    assert res == reuse.BridgeReconcileResult(0, None)
     assert captured["argv"][-1] == "__source-start"
     assert captured["argv"][-2] == str(slot / "agent-bridge.py")
     assert captured["env"]["AGENT_BRIDGE_INSTALL_DIR"] == str(app_root)
     assert "PYTHONPATH" not in captured["env"]
     assert captured["env"]["KEEP"] == "1"
+    assert any("reconcile-reused-bridge starting" in m for m in heartbeat_messages)
+    assert any("reconcile-reused-bridge still working" in m for m in heartbeat_messages)
+
+    # Timeout and launch OSError preserve exception details in diagnostics.
+    def _raise_timeout(argv: list[str], **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(argv, 15.0)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    res_to = reuse.reconcile_reused_bridge(slot, timeout=15.0, heartbeat_interval_s=0.0)
+    assert res_to.returncode == 1
+    assert res_to.detail is not None and "timed out after 15s" in res_to.detail
+
+    def _raise_oserror(_argv: list[str], **_kw: Any) -> Any:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    res_err = reuse.reconcile_reused_bridge(slot, heartbeat_interval_s=0.0)
+    assert res_err.returncode == 1
+    assert res_err.detail is not None and "launch failed" in res_err.detail and "permission denied" in res_err.detail
+    del runtime_source_prepare
 
     # Selector drift fails closed without launching subprocess.
     (app_root / "current-version").write_text("9.9.9\n", encoding="utf-8")
-    assert reuse.reconcile_reused_bridge(slot) == 1
+    res_drift = reuse.reconcile_reused_bridge(slot)
+    assert res_drift.returncode == 1
+    assert res_drift.detail is not None and "changed before reconciliation" in res_drift.detail
 
 
 def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
