@@ -37,6 +37,7 @@ from .operations import (
 from .reconciler import (
     ConnectedHost,
     ReconcileOutcome,
+    ReconcileResult,
     RegistrationReconciler,
     SessionHostTarget,
 )
@@ -100,6 +101,8 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._in_flight_launch: asyncio.Future[None] | None = None
         self._drain_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
+        self._reconnect_probe: asyncio.Task[ReconcileResult] | None = None
+        self._paused_reconnect_probe: asyncio.Task[ReconcileResult] | None = None
         self._ensure_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
         self._stop_generation = 0
@@ -162,6 +165,14 @@ class SessionActor(_SessionActorLifecycleMixin):
             self._end_retirement_released.clear()
         else:
             self._end_retirement_released.set()
+
+    async def pause_reconnect_for_end(self) -> None:
+        """Park the worker and settle any attach attempt before persisting a hold."""
+        self.set_end_retirement_hold(True)
+        if (probe := self._reconnect_probe) is not None and not probe.done():
+            self._paused_reconnect_probe = probe
+            probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
 
     def snapshot(self) -> SessionSnapshot:
         """Return an immutable snapshot of current session state."""
@@ -762,14 +773,27 @@ class SessionActor(_SessionActorLifecycleMixin):
             if self._end_retirement_held:
                 await self._end_retirement_released.wait()
                 continue
-            result = await self._reconciler.wait_and_reconnect(
-                self._target(),
-                self._transport,
-                initial_backoff_s=backoff,
-                max_backoff_s=self._reconnect_max_backoff_s,
-                passive=True,
-                sleep_fn=self._sleep_fn,
+            probe = self._reconnect_probe = asyncio.create_task(
+                self._reconciler.wait_and_reconnect(
+                    self._target(),
+                    self._transport,
+                    initial_backoff_s=backoff,
+                    max_backoff_s=self._reconnect_max_backoff_s,
+                    passive=True,
+                    sleep_fn=self._sleep_fn,
+                )
             )
+            try:
+                result, = await asyncio.gather(probe, return_exceptions=True)
+            finally:
+                self._reconnect_probe = None
+                paused = self._paused_reconnect_probe is probe
+                if paused:
+                    self._paused_reconnect_probe = None
+            if isinstance(result, BaseException):
+                if paused and isinstance(result, asyncio.CancelledError):
+                    continue
+                raise result
             if self._reconnect_aborted(gen):
                 if result.connected is not None:
                     await result.connected.close()

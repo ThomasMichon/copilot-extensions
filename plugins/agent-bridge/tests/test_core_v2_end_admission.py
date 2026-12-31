@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from test_core_v2_driver_transport import _FakeRemoteTransport, _list_json
@@ -21,7 +21,6 @@ from test_core_v2_routes import _FakeTransport, _running_incumbent
 
 from agent_bridge.core_v2.actor import SessionActor, SessionState
 from agent_bridge.core_v2.end_retirement import persist_fence
-from agent_bridge.core_v2.reconciler import ReconcileOutcome, ReconcileResult
 from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
 from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_manager import SessionBusyError
@@ -210,44 +209,72 @@ async def test_passive_reconnect_resumes_when_undispatched_hold_withdraws(
 ) -> None:
     transport = _FakeTransport()
     facade, db = reopen_facade(transport)
-    entered, finish_probe, parked = (asyncio.Event() for _ in range(3))
+    entered, cancelled, finish_cancel, parked = (asyncio.Event() for _ in range(4))
     sid = "held-passive-reconnect"
+    holding: asyncio.Task[int] | None = None
     try:
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
         actor = cast(SessionActor | None, facade.engine.get_actor(sid))
         assert actor is not None
         launch = actor.snapshot().launch_id
-        reconnect = actor._reconciler.wait_and_reconnect
+        listing = transport.list_registrations
         wait_for_release = actor._end_retirement_released.wait
+        opened = AsyncMock(wraps=transport.open_tunnel)
+        attached = AsyncMock(wraps=actor._reconciler._attach_fn)
+        reads = 0
 
-        async def pause_first(*args: Any, **kwargs: Any) -> ReconcileResult:
-            assert kwargs["passive"] is True
-            if not entered.is_set():
+        async def delayed_retry(session_id: str | None = None) -> list[HostRegistration]:
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                raise TransportUnavailableError("fixture: temporary disconnect")
+            if reads == 2:
                 entered.set()
-                await finish_probe.wait()
-                return ReconcileResult(ReconcileOutcome.UNREACHABLE)
-            return await reconnect(*args, **kwargs)
+                try:
+                    await finish_cancel.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await finish_cancel.wait()
+                    raise
+            return await listing(session_id)
 
         async def waiting() -> bool:
             parked.set()
             return await wait_for_release()
 
-        monkeypatch.setattr(actor._reconciler, "wait_and_reconnect", pause_first)
+        async def retry_now(_seconds: float) -> None:
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(transport, "list_registrations", delayed_retry)
+        monkeypatch.setattr(transport, "open_tunnel", opened)
+        monkeypatch.setattr(actor._reconciler, "_attach_fn", attached)
+        monkeypatch.setattr(actor, "_sleep_fn", retry_now)
         monkeypatch.setattr(actor._end_retirement_released, "wait", waiting)
         await actor.on_disconnect()
         await asyncio.wait_for(entered.wait(), 2)
         worker = actor._reconnect_task
         assert worker is not None
-        revision = await facade._hold_end_assignment(sid, (f"session:{sid}", "original"))
-        finish_probe.set()
+        holding = asyncio.create_task(
+            facade._hold_end_assignment(sid, (f"session:{sid}", "original")),
+        )
+        await asyncio.wait_for(cancelled.wait(), 2)
+        assert not holding.done() and facade._require_record(sid).exact_end_phase is None
+        finish_cancel.set()
+        revision = await asyncio.wait_for(holding, 2)
         await asyncio.wait_for(parked.wait(), 2)
-        assert actor.driver is None and not worker.done()
+        assert actor.driver is None and not worker.done() and reads == 2
+        opened.assert_not_awaited()
+        attached.assert_not_awaited()
         await facade._withdraw_end_assignment(sid, revision)
         await asyncio.wait_for(worker, 2)
         assert actor.snapshot().launch_id == launch and actor.driver is not None
+        opened.assert_awaited_once()
+        attached.assert_awaited_once()
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
-        finish_probe.set()
+        finish_cancel.set()
+        if holding is not None:
+            await asyncio.gather(holding, return_exceptions=True)
         await facade.shutdown_core_v2()
         db.close()
 

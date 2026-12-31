@@ -636,6 +636,8 @@ class _FacadeResumeMixin:
         if facade._is_draining():
             raise TransportUnavailableError("session-end-draining")
         try:
+            if (actor := facade._engine.get_actor(sid)) is not None:
+                await actor.pause_reconnect_for_end()
             return await asyncio.to_thread(facade._retain_end_worktree, sid, receipt=receipt)
         finally:
             self._sync_actor_end_hold(sid)
