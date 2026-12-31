@@ -1,0 +1,9 @@
+{
+  "comment": "Admit explicitly selected local supervisor lanes on committed Dispatch writer epochs",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
