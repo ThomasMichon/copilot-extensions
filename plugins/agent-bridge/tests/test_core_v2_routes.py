@@ -703,6 +703,63 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_unkeyed_nonidle_end_retains_worktree_before_host_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool,
+) -> None:
+    from agent_bridge.db import Database
+    from agent_bridge.session_manager import SessionManager
+
+    _stub_v2_platform(monkeypatch)
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    db = Database(tmp_path / "bridge.db")
+    registry = SessionRegistryStore(tmp_path / "registry.db")
+    inside_dispatch, release_dispatch = asyncio.Event(), asyncio.Event()
+    ending: asyncio.Task[Any] | None = None
+
+    class HeldTransport(_FakeTransport):
+        async def stop_exact_host(
+            self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]],
+        ) -> bool:
+            await before_dispatch()
+            inside_dispatch.set()
+            await release_dispatch.wait()
+            return await self.stop_host(reg)
+
+    transport = HeldTransport()
+    engine = SessionEngine(
+        tmp_path / "ops.db", reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+        driver_factory=lambda connected: _FakeDriver(connected, registry),
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=SessionManager(db, defer_rehydrate=True), engine=engine, registry=registry,
+        transport_factory=lambda _sid, _meta: transport, enabled=True,
+    )
+    try:
+        sid = (await facade.start_session(session_id="unkeyed-end-dispatch", cwd=str(tmp_path))).session_id
+        assert db.reserve_worktree_ownership("unkeyed-end-worktree", sid, now=time.time())
+        if native:
+            ending = asyncio.create_task(facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=False))
+        else:
+            ending = asyncio.create_task(facade.end_session(sid))
+        await asyncio.wait_for(inside_dispatch.wait(), 2)
+        assert transport.stop_calls == 0
+        assert db.exact_end_worktree_held(sid)
+        assert not db.reserve_worktree_ownership("unkeyed-end-worktree", "unrelated-fixture", now=time.time(), reclaim=True)
+        release_dispatch.set()
+        await asyncio.wait_for(ending, 2)
+        assert transport.stop_calls == 1
+        assert db.get_session(sid) is None and db.get_worktree_ownership("unkeyed-end-worktree") is None
+    finally:
+        release_dispatch.set()
+        if ending is not None:
+            await asyncio.gather(ending, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [False, True])
 async def test_ordinary_keyed_reap_rechecks_late_acp_activity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pending: bool,

@@ -145,7 +145,7 @@ class _SessionActorLifecycleMixin:
         return await actor._stop_impl(on_stop=on_stop)
 
     async def _stop_for_end(
-        self, *, dedup_key: str, launch_id: str | None,
+        self, *, dedup_key: str | None, launch_id: str | None,
         admit: Callable[[], None], if_idle: bool = False, on_stop: Callable[[], None] | None = None,
         require_incumbent: bool = True,
         retain_assignment: Callable[[], Awaitable[int]] | None = None,
@@ -171,6 +171,7 @@ class _SessionActorLifecycleMixin:
                 async with actor._stop_lock:
                     attempted: HostRegistration | None = None
                     if recover_pending:
+                        assert dedup_key is not None
                         fresh = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=dedup_key)
                         if fresh is None or fresh.kind != "end-stop" or fresh.payload_hash != payload_hash(payload):
                             raise TransportUnavailableError("session-end-target-unconfirmed")
@@ -213,11 +214,13 @@ class _SessionActorLifecycleMixin:
                         if reg is not None:
                             check_incumbent()
                             verify_admission()
+                            key = dedup_key
                             mark = coordinator._store.set_end_stop_attempted
                             new_hold = 0
 
                             async def write_witness(registration: dict[str, Any] | None) -> bool:
-                                await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=registration)
+                                if key is not None:
+                                    await coordinator._run_store(mark, scope=scope, dedup_key=key, registration=registration)
                                 return True
 
                             try:
@@ -245,7 +248,8 @@ class _SessionActorLifecycleMixin:
                                     except Exception as exc:
                                         raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
                             except BaseException:
-                                await run_held(lambda: write_witness(None), "exact-stop-witness-withdrawal")
+                                if key is not None:
+                                    await run_held(lambda: write_witness(None), "exact-stop-witness-withdrawal")
                                 if new_hold and withdraw_assignment is not None:
                                     await run_held(lambda: withdraw_assignment(new_hold), "exact-end-assignment-withdrawal")
                                 raise
@@ -265,6 +269,7 @@ class _SessionActorLifecycleMixin:
                         on_stop()
                     result = {"session_id": snap.session_id, "state": snap.state.value}
                     if recover_pending:
+                        assert dedup_key is not None
                         await coordinator._run_store(
                             coordinator._store.complete, scope=scope, dedup_key=dedup_key, result=result,
                         )
@@ -274,6 +279,9 @@ class _SessionActorLifecycleMixin:
                 if not actor.is_stopping:
                     actor._stop_settled_event.set()
 
+        if dedup_key is None:
+            await run()
+            return actor.snapshot()
         res = await coordinator.run(
             scope=scope, dedup_key=dedup_key, kind="end-stop", payload=payload, fn=run,
             defer_on=(SessionBusyError, _EndListingUnavailable, _EndStopUnconfirmed),

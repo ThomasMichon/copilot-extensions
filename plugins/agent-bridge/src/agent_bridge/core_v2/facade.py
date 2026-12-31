@@ -834,9 +834,9 @@ class CoreV2SessionFacade(
             else bool(allow_background_recovery)
         )
         with self._stopping_scope(sid, dedup_key=dedup_key):
-            keyed_end = _require_end_stop and dedup_key is not None
+            exact_end = _require_end_stop and reap_host
             keyed_reap = reap_host and dedup_key is not None and not _require_end_stop
-            if not keyed_end and not keyed_reap:
+            if not exact_end and not keyed_reap:
                 self._admit_stop_turn(sid, cancel_turn=cancel_turn, ending=_require_end_stop)
             if not reap_host:
                 if cancel_turn:
@@ -855,8 +855,7 @@ class CoreV2SessionFacade(
                 self._reattach_pending.discard(sid)
                 self._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
-                if keyed_end:
-                    assert dedup_key is not None
+                if exact_end:
                     snap = await self._stop_exact_end(sid, actor, dedup_key, force=force)
                 elif keyed_reap:
                     def admit_reap() -> None:

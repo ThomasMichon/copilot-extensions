@@ -482,7 +482,7 @@ class _FacadeResumeMixin:
         return final_view
 
     async def _stop_exact_end(
-        self, sid: str, actor: SessionActor, dedup_key: str, *, force: bool,
+        self, sid: str, actor: SessionActor, dedup_key: str | None, *, force: bool,
         check_idle: Callable[[], None] | None = None,
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
@@ -516,7 +516,7 @@ class _FacadeResumeMixin:
 
         return await actor._stop_for_end(
             dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
-            on_stop=on_stop, require_incumbent=not force,
+            on_stop=on_stop, require_incumbent=not force and dedup_key is not None,
             retain_assignment=lambda: self._hold_end_assignment(sid),
             withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),
         )
