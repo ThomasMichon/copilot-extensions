@@ -809,7 +809,7 @@ class CoreV2SessionFacade(
                 raise SessionBusyError(sid, busy_items)
 
         if _require_end_stop:
-            if replay := await self._require_current_end_replay(sid, dedup_key):
+            if replay := await self._require_current_end_replay(sid, dedup_key, require_known_target=True):
                 return self._view_from_record(self._require_record(sid), snapshot=replay)
         self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
         handle = self._turn_handles.get(sid)
@@ -841,7 +841,8 @@ class CoreV2SessionFacade(
                 self._reattach_pending.discard(sid)
                 self._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
-                snap = await actor.stop(dedup_key=dedup_key)
+                require_absent = _require_end_stop and dedup_key is not None and self._require_record(sid).launch_id is None
+                snap = await actor.stop(dedup_key=dedup_key, **({"require_absent": True} if require_absent else {}))
                 if _require_end_stop:
                     self._require_stopped_end_snapshot(snap, actor)
                 self._event_log_for(sid).append("host_child_retired", {"launch_id": record.launch_id})
@@ -894,7 +895,7 @@ class CoreV2SessionFacade(
             return await self._legacy.end_session(session_id, force=force)
         sid = record.session_id
         async with self._turn_lock_for(sid):
-            replay = await self._require_current_end_replay(sid, dedup_key)
+            replay = await self._require_current_end_replay(sid, dedup_key, require_known_target=True)
 
             def check_replay_busy() -> None:
                 self._require_end_not_busy(sid, check_persisted=True)

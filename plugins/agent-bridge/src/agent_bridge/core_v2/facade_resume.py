@@ -110,7 +110,7 @@ class _FacadeResumeMixin:
         return False
 
     async def _require_current_end_replay(
-        self, sid: str, dedup_key: str | None, *, claim: bool = True,
+        self, sid: str, dedup_key: str | None, *, claim: bool = True, require_known_target: bool = False,
     ) -> SessionSnapshot | None:
         if dedup_key is None:
             return None
@@ -125,10 +125,19 @@ class _FacadeResumeMixin:
         scope, binding_scope = f"session:{sid}", f"session:{sid}:end-target"
         previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
         binding = await coordinator._run_store(store.get, scope=binding_scope, dedup_key=dedup_key)
+
+        def require_known_launch(launch_id: str | None, actor: SessionActor | None) -> None:
+            if require_known_target and launch_id is None and not (
+                actor is not None and actor._confirmed_stopped and actor.snapshot().launch_id is None
+                and not self._is_starting(sid, actor=actor)
+            ):
+                raise TransportUnavailableError("session-end-target-unconfirmed")
+
         if binding is None and previous is None:
             if not claim:
                 return None
             record = facade._require_record(sid)
+            require_known_launch(record.launch_id, facade._engine.get_actor(sid))
             lineage = await coordinator._run_store(last_launch, facade._registry, sid)
             binding = await coordinator._run_store(
                 store.bind_end_target, scope=binding_scope, dedup_key=dedup_key,
@@ -157,6 +166,7 @@ class _FacadeResumeMixin:
         if previous is None or previous.status is not OperationStatus.SUCCEEDED:
             if record.launch_id != target or (current is not None and current.launch_id != target):
                 raise TransportUnavailableError("session-end-launch-changed")
+            require_known_launch(target, actor)
             return None
 
         if record.launch_id not in (target, None) or (record.launch_id is None and record.state is not SessionState.STOPPED):

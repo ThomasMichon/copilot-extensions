@@ -72,6 +72,27 @@ _PROFILE = (
 
 
 @pytest.mark.asyncio
+async def test_keyed_end_absence_guard_does_not_discover_an_unbound_host(tmp_path: Path) -> None:
+    from agent_bridge.core_v2.engine import SessionEngine
+    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+
+    sid = "unbound-keyed-end"
+    host = HostRegistration(sid, "different-discovered-host", 51000, 2000)
+    transport = _FakeVenueTransport(registrations=[host])
+    engine = SessionEngine(tmp_path / "engine.db", driver_factory=_extract_driver)
+    try:
+        actor = engine.register_session(session_id=sid, transport=transport, secret_hex=_SECRET_A)
+        assert actor.snapshot().launch_id is None and actor.driver is None
+        with pytest.raises(RuntimeError, match="session-end-target-unconfirmed"):
+            await actor.stop(dedup_key="end-without-target", require_absent=True)
+        assert transport.stops == 0 and transport.registrations == [host]
+        assert (await actor.stop()).state is SessionState.STOPPED
+        assert transport.stops == 1 and not transport.registrations
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
     "same", "unknown", "changed-profile", "late-profile", "missing-profile", "foreign-owner",
     "same-endpoint", "changed-host", "changed-cursor", "lost-owner",
@@ -440,7 +461,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             )
             stopped = SessionSnapshot(sid, venue.venue_id, SessionState.STOPPED, None, 0, 0, None)
             snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, registration.launch_id, 0, 0, None)
-            actor = SimpleNamespace(snapshot=lambda: snapshot, is_stopping=False, is_starting=False, driver=None)
+            actor = SimpleNamespace(
+                snapshot=lambda: snapshot, is_stopping=False, is_starting=False, driver=None, _confirmed_stopped=False,
+            )
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
             admitted_queue: list[str] = []
@@ -503,6 +526,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 store.acquire(scope=f"session:{sid}", dedup_key="end-request", kind="stop", payload={})
                 store.complete(scope=f"session:{sid}", dedup_key="end-request", result={"state": "stopped"})
                 snapshot = stopped
+                actor._confirmed_stopped = True
 
             class RemovalReached(Exception):
                 pass
@@ -610,6 +634,21 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert facade._transports[sid] is venue and deletes == [(sid, True)]
+
+                    actor._confirmed_stopped = False
+                    record.state = SessionState.DISCONNECTED
+                    with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
+                        await facade.end_session(sid, force=True, dedup_key="unknown-launch")
+                    assert store.get(scope=target_scope, dedup_key="unknown-launch") is None
+                    store.bind_end_target(
+                        scope=target_scope, dedup_key="unknown-launch", target={
+                            "launch_id": None, "lineage": "replacement-launch", "created_at": record.created_at,
+                        },
+                    )
+                    store.acquire(scope=f"session:{sid}", dedup_key="unknown-launch", kind="stop", payload={})
+                    with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
+                        await facade.end_session(sid, force=True, dedup_key="unknown-launch")
+                    assert admitted_queue == ["retained admitted turn"] and facade._transports[sid] is venue
 
                     admitted_queue.clear()
                     legacy_queue.clear()

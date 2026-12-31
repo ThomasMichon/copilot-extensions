@@ -24,14 +24,24 @@ if TYPE_CHECKING:
 class _SessionActorLifecycleMixin:
     """Stop, detach, conditional idle-stop, and shutdown operations for ``SessionActor``."""
 
-    async def stop(self, *, dedup_key: str | None = None, retry_failed: bool = False) -> SessionSnapshot:
+    async def stop(
+        self, *, dedup_key: str | None = None, retry_failed: bool = False, require_absent: bool = False,
+    ) -> SessionSnapshot:
         """Idempotently stop the SessionHost and transition to ``STOPPED``."""
         actor = cast("SessionActor", self)
         if actor._closing:
             raise RuntimeError(f"SessionActor {actor.session_id!r} is shutting down")
 
+        def check_absent() -> None:
+            if require_absent and (
+                not actor._confirmed_stopped or actor._registration is not None
+                or actor._driver is not None or actor._launch_id is not None or actor._ensure_lock.locked()
+            ):
+                raise TransportUnavailableError("session-end-target-unconfirmed")
+
         async def _do_stop() -> dict[str, Any]:
-            snap = await actor._stop_impl()
+            check_absent()
+            snap = await actor._stop_impl(**({"require_absent": True} if require_absent else {}))
             return {"session_id": snap.session_id, "state": snap.state.value}
 
         if dedup_key is not None:
@@ -60,9 +70,10 @@ class _SessionActorLifecycleMixin:
                         actor._active_stops += 1
                         actor._stop_settled_event.clear()
                         try:
+                            check_absent()
                             actor._stop_generation += 1
                             actor._state = SessionState.STOPPED
-                            snap = await actor._stop_locked()
+                            snap = await actor._stop_locked(**({"require_absent": True} if require_absent else {}))
                             if actor._closing:
                                 raise RuntimeError(
                                     f"SessionActor {actor.session_id!r} is shutting down"
@@ -87,7 +98,8 @@ class _SessionActorLifecycleMixin:
                 return await recovery_task
             return actor.snapshot()
 
-        return await actor._stop_impl()
+        check_absent()
+        return await actor._stop_impl(**({"require_absent": True} if require_absent else {}))
 
     async def detach(self, *, cancel_turn: bool = False, force_cancel: bool = False) -> SessionSnapshot:
         """Detach locally and transition to ``STOPPED`` without reaping the Host."""
@@ -189,7 +201,7 @@ class _SessionActorLifecycleMixin:
                 actor._stop_settled_event.set()
         return actor.snapshot()
 
-    async def _stop_impl(self) -> SessionSnapshot:
+    async def _stop_impl(self, *, require_absent: bool = False) -> SessionSnapshot:
         actor = cast("SessionActor", self)
         actor._active_stops += 1
         actor._stop_settled_event.clear()
@@ -197,14 +209,14 @@ class _SessionActorLifecycleMixin:
         actor._state = SessionState.STOPPED
         try:
             async with actor._stop_lock:
-                await actor._stop_locked()
+                await actor._stop_locked(**({"require_absent": True} if require_absent else {}))
         finally:
             actor._active_stops -= 1
             if not actor.is_stopping:
                 actor._stop_settled_event.set()
         return actor.snapshot()
 
-    async def _stop_locked(self) -> SessionSnapshot:
+    async def _stop_locked(self, *, require_absent: bool = False) -> SessionSnapshot:
         actor = cast("SessionActor", self)
         await actor._cancel_reconnect_task()
         if actor._drain_task is not None and not actor._drain_task.done():
@@ -218,6 +230,11 @@ class _SessionActorLifecycleMixin:
 
         reg = actor._registration
         await actor._close_local_connection()
+        if require_absent and (
+            reg is not None or actor._registration is not None or actor._launch_id is not None
+            or actor._ensure_lock.locked() or not actor._confirmed_stopped
+        ):
+            raise TransportUnavailableError("session-end-target-unconfirmed")
         if reg is None and (
             actor._launch_id is not None or actor._ensure_lock.locked() or not actor._confirmed_stopped
         ):
