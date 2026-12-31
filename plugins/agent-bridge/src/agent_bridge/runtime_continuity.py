@@ -11,7 +11,7 @@ import sys
 import threading
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,7 +22,8 @@ from zdd.private_receiver import GuardedChannel
 from zdd.routing import Endpoint
 
 from . import session_current_requests, session_observations
-from .session_observation_contract import ObservationError, ReadRequest, Selection, text
+from .events import EventLog
+from .session_observation_contract import ObservationError, Selection, text
 
 if TYPE_CHECKING:
     from .runtime_controls import RuntimeControls
@@ -37,6 +38,13 @@ class ContinuityRead:
     message_id: int
 
 
+@dataclass(frozen=True)
+class ContinuitySample:
+    database: Path = field(repr=False)
+    identity: tuple[int, int]
+    witness: dict[str, object] = field(repr=False)
+
+
 def _session_witness(app: FastAPI, read: ContinuityRead, deadline: Deadline) -> dict[str, object]:
     try:
         text(read.session.session_id, "session")
@@ -46,26 +54,28 @@ def _session_witness(app: FastAPI, read: ContinuityRead, deadline: Deadline) -> 
         if type(read.message_id) is not int or not 1 <= read.message_id < 1 << 63:
             raise PrivateIPCError(Refusal.AUTHORITY)
         deadline.remaining()
-        known = session_observations.admit(app.state, ReadRequest(read.session, False, False, None, 1))
-        if known.registry != "owned" or not known.source["durable_session_id"]:
+        manager = app.state.session_manager
+        session = manager.get_session(read.session.session_id, exact=True)
+        if (
+            session is None or session.session_id != read.session.session_id
+            or session.target.worktree_id != read.session.worktree_id or session.target.project != read.session.project
+            or read.session.head_session_id is not None or not isinstance(session.event_log, EventLog)
+        ):
             raise PrivateIPCError(Refusal.AUTHORITY)
+        durable = text(session.acp_session_id, "durable session")
+        generation = text(manager._generation_id, "hosting generation")
+        known = session_observations.KnownSource(
+            session.event_log, {"durable_session_id": durable}, "owned", session,
+        )
         requests = session_current_requests.snapshot(known)
         if requests["availability"] != "observed" or requests["completeness"] != "complete":
             raise PrivateIPCError(Refusal.UNAVAILABLE)
         deadline.remaining()
-        receipt = app.state.db.live_message_receipt(read.session.session_id, read.message_id)
-        if (
-            type(receipt) is not dict or receipt.get("session_id") != read.session.session_id
-            or receipt.get("message_id") != read.message_id
-            or receipt.get("stage") not in ("admitted", "sdk_accepted", "consumed")
-        ):
-            raise PrivateIPCError(Refusal.AUTHORITY)
-        deadline.remaining()
         return {
             "schema": "bridge.runtime-continuity-observation", "version": 1,
-            "session_id": read.session.session_id, "durable_session_id": known.source["durable_session_id"],
-            "hosting_generation": known.source["hosting_generation"], "receipt_id": read.message_id,
-            "receipt_stage": receipt["stage"], "callback_incarnation": requests["client_incarnation"],
+            "session_id": read.session.session_id, "durable_session_id": durable,
+            "hosting_generation": generation, "receipt_id": read.message_id,
+            "callback_incarnation": requests["client_incarnation"],
             "callback_revision": requests["revision"], "requests": requests["requests"],
         }
     except (ObservationError, sqlite3.Error, OSError, TypeError, ValueError):
@@ -74,7 +84,7 @@ def _session_witness(app: FastAPI, read: ContinuityRead, deadline: Deadline) -> 
 
 def observe_owner(
     app: FastAPI, root: Path, read: ContinuityRead, endpoint: Endpoint, deadline: Deadline,
-) -> dict[str, object]:
+) -> ContinuitySample:
     expected = read.active.to_dict()
 
     def check_route() -> None:
@@ -92,8 +102,48 @@ def observe_owner(
         raise PrivateIPCError(Refusal.AUTHORITY)
     check_route()
     result = _session_witness(app, read, deadline)
+    database = Path(app.state.db.db_path).absolute()
+    identity = _database_identity(database)
     check_route()
-    return {**result, "receiver": expected}
+    return ContinuitySample(database, identity, {**result, "receiver": expected})
+
+
+def _database_identity(database: Path) -> tuple[int, int]:
+    try:
+        info = database.lstat()
+    except OSError:
+        raise PrivateIPCError(Refusal.UNAVAILABLE) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise PrivateIPCError(Refusal.AUTHORITY)
+    return info.st_dev, info.st_ino
+
+
+def _read_receipt(sample: ContinuitySample, read: ContinuityRead, deadline: Deadline) -> str:
+    def expired() -> int:
+        try:
+            deadline.remaining()
+            return 0
+        except PrivateIPCError:
+            return 1
+
+    try:
+        deadline.remaining()
+        if _database_identity(sample.database) != sample.identity:
+            raise PrivateIPCError(Refusal.AUTHORITY)
+        with closing(sqlite3.connect(sample.database.as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
+            conn.set_progress_handler(expired, 32)
+            row = conn.execute(
+                "SELECT delivered_at, consumed_at FROM live_messages WHERE id=? AND session_id=? "
+                "AND kind NOT LIKE 'control:%'",
+                (read.message_id, read.session.session_id),
+            ).fetchone()
+        deadline.remaining()
+        if row is None or _database_identity(sample.database) != sample.identity:
+            raise PrivateIPCError(Refusal.AUTHORITY)
+        return "consumed" if row[1] is not None else "sdk_accepted" if row[0] is not None else "admitted"
+    except sqlite3.Error:
+        deadline.remaining()
+        raise PrivateIPCError(Refusal.UNAVAILABLE) from None
 
 
 async def serve_continuity_read(
@@ -115,7 +165,7 @@ async def serve_continuity_read(
     cancelled = threading.Event()
     deadline = Deadline(timeout, cancelled=cancelled)
 
-    async def observe(channel: GuardedChannel) -> dict[str, object]:
+    async def observe(channel: GuardedChannel) -> ContinuitySample:
         deadline.remaining()
         channel.check_peer(deadline)
         return controls.observe_continuity(read, deadline)
@@ -126,17 +176,23 @@ async def serve_continuity_read(
                 if read_frame(channel, deadline) != {"operation": "observe-continuity"}:
                     raise PrivateIPCError(Refusal.PROTOCOL)
                 channel.check_peer(deadline)
-                pending = asyncio.run_coroutine_threadsafe(observe(channel), loop)
-                try:
-                    response = pending.result(timeout=deadline.remaining())
-                except FutureTimeout:
-                    pending.cancel()
-                    raise PrivateIPCError(Refusal.DEADLINE) from None
-                except BaseException:
-                    pending.cancel()
-                    raise
+                def sample() -> ContinuitySample:
+                    pending = asyncio.run_coroutine_threadsafe(observe(channel), loop)
+                    try:
+                        return pending.result(timeout=deadline.remaining())
+                    except FutureTimeout:
+                        pending.cancel()
+                        raise PrivateIPCError(Refusal.DEADLINE) from None
+                    except BaseException:
+                        pending.cancel()
+                        raise
+
+                before = sample()
+                stage = _read_receipt(before, read, deadline)
+                if sample() != before:
+                    raise PrivateIPCError(Refusal.AUTHORITY)
                 channel.check_peer(deadline)
-                write_frame(channel, response, deadline)
+                write_frame(channel, {**before.witness, "receipt_stage": stage}, deadline)
 
         worker = asyncio.create_task(asyncio.to_thread(exchange))
         try:

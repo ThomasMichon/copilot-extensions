@@ -16,7 +16,7 @@ from zdd.routing import Endpoint
 from . import __version__
 from .effective_runtime import RuntimeOrigins, ServingRuntimeCapture
 from .install_paths import effective_config_dir, install_dir
-from .runtime_continuity import ContinuityRead, observe_owner
+from .runtime_continuity import ContinuityRead, ContinuitySample, observe_owner
 from .runtime_transfer import PendingRuntime
 
 
@@ -160,10 +160,12 @@ class RuntimeControls:
         )
 
     def continuity_root(self) -> Path:
+        if self._pending is not None:
+            raise PrivateIPCError(Refusal.AUTHORITY)
         self._check()
         return self._origins.config_root
 
-    def observe_continuity(self, read: ContinuityRead, deadline: Deadline) -> dict[str, object]:
+    def observe_continuity(self, read: ContinuityRead, deadline: Deadline) -> ContinuitySample:
         """Read only bound continuity evidence, not captured authentication or writer state."""
         return observe_owner(self._app, self.continuity_root(), read, self.endpoint(), deadline)
 

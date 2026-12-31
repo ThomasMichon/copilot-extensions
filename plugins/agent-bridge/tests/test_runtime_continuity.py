@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from contextlib import closing, suppress
 from dataclasses import replace
@@ -19,7 +20,8 @@ from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, read_f
 from zdd.private_unix import connect
 
 from agent_bridge.events import EventLog
-from agent_bridge.runtime_continuity import ContinuityRead, serve_continuity_read
+from agent_bridge import runtime_continuity as continuity
+from agent_bridge.runtime_continuity import ContinuityRead, ContinuitySample, serve_continuity_read
 from agent_bridge.runtime_controls import RuntimeControls
 from agent_bridge.runtime_transfer import _self
 from agent_bridge.session_observation_contract import Selection
@@ -46,7 +48,10 @@ with closing(connect(path, PeerIdentity(int(sys.argv[2]), sys.argv[3], sys.argv[
 """
 
 
-@pytest.mark.parametrize("case", ["match", "other-peer", "wire-target", "stale-route", "foreign-receipt", "remote", "cancel"])
+@pytest.mark.parametrize("case", [
+    "match", "other-peer", "wire-target", "stale-route", "foreign-receipt", "remote", "cancel",
+    "delayed-receipt", "route-during-receipt",
+])
 def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks(
     captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
@@ -91,6 +96,16 @@ def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks
                 return read_frame(channel, deadline)
 
         child: asyncio.subprocess.Process | None = None
+        receipt_started, allow_receipt = threading.Event(), threading.Event()
+        if case in ("delayed-receipt", "route-during-receipt"):
+            query = continuity._read_receipt
+
+            def wait_for_fixture(sample: ContinuitySample, read: ContinuityRead, deadline: Deadline) -> str:
+                receipt_started.set()
+                assert allow_receipt.wait(2)
+                return query(sample, read, deadline)
+
+            monkeypatch.setattr(continuity, "_read_receipt", wait_for_fixture)
         try:
             with listener() as sock:
                 controls = RuntimeControls(app, sock, origins)
@@ -109,7 +124,8 @@ def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks
                     assert birth is not None
                     peer = PeerIdentity(child.pid, birth, expected.principal)
                 receiver = asyncio.create_task(serve_continuity_read(
-                    controls, address, peer=peer, read=ContinuityRead(active, selection, message), timeout=3,
+                    controls, address, peer=peer, read=ContinuityRead(active, selection, message),
+                    timeout=.5 if case == "delayed-receipt" else 3,
                 ))
                 if case == "cancel":
                     async def wait_for_socket() -> None:
@@ -118,6 +134,25 @@ def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks
                     await asyncio.wait_for(wait_for_socket(), 2)
                     receiver.cancel()
                     with pytest.raises(asyncio.CancelledError):
+                        await receiver
+                elif case in ("delayed-receipt", "route-during-receipt"):
+                    reader = asyncio.create_task(asyncio.to_thread(exchange))
+                    try:
+                        async def wait_for_receipt() -> None:
+                            while not receipt_started.is_set():
+                                await asyncio.sleep(.005)
+                        await asyncio.wait_for(wait_for_receipt(), .3)
+                        assert not reader.done() and not callback.done()
+                        if case == "delayed-receipt":
+                            await asyncio.sleep(.55)
+                        else:
+                            route = replace(active, generation=2)
+                            publish(origins.config_root, route)
+                    finally:
+                        allow_receipt.set()
+                    with pytest.raises(PrivateIPCError):
+                        await reader
+                    with pytest.raises(PrivateIPCError, match="deadline" if case == "delayed-receipt" else "authority"):
                         await receiver
                 elif case == "match":
                     assert child is not None
@@ -146,6 +181,7 @@ def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks
                 table = routing.read_table(origins.config_root)
                 assert table is not None and table["active"] == route.to_dict()
         finally:
+            allow_receipt.set()
             if child is not None and child.returncode is None:
                 child.kill()
                 await asyncio.wait_for(child.communicate(), 3)

@@ -730,7 +730,10 @@ On Linux, `serve_continuity_read` binds a private Unix listener for one
 owner-selected native peer, session and message receipt. The request cannot
 select another session or invoke lifecycle controls. On the owning app loop
 it records the exact routed receiver, original session/durable ID and receipt
-stage, and actual local ACP callback occurrence identities. Partial or unknown
+stage, and actual local ACP callback occurrence identities. Receipt lookup
+uses a separate read-only SQLite connection without a lock wait, off the app
+loop. The owning loop rechecks identity, route, and callbacks before replying;
+an expired read or changed evidence cannot return success. Partial or unknown
 callback state, including unsupported SSH/host transports, refuses rather than
 returning an empty continuity proof. Cancellation closes only the bound socket;
 the read does not answer callbacks or access credentials. This is observation
