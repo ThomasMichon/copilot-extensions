@@ -354,9 +354,11 @@ async def test_uuid_resolution_resolves_fresh_active_local_owners_under_degraded
         await resolve_uuid_inventory(req, UUID_LOCAL)
     assert (stale_err.value.status, stale_err.value.reason) == (503, "bridge_inventory_incomplete")
 
-    # 4. Dormant retained-only and passive worktree-only local matches fail closed -> 503.
+    # 4. Dormant retained-only, retained-expanded known-dead managed (live=False),
+    #    and passive worktree-only local matches fail closed -> 503.
     for non_active_row in (
         _bridge_row(UUID_LOCAL, retained_managed_id="old-mgd", status="dormant", live=False, sources=["managed"]),
+        _bridge_row(UUID_LOCAL, managed_id="dead-mgd", status="dormant", live=False, sources=["managed"]),
         _bridge_row(UUID_LOCAL, status="retained", live=None, sources=["worktrees"]),
     ):
         with pytest.raises(BridgeSelectionError) as passive_err:
@@ -368,6 +370,49 @@ async def test_uuid_resolution_resolves_fresh_active_local_owners_under_degraded
                 allow_local_active_fallback=True,
             )
         assert (passive_err.value.status, passive_err.value.reason) == (503, "bridge_inventory_incomplete")
+
+    # 4b. Reachable v2 peer failing _observe_hosts() with 426 unsupported_version
+    #     must set remote_missing_retained and fail closed -> 503 even with fresh local owner.
+    from agent_bridge.remote_errors import RemoteBridgeError
+
+    async def fake_v2_426_peer(host: str, *, include_retained_managed: bool = False) -> dict[str, Any]:
+        assert host == "host-b"
+        if include_retained_managed:
+            raise RemoteBridgeError(
+                426,
+                "unsupported_version",
+                "v2 peer does not support retained managed inventory",
+                details={"required_version": 3, "hosting_version": 2},
+            )
+        raise AssertionError("expected include_retained_managed=True")
+
+    async def fresh_local_owner(_req: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "identity_version": 3,
+            "host": "host-a",
+            "complete": True,
+            "complete_strict": True,
+            "source_freshness_version": 1,
+            "freshness_sample_offset_s": 0.0,
+            "sources": _local_sources(),
+            "bridges": [_bridge_row(UUID_LOCAL, registered_id=UUID_LOCAL, live=True)],
+        }
+
+    monkeypatch.setattr(bridge_inventory, "inventory", fresh_local_owner)
+    monkeypatch.undo()
+    monkeypatch.setattr(bridge_inventory, "inventory", fresh_local_owner)
+    v2_req = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                resolver=resolver,
+                remote_operations=SimpleNamespace(bridge_inventory=fake_v2_426_peer),
+            )
+        )
+    )
+    with pytest.raises(BridgeSelectionError) as v2_err:
+        await resolve_uuid_inventory(v2_req, UUID_LOCAL)
+    assert (v2_err.value.status, v2_err.value.reason) == (503, "bridge_inventory_incomplete")
 
     # 5. Remote-only match under incomplete fleet still fails closed -> 503.
     with pytest.raises(BridgeSelectionError) as remote_err:
@@ -491,10 +536,10 @@ async def test_inferred_cwd_project_resolves_projectless_local_managed_id_across
             "version": 1,
             "targets": [],
             "sources": {
-                "managed": {"availability": "available"},
-                "session_host": {"availability": "available"},
+                "managed": _fresh_snap(),
+                "session_host": _fresh_snap(),
                 "standalone_session_host": {"availability": "unavailable", "reason": "host_metadata_unconfirmed"},
-                "extension": {"availability": "available"},
+                "extension": _fresh_snap(),
                 "worktrees": {
                     "completeness": "incomplete",
                     "freshness": "stale",
@@ -571,11 +616,27 @@ async def test_inferred_cwd_project_resolves_projectless_local_managed_id_across
         assert sent["outcome"] == "queued"
         assert sent["session_id"] == "mgd-a1b2c3d4"
 
-        # Keyed convergence send (--key) uses the same fallback path cleanly.
+        # Keyed convergence send (--key) uses the same fallback path cleanly while
+        # preserving legacy routing fingerprints (no project_explicit key) across upgrades.
+        import argparse
+        from agent_bridge.cli_convergence import _effective_send_routing
+
+        legacy_routing = _effective_send_routing(
+            argparse.Namespace(target="mgd-a1b2c3d4", bridge=None, host=None, kind=None, delivery=None),
+            cli,
+        )
+        assert "project_explicit" not in legacy_routing
+
         cli.main(["--json", "send", "mgd-a1b2c3d4", "keyed startup prompt", "--key", "k-conv"])
         keyed = json.loads(capsys.readouterr().out)
         assert keyed["outcome"] == "queued"
         assert keyed["session_id"] == "mgd-a1b2c3d4"
+
+        # Unchanged inferred-project retry replays the saved receipt cleanly.
+        cli.main(["--json", "send", "mgd-a1b2c3d4", "keyed startup prompt", "--key", "k-conv"])
+        replayed = json.loads(capsys.readouterr().out)
+        assert replayed["outcome"] == "queued"
+        assert replayed["session_id"] == "mgd-a1b2c3d4"
 
         # Retrying the same --key with explicit --project harness-repo must NOT replay
         # the pinned projectless managed session from inferred CWD scope.
@@ -599,18 +660,37 @@ def test_projectless_managed_fallback_refuses_collisions_and_non_managed_handles
 ) -> None:
     client = BridgeClient("http://fixture.invalid", "fixture")
 
-    def make_request(bridges: list[dict[str, Any]]) -> Any:
+    def make_request(
+        bridges: list[dict[str, Any]],
+        *,
+        retained_bridges: list[dict[str, Any]] | None = None,
+        inventory_version: int = 3,
+        managed_source: dict[str, Any] | None = None,
+        source_freshness_version: int | None = None,
+    ) -> Any:
         def _req(method: str, path: str, body: Any = None, **options: Any) -> Any:
             if path == "/health":
-                return {"protocol_version": HTTP_PROTOCOL_VERSION, "capabilities": {"bridge_inventory": 2}}
-            return {
+                return {
+                    "protocol_version": HTTP_PROTOCOL_VERSION,
+                    "capabilities": {"bridge_inventory": inventory_version},
+                }
+            params = options.get("params") or {}
+            retained = params.get("include_retained_managed") == "true"
+            rows = retained_bridges if retained and retained_bridges is not None else bridges
+            report: dict[str, Any] = {
                 "version": 1,
-                "identity_version": 2,
+                "identity_version": 3 if retained else 2,
                 "complete": False,
                 "complete_strict": False,
-                "sources": {"managed": {"availability": "available"}},
-                "bridges": bridges,
+                "sources": {
+                    "managed": managed_source if managed_source is not None else _fresh_snap(),
+                },
+                "bridges": rows,
             }
+            if source_freshness_version is not None:
+                report["source_freshness_version"] = source_freshness_version
+                report["freshness_sample_offset_s"] = 0.0
+            return report
         return _req
 
     # Collision with another row matching the same handle -> 409 ambiguity.
@@ -625,6 +705,50 @@ def test_projectless_managed_fallback_refuses_collisions_and_non_managed_handles
     with pytest.raises(BridgeSelectionError) as ambig:
         client.resolve_projectless_managed_bridge("shared-id")
     assert (ambig.value.status, ambig.value.reason) == (409, "ambiguous_bridge_selector")
+
+    # Collision against a stopped/retained anchor in another project (visible only on retained pass) -> 409.
+    active_projectless = _bridge_row(
+        UUID_LOCAL, handle="shared-ret", worktree_id=None, project=None, managed_id="shared-ret", live=None, status="retained",
+    )
+    stopped_other = _bridge_row(
+        UUID_REMOTE, handle="shared-ret", worktree_id="shared-ret", project="other-proj",
+        retained_managed_id="old-other", status="dormant", live=False,
+    )
+    monkeypatch.setattr(
+        client,
+        "_request",
+        make_request([active_projectless], retained_bridges=[active_projectless, stopped_other]),
+    )
+    with pytest.raises(BridgeSelectionError) as retained_ambig:
+        client.resolve_projectless_managed_bridge("shared-ret")
+    assert (retained_ambig.value.status, retained_ambig.value.reason) == (409, "ambiguous_bridge_selector")
+
+    # Older v2 provider (pre-request 426 on retained pass) falls back to confirmed v2 result.
+    monkeypatch.setattr(
+        client,
+        "_request",
+        make_request([active_projectless], inventory_version=2),
+    )
+    v2_match = client.resolve_projectless_managed_bridge("shared-ret")
+    assert v2_match is not None and v2_match["bridge"]["managed_session_id"] == "shared-ret"
+
+    # Expired managed source evidence or explicitly dead live=False owner -> returns None.
+    monkeypatch.setattr(
+        client,
+        "_request",
+        make_request(
+            [active_projectless],
+            managed_source=_stale_snap(),
+            source_freshness_version=1,
+        ),
+    )
+    assert client.resolve_projectless_managed_bridge("shared-ret") is None
+
+    dead_projectless = _bridge_row(
+        UUID_LOCAL, handle="dead-id", worktree_id=None, project=None, managed_id="dead-id", live=False, status="dormant",
+    )
+    monkeypatch.setattr(client, "_request", make_request([dead_projectless]))
+    assert client.resolve_projectless_managed_bridge("dead-id") is None
 
     # Workspace handle or alias (not managed_session_id) -> returns None (no fallback).
     monkeypatch.setattr(

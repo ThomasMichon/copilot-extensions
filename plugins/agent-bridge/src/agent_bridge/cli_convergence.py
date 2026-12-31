@@ -324,7 +324,6 @@ def _effective_send_routing(args: argparse.Namespace, core: Any) -> dict[str, ob
         "bridge_enabled": bridge_enabled,
         "endpoint": endpoint,
         "project": inferred_project,
-        "project_explicit": bool(explicit_proj),
         "all_projects": all_projects,
         "host": getattr(args, "host", None),
         "machine": getattr(args, "machine", None),
@@ -519,6 +518,12 @@ def _select_send_admission_identity(
                             "kind": "bridge",
                             "bridge_row": dict(resolved_bridge),
                         }
+                        if (
+                            not all_projects
+                            and not project_is_explicit(args, core)
+                            and resolved_bridge.get("project") is None
+                        ):
+                            ws_identity["projectless_managed_fallback"] = True
                         if (
                             not resolved_bridge.get("managed_session_id")
                             and resolved_bridge.get("registered_session_id")
@@ -715,6 +720,12 @@ def run_converged_send(
     scope = f"send:{BridgeKeyLedger.fingerprint(routing)}"
     fp = BridgeKeyLedger.fingerprint(_normalized_send_request(args, core, routing, prompt or ""))
     ledger = BridgeKeyLedger()
+
+    from .bridge_cli_resolution import reject_explicit_project_fallback_replay
+
+    reject_explicit_project_fallback_replay(
+        ledger, scope, clean_key, args, core, routing, _select_send_admission_identity,
+    )
 
     def _reconcile() -> BridgeReconcileResult:
         persisted_now = ledger.get_admission_identity(scope, clean_key)

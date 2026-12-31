@@ -66,3 +66,56 @@ def resolve_cli_bridge(
         if matched is not None:
             return dict(matched)
         raise
+
+
+def reject_explicit_project_fallback_replay(
+    ledger: Any,
+    scope: str,
+    clean_key: str,
+    args: argparse.Namespace,
+    core: Any,
+    routing: Any,
+    select_identity: Any,
+) -> None:
+    """Block explicit --project retries from replaying an inferred-project projectless pin."""
+    import json
+    import sys
+    from collections.abc import Mapping
+    from .send_outcome import SendRefused
+
+    if not project_is_explicit(args, core):
+        return
+    prior_identity = ledger.get_admission_identity(scope, clean_key)
+    if not (
+        isinstance(prior_identity, Mapping)
+        and prior_identity.get("projectless_managed_fallback") is True
+    ):
+        return
+    try:
+        select_identity(args, core, routing)
+    except SendRefused as refused:
+        refused.target = refused.target or str(getattr(args, "target", "") or "")
+        print(f"[FAIL] {refused.error}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps(refused.payload()))
+        sys.exit(refused.exit_code)
+    err_msg = (
+        f"send --key {clean_key!r} with explicit --project cannot reuse an "
+        "inferred-project projectless managed session"
+    )
+    print(f"[FAIL] {err_msg}", file=sys.stderr)
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "outcome": "refused_unavailable",
+                    "target": str(getattr(args, "target", "") or ""),
+                    "retryable": False,
+                    "reason": "bridge_not_found",
+                    "error": err_msg,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    sys.exit(69)

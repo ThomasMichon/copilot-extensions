@@ -107,7 +107,7 @@ def _active_local_owner_confirmed(
     session_matches = isinstance(session_id, str) and session_id.lower() == needle
 
     managed_id = row.get("managed_session_id")
-    if isinstance(managed_id, str) and managed_id:
+    if isinstance(managed_id, str) and managed_id and row.get("live") is not False:
         if (managed_id.lower() == needle or session_matches) and _source_complete(
             local_sources.get("managed")
         ):
@@ -388,6 +388,11 @@ async def resolve_uuid_inventory(
         }
         if evidence.get("availability") != "available":
             remote_strict = False
+            if (
+                isinstance(evidence.get("peer_mismatch"), dict)
+                or evidence.get("reason") in ("unsupported_operation", "unsupported_version")
+            ):
+                remote_missing_retained = True
             continue
         observations.append((remote_host, False, evidence))
         retained_ok = (

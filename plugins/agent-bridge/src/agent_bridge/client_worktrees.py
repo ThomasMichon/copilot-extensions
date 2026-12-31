@@ -93,33 +93,72 @@ class InventoryClientMixin:
         observe_activity: bool = False,
     ) -> dict[str, Any] | None:
         """Resolve an exact, unique, projectless active local managed_session_id."""
-        from .bridge_inventory import BridgeSelectionError, match_bridges
+        import time
+        from .bridge_fleet_coverage import _age_source
+        from .bridge_inventory import BridgeSelectionError, _source_complete, match_bridges
+        from .client import BridgeClientError
 
         if not isinstance(handle, str) or not handle.strip():
             return None
-        report = InventoryClientMixin._list_bridges(
-            self, project=None, machine=machine, namespace=namespace,
-            all_projects=True, local_only=True,
-            identity_version=2, include_retained_managed=False,
-            activity_focus=handle if observe_activity else None,
-        )
-        matches = match_bridges(report, handle)
-        if len(matches) > 1 or any(
-            row.get("control_reason") in ("identity_ambiguous", "retained_head_unknown")
-            for row in matches
-        ):
-            raise BridgeSelectionError(409, "ambiguous_bridge_selector")
-        if len(matches) != 1:
-            return None
-        row = matches[0]
-        if row.get("project") is not None or row.get("managed_session_id") != handle:
-            return None
-        return {
-            "version": 1,
-            "bridge": row,
-            "sources": report["sources"],
-            "complete": report["complete"],
-        }
+
+        selected: dict[str, Any] | None = None
+        for retained in (False, True):
+            started = time.monotonic()
+            try:
+                report = InventoryClientMixin._list_bridges(
+                    self, project=None, machine=machine, namespace=namespace,
+                    all_projects=True, local_only=True,
+                    identity_version=3 if retained else 2,
+                    include_retained_managed=retained,
+                    activity_focus=handle if observe_activity else None,
+                )
+            except BridgeClientError as error:
+                if (
+                    retained and selected is not None and error.status == 426
+                    and getattr(error, "_bridge_inventory_attempted", None) is False
+                ):
+                    return selected
+                raise
+            matches = match_bridges(report, handle)
+            if len(matches) > 1 or any(
+                row.get("control_reason") in ("identity_ambiguous", "retained_head_unknown")
+                for row in matches
+            ):
+                raise BridgeSelectionError(409, "ambiguous_bridge_selector")
+            if len(matches) != 1:
+                return None
+            row = matches[0]
+            if (
+                row.get("project") is not None
+                or row.get("managed_session_id") != handle
+                or row.get("live") is False
+            ):
+                return None
+            sources = report.get("sources")
+            managed_source = sources.get("managed") if isinstance(sources, dict) else None
+            if not _source_complete(managed_source):
+                return None
+            if report.get("source_freshness_version") == 1 and isinstance(managed_source, dict):
+                elapsed = max(0.0, time.monotonic() - started)
+                offset = report.get("freshness_sample_offset_s")
+                if (
+                    isinstance(offset, (int, float))
+                    and not isinstance(offset, bool)
+                    and 0 <= float(offset) <= elapsed
+                ):
+                    elapsed -= float(offset)
+                if not _age_source(dict(managed_source), elapsed):
+                    return None
+            result = {
+                "version": 1,
+                "bridge": row,
+                "sources": report["sources"],
+                "complete": report["complete"],
+            }
+            if retained:
+                return result
+            selected = result
+        return None
 
     def resolve_uuid_bridge(
         self: InventoryClient,
