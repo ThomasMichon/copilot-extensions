@@ -849,7 +849,7 @@ class CoreV2SessionFacade(
                 self._sync_record(snap, background_recovery_enabled=False)
         return self._view_from_record(self._require_record(sid), snapshot=snap)
 
-    def _remove_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
+    def _remove_ended_session(self, sid: str, snap: SessionSnapshot, *, native: bool = False) -> CoreV2SessionView:
         from agent_bridge.session_status import SessionStatus
 
         self._cancel_queued_resume(sid)
@@ -858,7 +858,12 @@ class CoreV2SessionFacade(
         final_view.status = SessionStatus.ENDED
         db = self._legacy_db()
         if db is not None and callable(getattr(db, "delete_session", None)):
-            db.delete_session(sid, release_ownership=True)
+            try:
+                db.delete_session(sid, release_ownership=True)
+            except Exception as exc:
+                if native:
+                    raise RuntimeError("native_end_unconfirmed") from exc
+                raise
         self._registry.remove_session(sid)
         self._engine.unregister_session(sid)
         self._transports.pop(sid, None)

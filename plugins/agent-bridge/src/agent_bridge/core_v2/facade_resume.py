@@ -164,7 +164,9 @@ class _FacadeResumeMixin:
         ):
             raise TransportUnavailableError("session-end-launch-changed")
 
-    async def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
+    async def _retire_ended_session(
+        self, sid: str, snap: SessionSnapshot, *, native: bool = False,
+    ) -> CoreV2SessionView:
         """Only remove the exact stopped session after its owned probe cleanup."""
         from .driver_transport import DriverRemoteVenueTransport
         from .mesh_profile import retire_venue_readbacks
@@ -182,16 +184,19 @@ class _FacadeResumeMixin:
             self._require_stopped_end_snapshot(current, actor)
 
         require_stopped_launch()
+        record = facade._require_record(sid)
+        if record.state is not SessionState.STOPPED or record.launch_id is not None or record.background_recovery_enabled:
+            facade._sync_record(snap, background_recovery_enabled=False)
         if type(transport) is DriverRemoteVenueTransport:
             with self._stopping_scope(sid):
                 try:
                     await retire_venue_readbacks(transport)
                     require_stopped_launch()
-                    return facade._remove_ended_session(sid, snap)
+                    return facade._remove_ended_session(sid, snap, native=native)
                 except BaseException:
                     self._cancel_queued_resume(sid)
                     raise
-        return facade._remove_ended_session(sid, snap)
+        return facade._remove_ended_session(sid, snap, native=native)
 
     @contextlib.contextmanager
     def _starting_scope(

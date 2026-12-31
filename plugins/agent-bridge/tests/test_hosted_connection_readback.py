@@ -423,7 +423,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             facade._drain_tasks = set()
             operations = OperationStore(tmp_path / "end-operations.db")
             store = operations
-            record = SimpleNamespace(session_id=sid, launch_id=registration.launch_id, state=SessionState.IDLE)
+            record = SimpleNamespace(
+                session_id=sid, launch_id=registration.launch_id, state=SessionState.IDLE,
+                background_recovery_enabled=True,
+            )
             stopped = SessionSnapshot(sid, venue.venue_id, SessionState.STOPPED, None, 0, 0, None)
             snapshot = stopped
             actor = SimpleNamespace(snapshot=lambda: snapshot, is_stopping=False, is_starting=False, driver=None)
@@ -440,7 +443,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
             monkeypatch.setattr(facade, "_resolve_v2_record", lambda _: record, raising=False)
             monkeypatch.setattr(facade, "_require_record", lambda _: record, raising=False)
-            monkeypatch.setattr(facade, "_view_from_record", lambda _: SimpleNamespace(), raising=False)
+            monkeypatch.setattr(facade, "_view_from_record", lambda _, **_options: SimpleNamespace(), raising=False)
             monkeypatch.setattr(facade, "_turn_lock_for", lambda _: asyncio.Lock(), raising=False)
             monkeypatch.setattr(facade, "_registry", SimpleNamespace(
                 clear_pending_prompts=lambda _: clear(managed_queue),
@@ -455,6 +458,17 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
             monkeypatch.setattr(facade, "_execute_resume_v2", no_resume, raising=False)
 
+            def persist_stopped(snap: SessionSnapshot, *, background_recovery_enabled: bool) -> None:
+                record.state, record.launch_id = snap.state, snap.launch_id
+                record.background_recovery_enabled = background_recovery_enabled
+
+            monkeypatch.setattr(facade, "_sync_record", persist_stopped, raising=False)
+
+            async def current_actor(_record: object) -> object:
+                return actor
+
+            monkeypatch.setattr(facade, "_ensure_actor_for_record", current_actor, raising=False)
+
             async def stop(*args: object, **kwargs: object) -> None:
                 assert kwargs["dedup_key"] == "end-request" and kwargs["_require_end_stop"] is True
                 if snapshot is not stopped:
@@ -462,7 +476,6 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 assert close_calls == 1
                 store.acquire(scope=f"session:{sid}", dedup_key="end-request", kind="stop", payload={})
                 store.complete(scope=f"session:{sid}", dedup_key="end-request", result={"state": "stopped"})
-                record.state, record.launch_id = SessionState.STOPPED, None
 
             class RemovalReached(Exception):
                 pass
@@ -489,14 +502,29 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
                         await ending
                     assert facade._transports[sid] is venue and not cleanup_done.is_set()
+                    assert record.state is SessionState.STOPPED and not record.background_recovery_enabled
                     finish_cleanup.set()
                     await mesh_profile.retire_venue_readbacks(venue)
                     snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "replacement-launch", 0, 0, None)
                     record.state, record.launch_id = snapshot.state, snapshot.launch_id
+                    deletes: list[tuple[str, bool]] = []
+
+                    def delete(session_id: str, *, release_ownership: bool) -> None:
+                        deletes.append((session_id, release_ownership))
+                        raise OSError("fixture: legacy deletion failed")
+
+                    monkeypatch.setattr(facade, "_legacy_db", lambda: SimpleNamespace(delete_session=delete), raising=False)
                     managed_queue.append("replacement managed prompt")
                     legacy_queue.append("replacement legacy prompt")
                     with pytest.raises(TransportUnavailableError, match="session-end-launch-changed"):
                         await facade.end_session(sid, force=True, dedup_key="end-request")
+                    with pytest.raises(TransportUnavailableError, match="session-end-launch-changed"):
+                        await CoreV2SessionFacade.stop_session(
+                            facade, sid, force=True, reap_host=True, dedup_key="end-request", _require_end_stop=True,
+                        )
+                    with pytest.raises(TransportUnavailableError, match="session-end-launch-changed"):
+                        await facade._retire_ended_session(sid, stopped, native=True)
+                    assert not deletes
                     assert managed_queue == ["replacement managed prompt"] and legacy_queue == ["replacement legacy prompt"]
                     assert facade._turn_generations[sid] == 7 and not turn.interrupted
                     assert facade._transports[sid] is venue and id(facade._require_record(sid)) == id(record)
@@ -523,6 +551,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     finally:
                         continue_start.set()
                         await starting
+                    monkeypatch.setattr(facade, "_flush_meta_patches_sync", lambda: None, raising=False)
+                    with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
+                        await facade._retire_ended_session(sid, stopped, native=True)
+                    assert deletes == [(sid, True)] and facade._transports[sid] is venue
                 else:
                     finish_cleanup.set()
                     with pytest.raises(RemovalReached):

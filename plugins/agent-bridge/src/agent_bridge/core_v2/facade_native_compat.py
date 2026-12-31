@@ -171,15 +171,7 @@ class _FacadeNativeCompatMixin:
                     )
                 )
 
-            # Confirm legacy DB deletion BEFORE retiring V2 ownership so a failed cleanup
-            # preserves retryable V2 ownership and surfaces native_end_unconfirmed.
-            db = facade._legacy_db()
-            if db is not None and callable(getattr(db, "delete_session", None)):
-                try:
-                    db.delete_session(sid)
-                except Exception as exc:
-                    raise RuntimeError("native_end_unconfirmed") from exc
-            await facade._retire_ended_session(sid, snap)
+            await facade._retire_ended_session(sid, snap, native=True)
         finally:
             if acquired:
                 lock.release()
