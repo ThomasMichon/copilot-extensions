@@ -82,6 +82,12 @@ def retire_predecessor(
         ):
             raise RuntimeError(_SUCCESSOR_NOT_READY)
 
+    def verify_signal_boundary(successor_ref: process_exit.ProcessExitReference) -> None:
+        verify_route()
+        verify_previous(command=False)
+        if successor_ref.wait(0.0):
+            raise RuntimeError(_SUCCESSOR_NOT_READY)
+
     try:
         verify_route(require_previous=False)
         if not previous.pid or not previous.process_start_time:
@@ -102,25 +108,23 @@ def retire_predecessor(
                 return {"exit_confirmed": True, "forced": False}
             # Serialize the irreversible signal with route publication. The
             # native handle/pidfd prevents PID reuse; no group or tree is signaled.
-            # The command line was checked after pinning (verify_previous above);
-            # under the lock, re-check start time only so no slow query holds it.
-            if source_retirement_db is not None:
+            if successor.pid is None or not successor.process_start_time:
+                raise RuntimeError(_OWNERSHIP_CHANGED)
+            with process_exit.open_process(successor.pid, successor.process_start_time) as successor_ref:
                 verify_successor_health()
-                with source_retirement_admission(source_retirement_db) as held:
-                    with routing.routing_lock(root, deadline=time.monotonic()):
-                        if held():
-                            raise RuntimeError(_EXACT_RETIREMENT_HELD)
-                        verify_route()
-                        verify_previous(command=False)
-                        pinned.request_termination()
-                if not pinned.exited(5.0):
-                    raise process_retirement.RetirementRefused("Central predecessor exit was not confirmed")
-            else:
-                with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
-                    verify_route()
-                    verify_previous(command=False)
-                    verify_successor_health()
-                    pinned.terminate(timeout=5.0)
+                if source_retirement_db is not None:
+                    with source_retirement_admission(source_retirement_db) as held:
+                        with routing.routing_lock(root, deadline=time.monotonic()):
+                            if held():
+                                raise RuntimeError(_EXACT_RETIREMENT_HELD)
+                            verify_signal_boundary(successor_ref)
+                            pinned.request_termination()
+                    if not pinned.exited(5.0):
+                        raise process_retirement.RetirementRefused("Central predecessor exit was not confirmed")
+                else:
+                    with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
+                        verify_signal_boundary(successor_ref)
+                        pinned.terminate(timeout=5.0)
             return {"exit_confirmed": True, "forced": True}
     except Exception as exc:
         return _failure(exc)

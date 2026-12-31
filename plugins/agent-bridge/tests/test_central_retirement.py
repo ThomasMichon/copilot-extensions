@@ -52,6 +52,12 @@ def generations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generations:
     )
     calls: list[str | tuple[str, float]] = []
 
+    def open_successor(pid: int, start_time: str) -> process_exit.ProcessExitReference:
+        assert pid in (202, 303) and start_time == str(pid)
+        return process_exit.ProcessExitReference(pid, start_time, lambda _: False, lambda: None)
+
+    monkeypatch.setattr(process_exit, "open_process", open_successor)
+
     class Pin:
         def __init__(self, pid: int, birth: str) -> None:
             assert pid in (101, 202) and birth == f"native:{pid}"
@@ -529,6 +535,56 @@ def test_successor_health_lost_during_exit_wait_preserves_predecessor(
     result = retire_predecessor(root, old, new, make_client=client)
     assert result["exit_confirmed"] is False
     assert ("terminate-central", 5.0) not in calls
+
+
+@pytest.mark.parametrize("shared_database", [False, True])
+def test_exited_successor_with_unchanged_birth_cannot_retire_predecessor(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch, shared_database: bool,
+) -> None:
+    from agent_bridge.central_retirement import retire_predecessor
+    from agent_bridge.db import Database
+
+    root, old, new, client, calls = generations
+    path = root / "bridge.db" if shared_database else None
+    if path is not None:
+        Database(path).close()
+    live = True
+    released = Mock()
+    observed: list[float] = []
+    real_lock = routing.routing_lock
+
+    def open_successor(pid: int, start_time: str) -> process_exit.ProcessExitReference:
+        assert (pid, start_time) == (new.pid, new.process_start_time)
+        assert live
+
+        def wait(timeout: float) -> bool:
+            observed.append(timeout)
+            return not live
+
+        return process_exit.ProcessExitReference(pid, start_time, wait, released)
+
+    @contextlib.contextmanager
+    def lock(*args: Any, **kwargs: Any) -> Iterator[None]:
+        nonlocal live
+        with real_lock(*args, **kwargs):
+            live = False
+            yield
+
+    original_health = client.health
+
+    def health(self: FixtureClient) -> dict[str, Any]:
+        assert live
+        return original_health(self)
+
+    monkeypatch.setattr(process_exit, "open_process", open_successor)
+    monkeypatch.setattr(routing, "routing_lock", lock)
+    monkeypatch.setattr(client, "health", health)
+    outcome = retire_predecessor(root, old, new, make_client=client, source_retirement_db=path)
+    assert outcome == {"exit_confirmed": False, "reason": "RuntimeError", "detail": "central successor is not ready"}
+    assert "request-central" not in calls and ("terminate-central", 5.0) not in calls
+    assert observed == [0.0]
+    released.assert_called_once_with()
+    assert (routing.read_table(root) or {})["active"] == new.to_dict()
 
 
 @pytest.mark.parametrize("case", [
