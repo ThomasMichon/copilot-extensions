@@ -585,6 +585,107 @@ async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
 
 
 @pytest.mark.asyncio
+async def test_exact_end_key_can_retry_after_passive_attach_settles(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    try:
+        session = await facade.start_session(session_id="paused-ensure", cwd=str(tmp_path))
+        sid = session.session_id
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        async with actor._ensure_lock:
+            with pytest.raises(SessionBusyError, match="lifecycle_in_progress"):
+                await facade.end_session(sid, force=True, dedup_key="same-key")
+        prior = facade.engine._store.get(scope=f"session:{sid}", dedup_key="same-key")
+        assert prior is not None and prior.status.value == "pending" and prior.result is None
+        assert transport.stop_calls == 0
+        ended = await facade.end_session(sid, force=True, dedup_key="same-key")
+        assert ended.status.value == "ended" and transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_end_settles_the_owned_forward_before_probing_its_saved_witness(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+
+    forward_live = True
+    cleanup_count = 0
+
+    class FailedClose(_FakeTransport):
+        async def stop_exact_host(
+            self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]],
+        ) -> bool:
+            await before_dispatch()
+            await self.stop_host(reg)
+            return False
+
+        def stop_forward_witness(self, sid: str) -> dict[str, object]:
+            return {"fixture": sid}
+
+        async def confirm_end_absence(self, sid: str, original: HostRegistration) -> bool:
+            nonlocal forward_live, cleanup_count
+            assert sid == original.session_id and forward_live
+            forward_live = False
+            cleanup_count += 1
+            return True
+
+    transport = FailedClose()
+    facade, db = reopen_facade(transport)
+    try:
+        session = await facade.start_session(session_id="retained-control-forward", cwd=str(tmp_path))
+        sid = session.session_id
+        monkeypatch.setattr(stop_forward_custody, "stop_forward_absent", lambda _: not forward_live)
+        with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
+            await facade.end_session(sid)
+        assert db.exact_end_worktree_held(sid)
+        ended = await facade.end_session(sid)
+        assert ended.status.value == "ended" and transport.stop_calls == cleanup_count == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone", [False, True])
+async def test_windows_stop_forward_requires_job_and_observes_saved_root_identity(
+    monkeypatch: pytest.MonkeyPatch, gone: bool,
+) -> None:
+    from ssh_manager import LocalForward, SSHConfig
+    from ssh_manager import forward as ssh_forward
+    from zdd import diagnostics, process_exit
+
+    from agent_bridge.core_v2 import stop_forward_custody
+    from agent_bridge.core_v2.driver_transport import ForwardTunnel
+
+    monkeypatch.setattr(ssh_forward, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(stop_forward_custody, "sys", SimpleNamespace(platform="win32"))
+    forward = LocalForward(SSHConfig(host_alias="fixture"), 10022, require_job=True)
+    spawn = AsyncMock(return_value=SimpleNamespace(pid=4321, returncode=None))
+    monkeypatch.setattr(ssh_forward, "create_ssh_subprocess", spawn)
+    monkeypatch.setattr(ssh_forward, "pick_free_local_port", lambda: 41022)
+    monkeypatch.setattr(forward, "_wait_ready", AsyncMock(return_value=True))
+    await forward.establish()
+    awaited = spawn.await_args
+    assert awaited is not None and awaited.kwargs["require_job"] is True
+    birth = Mock(return_value="133802969600000000")
+    gone_native = Mock(return_value=gone)
+    monkeypatch.setattr(diagnostics, "process_start_time", birth)
+    monkeypatch.setattr(process_exit, "observe_original_exit", gone_native)
+    witness = stop_forward_custody.capture_stop_forward(ForwardTunnel(forward, "127.0.0.1", 41022))
+    assert stop_forward_custody.stop_forward_absent(witness) is gone
+    birth.assert_called_once_with(4321)
+    gone_native.assert_called_once_with(4321, "133802969600000000")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("late_subscriber", [False, True])
 async def test_transport_confirmed_absence_rechecks_idle_before_local_teardown(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

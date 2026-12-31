@@ -177,6 +177,7 @@ class _SessionActorLifecycleMixin:
             try:
                 async with actor._stop_lock:
                     attempted: HostRegistration | None = None
+                    retained_forward: object = None
                     if recover_pending:
                         assert dedup_key is not None
                         fresh = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=dedup_key)
@@ -188,11 +189,7 @@ class _SessionActorLifecycleMixin:
                             raise TransportUnavailableError("session-end-target-unconfirmed")
                         if fresh.result is not None:
                             attempted = actor._recorded_end_attempt(fresh.result, launch_id)
-                            if "forward" in fresh.result:
-                                from .stop_forward_custody import stop_forward_absent
-
-                                if not await asyncio.to_thread(stop_forward_absent, fresh.result["forward"]):
-                                    raise _EndStopUnconfirmed("hosted-stop-forward-cleanup-pending")
+                            retained_forward = fresh.result.get("forward")
                     other_attempt, other_completed = await coordinator._run_store(
                         coordinator._store.competing_end_witnesses, scope=scope, alternate=alternate,
                         dedup_key=dedup_key, target_hash=payload_hash(payload),
@@ -200,7 +197,7 @@ class _SessionActorLifecycleMixin:
                     if other_attempt:
                         raise _EndStopUnconfirmed("session-end-another-attempt-pending")
                     if attempted is not None:
-                        await actor._confirm_previous_end(attempted)
+                        await actor._confirm_previous_end(attempted, forward=retained_forward)
                         reg = None
                     else:
                         reg = await actor._verify_end_target(launch_id, verify_cached_absence=if_idle)
@@ -365,7 +362,7 @@ class _SessionActorLifecycleMixin:
             raise TransportUnavailableError("session-end-target-unconfirmed")
         return original
 
-    async def _confirm_previous_end(self, original: HostRegistration) -> None:
+    async def _confirm_previous_end(self, original: HostRegistration, *, forward: object = None) -> None:
         actor = cast("SessionActor", self)
 
         def verify() -> None:
@@ -386,20 +383,31 @@ class _SessionActorLifecycleMixin:
                 raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
         else:
             raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
+        if forward is not None:
+            from .stop_forward_custody import stop_forward_absent
+
+            if not await asyncio.to_thread(stop_forward_absent, forward):
+                raise _EndStopUnconfirmed("hosted-stop-forward-cleanup-pending")
         verify()
 
     async def _verify_end_target(
         self, launch_id: str | None, *, verify_cached_absence: bool = False,
     ) -> HostRegistration | None:
+        from agent_bridge.session_manager import SessionBusyError
+
         actor = cast("SessionActor", self)
 
         def verify() -> None:
             if (
-                actor._closing or actor._launch_id != launch_id or actor._ensure_lock.locked()
-                or actor.is_starting or actor._active_detaches or actor._in_flight_launch is not None
+                actor._launch_id != launch_id
                 or (actor._registration is not None and actor._registration.launch_id != launch_id)
             ):
                 raise TransportUnavailableError("session-end-launch-changed")
+            if (
+                actor._closing or actor._ensure_lock.locked() or actor.is_starting
+                or actor._active_detaches or actor._in_flight_launch is not None
+            ):
+                raise SessionBusyError(actor.session_id, ["lifecycle_in_progress"])
             if launch_id is None:
                 actor._require_unbound_end()
 

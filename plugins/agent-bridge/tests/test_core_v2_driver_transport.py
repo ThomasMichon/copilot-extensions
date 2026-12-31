@@ -564,6 +564,56 @@ async def test_exact_local_end_absence_requires_verified_reboot_or_same_namespac
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the local procfs observer")
+@pytest.mark.parametrize(("pinned", "claim", "confirmed"), [
+    (True, False, True), (True, True, False), (False, False, False),
+])
+async def test_verified_remote_reboot_requires_pinned_venue_and_strict_empty_census(
+    monkeypatch: pytest.MonkeyPatch, pinned: bool, claim: bool, confirmed: bool,
+) -> None:
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    current_boot = _read_local_boot_id()
+    assert current_boot is not None and current_boot != _BOOT_ID
+    reg = HostRegistration(
+        "remote-reboot", _LAUNCH_ID, 43001, os.getpid(),
+        host_start_ticks=200, boot_id=_BOOT_ID, pidns="pid:[1]",
+    )
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64,
+        b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport(
+        "fixture", generated=profile if pinned else None,
+        generated_identity=("/fixture", "a" * 32) if pinned else None,
+    )
+    transport = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    hints = [_sample_hint(session_id=reg.session_id, launch_id=_LAUNCH_ID, boot_id=current_boot)] if claim else []
+    list_reply = _list_json(hints=hints, instance_boot_id=current_boot)
+
+    async def run(command: str, *, timeout: float) -> tuple[int, str, str]:
+        args = shlex.split(command)
+        if "--list-registrations" in args:
+            assert "--require-complete" in args
+            return 0, list_reply, ""
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, *args[1:], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        assert proc.returncode is not None
+        return proc.returncode, out.decode(), err.decode()
+
+    monkeypatch.setattr(transport, "_ensure_bundle", lambda: asyncio.sleep(0, result="fixture.pyz"))
+    monkeypatch.setattr(transport, "_run_remote", run)
+    try:
+        assert await transport.confirm_end_absence(reg.session_id, reg) is confirmed
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.asyncio
 async def test_exact_local_stop_never_signals_after_an_unconfirmed_authenticated_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

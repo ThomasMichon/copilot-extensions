@@ -745,7 +745,7 @@ class DriverRemoteVenueTransport:
     async def _filter_live_remote_registrations(
         self,
         registrations: list[HostRegistration],
-        *, pin_instance: bool = False,
+        *, pin_instance: bool = False, allow_reboot: bool = False,
     ) -> list[HostRegistration]:
         """Exclude conclusively dead/reused same-boot PIDs while preserving UNKNOWN."""
         if not registrations:
@@ -764,13 +764,10 @@ class DriverRemoteVenueTransport:
         if rc != 0 or len(lines) < len(registrations):
             return registrations
         verdicts = lines[-len(registrations):]
-        if any(verdict not in {"ALIVE", "DEAD", "UNKNOWN"} for verdict in verdicts):
+        if any(verdict not in {"ALIVE", "DEAD", "UNKNOWN", "REBOOT"} for verdict in verdicts):
             return registrations
-        return [
-            reg
-            for reg, verdict in zip(registrations, verdicts, strict=True)
-            if verdict != "DEAD"
-        ]
+        absent = {"DEAD", "REBOOT"} if allow_reboot else {"DEAD"}
+        return [reg for reg, verdict in zip(registrations, verdicts, strict=True) if verdict not in absent]
 
     async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
         return await self.list_registrations(session_id, require_complete=True)
@@ -907,12 +904,18 @@ class DriverRemoteVenueTransport:
         return self._stop_forward_witnesses.get(session_id)
 
     async def confirm_end_absence(self, session_id: str, reg: HostRegistration | None) -> bool:
+        from .stop_forward_custody import original_venue_is_pinned
+
         if not await self._settle_unclosed_tunnels(session_id):
             return False
-        return reg is None or (
-            reg.boot_id is not None and reg.host_start_ticks is not None and reg.pidns is not None
-            and not await self._filter_live_remote_registrations([reg], pin_instance=True)
-        )
+        if reg is None:
+            return True
+        if reg.boot_id is None or reg.host_start_ticks is None or reg.pidns is None:
+            return False
+        reboot = original_venue_is_pinned(self._transport)
+        if await self._filter_live_remote_registrations([reg], pin_instance=True, allow_reboot=reboot):
+            return False
+        return not reboot or not await self.list_registrations_for_end(session_id)
 
     async def stop_host(
         self, reg: HostRegistration, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
@@ -923,7 +926,7 @@ class DriverRemoteVenueTransport:
         if require_identity:
             if reg.boot_id is None or reg.host_start_ticks is None:
                 return False
-            if reg.pidns and not await self._filter_live_remote_registrations([reg], pin_instance=True):
+            if reg.pidns and await self.confirm_end_absence(reg.session_id, reg):
                 if await self.list_registrations_for_end(reg.session_id):
                     return False
                 self._secrets.pop((reg.session_id, reg.launch_id), None)
@@ -933,8 +936,8 @@ class DriverRemoteVenueTransport:
             from .mesh_profile import GeneratedForwardUnavailable
             from .stop_forward_custody import capture_stop_forward
 
-            caller_owned = require_identity and os.name == "posix" and self._forward_factory is None
-            if caller_owned and sys.platform != "linux":
+            caller_owned = require_identity and self._forward_factory is None
+            if caller_owned and sys.platform not in ("linux", "win32"):
                 raise TransportUnavailableError("stop-forward-custody-unsupported")
             tunnel = None
             unavailable = False

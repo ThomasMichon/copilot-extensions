@@ -195,7 +195,7 @@ async def establish_owned_forward(
             factory = owner._forward_factory
             forward = (
                 factory(config, remote_port) if factory is not None
-                else create_tcp_forward(config, remote_port, owner._boundary == "ssh")
+                else create_tcp_forward(config, remote_port, owner._boundary == "ssh", require_job=caller_owned)
             )
             tunnel = ForwardTunnel(forward, "127.0.0.1", int(await forward.establish()))
             if generated:

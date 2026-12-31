@@ -68,10 +68,12 @@ class UnixTunnelHandle(Protocol):
 TunnelHandle = TcpTunnelHandle | UnixTunnelHandle
 
 
-def create_tcp_forward(config: SSHConfig, remote_port: int, redact: bool) -> LocalForward:
+def create_tcp_forward(
+    config: SSHConfig, remote_port: int, redact: bool, *, require_job: bool = False,
+) -> LocalForward:
     from ssh_manager import LocalForward
 
-    return LocalForward(config, remote_port, redact_diagnostics=redact)
+    return LocalForward(config, remote_port, redact_diagnostics=redact, require_job=require_job)
 
 
 def tunnel_dial(tunnel: TunnelHandle) -> tuple[str | UnixEndpoint, int | None]:
@@ -180,7 +182,7 @@ def _as_non_empty_str(value: object) -> str | None:
 
 
 REMOTE_PID_OBSERVER = (
-    "import os,sys\n"
+    "import os,sys,uuid\n"
     "if not os.path.exists('/proc/self'):\n"
     " for _ in sys.argv[1:]:print('UNKNOWN')\n"
     " raise SystemExit(0)\n"
@@ -191,7 +193,11 @@ REMOTE_PID_OBSERVER = (
     "  try:\n"
     "   local_boot=open('/proc/sys/kernel/random/boot_id').read().strip();local_ns=os.readlink('/proc/self/ns/pid')\n"
     "  except OSError:local_boot=local_ns=None\n"
-    "  if local_boot!=boot or local_ns!=pidns:print('UNKNOWN');continue\n"
+    "  if local_boot!=boot:\n"
+    "   try:changed=bool(local_ns and uuid.UUID(local_boot)!=uuid.UUID(boot))\n"
+    "   except (ValueError,TypeError,AttributeError):changed=False\n"
+    "   print('REBOOT' if changed else 'UNKNOWN');continue\n"
+    "  if local_ns!=pidns:print('UNKNOWN');continue\n"
     " try:\n"
     "  raw=open(f'/proc/{int(pid_s)}/stat','rb').read()\n"
     " except (FileNotFoundError,ProcessLookupError):\n"

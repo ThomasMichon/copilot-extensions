@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import socket
 
 from .config_sources import SSHConfig
@@ -259,8 +260,12 @@ class LocalForward:
         ready_timeout: float = 40.0,
         connect_probe_interval: float = 0.25,
         redact_diagnostics: bool = False,
+        require_job: bool = False,
     ) -> None:
+        if require_job and os.name != "nt":
+            raise ValueError("Forward Job custody requires Windows")
         self._config = config
+        self._require_job = require_job
         self._redact = bool(redact_diagnostics)
         self._remote_port = int(remote_port)
         self._remote_host = remote_host
@@ -275,6 +280,11 @@ class LocalForward:
     @property
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
+
+    def job_process_id(self) -> int | None:
+        if self._require_job and self._proc is not None and self._proc.returncode is None:
+            return self._proc.pid
+        return None
 
     @redacted_exit("local forward establish")
     async def establish(self) -> int:
@@ -303,6 +313,7 @@ class LocalForward:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **({"require_job": True} if self._require_job else {}),
                 **redaction_kwargs(self._redact),
             )
             self._proc = proc
