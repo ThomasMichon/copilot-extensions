@@ -458,9 +458,22 @@ remain even when admission is successfully restored.
 After draining a published successor, rollback revalidates the captured
 predecessor's native identity and health before successor shutdown, and probes
 again before restoring routing. Predecessor shutdown also requires its own
-verified drain gate to remain closed. Confirmed clean guarded rollback clears
-its transient breadcrumb inside the transaction so a fresh update can retry;
-uncertain cleanup or retirement retains reconciliation evidence.
+verified drain gate to remain closed. Confirmed clean guarded rollback clears its transient breadcrumb inside the
+transaction so a fresh update can retry; uncertain cleanup or retirement
+retains reconciliation evidence.
+
+Read-only `deploy --reconcile-serving --probe-serving --probe-adoption --json`
+reports `relaunch_selection`, `live_serving`, and `adoption` (`current`,
+`deferred`, `inactive`, `forwarded`, or `unknown`) as distinct evidence without
+starting, draining, or cutting over the daemon. An install that validly selects
+an active incoming footprint for its registered launcher is not marked failed
+solely because a verified predecessor still serves (`adoption.state = "deferred"`,
+`install_valid = true`). On Windows `install-footprint=new`, the authoritative
+registered launcher is `HKCU\...\Run\copilot-extensions-agent-bridge` invoking
+`apps\agent-bridge\logon.ps1` (while a disabled legacy `\Agent Bridge` scheduled
+task is intentionally superseded for rollback safety); run
+`worktree-manager footprint convergence --inspect-windows-autostart --json` for
+full Task Scheduler and canonical script verification.
 
 Windows and WSL on one physical host are independent logical machines.
 The shared machine owner projects a legacy Windows/WSL roster into `host`
