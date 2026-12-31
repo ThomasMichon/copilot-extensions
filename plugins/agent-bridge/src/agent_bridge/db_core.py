@@ -6,6 +6,7 @@ import logging
 import os
 import queue
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
@@ -374,6 +375,7 @@ class _CoreMixin:
         self._local_machine: str | None = None
         self._foreign_machine_keys: frozenset[str] = frozenset()
         self._read_only_file_id: tuple[int, int] | None = None
+        self._owner_database_identity: tuple[Path, tuple[int, int]] | None = None
         if read_only:
             try:
                 try:
@@ -428,7 +430,26 @@ class _CoreMixin:
                 self.close()
                 raise
         else:
+            path = self._db_path.absolute()
+            stable = True
+            try:
+                initial = path.lstat()
+            except FileNotFoundError:
+                initial = None
+            except OSError:
+                initial, stable = None, False
             self._init_schema()
+            try:
+                opened = path.lstat()
+                if stable and stat.S_ISREG(opened.st_mode) and (initial is None or os.path.samestat(initial, opened)):
+                    self._owner_database_identity = (path, (opened.st_dev, opened.st_ino))
+            except OSError:
+                pass
+
+    @property
+    def owner_database_identity(self) -> tuple[Path, tuple[int, int]] | None:
+        """Return the original writable owner's database identity, not a fresh path sample."""
+        return self._owner_database_identity
 
     @property
     def read_only(self) -> bool:
