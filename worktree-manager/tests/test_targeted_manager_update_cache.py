@@ -3,12 +3,36 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
+import update_telemetry as ut
 
-from worktree_manager import __main__ as wm
 from worktree_manager import engine_client, installation_updates, manager_update_check as muc
-from worktree_manager import self_install, update_orchestration
+from worktree_manager import runtime_source_update, self_install, update_events, update_orchestration
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sandbox profile paths and UpdateRun telemetry even under --allow-host-state."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    telemetry = tmp_path / "telemetry"
+    telemetry.mkdir(parents=True, exist_ok=True)
+    for key in (
+        ut.ENV_RUN_ID,
+        ut.ENV_EVENTS,
+        ut.ENV_OWNER,
+        "AGENT_HOME",
+        "COPILOT_EXTENSIONS_CONTEXT",
+        "AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR",
+        "WORKTREE_NO_UPDATE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv(ut.ENV_HOME, str(telemetry))
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
 
 
 def _seed_stale_update_cache(
@@ -20,7 +44,10 @@ def _seed_stale_update_cache(
 ) -> Path:
     manager_root = tmp_path / "manager"
     manager_root.mkdir(parents=True, exist_ok=True)
+    telemetry = tmp_path / "telemetry"
+    telemetry.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(manager_root))
+    monkeypatch.setenv(ut.ENV_HOME, str(telemetry))
     monkeypatch.delenv("WORKTREE_NO_UPDATE", raising=False)
     monkeypatch.setattr(self_install, "current_version", lambda root=None: old_version)
     monkeypatch.setattr(self_install, "fetch_remote_version", lambda root=None: new_version)
@@ -174,9 +201,38 @@ def test_targeted_and_full_update_have_cache_invalidation_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Both full update and --target worktree-manager leave identical cleared
-    cache and idle indicator state."""
-    for mode, argv in (("targeted", ["--target", "worktree-manager"]), ("full", [])):
+    """Both full update_orchestration and --target worktree-manager leave
+    identical cleared cache and idle indicator state while stubbing unrelated
+    suite preparation, reconciliation, and supplementary convergence."""
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *_a, **_kw: True)
+
+    class _FakePrepared:
+        arguments: list[str] = []
+        engine_command: list[str] | None = None
+        promoted_footprint: Path | None = None
+        payload_marketplace: Path | None = None
+        runtime_source: Any = None
+
+        def __enter__(self) -> _FakePrepared:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def fake_prepare_suite(*_a: Any, **_kw: Any) -> _FakePrepared:
+        return _FakePrepared()
+
+    monkeypatch.setattr(runtime_source_update, "prepare_suite", fake_prepare_suite)
+    monkeypatch.setattr(
+        update_orchestration,
+        "_run_updated_manager_post_update_reconcile",
+        lambda *_a, **_kw: "completed",
+    )
+    monkeypatch.setattr(update_orchestration, "reconcile_post_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(update_orchestration, "_converge_supplementary", lambda *_a, **_kw: None)
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", lambda *_a, **_kw: 0)
+
+    for mode in ("targeted", "full"):
         case_dir = tmp_path / mode
         _seed_stale_update_cache(case_dir, monkeypatch)
         monkeypatch.setattr(
@@ -188,8 +244,13 @@ def test_targeted_and_full_update_have_cache_invalidation_parity(
                 previous="0.6.256-dev2",
             ),
         )
-        monkeypatch.setattr(engine_client, "run_engine_passthrough", lambda *a, **kw: 0)
-        rc = wm._cmd_update(argv)
+        if mode == "targeted":
+            rc = installation_updates.run_targeted_update(["--target", "worktree-manager"])
+        else:
+            run = update_events.UpdateRun()
+            rc = run.finish(
+                update_orchestration.run_update_steps([], run, version="0.6.256-dev2")
+            )
         assert rc == 0
         assert muc.read_status() == {}
         assert muc.indicator_state() == "idle"
