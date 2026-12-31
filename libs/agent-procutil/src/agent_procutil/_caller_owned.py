@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from agent_procutil._native_types import DescriptorStream, FcntlAPI
 
 _MAX_REQUEST = 16 * 1024 * 1024
+_ERRORS = frozenset({"strict", "replace", "ignore", "backslashreplace"})
 _lifetime_lock = threading.Lock()
 _lifetime_writers: set[int] = set()
 _lifetime_readers: set[int] = set()
@@ -61,6 +62,7 @@ class _RequiredRequest(TypedDict):
 
 class _Request(_RequiredRequest, total=False):
     binary: bool
+    errors: str
     input_bytes: str
     budget: _BudgetFrame
     target_env: dict[str, str]
@@ -324,7 +326,7 @@ def _finish_posix_process(
 
 def _validate(request: object) -> _Request:
     if not isinstance(request, dict) or set(request) - {
-        "binary", "budget", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd", "target_env",
+        "binary", "budget", "errors", "input_bytes", "stdin_fd", "stdout_stream_fd", "stdout_fd", "target_env",
     } != {
         "argv", "timeout", "input_text", "capture", "limits",
     }:
@@ -347,6 +349,12 @@ def _validate(request: object) -> _Request:
         raise ValueError("native child capture must be a boolean")
     if type(request.get("binary", False)) is not bool:
         raise ValueError("native child binary capture must be a boolean")
+    if "errors" in request:
+        err = request["errors"]
+        if not isinstance(err, str) or err not in _ERRORS:
+            raise ValueError("invalid text error handler")
+        if request.get("binary") is True and err != "strict":
+            raise ValueError("binary capture rejects text error handler")
     if "target_env" in request:
         target_env = request["target_env"]
         if not isinstance(target_env, dict) or any(
@@ -470,6 +478,7 @@ def run(
     budget: OwnedExecutionBudget | None = None,
     borrow_parent_scope: bool = False,
     stdout_fd: int | None = None,
+    errors: str = "strict",
 ) -> subprocess.CompletedProcess[_Captured]:
     if on_settled is not None and not callable(on_settled):
         raise TypeError("settlement notification must be callable")
@@ -525,6 +534,7 @@ def run(
             **({"input_bytes": base64.b64encode(input_bytes).decode("ascii")}
                if input_bytes is not None else {}),
             **({"binary": binary} if binary is not False else {}),
+            **({"errors": errors} if errors != "strict" else {}),
             **({"budget": {"deadline": budget.deadline, "cleanup_reserve": budget.cleanup_reserve}}
                if budget is not None else {}),
             **(
@@ -563,17 +573,15 @@ def run(
         if on_settled is not None:
             on_settled()
         raise
+    payload = input_bytes if input_bytes is not None else input_text
     if os.name == "nt":
         try:
             return _run_owned(
-                argv, timeout=timeout, input_text=input_bytes if input_bytes is not None else input_text, capture=capture,
+                argv, timeout=timeout, input_text=payload, capture=capture,
                 capture_limits=(max_stdout_bytes, max_stderr_bytes),
-                on_settled=on_settled,
-                allow_daemon_breakaway=allow_daemon_breakaway,
-                binary=binary,
-                stdin_stream=stdin_stream, stdout_stream=stdout_stream,
-                budget=execution_budget, cwd=cwd, env=env,
-                stdout_fd=stdout_fd,
+                on_settled=on_settled, allow_daemon_breakaway=allow_daemon_breakaway,
+                binary=binary, stdin_stream=stdin_stream, stdout_stream=stdout_stream,
+                budget=execution_budget, cwd=cwd, env=env, stdout_fd=stdout_fd, errors=errors,
             )
         except _PreparationTimeout as error:
             if on_settled is not None:
@@ -581,12 +589,11 @@ def run(
             raise subprocess.TimeoutExpired(argv, cast(float, timeout)) from error
     if borrow_parent_scope:
         return _run_owned(
-            argv, timeout=timeout, input_text=input_bytes if input_bytes is not None else input_text, capture=capture,
+            argv, timeout=timeout, input_text=payload, capture=capture,
             capture_limits=(max_stdout_bytes, max_stderr_bytes),
             inherit_process_group=True, borrow_parent_scope=True, budget=budget,
-            binary=binary, cwd=cwd, env=env,
-            stdin_stream=stdin_stream, stdout_stream=stdout_stream,
-            stdout_fd=stdout_fd,
+            binary=binary, cwd=cwd, env=env, stdin_stream=stdin_stream,
+            stdout_stream=stdout_stream, stdout_fd=stdout_fd, errors=errors,
         )
     reader = writer = None
     launch_attempted = False
@@ -737,6 +744,7 @@ def _main() -> None:
                 stdin_stream=stdin_stream, stdout_stream=stdout_stream,
                 budget=budget, env=request.get("target_env"),
                 stdout_fd=request.get("stdout_fd"),
+                errors=request.get("errors", "strict"),
             )
             if request.get("binary", False) and request["capture"]:
                 result.stdout = (
