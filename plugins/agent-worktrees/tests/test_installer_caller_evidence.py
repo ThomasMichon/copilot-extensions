@@ -416,6 +416,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('Download bslash https://example.com/artifact,path=C:\\\\Users\\\\Example\\\\private\\\\slot\\n')\n"
         "sys.stderr.write('Authorization:\\nAuthorization:\\nmultiline-secret\\n')\n"
         "sys.stderr.write('Bea' + 'rer \\x1b[31mansi-secret\\x1b[0m\\n')\n"
+        "sys.stderr.write('Bea' + 'rer \\x01ctrl-secret\\n')\n"
+        "sys.stderr.write('Bea' + 'rer \"quoted-bearer-secret\"\\n')\n"
         "sys.stderr.write('RuntimeError: {\"url\":\"https://example.com/a\",\"path\":\"/operator-private/slot\"}\\n')\n"
         "sys.stderr.write('Probe1: /operator-private\\n')\n"
         "sys.stderr.write('Probe2: /\\u00e1l\\u00eece/private/f\\n')\n"
@@ -494,6 +496,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert "artifact" not in diagnostic
     assert "multiline-secret" not in diagnostic
     assert "ansi-secret" not in diagnostic
+    assert "ctrl-secret" not in diagnostic
+    assert "quoted-bearer-secret" not in diagnostic
     assert '"url"' not in diagnostic
     assert "#frag" not in diagnostic
     assert "Alice Smith" not in diagnostic

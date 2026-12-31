@@ -258,12 +258,11 @@ _WHEEL_PHASE = re.compile(
     r" state=(starting|completed|failed)\b"
 )
 _INST_PHASE = re.compile(r"^Installer phase: ([a-z][a-z0-9-]{0,63})$")
-_SCH = "bea" + "rer|" + "ba" + "sic"
+_CRED = re.compile(r"\b(?:authorization|http\.extraheader|" + "bea" + "rer|" + "ba" + r"sic)\b", re.I)
 _SKIP_LINE = re.compile(
-    rf"^(?:\[(?:invocation|sensitive|oversized) diagnostic record omitted\]"
-    rf"|Traceback \(most recent call last\):\s*"
-    rf"|(?:authorization\s*:|http\.extraheader\s*=|{_SCH})\s*\*\*\*"
-    rf"|\*\*\*|[~^\s]+)$",
+    r"^(?:\[(?:invocation|sensitive|oversized) diagnostic record omitted\]"
+    r"|Traceback \(most recent call last\):\s*"
+    r"|\*\*\*|[~^\s]+)$",
     re.I,
 )
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
@@ -282,13 +281,13 @@ _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 def _extract_safe_lines(lines: list[str]) -> list[str]:
     kept: list[str] = []
-    skip_src = False
+    sk = False
     for idx, line in enumerate(lines):
         if _TB_FRAME.match(line):
-            skip_src = True
+            sk = True
             continue
-        if skip_src:
-            skip_src = False
+        if sk:
+            sk = False
             if line[:1] in " \t":
                 continue
         if line[:1] in " \t" and idx + 1 < len(lines) and _CARET.match(lines[idx + 1]):
@@ -299,21 +298,23 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
         if not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s):
             continue
         urls: list[str] = []
-        ambig = False
+        bad = False
         src = _CTRL.sub(" ", s)
+        if _CRED.search(src):
+            continue
 
         def _stash(m: re.Match[str]) -> str:
-            nonlocal ambig
+            nonlocal bad
             raw, prev = m.group(0), src[m.start() - 1 : m.start()]
             cl = ")" if prev == "(" and raw.endswith(")") else ""
             base = (raw[:-1] if cl else raw).partition("?")[0].partition("#")[0]
             if not _SAFE_URL.fullmatch(base) or (("?" in raw or "#" in raw) and (prev in "'\"" or src[m.end():].strip(" )"))):
-                ambig = True
+                bad = True
             urls.append(base + cl)
             return f"\x01{len(urls) - 1}\x01"
 
         clean = _HTTP_URL.sub(_stash, src)
-        if ambig:
+        if bad:
             continue
         q = _QPATH.sub("<path>", clean)
         if any(q[m.end():].strip(" ,;)]}") for m in _UPATH.finditer(q)):
