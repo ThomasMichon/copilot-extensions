@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -118,14 +119,25 @@ except launch_v2.reg.RegistrationError as error:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [
     "exact", "foreign-launch", "foreign-peer", "claim-continuity", "before-shutdown", "during-shutdown",
+    "long-home", "stale-socket",
 ])
 async def test_new_native_frontend_is_owned_before_v2_host_publication(
     mode: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="fh-", dir="/tmp") as name:
         home = Path(name)
-        monkeypatch.setenv("HOME", name)
+        if mode == "long-home":
+            home /= "h" * 100
+            home.mkdir(mode=0o700)
+        monkeypatch.setenv("HOME", str(home))
         instance = cast(dict[str, Any], reg.prepare_launch(_SID)["instance"])
+        session = _session(home)
+        stale = session / "frontend.sock"
+        stale_inode = None
+        if mode == "stale-socket":
+            with socket.socket(socket.AF_UNIX) as abandoned:
+                abandoned.bind(str(stale))
+            stale_inode = stale.lstat().st_ino
         key, stdin = _secret()
         launched = None
         try:
@@ -136,8 +148,10 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
                 env=_env(home), input=stdin, capture_output=True, timeout=15, start_new_session=True,
             )
             response = json.loads(done.stdout)
-            session = _session(home)
-            assert not (session / "frontend.sock").exists()
+            if stale_inode is None:
+                assert not stale.exists()
+            else:
+                assert stale.lstat().st_ino == stale_inode
             if mode in ("foreign-launch", "foreign-peer", "claim-continuity"):
                 reason = "frontend-peer-refused" if mode == "foreign-peer" else "frontend-request-refused"
                 assert done.returncode == 2 and response == {"error": reason}
@@ -176,6 +190,42 @@ async def test_new_native_frontend_is_owned_before_v2_host_publication(
                 }
         finally:
             _kill_host(launched)
+
+
+@pytest.mark.asyncio
+async def test_long_valid_session_component_does_not_limit_native_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    sid = "s" * 128
+    instance = cast(dict[str, Any], reg.prepare_launch(sid)["instance"])
+    request = launch_v2.parse_request(_launch_args(instance, _workspace(tmp_path), **{"--session": sid})[1:])
+    spawned: list[asyncio.subprocess.Process] = []
+    endpoints: list[Path] = []
+
+    async def spawn(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        endpoints.append(Path(args[-3]))
+        process = await asyncio.create_subprocess_exec(*args, **kwargs)
+        spawned.append(process)
+        return process
+
+    with reg.session_dir(sid, create=False) as dirfd:
+        assert dirfd is not None
+        held = launch_v2_host._acquire(dirfd, _LAUNCH, request.recorded, subreaper=lambda: True)
+        try:
+            placed = await place_frontend(
+                dirfd, request, held, FrontendPlacement((sys.executable, "-c", _FRONTEND, "exact")), spawn,
+            )
+            placed.close()
+            assert len(endpoints) == 1 and not endpoints[0].parent.exists()
+        finally:
+            os.close(held.lock)
+            for process in spawned:
+                if process.returncode is None:
+                    process.kill()
+                await asyncio.wait_for(process.wait(), 3)
 
 
 @pytest.mark.asyncio

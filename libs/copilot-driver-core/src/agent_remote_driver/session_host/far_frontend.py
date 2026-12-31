@@ -6,10 +6,11 @@ import asyncio
 import os
 import stat
 import sys
+import tempfile
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
@@ -43,7 +44,7 @@ class FrontendPlacement:
     argv: tuple[str, ...] = field(repr=False)
 
 
-def _placement_directory(dirfd: int, request: LaunchRequest, held: Held) -> Path:
+def _require_placement_owner(dirfd: int, request: LaunchRequest, held: Held) -> None:
     if not reg._str_match(request.session_id, reg._SID) or not reg._str_match(request.launch_id, reg._HEX32):
         raise reg.RegistrationError("frontend-owner-refused")
     try:
@@ -69,9 +70,34 @@ def _placement_directory(dirfd: int, request: LaunchRequest, held: Held) -> Path
             }
         ):
             raise reg.RegistrationError("frontend-owner-refused")
-        return directory
     except (OSError, KeyError, TypeError, ValueError):
         raise reg.RegistrationError("frontend-owner-refused") from None
+
+
+@contextmanager
+def _rendezvous() -> Iterator[Path]:
+    """Keep transient AF_UNIX names short without reusing a predecessor's directory."""
+    root = Path("/tmp")
+    try:
+        info = root.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
+            or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)
+        ):
+            raise reg.RegistrationError("frontend-rendezvous-unavailable")
+        directory = Path(tempfile.mkdtemp(prefix="cdh-f-", dir=root))
+        original = directory.lstat()
+    except OSError:
+        raise reg.RegistrationError("frontend-rendezvous-unavailable") from None
+    try:
+        yield directory / "frontend.sock"
+    finally:
+        try:
+            current = directory.lstat()
+            if (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino):
+                directory.rmdir()
+        except OSError:
+            pass
 
 
 @dataclass(frozen=True, repr=False)
@@ -99,7 +125,7 @@ class PlacedFrontend:
     def receipt(self, deadline: Deadline) -> FrontendReceipt:
         if asyncio.get_running_loop() is not self._loop:
             raise reg.RegistrationError("frontend-owner-refused")
-        _placement_directory(self._dirfd, self._request, self._held)
+        _require_placement_owner(self._dirfd, self._request, self._held)
         if self._reference.exited(deadline):
             raise reg.RegistrationError("frontend-peer-refused")
         return FrontendReceipt(
@@ -144,20 +170,19 @@ async def place_frontend(
     dirfd: int, request: LaunchRequest, held: Held, selection: FrontendPlacement, spawn: _Spawn,
 ) -> PlacedFrontend:
     """Launch one locally owned peer and consume one request bound to that launch."""
-    directory = _placement_directory(dirfd, request, held)
+    _require_placement_owner(dirfd, request, held)
     if (
         type(selection) is not FrontendPlacement or type(selection.argv) is not tuple
         or not selection.argv or any(type(arg) is not str or "\0" in arg for arg in selection.argv)
         or not os.path.isabs(selection.argv[0])
     ):
         raise reg.RegistrationError("frontend-mode-refused")
-    endpoint = directory / "frontend.sock"
     cancellation = threading.Event()
     deadline = Deadline(5, cancelled=cancellation)
     reference: PeerProcess | None = None
     channel: UnixChannel | None = None
     try:
-        with closing(UnixListener(endpoint)) as listener, ThreadPoolExecutor(
+        with _rendezvous() as endpoint, closing(UnixListener(endpoint)) as listener, ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="far-native-frontend",
         ) as worker:
             process = await asyncio.wait_for(

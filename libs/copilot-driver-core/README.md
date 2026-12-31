@@ -252,7 +252,11 @@ lifetime owner, not the SSH invocation.
 The placement reply acknowledges only a local native frontend. The exact
 receipt stays with the registrar; no launch credential, endpoint or
 callback state travels over the placement channel. The ordinary v2
-authenticated forward remains separate. No CLI switch, capability
+authenticated forward remains separate. Each local placement uses a short
+private rendezvous so a long session path or a predecessor's abandoned
+socket cannot block a new launch. The registrar never reclaims a predecessor's
+rendezvous.
+No CLI switch, capability
 advertisement, live opt-in, incumbent retrofit, or ACP handback is wired
 by this seam. A future receiving owner must independently verify the data
 forward and exact near-side session, cursor and protected callback occurrence.
