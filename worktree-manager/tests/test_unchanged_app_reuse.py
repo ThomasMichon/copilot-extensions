@@ -95,6 +95,17 @@ def _stamp_installed_app(
     (sp / top_mod).mkdir(parents=True, exist_ok=True)
     (sp / top_mod / "__init__.py").write_text("# pkg\n", encoding="utf-8")
     (sp / top_mod / "__main__.py").write_text("def main(): return 0\n", encoding="utf-8")
+    for name, body, executable in (
+        (f"{component}.sh", "#!/bin/sh\nexec python\n", True),
+        (component, "#!/bin/sh\nexec python\n", True),
+        (f"{component}.cmd", "@echo off\r\n", False),
+        (f"{component}.ps1", "& python\n", False),
+        (f"{component}.py", "import sys\n", False),
+    ):
+        launcher = slot / name
+        launcher.write_text(body, encoding="utf-8")
+        if executable and os.name != "nt":
+            launcher.chmod(0o755)
     (app_root / "current-version").write_text(version + "\n", encoding="utf-8")
     (app_root / "last-known-good").write_text(version + "\n", encoding="utf-8")
     if component != "worktree-manager":
@@ -118,6 +129,7 @@ def _stamp_installed_app(
         json.dumps({
             "name": component,
             "module": f"{component.replace('-', '_')}.__main__:main",
+            "commands": [component],
             "construction": {
                 "extras": list(extras or []),
                 "payload_hash": payload_hash,
@@ -399,6 +411,69 @@ def test_unhealthy_mismatched_or_forced_slots_never_reuse_and_never_veto(tmp_pat
         resolved=resolved, deadline=deadline,
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
+
+
+def test_default_publication_checker_rejects_deleted_or_non_executable_slot_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    from worktree_manager import self_install
+
+    repo, c1, t1, _c2, _t2 = _init_repo(tmp_path)
+    apps = tmp_path / "apps"
+    _stamp_installed_app(apps, "agent-vault", commit=c1, tree=t1)
+    slot = apps / "agent-vault" / "versions" / "1.0.0+source.deadbeef"
+    app_doc = json.loads((slot / "application.json").read_text(encoding="utf-8"))
+    global_bin = tmp_path / "global-bin"
+    global_bin.mkdir()
+    shim = global_bin / "agent-vault.sh"
+    shim.write_bytes(b"#!/bin/sh\nexec slot\n")
+
+    fake_owner = types.SimpleNamespace(
+        _load=lambda *_a, **_kw: fake_owner,
+        _global_replacements=lambda _s, _d, _g: {shim: b"#!/bin/sh\nexec slot\n"},
+    )
+    monkeypatch.setattr(self_install, "_runtime_installer", lambda: types.SimpleNamespace())
+    monkeypatch.setitem(
+        __import__("sys").modules, "runtime_application_install", fake_owner,
+    )
+
+    assert reuse._default_publication_current(slot, app_doc) is True
+
+    # Deleting slot-local agent-vault.sh fails default publication check and blocks reuse.
+    sh_launcher = slot / "agent-vault.sh"
+    saved_sh = sh_launcher.read_bytes()
+    sh_launcher.unlink()
+    assert reuse._default_publication_current(slot, app_doc) is False
+    resolved = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, t1, c1, main_head=c1)
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=time.monotonic() + 30.0,
+        is_complete_fn=lambda _r, _v, _h: True,
+    ) is None
+    sh_launcher.write_bytes(saved_sh)
+    if os.name != "nt":
+        sh_launcher.chmod(0o644)
+        assert reuse._default_publication_current(slot, app_doc) is False
+        sh_launcher.chmod(0o755)
+    assert reuse._default_publication_current(slot, app_doc) is True
+
+    # Deleting callable entrypoint wrapper (agent-vault.py) also fails default publication check.
+    py_launcher = slot / "agent-vault.py"
+    saved_py = py_launcher.read_bytes()
+    py_launcher.unlink()
+    assert reuse._default_publication_current(slot, app_doc) is False
+    py_launcher.write_bytes(saved_py)
+    assert reuse._default_publication_current(slot, app_doc) is True
+
+    if os.name == "nt":
+        for suffix in (".cmd", ".ps1"):
+            win_launcher = slot / f"agent-vault{suffix}"
+            saved_win = win_launcher.read_bytes()
+            win_launcher.unlink()
+            assert reuse._default_publication_current(slot, app_doc) is False
+            win_launcher.write_bytes(saved_win)
+            assert reuse._default_publication_current(slot, app_doc) is True
 
     # CLI exclusion flags and unrecognized options disable reuse cleanly.
     assert reuse.parse_reuse_exclusions(["--force"]) == (False, frozenset())

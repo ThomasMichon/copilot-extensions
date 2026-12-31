@@ -28,6 +28,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9][A-Za-z0-9._+-]*")
 _DEV_SLOT_RE = re.compile(r"dev(?:-(?:[0-9a-f]{32}|[0-9a-f]{64}))?")
 _DIST_SEP_RE = re.compile(r"[-_.]+")
+_CMD_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _SHARED_CHANGE_PREFIXES = ("libs/", "tools/")
 _SHARED_CHANGE_FILES = frozenset({"pyproject.toml"})
 # Non-project source directories embedded into standalone distributions by
@@ -145,8 +146,35 @@ def _default_is_complete(app_root: Path, version: str, payload_hash: str) -> boo
         return False
 
 
+def _slot_launchers_ready(slot: Path, app_doc: Mapping[str, Any]) -> bool:
+    """Verify platform-specific slot-local launchers exist and are executable on POSIX."""
+    commands = app_doc.get("commands")
+    if (
+        not isinstance(commands, list)
+        or not commands
+        or any(not isinstance(cmd, str) or _CMD_NAME_RE.fullmatch(cmd) is None for cmd in commands)
+    ):
+        return False
+    module_spec = app_doc.get("module")
+    has_callable = isinstance(module_spec, str) and ":" in module_spec
+    for cmd in commands:
+        if os.name == "nt":
+            for suffix in (".cmd", ".ps1", ".sh"):
+                if not _ordinary_file(slot / f"{cmd}{suffix}", max_bytes=65536):
+                    return False
+        else:
+            for name in (f"{cmd}.sh", cmd):
+                if not _interpreter_ready(slot / name):
+                    return False
+        if has_callable and not _ordinary_file(slot / f"{cmd}.py", max_bytes=65536):
+            return False
+    return True
+
+
 def _default_publication_current(slot: Path, app_doc: dict[str, Any]) -> bool:
-    """Verify non-Manager published launchers match the canonical installer output."""
+    """Verify non-Manager slot-local and global published launchers are intact and current."""
+    if not _slot_launchers_ready(slot, app_doc):
+        return False
     try:
         import importlib
         from .self_install import _runtime_installer
@@ -476,6 +504,8 @@ def installed_slot_if_reusable(
 
     app_doc = _read_json(slot / "application.json")
     if app_doc is None or app_doc.get("name") != component:
+        return None
+    if not _slot_launchers_ready(slot, app_doc):
         return None
     if not _installed_module_present(venv_dir, app_doc.get("module")):
         return None
