@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import sys
 import time
-from typing import TYPE_CHECKING, Literal, TypedDict
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from .launch_progress import step
 
@@ -30,7 +31,11 @@ class _LaunchOptions(TypedDict, total=False):
 
 
 class ToolRosterAdmissionError(RuntimeError):
-    """The selected project tool settings are not safe to launch."""
+    """Launch tool prerequisites were not met."""
+
+
+class RequiredMarketplaceRedirectError(ToolRosterAdmissionError):
+    """A required local marketplace could not be resolved."""
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,7 @@ class RefreshResult:
     elapsed_ns: int | None = None
     counts_known: bool = True
     tool_roster_blocked: bool = field(default=False, kw_only=True)
+    required_redirect_blocked: bool = field(default=False, kw_only=True)
     restart_required: bool | None = field(default=None, kw_only=True)
 
     @property
@@ -74,6 +80,21 @@ def _checkout_root(path: str | Path) -> Path:
     return candidate
 
 
+def require_redirect_admission(summary: Mapping[str, Any]) -> None:
+    if summary.get("required_redirect_failed") is True:
+        raise RequiredMarketplaceRedirectError(str(summary["error"]))
+
+
+def prepare_checkout_overlay(
+    repo_root: str | Path, *, ensure_trust: bool = False, lock_timeout: float = 2.0,
+) -> None:
+    from . import promoted_footprint_overlay
+
+    require_redirect_admission(promoted_footprint_overlay.sync_checkout_overlay_best_effort(
+        _checkout_root(repo_root), ensure_trust=ensure_trust, lock_timeout=lock_timeout,
+    ))
+
+
 def prepare_for_launch(
     repo_root: str | Path, *, dry_run: bool = False,
     compose_pair: bool = False, config: Config | None = None,
@@ -94,14 +115,18 @@ def prepare_for_launch(
             try:
                 knowledge_plugins.compose_from_pair(cwd=repo_root, config=config)
             except (knowledge_plugins.KnowledgePluginError, OSError, RuntimeError, ValueError) as exc:
-                result = RefreshResult("failed", blocking=1, detail=f"plugin composition failed: {exc}")
+                result = RefreshResult(
+                    "failed", blocking=1, detail=f"plugin composition failed: {exc}",
+                    required_redirect_blocked=isinstance(exc, knowledge_plugins.KnowledgeRedirectError),
+                )
                 print(result.diagnostic, file=sys.stderr, flush=True)
                 return _report(result)
-        from . import guarded_anchors, promoted_footprint_overlay
+        try:
+            prepare_checkout_overlay(repo_root)
+        except RequiredMarketplaceRedirectError as exc:
+            return _report(RefreshResult("failed", blocking=1, detail=str(exc), required_redirect_blocked=True))
+        from . import guarded_anchors
 
-        promoted_footprint_overlay.sync_checkout_overlay_best_effort(
-            _checkout_root(repo_root), ensure_trust=False,
-        )
         diagnostic = guarded_anchors.prepare(repo_root)
         if diagnostic:
             print(diagnostic, file=sys.stderr, end="", flush=True)
@@ -124,12 +149,13 @@ def prepare_admitted_launch(
     compose_pair: bool = False, config: Config | None = None,
     checked_profile: str | None = None,
 ) -> None:
-    """Block tool-roster failures without changing optional guidance-copy policy."""
+    """Block tool and required-marketplace failures even when deferring projections."""
     if dry_run:
         return
     tool_options = {"checked_profile": checked_profile} if checked_profile is not None else {}
     if defer_projections:
         prepare_tool_roster(repo_root, config=config, **tool_options)
+        prepare_checkout_overlay(repo_root)
         return
     options: _LaunchOptions = {}
     if compose_pair:
@@ -141,6 +167,8 @@ def prepare_admitted_launch(
     result = prepare_for_launch(repo_root, **options)
     if getattr(result, "tool_roster_blocked", False):
         raise ToolRosterAdmissionError(result.detail)
+    if getattr(result, "required_redirect_blocked", False):
+        raise RequiredMarketplaceRedirectError(result.detail)
 
 
 def refresh_local_cache(

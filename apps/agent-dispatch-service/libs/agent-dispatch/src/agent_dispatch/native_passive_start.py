@@ -14,6 +14,19 @@ from . import __version__, config
 from .install_paths import install_dir, native_systemd_suffix
 from .source_start import _require_selected_facts
 
+NATIVE_SERVE_STAGE = ".native-serve"
+
+
+def run_if_serving_requested(*, conflicting_options: bool) -> bool:
+    root = install_dir()
+    try:
+        (root / NATIVE_SERVE_STAGE).lstat()
+    except FileNotFoundError:
+        return False
+    from .native_serving_launch import run_requested_serving
+
+    return run_requested_serving(root, conflicting_options=conflicting_options)
+
 
 def require_selected_preparation() -> Path:
     """Prove the selected complete physical slot, including ordinary releases."""

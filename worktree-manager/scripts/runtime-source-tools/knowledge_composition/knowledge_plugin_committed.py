@@ -1,4 +1,4 @@
-"""Read committed harness plugin settings and verify local marketplace aliases."""
+"""Verify committed settings and local marketplace aliases."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ _UNSET = object()
 
 
 def read_harness_committed_marketplaces(repo_dir: Path) -> dict[str, dict[str, object]]:
-    """Read only the harness's committed (non-local) marketplace declarations."""
     marketplaces: dict[str, dict[str, object]] = {}
     for rel in SETTINGS_RELS:
         if rel[-1] == "settings.local.json":
@@ -38,7 +37,6 @@ def read_harness_committed_marketplaces(repo_dir: Path) -> dict[str, dict[str, o
 
 
 def read_harness_committed_enabled(repo_dir: Path) -> dict[str, bool]:
-    """Read only the harness's committed (non-local) enabledPlugins values."""
     enabled: dict[str, bool] = {}
     for rel in SETTINGS_RELS:
         if rel[-1] == "settings.local.json":
@@ -59,7 +57,7 @@ def read_harness_committed_enabled(repo_dir: Path) -> dict[str, bool]:
 
 
 def same_json_value(left: object, right: object) -> bool:
-    """Compare exact JSON values without equating booleans and numbers."""
+    """Keep JSON booleans distinct from numbers."""
     if type(left) is not type(right):
         return False
     if isinstance(left, dict) and isinstance(right, dict):
@@ -78,7 +76,7 @@ def is_local_marketplace(definition: dict[str, object]) -> bool:
 
 
 def has_valid_plugins_list(marketplace_dir: Path) -> bool:
-    """Reject malformed plugin lists that the catalog loader would skip."""
+    """Reject invalid plugin lists the loader skips."""
     manifest_path = marketplace_manifest_path(marketplace_dir)
     if manifest_path is None:
         return False
@@ -128,7 +126,7 @@ def _checkout_origin_slug(harness: Path) -> str | None:
         root = run("rev-parse", "--path-format=absolute", "--show-toplevel")
         if not root or Path(root.rstrip("\r\n")).resolve(strict=True) != harness:
             return None
-        # --local reads the common repo config in linked worktrees as well.
+        # Linked worktrees share this config.
         urls = run("config", "--local", "--null", "--get-all", "remote.origin.url")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return None
@@ -196,7 +194,7 @@ def _has_remote_marketplace(repo_dir: Path) -> bool:
 
 
 def prepare_checkout_origin(harness_path: str | Path, knowledge_path: str | Path) -> str | None:
-    """Resolve the harness GitHub origin outside any shared overlay lock."""
+    """Read origin before locking."""
     harness = Path(harness_path).resolve()
     knowledge = Path(knowledge_path).resolve()
     if not harness.is_dir() or not knowledge.is_dir():
@@ -218,7 +216,7 @@ def self_marketplace_aliases(
     *,
     origin_slug: object = _UNSET,
 ) -> tuple[set[str], dict[str, tuple[str, Marketplace]]]:
-    """Return proven self-remotes and their uniquely verified local aliases."""
+    """Find self-remotes and unambiguous aliases."""
     local = {name: definition for name, definition in committed.items() if is_local_marketplace(definition)}
     if not local:
         return set(), {}
@@ -260,7 +258,7 @@ def self_marketplace_aliases(
         if "path" in remote_source and _remote_directory(harness, remote_source["path"]) != catalog.root:
             continue
         if name in aliases:
-            # Multiple verified registrations are not a basis for selecting one.
+            # Do not guess among aliases.
             aliases.pop(name)
             ambiguous.add(name)
         elif name not in ambiguous:

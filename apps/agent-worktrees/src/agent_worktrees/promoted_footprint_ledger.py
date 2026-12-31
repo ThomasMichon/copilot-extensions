@@ -1,10 +1,4 @@
-"""Zero-dependency reader for the promoted-footprint overlay ownership ledger.
-
-Packaged alongside ``knowledge_overlay.py`` in ``worktree-manager``'s standalone
-``knowledge_composition`` runtime assets so composition can check whether a
-``copilot-extensions`` marketplace entry in ``settings.local.json`` is ledger-
-owned without importing the full ``agent_worktrees`` runtime or ``plugin_resolve``.
-"""
+"""Read marketplace ownership without the full Worktrees runtime."""
 
 from __future__ import annotations
 
@@ -14,7 +8,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any
@@ -38,7 +32,7 @@ class PromotedFootprintOverlayError(RuntimeError):
 
 
 def default_suite_root() -> Path:
-    """Return the default suite state root (strictly outside ``~/.copilot``)."""
+    """Keep suite state outside ``~/.copilot``."""
     return Path.home() / ".copilot-extensions"
 
 
@@ -54,13 +48,47 @@ def _effective_default_suite_root() -> Path:
 
 
 def ledger_path(suite_root: Path | None = None) -> Path:
-    """Return the ownership ledger path under ``~/.copilot-extensions/agent-worktrees``."""
     base = _effective_default_suite_root() if suite_root is None else Path(suite_root)
     return base / "agent-worktrees" / LEDGER_FILE_NAME
 
 
 def _normalize_key(path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(path.resolve())))
+
+
+def redirect_key_prefix(settings_path: Path) -> str:
+    # Quote legacy absolute paths to separate the alias.
+    return f"redirect:{json.dumps(_normalize_key(settings_path))}:"
+
+
+def redirect_records(
+    entries: Mapping[str, dict[str, Any]], prefix: str,
+) -> dict[str, dict[str, Any]]:
+    return {
+        key[len(prefix):]: record
+        for key, record in entries.items()
+        if key.startswith(prefix) and record.get("marketplace") == key[len(prefix):]
+    }
+
+
+class OverlayLedgerSnapshot(dict[str, dict[str, Any]]):
+    """Shared sweep snapshot with per-checkout redirect receipts indexed once."""
+
+    def __init__(self, entries: Mapping[str, dict[str, Any]]) -> None:
+        super().__init__(entries)
+        self.redirects: dict[str, dict[str, dict[str, Any]]] = {}
+        decoder = json.JSONDecoder()
+        start = len("redirect:")
+        for key, record in entries.items():
+            if not key.startswith('redirect:"'):
+                continue
+            try:
+                _, end = decoder.raw_decode(key, start)
+            except ValueError:
+                continue
+            alias = key[end + 1:]
+            if key[end:end + 1] == ":" and record.get("marketplace") == alias:
+                self.redirects.setdefault(key[:end + 1], {})[alias] = record
 
 
 def _check_ordinary_file(path: Path) -> None:
@@ -236,6 +264,25 @@ def _load_ledger_unlocked(path: Path) -> dict[str, dict[str, Any]]:
     return entries
 
 
+def matching_redirect_receipts(
+    settings_path: Path, marketplaces: dict[str, Any],
+) -> set[str]:
+    """Identify exact redirected values so they are not exported as personal settings."""
+    from .knowledge_overlay import same_json_value
+
+    if not marketplaces:
+        return set()
+    path = ledger_path()
+    if not os.path.lexists(path):
+        return set()
+    records = redirect_records(_load_ledger_unlocked(path), redirect_key_prefix(settings_path))
+    return {
+        alias
+        for alias, receipt in records.items()
+        if alias in marketplaces and same_json_value(marketplaces[alias], receipt.get("value"))
+    }
+
+
 def is_ledger_owned_marketplace(
     settings_local_path: Path,
     marketplace: str,
@@ -244,7 +291,7 @@ def is_ledger_owned_marketplace(
     suite_root: Path | None = None,
     lock_factory: Callable[[Path], AbstractContextManager[Any]] | None = None,
 ) -> bool:
-    """True when ``settings_local_path``'s ``marketplace`` entry matches our ledger record."""
+    """Check exact ledger ownership."""
     if marketplace != PROMOTED_MARKETPLACE_NAME or current_value is None:
         return False
     from . import knowledge_overlay as overlay

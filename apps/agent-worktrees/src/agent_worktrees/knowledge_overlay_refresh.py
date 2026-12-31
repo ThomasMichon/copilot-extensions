@@ -239,9 +239,11 @@ def compose_for_record_best_effort(
         ValueError,
         TimeoutError,
     ) as exc:
+        required = knowledge_plugins.paired_redirect_failure(compose_record, harness_config, exc)
+        error = str(required or exc)
         if log_stderr:
             print(
-                f"[knowledge-overlay] skipped repair for {harness_path}: {exc}",
+                f"[knowledge-overlay] skipped repair for {harness_path}: {error}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -251,7 +253,8 @@ def compose_for_record_best_effort(
             "changed": False,
             "checkout": str(harness_path),
             "harness_path": str(harness_path),
-            "error": str(exc),
+            "error": error,
+            **({"required_redirect_failed": True} if required is not None else {}),
         }
 
 

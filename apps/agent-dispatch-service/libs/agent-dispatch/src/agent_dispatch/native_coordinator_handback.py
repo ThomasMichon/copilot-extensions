@@ -168,11 +168,18 @@ class NativeCoordinatorBinding:
         """Close new writer admissions; the owner still waits for the epoch locks."""
         if sys.platform != "linux" or type(owner_channel) is not UnixChannel:
             raise NativePreparationError("native writer fence requires a Linux peer channel")
+        self._return_fence_request(witness, read_frame(owner_channel, deadline), owner_channel, deadline)
+
+    def _return_fence_request(
+        self, witness: NativeWriterWitness, frame: dict[str, object], owner_channel: UnixChannel, deadline: Deadline,
+    ) -> None:
+        if sys.platform != "linux" or type(owner_channel) is not UnixChannel:
+            raise NativePreparationError("native writer fence requires a Linux peer channel")
         owner_channel.check_peer(deadline)
         if owner_channel.peer != witness.owner or owner_channel.peer.principal != str(linux_uid()):
             raise PrivateIPCError(Refusal.IDENTITY)
         request = _fence_request(witness.attempt, witness.successor, witness.successor_generation)
-        if read_frame(owner_channel, deadline) != request:
+        if frame != request or type(frame.get("writer_generation")) is not int:
             raise PrivateIPCError(Refusal.PROTOCOL)
         born = process_start_time(os.getpid())
         with routing.routing_lock(self._root, deadline=time.monotonic() + deadline.remaining()):
@@ -242,5 +249,21 @@ class NativeCoordinatorBinding:
         if sys.platform != "linux" or type(owner_channel) is not UnixChannel:
             raise NativePreparationError("native handback requires a Linux peer channel")
         proposal = HandbackPublication.read(read_frame(owner_channel, deadline))
+        self.accept_handback(proposal, owner_channel=owner_channel, deadline=deadline)
+        write_frame(owner_channel, {"adopted": True, **proposal.frame()}, deadline)
+
+    def serve_recovery_request(self, *, owner_channel: UnixChannel, deadline: Deadline) -> None:
+        """Serve the finite recovery protocol from an adopted native runtime."""
+        if sys.platform != "linux" or type(owner_channel) is not UnixChannel:
+            raise PrivateIPCError(Refusal.IDENTITY)
+        owner_channel.check_peer(deadline)
+        frame = read_frame(owner_channel, deadline)
+        if frame.get("operation") == "fence-native-writer-return":
+            attempt = frame.get("attempt")
+            if not isinstance(attempt, str) or not attempt:
+                raise PrivateIPCError(Refusal.PROTOCOL)
+            self._return_fence_request(NativeWriterWitness.read(self._root, attempt), frame, owner_channel, deadline)
+            return
+        proposal = HandbackPublication.read(frame)
         self.accept_handback(proposal, owner_channel=owner_channel, deadline=deadline)
         write_frame(owner_channel, {"adopted": True, **proposal.frame()}, deadline)

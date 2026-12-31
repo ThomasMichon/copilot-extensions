@@ -233,7 +233,7 @@ def test_actual_serve_command_preserves_admission_selection(boundary: SimpleName
     calls: list[tuple[Any, dict[str, Any]]] = []
     stubs: dict[str, dict[str, Any]] = {
         "logging_setup": {"configure_coordinator_logging": lambda: None},
-        "native_passive_start": {"run_if_pending": lambda: False},
+        "native_passive_start": {"run_if_pending": lambda: False, "run_if_serving_requested": lambda **_: False},
         "server": {
             "CoordinatorAlreadyLiveError": RuntimeError,
             "serve": lambda cfg, **kwargs: calls.append((cfg, kwargs)),

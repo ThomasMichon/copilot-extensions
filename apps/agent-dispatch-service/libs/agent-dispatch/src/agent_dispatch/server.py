@@ -447,7 +447,13 @@ def serve(
     if type(native_start) is not NativeCoordinatorStart or cfg is None or passive or force or federation_enabled():
         raise NativePreparationError("native coordinator cannot use ordinary startup or unmanaged federation")
     with native_start.socket_after_activation(cfg) as native:
-        _serve(cfg, native=native)
+        if native.recovery_listener is None:
+            _serve(cfg, native=native)
+        else:
+            from .native_recovery_service import serve_bound_recovery_listener
+
+            with serve_bound_recovery_listener(native.recovery_listener, native.binding):
+                _serve(cfg, native=native)
 
 
 def _serve(
