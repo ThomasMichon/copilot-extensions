@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import socket
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -15,6 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_bridge import cold_outages, hosting_policy
+from agent_bridge.acp_client import AcpClient
 from agent_bridge.app import create_app
 from agent_bridge.core_v2.engine import SessionEngine
 from agent_bridge.core_v2.facade import CoreV2SessionFacade
@@ -79,6 +83,31 @@ class _FakeTransport:
 
     async def aclose(self) -> None:
         return None
+
+
+@asynccontextmanager
+async def _running_incumbent() -> AsyncIterator[AcpClient]:
+    near, far = socket.socketpair()
+    reader, writer = await asyncio.open_connection(sock=near)
+    peer_reader, peer_writer = await asyncio.open_connection(sock=far)
+    client = AcpClient()
+
+    async def initialize() -> None:
+        request = json.loads(await peer_reader.readline())
+        assert request["method"] == "initialize"
+        response = {"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1, "agentCapabilities": {}}}
+        peer_writer.write(json.dumps(response).encode() + b"\n")
+        await peer_writer.drain()
+
+    try:
+        await asyncio.wait_for(asyncio.gather(client.start_streams(reader, writer), initialize()), 2)
+        assert client.is_running
+        yield client
+    finally:
+        await client.shutdown()
+        writer.close()
+        peer_writer.close()
+        await asyncio.gather(writer.wait_closed(), peer_writer.wait_closed(), return_exceptions=True)
 
 
 class _FakeDriver:
@@ -536,9 +565,13 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
     receipt_entered, receipt_release = asyncio.Event(), asyncio.Event()
     policy_entered, policy_release = asyncio.Event(), asyncio.Event()
     tasks: list[asyncio.Task[Any]] = []
+    observers = AsyncExitStack()
     try:
         view = await facade.start_session(session_id="receipt-race", cwd=str(tmp_path))
         sid = view.session_id
+        actor = engine.get_actor(sid)
+        assert actor is not None and actor.driver is not None
+        setattr(actor.driver, "acp_client", await observers.enter_async_context(_running_incumbent()))
         run_store = engine._coordinator._run_store
 
         async def hold_acquisition(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -606,6 +639,7 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await facade.shutdown_core_v2()
+        await observers.aclose()
         db.close()
 
 
@@ -614,7 +648,6 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
 async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_bridge.acp_client import AcpClient
     from agent_bridge.db import Database
     from agent_bridge.session_host import far_side_client
     from agent_bridge.session_manager import SessionBusyError, SessionManager
@@ -630,11 +663,12 @@ async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dis
     monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
     db = Database(tmp_path / "bridge.db")
     registry = SessionRegistryStore(tmp_path / "registry.db")
-    incumbent = AcpClient()
     child = _FakeChild()
-    arriving = True
+    arriving = False
     server = SessionHost(_as_child(child), v2_auth=_auth())
+    observers = AsyncExitStack()
     try:
+        incumbent = await observers.enter_async_context(_running_incumbent())
         port = await server.serve(port=0)
         class TrackedDriver(_FakeDriver):
             acp_client = incumbent
@@ -675,6 +709,17 @@ async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dis
         )
         try:
             sid = (await facade.start_session(session_id="late-authenticated-activity", cwd=str(tmp_path))).session_id
+            actor = engine.get_actor(sid)
+            assert actor is not None and actor.driver is not None
+            attachment = actor.driver
+            actor._driver = None
+            with pytest.raises(SessionBusyError, match="hosted_activity_unavailable"):
+                await facade.end_session(sid, dedup_key="late-activity")
+            reserved = engine._store.get(scope=f"session:{sid}", dedup_key="late-activity")
+            assert reserved is not None and reserved.status.value == "pending" and reserved.result is None
+            assert not child.killed and sid in transport.registrations
+            actor._driver = attachment
+            arriving = True
             with pytest.raises(SessionBusyError, match="shell:late"):
                 await facade.end_session_if_idle(sid, dedup_key="late-activity")
             receipt = engine._store.get(scope=f"session:{sid}", dedup_key="late-activity")
@@ -687,6 +732,7 @@ async def test_keyed_idle_end_checks_incumbent_activity_before_authenticated_dis
             await facade.shutdown_core_v2()
     finally:
         await server.close()
+        await observers.aclose()
         db.close()
 
 
@@ -1009,25 +1055,29 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
             orphan_home = tmp_path / "orphan"
             orphan_home.mkdir()
             orphan = (await facade2.start_session(session_id="watched-during-idle-end", cwd=str(orphan_home))).session_id
-            assert db.reserve_worktree_ownership("idle-retirement-worktree", orphan, now=time.time())
-            stop_host = transport.stop_host
+            async with _running_incumbent() as incumbent:
+                orphan_actor = facade2._engine.get_actor(orphan)
+                assert orphan_actor is not None and orphan_actor.driver is not None
+                setattr(orphan_actor.driver, "acp_client", incumbent)
+                assert db.reserve_worktree_ownership("idle-retirement-worktree", orphan, now=time.time())
+                stop_host = transport.stop_host
 
-            async def subscribe_during_stop(registration: HostRegistration) -> bool:
-                stopped = await stop_host(registration)
-                facade2.add_subscriber(orphan)
-                return stopped
+                async def subscribe_during_stop(registration: HostRegistration) -> bool:
+                    stopped = await stop_host(registration)
+                    facade2.add_subscriber(orphan)
+                    return stopped
 
-            monkeypatch.setattr(transport, "stop_host", subscribe_during_stop)
-            calls_before = transport.stop_calls
-            assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 0
-            orphan_record = reg2.get(orphan)
-            assert orphan_record is not None and orphan_record.state.value == "stopped"
-            assert db.get_worktree_ownership("idle-retirement-worktree") is not None
-            assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 0
-            facade2.remove_subscriber(orphan)
-            assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 1
-            assert transport.stop_calls == calls_before + 1 and reg2.get(orphan) is None
-            assert db.get_worktree_ownership("idle-retirement-worktree") is None
+                monkeypatch.setattr(transport, "stop_host", subscribe_during_stop)
+                calls_before = transport.stop_calls
+                assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 0
+                orphan_record = reg2.get(orphan)
+                assert orphan_record is not None and orphan_record.state.value == "stopped"
+                assert db.get_worktree_ownership("idle-retirement-worktree") is not None
+                assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 0
+                facade2.remove_subscriber(orphan)
+                assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 1
+                assert transport.stop_calls == calls_before + 1 and reg2.get(orphan) is None
+                assert db.get_worktree_ownership("idle-retirement-worktree") is None
         finally:
             await facade2.shutdown_core_v2()
     finally:

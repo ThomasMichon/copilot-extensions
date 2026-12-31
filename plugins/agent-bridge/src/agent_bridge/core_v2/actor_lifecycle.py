@@ -142,6 +142,7 @@ class _SessionActorLifecycleMixin:
         admit: Callable[[], None], if_idle: bool = False, on_stop: Callable[[], None] | None = None,
         require_incumbent: bool = True,
     ) -> SessionSnapshot:
+        from agent_bridge.acp_client import AcpClient
         from agent_bridge.session_manager import SessionBusyError
 
         actor = cast("SessionActor", self)
@@ -183,8 +184,9 @@ class _SessionActorLifecycleMixin:
                     connection = getattr(client, "_connection", None)
 
                     def check_incumbent() -> None:
-                        if require_incumbent and incumbent is not None and (
-                            actor.driver is not incumbent or getattr(incumbent, "acp_client", None) is not client
+                        if require_incumbent and (
+                            incumbent is None or not isinstance(client, AcpClient) or not client.is_running or connection is None
+                            or actor.driver is not incumbent or getattr(incumbent, "acp_client", None) is not client
                             or getattr(client, "_connection", None) is not connection
                             or any(getattr(incumbent, flag, False) for flag in (
                                 "_closed", "_client_closed", "_streams_closed", "_transport_lost_seen",

@@ -182,7 +182,8 @@ async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending
 
     async def exact_end() -> SessionSnapshot:
         return await actor._stop_for_end(
-            dedup_key=key, launch_id=original.launch_id, admit=admit, if_idle=True, on_stop=lambda: effects.append("admitted"),
+            dedup_key=key, launch_id=original.launch_id, admit=admit, if_idle=True,
+            on_stop=lambda: effects.append("admitted"), require_incumbent=False,
         )
 
     stopping = asyncio.create_task(exact_end())
@@ -256,11 +257,15 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
         with monkeypatch.context() as patch:
             patch.setattr(transport, "stop_exact_host", setup_not_yet, raising=False)
             with pytest.raises(TransportUnavailableError, match="forward setup is pending"):
-                await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
+                await actor._stop_for_end(
+                    dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None, require_incumbent=False,
+                )
             pending = engine._store.get(scope="session:known-end", dedup_key="known-end")
             assert pending is not None and pending.status.value == "pending" and pending.result is None
             assert not transport.stops and actor.driver is not None
-        snap = await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
+        snap = await actor._stop_for_end(
+            dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None, require_incumbent=False,
+        )
         assert snap.state is SessionState.STOPPED and not transport.registrations
     finally:
         await engine.shutdown()
@@ -296,7 +301,9 @@ async def test_keyed_end_retry_settles_an_unconfirmed_stop_without_stopping_agai
     )
     try:
         with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
-            await actor._stop_for_end(dedup_key="lost-reply", launch_id=original.launch_id, admit=lambda: None)
+            await actor._stop_for_end(
+                dedup_key="lost-reply", launch_id=original.launch_id, admit=lambda: None, require_incumbent=False,
+            )
         receipt = engine._store.get(scope=f"session:{original.session_id}", dedup_key="lost-reply")
         assert receipt is not None and receipt.status.value == "pending"
         assert receipt.result is not None and receipt.result["attempted"]["host_pid"] == original.host_pid
