@@ -135,14 +135,33 @@ def qualify_dehydration_concurrent_resume(
         footprint_dir.mkdir(parents=True, exist_ok=True)
         (footprint_dir / "install-footprint").write_text("new\n", encoding="utf-8")
     (profile / ".psmux.conf").write_text("set -g warm off\n", encoding="utf-8")
-    # Stage the real pane-wrapper scripts into profile/.agent-worktrees/bin so
-    # Windows psmux preserves verbatim JSON/quoted arguments without needing
+    # Stage the real pane-wrapper scripts into both profile/.agent-worktrees/bin and a
+    # minimal WORKTREE_MANAGER_ROOT slot so _usable_worktree_manager_launcher_dir()
+    # enables the headed SessionHost broker on seedless embody resume without running
     # a full Worktree Manager bootstrap.
+    source_bin = Path(__file__).resolve().parents[4] / "worktree-manager" / "bin"
     pane_bin = profile / ".agent-worktrees" / "bin"
     pane_bin.mkdir(parents=True, exist_ok=True)
-    source_bin = Path(__file__).resolve().parents[4] / "worktree-manager" / "bin"
     for script_name in ("pane-wrapper.ps1", "pane-launch.ps1", "pane-args.ps1"):
         shutil.copyfile(source_bin / script_name, pane_bin / script_name)
+
+    wm_root = tmp_path / "wm-root"
+    wm_slot = wm_root / "versions" / "0.22.15"
+    wm_payload_bin = wm_slot / "payload" / "bin"
+    wm_bootstrap = wm_slot / ".runtime-bootstrap"
+    wm_payload_bin.mkdir(parents=True, exist_ok=True)
+    wm_bootstrap.mkdir(parents=True, exist_ok=True)
+    (wm_root / "current-version").write_text("0.22.15\n", encoding="utf-8")
+    (wm_bootstrap / "runtime_launcher.py").write_text(
+        'print("worktree-manager 0.22.15")\n', encoding="utf-8",
+    )
+    for script_name in ("pane-wrapper.ps1", "pane-launch.ps1", "pane-args.ps1"):
+        shutil.copyfile(source_bin / script_name, wm_payload_bin / script_name)
+    venv_proc = run_caller_owned(
+        [str(selected_python), "-I", "-m", "venv", "--without-pip", str(wm_slot / ".venv")],
+        cwd=tmp_path, timeout=60, max_stdout_bytes=8192, max_stderr_bytes=8192,
+    )
+    assert venv_proc.returncode == 0, venv_proc.stdout + venv_proc.stderr
 
     project_name = "native-dehyd"
     worktree_id = "dehyd-live-" + uuid4().hex[:12]
@@ -225,6 +244,7 @@ def qualify_dehydration_concurrent_resume(
     )
     if worktrees_root is None:
         environment["AGENT_HOME"] = str(profile)
+    environment["WORKTREE_MANAGER_ROOT"] = str(wm_root)
     environment.update(manager_environment or {})
 
     mux_directory, namespace_file = _prepare_private_mux_adapter(
