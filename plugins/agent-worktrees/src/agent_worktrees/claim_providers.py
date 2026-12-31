@@ -65,7 +65,7 @@ import os
 import re
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -154,6 +154,7 @@ class ClaimProviderManifest:
     description: str = ""
     source_path: str = ""
     no_self_provision_env: str | None = None
+    allow_app_slot: bool = True
 
 
 def parse_manifest(data: object, *, source_path: str = "") -> ClaimProviderManifest:
@@ -425,6 +426,7 @@ def _classify(
         description=manifest.description,
         source_path=manifest.source_path,
         no_self_provision_env=manifest.no_self_provision_env,
+        allow_app_slot=expected_root is not None,
     )
     return EntryDecision.active(resolved)
 
@@ -847,6 +849,8 @@ def resolve_claim_status(
             "available": False,
             "reason": f"no claim provider registered for namespace '{namespace}:'",
         }
+    if plugins_root is not None and provider.allow_app_slot:
+        provider = replace(provider, allow_app_slot=False)
     if provider.status_command is None:
         return {
             "available": False,
@@ -917,6 +921,8 @@ def resolve_claim_reclaim(
             "available": False,
             "reason": f"no claim provider registered for namespace '{namespace}:'",
         }
+    if plugins_root is not None and provider.allow_app_slot:
+        provider = replace(provider, allow_app_slot=False)
     if provider.reclaim_command is None:
         return {
             "available": False,

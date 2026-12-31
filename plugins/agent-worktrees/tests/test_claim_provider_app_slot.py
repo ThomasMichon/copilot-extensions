@@ -156,6 +156,13 @@ def test_resolve_claim_status_app_slot_falls_back_on_root_override(
     assert result == {"available": True, "exists": True, "state": "running"}
     assert str(shim) in captured["cmd"]
 
+    # Explicit plugins_root override also bypasses the standalone app-slot fast path.
+    monkeypatch.delenv("AGENT_DISPATCH_INSTALL_DIR", raising=False)
+    captured.clear()
+    result_override = cp.resolve_claim_status("dispatch-task:task-99", plugins_root=tmp_path)
+    assert result_override == {"available": True, "exists": True, "state": "running"}
+    assert str(shim) in captured["cmd"]
+
 
 def test_resolve_claim_status_app_slot_rejects_cross_slot_interpreter_redirect(
     tmp_path: Path,

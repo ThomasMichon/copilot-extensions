@@ -79,7 +79,7 @@ def resolve_app_slot_launch(
     Returns ``None`` on any mismatch, override, or non-ordinary path so the
     caller cleanly falls back to the verified payload binstub.
     """
-    if os.environ.get(PLUGINS_ROOT_ENV):
+    if not provider.allow_app_slot or os.environ.get(PLUGINS_ROOT_ENV):
         return None
     try:
         app = app_footprint.current()
