@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio as asyncio
 from collections.abc import AsyncIterator
 import json
-import math
 import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -79,7 +78,11 @@ from ..result_snapshot import (
 )
 from .sessions import _sse_event_stream
 from .live_message_receipts import router as receipt_router
-from .live_session_shutdown import finish_live_session, router as shutdown_router
+from .live_session_shutdown import (
+    _live_registration_changed, _live_sync_projection,
+    _require_finite as _require_finite_start, finish_live_session,
+    router as shutdown_router, wake_federation,
+)
 from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
@@ -153,13 +156,6 @@ def _resolve_registration(db: Database, ref: str) -> dict[str, Any] | None:
     return resolve_registration_target(db, ref)[0]
 
 
-def _require_finite_start(started: float | None) -> None:
-    """A process start time must be finite: NaN never compares as different from
-    a recorded one, so it would pass the identity checks for any process."""
-    if started is not None and not math.isfinite(started):
-        raise HTTPException(status_code=422, detail="process_started_at must be a finite timestamp")
-
-
 @router.post("", response_model=LiveSessionInfo)
 async def register_live_session(
     body: QualifiedLiveSessionRegistration, request: Request
@@ -192,6 +188,8 @@ async def _register_with_fold_receipt(
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
     producer_folds: list[ProducerFold] = []
     store = getattr(request.app.state, "live_event_store", None)
+    prev_row = db.get_live_session(body.session_id)
+    prev_head = _backfill.latest_id(store, body.session_id) if store is not None else 0
     try:
         status = await asyncio.to_thread(
             register_live_session_fenced, db, body.session_id,
@@ -213,17 +211,9 @@ async def _register_with_fold_receipt(
             detail={"reason": "launch_gate_held", "session_id": body.session_id, "worktree_id": body.worktree_id},
         ) from exc
     if status != "live":
-        # Registration refused by an ownership primitive (#2912): either an
-        # active owned-ACP reservation holds the worktree (``reserved``) or this
-        # session id was taken over (``taken-over``). Surfaced as 409 so the
-        # extension knows it must not act as this worktree's live controller.
         raise HTTPException(
             status_code=409,
-            detail={
-                "reason": status,
-                "session_id": body.session_id,
-                "worktree_id": body.worktree_id,
-            },
+            detail={"reason": status, "session_id": body.session_id, "worktree_id": body.worktree_id},
         )
     row = db.get_live_session(body.session_id) if producer_folds else await bf.registration_row(db, body.session_id)
     if row is None:  # pragma: no cover -- write-then-read on the same connection
@@ -236,7 +226,9 @@ async def _register_with_fold_receipt(
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])
     bf.finish_folds(ready)
-    return _to_info(_backfill.on_registration(request, row, body) or row)
+    row = _backfill.on_registration(request, row, body) or row
+    wake_federation(request, sync=_live_registration_changed(prev_row, row), events=(store is not None and _backfill.latest_id(store, row["session_id"]) != prev_head))
+    return _to_info(row)
 
 
 # -- CLI-mode Session Host reservations (agent-bridge-cli-mode-sessions) -----
@@ -489,6 +481,7 @@ async def record_live_progress(
         latest_progress=json.dumps(snapshot, separators=(",", ":")),
         now=now,
     )
+    wake_federation(request, sync=True)
     updated = db.get_live_session(row["session_id"])
     return _to_info(updated if updated is not None else row)
 
@@ -522,6 +515,7 @@ async def ingest_live_events(
         raise HTTPException(status_code=404, detail="live session not found")
     ingress_session_id = session_id
     session_id = registration["session_id"]
+    prev_proj = _live_sync_projection(registration)
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
     from ..live_producer_events import ProducerPin
@@ -581,6 +575,7 @@ async def ingest_live_events(
         if destination is None:
             raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
         record_consumption(db, ingress_session_id, raw)
+        wake_federation(request, sync=True, events=ingested > 0)
         return IngestLiveEventsResult(session_id=destination.session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, destination.session_id))
     if pin is not None and not replay and raw and ingress_session_id == session_id:
@@ -589,10 +584,14 @@ async def ingest_live_events(
     if replay:
         if pin is None:
             apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
+        cur_proj = _live_sync_projection(db.get_live_session(session_id))
+        wake_federation(request, sync=(bool(accepted) and cur_proj != prev_proj), events=ingested > 0)
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
     record_live_subagent_events(session_id, raw, already_seen=already_seen)
     if pin is not None and ingress_session_id != session_id:
+        cur_proj = _live_sync_projection(db.get_live_session(session_id))
+        wake_federation(request, sync=(cur_proj != prev_proj), events=ingested > 0)
         return IngestLiveEventsResult(
             session_id=session_id, ingested=ingested, last_id=_backfill.latest_id(store, session_id),
         )
@@ -617,6 +616,8 @@ async def ingest_live_events(
             session_id, latest_progress=json.dumps(beat, separators=(",", ":")),
             now=time.time(),
         )
+    cur_proj = _live_sync_projection(db.get_live_session(session_id))
+    wake_federation(request, sync=(cur_proj != prev_proj), events=ingested > 0)
     last_id = log.latest_id if log is not None else 0
     return IngestLiveEventsResult(
         session_id=session_id, ingested=ingested, last_id=last_id

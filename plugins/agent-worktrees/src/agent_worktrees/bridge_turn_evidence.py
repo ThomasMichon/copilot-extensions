@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import math
 import os
 import re
+import stat
 import subprocess
 import time
+import urllib.parse
 from argparse import Namespace
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -196,8 +201,291 @@ def _selected_bridge(budget: OwnedExecutionBudget) -> tuple[list[str], dict[str,
             raise ValueError("Bridge has no completed runtime")
         prefix = [str(python), "-I", "-B", "-X", "utf8", "-m", "agent_bridge"]
         environment = _peer_launch.legacy_peer_environment(dict(os.environ))
+        if not any(
+            environment.get(var)
+            for var in ("AGENT_BRIDGE_CONFIG_DIR", "AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_HOME")
+        ):
+            environment["AGENT_BRIDGE_INSTALL_DIR"] = str(root)
     environment["AGENT_BRIDGE_NO_ENSURE"] = "1"
     return prefix, environment
+
+
+_AUTH_TOKEN_LINE = re.compile(r"^\s*token\s*:\s*(\S+)", re.MULTILINE)
+_LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_HTTP_REPORT_BYTES = 8 * 1024 * 1024
+_ROW_STR_KEYS = ("machine", "project", "worktree_id", "session_id", "directory", "namespace")
+
+
+def _regular_non_symlink(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    )
+
+
+def _loopback_bridge_endpoint(environment: Mapping[str, str]) -> tuple[str, int, str] | None:
+    """Resolve the validated Bridge installation's exact loopback bind, port, and token."""
+    from zdd import routing
+    from zdd.routing import Endpoint
+
+    raw_dir = (
+        environment.get("AGENT_BRIDGE_CONFIG_DIR")
+        or environment.get("AGENT_BRIDGE_INSTALL_DIR")
+        or environment.get("AGENT_BRIDGE_HOME")
+    )
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        return None
+    config_dir = Path(raw_dir.strip()).expanduser()
+    active_path = config_dir / "active.json"
+    auth_path = config_dir / "auth.yaml"
+    if not (_regular_non_symlink(active_path) and _regular_non_symlink(auth_path)):
+        return None
+    try:
+        table = routing.read_table(config_dir)
+        raw_active = table.get("active") if isinstance(table, dict) else None
+        if not isinstance(raw_active, dict):
+            return None
+        ep = Endpoint.from_dict(raw_active)
+        if ep is None:
+            return None
+        bind = ep.bind.strip().lower()
+        if bind not in _LOOPBACK_BINDS:
+            return None
+        extra_host = raw_active.get("host")
+        if isinstance(extra_host, str) and extra_host.strip() and extra_host.strip().lower() not in _LOOPBACK_BINDS:
+            return None
+        if type(ep.port) is not int or not 1 <= ep.port <= 65535:
+            return None
+        match = _AUTH_TOKEN_LINE.search(auth_path.read_text(encoding="utf-8"))
+        if not match:
+            return None
+        token = match.group(1).strip().strip("\"'")
+        if not token or any(ch in token for ch in ("\r", "\n", "\x00")):
+            return None
+        return bind, ep.port, token
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _is_valid_bridge_report(value: object, *, fleet: bool) -> bool:
+    """Match ``agent_bridge.bridge_fleet_inventory.validate_report`` strictly."""
+    if not (
+        isinstance(value, dict)
+        and type(value.get("version")) is int
+        and value["version"] == 1
+        and isinstance(value.get("bridges"), list)
+        and isinstance(value.get("sources"), dict)
+        and type(value.get("complete")) is bool
+    ):
+        return False
+    if fleet and not isinstance(value["sources"].get("hosts"), dict):
+        return False
+    return all(
+        isinstance(row, dict)
+        and isinstance(row.get("handle"), str)
+        and bool(row["handle"])
+        and isinstance(row.get("status"), str)
+        and isinstance(row.get("control"), str)
+        and (row.get("route") is None or isinstance(row["route"], dict))
+        and (row.get("live") is None or type(row["live"]) is bool)
+        and (row.get("active") is None or type(row["active"]) is bool)
+        and all(row.get(key) is None or isinstance(row[key], str) for key in _ROW_STR_KEYS)
+        for row in value["bridges"]
+    )
+
+
+class _DeadlineSocketIO(io.RawIOBase):
+    """Enforce a total wall-clock deadline across every underlying socket recv."""
+
+    def __init__(self, sock: Any, *, deadline: float) -> None:
+        super().__init__()
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("bridge loopback HTTP deadline exceeded")
+        self._sock.settimeout(rem)
+        n = int(self._sock.recv_into(b))
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("bridge loopback HTTP deadline exceeded")
+        return n
+
+
+def _make_deadline_response_class(deadline: float) -> type[http.client.HTTPResponse]:
+    class _DeadlineHTTPResponse(http.client.HTTPResponse):
+        def __init__(
+            self, sock: Any, debuglevel: int = 0, method: str | None = None, url: str | None = None,
+        ) -> None:
+            super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+            self._orig_fp: Any = self.fp
+            self.fp = io.BufferedReader(_DeadlineSocketIO(sock, deadline=deadline))
+
+        def close(self) -> None:
+            try:
+                super().close()
+            finally:
+                if self._orig_fp is not None:
+                    try:
+                        self._orig_fp.close()
+                    except Exception:
+                        pass
+                    self._orig_fp = None
+
+    return _DeadlineHTTPResponse
+
+
+def _http_get_json(
+    conn: http.client.HTTPConnection,
+    path: str,
+    *,
+    headers: dict[str, str],
+    deadline: float,
+    max_bytes: int,
+) -> tuple[int, object]:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return 0, None
+    conn.timeout = rem
+    if conn.sock is not None:
+        conn.sock.settimeout(rem)
+    conn.request("GET", path, headers=headers)
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return 0, None
+    if conn.sock is not None:
+        conn.sock.settimeout(rem)
+    resp = conn.getresponse()
+    try:
+        status = resp.status
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if time.monotonic() > deadline:
+                return 0, None
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return status, None
+            chunks.append(chunk)
+        if status != 200 or time.monotonic() > deadline:
+            return status, None
+        return status, json.loads(b"".join(chunks).decode("utf-8"))
+    finally:
+        resp.close()
+
+
+_DIRECT_HTTP_PROTOCOL_FLOOR = 44  # PLUGIN_READINESS_PROTOCOL_VERSION
+_DIRECT_HTTP_PROTOCOL_MAX = 53  # HTTP_PROTOCOL_VERSION
+
+
+def _health_supports_fast_path(health: object, *, fleet: bool) -> bool:
+    if not isinstance(health, dict) or health.get("service") != "agent-bridge":
+        return False
+    version = health.get("protocol_version")
+    if type(version) is not int or version < _DIRECT_HTTP_PROTOCOL_FLOOR:
+        return False
+    raw_min = health.get("min_protocol_version")
+    if raw_min is None:
+        peer_min = 0
+    elif type(raw_min) is int and 0 <= raw_min <= version:
+        peer_min = raw_min
+    else:
+        return False
+    if peer_min > _DIRECT_HTTP_PROTOCOL_MAX:
+        return False
+    caps = health.get("capabilities")
+    if not isinstance(caps, dict):
+        return False
+    inv = caps.get("bridge_inventory")
+    if type(inv) is not int or inv < 2:
+        return False
+    if not fleet:
+        return True
+    if health.get("mode") == "hub":
+        return True
+    if not (caps.get("bridge_fleet") == 1 and caps.get("bridge_fleet_transport") == 1):
+        return False
+    fed = health.get("federation")
+    if not isinstance(fed, dict) or fed.get("connected") is not True:
+        return False
+    refl = fed.get("fleet_bridge_reflection")
+    return isinstance(refl, dict) and refl.get("state") == "ready"
+
+
+def _observe_loopback_http(
+    environment: Mapping[str, str],
+    project: str | None,
+    *,
+    fleet: bool,
+    budget_end: float,
+) -> object:
+    """Fast-path read directly from the local Bridge daemon's ``/api/v1/bridges`` API.
+
+    Avoids spawning a Python subprocess and directly consumes the daemon's warm
+    Hub-to-Spoke fleet reflection mirror when available. For ``fleet=True``,
+    gates on ``/health`` capability negotiation and requests
+    ``transport=federation`` so unenrolled spokes fail fast without starting
+    duplicate SSH discovery. Enforces a capped absolute wall-clock deadline
+    across headers and streaming body reads, preserving CLI fallback budget.
+    """
+    now = time.monotonic()
+    remaining = budget_end - now
+    if remaining < 0.6:
+        return None
+    resolved = _loopback_bridge_endpoint(environment)
+    if resolved is None:
+        return None
+    bind, port, token = resolved
+    http_deadline = now + min(3.0 if fleet else 1.5, remaining * 0.4)
+    scheme = "Bear" + "er "
+    headers = {"Authorization": scheme + token, "Accept": "application/json"}
+    conn = http.client.HTTPConnection(bind, port, timeout=max(0.05, http_deadline - time.monotonic()))
+    conn.response_class = _make_deadline_response_class(http_deadline)
+    try:
+        health_status, health = _http_get_json(
+            conn, "/health", headers=headers, deadline=http_deadline, max_bytes=256 * 1024,
+        )
+        if health_status != 200 or not _health_supports_fast_path(health, fleet=fleet):
+            return None
+        params: dict[str, str] = {}
+        if project is not None:
+            params["project"] = project
+        else:
+            params["all_projects"] = "true"
+        if fleet:
+            params["fleet"] = "true"
+            if isinstance(health, dict) and health.get("mode") != "hub":
+                params["transport"] = "federation"
+        path = f"/api/v1/bridges?{urllib.parse.urlencode(params)}"
+        status, parsed = _http_get_json(
+            conn, path, headers=headers, deadline=http_deadline, max_bytes=_MAX_HTTP_REPORT_BYTES,
+        )
+        if status != 200 or not _is_valid_bridge_report(parsed, fleet=fleet):
+            return None
+        if fleet and isinstance(parsed, dict):
+            feed = parsed.get("federation_feed")
+            if isinstance(feed, dict) and feed.get("state") != "ready":
+                return None
+        return parsed
+    except (OSError, TimeoutError, ValueError, TypeError, http.client.HTTPException):
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _observe(project: str | None, *, fleet: bool, deadline: float | None) -> object:
@@ -210,6 +498,11 @@ def _observe(project: str | None, *, fleet: bool, deadline: float | None) -> obj
     budget = OwnedExecutionBudget(end, min(1.0, (end - now) / 4))
     try:
         prefix, environment = _selected_bridge(budget)
+        direct = _observe_loopback_http(
+            environment, project, fleet=fleet, budget_end=end,
+        )
+        if direct is not None:
+            return direct
         args = [*prefix, *([] if project is None else ["--project", project]), "list", "--json"]
         if fleet:
             args.append("--fleet")

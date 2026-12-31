@@ -39,10 +39,94 @@ _TURN_ACTIVITY_TYPES = frozenset({
     "tool.execution_start",
     "tool.execution_complete",
     "permission.requested",
+    "permission.completed",
 })
 _TURN_END_TYPE = "assistant.turn_end"
 _TURN_IDLE_TYPES = frozenset({"assistant.idle", "session.idle"})
-_TURN_SETTLE_TYPES = _TURN_IDLE_TYPES | {_TURN_END_TYPE}
+_TURN_TERMINAL_SETTLE_TYPES = frozenset({
+    "abort",
+    "session.error",
+    "session.autopilot_stopped",
+})
+_TURN_SETTLE_TYPES = _TURN_IDLE_TYPES | _TURN_TERMINAL_SETTLE_TYPES | {_TURN_END_TYPE}
+
+
+def _permission_key(event: dict[str, Any]) -> str | None:
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return None
+    req_id = data.get("requestId")
+    if isinstance(req_id, str) and req_id:
+        return f"req:{req_id}"
+    req = data.get("permissionRequest")
+    tool_id = data.get("toolCallId") or (
+        req.get("toolCallId") if isinstance(req, dict) else None
+    )
+    if isinstance(tool_id, str) and tool_id:
+        return f"tool:{tool_id}"
+    return None
+
+
+def _last_root_turn_type(raw_events: list[dict[str, Any]]) -> str | None:
+    last_type: str | None = None
+    for event in raw_events:
+        if is_subagent_event(event):
+            continue
+        etype = event.get("type")
+        if etype in _TURN_SETTLE_TYPES or etype in _TURN_ACTIVITY_TYPES:
+            last_type = etype
+    return last_type
+
+
+def settled_by_terminal_event(raw_events: list[dict[str, Any]]) -> bool:
+    """True when the last root turn signal in *raw_events* is an explicit terminal settle."""
+    return _last_root_turn_type(raw_events) in _TURN_TERMINAL_SETTLE_TYPES
+
+
+def _has_open_root_permission_before_turn_end(log: Any) -> bool:
+    """True when a root permission_request remains unresolved across intermediate turn-ends."""
+    from .events import is_nested_event_data
+
+    open_by_key: dict[str, Any] = {}
+    unkeyed = 0
+    for ev in log.get_events(0):
+        data = ev.data if isinstance(ev.data, dict) else {}
+        if is_nested_event_data(data):
+            continue
+        kind = ev.event
+        if kind in {"user_message", "error", "autopilot_stopped"} or (
+            kind == "turn_complete"
+            and str(data.get("stop_reason") or "").lower()
+            in {"cancelled", "canceled", "interrupted", "autopilot_stopped"}
+        ):
+            open_by_key.clear()
+            unkeyed = 0
+            continue
+        raw_obs = data.get("observation_key")
+        obs_key = f"perm:{raw_obs}" if isinstance(raw_obs, str) and raw_obs else ""
+        tool_id = data.get("tool_call_id") or data.get("toolCallId")
+        tkey = str(tool_id) if isinstance(tool_id, str) and tool_id else ""
+        if kind == "permission_request":
+            if obs_key:
+                open_by_key[obs_key] = tkey
+            elif tkey:
+                open_by_key[f"tool:{tkey}"] = tkey
+            else:
+                unkeyed += 1
+        elif kind == "permission_resolved":
+            if obs_key:
+                open_by_key.pop(obs_key, None)
+            elif tkey:
+                for k, v in list(open_by_key.items()):
+                    if v == tkey:
+                        open_by_key.pop(k, None)
+            elif unkeyed > 0:
+                unkeyed -= 1
+        elif kind in {"tool_call_start", "tool_call_update"} and tkey:
+            for k, v in list(open_by_key.items()):
+                if v == tkey:
+                    open_by_key.pop(k, None)
+    return bool(open_by_key) or unkeyed > 0
 
 
 def derive_turn_state(
@@ -54,10 +138,12 @@ def derive_turn_state(
     (a turn is in progress), ``"idle"`` (the last turn ended), or ``prior_state``
     if the batch carried no turn signal. ``saw_activity`` is True when any
     activity event was seen (used to refresh ``last_activity_at``). Pure and
-    order-sensitive: the *last* turn signal in the batch wins. This is the
-    objective, token-free half of progress legibility (Phase 7 Channel A) --
-    ``stalled`` is *not* decided here; it is computed on read from
-    ``last_activity_at`` vs. a threshold.
+    order-sensitive: the *last* turn signal in the batch wins, except an
+    intermediate ``assistant.turn_end`` never false-idles while a root tool call
+    or permission request opened earlier in the batch is still open. Explicit
+    idle and terminal control events (``assistant.idle``, ``session.idle``,
+    ``abort``, ``session.error``, ``session.autopilot_stopped``) always settle
+    the turn cleanly.
 
     A sub-agent's events (``is_subagent_event``) are skipped: a background
     sub-agent busy in a long wait must neither mark the parent running nor feed
@@ -65,13 +151,50 @@ def derive_turn_state(
     """
     state = prior_state
     saw_activity = False
+    open_tools: set[str] = set()
+    open_unkeyed_tools = 0
+    open_permissions: set[str] = set()
+    open_unkeyed_permissions = 0
     for event in raw_events:
         if is_subagent_event(event):
             continue
         etype = event.get("type")
-        if etype in _TURN_SETTLE_TYPES:
+        data = event.get("data")
+        data = data if isinstance(data, dict) else {}
+        if etype in _TURN_IDLE_TYPES or etype in _TURN_TERMINAL_SETTLE_TYPES:
+            open_tools.clear()
+            open_unkeyed_tools = 0
+            open_permissions.clear()
+            open_unkeyed_permissions = 0
             state = "idle"
+        elif etype == _TURN_END_TYPE:
+            if not (open_tools or open_unkeyed_tools or open_permissions or open_unkeyed_permissions):
+                state = "idle"
         elif etype in _TURN_ACTIVITY_TYPES:
+            if etype == "tool.execution_start":
+                tc_id = data.get("toolCallId")
+                if isinstance(tc_id, str) and tc_id:
+                    open_tools.add(tc_id)
+                else:
+                    open_unkeyed_tools += 1
+            elif etype == "tool.execution_complete":
+                tc_id = data.get("toolCallId")
+                if isinstance(tc_id, str) and tc_id:
+                    open_tools.discard(tc_id)
+                elif open_unkeyed_tools > 0:
+                    open_unkeyed_tools -= 1
+            elif etype == "permission.requested":
+                pkey = _permission_key(event)
+                if pkey is not None:
+                    open_permissions.add(pkey)
+                else:
+                    open_unkeyed_permissions += 1
+            elif etype == "permission.completed":
+                pkey = _permission_key(event)
+                if pkey is not None:
+                    open_permissions.discard(pkey)
+                elif open_unkeyed_permissions > 0:
+                    open_unkeyed_permissions -= 1
             state = "running"
             saw_activity = True
     return state, saw_activity
@@ -162,7 +285,13 @@ def apply_replayed_turn_state(
         if (
             replayed_state == "idle"
             and log is not None
-            and log.active_tool_call(include_nested=False) is not None
+            and (
+                log.active_tool_call(include_nested=False) is not None
+                or (
+                    _last_root_turn_type(raw) == _TURN_END_TYPE
+                    and _has_open_root_permission_before_turn_end(log)
+                )
+            )
         ):
             replayed_state = "running"
         if replayed_state is not None:
@@ -200,7 +329,13 @@ def apply_live_turn_state(
     if (
         new_state == "idle"
         and log is not None
-        and log.active_tool_call(include_nested=False) is not None
+        and (
+            log.active_tool_call(include_nested=False) is not None
+            or (
+                _last_root_turn_type(raw) == _TURN_END_TYPE
+                and _has_open_root_permission_before_turn_end(log)
+            )
+        )
     ):
         new_state = "running"
         saw_activity = True

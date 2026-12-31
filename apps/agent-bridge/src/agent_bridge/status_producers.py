@@ -17,6 +17,7 @@ _EVENTS: dict[str, StatusKind] = {
     "ask_user_request": "question_pending",
     "permission_request": "permission_pending",
     "turn_complete": "idle",
+    "autopilot_stopped": "idle",
     "error": "error",
 }
 
