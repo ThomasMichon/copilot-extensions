@@ -132,7 +132,7 @@ def test_missing_private_socket_root_requires_trusted_ancestor(
     monkeypatch: pytest.MonkeyPatch, ancestor_state: str, settled: bool,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="bridge-lease-root-", dir="/tmp") as scratch:
-        parent = Path(scratch) / "parent"
+        parent = Path(scratch).resolve(strict=True) / "parent"
         ephemeral = parent / "ephemeral"
         parent.mkdir(mode=0o700)
         ephemeral.mkdir(mode=0o700)
