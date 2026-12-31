@@ -15,7 +15,7 @@ from weakref import WeakSet
 
 from .assignment_workspace import RelationshipWriter
 from .queue import TaskQueue, _ClosingConnection, _PooledConnection
-from .queue_common import CreationOutcome, Task
+from .queue_common import CreationOutcome, Task, _BUSY_TIMEOUT_MS
 from .queue_writer_epoch import QueueWriterAccess, QueueWriterLease, WriterEpochRefused
 
 _Cursor = TypeVar("_Cursor", bound=sqlite3.Cursor)
@@ -224,6 +224,14 @@ class EpochTaskQueue(TaskQueue):
             return super().create(title, **kwargs)
         finally:
             lease.close()
+
+    def _sqlite_connect(
+        self, *, factory: type[sqlite3.Connection], check_same_thread: bool,
+    ) -> sqlite3.Connection:
+        return sqlite3.connect(
+            self.db_path, timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None,
+            factory=factory, check_same_thread=check_same_thread,
+        )
 
     def _open_connection(
         self, *, factory: type[sqlite3.Connection], check_same_thread: bool = True,
