@@ -29,7 +29,7 @@ from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 
 from .end_observer import ObserverBundle, ensure_bundle
-from .launch_input import dispatch_remote_launch
+from .launch_input import dispatch_remote_launch, remote_exec_failure
 from .transports import (
     REMOTE_PID_OBSERVER,
     HostRegistration,
@@ -704,9 +704,7 @@ class DriverRemoteVenueTransport:
         try:
             rc, out, err = await self._transport.run(command, timeout=timeout, input_bytes=input_bytes, **admission)
         except Exception as exc:
-            raise TransportUnavailableError(
-                f"remote exec failed ({type(exc).__name__})"
-            ) from None
+            raise remote_exec_failure(exc) from None
         return int(rc), str(out), str(err)
 
     async def is_target_awake(self) -> bool | None:

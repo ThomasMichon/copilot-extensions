@@ -330,15 +330,23 @@ class LocalDriverVenueTransport:
             ):
                 raise LaunchNotStarted(message) from exc
             raise TransportUnavailableError(message) from exc
+
+        def require_input_pipe() -> asyncio.StreamWriter:
+            pipe = proc.stdin
+            if proc.returncode is not None or pipe is None or pipe.is_closing():
+                raise LaunchNotStarted("local driver launch helper closed before input")
+            return pipe
+
         try:
             if before_dispatch is not None:
+                if input_bytes is not None:
+                    require_input_pipe()
                 await before_dispatch()
                 if input_bytes is not None:
-                    if proc.stdin is None:
-                        raise TransportUnavailableError("local driver launch input stream unavailable")
+                    pipe = require_input_pipe()
                     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                        proc.stdin.write(input_bytes)
-                    proc.stdin.close()
+                        pipe.write(input_bytes)
+                    pipe.close()
                     input_bytes = None
             out_b, err_b = await asyncio.wait_for(
                 proc.communicate(input_bytes) if input_bytes is not None else proc.communicate(),

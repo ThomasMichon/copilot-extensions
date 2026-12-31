@@ -19,6 +19,10 @@ class InputAdmission(TypedDict, total=False):
     before_input: Callable[[], Awaitable[None]]
 
 
+class GuardedInputUnavailable(RuntimeError):
+    """The owned helper could not receive input before any write was attempted."""
+
+
 @dataclass
 class ConnectionInfo:
     """Information about an active SSH master connection."""
@@ -72,16 +76,23 @@ async def write_guarded_input(
     proc: asyncio.subprocess.Process, data: bytes | None, lock: asyncio.Lock,
     is_current: Callable[[], bool], admit: Callable[[], Awaitable[None]],
 ) -> None:
+    def require_input_pipe() -> asyncio.StreamWriter:
+        pipe = proc.stdin
+        if proc.returncode is not None or pipe is None or pipe.is_closing():
+            raise GuardedInputUnavailable("SSH command input stream is unavailable")
+        return pipe
+
     async with lock:
         if not is_current():
             raise RuntimeError("SSH connection retired before command input")
-        if data is not None and proc.stdin is None:
-            raise RuntimeError("SSH command input stream is unavailable")
+        if data is not None:
+            require_input_pipe()
         await admit()
-        if data is not None and proc.stdin is not None:
+        if data is not None:
+            pipe = require_input_pipe()
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                proc.stdin.write(data)
-            proc.stdin.close()
+                pipe.write(data)
+            pipe.close()
 
 
 def carrier_transport_identity(info: ConnectionInfo) -> str:

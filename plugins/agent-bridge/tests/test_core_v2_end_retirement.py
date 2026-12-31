@@ -1777,7 +1777,10 @@ async def test_known_unsent_launch_leaves_no_origin_after_reopen(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["local-detach", "ssh-detach", "ssh-retire"])
+@pytest.mark.parametrize("mode", [
+    "local-detach", "ssh-detach", "ssh-retire", "local-exited", "ssh-exited", "local-exits-during-admit",
+    "ssh-exits-during-admit", "local-write-ambiguous", "ssh-write-ambiguous",
+])
 async def test_lost_admission_before_launcher_input_never_starts_host(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
@@ -1795,7 +1798,7 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
     spawning, release = asyncio.Event(), asyncio.Event()
     venue: LocalDriverVenueTransport | DriverRemoteVenueTransport
     mesh: MeshSshTransport | None = None
-    if mode == "local-detach":
+    if mode.startswith("local"):
         venue = LocalDriverVenueTransport(venue_id="fixture", child_argv=["copilot"])
     else:
         profile = GeneratedHostProfile(
@@ -1810,7 +1813,9 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
     facade, db = reopen_facade(cast(Any, venue))
     running: asyncio.Task[Any] | None = None
 
-    async def accept_input(input: bytes) -> tuple[bytes, bytes]:
+    async def accept_input(input: bytes | None = None) -> tuple[bytes, bytes]:
+        if helper.returncode is not None:
+            return b"", b""
         actor = facade.engine.get_actor(sid)
         assert actor is not None and input
         pending = actor._launch_id
@@ -1818,9 +1823,16 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
         reg = await original.launch(session_id=sid, launch_id=pending, secret_hex="")
         return _ready_line(launch_id=pending, port=reg.remote_port).encode(), b""
 
-    helper = SimpleNamespace(
-        communicate=AsyncMock(side_effect=accept_input), returncode=None, wait=AsyncMock(),
-        stdin=SimpleNamespace(write=Mock(), close=Mock()),
+    helper = SimpleNamespace(communicate=AsyncMock(side_effect=accept_input), returncode=None, wait=AsyncMock())
+    def write_input(_data: bytes) -> None:
+        if mode.endswith("ambiguous"):
+            helper.returncode = 1
+            raise BrokenPipeError
+        if helper.returncode is not None:
+            raise BrokenPipeError
+
+    helper.stdin = SimpleNamespace(
+        write=Mock(side_effect=write_input), close=Mock(), is_closing=lambda: helper.returncode is not None,
     )
 
     def kill_helper() -> None:
@@ -1851,24 +1863,48 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
             session_id=sid, venue_id=venue.venue_id, cwd=str(tmp_path), secret_hex="00" * 32,
         )
         actor = await facade._ensure_actor_for_record(record)
+        if mode.endswith("exited"):
+            record_attempts = AsyncMock(wraps=actor._record_launch_origin)
+            monkeypatch.setattr(actor, "_record_launch_origin", record_attempts)
+        if mode.endswith("during-admit"):
+            record_origin = actor._record_launch_origin
+            assert record_origin is not None
+
+            async def accept_then_exit(launch_id: str) -> bool:
+                retained = await record_origin(launch_id)
+                assert retained
+                helper.returncode = 1
+                return retained
+
+            monkeypatch.setattr(actor, "_record_launch_origin", accept_then_exit)
         running = asyncio.create_task(actor.ensure())
         await asyncio.wait_for(spawning.wait(), 2)
         if mode == "ssh-retire":
             assert mesh is not None
             with pytest.raises(TimeoutError):
                 await mesh._manager.disconnect(mesh._key, require_exit=True)
-        else:
+        elif mode.endswith("detach"):
             await asyncio.wait_for(facade.stop_session(sid, force=True, cancel_turn=False), 2)
+        elif mode.endswith("exited"):
+            helper.returncode = 1
         release.set()
-        error = TransportUnavailableError if mode == "ssh-retire" else SessionStoppedError
+        error = SessionStoppedError if mode.endswith("detach") else TransportUnavailableError
         with pytest.raises(error):
             await running
-        helper.stdin.write.assert_not_called()
-        helper.communicate.assert_not_awaited()
+        if mode.endswith("exited"):
+            record_attempts.assert_not_awaited()
         assert helper.returncode is not None and not original.registrations
-        assert facade._registry._conn.execute(
+        origin = facade._registry._conn.execute(
             "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
-        ).fetchone() is None
+        ).fetchone()
+        if mode.endswith("ambiguous"):
+            helper.stdin.write.assert_called_once()
+            helper.communicate.assert_awaited_once()
+            assert origin is not None
+        else:
+            helper.stdin.write.assert_not_called()
+            helper.communicate.assert_not_awaited()
+            assert origin is None
     finally:
         release.set()
         if running is not None:
@@ -1926,12 +1962,13 @@ async def test_local_launch_withdraws_only_proven_unsent_origin(
                 raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), argv[0])
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
 
-        stdin = SimpleNamespace(write=Mock(), close=Mock())
+        stdin = SimpleNamespace(write=Mock(), close=Mock(), is_closing=lambda: False)
 
         async def communicate(input: bytes | None = None) -> tuple[bytes, bytes]:
             stdin.write.assert_called_once()
             stdin.close.assert_called_once()
             assert input is None and origin() == launch_id
+            proc.returncode = (1 if mode == "ambiguous" else 2) if first else 0
             if first:
                 if mode == "ambiguous":
                     return b"fixture: unknown launch outcome", b""
@@ -1940,9 +1977,8 @@ async def test_local_launch_withdraws_only_proven_unsent_origin(
             reg = await original.launch(session_id=sid, launch_id=launch_id, secret_hex="")
             return _ready_line(launch_id=launch_id, port=reg.remote_port).encode(), b""
 
-        return SimpleNamespace(
-            stdin=stdin, communicate=communicate, returncode=(1 if mode == "ambiguous" else 2) if first else 0,
-        )
+        proc = SimpleNamespace(stdin=stdin, communicate=communicate, returncode=None)
+        return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(venue, "_ensure_bundle", AsyncMock(return_value=tmp_path / "driver.pyz"))

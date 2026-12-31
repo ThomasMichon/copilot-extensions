@@ -79,7 +79,7 @@ from ssh_manager import (
     get_default_manager,
     is_transient_ssh_failure,
 )
-from ssh_manager.connection_info import InputAdmission
+from ssh_manager.connection_info import GuardedInputUnavailable, InputAdmission
 from ssh_manager.generated_profile import GeneratedHostProfile, RetainedGeneratedProfile
 
 from .deferred_cleanup import CLOSE_TIMEOUT, DeferredCleanup
@@ -149,7 +149,7 @@ class SshRemoteError(RuntimeError):
 
 
 #: Errors this module raises itself, already value-free and unchained.
-_OWN_ERRORS = (SshDestinationError, SshRemoteError)
+_OWN_ERRORS = (SshDestinationError, SshRemoteError, GuardedInputUnavailable)
 
 
 class _ConnectionLost(Exception):

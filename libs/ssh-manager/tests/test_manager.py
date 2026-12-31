@@ -539,7 +539,7 @@ class TestConnectionManagerDirect:
         manager = ConnectionManager(platform=win_platform)
         await manager.ensure_connected("test-host", source)
         steps: list[str | bytes] = []
-        pipe = SimpleNamespace(write=steps.append, close=lambda: steps.append("close"))
+        pipe = SimpleNamespace(write=steps.append, close=lambda: steps.append("close"), is_closing=lambda: False)
         process = SimpleNamespace(stdin=pipe, returncode=None)
 
         async def communicate(input: bytes | None) -> tuple[bytes, bytes]:
@@ -568,7 +568,7 @@ class TestConnectionManagerDirect:
         await manager.ensure_connected("test-host", source)
         entered, release = asyncio.Event(), asyncio.Event()
         observed: list[str | bytes] = []
-        pipe = SimpleNamespace(write=observed.append, close=lambda: None)
+        pipe = SimpleNamespace(write=observed.append, close=lambda: None, is_closing=lambda: False)
         process = SimpleNamespace(
             stdin=pipe, returncode=None, communicate=AsyncMock(return_value=(b"fixture", b"")),
         )

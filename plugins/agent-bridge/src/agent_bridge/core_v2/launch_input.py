@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
-from .transports import TransportUnavailableError
+from ssh_manager.connection_info import GuardedInputUnavailable
+
+from .transports import LaunchNotStarted, TransportUnavailableError
+
+
+def remote_exec_failure(exc: Exception) -> TransportUnavailableError:
+    if isinstance(exc, GuardedInputUnavailable):
+        return LaunchNotStarted("driver SSH launch helper closed before input")
+    return TransportUnavailableError(f"remote exec failed ({type(exc).__name__})")
 
 
 async def dispatch_remote_launch(
