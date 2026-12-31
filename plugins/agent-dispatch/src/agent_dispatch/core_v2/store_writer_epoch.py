@@ -2,10 +2,40 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import sys
 import threading
 
 from ..epoch_task_queue import open_epoch_store_connection
-from ..queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+from ..queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused
+
+
+def _tighten_file(fd: int, owner: int) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner:
+        raise WriterEpochRefused("supervisor queue file is not owner-bound")
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        # Use the pinned O_PATH handle without opening and dropping SQLite's locks.
+        os.chmod(f"/proc/self/fd/{fd}", 0o600)
+
+
+def _tighten_epoch_files(lease: QueueWriterLease) -> None:
+    if sys.platform != "linux":
+        raise WriterEpochRefused("supervisor queue writer epochs require Linux")
+    owner = os.getuid()
+    lease.verify_database()
+    _tighten_file(lease.database_fd, owner)
+    for suffix in ("-wal", "-shm"):
+        try:
+            fd = os.open(f"{lease.database}{suffix}", os.O_PATH | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        try:
+            _tighten_file(fd, owner)
+        finally:
+            os.close(fd)
+    lease.verify_database()
 
 
 class StoreWriterEpoch:
@@ -16,7 +46,14 @@ class StoreWriterEpoch:
         self._lock = threading.RLock()
         self._depth = 0
         self._closed = False
-        self.connection = open_epoch_store_connection(epoch)
+        self.connection = open_epoch_store_connection(epoch, prepare=_tighten_epoch_files)
+
+    def tighten_permissions(self) -> None:
+        lease = self._epoch.acquire()
+        try:
+            _tighten_epoch_files(lease)
+        finally:
+            lease.close()
 
     def __enter__(self) -> None:
         self._lock.acquire()

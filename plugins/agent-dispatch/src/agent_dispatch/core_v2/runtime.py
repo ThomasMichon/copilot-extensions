@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -111,7 +112,6 @@ def create_supervisor_v2(
     writer_epoch: QueueWriterEpoch | None = None,
 ) -> tuple[TaskStoreV2, SupervisorV2]:
     """Build a wired ``(TaskStoreV2, SupervisorV2)`` using concrete bridge and worktree adapters."""
-    store = TaskStoreV2(db_path, writer_epoch=writer_epoch)
     eff_bridge: KeyedBridgeClient = (
         bridge
         if bridge is not None
@@ -152,8 +152,8 @@ def create_supervisor_v2(
         if suspended_dehydrate_after_seconds is None
         else suspended_dehydrate_after_seconds
     )
-    supervisor = SupervisorV2(
-        store=store,
+    supervisor_factory = partial(
+        SupervisorV2,
         bridge=eff_bridge,
         workspaces=eff_workspaces,
         supervisor_id=supervisor_id,
@@ -186,6 +186,12 @@ def create_supervisor_v2(
         max_closeout_redeliveries=max_closeout_redeliveries,
         suspended_dehydrate_after_seconds=eff_dehydrate_after,
     )
+    store = TaskStoreV2(db_path, writer_epoch=writer_epoch)
+    try:
+        supervisor = supervisor_factory(store=store)
+    except BaseException:
+        store.close()
+        raise
     return store, supervisor
 
 

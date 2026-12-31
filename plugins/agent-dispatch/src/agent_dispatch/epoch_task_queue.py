@@ -139,11 +139,14 @@ class _EpochPooledConnection(_PooledConnection, _EpochConnection):
             self.release_epoch()
 
 
-def open_epoch_store_connection(epoch: QueueWriterEpoch) -> _EpochConnection:
+def open_epoch_store_connection(
+    epoch: QueueWriterEpoch, *, prepare: Callable[[QueueWriterLease], None],
+) -> _EpochConnection:
     """Open a long-lived store handle with no admitted SQLite operation outstanding."""
     lease = epoch.acquire()
     context = _OPEN_LEASE.set((None, lease))
     try:
+        prepare(lease)
         connection = sqlite3.connect(
             str(epoch.database), isolation_level=None, check_same_thread=False,
             factory=_EpochConnection,
