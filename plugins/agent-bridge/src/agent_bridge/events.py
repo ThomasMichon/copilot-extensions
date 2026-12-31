@@ -680,6 +680,17 @@ class EventLog:
             status = event.data.get("status")
             if status and str(status).lower() in _TERMINAL_TOOL_STATUSES:
                 self._open_tool_calls.pop(tool_call_id, None)
+        elif not is_nested_event_data(event.data) and (
+            event.event in {"error", "autopilot_stopped"}
+            or (
+                event.event == "turn_complete"
+                and str(event.data.get("stop_reason") or "").lower()
+                in {"cancelled", "canceled", "interrupted", "autopilot_stopped"}
+            )
+        ):
+            for key, open_evt in list(self._open_tool_calls.items()):
+                if not is_nested_event_data(open_evt.data):
+                    self._open_tool_calls.pop(key, None)
 
     async def wait_for_events(
         self, after: int, timeout: float = 30.0

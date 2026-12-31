@@ -22,7 +22,7 @@ def represented_pending_events(events: list[Any]) -> list[Any]:
         (
             index
             for index, event in enumerate(events)
-            if event.event == "turn_complete"
+            if event.event in {"turn_complete", "error", "autopilot_stopped"}
             and not is_nested_event_data(event.data)
         ),
         default=-1,
@@ -41,6 +41,8 @@ def represented_pending_events(events: list[Any]) -> list[Any]:
             f"request:{event.data.get('request_family')}:{request_id}"
             if request_id else ""
         )
+        raw_obs = event.data.get("observation_key")
+        obs_key = f"perm:{raw_obs}" if isinstance(raw_obs, str) and raw_obs else ""
         if event.event in {"ask_user_request", "permission_request"}:
             if request_key:
                 if key:
@@ -48,12 +50,23 @@ def represented_pending_events(events: list[Any]) -> list[Any]:
                         if key == str(pending.data.get("tool_call_id") or ""):
                             pending_by_id.pop(pending_key, None)
                 pending_by_id[request_key] = event
+            elif event.event == "permission_request" and obs_key:
+                pending_by_id[obs_key] = event
             elif key:
                 pending_by_id[key] = event
             else:
                 unkeyed.append(event)
         elif event.event == "ask_user_resolved" and request_key:
             pending_by_id.pop(request_key, None)
+        elif event.event == "permission_resolved":
+            if obs_key:
+                pending_by_id.pop(obs_key, None)
+            if key:
+                for pending_key, pending in list(pending_by_id.items()):
+                    if pending.event == "permission_request" and key == str(
+                        pending.data.get("tool_call_id") or pending.data.get("toolCallId") or ""
+                    ):
+                        pending_by_id.pop(pending_key, None)
         elif event.event in {"tool_call_start", "tool_call_update"} and key:
             for pending_key, pending in list(pending_by_id.items()):
                 if key == str(pending.data.get("tool_call_id") or pending.data.get("toolCallId") or ""):

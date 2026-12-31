@@ -9,7 +9,12 @@ from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
-from .live_turn_state import derive_turn_state
+from .live_turn_state import (
+    _TURN_IDLE_TYPES,
+    _TURN_TERMINAL_SETTLE_TYPES,
+    _permission_key,
+    derive_turn_state,
+)
 from .producer_tool_evidence import ProducerTools
 
 if TYPE_CHECKING:
@@ -116,7 +121,7 @@ class _TurnEvidence:
             return state
         if self.tools.incomplete:
             return None
-        return "running" if self.tools.open else "idle"
+        return "running" if (self.tools.open or self.tools.open_permissions) else "idle"
 
 
 def _sdk_stamp(event: dict[str, Any]) -> float | None:
@@ -125,8 +130,11 @@ def _sdk_stamp(event: dict[str, Any]) -> float | None:
 
 
 def _track_tool(tools: ProducerTools, event: dict[str, Any], stamp: float | None) -> bool | None:
-    """False means a start was already settled; None means no tool-census update."""
-    kind, tool_id = event["type"], event["data"].get("toolCallId")
+    """False means a start was already settled; None means no tool/permission-census update."""
+    kind = event["type"]
+    data = event.get("data")
+    data = data if isinstance(data, dict) else {}
+    tool_id = data.get("toolCallId")
     if kind == "tool.execution_start":
         if not isinstance(tool_id, str) or not tool_id or stamp is None:
             tools.incomplete = True
@@ -135,6 +143,19 @@ def _track_tool(tools: ProducerTools, event: dict[str, Any], stamp: float | None
     if kind == "tool.execution_complete" and isinstance(tool_id, str) and stamp is not None:
         tools.settle(tool_id, stamp, cap=_MAX_OPEN_TOOLS)
         return True
+    if kind == "permission.requested" and stamp is not None:
+        pkey = _permission_key(event) or f"ts:{stamp}"
+        return tools.start_permission(pkey, stamp, cap=_MAX_OPEN_TOOLS)
+    if kind == "permission.completed" and stamp is not None:
+        completed_key = _permission_key(event)
+        if completed_key is not None and tools.settle_permission(completed_key, stamp, cap=_MAX_OPEN_TOOLS):
+            return True
+        return None
+    if kind in _TURN_IDLE_TYPES and stamp is not None:
+        return True if tools.settle_permissions_through(stamp, cap=_MAX_OPEN_TOOLS) else None
+    if kind in _TURN_TERMINAL_SETTLE_TYPES and stamp is not None:
+        settled = tools.record_terminal_settlement(stamp, cap=_MAX_OPEN_TOOLS)
+        return True if settled else None
     return None
 
 

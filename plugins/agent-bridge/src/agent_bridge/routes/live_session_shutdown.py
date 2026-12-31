@@ -39,6 +39,23 @@ def _require_finite(value: float | None, name: str = "process_started_at") -> No
         raise HTTPException(status_code=422, detail=f"{name} must be finite")
 
 
+def wake_federation(
+    request: Request, *, sync: bool = False, events: bool = False
+) -> None:
+    """Wake the spoke federation runtime immediately after a live-session mutation."""
+    fed_spoke = getattr(request.app.state, "federation_spoke", None)
+    if fed_spoke is None:
+        return
+    if sync:
+        trigger = getattr(fed_spoke, "trigger_sync", None)
+        if callable(trigger):
+            trigger()
+    if events:
+        trigger_ev = getattr(fed_spoke, "trigger_events", None)
+        if callable(trigger_ev):
+            trigger_ev()
+
+
 def _db(request: Request) -> Database:
     db = getattr(request.app.state, "db", None)
     if db is None:

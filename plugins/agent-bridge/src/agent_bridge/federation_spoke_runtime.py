@@ -292,6 +292,10 @@ class FederationSpokeRuntime:
         self._sync_wake.set()
         self._bi_wake.set()
 
+    def trigger_events(self) -> None:
+        """Wake the event pump immediately after new represented/managed events arrive."""
+        self._event_wake.set()
+
     def _drain_ending_live_session(self, session_id: str, pending: dict[str, Any]) -> bool:
         """Drain remaining EventLog output for an ending live session before emitting session_ended.
 
@@ -444,6 +448,7 @@ class FederationSpokeRuntime:
         if not finished:
             self._event_wake.set()
         self._sync_wake.set()
+        self._bi_wake.set()
 
     def status_summary(self) -> dict[str, Any]:
         return {
@@ -688,7 +693,6 @@ class FederationSpokeRuntime:
     async def _bridge_inventory_loop(self) -> None:
         """Schedule bridge-inventory sampling against remaining-validity deadlines."""
         while not self._stop_event.is_set():
-            self._bi_wake.clear()
             delay = self._bridge_inventory.next_deadline_delay(
                 time.monotonic(), self._sync_poll_interval_s,
             )
@@ -697,6 +701,7 @@ class FederationSpokeRuntime:
                     await asyncio.wait_for(self._bi_wake.wait(), timeout=delay)
             if self._stop_event.is_set():
                 return
+            self._bi_wake.clear()
             try:
                 await self._sync_bridge_inventory(force_full=False)
             except asyncio.CancelledError:
@@ -706,13 +711,13 @@ class FederationSpokeRuntime:
 
     async def _sync_loop(self) -> None:
         while not self._stop_event.is_set():
-            self._sync_wake.clear()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(
                     self._sync_wake.wait(), timeout=self._sync_poll_interval_s
                 )
             if self._stop_event.is_set():
                 return
+            self._sync_wake.clear()
             try:
                 await self._sync_once()
             except asyncio.CancelledError:
