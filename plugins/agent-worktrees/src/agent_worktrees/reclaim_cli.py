@@ -127,11 +127,15 @@ def cmd_restore_mux(args: argparse.Namespace) -> int:
     raw_wt = getattr(args, "worktree_id", None)
     if raw_wt:
         wt_id = worktree_identity._resolve_worktree_id(raw_wt)
-        result = restore.restore_worktree_mux(wt_id, resume_epoch=epoch, dry_run=dry_run)
+        result = restore.restore_worktree_mux(
+            wt_id, resume_epoch=epoch, dry_run=dry_run, allow_dead_pane_recovery=True,
+        )
         output._json_output(result) if as_json else output.info(f"{wt_id}: {result.get('reason')}")
         return 0 if result.get("ok") else 1
     results = [
-        restore.restore_worktree_mux(rec.worktree_id, resume_epoch=epoch, dry_run=dry_run)
+        restore.restore_worktree_mux(
+            rec.worktree_id, resume_epoch=epoch, dry_run=dry_run, allow_dead_pane_recovery=True,
+        )
         for rec in tracking.list_records(cfg.tracking_dir())
         if rec.status == "active"
     ]

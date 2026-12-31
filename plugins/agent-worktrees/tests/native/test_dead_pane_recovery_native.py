@@ -50,34 +50,43 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
     monkeypatch.setenv("PSMUX_NO_WARM", "1")
     monkeypatch.setenv("PSMUX_CONFIG_FILE", os.devnull)
 
-    dead_id = "dead-" + uuid4().hex[:8]
+    dead_id = "same-" + uuid4().hex[:8]
     live_id = "live-" + uuid4().hex[:8]
     dead_sess = f"wt-{dead_id}"
     live_sess = f"wt-{live_id}"
+    other_ns_args = private_mux_args(tmp_path)
+    other_ns = other_ns_args[1]
 
-    def _run_psmux(*args: str) -> subprocess.CompletedProcess[str]:
+    def _run_psmux_ns(ns_args: list[str], *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [binary, *namespace_args, *args],
+            [binary, *ns_args, *args],
             capture_output=True, text=True, encoding="utf-8", timeout=15,
             stdin=subprocess.DEVNULL, **no_window_kwargs(),
         )
 
-    def _scoped_inventory() -> dict[str, tuple[str, int]]:
-        # Scope inventory strictly to this fixture's private PSMUX_DATA_DIR so
-        # unrelated host PSMux servers outside the fixture never mark absence unknown.
+    def _run_psmux(*args: str) -> subprocess.CompletedProcess[str]:
+        return _run_psmux_ns(namespace_args, *args)
+
+    def _scoped_inventory_for(target_ns: str, ns_args: list[str]) -> dict[str, tuple[str, int]]:
         entries: dict[str, tuple[str, int]] = {}
-        prefix = f"{ns}__"
+        prefix = f"{target_ns}__"
         for port_file in mux_data.glob(f"{prefix}*.port"):
             base = port_file.stem
             sess_name = base[len(prefix):]
-            if _run_psmux("has-session", "-t", sess_name).returncode == 0:
+            if _run_psmux_ns(ns_args, "has-session", "-t", sess_name).returncode == 0:
                 entries[base] = (sess_name, 0)
         return entries
 
     def _observe_private(session_name: str) -> Observation:
         return observe_psmux(
             session_name, timeout=2.0, data_dir=mux_data, namespace=ns,
-            _inventory=_scoped_inventory,
+            _inventory=lambda: _scoped_inventory_for(ns, namespace_args),
+        )
+
+    def _observe_other(session_name: str) -> Observation:
+        return observe_psmux(
+            session_name, timeout=2.0, data_dir=mux_data, namespace=other_ns,
+            _inventory=lambda: _scoped_inventory_for(other_ns, other_ns_args),
         )
 
     live_script = tmp_path / "live_child.py"
@@ -86,14 +95,20 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
     dead_script.write_text("import time\ntime.sleep(1.5)\nraise SystemExit(1)\n", encoding="utf-8")
 
     try:
-        # 1. Start a live sibling session in the same private namespace.
+        # 1. Start a live sibling in ns AND a live SAME-NAME session in other_ns!
         live_proc = _run_psmux(
             "new-session", "-d", "-s", live_sess, "-P", "-F", "#{pane_id}",
             sys.executable, str(live_script),
         )
         assert live_proc.returncode == 0, live_proc.stdout + live_proc.stderr
+        same_name_other = _run_psmux_ns(
+            other_ns_args,
+            "new-session", "-d", "-s", dead_sess, "-P", "-F", "#{pane_id}",
+            sys.executable, str(live_script),
+        )
+        assert same_name_other.returncode == 0, same_name_other.stdout + same_name_other.stderr
 
-        # 2. Start a session with remain-on-exit whose child exits non-zero.
+        # 2. Start dead_sess with remain-on-exit in ns whose child exits non-zero.
         dead_proc = _run_psmux(
             "new-session", "-d", "-s", dead_sess, "-P", "-F", "#{pane_id}",
             sys.executable, str(dead_script),
@@ -102,7 +117,7 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         opt = _run_psmux("set-option", "-t", dead_sess, "remain-on-exit", "on")
         assert opt.returncode == 0, opt.stdout + opt.stderr
 
-        # Wait until native observation confirms dead_sess is positively all-dead.
+        # Wait until native observation confirms dead_sess in ns is positively all-dead.
         deadline = time.monotonic() + 15
         dead_occ = dpr.PaneOccupancy(status="unknown")
         while time.monotonic() < deadline:
@@ -112,9 +127,12 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
             time.sleep(0.15)
         assert dead_occ.status == "all-dead", f"Expected all-dead occupancy; got {dead_occ}"
 
-        # Confirm live_sess is observed live and refuses retirement.
+        # Confirm live sibling AND same-name session in other_ns are live.
         live_occ = dpr.inspect_windows_psmux_occupancy(live_id, observe_mux=_observe_private)
         assert live_occ.status == "live", f"Expected live sibling; got {live_occ}"
+        other_occ = dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_other)
+        assert other_occ.status == "live", f"Expected live same-name session in other_ns; got {other_occ}"
+
         refused_ok, refused_reason = dpr.retire_dead_psmux_session(
             live_id,
             expected_incarnation=live_occ.incarnation,
@@ -135,7 +153,7 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
             time.sleep(0.1)
         assert pid_reason is None, f"Expected dead pane PID to settle; got {pid_reason}"
 
-        # Atomically retire the verified dead pane and confirm absence.
+        # Atomically retire dead_sess in ns via direct TCP respawn-pane (no -k, no kill-session -t).
         t_start = time.monotonic()
         retired_ok, retired_reason = dpr.retire_dead_psmux_session(
             dead_id,
@@ -154,10 +172,14 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         assert _run_psmux("has-session", "-t", dead_sess).returncode != 0
         print(f"NATIVE_PSMUX_BENCH retire_ms={retire_ms:.1f} absent_probe_ms={absent_ms:.1f}", flush=True)
 
-        # Live sibling MUST remain completely untouched!
+        # BOTH live sibling in ns AND live same-name session in other_ns MUST remain untouched!
         live_after = dpr.inspect_windows_psmux_occupancy(live_id, observe_mux=_observe_private)
         assert live_after.status == "live" and live_after.incarnation == live_occ.incarnation
+        other_after = dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_other)
+        assert other_after.status == "live" and other_after.incarnation == other_occ.incarnation
     finally:
         for sess in (dead_sess, live_sess):
             if _run_psmux("has-session", "-t", sess).returncode == 0:
                 _run_psmux("kill-session", "-t", sess)
+        if _run_psmux_ns(other_ns_args, "has-session", "-t", dead_sess).returncode == 0:
+            _run_psmux_ns(other_ns_args, "kill-session", "-t", dead_sess)

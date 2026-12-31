@@ -372,6 +372,8 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             resume_session=resume_target,
             **({"session_model": persisted_model} if persisted_model is not None else {}),
         ), resume_target)
+        if dead_pane_present and resume_target and (arg_err := dead_pane_recovery.check_prepared_native_arguments(launch_cmd, expected_head=resume_target)):
+            return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {arg_err}", exit_code=3)
         output._json_output({
             "ok": True, "dry_run": True, "worktree_id": wt_id,
             "session": sessions.mux_session_name(wt_id), "work_dir": work_dir,
@@ -550,9 +552,11 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         except session_driver.DriverPersistenceError as exc:
             return output._json_error(str(exc), exit_code=3)
         try:
+            full_cmd = embody_resume.with_resume(launch_cmd, resume_target)
+            if retiring_dead_pane and admitted_resume and (arg_err := dead_pane_recovery.check_prepared_native_arguments(full_cmd, expected_head=admitted_resume)):
+                return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {arg_err}", exit_code=3)
             mux_command = embody_completion.prepare_mux_command(
-                embody_resume.with_resume(launch_cmd, resume_target),
-                cfg.tracking_dir() / f"{wt_id}.yaml",
+                full_cmd, cfg.tracking_dir() / f"{wt_id}.yaml",
                 admission_only=not seed and not acquisition and not deferred, environment=env,
                 native_resume_session=admitted_resume if retiring_dead_pane else None,
             )
@@ -560,24 +564,19 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             return output._json_error(f"Could not prepare launch-owned setup: {exc}", exit_code=3)
         if retiring_dead_pane:
             retired, retire_reason = dead_pane_recovery.retire_dead_psmux_session(
-                wt_id, expected_incarnation=admitted_occupancy.incarnation,
-                expected_pane_ids=frozenset(admitted_occupancy.pane_ids),
+                wt_id, expected_incarnation=admitted_occupancy.incarnation, expected_pane_ids=frozenset(admitted_occupancy.pane_ids),
             )
             if not retired:
                 return output._json_error(f"could not safely retire dead PSMux pane for wt-{wt_id}: {retire_reason}", exit_code=3)
             target.update(dead_pane_recovered=True)
         target.update(launch_attempted=True, resume_session=resume_target)
-        result = sessions.mux_new_session(
-            wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))
+        result = sessions.mux_new_session(wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))
         if result.get("ok") and result.get("created") is not False:
             target.update(created=result.get("created", True), new_pane=result.get("new_pane"))
     finally:
         admission.close()
     if not result.get("ok"):
-        return output._json_error(
-            f"failed to create session wt-{wt_id}: {result.get('error')}",
-            exit_code=4,
-        )
+        return output._json_error(f"failed to create session wt-{wt_id}: {result.get('error')}", exit_code=4)
 
     return embody_completion.complete_launch(
         args, wt_id=wt_id, work_dir=work_dir, record=record, acquisition=acquisition,

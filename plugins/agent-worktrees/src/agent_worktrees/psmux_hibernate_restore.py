@@ -174,6 +174,7 @@ def evaluate_worktree_for_restore(
     find_bound_copilots: Callable[..., list[dict[str, Any]]] = _default_bound_copilots,
     find_bridge_worktrees: Callable[[], set[str]] = _default_live_bridge_worktrees,
     checkout_blocker: Callable[[str], str | None] = dead_pane_recovery._default_checkout_blocker,
+    allow_dead_pane_recovery: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for restoring one worktree's PSMux session."""
     mux_session = sessions.mux_session_name(record.worktree_id)
@@ -208,40 +209,27 @@ def evaluate_worktree_for_restore(
         return {**base, "reason": "non_native_execution"}
     if not record.worktree_path or not Path(record.worktree_path).is_dir():
         return {**base, "reason": "missing_worktree_path"}
-
     head_id = record.resolved_head_session
     if not _canonical_uuid(head_id):
         return {**base, "reason": "no_canonical_native_head"}
     assert head_id is not None
-
     if snapshot is not None:
         if snapshot.creation_nonce and record.creation_nonce != snapshot.creation_nonce:
             return {**base, "reason": "worktree_incarnation_changed"}
         if snapshot.head_session_id != head_id or snapshot.head_revision != record.head_revision:
             return {**base, "reason": "head_changed"}
-
-    if has_explicit_stop(record.worktree_id, project=record.repo):
+    if has_explicit_stop(record.worktree_id, project=record.repo) or (snapshot is None and record.mux_live is False):
         return {**base, "reason": "explicitly_stopped_mux"}
-
-    if snapshot is None and record.mux_live is False:
-        return {**base, "reason": "explicitly_stopped_mux"}
-
-    prior_live_proof = bool(
-        snapshot is not None or record.mux_live is True or managed_mux_live
-    )
-    if not prior_live_proof:
+    if not (snapshot is not None or record.mux_live is True or managed_mux_live):
         return {**base, "reason": "no_prior_live_mux_proof"}
-
     entry = record.session_entry(head_id)
     if entry is None or entry.state != "active" or entry.ended_at is not None:
         return {**base, "reason": "inactive_or_ended_head"}
     latest = max(entry.activations, key=lambda item: item.ordinal, default=None)
     if latest is not None and (latest.ended_at is not None or latest.end_reason is not None):
         return {**base, "reason": "ended_native_activation"}
-
     if not has_conversation(head_id):
         return {**base, "reason": "missing_native_conversation"}
-
     try:
         mux_obs = observe_mux(mux_session)
     except Exception:
@@ -250,48 +238,35 @@ def evaluate_worktree_for_restore(
     if mux_obs.status == "present":
         present_reason, dead_mux_info = dead_pane_recovery.evaluate_restore_present_mux(
             record, mux_obs, snapshot=snapshot, checkout_blocker=checkout_blocker,
-            observe_with_pid=observe_with_pid,
+            observe_with_pid=observe_with_pid, allow_dead_pane_recovery=allow_dead_pane_recovery,
         )
         if present_reason is not None:
             return {**base, "reason": present_reason}
     elif mux_obs.status != "absent":
         return {**base, "reason": "mux_observation_unverified"}
-
     liveness = check_liveness(head_id)
     if liveness == "live":
         return {**base, "reason": "live_orphaned_cli_head"}
     if liveness != "dead":
         return {**base, "reason": "head_liveness_unverified"}
-
-    registered_sids = [
-        item.session_id for item in (record.sessions or ()) if item.session_id
-    ]
+    registered_sids = [item.session_id for item in (record.sessions or ()) if item.session_id]
     try:
-        if find_bound_copilots is _default_bound_copilots:
-            bound = _default_bound_copilots(
-                record.worktree_id, record.worktree_path, session_ids=registered_sids or None,
-            )
-        else:
-            bound = find_bound_copilots(record.worktree_id, record.worktree_path)
+        bound = (
+            _default_bound_copilots(record.worktree_id, record.worktree_path, session_ids=registered_sids or None)
+            if find_bound_copilots is _default_bound_copilots
+            else find_bound_copilots(record.worktree_id, record.worktree_path)
+        )
     except Exception:
         return {**base, "reason": "process_owner_unverified"}
     if bound:
         return {**base, "reason": "active_owner_present"}
-
     try:
         bridge_live = find_bridge_worktrees()
     except Exception:
         return {**base, "reason": "bridge_owner_unverified"}
     if record.worktree_id in bridge_live:
         return {**base, "reason": "active_bridge_owner_present"}
-
-    return {
-        **base,
-        "eligible": True,
-        "reason": "qualified_for_same_head_restore",
-        "head_session_id": head_id,
-        **dead_mux_info,
-    }
+    return {**base, "eligible": True, "reason": "qualified_for_same_head_restore", "head_session_id": head_id, **dead_mux_info}
 
 
 def _prepare_same_head_restore(
@@ -443,6 +418,7 @@ def restore_worktree_mux(
     find_bridge_worktrees: Callable[[], set[str]] = _default_live_bridge_worktrees,
     checkout_blocker: Callable[[str], str | None] = dead_pane_recovery._default_checkout_blocker,
     kill_dead_pane: Callable[..., bool] | None = None,
+    allow_dead_pane_recovery: bool = False,
     launcher: Callable[[cfg.Config, tracking.WorktreeRecord, str], dict[str, Any]] = _launch_same_head_restore,
     confirm_native_start: Callable[[str, str], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
@@ -469,6 +445,7 @@ def restore_worktree_mux(
             observe_with_pid=observe_with_pid, check_liveness=check_liveness,
             has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
             find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
+            allow_dead_pane_recovery=allow_dead_pane_recovery,
         )
         head_id = decision.get("head_session_id")
         if not decision["eligible"] or not isinstance(head_id, str):
@@ -523,6 +500,7 @@ def restore_worktree_mux(
                     observe_with_pid=observe_with_pid, check_liveness=check_liveness,
                     has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
                     find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
+                    allow_dead_pane_recovery=allow_dead_pane_recovery,
                 ),
                 observe_mux=observe_mux, kill_pane=kill_dead_pane,
                 prepare_launch=(
@@ -675,6 +653,7 @@ class ResidentPsmuxResumeRestorer:
         self._pending_queue: list[LiveMuxSnapshot] = []
         self._post_resume_unresolved: set[str] = set()
         self._busy_retries: dict[tuple[str, int], int] = {}
+        self._retry_not_before: dict[str, float] = {}
 
     def observe_live_mux(
         self,
@@ -839,6 +818,8 @@ class ResidentPsmuxResumeRestorer:
                 self._last_sleep_bias = bias
                 self._pending_epoch = bias
                 self._pending_settle_until = now + self._settle_delay_s
+                self._busy_retries.clear()
+                self._retry_not_before.clear()
                 self._pending_queue = [
                     snap for snap in self._tracked_live.values()
                     if max(0.0, (now - snap.observed_at) - sleep_delta_s) <= _MAX_SNAPSHOT_AGE_S
@@ -851,7 +832,14 @@ class ResidentPsmuxResumeRestorer:
             return None
         if now < self._pending_settle_until:
             return None
-        snapshot = self._pending_queue.pop(0)
+        ready_idx = next(
+            (i for i, snap in enumerate(self._pending_queue) if now >= self._retry_not_before.get(snap.worktree_id, 0.0)),
+            None,
+        )
+        if ready_idx is None:
+            return None
+        snapshot = self._pending_queue.pop(ready_idx)
+        self._retry_not_before.pop(snapshot.worktree_id, None)
         epoch = self._pending_epoch
         if not self._pending_queue:
             self._pending_epoch = None
@@ -867,12 +855,16 @@ class ResidentPsmuxResumeRestorer:
         return bool(self._pending_epoch is not None and self._pending_queue)
 
     def requeue_candidate(self, due: DueRestoreCandidate, *, delay_s: float = 0.0) -> None:
-        """Return a deferred/busy candidate to the queue with optional bounded backoff."""
+        """Return a deferred/busy candidate with per-candidate backoff so ready peers proceed."""
         if not any(item.worktree_id == due.snapshot.worktree_id for item in self._pending_queue):
-            self._pending_queue.insert(0, due.snapshot)
+            self._pending_queue.append(due.snapshot) if delay_s > 0 else self._pending_queue.insert(0, due.snapshot)
         if self._pending_epoch is None or self._pending_epoch < due.resume_epoch:
             self._pending_epoch = due.resume_epoch
-        self._pending_settle_until = (self._clock() + delay_s) if delay_s > 0 else 0.0
+        if delay_s > 0:
+            self._retry_not_before[due.snapshot.worktree_id] = self._clock() + delay_s
+        else:
+            self._retry_not_before.pop(due.snapshot.worktree_id, None)
+            self._pending_settle_until = 0.0
 
     def execute_candidate(self, due: DueRestoreCandidate) -> dict[str, Any] | None:
         """Run probes, fencing, and launch OUTSIDE state_lock with explicit project context."""
@@ -885,16 +877,22 @@ class ResidentPsmuxResumeRestorer:
                 snapshot=due.snapshot,
                 managed_mux_live=due.managed_mux_live,
                 receipts=self._receipts,
+                allow_dead_pane_recovery=False,
             )
             key = (due.snapshot.worktree_id, due.resume_epoch)
-            if isinstance(outcome, dict) and outcome.get("restored") is True:
-                self._post_resume_unresolved.discard(due.snapshot.worktree_id)
-                self._busy_retries.pop(key, None)
-            elif isinstance(outcome, dict) and outcome.get("reason") == "launch_admission_busy":
+            if isinstance(outcome, dict) and outcome.get("reason") == "launch_admission_busy":
                 attempts = self._busy_retries.get(key, 0) + 1
                 self._busy_retries[key] = attempts
                 if attempts <= 3:
                     self.requeue_candidate(due, delay_s=2.0)
+                else:
+                    self._busy_retries.pop(key, None)
+                    self._retry_not_before.pop(due.snapshot.worktree_id, None)
+            else:
+                self._busy_retries.pop(key, None)
+                self._retry_not_before.pop(due.snapshot.worktree_id, None)
+                if isinstance(outcome, dict) and outcome.get("restored") is True:
+                    self._post_resume_unresolved.discard(due.snapshot.worktree_id)
             return outcome
         except Exception:
             return None
