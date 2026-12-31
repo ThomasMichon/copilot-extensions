@@ -628,15 +628,15 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 async with facade._turn_lock_for(sid):
                     if facade._closed or facade._is_draining() or facade._end_assignment_held(sid):
                         return
-                    if sid in facade._reattach_pending:
+                    if sid in facade._reattach_pending or facade._is_stopping(sid) or facade._is_starting(sid):
+                        return
+                    fresh = facade._registry.get(sid)
+                    if fresh is None or fresh.state is SessionState.STOPPED:
                         return
                     facade._reconcile_pending_receipt_turns(sid)
                     if sid in facade._handoffs_in_progress:
                         next_delay = min(max(_retry_delay * 2.0, 0.25), 5.0)
                         facade._schedule_managed_message_drain(sid, delay=next_delay)
-                        return
-                    fresh = facade._registry.get(sid)
-                    if fresh is None or fresh.state is SessionState.STOPPED:
                         return
                     try:
                         rows = db.execute_read(

@@ -2065,6 +2065,68 @@ async def test_startup_reconciles_pending_receipts_without_attaching_or_waking_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_receipt_wait_does_not_change_turns_after_explicit_detach(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool,
+) -> None:
+    from contextvars import ContextVar
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "detach-before-startup-receipt-lock"
+    entered, resume = asyncio.Event(), asyncio.Event()
+    receipt_scope: ContextVar[bool] = ContextVar("fixture-receipt-scope", default=False)
+    task: asyncio.Task[int | None] | None = None
+
+    async def marked_reconciliation() -> int | None:
+        token = receipt_scope.set(True)
+        try:
+            if managed:
+                await facade.kick_managed_messages(sid)
+                return None
+            return await facade.reattach_session_hosts(remote_recovery_timeout=2)
+        finally:
+            receipt_scope.reset(token)
+
+    try:
+        monkeypatch.setattr(facade, "_schedule_pending_drain", Mock())
+        monkeypatch.setattr(facade, "_schedule_managed_message_drain", Mock())
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        store = facade._registry
+        store.allocate_turn_index(sid, prompt="pending", dedup_key="pending", initial_status="pending_receipt")
+        store.allocate_turn_index(sid, prompt="sent", dedup_key="sent", initial_status="dispatched")
+        lock = facade._turn_lock_for(sid)
+        acquire = lock.acquire
+
+        async def paused_acquire() -> bool:
+            if receipt_scope.get():
+                entered.set()
+                await resume.wait()
+            return await acquire()
+
+        monkeypatch.setattr(lock, "acquire", paused_acquire)
+        task = asyncio.create_task(marked_reconciliation())
+        await asyncio.wait_for(entered.wait(), 1)
+        await facade.stop_session(sid, force=True, reap_host=False, allow_background_recovery=False)
+        pending = store.list_pending_receipt_turns(sid)
+        dispatched = store.list_turns_by_status(sid, "dispatched")
+        assert pending and dispatched
+        resume.set()
+        assert await task == (None if managed else 0)
+        assert store.list_pending_receipt_turns(sid) == pending
+        assert store.list_turns_by_status(sid, "dispatched") == dispatched
+        assert not store.list_turns_by_status(sid, "unknown_interrupted")
+        assert sid not in facade._reattach_pending and transport.stop_calls == 0
+    finally:
+        resume.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("local_turn_busy", [False, True])
 async def test_startup_reconciles_pending_receipts_only_before_retirement_can_take_admission(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

@@ -123,10 +123,17 @@ async def reattach_startup_v2(
                 candidate = fresh(checked)
                 if not allowed or candidate is None or (dormant(candidate) and sid not in receipt_sessions):
                     return False
+                receipt_candidate = candidate
+                was_dormant = dormant(receipt_candidate)
+
+                def receipt_is_current() -> bool:
+                    updated = fresh(receipt_candidate)
+                    return updated is not None and dormant(updated) == was_dormant
+
                 await reconcile_startup_receipts(
-                    facade, sid, restore_progress=not dormant(candidate), timeout=remaining(),
+                    facade, sid, restore_progress=not was_dormant, timeout=remaining(), is_current=receipt_is_current,
                 )
-                if dormant(candidate) or not await attach(candidate):
+                if was_dormant or not await attach(candidate):
                     return False
             if (candidate := current(sid)) is None or dormant(candidate):
                 return False
@@ -283,6 +290,7 @@ async def reattach_admission(
 
 async def reconcile_startup_receipts(
     facade: CoreV2SessionFacade, sid: str, *, restore_progress: bool, timeout: float,
+    is_current: Callable[[], bool],
 ) -> None:
     """Reconcile startup receipts under both the caller's lease and the local turn lock."""
     lock = facade._turn_lock_for(sid)
@@ -291,7 +299,7 @@ async def reconcile_startup_receipts(
 
     async def reconcile() -> None:
         async with lock:
-            if facade._closed or facade._end_assignment_held(sid):
+            if facade._closed or not is_current() or facade._end_assignment_held(sid):
                 return
             if restore_progress:
                 facade._restore_progress_from_events(sid)
