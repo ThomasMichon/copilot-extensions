@@ -200,7 +200,10 @@ def prepare_native_coordinator(
         or type(timeout) not in (int, float) or not 0 < timeout <= 120
     ):
         raise PrivateIPCError(Refusal.IDENTITY)
-    if not callable(attest_ready) or inspect.iscoroutinefunction(attest_ready):
+    if (
+        not callable(attest_ready) or inspect.iscoroutinefunction(attest_ready)
+        or inspect.iscoroutinefunction(getattr(attest_ready, "__call__", None))
+    ):
         raise PrivateIPCError(Refusal.AUTHORITY)
     identity = runtime_identity(cfg)
     peer = PeerIdentity(endpoint.pid, endpoint.process_start_time, str(linux_uid()))

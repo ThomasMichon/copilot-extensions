@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import socket
 import sys
-import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +24,8 @@ from zdd.diagnostics import process_start_time
 from zdd.native_activation import NativeActivation, NativeContinuity
 from zdd.native_passive import Preparation, SelectedService
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
-from zdd.private_protocol import PeerIdentity, PrivateIPCError
+from zdd.private_protocol import PeerIdentity, PrivateIPCError, Refusal
+from zdd.private_unix import UnixListener
 
 from agent_dispatch import __version__, config, native_coordinator_start, server
 from agent_dispatch.config import Config
@@ -47,6 +47,26 @@ def _port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def test_native_owner_refuses_async_callable_before_opening_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class AsyncAttestation:
+        async def __call__(self, _endpoint: routing.Endpoint, _budget: float) -> None:
+            pytest.fail("asynchronous attestation must not be called")
+
+    peer = _peer(os.getpid())
+    endpoint = routing.Endpoint(
+        "127.0.0.1", 9100, peer.pid, __version__, process_start_time=peer.start_time,
+    )
+    monkeypatch.setattr(native_coordinator_start, "connect", lambda *_: pytest.fail("unexpected control connection"))
+    with pytest.raises(PrivateIPCError) as error, native_coordinator_start.prepare_native_coordinator(
+        tmp_path / "c", endpoint, cfg=Config(), timeout=1,
+        attest_ready=AsyncAttestation(),  # type: ignore[arg-type]
+    ):
+        pytest.fail("preparation must not admit an asynchronous attester")
+    assert error.value.reason is Refusal.AUTHORITY
 
 
 @pytest.mark.parametrize("case", ["activate", "disconnect", "before-flip", "untransferred", "other-writer"])
@@ -76,12 +96,13 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     inode = database.stat().st_ino
 
     owner, incumbent = _peer(os.getpid()), _peer(os.getppid())
+    with socket.socket() as incumbent_socket:
+        incumbent_socket.bind(("127.0.0.1", 0))
+        old_port, port = incumbent_socket.getsockname()[1], _port()
     old = routing.publish_active(
-        root, bind="127.0.0.1", port=_port(), pid=incumbent.pid, version="0.0.1",
+        root, bind="127.0.0.1", port=old_port, pid=incumbent.pid, version="0.0.1",
         process_start_time=incumbent.start_time,
     )
-    port = _port()
-    assert old.port != port
     candidate = routing.Endpoint("127.0.0.1", port, owner.pid, __version__, process_start_time=owner.start_time)
     selected = SelectedService(root, root, "agent-dispatch.service", __version__)
     unit = NativeUnit(
@@ -136,6 +157,14 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     control = root / "c"
     control.mkdir(mode=0o700)
     listener = control / "s"
+    listening = Event()
+
+    class SignalledUnixListener(UnixListener):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            listening.set()
+
+    monkeypatch.setattr(native_coordinator_start, "UnixListener", SignalledUnixListener)
     start = native_coordinator_start.NativeCoordinatorStart(
         activation, owner, listener, QueueWriterEpoch(database, 2), timeout=5,
     )
@@ -146,12 +175,10 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
             new_pid=owner.pid, new_process_start_time=owner.start_time,
         )
         job = pool.submit(unwrap(server.serve), cfg, native_start=start)
-        end = time.monotonic() + 4
-        while not listener.exists():
+        if not listening.wait(4):
             if job.done():
                 job.result()
-            assert time.monotonic() < end
-            time.sleep(0.01)
+            pytest.fail("native control listener did not become ready")
         try:
             with native_coordinator_start.prepare_native_coordinator(
                 listener, candidate, cfg=cfg, timeout=4, attest_ready=attest,
