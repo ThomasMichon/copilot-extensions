@@ -258,6 +258,7 @@ async def open_attach(
     connect_host: str | UnixEndpoint, connect_port: int | None, auth: host_auth.HostAuth,
     expected: host_auth.HostIdentity, *, last_acked: int,
     timeout: float = ATTACH_TIMEOUT_S,
+    include_attachment: bool = False,
 ) -> Attachment:
     """Authenticate, attach with ``last_acked`` and read the HELLO.
 
@@ -266,7 +267,8 @@ async def open_attach(
     """
     async def body(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> Attachment:
         generation = await host_auth.client_handshake(
-            reader, writer, auth, expected, purpose="attach", last_acked=last_acked,
+            reader, writer, auth, expected, last_acked=last_acked,
+            purpose=host_auth.ATTACH_WITH_EVIDENCE if include_attachment else "attach",
         )
         # The frame length counts the type byte as well as the HELLO payload.
         message = await proto.read_message(reader, max_bytes=1 + 16 + MAX_RECEIPT_BYTES)

@@ -284,8 +284,8 @@ async def test_driver_teardown_retains_profile_until_deferred_command_and_forwar
     await owner.open_tunnel(reg)
     close_remote = remote.aclose
 
-    async def bounded_close() -> None:
-        await close_remote(timeout=.01)
+    async def bounded_close(_timeout: float, **kwargs: Any) -> bool:
+        return await close_remote(timeout=.01, **kwargs)
 
     monkeypatch.setattr(remote, "aclose", bounded_close)
     command = asyncio.create_task(remote.run("fixture-held-command", timeout=.10))
@@ -294,7 +294,8 @@ async def test_driver_teardown_retains_profile_until_deferred_command_and_forwar
         with pytest.raises(SshTransportError, match="timed out"):
             await command
         await asyncio.wait_for(cancelled.wait(), 1)
-        await owner.aclose()
+        with pytest.raises(TransportUnavailableError, match="generated-forward-cleanup-pending"):
+            await owner.aclose()
         assert copy.read_bytes() == _ORIGINAL
         forward.cancel.assert_not_awaited()
         with pytest.raises(TransportUnavailableError, match="forward-owner-closing"):
@@ -400,8 +401,8 @@ async def test_venue_close_retries_forward_failure_after_its_deadline(
     await owner.open_tunnel(reg)
     close_remote = remote.aclose
 
-    async def bounded_close() -> bool:
-        return await close_remote(timeout=.01 if calls < 1 else 1)
+    async def bounded_close(_timeout: float, **kwargs: Any) -> bool:
+        return await close_remote(timeout=.01 if calls < 1 else 1, **kwargs)
 
     monkeypatch.setattr(remote, "aclose", bounded_close)
     try:

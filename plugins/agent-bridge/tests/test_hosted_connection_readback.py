@@ -74,7 +74,8 @@ _PROFILE = (
     "changed-waiter", "slow-establishment", "slow-cleanup", "slow-export", "cleanup-retry",
     "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export",
     "no-attachment-epoch", "detached-frontend", "replaced-frontend", "same-forward-object", "retire-queued-export",
-    "retire-slow-tcp-probe", "retire-active-probe", "end-session-residue",
+    "retire-slow-tcp-probe", "retire-active-probe", "end-session-residue", "end-session-pending",
+    "retire-spawning-probe", "rebound-client",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: _Runner, case: str,
@@ -119,6 +120,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         )
         selected_venue.register_secret(auth.sid, auth.launch_id, auth.key.hex())
     driver: AcpSessionDriver | None = None
+    rebound: asyncio.subprocess.Process | None = None
     prompt_task: asyncio.Task[object] | None = None
     opened = 0
     verified = 0
@@ -134,7 +136,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     budget_cancel = threading.Event()
     pool_release = threading.Event()
     pool_busy: asyncio.Future[bool] | None = None
-    fail_close = case in ("cleanup-retry", "retire-slow-tcp-probe", "end-session-residue")
+    fail_close = case in ("cleanup-retry", "retire-slow-tcp-probe", "end-session-residue", "end-session-pending")
     close_calls = 0
     generation = server._inspection_generation
     original_front = None
@@ -179,7 +181,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         )
         incumbent = await mesh_profile.establish_owned_forward(venue, registration)
         host, local_port = tunnel_dial(incumbent)
-        attachment = await far_side_client.open_attach(host, local_port, auth, _expected(port), last_acked=0)
+        attachment = await far_side_client.open_attach(
+            host, local_port, auth, _expected(port), last_acked=0, include_attachment=case != "no-attachment-epoch",
+        )
         connected = ConnectedHost(registration, incumbent, attachment)
         driver = AcpSessionDriver(
             connected, AcpDriverConfig(str(tmp_path), acp_session_id="synthetic-session", auto_approve=False),
@@ -187,6 +191,14 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         assert await driver.connect(adopt=True) == "synthetic-session"
         client = driver.acp_client
         assert type(client) is AcpClient
+        if case == "rebound-client":
+            rebound = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", _ACP, str(replies), stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            assert rebound.stdout is not None and rebound.stdin is not None
+            await client.start_streams(rebound.stdout, rebound.stdin)
+            client.adopt_session("synthetic-session")
         if case != "unknown":
             async def prompt() -> object:
                 return await client.send_prompt("proof")
@@ -228,7 +240,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             async def establish(self) -> int:
                 nonlocal opened, relay
                 opened += 1
-                if case == "slow-establishment":
+                if case in ("slow-establishment", "retire-spawning-probe"):
                     try:
                         await asyncio.Event().wait()
                     except asyncio.CancelledError:
@@ -261,12 +273,13 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 if fail_close:
                     fail_close = False
                     raise OSError("fixture: candidate close refused")
-                if case in ("slow-cleanup", "retire-slow-tcp-probe", "retire-active-probe", "end-session-residue"):
+                if case in ("slow-cleanup", "retire-slow-tcp-probe", "retire-active-probe",
+                            "end-session-residue", "end-session-pending"):
                     cleanup_started.set()
                     await finish_cleanup.wait()
                     cleanup_done.set()
                 closed += 1
-                if case in ("same-endpoint", "slow-establishment"):
+                if case in ("same-endpoint", "slow-establishment", "retire-spawning-probe"):
                     return
                 assert relay is not None
                 relay.close()
@@ -298,20 +311,31 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert found is not None and result.occurrence == found[1] and found[0] is waiter
             assert result.acp_session_id == "synthetic-session"
             assert result.last_acked == server.ack_cursor == driver.last_acked
-        elif case == "retire-active-probe":
+        elif case in ("retire-active-probe", "retire-spawning-probe"):
+            config_name = mesh.ssh_config().config_file
+            assert config_name is not None
+            config_path = Path(config_name)
             probing = asyncio.create_task(readback.readback_hosted_connection(venue, driver, Deadline(3)))
-            await asyncio.wait_for(cleanup_started.wait(), 1)
+            if case == "retire-active-probe":
+                await asyncio.wait_for(cleanup_started.wait(), 1)
+            else:
+                async def expect_spawn() -> None:
+                    while not opened:
+                        await asyncio.sleep(.005)
+
+                await asyncio.wait_for(expect_spawn(), 1)
             monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .04)
-            with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+            with pytest.raises(TransportUnavailableError, match="generated-forward-cleanup-pending"):
                 await asyncio.wait_for(venue.aclose(), 1)
             assert venue._readback_probe_lock.locked() and registration.session_id not in venue._cleanup_locks
-            assert not cleanup_done.is_set() and close_calls == 1
+            assert not cleanup_done.is_set() and close_calls == int(case == "retire-active-probe")
+            assert config_path.is_file()
             assert venue._close_task is not None and venue._close_task.done()
             finish_cleanup.set()
             with pytest.raises(asyncio.CancelledError):
                 await probing
             await asyncio.wait_for(venue.aclose(), 1)
-            assert cleanup_done.is_set() and close_calls == 1
+            assert cleanup_done.is_set() and close_calls == 1 and not config_path.exists()
         elif case == "retire-queued-export":
             probing = asyncio.create_task(readback.readback_hosted_connection(venue, driver, Deadline(3)))
 
@@ -370,10 +394,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         if case == "retire-slow-tcp-probe":
             assert close_calls == 1 and len(venue._retained_readback_tunnels) == 1
             monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .04)
-            with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+            with pytest.raises(TransportUnavailableError, match="generated-forward-cleanup-pending"):
                 await asyncio.wait_for(venue.aclose(), 1)
             assert cleanup_started.is_set() and not cleanup_done.is_set() and close_calls == 2
-            with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+            with pytest.raises(TransportUnavailableError, match="generated-forward-cleanup-pending"):
                 await asyncio.wait_for(venue.aclose(), 1)
             assert close_calls == 2
             finish_cleanup.set()
@@ -381,7 +405,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             assert venue._readback_cleanup._retirement is not None
             await asyncio.wait_for(asyncio.shield(venue._readback_cleanup._retirement), 1)
             assert close_calls == 2 and not venue._retained_readback_tunnels
-        if case == "end-session-residue":
+        if case in ("end-session-residue", "end-session-pending"):
             from types import SimpleNamespace
 
             from agent_bridge.core_v2.facade import CoreV2SessionFacade
@@ -424,6 +448,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
             monkeypatch.setattr(facade, "stop_session", stop, raising=False)
             monkeypatch.setattr(facade, "_flush_meta_patches_sync", at_removal, raising=False)
+            if case == "end-session-pending":
+                monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .15)
             ending = asyncio.create_task(facade.end_session(sid, force=True))
             try:
                 await asyncio.wait_for(cleanup_started.wait(), 1)
@@ -431,9 +457,16 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 resume = facade._queued_resume_tasks()[sid]
                 await asyncio.sleep(0)
                 assert queued.resume_queued and not ending.done() and not resume.done()
-                finish_cleanup.set()
-                with pytest.raises(RemovalReached):
-                    await ending
+                if case == "end-session-pending":
+                    with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+                        await ending
+                    assert facade._transports[sid] is venue and not cleanup_done.is_set()
+                    finish_cleanup.set()
+                    await mesh_profile.retire_venue_readbacks(venue)
+                else:
+                    finish_cleanup.set()
+                    with pytest.raises(RemovalReached):
+                        await ending
                 with pytest.raises(asyncio.CancelledError):
                     await resume
             finally:
@@ -464,14 +497,14 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         expected = 0 if case in (
             "unknown", "changed-profile", "missing-profile", "foreign-owner", "slow-export",
             "cancelled-budget", "expired-budget", "queued-export", "retire-queued-export", "no-attachment-epoch",
-            "same-forward-object",
+            "same-forward-object", "rebound-client",
         ) else 2 if case == "cleanup-retry" else 1
         assert opened == expected and verified == expected + int(case in ("cleanup-retry", "same-forward-object"))
         assert incumbent_forward.calls == int(not case.startswith("unix-"))
         assert closed == opened - int(
             case.startswith("unix-"),
         )
-        assert inspected == opened - int(case in ("same-endpoint", "changed-host", "slow-establishment"))
+        assert inspected == opened - int(case in ("same-endpoint", "changed-host", "slow-establishment", "retire-spawning-probe"))
         assert driver.acp_client is client and driver._connected is connected
         assert connected.tunnel is incumbent and connected.attachment is attachment
         if case == "detached-frontend":
@@ -497,13 +530,15 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         if prompt_task is not None:
             prompt_task.cancel()
             await asyncio.gather(prompt_task, return_exceptions=True)
-        async def reap() -> None:
-            if child.returncode is None:
-                child.kill()
-            await asyncio.wait_for(child.communicate(), 3)
+        async def reap(process: asyncio.subprocess.Process) -> None:
+            if process.returncode is None:
+                process.kill()
+            await asyncio.wait_for(process.communicate(), 3)
 
         async with AsyncExitStack() as cleanup:
-            cleanup.push_async_callback(reap)
+            cleanup.push_async_callback(reap, child)
+            if rebound is not None:
+                cleanup.push_async_callback(reap, rebound)
             cleanup.push_async_callback(server.close)
             cleanup.push_async_callback(venue.aclose)
             if selected_venue is not venue:

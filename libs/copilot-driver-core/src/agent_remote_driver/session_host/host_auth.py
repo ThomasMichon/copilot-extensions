@@ -53,7 +53,8 @@ MAX_PREAUTH_FRAME = 512
 PREAUTH_DEADLINE_S = 5.0
 MAX_PREAUTH = 8
 ATTACHMENT_INSPECTION = "inspect-attachment"
-PURPOSES = frozenset({"inspect", ATTACHMENT_INSPECTION, "attach", "terminate"})
+ATTACH_WITH_EVIDENCE = "attach-evidence"
+PURPOSES = frozenset({"inspect", ATTACHMENT_INSPECTION, "attach", ATTACH_WITH_EVIDENCE, "terminate"})
 TERM_STATUSES = frozenset({"complete", "incomplete"})
 
 _LEN = struct.Struct(">I")
@@ -193,7 +194,7 @@ def _nonce(raw: bytes, size: int) -> bytes:
 
 def op_args(purpose: str, last_acked: int | None) -> bytes:
     """The canonical operation arguments for ``purpose``."""
-    if purpose == "attach":
+    if purpose in ("attach", ATTACH_WITH_EVIDENCE):
         if type(last_acked) is not int or not 0 <= last_acked < 2**64:
             raise ValueError("attach needs a last-acked cursor")
         return str(last_acked).encode("ascii")
@@ -203,7 +204,7 @@ def op_args(purpose: str, last_acked: int | None) -> bytes:
 
 
 def _parse_op_args(purpose: str, raw: bytes) -> int | None:
-    if purpose == "attach":
+    if purpose in ("attach", ATTACH_WITH_EVIDENCE):
         return _decimal(raw)
     if raw:
         raise proto.ProtocolError("unexpected handshake arguments")

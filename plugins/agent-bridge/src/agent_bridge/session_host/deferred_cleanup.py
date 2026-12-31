@@ -107,8 +107,8 @@ class DeferredCleanup:
             task.cancel()
         await asyncio.wait(tasks, timeout=max(timeout, 0.0))
 
-    async def retire(self, cleanup: Callable[[], Awaitable[None]], timeout: float) -> bool:
-        """Retain one finalizer and report whether it settled within the caller's bound."""
+    def start_retirement(self, cleanup: Callable[[], Awaitable[None]]) -> asyncio.Task[None]:
+        """Start or reuse one finalizer after all operations using the resource."""
         self._retiring = True
         if self._retirement is None or (
             self._retirement.done()
@@ -124,7 +124,12 @@ class DeferredCleanup:
                 await cleanup()
 
             self._retirement = retain_cleanup(asyncio.create_task(finish()))
-        done, _ = await asyncio.wait({self._retirement}, timeout=max(timeout, 0.0))
+        return self._retirement
+
+    async def retire(self, cleanup: Callable[[], Awaitable[None]], timeout: float) -> bool:
+        """Retain one finalizer and report whether it settled within the caller's bound."""
+        task = self.start_retirement(cleanup)
+        done, _ = await asyncio.wait({task}, timeout=max(timeout, 0.0))
         if done:
-            self._retirement.result()
+            task.result()
         return bool(done)

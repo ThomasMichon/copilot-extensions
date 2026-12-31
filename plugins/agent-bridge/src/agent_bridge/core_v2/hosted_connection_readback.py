@@ -78,6 +78,12 @@ def _observe(driver: AcpSessionDriver) -> _Incumbent:
         or not attachment.client.child_alive
     ):
         raise TransportUnavailableError("hosted-incumbent-unavailable")
+    binding = driver._readback_stream_binding
+    if binding is None or any(
+        actual is not selected
+        for actual, selected in zip((client, streams.reader, streams.writer, client._connection), binding, strict=True)
+    ):
+        raise TransportUnavailableError("hosted-incumbent-rebound")
     current = client.current_requests.hosted_waiter(client)
     if current is None:
         raise TransportUnavailableError("hosted-callback-unknown")

@@ -39,37 +39,45 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
         await close()
         return
 
+    from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT, retain_cleanup
+
+    owner._closing = True
+    probes = start_readback_retirement(owner)
+
+    async def wait_on_probes() -> None:
+        await asyncio.shield(probes)
+
     async def settle() -> None:
         for lock, _references in tuple(owner._cleanup_locks.values()):
             async with lock:
                 pass
         await close()
-        if await transport.aclose() is False:
+        if await transport.aclose(CLOSE_TIMEOUT, before_profile_close=wait_on_probes) is False:
             raise TransportUnavailableError("generated-forward-cleanup-pending")
 
-    from agent_bridge.session_host.deferred_cleanup import retain_cleanup
-
-    owner._closing = True
     task = owner._close_task
     if task is None or task.done():
         task = owner._close_task = retain_cleanup(asyncio.create_task(settle()))
-    results = await asyncio.gather(asyncio.shield(task), retire_venue_readbacks(owner), return_exceptions=True)
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
+    await asyncio.shield(task)
 
 
-async def retire_venue_readbacks(owner: DriverRemoteVenueTransport) -> None:
-    from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
-
+def start_readback_retirement(owner: DriverRemoteVenueTransport) -> asyncio.Task[None]:
     async def settle() -> None:
         for sid in {sid for sid, _ in owner._retained_readback_tunnels.values()}:
             await retry_readback_forwards(owner, sid)
         if owner._retained_readback_tunnels:
             raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
 
-    if not await owner._readback_cleanup.retire(settle, CLOSE_TIMEOUT):
+    return owner._readback_cleanup.start_retirement(settle)
+
+
+async def retire_venue_readbacks(owner: DriverRemoteVenueTransport) -> None:
+    from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
+
+    task = start_readback_retirement(owner)
+    if not (await asyncio.wait({task}, timeout=CLOSE_TIMEOUT))[0]:
         raise TransportUnavailableError("hosted-forward-cleanup-pending")
+    task.result()
 
 
 class GeneratedForwardUnavailable(TransportUnavailableError):

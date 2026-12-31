@@ -506,12 +506,13 @@ class SessionHost:
                     attachment_epoch=self._attachment_epoch if attachment_inspection else None,
                 ))
             return
-        if purpose == "attach" and last_acked is not None and self._accepting:
-            await self._admit_front(_Front(reader, writer), last_acked)
+        attach_evidence = purpose == host_auth.ATTACH_WITH_EVIDENCE and self._v2_attachment_evidence
+        if (purpose == "attach" or attach_evidence) and last_acked is not None and self._accepting:
+            await self._admit_front(_Front(reader, writer), last_acked, evidence=attach_evidence)
             return
         writer.close()
 
-    async def _admit_front(self, front: Front, last_acked: int) -> None:
+    async def _admit_front(self, front: Front, last_acked: int, *, evidence: bool = False) -> None:
         # Only a validated attachment may displace the current front or change
         # child lifetime state. Keep this transition synchronous until publication.
         old = self._front
@@ -529,13 +530,13 @@ class SessionHost:
         front.next_seq = self._ack_cursor + 1
         self._front = front
         self._attachment_epoch += 1
-        await self._serve_front(front)
+        await self._serve_front(front, evidence=evidence)
 
-    async def _serve_front(self, front: Front) -> None:
+    async def _serve_front(self, front: Front, *, evidence: bool = False) -> None:
         writes = proto.ChildWritePump(self._on_write) if self._replay_window is not None else None
         try:
             hello = hello_payload(self._max_seq, self._child.pid or 0, self._preference_receipt,
-                                  attachment_epoch=self._attachment_epoch if self._v2_attachment_evidence else None)
+                                  attachment_epoch=self._attachment_epoch if evidence else None)
             await self._safe_send(front, proto.MsgType.HELLO, hello)
             await self._flush_front(front)
             front.replay_ready = True

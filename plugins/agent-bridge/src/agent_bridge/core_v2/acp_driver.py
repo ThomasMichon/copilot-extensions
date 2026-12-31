@@ -166,6 +166,7 @@ class AcpSessionDriver:
         self._transport_lost_forwarded_to: Any = None
         self._streams: AcpStreams | None = None
         self._acp_client: Any = None
+        self._readback_stream_binding: tuple[object, object, object, object] | None = None
         self._connecting_client: Any = None
         self._active_send_gate: _CallbackSendGate | None = None
         self._connect_lock = asyncio.Lock()
@@ -382,6 +383,7 @@ class AcpSessionDriver:
                     raise RuntimeError("AcpSessionDriver closed during connect")
                 self._streams = streams
                 self._acp_client = client
+                self._readback_stream_binding = (client, streams.reader, streams.writer, getattr(client, "_connection", None))
                 self._connecting_client = None
                 self._client_closed = False
                 self._streams_closed = False

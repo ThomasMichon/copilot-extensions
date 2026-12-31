@@ -219,6 +219,24 @@ async def test_attachment_inspection_does_not_change_standard_v2_pong(opted_in: 
             assert extension["state"] != "responsive"
 
 
+@pytest.mark.asyncio
+async def test_ordinary_attach_keeps_legacy_preference_wire_on_opted_host() -> None:
+    from agent_remote_driver.session_preferences import execution_receipt, validate_receipt
+
+    child = _FakeChild()
+    receipt = execution_receipt([], None, child.pid)
+    async with _host(child, preference_receipt=receipt, v2_attachment_evidence=True) as (_host_instance, port):
+        reader, writer = await asyncio.open_connection(_LOOPBACK, port)
+        try:
+            await host_auth.client_handshake(reader, writer, _auth(), _expected(port), purpose="attach", last_acked=0)
+            hello = await proto.read_message(reader)
+            assert hello is not None and hello[0] is proto.MsgType.HELLO
+            assert validate_receipt(json.loads(hello[1][16:]), child.pid) == receipt
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
 def test_optional_hello_epoch_preserves_receipt_and_prefix() -> None:
     from agent_remote_driver.session_preferences import MAX_RECEIPT_BYTES, execution_receipt
 

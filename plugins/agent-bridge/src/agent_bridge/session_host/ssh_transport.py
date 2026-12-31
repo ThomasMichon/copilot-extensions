@@ -578,7 +578,9 @@ class MeshSshTransport:
         self._forwards.add(close)
         return lambda: self._forwards.discard(close)
 
-    async def aclose(self, timeout: float = CLOSE_TIMEOUT) -> bool:
+    async def aclose(
+        self, timeout: float = CLOSE_TIMEOUT, *, before_profile_close: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
         """Finish cleanup that operations abandoned at their deadline.
 
         Return whether cleanup settled within ``timeout``. Unfinished cleanup
@@ -593,6 +595,8 @@ class MeshSshTransport:
         async def settle() -> None:
             for close in tuple(self._forwards):
                 await close()
+            if before_profile_close is not None:
+                await before_profile_close()
             await asyncio.to_thread(generated.close)
 
         return await self._cleanup.retire(settle, timeout)

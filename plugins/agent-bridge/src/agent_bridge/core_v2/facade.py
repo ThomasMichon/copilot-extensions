@@ -852,8 +852,12 @@ class CoreV2SessionFacade(
         transport = self._transports.get(sid)
         if type(transport) is DriverRemoteVenueTransport:
             with self._stopping_scope(sid):
-                await retire_venue_readbacks(transport)
-                return self._remove_ended_session(sid, snap)
+                try:
+                    await retire_venue_readbacks(transport)
+                    return self._remove_ended_session(sid, snap)
+                except BaseException:
+                    self._cancel_queued_resume(sid)
+                    raise
         return self._remove_ended_session(sid, snap)
 
     def _remove_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
