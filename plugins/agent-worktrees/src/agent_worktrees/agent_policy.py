@@ -28,7 +28,10 @@ def marketplace_id() -> str:
 
 
 def require(path: str | Path, *, operation: str = "launch") -> None:
-    require_agent_hosting(path, marketplace_id=marketplace_id(), operation=operation)
+    from . import config_cache
+
+    selected_marketplace = config_cache.memoize_in_scope(marketplace_id)
+    require_agent_hosting(path, marketplace_id=selected_marketplace, operation=operation)
 
 
 def require_record(record_path: Path) -> None:
