@@ -136,7 +136,41 @@ def test_late_maintenance_refusal_leaves_no_startup_fence(
     assert decisions == inhibit_on and not selected.stage.exists()
     assert routing.routing_table_path(root).read_bytes() == before
     assert native_passive.serve_requested_preparation(selected, read_unit=forbidden) is False
-    assert bool(list(root.glob(".native-passive-retired-*"))) is interrupt_reap
+    assert bool(list(root.glob(".native-passive-staging-*"))) is interrupt_reap
+
+
+def test_process_loss_before_arming_never_withholds_ordinary_startup(short_root: Path) -> None:
+    root = short_root
+    _incumbent(root, 9101)
+    before = routing.routing_table_path(root).read_bytes()
+    code = """
+import os, sys, time
+from pathlib import Path
+from zdd import diagnostics, native_passive as native, routing
+from zdd.cutover_lock import CutoverLock
+from zdd.native_passive_unit import NativeUnit
+from zdd.private_protocol import Deadline, PeerIdentity
+
+root = Path(sys.argv[1])
+unit = "agent-dispatch.service"
+selected = native.SelectedService(root, root, unit, "1.2.3")
+with CutoverLock(root) as lease:
+    old = routing.Endpoint.from_dict(routing.read_table(root)["active"])
+    owner = PeerIdentity(os.getpid(), diagnostics.process_start_time(os.getpid()), str(os.getuid()))
+    request = native._Request("3" * 32, owner, old, 9102, time.monotonic() + 10)
+    initial = NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
+    native._arm_request(
+        selected, request, initial, lease, lambda: os._exit(79),
+        lambda *_args: initial, Deadline(10),
+    )
+"""
+    result = subprocess.run([sys.executable, "-c", code, str(root)], timeout=5, check=False)
+    assert result.returncode == 79
+    selected = native_passive.SelectedService(root, root, "agent-dispatch.service", "1.2.3")
+    assert native_passive.serve_requested_preparation(selected) is False
+    (hidden,) = root.glob(".native-passive-staging-*")
+    assert {path.name for path in hidden.iterdir()} == {"request.json"}
+    assert routing.routing_table_path(root).read_bytes() == before
 
 
 def test_inflight_start_cannot_claim_a_terminalized_stage(

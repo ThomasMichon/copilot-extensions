@@ -352,19 +352,6 @@ def _retire_stage(
         pass  # Detached terminal evidence does not withhold normal startup.
 
 
-def _discard_unarmed_request(
-    selected: SelectedService, request: _Request, stage: os.stat_result,
-) -> None:
-    """Unwind only this owner's unpublished request, never a started attempt."""
-    with locked_stage(selected.stage, Deadline(1)) as current:
-        if (
-            os.path.samestat(stage, current)
-            and {entry.name for entry in selected.stage.iterdir()} == {"request.json"}
-            and _read_request(selected) == request
-        ):
-            _retire_stage(selected, request, current, {"request.json"})
-
-
 def _listener(peer: PeerIdentity, fd: object, inode: object, port: int) -> int:
     if type(fd) is not int or fd < 0 or type(inode) is not int or inode <= 0:
         raise NativePreparationError("native passive socket receipt is invalid")
@@ -568,27 +555,28 @@ def _arm_request(
     staging.mkdir(mode=0o700)
     _write_new(staging / "request.json", request.wire(selected))
     stage = staging.lstat()
-    if os.path.lexists(selected.stage):
-        raise NativePreparationError("another request already owns native preparation")
-    staging.rename(selected.stage)
     try:
-        sync_directory(selected.root)
-        with locked_stage(selected.stage, deadline) as current:
-            if not os.path.samestat(stage, current):
-                raise NativePreparationError("native preparation directory changed before request")
-            _require_start_admission(admit_start)
-            if inspect(selected.unit, deadline.remaining()) != initial:
-                raise NativePreparationError("selected native service changed before dispatch authorization")
-            _verify_predecessor(selected, request)
-            lease.require_owned()
-            _write_new(_dispatch_path(selected), {"id": request.id})
-        return stage
+        _require_start_admission(admit_start)
+        if inspect(selected.unit, deadline.remaining()) != initial:
+            raise NativePreparationError("selected native service changed before dispatch authorization")
+        _verify_predecessor(selected, request)
+        lease.require_owned()
+        _write_new(staging / "dispatch.json", {"id": request.id})
+        if os.path.lexists(selected.stage) or not os.path.samestat(stage, staging.lstat()):
+            raise NativePreparationError("another request already owns native preparation")
+        # Both durable records become visible to startup together.
+        staging.rename(selected.stage)
     except (OSError, ValueError, NativePreparationError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
         try:
-            _discard_unarmed_request(selected, request, stage)
+            if os.path.samestat(stage, staging.lstat()):
+                entries = {entry.name for entry in staging.iterdir()}
+                if entries in ({"request.json"}, {"request.json", "dispatch.json"}):
+                    _reap_retired_stage(staging, stage, entries)
         except (OSError, ValueError, NativePreparationError, PrivateIPCError):
-            pass  # Unknown, replaced, or already armed evidence is not cleanup authority.
+            pass  # A still-hidden sibling cannot withhold startup after interruption.
         raise
+    sync_directory(selected.root)
+    return stage
 
 
 def _wait_for_clean_exit(

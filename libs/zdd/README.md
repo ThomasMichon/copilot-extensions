@@ -803,7 +803,9 @@ result. It neither consumes the request again nor opens the application.
 
 The start authority provides the actual scoped admission decision. An explicit
 maintenance inhibition refuses before writing the request or starting the
-unit; ordinary recovery does not require a maintenance exemption or a standing
+unit. The complete request and dispatch record are published together after
+the last pre-dispatch checks; loss during hidden staging does not withhold
+ordinary startup. Ordinary recovery does not require a maintenance exemption or a standing
 restart-prevention policy. With its existing cutover authority, the owner can
 settle a positively released preparation, or a refusal before listening that
 the native retry reconciled, via `reconcile_retained_preparation`. This
