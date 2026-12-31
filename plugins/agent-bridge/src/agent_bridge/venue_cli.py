@@ -568,6 +568,12 @@ def _cmd_deploy(
             if ordinary_predecessor is None and isinstance(table.get("previous"), dict):
                 unconfirmed_previous = table["previous"]
         routing_adapter: Any = None
+        if serving is not None or ordinary_predecessor is not None or unconfirmed_previous is not None:
+            from .routing_state import RetirementPublicationRouting
+
+            routing_adapter = RetirementPublicationRouting(
+                routing, Path(config_dir()), Path(cfg.db_path).expanduser(),
+            )
         if auto_adopt_request is not None:
             from .auto_adopt_gates import revalidate_auto_adopt_request
             from .install_paths import install_dir
@@ -580,10 +586,10 @@ def _cmd_deploy(
             class _LeasedRoutingProxy:
                 """Hold installer publication lease outside routing lock on forward publish only."""
 
-                _wrapped = routing
+                _wrapped = routing_adapter or routing
 
                 def __getattr__(self, name: str) -> Any:
-                    return getattr(routing, name)
+                    return getattr(self._wrapped, name)
 
                 def publish_active_with_previous_guarded(
                     self, *p_args: Any, **p_kwargs: Any,
@@ -601,21 +607,14 @@ def _cmd_deploy(
                                 raise routing.ActivePublicationRefused(
                                     f"auto-adopt forward admission refused ({defer_reason})"
                                 )
-                            return routing.publish_active_with_previous_guarded(
+                            return self._wrapped.publish_active_with_previous_guarded(
                                 *p_args, **p_kwargs,
                             )
-                    return routing.publish_active_with_previous_guarded(
+                    return self._wrapped.publish_active_with_previous_guarded(
                         *p_args, **p_kwargs,
                     )
 
             routing_adapter = _LeasedRoutingProxy()
-
-        if ordinary_predecessor is not None or unconfirmed_previous is not None:
-            from .routing_state import RetirementPublicationRouting
-
-            routing_adapter = RetirementPublicationRouting(
-                routing_adapter or routing, Path(config_dir()), Path(cfg.db_path).expanduser(),
-            )
 
         orch_routing_kwargs: dict[str, Any] = (
             {"routing_mod": routing_adapter} if routing_adapter is not None else {}

@@ -500,7 +500,7 @@ def test_serving_reconcile_uses_guarded_deploy_without_legacy_recovery(
     core._reap_abandoned_passive.side_effect = AssertionError("legacy passive reaper ran")
     monkeypatch.setattr(venue_cli, "_core", lambda: core)
     monkeypatch.setattr(config, "config_dir", lambda: root)
-    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1", db_path=root / "bridge.db"))
     monkeypatch.setattr(
         config, "load_or_create_auth_token",
         Mock(side_effect=AssertionError("credential creation path ran")),
@@ -526,6 +526,69 @@ def test_serving_reconcile_uses_guarded_deploy_without_legacy_recovery(
     assert kwargs["refuse_old"](row) is None
     assert orchestrator.run.call_args.kwargs["force"] is False
     core._ensure_retired_daemon_exited.assert_not_called()
+
+def test_auto_adopt_checks_retirement_inside_installer_publication_lease(
+    serving: ServingFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+
+    from zdd import cutover
+    from agent_bridge import auto_adopt, auto_adopt_gates, config, db_end_retirement, install_paths, source_start, venue_cli
+
+    root, row, _, _, core, _ = serving
+    core._active_endpoint_is_forward.return_value = False
+    monkeypatch.setattr(venue_cli, "_core", lambda: core)
+    monkeypatch.setattr(config, "config_dir", lambda: root)
+    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1", db_path=root / "bridge.db"))
+    monkeypatch.setattr(install_paths, "install_dir", lambda: root)
+    monkeypatch.setattr(auto_adopt_gates, "revalidate_auto_adopt_request", Mock(return_value=(True, None)))
+    monkeypatch.setattr(auto_adopt, "write_auto_adopt_outcome", Mock())
+    monkeypatch.setattr(process_exit, "observe_original_exit", Mock(return_value=False))
+    events: list[str] = []
+
+    @contextmanager
+    def installer_lease(_root: Path) -> Iterator[None]:
+        events.append("lease-enter")
+        try:
+            yield
+        finally:
+            events.append("lease-exit")
+
+    @contextmanager
+    def retirement_admission(_path: Path) -> Iterator[Any]:
+        assert events == ["lease-enter"]
+        events.append("hold-enter")
+        try:
+            yield lambda: True
+        finally:
+            events.append("hold-exit")
+
+    monkeypatch.setattr(source_start, "_publication_lease_for", installer_lease)
+    monkeypatch.setattr(db_end_retirement, "source_retirement_admission", retirement_admission)
+
+    def make_orchestrator(*_args: Any, **kwargs: Any) -> Any:
+        def run(**_options: Any) -> cutover.CutoverResult:
+            expected = routing.Endpoint.from_dict(row)
+            assert expected is not None
+            with pytest.raises(routing.ActivePublicationRefused, match="Exact retirement"):
+                kwargs["routing_mod"].publish_active_with_previous_guarded(
+                    root, bind="127.0.0.1", port=9030, expected_active=expected,
+                )
+            return cutover.CutoverResult(ok=False, error="fixture custody refusal")
+
+        return Mock(run=run)
+
+    monkeypatch.setattr(cutover, "CutoverOrchestrator", make_orchestrator)
+    args = Namespace(force=False, recover=False, json=True, reconcile_serving=True, health_timeout=1, drain_timeout=1)
+    request = {"target_version": "1.2.3", "config_root": str(root), "attempt_id": "fixture",
+               "incumbent_pid": row["pid"]}
+    with reconcile.observe_serving(root) as observed, pytest.raises(SystemExit) as exc:
+        venue_cli._cmd_deploy(args, serving=observed, auto_adopt_request=request)
+    assert exc.value.code == 1
+    assert events == ["lease-enter", "hold-enter", "hold-exit", "lease-exit"]
+    assert _table(root) == {"active": row}
+
 
 @pytest.mark.parametrize("case", ["missing", "forward", "unhealthy"])
 def test_required_cutover_refuses_without_verified_local_predecessor(
@@ -602,7 +665,7 @@ def test_required_predecessor_option_is_installer_deploy_only(installer: bool) -
     "success", "retirement-pending", "shutdown-error", "drain-refused", "successor-unhealthy",
     "rollback-owner-changed", "forward-race", "cleanup-drain-refused",
     "cleanup-successor-unhealthy", "cleanup-changed-previous", "cleanup-race-previous",
-    "initial-health-failed", "same-version-shadow", "successor-drained", "busy-successor",
+    "initial-health-failed", "same-version-shadow", "successor-drained", "busy-successor", "exact-end-held",
     "busy-successor-owner-changed",
     "predecessor-exits-during-successor-drain", "predecessor-exits-after-successor-stop",
     "predecessor-drain-reopened", "clean-rollback-retry",
@@ -615,6 +678,7 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
     import agent_bridge
     from agent_bridge import config, venue_cli
     from agent_bridge.client import BridgeClient
+    from agent_bridge.db import Database
     from zdd import cutover
 
     root, row, _, old_reference, core, _ = serving
@@ -635,7 +699,18 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
     monkeypatch.setattr(agent_bridge, "__version__", "1.2.3")
     monkeypatch.setattr(venue_cli, "_core", lambda: core)
     monkeypatch.setattr(config, "config_dir", lambda: root)
-    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1"))
+    db_path = root / "bridge.db"
+    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1", db_path=db_path))
+    db = Database(db_path)
+    try:
+        if scenario == "exact-end-held":
+            import time
+
+            db.create_session("held", "held", None, str(root), "local", "idle", time.time())
+            assert db.retain_worktree_for_exact_end("held")
+            monkeypatch.setattr(process_exit, "observe_original_exit", Mock(return_value=False))
+    finally:
+        db.close()
     monkeypatch.setattr(
         config, "load_or_create_auth_token",
         Mock(side_effect=AssertionError("credential creation path ran")),
@@ -826,12 +901,12 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
             return successor, routing.Endpoint.from_dict(active) if active else None
 
     real_orchestrator = cutover.CutoverOrchestrator
-    monkeypatch.setattr(
-        cutover, "CutoverOrchestrator",
-        lambda *args, **kwargs: real_orchestrator(
-            *args, **kwargs, routing_mod=Routing(), sleep=lambda _s: None,
-        ),
-    )
+
+    def orchestrator(*args: Any, **kwargs: Any) -> Any:
+        kwargs["routing_mod"]._wrapped = Routing()
+        return real_orchestrator(*args, **kwargs, sleep=lambda _s: None)
+
+    monkeypatch.setattr(cutover, "CutoverOrchestrator", orchestrator)
     args = Namespace(
         force=False, recover=False, json=True, reconcile_serving=True,
         health_timeout=1, drain_timeout=1,
@@ -844,7 +919,7 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
     if scenario != "forward-race":
         assert "spawned passive pid=? " in result["steps"][0]
     assert core._launch_bridge_daemon.call_count == (0 if scenario == "forward-race" else 1)
-    never_published = scenario in ("forward-race", "initial-health-failed", "same-version-shadow")
+    never_published = scenario in ("forward-race", "initial-health-failed", "same-version-shadow", "exact-end-held")
     rollback = scenario in (
         "drain-refused", "successor-unhealthy", "successor-drained", "rollback-owner-changed",
         "cleanup-drain-refused", "cleanup-successor-unhealthy", "cleanup-changed-previous",
@@ -902,6 +977,11 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
         assert _table(root) == {"active": row}
         assert (root / "cutover.json").exists()
         assert state["successor_stopped"] is False
+    if scenario == "exact-end-held":
+        assert "Exact retirement keeps the current predecessor active" in result["error"]
+        assert _table(root) == {"active": row}
+        assert calls == [("POST", "/api/v1/shutdown", None)] and state["successor_stopped"]
+        assert not old_shutdowns and not state["draining"]
     if scenario.startswith("busy-successor"):
         assert result["rolled_back"] is False
         assert _table(root)["active"]["pid"] == (

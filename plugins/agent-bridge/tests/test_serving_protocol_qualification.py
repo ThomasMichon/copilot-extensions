@@ -98,7 +98,7 @@ def test_post_cutover_convergence_rejects_mismatched_successor_protocol(
     )
     core._active_endpoint_is_forward.return_value = False
     monkeypatch.setattr(venue_cli, "_core", lambda: core)
-    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1", db_path=root / "bridge.db"))
     new_row = {**row, "version": "1.2.3", "generation": 8}
 
     def run_cutover(**_kwargs: Any) -> cutover.CutoverResult:

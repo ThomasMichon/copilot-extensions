@@ -13,7 +13,7 @@ from .end_observer import ObserverBundle
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
-    from .session_view import SessionRegistryStore
+    from .session_view import CoreV2SessionRecord, SessionRegistryStore
 
 _FENCE = "exact_end_transport_fence"
 _UNSUPPORTED_TARGET = {
@@ -36,6 +36,18 @@ class UnqualifiedEndFence(ValueError):
 
 def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
+
+
+def deleting_records(store: SessionRegistryStore) -> list[CoreV2SessionRecord]:
+    uri = store._db_path.absolute().as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=.25)) as reader:
+        reader.row_factory = sqlite3.Row
+        rows = reader.execute(
+            "SELECT * FROM v2_sessions WHERE CASE WHEN json_valid(metadata_json) "
+            "THEN json_extract(metadata_json, ?) END = 'deleting'",
+            (f"$.{_FENCE}.phase",),
+        ).fetchall()
+    return [record for row in rows if (record := store._row_to_record(row)).exact_end_phase == "deleting"]
 
 
 def wake_released_end_drains(facade: CoreV2SessionFacade, sid: str, *, released: bool = False) -> None:

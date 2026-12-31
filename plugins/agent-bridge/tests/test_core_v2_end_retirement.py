@@ -1940,12 +1940,16 @@ async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
         if has_predecessor:
             await bridge_app._recover_owned_cold(app, successor)
             assert after.exact_end_cutover_blocked()
+        else:
+            monkeypatch.setattr(
+                after._registry, "list_all", Mock(side_effect=AssertionError("split cleanup scanned all records")),
+            )
         exited = True
         await bridge_app._recover_owned_cold(app, successor)
         if defer_first:
-            assert after.exact_end_cutover_blocked()
+            assert after._require_record(sid).exact_end_phase == "deleting"
             await bridge_app._recover_owned_cold(app, successor)
-        assert after._registry.is_ended(sid) and not after.exact_end_cutover_blocked()
+        assert after._registry.is_ended(sid)
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()

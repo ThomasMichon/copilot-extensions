@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from agent_bridge.committed_cleanup import run_held
 
 from .actor_types import SessionState
-from .end_retirement import end_stop_scope, persist_fence, read_fence, wake_released_end_drains
+from .end_retirement import deleting_records, end_stop_scope, persist_fence, read_fence, wake_released_end_drains
 from .operations import OperationRecord, OperationStatus, OperationStore
 from .transports import TransportUnavailableError
 
@@ -216,11 +216,17 @@ async def recover_startup_end_fences(
     """Revisit exact-end custody without attaching Hosts."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    records = facade._registry.list_all()
     if split_only:
-        candidates = [rec for rec in records if rec.exact_end_phase == "deleting"]
+        try:
+            candidates = await asyncio.wait_for(
+                facade._engine._coordinator._run_store(deleting_records, facade._registry),
+                max(0.0, deadline - loop.time()),
+            )
+        except Exception:
+            return False
     else:
-        preparations = await startup_end_candidates(facade, records, timeout=timeout)
+        records = facade._registry.list_all()
+        preparations = await startup_end_candidates(facade, records, timeout=deadline - loop.time())
         if preparations is None:
             return False
         candidates = [rec for rec in records if rec.exact_end_phase is not None or rec.session_id in preparations]
