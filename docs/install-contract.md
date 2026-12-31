@@ -4737,14 +4737,16 @@ boundary record) for recognized `Source wheel phase:` (`phases.stderr_tail`,
 retaining explicit `state=failed` over later non-failure markers) and
 `Installer phase:` (`phases.installer` / `phases.installer_tail`) markers
 without overwriting prefix or explicit failure phases, and attaches an optional
-bounded `diagnostic` excerpt inside `caller_output` using a strict safe-character
-and non-credential allowlist (preferring cleaned `stderr_tail` and falling back
-to `stderr` prefix only if the tail yields no allowlisted line; omitting paths,
-URLs, assignments, quotes, cookies, credential keywords, control/escape
-characters, traceback boilerplate, and omission placeholders while keeping full
-redacted stderr in the private `caller-stderr*.log` files; sized to keep both
-`launch-result.json` and update telemetry event details within their serialized
-bounds; omitted if no allowlisted line survives or on success).
+bounded `diagnostic` excerpt inside `caller_output` using a strict structural
+exception/installer-failure prefix, safe-character, and non-credential allowlist
+(preferring cleaned `stderr_tail` and falling back to `stderr` prefix only if
+the tail yields no allowlisted line; skipping credential-header continuations
+across blank lines and header chains and omitting paths, URLs, assignments,
+quotes, cookies, credential substrings, control/escape characters, traceback
+boilerplate, and omission placeholders while keeping full redacted stderr in
+the private `caller-stderr*.log` files; sized to keep both `launch-result.json`
+and update telemetry event details within their serialized bounds; omitted if
+no allowlisted line survives or on success).
 The caller does not archive opaque stdout.
 This evidence is not an
 installer-owned log or proof that the installer entered. The terminal record

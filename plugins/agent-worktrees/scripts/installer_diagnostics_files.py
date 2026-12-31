@@ -259,27 +259,27 @@ _WHEEL_PHASE = re.compile(
 )
 _INST_PHASE = re.compile(r"^Installer phase: ([a-z][a-z0-9-]{0,63})$")
 _CRED = re.compile(
-    r"(?<![A-Za-z0-9])(?:auth[a-z]*|extraheader|cookie|set[-_]cookie|token|secret|pass[a-z]*|key|cred[a-z]*|session|sig|jwt|"
-    + "bea" + "rer|" + "ba" + r"sic)(?![A-Za-z0-9])|gh[pousr]_|github_pat_",
-    re.I,
-)
-_SKIP_LINE = re.compile(
-    r"^(?:\[(?:invocation|sensitive|oversized) diagnostic record omitted\]"
-    r"|Traceback \(most recent call last\):\s*"
-    r"|\*\*\*|[~^\s]+)$",
+    r"auth|extraheader|cookie|token|secret|passw|api[_-]?key|cred|session|jwt|"
+    + "bea" + "rer|" + "ba" + r"sic|gh[pousr]_|github_pat_",
     re.I,
 )
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
 _CARET = re.compile(r"^[~^\s]+$")
 _SAFE_DIAG = re.compile(r"^[A-Za-z0-9 .,:;()_+\[\]-]+$")
+_KNOWN_DIAG = re.compile(
+    r"^(?:[A-Z][A-Za-z0-9]*(?:Error|Exception|Warning|Failed|Uncertain)(?::\s+\S.*)?$"
+    r"|(?:Installer child failed|Native [a-z][a-z0-9-]* installer failed)\b)"
+)
 
 
 def _extract_safe_lines(lines: list[str]) -> list[str]:
     kept: list[str] = []
     sk = False
+    cred_next = False
     for idx, line in enumerate(lines):
         if _TB_FRAME.match(line):
             sk = True
+            cred_next = False
             continue
         if sk:
             sk = False
@@ -287,15 +287,19 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
                 continue
         if line[:1] in " \t" and idx + 1 < len(lines) and _CARET.match(lines[idx + 1]):
             continue
+        s = " ".join(line.split())
+        if not s:
+            continue
+        if _CRED.search(s):
+            cred_next = s.endswith((":", "="))
+            continue
+        if cred_next:
+            cred_next = False
+            continue
         if any(ord(ch) < 32 and ch != "\t" or ord(ch) == 127 for ch in line):
             continue
-        s = " ".join(line.split())
-        if (
-            not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s)
-            or not _SAFE_DIAG.fullmatch(s) or _CRED.search(s)
-        ):
-            continue
-        kept.append(s)
+        if _SAFE_DIAG.fullmatch(s) and _KNOWN_DIAG.match(s):
+            kept.append(s)
     return kept
 
 

@@ -412,6 +412,11 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('Request failed: access_token: opaquevalue123\\n')\n"
         "sys.stderr.write('Request failed: client_secret: opaquevalue456\\n')\n"
         "sys.stderr.write('Request failed: api_key: opaquevalue789\\n')\n"
+        "sys.stderr.write('RuntimeError: accessToken: camelval1\\n')\n"
+        "sys.stderr.write('RuntimeError: clientSecret: camelval2\\n')\n"
+        "sys.stderr.write('RuntimeError: apiKey: camelval3\\n')\n"
+        "sys.stderr.write('client_secret:\\n\\nRuntimeError: leaked-after-blank\\n')\n"
+        "sys.stderr.write('api_key:\\nSet-Cookie:\\nRuntimeError: leaked-after-chain\\n')\n"
         "sys.stderr.write('HTTP error: Set-Cookie: session=synthetic-session; HttpOnly\\n')\n"
         "sys.stderr.write('Download failed https://example.com/a?token=synthetic,private-secret#frag\\n')\n"
         "sys.stderr.write('Download bslash https://example.com/artifact,path=C:\\\\Users\\\\Example\\\\private\\\\slot\\n')\n"
@@ -474,7 +479,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert expected_msg in diagnostic
     for forbidden in (
         "synthetic-secret", "synthetic-access-token", "opaquevalue123", "opaquevalue456",
-        "opaquevalue789", "synthetic-session", "Set-Cookie",
+        "opaquevalue789", "camelval1", "camelval2", "camelval3",
+        "leaked-after-blank", "leaked-after-chain", "synthetic-session", "Set-Cookie",
         "private-secret", "artifact", "multiline-secret", "ansi-secret", "ctrl-secret",
         "quoted-bearer-secret", "operator-private", "\u00e1l\u00eece", "server-private",
         "config.json", "Private Project", "Secret File", "Users", "Traceback",
@@ -501,7 +507,7 @@ def test_clipped_tail_boundary_cannot_spoof_terminal_phase(
 ) -> None:
     monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
     boundary = b"Source wheel phase: phase=offline state=failed\n"
-    ending = b"plain terminal failure\n"
+    ending = b"RuntimeError: plain terminal failure\n"
     # Position the phase line right across the 4096-byte tail boundary with no later phase line.
     padding = b"p" * (4096 - len(boundary) - len(ending) + 6)
     data = b"prefix\n" + padding + boundary + ending
@@ -517,7 +523,7 @@ def test_clipped_tail_boundary_cannot_spoof_terminal_phase(
     caller = result.diagnostics["caller_output"]
     assert "stderr_tail" not in caller["phases"]
     assert "installer" not in caller["phases"]
-    assert caller["diagnostic"] == "plain terminal failure"
+    assert caller["diagnostic"] == "RuntimeError: plain terminal failure"
     assert "installer_tail" not in caller["phases"]
 
 
@@ -556,7 +562,7 @@ def test_diagnostic_excerpt_respects_event_budget_and_omits_unsafe_only_stderr(
     monkeypatch.setattr(update_events, "_run", run_log)
 
     # Long allowlisted stderr line: bounded strictly within event and record JSON budgets.
-    noisy = (b"failure-detail-record " * 150) + b"\n"
+    noisy = b"RuntimeError: " + (b"failure-detail-record " * 150) + b"\n"
     with (tmp_path / "out-noisy").open("wb") as stream:
         noisy_res = installer_run.run_installer(
             [sys.executable, "-I", "-B", "-c",
