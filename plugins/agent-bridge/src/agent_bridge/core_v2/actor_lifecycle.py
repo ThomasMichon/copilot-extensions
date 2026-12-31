@@ -213,24 +213,27 @@ class _SessionActorLifecycleMixin:
                         nonlocal dispatched
                         if reg is not None:
                             check_incumbent()
-                            verify_admission()
-                            key = dedup_key
-                            mark = coordinator._store.set_end_stop_attempted
-                            new_hold = 0
+                        verify_admission()
+                        key = dedup_key if reg is not None else None
+                        mark = coordinator._store.set_end_stop_attempted
+                        new_hold = 0
+                        witness_started = False
 
-                            async def write_witness(registration: dict[str, Any] | None) -> bool:
-                                if key is not None:
-                                    await coordinator._run_store(mark, scope=scope, dedup_key=key, registration=registration)
-                                return True
+                        async def write_witness(registration: dict[str, Any] | None) -> bool:
+                            assert key is not None
+                            await coordinator._run_store(mark, scope=scope, dedup_key=key, registration=registration)
+                            return True
 
-                            try:
-                                if retain_assignment is not None:
-                                    held, interrupted = await run_held(retain_assignment, "exact-end-assignment")
-                                    new_hold = held or 0
-                                    if interrupted:
-                                        raise asyncio.CancelledError
-                                    if held is None:
-                                        raise _EndStopUnconfirmed("session-end-assignment-unconfirmed")
+                        try:
+                            if retain_assignment is not None:
+                                held, interrupted = await run_held(retain_assignment, "exact-end-assignment")
+                                new_hold = held or 0
+                                if interrupted:
+                                    raise asyncio.CancelledError
+                                if held is None:
+                                    raise _EndStopUnconfirmed("session-end-assignment-unconfirmed")
+                            if key is not None and reg is not None:
+                                witness_started = True
                                 recorded, interrupted = await run_held(
                                     lambda: write_witness(asdict(reg)), "exact-stop-witness",
                                 )
@@ -238,21 +241,33 @@ class _SessionActorLifecycleMixin:
                                     raise asyncio.CancelledError
                                 if recorded is not True:
                                     raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
-                                if actor._launch_id != reg.launch_id or actor._ensure_lock.locked():
+                            if actor._launch_id not in (launch_id, None) or actor._ensure_lock.locked():
+                                raise TransportUnavailableError("session-end-launch-changed")
+                            if reg is not None:
+                                if actor._launch_id != reg.launch_id:
                                     raise TransportUnavailableError("session-end-launch-changed")
                                 check_incumbent()
-                                verify_admission()
-                                if on_stop is not None:
-                                    try:
-                                        on_stop()
-                                    except Exception as exc:
-                                        raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
-                            except BaseException:
-                                if key is not None:
-                                    await run_held(lambda: write_witness(None), "exact-stop-witness-withdrawal")
-                                if new_hold and withdraw_assignment is not None:
-                                    await run_held(lambda: withdraw_assignment(new_hold), "exact-end-assignment-withdrawal")
-                                raise
+                            verify_admission()
+                            if on_stop is not None and attempted is None:
+                                try:
+                                    on_stop()
+                                except Exception as exc:
+                                    raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
+                        except BaseException:
+                            interrupted = False
+                            if witness_started:
+                                cleared, interrupted = await run_held(
+                                    lambda: write_witness(None), "exact-stop-witness-withdrawal",
+                                )
+                                if cleared is not True:
+                                    if interrupted:
+                                        raise asyncio.CancelledError
+                                    raise _EndStopUnconfirmed("session-end-witness-unconfirmed")
+                            if new_hold and attempted is None and withdraw_assignment is not None:
+                                await run_held(lambda: withdraw_assignment(new_hold), "exact-end-assignment-withdrawal")
+                            if interrupted:
+                                raise asyncio.CancelledError
+                            raise
                         dispatched = True
                         actor._preserve_end_ownership = True
                         actor._stop_generation += 1
@@ -260,13 +275,13 @@ class _SessionActorLifecycleMixin:
                         actor._fail_queued(SessionStoppedError(f"Session {actor.session_id!r} stopped"))
 
                     try:
+                        if reg is None:
+                            await before_dispatch()
                         snap = await actor._stop_locked(end_registration=(reg,), before_dispatch=before_dispatch)
                     except Exception as exc:
                         if dispatched or attempted is not None or isinstance(exc, (TransportUnavailableError, OSError)):
                             raise _EndStopUnconfirmed(str(exc)) from exc
                         raise
-                    if not dispatched and attempted is None and on_stop is not None:
-                        on_stop()
                     result = {"session_id": snap.session_id, "state": snap.state.value}
                     if recover_pending:
                         assert dedup_key is not None

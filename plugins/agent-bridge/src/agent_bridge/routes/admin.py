@@ -40,6 +40,9 @@ async def drain(request: Request) -> dict[str, Any]:
         control = DrainRequest.model_validate_json(body or b"{}")
     except ValidationError as exc:
         raise HTTPException(422, detail="invalid drain control: " + str(exc)) from exc
+    retirement_blocked = getattr(mgr, "exact_end_cutover_blocked", None)
+    if callable(retirement_blocked) and retirement_blocked():
+        raise HTTPException(409, detail="exact-end retirement must settle before cutover")
     if control.contract_status == "incompatible":
         if control.on_incompatible != "cold":
             raise HTTPException(409, detail="incompatible drain contract; graceful-only control refused")

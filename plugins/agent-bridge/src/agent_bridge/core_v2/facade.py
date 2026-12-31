@@ -176,7 +176,7 @@ class CoreV2SessionFacade(
             return
         if get_sess(session_id) is not None:
             return
-        if record is None:
+        if record is None or record.exact_end_phase == "deleting":
             return
         from .session_view import STATE_TO_STATUS, deserialize_spawn_target
 
@@ -383,7 +383,7 @@ class CoreV2SessionFacade(
                 )
                 else SessionState.STOPPED
             )
-            return self._engine.register_session(
+            actor = self._engine.register_session(
                 session_id=record.session_id,
                 transport=transport,
                 secret_hex=record.secret_hex,
@@ -392,6 +392,8 @@ class CoreV2SessionFacade(
                 initial_state=initial_state,
                 on_reconnected=self._on_actor_reconnected,
             )
+            actor.set_end_retirement_hold(record.exact_end_phase is not None)
+            return actor
 
     def _require_record(self, session_id: str) -> CoreV2SessionRecord:
         record = self._registry.get(session_id)
@@ -808,6 +810,7 @@ class CoreV2SessionFacade(
             await self._require_current_end_replay(sid, dedup_key, require_known_target=True)
             if _require_end_stop else None
         )
+        recovering_end = _require_end_stop and await self._end_stop_attempt(sid, dedup_key) is not None
         can_adopt_for_stop = not reap_host and not _automatic_reap and cancel_turn
 
         def require_stop_not_busy() -> None:
@@ -815,7 +818,7 @@ class CoreV2SessionFacade(
 
             if force:
                 return
-            if (reap_host or _automatic_reap) and sid in self._reattach_pending:
+            if (reap_host or _automatic_reap) and sid in self._reattach_pending and not recovering_end:
                 raise SessionBusyError(sid, ["reattach_pending"])
             if _automatic_reap and sid in self._adopted_hosts:
                 raise SessionBusyError(sid, ["adopted_turn"])
@@ -896,7 +899,7 @@ class CoreV2SessionFacade(
 
             if replay is not None:
                 return await self._retire_ended_session(
-                    sid, replay, check_busy=None if force else check_replay_busy, verify_absence=True,
+                    sid, replay, check_busy=None if force else check_replay_busy,
                 )
             if not force:
                 self._require_end_not_busy(sid, check_persisted=False)
@@ -915,7 +918,7 @@ class CoreV2SessionFacade(
                 if actor_after is not None
                 else SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, 0, 0, None)
             )
-            return await self._retire_ended_session(sid, snap, verify_absence=True)
+            return await self._retire_ended_session(sid, snap)
 
     async def end_session_if_idle(
         self,
@@ -946,10 +949,6 @@ class CoreV2SessionFacade(
             mutable_check = extra_busy_check if _after_stop_busy_check is None else _after_stop_busy_check
             self._require_end_not_busy(sid, check_persisted=True, extra_busy_check=mutable_check)
 
-        def stop_busy_check() -> bool:
-            check_idle()
-            return False
-
         with self._exact_end_fence_scope(sid):
             async with self._turn_lock_for(sid):
                 replay = await self._require_current_end_replay(sid, dedup_key, claim=False, require_known_target=True)
@@ -959,36 +958,27 @@ class CoreV2SessionFacade(
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
                 if replay is not None:
-                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement, verify_absence=True)
+                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
                 actor = await self._ensure_actor_for_record(fresh)
                 already_attempted = await self._end_stop_attempt(sid, dedup_key)
                 if already_attempted is None and actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
                 ):
                     await self._discover_idle_end(sid, actor, fresh, keyed=dedup_key is not None)
-                if sid in self._reattach_pending or (already_attempted is None and await self._is_adopted_turn_live(sid, actor)):
+                if already_attempted is None and (sid in self._reattach_pending or await self._is_adopted_turn_live(sid, actor)):
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
                 discovered = actor.snapshot()
                 if dedup_key is not None and already_attempted is None and discovered.launch_id is not None:
                     self._sync_record(discovered, preserve_ownership=True)
                 if replay := await self._require_current_end_replay(sid, dedup_key, require_known_target=True):
-                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement, verify_absence=True)
+                    return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
                 scope = self._stopping_scope(sid, dedup_key=dedup_key) if dedup_key is not None else contextlib.nullcontext()
                 with scope:
-                    if dedup_key is not None:
-                        snap = await self._stop_exact_end(sid, actor, dedup_key, force=False, check_idle=check_idle)
-                    else:
-                        snap = await actor.stop_if_idle(
-                            dedup_key=None, extra_busy_check=stop_busy_check, preserve_ownership=True,
-                            retain_assignment=lambda: self._hold_end_assignment(sid),
-                            withdraw_assignment=lambda revision: self._withdraw_end_assignment(sid, revision),
-                        )
+                    snap = await self._stop_exact_end(sid, actor, dedup_key, force=False, check_idle=check_idle)
                     self._require_stopped_end_snapshot(snap, actor)
                     self._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
-                    return await self._retire_ended_session(
-                        sid, snap, check_busy=check_retirement, verify_absence=dedup_key is not None,
-                    )
+                    return await self._retire_ended_session(sid, snap, check_busy=check_retirement)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

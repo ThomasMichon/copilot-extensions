@@ -326,6 +326,8 @@ async def inspect_adopted_hosts_due(
         from agent_bridge.placement_resume import v2_resume_placement_guard
 
         try:
+            if await asyncio.to_thread(facade._end_assignment_held, sid):
+                return None, None, None
             eff_actor = await facade._ensure_actor_for_record(rec)
             retry_stop_seq = facade._stop_seqs().get(sid, 0)
             with v2_resume_placement_guard(facade, rec, actor=eff_actor):

@@ -638,8 +638,11 @@ class _SessionsMixin:
         self.flush()
         with self._write_lock:
             conn = self._get_conn()
-            conn.execute("BEGIN IMMEDIATE")
+            previous_sync = int(conn.execute("PRAGMA synchronous").fetchone()[0]) if release_ownership else None
+            if previous_sync is not None:
+                conn.execute("PRAGMA synchronous=FULL")
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 recovery_held = self._retained_recovery_held_predicate(conn)
                 if conn.execute(
                     "SELECT 1 FROM sessions WHERE id=? AND "
@@ -673,6 +676,9 @@ class _SessionsMixin:
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                if previous_sync is not None:
+                    conn.execute(f"PRAGMA synchronous={previous_sync:d}")
 
 
 def find_anchor_cli_custody_holder_in_tx(

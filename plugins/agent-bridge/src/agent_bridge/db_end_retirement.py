@@ -8,6 +8,43 @@ import time
 _HOLD_PATH = "$.exact_end_retirement"
 
 
+def _ensure_rollback_guards(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS exact_end_legacy_guard (session_id TEXT PRIMARY KEY NOT NULL)"
+    )
+    incumbent = "SELECT 1 FROM exact_end_legacy_guard WHERE session_id=OLD.session_id"
+    occupied = (
+        "SELECT 1 FROM worktree_ownership w "
+        "JOIN exact_end_legacy_guard g ON g.session_id=w.session_id "
+        "WHERE w.worktree_id=NEW.worktree_id"
+    )
+    live_occupied = f"{occupied} AND NEW.status='live'"
+    retained_session = "SELECT 1 FROM exact_end_legacy_guard WHERE session_id=OLD.id"
+    guards = {
+        "delete_ownership": ("DELETE ON worktree_ownership", incumbent),
+        "update_ownership": (
+            "UPDATE OF session_id, worktree_id ON worktree_ownership",
+            incumbent + " AND (NEW.session_id!=OLD.session_id OR NEW.worktree_id!=OLD.worktree_id)",
+        ),
+        "replace_ownership": (
+            "INSERT ON worktree_ownership", f"{occupied} AND w.session_id!=NEW.session_id",
+        ),
+        "register_live": ("INSERT ON live_sessions", live_occupied),
+        "refresh_live": ("UPDATE OF status, worktree_id ON live_sessions", live_occupied),
+        "delete_session": ("DELETE ON sessions", retained_session),
+        "update_config": (
+            "UPDATE OF config_json ON sessions",
+            f"{retained_session} AND NOT ({retirement_held_sql('NEW')})",
+        ),
+    }
+    for name, (event, predicate) in guards.items():
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS exact_end_guard_{name} BEFORE {event} "
+            f"WHEN EXISTS ({predicate}) "
+            "BEGIN SELECT RAISE(ABORT, 'exact end retains placement'); END"
+        )
+
+
 def retirement_held_sql(alias: str = "s") -> str:
     config = f"{alias}.config_json" if alias else "config_json"
     return f"(CASE WHEN json_valid({config}) THEN json_type({config}, '{_HOLD_PATH}') = 'integer' END) IS 1"
@@ -29,6 +66,10 @@ def retirement_held(
 
 
 def retain_assignment(conn: sqlite3.Connection, session_id: str) -> int:
+    _ensure_rollback_guards(conn)
+    conn.execute(
+        "INSERT OR IGNORE INTO exact_end_legacy_guard (session_id) VALUES (?)", (session_id,),
+    )
     if retirement_held(conn, session_id=session_id):
         return 0
     revision = time.time_ns()
@@ -44,6 +85,14 @@ def retain_assignment(conn: sqlite3.Connection, session_id: str) -> int:
 
 
 def withdraw_assignment(conn: sqlite3.Connection, session_id: str, revision: int) -> None:
+    match = conn.execute(
+        "SELECT 1 FROM sessions WHERE id=? "
+        "AND CASE WHEN json_valid(config_json) THEN json_extract(config_json, ?) END = ?",
+        (session_id, _HOLD_PATH, revision),
+    ).fetchone()
+    if match is None:
+        return
+    _drop_rollback_guard(conn, session_id)
     conn.execute(
         "UPDATE sessions SET config_json=json_remove(config_json, ?) WHERE id=? "
         "AND CASE WHEN json_valid(config_json) THEN json_extract(config_json, ?) END = ?",
@@ -56,7 +105,15 @@ def remove_retirement_hold_for_deletion(conn: sqlite3.Connection, session_id: st
         return
     if not release_ownership:
         raise RuntimeError("Exact end must release the retained assignment in the deletion transaction")
+    _drop_rollback_guard(conn, session_id)
     conn.execute("UPDATE sessions SET config_json=json_remove(config_json, ?) WHERE id=?", (_HOLD_PATH, session_id))
+
+
+def _drop_rollback_guard(conn: sqlite3.Connection, session_id: str) -> None:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_end_legacy_guard'"
+    ).fetchone() is not None:
+        conn.execute("DELETE FROM exact_end_legacy_guard WHERE session_id=?", (session_id,))
 
 
 def release_or_transfer_worktree_ownership_in_tx(

@@ -559,6 +559,8 @@ class _FacadeOpsMixin:
         eligible = []
         for record in facade._registry.list_all():
             sid = record.session_id
+            if claim_hosts and recover_cold and await facade._recover_deleted_end_retirement(record):
+                continue
             facade._restore_progress_from_events(sid)
             for unknown_turn in facade._registry.list_turns_by_status(sid, "dispatched"):
                 facade._registry.update_turn_status(
@@ -580,7 +582,7 @@ class _FacadeOpsMixin:
             sid = record.session_id
             try:
                 remaining = deadline - _monotonic()
-                if remaining <= 0.0:
+                if remaining <= 0.0 or await asyncio.to_thread(facade._end_assignment_held, sid):
                     return False
                 from agent_bridge.placement_resume import v2_resume_placement_guard
 

@@ -111,6 +111,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._stop_settled_event.set()
         self._confirmed_stopped = False
         self._preserve_end_ownership = False
+        self._end_retirement_held = False
         self._reattached_host = False
         self._last_reattach_absent = False
         self._closing = False
@@ -150,6 +151,9 @@ class SessionActor(_SessionActorLifecycleMixin):
             or bool(self._queue)
             or bool(self._pending_admissions)
         )
+
+    def set_end_retirement_hold(self, held: bool) -> None:
+        self._end_retirement_held = held
 
     def snapshot(self) -> SessionSnapshot:
         """Return an immutable snapshot of current session state."""
@@ -306,7 +310,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         """Ensure a live, connected SessionHost exists, rediscovering survivors first."""
         if self._closing:
             raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
-        if self._stopping or self._active_detaches > 0:
+        if self._stopping or self._active_detaches > 0 or self._end_retirement_held:
             raise SessionStoppedError(f"Session {self.session_id!r} is stopping")
         admitted_gen = self._stop_generation
         admitted_detach_gen = self._detach_generation
@@ -372,6 +376,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             if (
                 self._closing
                 or self._stopping
+                or self._end_retirement_held
                 or self._active_detaches > 0
                 or self._confirmed_stopped
                 or self._stop_generation != admitted_gen
@@ -467,6 +472,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
             if (
                 self._stopping
+                or self._end_retirement_held
                 or self._active_detaches > 0
                 or self._stop_generation != admitted_gen
                 or self._detach_generation != eff_detach_gen
@@ -606,7 +612,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
-        if self._stopping or self._state is SessionState.STOPPED:
+        if self._stopping or self._end_retirement_held or self._state is SessionState.STOPPED:
             raise SessionStoppedError(f"Session {self.session_id!r} is stopped")
         admitted_gen = self._stop_generation
         seq = self._next_submit_seq
@@ -620,6 +626,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             if (
                 self._closing
                 or self._stopping
+                or self._end_retirement_held
                 or self._state is SessionState.STOPPED
                 or self._stop_generation != admitted_gen
             ):
@@ -736,6 +743,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         return (
             self._closing
             or self._stopping
+            or self._end_retirement_held
             or self._state is SessionState.STOPPED
             or self._stop_generation != gen
         )

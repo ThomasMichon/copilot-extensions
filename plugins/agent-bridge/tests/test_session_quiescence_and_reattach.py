@@ -73,6 +73,9 @@ class _Transport:
     async def list_registrations(self, session_id: str) -> list[HostRegistration]:
         return [r for r in self.live_regs if r.session_id == session_id]
 
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id)
+
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return DirectTunnel("127.0.0.1", reg.remote_port)
 

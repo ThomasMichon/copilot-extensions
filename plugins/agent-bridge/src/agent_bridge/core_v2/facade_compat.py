@@ -106,11 +106,16 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             return False
 
     def _retain_end_worktree(self, session_id: str) -> int:
+        from .end_retirement import persist_fence
+
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
         record = facade._registry.get(session_id)
         if db is not None and record is not None and callable(getattr(db, "retain_worktree_for_exact_end", None)):
+            if record.exact_end_phase == "deleting" and db.get_session(session_id) is None:
+                return 0
             facade._ensure_db_session_row(db, record, session_id)
+            persist_fence(facade._registry, session_id, "stopping")
             return int(db.retain_worktree_for_exact_end(session_id))
         return 0
 
@@ -317,7 +322,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         records = facade._registry.list_all()
         retirements = await facade._recoverable_idle_retirements([
             rec for rec in records if (
-                rec.state is SessionState.STOPPED
+                (rec.state is SessionState.STOPPED or rec.exact_end_phase == "stopping")
                 and rec.venue_id.startswith("local") and (rec.turn_count <= 0 or not rec.acp_session_id)
             )
         ])

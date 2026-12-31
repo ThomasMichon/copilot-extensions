@@ -31,6 +31,7 @@ from .actor_types import (
     deserialize_spawn_target as deserialize_spawn_target,
     serialize_spawn_target as serialize_spawn_target,
 )
+from .end_retirement import decode_metadata
 from .operations import OperationConflictError
 
 STATE_TO_STATUS: dict[SessionState, SessionStatus] = {
@@ -58,6 +59,7 @@ class CoreV2SessionRecord:
     updated_at: float
     turn_count: int = 0
     background_recovery_enabled: bool = True
+    exact_end_phase: str | None = None
 
 
 class CoreV2SessionView:
@@ -799,11 +801,7 @@ class SessionRegistryStore:
             return int(cur.rowcount)
 
     def _row_to_record(self, row: sqlite3.Row) -> CoreV2SessionRecord:
-        try:
-            raw_meta = json.loads(str(row["metadata_json"] or "{}"))
-            meta = raw_meta if isinstance(raw_meta, dict) else {}
-        except ValueError:
-            meta = {}
+        meta, exact_end_phase = decode_metadata(str(row["metadata_json"] or "{}"))
         try:
             state = SessionState(str(row["state"]))
         except ValueError:
@@ -824,6 +822,7 @@ class SessionRegistryStore:
             updated_at=float(row["updated_at"]),
             turn_count=int(row["turn_count"] or 0),
             background_recovery_enabled=bool(row["background_recovery_enabled"]),
+            exact_end_phase=exact_end_phase,
         )
 
     def upsert(

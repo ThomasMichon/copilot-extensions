@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from .actor import SessionState
 from .session_view import STATE_TO_STATUS
+from .transports import TransportUnavailableError
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
@@ -79,11 +80,15 @@ class _FacadeNativeCompatMixin:
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
                 ):
                     try:
+                        await asyncio.wait_for(
+                            actor._list_end_registrations(),
+                            timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
+                        )
                         reattached = await asyncio.wait_for(
                             actor.try_reattach(passive=True),
                             timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
                         )
-                    except (TimeoutError, asyncio.TimeoutError) as exc:
+                    except (TransportUnavailableError, TimeoutError) as exc:
                         raise RuntimeError("native_end_unconfirmed") from exc
                     if reattached is not None:
                         facade._adopted_hosts.add(sid)
@@ -123,27 +128,18 @@ class _FacadeNativeCompatMixin:
                     or await facade._is_adopted_turn_live(sid, actor)
                 ):
                     raise ValueError("native_end_not_idle")
+
+                def check_idle() -> None:
+                    facade._require_end_not_busy(sid, check_persisted=True)
+
                 try:
                     snap = await asyncio.wait_for(
-                        actor.stop_if_idle(
-                            preserve_ownership=True,
-                            retain_assignment=lambda: facade._hold_end_assignment(sid),
-                            withdraw_assignment=lambda revision: facade._withdraw_end_assignment(sid, revision),
-                            extra_busy_check=lambda: (
-                                facade._has_active_turn_task(sid)
-                                or facade._registry.count_pending_prompts(sid) > 0
-                                or facade._registry.peek_next_admitted_turn(sid) is not None
-                                or bool(facade._registry.list_pending_receipt_turns(sid))
-                                or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
-                                or sid in facade._adopted_hosts
-                                or sid in facade._reattach_pending
-                            ),
-                        ),
+                        facade._stop_exact_end(sid, actor, None, force=False, check_idle=check_idle),
                         timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
                     )
                 except SessionBusyError as exc:
                     raise ValueError("native_end_not_idle") from exc
-                except (TimeoutError, asyncio.TimeoutError) as exc:
+                except (TransportUnavailableError, TimeoutError) as exc:
                     raise RuntimeError("native_end_unconfirmed") from exc
             else:
                 try:
@@ -158,7 +154,7 @@ class _FacadeNativeCompatMixin:
                         ),
                         timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
                     )
-                except (TimeoutError, asyncio.TimeoutError) as exc:
+                except (TransportUnavailableError, TimeoutError) as exc:
                     raise RuntimeError("native_end_unconfirmed") from exc
                 actor_after = facade._engine.get_actor(sid)
                 snap = (
@@ -170,7 +166,7 @@ class _FacadeNativeCompatMixin:
                 )
 
             await facade._retire_ended_session(
-                sid, snap, native=True, verify_absence=not if_idle,
+                sid, snap, native=True,
                 remaining=lambda: _remaining(RuntimeError, "native_end_unconfirmed"),
             )
         finally:

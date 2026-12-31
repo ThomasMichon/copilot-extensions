@@ -538,6 +538,9 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
             assert timed_out.status_code == 502 and timed_out.json()["detail"]["code"] == "native_end_unconfirmed"
             assert db.get_session(sid) is not None and not retained.closed
             assert db.get_worktree_ownership("exact-end-worktree") is not None
+            blocked = client.post("/api/v1/drain", json={"force": True})
+            assert blocked.status_code == 409 and "retirement must settle" in blocked.json()["detail"]
+            assert not _facade._is_draining()
         finally:
             release_close.set()
         db.execute_write(
@@ -704,9 +707,10 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("if_idle", [False, True])
 @pytest.mark.parametrize("replacement", [False, True])
-async def test_unkeyed_nonidle_end_retains_worktree_before_host_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, replacement: bool,
+async def test_unkeyed_end_retains_worktree_through_final_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: bool, if_idle: bool, replacement: bool,
 ) -> None:
     from agent_bridge.core_v2.transports import TransportUnavailableError
     from agent_bridge.db import Database
@@ -751,7 +755,9 @@ async def test_unkeyed_nonidle_end_retains_worktree_before_host_dispatch(
         if replacement:
             engine._reconciler._retain_tunnel(sid, HeldForward("127.0.0.1", 1))
         if native:
-            ending = asyncio.create_task(facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=False))
+            ending = asyncio.create_task(facade.end_session_exact_v2(sid, f"acp-{sid}", if_idle=if_idle))
+        elif if_idle:
+            ending = asyncio.create_task(facade.end_session_if_idle(sid))
         else:
             ending = asyncio.create_task(facade.end_session(sid))
         await asyncio.wait_for(inside_dispatch.wait(), 2)

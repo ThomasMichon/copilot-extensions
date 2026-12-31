@@ -742,7 +742,7 @@ opt-ins. The shipped Bridge launch and attachment paths do not enable or
 request that evidence or invoke the verifier.
 Readback never acquires or closes a custom TCP forward. If session deletion is
 refused, readback can resume once the prior probes finish draining and the same
-venue still owns the session. A keyed end must prove complete registration
+venue still owns the session. A `core_v2` end must prove complete registration
 discovery before treating an empty listing as Host absence; a peer without
 that read-only capability cannot qualify the end. A keyed idle end does not
 reattach a live Host that lacks an independent ACP observer. Before stop
@@ -750,11 +750,14 @@ admission a retry can continue only against the original launch. After an
 unconfirmed stop it checks absence and settles cleanup without sending another
 stop. A retained current Host claim or hint cannot prove absence from PID
 death alone. A retry cannot inherit a replacement. Regular and native exact
-end release the worktree assignment in the successful deletion transaction.
-An unresolved exact retirement blocks resume rather than transferring the
-assignment to a replacement Host.
-If a zero-turn idle sweep has attempted or confirmed its stop, later sweeps
-can reconcile retirement after observers leave without stopping the Host again.
+end recheck strict registration absence after retained-forward cleanup, then
+fence the V2 record durably before releasing the assignment in the legacy
+deletion transaction. If that commit succeeds but V2 removal does not, restart
+completes the V2 retirement without reattaching or stopping a Host.
+While retirement is unresolved, the current writer refuses cutover, and a
+previous reader cannot rebuild the held venue or move its worktree assignment.
+Same-key retries and zero-turn sweeps reconcile an attempted stop through
+read-only absence checks even when restart marked the session for reattachment.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.

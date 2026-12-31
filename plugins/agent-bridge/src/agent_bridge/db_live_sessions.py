@@ -592,17 +592,18 @@ class _LiveSessionsMixin(LiveControlsMixin):
         from .db_end_retirement import retirement_held_sql
 
         held = retirement_held_sql()
+        available = (
+            "NOT EXISTS (SELECT 1 FROM worktree_ownership w JOIN sessions s ON s.id=w.session_id "
+            f"WHERE w.worktree_id=? AND w.session_id!=? AND {held})"
+        )
         if reclaim:
             cur = self.execute_write(
                 "INSERT INTO worktree_ownership "
                 "(worktree_id, session_id, reserved_at, updated_at) "
-                "VALUES (?, ?, ?, ?) "
+                f"SELECT ?, ?, ?, ? WHERE {available} "
                 "ON CONFLICT(worktree_id) DO UPDATE SET "
-                "session_id=excluded.session_id, updated_at=excluded.updated_at "
-                "WHERE worktree_ownership.session_id=excluded.session_id OR NOT EXISTS ("
-                "SELECT 1 FROM sessions s WHERE s.id=worktree_ownership.session_id "
-                f"AND {held})",
-                (worktree_id, session_id, now, now),
+                "session_id=excluded.session_id, updated_at=excluded.updated_at",
+                (worktree_id, session_id, now, now, worktree_id, session_id),
             )
             return cur.rowcount == 1
         cutoff = now - stale_seconds
@@ -610,7 +611,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
             "INSERT INTO worktree_ownership "
             "(worktree_id, session_id, reserved_at, updated_at) "
             "SELECT ?, ?, ?, ? "
-            "WHERE NOT EXISTS ("
+            f"WHERE {available} AND NOT EXISTS ("
             "  SELECT 1 FROM live_sessions "
             "  WHERE worktree_id = ? AND status = 'live' AND updated_at >= ?"
             ") "
@@ -621,13 +622,13 @@ class _LiveSessionsMixin(LiveControlsMixin):
             "    OR NOT EXISTS ("
             "      SELECT 1 FROM sessions s "
             "      WHERE s.id = worktree_ownership.session_id "
-            f"        AND (s.status IN ('running', 'idle') OR {held})"
+            "        AND s.status IN ('running', 'idle')"
             "    )"
             "  ) AND NOT EXISTS ("
             "    SELECT 1 FROM live_sessions "
             "    WHERE worktree_id = ? AND status = 'live' AND updated_at >= ?"
             "  )",
-            (worktree_id, session_id, now, now,
+            (worktree_id, session_id, now, now, worktree_id, session_id,
              worktree_id, cutoff, worktree_id, cutoff),
         )
         if cur.rowcount == 1:

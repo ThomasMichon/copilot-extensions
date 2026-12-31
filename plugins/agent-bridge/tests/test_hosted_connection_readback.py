@@ -870,6 +870,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             record = SimpleNamespace(
                 session_id=sid, launch_id=registration.launch_id, state=SessionState.IDLE,
                 background_recovery_enabled=True, created_at=persisted.created_at, acp_session_id="synthetic-session",
+                exact_end_phase=None,
             )
             stopped = SessionSnapshot(sid, venue.venue_id, SessionState.STOPPED, None, 0, 0, None)
             snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, registration.launch_id, 0, 0, None)
@@ -895,6 +896,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             turn = _TurnHandle(turn_index=1, generation=7, dispatched=True)
             facade._turn_handles = {sid: turn}
             facade._turn_generations = {sid: 7}
+            facade._reattach_pending = set()
 
             def clear(queue: list[str]) -> int:
                 count = len(queue)
@@ -907,6 +909,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_turn_lock_for", lambda _: asyncio.Lock(), raising=False)
             monkeypatch.setattr(facade, "_registry", SimpleNamespace(
                 _conn=registry._conn, _lock=registry._lock,
+                get=registry.get,
                 clear_pending_prompts=lambda _: clear(managed_queue),
                 count_pending_prompts=lambda _: len(managed_queue),
                 peek_next_admitted_turn=lambda _: next(iter(admitted_queue), None),

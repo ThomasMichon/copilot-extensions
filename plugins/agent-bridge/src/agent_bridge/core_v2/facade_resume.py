@@ -162,7 +162,7 @@ class _FacadeResumeMixin:
             or facade._registry.peek_next_admitted_turn(sid) is not None
             or bool(facade._registry.list_pending_receipt_turns(sid))
             or sid in facade._adopted_hosts
-            or sid in facade._reattach_pending
+            or (not after_stop and sid in facade._reattach_pending)
             or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
         )
 
@@ -221,11 +221,13 @@ class _FacadeResumeMixin:
             if await actor._list_end_registrations():
                 raise SessionBusyError(sid, ["hosted_activity_unavailable"])
             actor._last_reattach_absent = True
-        elif await actor.try_reattach(passive=True) is not None:
-            facade._adopted_hosts.add(sid)
-            await facade._adopt_if_reattached(sid, actor, acp_session_id=record.acp_session_id)
-        elif actor.snapshot().state is not SessionState.STOPPED:
-            raise SessionBusyError(sid, [])
+        else:
+            await actor._list_end_registrations()
+            if await actor.try_reattach(passive=True) is not None:
+                facade._adopted_hosts.add(sid)
+                await facade._adopt_if_reattached(sid, actor, acp_session_id=record.acp_session_id)
+            elif actor.snapshot().state is not SessionState.STOPPED:
+                raise SessionBusyError(sid, [])
 
     async def _require_current_end_replay(
         self, sid: str, dedup_key: str | None, *, claim: bool = True, require_known_target: bool = False,
@@ -345,6 +347,7 @@ class _FacadeResumeMixin:
                 raise TransportUnavailableError("session-end-launch-changed")
         stopped = current or SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, record.last_acked, 0, None)
         self._require_stopped_end_snapshot(stopped, actor)
+        facade._reattach_pending.discard(sid)
         return stopped
 
     @contextlib.contextmanager
@@ -388,8 +391,7 @@ class _FacadeResumeMixin:
 
     async def _retire_ended_session(
         self, sid: str, snap: SessionSnapshot, *, native: bool = False,
-        check_busy: Callable[[], None] | None = None, verify_absence: bool = False,
-        remaining: Callable[[], float] | None = None,
+        check_busy: Callable[[], None] | None = None, remaining: Callable[[], float] | None = None,
     ) -> CoreV2SessionView:
         """Only remove the exact stopped session after its owned probe cleanup."""
         from zdd.private_protocol import Deadline, PrivateIPCError
@@ -415,43 +417,41 @@ class _FacadeResumeMixin:
         record = facade._require_record(sid)
         if record.state is not SessionState.STOPPED or record.launch_id is not None or record.background_recovery_enabled:
             facade._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
-        if verify_absence or native or type(transport) is DriverRemoteVenueTransport:
-            deadline = Deadline(CLOSE_TIMEOUT)
+        deadline = Deadline(CLOSE_TIMEOUT)
 
-            def cleanup_budget() -> float:
-                available = deadline.remaining()
-                return available if remaining is None else min(available, remaining())
+        def cleanup_budget() -> float:
+            available = deadline.remaining()
+            return available if remaining is None else min(available, remaining())
 
-            with self._stopping_scope(sid):
-                try:
-                    draining = (
-                        drain_venue_readbacks(transport, sid, timeout=cleanup_budget())
-                        if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
-                    )
-                    async with draining as commit:
-                        if not await facade._engine._reconciler.settle_retained_tunnels(sid, timeout=cleanup_budget()):
-                            raise TransportUnavailableError("hosted-forward-cleanup-pending")
-                        if verify_absence:
-                            if actor is None:
-                                raise TransportUnavailableError("session-end-target-unconfirmed")
-                            await asyncio.wait_for(actor._verify_unbound_end_absence(remember=False), cleanup_budget())
-                        require_stopped_launch()
-                        cleanup_budget()
-                        result = facade._remove_ended_session(sid, snap, native=native)
-                        if commit is not None:
-                            commit()
-                        return result
-                except BaseException as exc:
-                    if type(transport) is DriverRemoteVenueTransport and facade._transports.get(sid) is not transport:
-                        start_readback_retirement(transport)
-                    self._cancel_queued_resume(sid)
-                    if native and isinstance(exc, (TransportUnavailableError, PrivateIPCError, TimeoutError)):
-                        raise RuntimeError("native_end_unconfirmed") from exc
-                    raise
-        return facade._remove_ended_session(sid, snap, native=native)
+        with self._stopping_scope(sid):
+            try:
+                draining = (
+                    drain_venue_readbacks(transport, sid, timeout=cleanup_budget())
+                    if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
+                )
+                async with draining as commit:
+                    if not await facade._engine._reconciler.settle_retained_tunnels(sid, timeout=cleanup_budget()):
+                        raise TransportUnavailableError("hosted-forward-cleanup-pending")
+                    if actor is None:
+                        raise TransportUnavailableError("session-end-target-unconfirmed")
+                    await asyncio.wait_for(actor._verify_unbound_end_absence(remember=False), cleanup_budget())
+                    require_stopped_launch()
+                    cleanup_budget()
+                    result = facade._remove_ended_session(sid, snap, native=native)
+                    if commit is not None:
+                        commit()
+                    return result
+            except BaseException as exc:
+                if type(transport) is DriverRemoteVenueTransport and facade._transports.get(sid) is not transport:
+                    start_readback_retirement(transport)
+                self._cancel_queued_resume(sid)
+                if native and isinstance(exc, (TransportUnavailableError, PrivateIPCError, TimeoutError)):
+                    raise RuntimeError("native_end_unconfirmed") from exc
+                raise
 
     def _remove_ended_session(self, sid: str, snap: SessionSnapshot, *, native: bool = False) -> CoreV2SessionView:
         from agent_bridge.session_status import SessionStatus
+        from .end_retirement import persist_fence
 
         facade = cast("CoreV2SessionFacade", self)
         self._cancel_queued_resume(sid)
@@ -459,13 +459,19 @@ class _FacadeResumeMixin:
         final_view = facade._view_from_record(facade._require_record(sid), snapshot=snap)
         final_view.status = SessionStatus.ENDED
         db = facade._legacy_db()
-        if db is not None and callable(getattr(db, "delete_session", None)):
-            try:
+        try:
+            if db is not None and callable(getattr(db, "delete_session", None)):
+                persist_fence(facade._registry, sid, "deleting")
                 db.delete_session(sid, release_ownership=True)
-            except Exception as exc:
-                if native:
-                    raise RuntimeError("native_end_unconfirmed") from exc
-                raise
+            self._complete_end_retirement(sid)
+        except Exception as exc:
+            if native:
+                raise RuntimeError("native_end_unconfirmed") from exc
+            raise
+        return final_view
+
+    def _complete_end_retirement(self, sid: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
         facade._registry.remove_session(sid)
         facade._engine.unregister_session(sid)
         facade._transports.pop(sid, None)
@@ -479,7 +485,21 @@ class _FacadeResumeMixin:
         facade._crossed_thresholds.pop(sid, None)
         facade._adopted_hosts.discard(sid)
         facade._reattach_pending.discard(sid)
-        return final_view
+
+    async def _recover_deleted_end_retirement(self, record: CoreV2SessionRecord) -> bool:
+        if record.exact_end_phase != "deleting":
+            return False
+        facade = cast("CoreV2SessionFacade", self)
+        db = facade._legacy_db()
+        sid = record.session_id
+        async with self._end_turn_scope(sid):
+            current = facade._registry.get(sid)
+            if current is None:
+                return True
+            if current.exact_end_phase != "deleting" or db is None or db.get_session(sid) is not None:
+                return False
+            self._complete_end_retirement(sid)
+            return True
 
     async def _stop_exact_end(
         self, sid: str, actor: SessionActor, dedup_key: str | None, *, force: bool,
@@ -492,7 +512,8 @@ class _FacadeResumeMixin:
         record = facade._require_record(sid)
         record_launch_id, created_at = record.launch_id, record.created_at
         sequence = self._stop_seqs().get(sid, 0)
-        launch_id = await self._end_stop_attempt(sid, dedup_key) if record_launch_id is None else record_launch_id
+        attempted_launch = await self._end_stop_attempt(sid, dedup_key)
+        launch_id = record_launch_id if record_launch_id is not None else attempted_launch
 
         def admit() -> None:
             current = facade._require_record(sid)
@@ -503,6 +524,10 @@ class _FacadeResumeMixin:
                 raise TransportUnavailableError("session-end-launch-changed")
             if sequence in (self._starting_entries().get(sid) or ()):
                 raise SessionBusyError(sid, ["starting"])
+            if attempted_launch is not None:
+                # The actor reaches admission for an attempted key only after
+                # read-only proof that the original launch is absent.
+                facade._reattach_pending.discard(sid)
             if check_idle is not None:
                 check_idle()
             else:
@@ -522,14 +547,46 @@ class _FacadeResumeMixin:
         )
 
     async def _hold_end_assignment(self, sid: str) -> int:
+        from .transports import TransportUnavailableError
+
         facade = cast("CoreV2SessionFacade", self)
-        return await asyncio.to_thread(facade._retain_end_worktree, sid)
+        if facade._is_draining():
+            raise TransportUnavailableError("session-end-draining")
+        try:
+            return await asyncio.to_thread(facade._retain_end_worktree, sid)
+        finally:
+            self._sync_actor_end_hold(sid)
+
+    def _sync_actor_end_hold(self, sid: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        if (actor := facade._engine.get_actor(sid)) is not None:
+            record = facade._registry.get(sid)
+            actor.set_end_retirement_hold(record is not None and record.exact_end_phase is not None)
+
+    def exact_end_cutover_blocked(self) -> bool:
+        facade = cast("CoreV2SessionFacade", self)
+        return bool(facade.__dict__.get("_exact_end_fence_counts")) or any(
+            record.exact_end_phase is not None for record in facade._registry.list_all()
+        )
+
+    def _end_assignment_held(self, sid: str) -> bool:
+        facade = cast("CoreV2SessionFacade", self)
+        record = facade._registry.get(sid)
+        if record is not None and record.exact_end_phase is not None:
+            return True
+        held = getattr(facade._legacy_db(), "exact_end_worktree_held", None)
+        return bool(callable(held) and held(sid))
 
     async def _withdraw_end_assignment(self, sid: str, revision: int) -> None:
+        from .end_retirement import persist_fence
+
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
         if db is not None and callable(getattr(db, "withdraw_exact_end_worktree_hold", None)):
             await asyncio.to_thread(db.withdraw_exact_end_worktree_hold, sid, revision)
+            if not await asyncio.to_thread(db.exact_end_worktree_held, sid):
+                await asyncio.to_thread(persist_fence, facade._registry, sid, None)
+                self._sync_actor_end_hold(sid)
 
     def _require_end_not_busy(
         self, sid: str, *, check_persisted: bool, extra_busy_check: Callable[[], bool] | None = None,
@@ -623,6 +680,8 @@ class _FacadeResumeMixin:
         record = facade._registry.get(session_id)
         if record is None:
             return None
+        if record.exact_end_phase is not None:
+            return "session_teardown_active"
         actor = facade._engine.get_actor(session_id)
         state = actor.snapshot().state if actor is not None else record.state
         if state is SessionState.STOPPED:
@@ -653,9 +712,7 @@ class _FacadeResumeMixin:
                 record = facade._require_record(sid)
                 from agent_bridge.placement_admission import PlacementAdmissionError
 
-                db = facade._legacy_db()
-                held = getattr(db, "exact_end_worktree_held", None)
-                if callable(held) and await asyncio.to_thread(held, sid):
+                if await asyncio.to_thread(self._end_assignment_held, sid):
                     raise PlacementAdmissionError(
                         "worktree-retirement-pending", "Finish the exact end before resuming the session",
                         existing_session_id=sid,
