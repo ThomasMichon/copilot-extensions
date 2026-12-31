@@ -708,7 +708,10 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
         assert live_dehyd.returncode != 0, f"Live resumed checkout must refuse dehydrate: {live_dehyd.stdout}"
         live_dehyd_reply = _parse_json_stdout(live_dehyd.stdout)
         assert live_dehyd_reply.get("complete") is False
-        assert live_dehyd_reply.get("code") in {"live-session", "live-process", "checkout-in-use"}
+        # POSIX execute_headed intentionally retains launch_admission.guard across
+        # the headed session lifetime, so live dehydrate may refuse with "busy"
+        # before reaching mux/process checks.
+        assert live_dehyd_reply.get("code") in {"busy", "live-session", "live-process", "checkout-in-use"}
         assert checkout.is_dir()
 
         _bridge_prompt(
