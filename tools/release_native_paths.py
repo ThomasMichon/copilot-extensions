@@ -19,7 +19,14 @@ NATIVE_CACHE_INITS = {
     _CONSTRUCTION: ("_cached_identity_component", "_cached_identity_component: ModuleType | None = None"),
     _PUBLICATION: ("_leases", "_leases: Any = None"),
 }
-COMPLETE_PROVIDERS = {"_runtime", "_runtime_component", "_identity_component", "lease_component"}
+COMPLETE_PROVIDERS = {
+    "_runtime": "",
+    "_runtime_component": "name: str",
+    "_identity_component": "runtime: ModuleType | None = None",
+    "lease_component": "",
+    "_short_slot_reader": "",
+}
+_NATIVE_CACHE_NAMES = {name for name, _ in NATIVE_CACHE_INITS.values()}
 _WINDOWS_PATH = r'''
 value = os.path.abspath(PATH)
 if not value.startswith("\\\\?\\"):
@@ -60,6 +67,11 @@ def match_native_region(parents: Iterable[ast.AST], source: str) -> set[ast.AST]
                         return None
                     match = {child for statement in region for child in ast.walk(statement)}
     return match
+
+
+def provider_signature_matches(function: ast.FunctionDef) -> bool:
+    declaration = ast.parse(f"def provider({COMPLETE_PROVIDERS[function.name]}): pass").body[0]
+    return isinstance(declaration, ast.FunctionDef) and ast.dump(function.args) == ast.dump(declaration.args)
 
 
 # Only the origin and execution slices are matched. The surrounding functions
@@ -241,7 +253,7 @@ PROTECTED_GLOBALS = {
     "__file__", "Path", "cast", "_FRAGMENT_FILES", "_fragment_directory", "_native_fragment",
     "native_path", "_runtime", "_runtime_component", "_runtime_components", "_short_slot_reader",
     "os", "sys", "stat", "pathlib", "getattr", "hasattr", "compile", "exec", "importlib", "runpy", "type",
-    "isinstance", "issubclass", *RETAINED_PROVIDER_GLOBALS, *(name for name, _ in NATIVE_CACHE_INITS.values()),
+    "isinstance", "issubclass", *RETAINED_PROVIDER_GLOBALS, *_NATIVE_CACHE_NAMES,
     "functools", "lru_cache",
 }
 _READ_HELPERS = {name for _, name in REGIONS} | {"lru_cache"}
@@ -261,6 +273,8 @@ _PATH_CLASS_NAMES = {
     for prefix in ("", "Pure")
     for suffix in ("Path", "PosixPath", "WindowsPath")
 }
+_PROTECTED_ATTR_READS = _REFLECTIVE_MEMBERS | _NATIVE_CACHE_NAMES
+_PROTECTED_REFLECTIVE_NAMES = _SHARED_NAMESPACE_MEMBERS | _PATH_CLASS_NAMES | _NATIVE_CACHE_NAMES
 _TYPE_CHECKS = {"isinstance": "builtins.isinstance", "issubclass": "builtins.issubclass"}
 
 
@@ -303,7 +317,7 @@ def _read_helper(node: ast.AST) -> bool:
 
 def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], path: str) -> bool:
     if isinstance(node, ast.Attribute):
-        if node.attr in _REFLECTIVE_MEMBERS:
+        if node.attr in _PROTECTED_ATTR_READS:
             return False
         if node.attr in PROTECTED_GLOBALS and not isinstance(node.ctx, ast.Load):
             return False
@@ -340,7 +354,7 @@ def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], 
             return False
         if (
             isinstance(member, ast.Constant) and isinstance(member.value, str)
-            and member.value in _SHARED_NAMESPACE_MEMBERS | _PATH_CLASS_NAMES
+            and member.value in _PROTECTED_REFLECTIVE_NAMES
         ):
             return False
         if path in {_SOURCE, _PRIMITIVE, _CONSTRUCTION}:

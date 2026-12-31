@@ -108,6 +108,8 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
      'source = Path("/tmp") /'),
     (RUNTIME + "versioned_runtime_construction.py", "runtime: ModuleType | None = None) -> Any:",
      "runtime: ModuleType | None = None, native_path=None) -> Any:"),
+    (RUNTIME + "versioned_runtime_construction.py", "def _identity_component(runtime: ModuleType | None = None)",
+     "def _identity_component(runtime: ModuleType | None = fixture_provider)"),
     (RUNTIME + "versioned_runtime_construction.py", "def native_path(path: Path)",
      "path = Path('external')\n\n\ndef native_path()"),
     (RUNTIME + "versioned_runtime_publication.py", 'Path(__file__).with_name("versioned_runtime_leases.py")',
@@ -130,6 +132,7 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
      '\ndef change():\n    global _FRAGMENT_FILES\n    _FRAGMENT_FILES = ()\n_load_fragments()\n'),
     (SLOT_OWNERSHIP, '"_installation_slot_binding.py"', '"/tmp/unqualified.py"'),
     (SLOT_OWNERSHIP, "def _short_slot_reader()", "def _short_slot_reader(_native_fragment=None)"),
+    (SLOT_OWNERSHIP, "    import runpy\n", "    return None\n    import runpy\n"),
 ])
 def test_native_loader_rejects_unqualified_read_origin(relative: str, before: str, after: str) -> None:
     source = (ROOT / relative).read_text(encoding="utf-8")
@@ -270,6 +273,7 @@ def test_native_loader_rejects_class_recovery_from_stored_paths(body: str) -> No
     (RUNTIME + "versioned_runtime_construction.py", "inspect_value(native_path)"),
     (RUNTIME + "versioned_runtime_construction.py", "p = Path()\nmetadata = p.with_name.__func__"),
     (RUNTIME + "versioned_runtime_source.py", "runtime = _runtime()\nruntime.Path = fixture_path"),
+    (RUNTIME + "versioned_runtime_source.py", "runtime = _runtime()\ncache = runtime._runtime_components"),
     (RUNTIME + "versioned_runtime_source.py", "reader = getattr(_runtime(), requested_member)"),
     (RUNTIME + "versioned_runtime_source.py", "reader_type = getattr(_runtime(), 'Path')"),
     (RUNTIME + "versioned_runtime_publication.py", "type_inputs = _RecoveryEntries.__args__"),

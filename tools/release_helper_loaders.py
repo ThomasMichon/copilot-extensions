@@ -13,8 +13,8 @@ from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
     COMPLETE_PROVIDERS, COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, NATIVE_CACHE_INITS, ORIGINS,
     PATH_PARAMETERS, READ_GLOBALS, REGIONS, RETAINED_PROVIDER_GLOBALS, RUNTIME, SLOT_OWNERSHIP,
-    indirect_component_reference,
-    match_native_region, native_binding_allowed, native_initial_bindings, native_namespace_allowed,
+    indirect_component_reference, match_native_region, native_binding_allowed, native_initial_bindings,
+    native_namespace_allowed, provider_signature_matches,
     ordinary_type_query, plain_type_reference,
 )
 from retained_actor_presentation import (
@@ -440,8 +440,9 @@ class _Discovery:
             if any(node not in region for node in body):
                 self.fail(scope, "native path transformation changed")
         if runtime_provider:
-            body = scope.body[1:] if ast.get_docstring(scope) is not None else scope.body
-            if any(node not in region for node in body):
+            if not provider_signature_matches(scope):
+                self.fail(scope, "native runtime provider signature changed")
+            if any(node not in region for node in scope.body[int(ast.get_docstring(scope) is not None):]):
                 self.fail(scope, "native runtime provider has an unqualified statement")
         decorators = scope.decorator_list
         if scope.name in {"_runtime", "_short_slot_reader"}:
