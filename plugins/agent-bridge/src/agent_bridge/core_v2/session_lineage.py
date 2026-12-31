@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import closing
 from typing import TYPE_CHECKING
 
-from .transports import HostRegistration
+from .transports import HostRegistration, TransportUnavailableError
 
 if TYPE_CHECKING:
     from .actor import SessionActor
@@ -122,10 +122,12 @@ def configure_end_launch_birth(
                         ),
                     ).rowcount
                     recorded = proof if inserted == 1 else _read_launch_birth(conn, record, reg.launch_id)
+                    if recorded is None:
+                        raise TransportUnavailableError("launch-birth-unconfirmed")
                 return recorded
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
             log.warning("Verified launch birth could not be retained", exc_info=True)
-            return None
+            raise TransportUnavailableError("launch-birth-unconfirmed") from exc
 
     async def record_origin(launch_id: str) -> bool:
         return await coordinator._run_store(own_launch, launch_id)

@@ -208,6 +208,10 @@ class AcpSessionDriver:
     def child_exit_code(self) -> int | None:
         return self._child_exit_code
 
+    @property
+    def transport_lost(self) -> bool:
+        return self._transport_lost_seen
+
     def _forward_transport_lost(self, client: Any) -> None:
         if client is None or self._transport_lost_forwarded_to is client:
             return

@@ -930,6 +930,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                         await self._remember_launch_birth(connected.registration)
                         if self._remember_launch_birth is not None else None
                     )
+                    if getattr(driver, "transport_lost", False) is True:
+                        raise TransportUnavailableError("acp-transport-lost-during-reconnect")
                 except asyncio.CancelledError:
                     self._reattached_host = False
                     await run_held(lambda: self._close_reconnect_result(connected, driver), "reconnect-adoption")

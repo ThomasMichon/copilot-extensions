@@ -1408,6 +1408,115 @@ async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_reconnect_does_not_publish_candidate_lost_during_birth_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import facade as facade_module
+    from agent_bridge.core_v2 import wiring
+    from agent_bridge.core_v2.acp_driver import AcpSessionDriver
+
+    candidates: list[AcpSessionDriver] = []
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    class ObservedDriver(AcpSessionDriver):
+        async def connect(self, *, adopt: bool = False, suppress_replay: bool | None = None) -> str:
+            candidates.append(self)
+            return "fixture-acp-id"
+
+    monkeypatch.setattr(facade_module, "supports_core_v2_target", lambda *_a, **_kw: True)
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wiring, "AcpSessionDriver", ObservedDriver)
+    transport = _FakeTransport()
+    db = Database(tmp_path / "bridge.db")
+    facade = wiring.create_core_v2_facade(
+        legacy_manager=SessionManager(db, defer_rehydrate=True),
+        db_path=tmp_path / "registry.db", enabled=True, transport_factory=lambda *_: transport,
+    )
+    monkeypatch.setattr(facade.engine._reconciler, "_attach_fn", _fake_attach)
+    sid = "candidate-lost-during-birth"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and actor._remember_launch_birth is not None
+        original, = candidates
+        remember = actor._remember_launch_birth
+        reconnected = Mock(wraps=actor._on_reconnected)
+        monkeypatch.setattr(actor, "_on_reconnected", reconnected)
+
+        async def delayed_birth(reg: HostRegistration) -> HostRegistration | None:
+            if not waiting.is_set():
+                waiting.set()
+                await release.wait()
+            return await remember(reg)
+
+        monkeypatch.setattr(actor, "_remember_launch_birth", delayed_birth)
+        original._handle_transport_lost()
+        await asyncio.wait_for(waiting.wait(), 1)
+        reconnect = actor._reconnect_task
+        assert reconnect is not None and actor.driver is None
+        assert len(candidates) == 2
+        lost = candidates[1]
+        lost._handle_transport_lost()
+        await asyncio.sleep(0)
+        reconnected.assert_not_called()
+        release.set()
+        await asyncio.wait_for(reconnect, 2)
+        assert len(candidates) == 3 and actor.driver is candidates[-1] and lost._closed
+        reconnected.assert_called_once_with(sid)
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        release.set()
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_first_owned_birth_write_failure_defers_attach_until_same_launch_retry(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import session_lineage
+
+    open_custody_db = session_lineage._open_custody_db
+    failed = False
+
+    def authorize(action: int, table: str | None, *_args: str | None) -> int:
+        nonlocal failed
+        if not failed and action == sqlite3.SQLITE_INSERT and table == "v2_verified_launch_births":
+            failed = True
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def open_observed(uri: str) -> sqlite3.Connection:
+        conn = open_custody_db(uri)
+        conn.set_authorizer(authorize)
+        return conn
+
+    monkeypatch.setattr(session_lineage, "_open_custody_db", open_observed)
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "retry-first-birth"
+    try:
+        with pytest.raises(TransportUnavailableError, match="launch-birth-unconfirmed"):
+            await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert failed and actor is not None and actor.driver is None
+        original = transport.registrations[sid]
+        record = facade._require_record(sid)
+        assert session_lineage.retained_launch_birth(facade._registry, record, original.launch_id) is None
+        await facade.resume_session(sid)
+        assert actor.driver is not None
+        assert session_lineage.retained_launch_birth(facade._registry, record, original.launch_id) == replace(
+            original, remote_port=0,
+        )
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("owned_origin", [False, True])
 async def test_first_successful_reattach_retains_birth_only_for_an_owned_new_launch(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
