@@ -44,12 +44,13 @@ def _key_matches_root(target: str, root: str) -> bool:
 
 
 def _has_knowledge_overlay_marker(settings_path: Path) -> bool:
-    """Return True if ``settings_path`` carries a managed knowledge-overlay marker (fail closed)."""
+    """Return True if ``settings_path`` may carry a managed knowledge-overlay marker (fail closed)."""
     try:
         info = settings_path.lstat()
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > 1 << 20:
             return True
-        return knowledge_overlay._OVERLAY_KEY in settings_path.read_text(encoding="utf-8", errors="replace")
+        text = settings_path.read_text(encoding="utf-8", errors="replace")
+        return knowledge_overlay._OVERLAY_KEY in text or "\\u" in text
     except FileNotFoundError:
         return False
     except OSError:
@@ -369,9 +370,9 @@ def refresh_paired_overlays(
                         next_r += 1
                     rem = max(0.05, 15.0 - (time.monotonic() - last_heartbeat))
                     done_r, _ = wait(d_flight, timeout=rem, return_when=FIRST_COMPLETED)
-                    for fut in done_r:
-                        ridx = d_flight.pop(fut)
-                        repo_groups[ridx] = fut.result()
+                    for dfut in done_r:
+                        ridx = d_flight.pop(dfut)
+                        repo_groups[ridx] = dfut.result()
                         queued_so_far += len(repo_groups[ridx])
                     _maybe_heartbeat(f"{queued_so_far} queued")
         for group in repo_groups:

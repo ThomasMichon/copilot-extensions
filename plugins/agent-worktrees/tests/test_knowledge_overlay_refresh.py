@@ -1017,6 +1017,10 @@ def test_has_knowledge_overlay_marker_skips_promoted_only_overlays_and_fails_clo
     with_marker.write_text(f'{{"{ko._OVERLAY_KEY}": {{"marketplaces": {{}}}}}}\n', encoding="utf-8")
     assert kor._has_knowledge_overlay_marker(with_marker) is True
 
+    escaped_marker = tmp_path / "escaped.json"
+    escaped_marker.write_text(r'{"\u005fagentWorktreesKnowledgePluginOverlay": {"marketplaces": {}}}' + "\n", encoding="utf-8")
+    assert kor._has_knowledge_overlay_marker(escaped_marker) is True
+
     oversized = tmp_path / "oversized.json"
     oversized.write_bytes(b" " * ((1 << 20) + 1))
     assert kor._has_knowledge_overlay_marker(oversized) is True

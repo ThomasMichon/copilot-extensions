@@ -241,6 +241,7 @@ def gitignore_has_negation(checkout: Path) -> bool:
 
 
 _CONFIG_CACHE_LOCK = threading.Lock()
+_CONFIG_INFLIGHT: dict[tuple[int, str], threading.Event] = {}
 
 
 @contextlib.contextmanager
@@ -270,12 +271,22 @@ def load_config_cached(
 ) -> cfg.Config | None:
     """Load one project's ``config.yaml`` at most once per discovery pass.
 
-    Skips control-plane PR map and knowledge-preference reads when supported by
-    ``cfg.load_config`` (preserving test-double compatibility via signature check).
+    Coalesces concurrent misses for the same ``(cache, repo_name)`` without
+    holding the global lock across I/O, and skips control-plane PR map and
+    knowledge-preference reads when supported by ``cfg.load_config``.
     """
-    with _CONFIG_CACHE_LOCK:
-        if repo_name in cache:
-            return cache[repo_name]
+    inflight_key = (id(cache), repo_name)
+    while True:
+        with _CONFIG_CACHE_LOCK:
+            if repo_name in cache:
+                return cache[repo_name]
+            waiter = _CONFIG_INFLIGHT.get(inflight_key)
+            if waiter is None:
+                event = threading.Event()
+                _CONFIG_INFLIGHT[inflight_key] = event
+                break
+        waiter.wait()
+
     deadline_token = (
         inrepo_config_source._shared_deadline.set(
             time.monotonic() + inrepo_config_source._RESOLUTION_BUDGET
@@ -286,7 +297,7 @@ def load_config_cached(
         )
         else None
     )
-    loaded: cfg.Config | None
+    loaded: cfg.Config | None = None
     try:
         params = inspect.signature(cfg.load_config).parameters
         extra_kw: dict[str, Any] = {}
@@ -302,8 +313,11 @@ def load_config_cached(
     finally:
         if deadline_token is not None:
             inrepo_config_source._shared_deadline.reset(deadline_token)
-    with _CONFIG_CACHE_LOCK:
-        return cache.setdefault(repo_name, loaded)
+        with _CONFIG_CACHE_LOCK:
+            result = cache.setdefault(repo_name, loaded)
+            _CONFIG_INFLIGHT.pop(inflight_key, None)
+            event.set()
+    return result
 
 
 def is_healable_footprint_marketplace_entry(
@@ -656,8 +670,8 @@ def collect_managed_checkouts(
                     scanned_groups = [fut.result() for fut in repo_futures]
             else:
                 scanned_groups = [_scan_repo_records(rn) for rn in tracked_repo_names]
-            for group in scanned_groups:
-                for raw_path in group:
+            for scanned_group in scanned_groups:
+                for raw_path in scanned_group:
                     _add(raw_path)
 
     stale_keys: list[str] = []

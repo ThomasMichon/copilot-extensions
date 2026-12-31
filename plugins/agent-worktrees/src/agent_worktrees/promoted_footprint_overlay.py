@@ -862,15 +862,15 @@ def refresh_managed_overlays(
                         ordered[idx] = fut.result()
                         completed += 1
                     _maybe_heartbeat(completed)
-            for item, err, local_pending in ordered:
+            for sync_item, sync_err, local_pending in ordered:
                 if pending_ledger_writes is not None and local_pending:
                     pending_ledger_writes.update(local_pending)
-                if item is not None:
-                    results.append(item)
-                    if batch_trust and item.get("action") in {"stamped", "updated", "unchanged"}:
-                        trust_indices.append((len(results) - 1, str(item["checkout"])))
-                if err is not None:
-                    errors.append(err)
+                if sync_item is not None:
+                    results.append(sync_item)
+                    if batch_trust and sync_item.get("action") in {"stamped", "updated", "unchanged"}:
+                        trust_indices.append((len(results) - 1, str(sync_item["checkout"])))
+                if sync_err is not None:
+                    errors.append(sync_err)
 
     if batch_trust and trust_indices:
         try:
