@@ -304,7 +304,11 @@ async def _observe_hosts(
 
 
 def _report(
-    observations: dict[str, dict[str, Any]], *, strict_complete: bool | None = None, **scope: Any,
+    observations: dict[str, dict[str, Any]],
+    *,
+    strict_complete: bool | None = None,
+    scope_by_host: bool = False,
+    **scope: Any,
 ) -> dict[str, Any]:
     scoped_rows: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     native_workspaces: dict[tuple[Any, ...], set[str]] = {}
@@ -318,8 +322,8 @@ def _report(
                 row.get("namespace"),
                 _scope_path(row.get("directory")),
             )
-            # Missing execution identity cannot establish equivalence across hosts.
-            if not identity_scope[0]:
+            # Distinct execution routes on the same machine stay independently routable.
+            if scope_by_host or not identity_scope[0]:
                 identity_scope = (host, *identity_scope)
             scoped_rows.append((identity_scope, row))
             if row.get("session_id") and row.get("worktree_id"):

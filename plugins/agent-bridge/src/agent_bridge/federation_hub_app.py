@@ -40,6 +40,7 @@ def create_hub_app(config: FederationHubConfig | None = None) -> FastAPI:
 
     from . import __version__
     from .federation_config import FederationHubConfig
+    from .federation_hub_bridges_route import bridges_router
     from .federation_hub_ingress import ingress_router
     from .federation_hub_routes import router as hub_router
     from .federation_hub_rpc import FederationRpcRouter
@@ -92,6 +93,7 @@ def create_hub_app(config: FederationHubConfig | None = None) -> FastAPI:
     app.state.shutting_down = False
     app.include_router(ingress_router)
     app.include_router(hub_router)
+    app.include_router(bridges_router)
     return app
 
 

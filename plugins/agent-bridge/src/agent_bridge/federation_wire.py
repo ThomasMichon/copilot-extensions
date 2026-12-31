@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import time
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter, model_validator
 
 COLLECTION_SNAPSHOTS = "collection_snapshots"
 COLLECTION_SNAPSHOTS_VERSION = 1
+BRIDGE_INVENTORY_SNAPSHOTS = "bridge_inventory_snapshots"
+BRIDGE_INVENTORY_SNAPSHOTS_VERSION = 1
 CollectionStatus = Literal["complete", "incomplete"]
 
 
 def supports_collection_snapshots(capabilities: dict[str, Any] | None) -> bool:
     value = (capabilities or {}).get(COLLECTION_SNAPSHOTS)
     return type(value) is int and value == COLLECTION_SNAPSHOTS_VERSION
+
+
+def supports_bridge_inventory_snapshots(capabilities: dict[str, Any] | None) -> bool:
+    value = (capabilities or {}).get(BRIDGE_INVENTORY_SNAPSHOTS)
+    return type(value) is int and value == BRIDGE_INVENTORY_SNAPSHOTS_VERSION
 
 FEDERATION_PROTOCOL_VERSION = 1
 FEDERATION_CAPABILITY = "agent_bridge_federation"
@@ -60,6 +67,7 @@ class HelloFrame(BaseModel):
     spoke_id: str = Field(min_length=1)
     machine: str | None = None
     environment: str | None = None
+    route_host: str | None = None
     bridge_version: str = ""
     http_protocol_version: int = 0
     epoch: str = Field(min_length=1)
@@ -110,6 +118,7 @@ DeltaKind = Literal[
     "pending_questions",
     "pending_prompts",
     "inventory_freshness",
+    "bridge_inventory",
 ]
 
 
@@ -161,6 +170,7 @@ class PingFrame(BaseModel):
 class PongFrame(BaseModel):
     type: Literal["pong"] = "pong"
     spoke_id: str | None = None
+    resync_bridge_inventory: bool = False
     ts: float = Field(default_factory=time.time)
 
 
@@ -184,18 +194,7 @@ class RpcResponseFrame(BaseModel):
 
 
 WireFrame = Annotated[
-    Union[
-        HelloFrame,
-        HelloAckFrame,
-        SnapshotFrame,
-        StateDeltaFrame,
-        SessionEventFrame,
-        LiveSessionEventFrame,
-        PingFrame,
-        PongFrame,
-        RpcRequestFrame,
-        RpcResponseFrame,
-    ],
+    HelloFrame | HelloAckFrame | SnapshotFrame | StateDeltaFrame | SessionEventFrame | LiveSessionEventFrame | PingFrame | PongFrame | RpcRequestFrame | RpcResponseFrame,
     Field(discriminator="type"),
 ]
 

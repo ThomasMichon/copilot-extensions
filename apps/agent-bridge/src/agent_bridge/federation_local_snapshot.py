@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from .federation_bridge_projection import validate_bridge_inventory_report
 from .federation_wire import CollectionStatus
 
 if TYPE_CHECKING:
@@ -187,3 +189,23 @@ async def live_session_rows(app: FastAPI, client: httpx.AsyncClient) -> Collecti
                     row["continuity_id"] = cid
         live_sessions.append(row)
     return live_sessions
+
+
+async def local_bridge_inventory(
+    client: httpx.AsyncClient,
+) -> tuple[dict[str, Any], float, float]:
+    """Observe the local spoke's authoritative /api/v1/bridges?local_only=true report.
+
+    Returns ``(validated_report, sample_elapsed_s, sampled_at_mono)``.
+    """
+    started = time.monotonic()
+    raw = await _local_get_json(client, "/api/v1/bridges?local_only=true")
+    finished = time.monotonic()
+    report = validate_bridge_inventory_report(raw)
+    elapsed = max(0.0, finished - started)
+    offset = report.get("freshness_sample_offset_s")
+    if isinstance(offset, (int, float)) and not isinstance(offset, bool):
+        offset_s = float(offset)
+        if 0.0 <= offset_s <= elapsed:
+            elapsed = max(0.0, elapsed - offset_s)
+    return report, elapsed, finished

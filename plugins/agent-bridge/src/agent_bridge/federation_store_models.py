@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from .federation_bridge_projection import BridgeInventoryState
 from .federation_freshness_store import SpokeCoverage
 from .federation_wire import SnapshotCompleteness
 
@@ -32,6 +33,7 @@ class SpokeRecord:
     epoch: str
     machine: str | None = None
     environment: str | None = None
+    route_host: str | None = None
     bridge_version: str = ""
     http_protocol_version: int = 0
     capabilities: dict[str, Any] = field(default_factory=dict)
@@ -49,6 +51,7 @@ class SpokeRecord:
     session_cursors: dict[str, int] = field(default_factory=dict)
     live_cursors: dict[str, int] = field(default_factory=dict)
     coverage: SpokeCoverage = field(default_factory=SpokeCoverage)
+    bridge_inventory: BridgeInventoryState = field(default_factory=BridgeInventoryState)
     collection_completeness: SnapshotCompleteness | None = None
 
     def to_summary(self) -> dict[str, Any]:
@@ -56,6 +59,7 @@ class SpokeRecord:
             "spoke_id": self.spoke_id,
             "machine": self.machine,
             "environment": self.environment,
+            "route_host": self.route_host,
             "bridge_version": self.bridge_version,
             "http_protocol_version": self.http_protocol_version,
             "epoch": self.epoch,

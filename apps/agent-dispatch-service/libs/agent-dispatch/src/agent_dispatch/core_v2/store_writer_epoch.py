@@ -8,7 +8,7 @@ import sys
 import threading
 
 from ..epoch_task_queue import open_epoch_store_connection
-from ..queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused
+from ..queue_writer_epoch import QueueWriterAccess, QueueWriterLease, WriterEpochRefused
 
 
 def _tighten_file(fd: int, owner: int) -> None:
@@ -41,7 +41,7 @@ def _tighten_epoch_files(lease: QueueWriterLease) -> None:
 class StoreWriterEpoch:
     """Keep admission across each outer operation and all of its nested calls."""
 
-    def __init__(self, epoch: QueueWriterEpoch) -> None:
+    def __init__(self, epoch: QueueWriterAccess) -> None:
         self._epoch = epoch
         self._lock = threading.RLock()
         self._depth = 0

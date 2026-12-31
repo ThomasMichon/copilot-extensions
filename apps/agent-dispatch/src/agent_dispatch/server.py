@@ -34,7 +34,7 @@ from .coordinator import create_app
 from .coordinator_writer_stores import require_ordinary_side_stores
 from .epoch_task_queue import EpochTaskQueue
 from .queue import TaskQueue
-from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, require_unenrolled_queue
+from .queue_writer_epoch import QueueWriterAccess, WriterEpochRefused, require_unenrolled_queue
 from .registrar_discovery import RegistrarSources
 from .rendezvous import clear_endpoint, write_endpoint
 from .single_instance import SingleInstance
@@ -119,7 +119,7 @@ def build_app(
     *,
     replay_consumer_factory: Callable[..., Any] | None = None,
     local_control_ipc: bool = False,
-    writer_epoch: QueueWriterEpoch | None = None,
+    writer_epoch: QueueWriterAccess | None = None,
     native: ActivatedCoordinatorSocket | None = None,
 ) -> FastAPI:
     """Construct the coordinator; only a trusted embedding selects replay or an epoch."""
@@ -191,12 +191,14 @@ def build_app(
         ),
         consumer_telemetry=telemetry_policy,
         local_control_ipc=local_control_ipc,
-        native_writers=None if native is None else native.writer_stores,
+        native_writers=None if native is None else native.binding.stores,
     )
     from .source_start import behavior_identity, config_identity
 
     app.state.runtime_config_identity = config_identity(cfg)
     app.state.runtime_behavior_identity_v1 = behavior_identity(cfg)
+    if native is not None:
+        app.state.native_coordinator_binding = native.binding
     return app
 
 
