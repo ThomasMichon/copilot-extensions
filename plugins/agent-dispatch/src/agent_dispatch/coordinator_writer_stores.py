@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .queue_worktree_steering import WorktreeSteerStore
-from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, advance_enrolled_writer_epochs, require_unenrolled_queue
+from .queue_writer_epoch import (
+    QueueWriterAccess, QueueWriterEpoch, WriterEpochRefused, advance_enrolled_writer_epochs, require_unenrolled_queue,
+)
 from .worktree_status_relay import WorktreeStatusRelayStore
 
 
@@ -20,6 +22,13 @@ def _side_paths(database: Path) -> tuple[Path, Path]:
 def require_ordinary_side_stores(database: Path) -> None:
     for path in _side_paths(database):
         require_unenrolled_queue(path)
+
+
+@dataclass(frozen=True)
+class CoordinatorStoreAccess:
+    queue: QueueWriterAccess
+    steering: QueueWriterAccess
+    status: QueueWriterAccess
 
 
 @dataclass(frozen=True)
@@ -66,7 +75,7 @@ class CoordinatorWriterStores:
 
 
 def coordinator_side_stores(
-    database: Path, writers: CoordinatorWriterStores | None,
+    database: Path, writers: CoordinatorStoreAccess | None,
 ) -> tuple[WorktreeStatusRelayStore, WorktreeSteerStore]:
     steering, status = _side_paths(database)
     if writers is None:
@@ -74,7 +83,6 @@ def coordinator_side_stores(
         return WorktreeStatusRelayStore(status), WorktreeSteerStore(steering)
     if database != writers.queue.database:
         raise WriterEpochRefused("coordinator side stores do not match the selected queue")
-    steer_epoch, status_epoch = writers.side_epochs
-    return WorktreeStatusRelayStore(status, writer_epoch=status_epoch), WorktreeSteerStore(
-        steering, writer_epoch=steer_epoch,
+    return WorktreeStatusRelayStore(status, writer_epoch=writers.status), WorktreeSteerStore(
+        steering, writer_epoch=writers.steering,
     )

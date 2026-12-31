@@ -1,0 +1,9 @@
+{
+  "comment": "Rebind a still-live native Dispatch coordinator only after a fully witnessed writer handback",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

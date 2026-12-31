@@ -8,7 +8,7 @@ import socket
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,9 +23,10 @@ from zdd.private_unix import UnixListener, connect
 
 from . import __version__, config
 from .coordinator_writer_stores import CoordinatorWriterStores
+from .native_coordinator_handback import NativeCoordinatorBinding
 from .native_coordinator_transfer import NativeCoordinatorWriterTransfer, require_cutover_phase_locked
 from .native_passive_start import _selected_target
-from .queue_writer_epoch import QueueWriterEpoch
+from .queue_writer_epoch import QueueWriterAccess, QueueWriterEpoch
 from .source_start import behavior_identity, config_identity
 
 if TYPE_CHECKING:
@@ -57,17 +58,19 @@ class ActivatedCoordinatorSocket:
     endpoint: routing.Endpoint
     writer_stores: CoordinatorWriterStores
     database_identities: tuple[tuple[int, int], ...]
+    binding: NativeCoordinatorBinding = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "binding", NativeCoordinatorBinding(
+            self.routing_root, self.endpoint, self.writer_stores, self.database_identities,
+        ))
 
     @property
-    def writer_epoch(self) -> QueueWriterEpoch:
-        return self.writer_stores.queue
+    def writer_epoch(self) -> QueueWriterAccess:
+        return self.binding.stores.queue
 
     def owns_route(self) -> bool:
-        try:
-            table = routing.read_table(self.routing_root, strict=True) or {}
-            return bool(table.get("active") == self.endpoint.to_dict())
-        except (OSError, ValueError, RuntimeError):
-            return False
+        return self.binding.owns_route()
 
 
 @dataclass(frozen=True)

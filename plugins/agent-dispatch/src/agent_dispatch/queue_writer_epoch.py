@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 from .queue_records import TaskError
 
@@ -242,6 +243,15 @@ class QueueWriterLease:
             os.close(self.database_fd)
         finally:
             os.close(self.lock_fd)
+
+
+class QueueWriterAccess(Protocol):
+    """The store sees only its database and the admission for one checkout."""
+
+    @property
+    def database(self) -> Path: ...
+
+    def acquire(self) -> QueueWriterLease: ...
 
 
 @dataclass(frozen=True)
