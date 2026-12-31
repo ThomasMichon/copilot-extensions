@@ -21,6 +21,7 @@ from zdd.private_protocol import Deadline
 from agent_bridge.acp_client import AcpClient
 from agent_bridge.core_v2 import hosted_connection_readback as readback, mesh_profile
 from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
+from agent_bridge.core_v2.actor_types import SessionSnapshot, SessionState
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, ForwardTunnel
 from agent_bridge.core_v2.reconciler import ConnectedHost
 from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TransportUnavailableError, tunnel_dial
@@ -417,16 +418,17 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             facade._transports = {sid: venue}
             facade._closed = False
             facade._drain_tasks = set()
-            record = SimpleNamespace(session_id=sid)
+            record = SimpleNamespace(session_id=sid, launch_id=registration.launch_id)
+            stopped = SessionSnapshot(sid, venue.venue_id, SessionState.STOPPED, None, 0, 0, None)
+            snapshot = stopped
+            actor = SimpleNamespace(snapshot=lambda: snapshot, is_stopping=False, is_starting=False, driver=None)
             monkeypatch.setattr(facade, "_resolve_v2_record", lambda _: record, raising=False)
             monkeypatch.setattr(facade, "_require_record", lambda _: record, raising=False)
             monkeypatch.setattr(facade, "_view_from_record", lambda _: SimpleNamespace(), raising=False)
             monkeypatch.setattr(facade, "_turn_lock_for", lambda _: asyncio.Lock(), raising=False)
             monkeypatch.setattr(facade, "_registry", SimpleNamespace(clear_pending_prompts=lambda _: 0), raising=False)
             monkeypatch.setattr(facade, "_clear_legacy_managed_queue", lambda _: 0, raising=False)
-            monkeypatch.setattr(facade, "_engine", SimpleNamespace(
-                get_actor=lambda _: SimpleNamespace(snapshot=lambda: None, is_stopping=False),
-            ), raising=False)
+            monkeypatch.setattr(facade, "_engine", SimpleNamespace(get_actor=lambda _: actor), raising=False)
             monkeypatch.setattr(facade, "_is_draining", lambda: False, raising=False)
             async def no_resume(*args: object, **kwargs: object) -> None:
                 pytest.fail("resume started while end still held readback cleanup")
@@ -434,6 +436,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_execute_resume_v2", no_resume, raising=False)
 
             async def stop(*args: object, **kwargs: object) -> None:
+                assert kwargs["dedup_key"] == "end-request" and kwargs["_require_end_stop"] is True
+                if snapshot is not stopped:
+                    return
                 assert close_calls == 1
 
             class RemovalReached(Exception):
@@ -450,7 +455,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_flush_meta_patches_sync", at_removal, raising=False)
             if case == "end-session-pending":
                 monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .15)
-            ending = asyncio.create_task(facade.end_session(sid, force=True))
+            ending = asyncio.create_task(facade.end_session(sid, force=True, dedup_key="end-request"))
             try:
                 await asyncio.wait_for(cleanup_started.wait(), 1)
                 queued = await facade.resume_session(sid)
@@ -463,6 +468,12 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     assert facade._transports[sid] is venue and not cleanup_done.is_set()
                     finish_cleanup.set()
                     await mesh_profile.retire_venue_readbacks(venue)
+                    snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "replacement-launch", 0, 0, None)
+                    record.launch_id = snapshot.launch_id
+                    with pytest.raises(TransportUnavailableError, match="session-end-launch-changed"):
+                        await facade.end_session(sid, force=True, dedup_key="end-request")
+                    assert facade._transports[sid] is venue and id(facade._require_record(sid)) == id(record)
+                    assert actor.snapshot() == snapshot and record.launch_id == "replacement-launch"
                 else:
                     finish_cleanup.set()
                     with pytest.raises(RemovalReached):

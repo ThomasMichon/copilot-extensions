@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any, cast
 from .actor import SessionActor, SessionState
 
 if TYPE_CHECKING:
+    from .actor_types import SessionSnapshot
     from .facade import CoreV2SessionFacade
+    from .session_view import CoreV2SessionView
 
 log = logging.getLogger("agent-bridge.core-v2.resume")
 
@@ -133,6 +135,45 @@ class _FacadeResumeMixin:
                 ev.set()
             else:
                 counts[session_id] = rem
+
+    @staticmethod
+    def _require_stopped_end_snapshot(snap: SessionSnapshot, actor: SessionActor | None) -> None:
+        from .transports import TransportUnavailableError
+
+        if (
+            snap.state is not SessionState.STOPPED or snap.launch_id is not None
+            or (actor is not None and (actor.is_starting or actor.driver is not None))
+        ):
+            raise TransportUnavailableError("session-end-launch-changed")
+
+    async def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
+        """Only remove the exact stopped session after its owned probe cleanup."""
+        from .driver_transport import DriverRemoteVenueTransport
+        from .mesh_profile import retire_venue_readbacks
+        from .transports import TransportUnavailableError
+
+        facade = cast("CoreV2SessionFacade", self)
+        actor = facade._engine.get_actor(sid)
+        transport = facade._transports.get(sid)
+
+        def require_stopped_launch() -> None:
+            current = actor.snapshot() if actor is not None else snap
+            if facade._engine.get_actor(sid) is not actor or facade._transports.get(sid) is not transport:
+                raise TransportUnavailableError("session-end-launch-changed")
+            self._require_stopped_end_snapshot(snap, None)
+            self._require_stopped_end_snapshot(current, actor)
+
+        require_stopped_launch()
+        if type(transport) is DriverRemoteVenueTransport:
+            with self._stopping_scope(sid):
+                try:
+                    await retire_venue_readbacks(transport)
+                    require_stopped_launch()
+                    return facade._remove_ended_session(sid, snap)
+                except BaseException:
+                    self._cancel_queued_resume(sid)
+                    raise
+        return facade._remove_ended_session(sid, snap)
 
     @contextlib.contextmanager
     def _starting_scope(

@@ -770,6 +770,7 @@ class CoreV2SessionFacade(
         cancel_turn: bool = True, allow_background_recovery: bool | None = None,
         _automatic_reap: bool = False, expected_native_session_id: str | None = None,
         _pending_retry: bool = False, dedup_key: str | None = None, if_quiescent: bool = False,
+        _require_end_stop: bool = False,
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
@@ -838,27 +839,13 @@ class CoreV2SessionFacade(
                 self._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
                 snap = await actor.stop(dedup_key=dedup_key)
+                if _require_end_stop:
+                    self._require_stopped_end_snapshot(snap, actor)
                 self._event_log_for(sid).append("host_child_retired", {"launch_id": record.launch_id})
                 self._adopted_hosts.discard(sid)
                 self._reattach_pending.discard(sid)
                 self._sync_record(snap, background_recovery_enabled=False)
         return self._view_from_record(self._require_record(sid), snapshot=snap)
-
-    async def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
-        """Remove a confirmed-ended session from active registries and clean up state."""
-        from .driver_transport import DriverRemoteVenueTransport
-        from .mesh_profile import retire_venue_readbacks
-
-        transport = self._transports.get(sid)
-        if type(transport) is DriverRemoteVenueTransport:
-            with self._stopping_scope(sid):
-                try:
-                    await retire_venue_readbacks(transport)
-                    return self._remove_ended_session(sid, snap)
-                except BaseException:
-                    self._cancel_queued_resume(sid)
-                    raise
-        return self._remove_ended_session(sid, snap)
 
     def _remove_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
         from agent_bridge.session_status import SessionStatus
@@ -916,6 +903,7 @@ class CoreV2SessionFacade(
                 cancel_turn=True,
                 allow_background_recovery=False,
                 dedup_key=dedup_key,
+                _require_end_stop=True,
             )
             actor_after = self._engine.get_actor(sid)
             snap = (

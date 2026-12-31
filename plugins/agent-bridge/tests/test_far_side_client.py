@@ -267,6 +267,42 @@ def test_pong_attachment_field_must_match_requested_mode() -> None:
     assert observed["attachment_epoch"] is None
 
 
+@pytest.mark.asyncio
+async def test_old_host_refuses_attachment_evidence_without_displacing_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_auth, "PURPOSES", frozenset({"inspect", "attach", "terminate"}))
+    child = _FakeChild()
+    async with _host(child, lifetime_policy="acp") as (host, port):
+        auth, expected = _auth(), _expected(port)
+        child.stdout.feed_data(b'{"jsonrpc":"2.0","method":"session/update"}\n')
+        async def first_frame() -> None:
+            while host.max_seq < 1:
+                await asyncio.sleep(.005)
+
+        await asyncio.wait_for(first_frame(), 2)
+        first = await client.open_attach(_LOOPBACK, port, auth, expected, last_acked=1)
+        front = host._front
+        assert front is not None and host.ack_cursor == 1
+        try:
+            with pytest.raises(fs.FarSideError):
+                await client.open_attach(_LOOPBACK, port, auth, expected, last_acked=0, include_attachment=True)
+            assert host._front is front and not front.closed and host.ack_cursor == 1
+        finally:
+            await first.client.close()
+
+        async def detached() -> None:
+            while host._front is not None:
+                await asyncio.sleep(.005)
+
+        await asyncio.wait_for(detached(), 2)
+        later = await client.open_attach(_LOOPBACK, port, auth, expected, last_acked=1)
+        try:
+            assert later.attachment_epoch is None and host._front is not front and host.ack_cursor == 1
+        finally:
+            await later.client.close()
+
+
 def _pong_expected() -> host_auth.HostIdentity:
     return fs.expected_identity(
         port=40000, host_pid=4000, host_start_ticks=77,
