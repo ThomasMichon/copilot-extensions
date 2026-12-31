@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from zdd import breadcrumb, diagnostics, process_exit, routing
+from zdd import diagnostics, process_exit, routing
 
 from .protocol import HTTP_PROTOCOL_VERSION
 from .serving_reconcile import (
@@ -37,7 +37,13 @@ def read_launch_state(root: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {"version": 1, "revision": 0, "pending_launch_ids": [], "reconciled": False}
+        return {
+            "version": 1,
+            "revision": 0,
+            "pending_launch_ids": [],
+            "pending_enforced": False,
+            "reconciled": False,
+        }
     except (OSError, json.JSONDecodeError) as exc:
         raise ServingReconcileError("serving-launch revision state is unreadable or malformed") from exc
     if (
@@ -48,9 +54,16 @@ def read_launch_state(root: Path) -> dict[str, Any]:
         or not isinstance(raw.get("pending_launch_ids"), list)
         or any(not isinstance(item, str) for item in raw["pending_launch_ids"])
         or type(raw.get("reconciled")) is not bool
+        or ("pending_enforced" in raw and type(raw["pending_enforced"]) is not bool)
     ):
         raise ServingReconcileError("serving-launch revision state is malformed")
-    return raw
+    return {
+        "version": 1,
+        "revision": raw["revision"],
+        "pending_launch_ids": raw["pending_launch_ids"],
+        "pending_enforced": bool(raw.get("pending_enforced", raw["reconciled"])),
+        "reconciled": raw["reconciled"],
+    }
 
 
 def _write_launch_state_unlocked(root: Path, state: dict[str, Any]) -> None:
@@ -78,6 +91,7 @@ def register_pending_launch(root: Path, launch_id: str) -> None:
                 "version": 1,
                 "revision": int(state["revision"]) + 1,
                 "pending_launch_ids": pending,
+                "pending_enforced": True,
                 "reconciled": False,
             },
         )
@@ -96,6 +110,7 @@ def mark_launches_reconciled_unlocked(root: Path, expected_revision: int) -> Non
             "version": 1,
             "revision": expected_revision + 1,
             "pending_launch_ids": [],
+            "pending_enforced": True,
             "reconciled": True,
         },
     )
@@ -109,9 +124,11 @@ def record_worker(root: Path, launch_id: str) -> None:
         raise ServingReconcileError("successor native birth is unavailable")
     with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
         state = read_launch_state(root)
-        if state["reconciled"] is True and not breadcrumb.breadcrumb_path(root).exists():
+        if (state["pending_enforced"] or state["reconciled"]) and (
+            launch_id not in state["pending_launch_ids"]
+        ):
             raise ServingReconcileError(
-                "cutover was reconciled before delayed passive worker registered; aborting startup"
+                "serving launch identity is no longer pending; aborting delayed worker startup"
             )
         with receipt_path(root, launch_id).open("x", encoding="utf-8") as stream:
             json.dump({"launch_id": launch_id, "pid": pid, "process_start_time": start}, stream)
@@ -124,6 +141,7 @@ def record_worker(root: Path, launch_id: str) -> None:
                 "version": 1,
                 "revision": int(state["revision"]) + 1,
                 "pending_launch_ids": pending,
+                "pending_enforced": bool(state["pending_enforced"]),
                 "reconciled": False,
             },
         )

@@ -745,6 +745,7 @@ def test_reconcile_writer_rejects_live_unlisted_old_invalid_new_port_and_delayed
     import os
 
     from agent_bridge.serving_candidate import (
+        mark_launches_reconciled_unlocked as real_mark,
         receipt_path,
         record_worker,
         register_pending_launch,
@@ -788,17 +789,38 @@ def test_reconcile_writer_rejects_live_unlisted_old_invalid_new_port_and_delayed
             writer_reconcile.reconcile_writer(tmp_path)
         assert (tmp_path / "cutover.json").exists()
 
-    # 3. Delayed worker queued in record_worker() after breadcrumb clearance is rejected!
+    # 3. Fence-publication failure MUST preserve cutover.json on disk!
     delayed_id = "e" * 32
     register_pending_launch(tmp_path, delayed_id)
     _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None)
+    monkeypatch.setattr(
+        writer_reconcile,
+        "mark_launches_reconciled_unlocked",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="failed to persist delayed-launch fence"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+
+    # 4. Once reconciled, an abandoned worker from launch A is rejected even AFTER a new
+    #    deployment writes a new cutover.json and registers launch B!
+    monkeypatch.setattr(writer_reconcile, "mark_launches_reconciled_unlocked", real_mark)
     res = writer_reconcile.reconcile_writer(tmp_path)
     assert res["ok"] is True and res["breadcrumb_cleared"] is True
+
+    next_launch_id = "f" * 32
+    _write_cutover(tmp_path, old=active.copy(), new_port=63249, new_pid=None)
+    register_pending_launch(tmp_path, next_launch_id)
+
     monkeypatch.setattr(os, "getpid", lambda: 7007)
     monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431777777777777")
-    with pytest.raises(serving_reconcile.ServingReconcileError, match="reconciled before delayed passive"):
+    with pytest.raises(serving_reconcile.ServingReconcileError, match="no longer pending"):
         record_worker(tmp_path, delayed_id)
     assert not receipt_path(tmp_path, delayed_id).exists()
+
+    # The newly registered launch B is still accepted cleanly.
+    record_worker(tmp_path, next_launch_id)
+    assert receipt_path(tmp_path, next_launch_id).exists()
 
 
 def test_reconcile_writer_rechecks_identity_before_shutdown_and_undrain_on_port_reuse(

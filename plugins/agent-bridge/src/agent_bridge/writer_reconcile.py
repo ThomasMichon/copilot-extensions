@@ -699,18 +699,19 @@ def reconcile_writer(
                         raise WriterReconcileError(
                             "cutover breadcrumb changed during reconciliation; clearance refused"
                         )
-                    if int(read_launch_state(root)["revision"]) != rev_before:
+                    # Persist the delayed-launch fence BEFORE removing cutover.json so a
+                    # failed fence write or crash never leaves queued workers admissible
+                    # without a retained breadcrumb to drive retry.
+                    try:
+                        mark_launches_reconciled_unlocked(root, rev_before)
+                    except (ServingReconcileError, OSError) as exc:
                         raise WriterReconcileError(
-                            "serving-launch state changed during reconciliation; breadcrumb retained"
-                        )
+                            f"failed to persist delayed-launch fence; breadcrumb retained: {exc}"
+                        ) from exc
                     if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
                         raise WriterReconcileError(
                             "failed to clear retained cutover breadcrumb; file remains on disk"
                         )
-                    try:
-                        mark_launches_reconciled_unlocked(root, rev_before)
-                    except ServingReconcileError as exc:
-                        raise WriterReconcileError(str(exc)) from exc
                     cleared = True
             except routing.RoutingLockTimeout as exc:
                 raise WriterReconcileError(
