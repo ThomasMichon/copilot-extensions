@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import socket
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -251,16 +252,18 @@ def _push_report(
         sample_elapsed_s=sample_elapsed_s,
         report=report,
     )
-    return store.apply_delta(
-        StateDeltaFrame(
-            spoke_id=spoke_id,
-            epoch=epoch,
-            kind="bridge_inventory",
-            action="upsert",
-            key=spoke_id,
-            item=pub.model_dump(mode="json", exclude_none=True),
-        ),
-        now=now,
+    return bool(
+        store.apply_delta(
+            StateDeltaFrame(
+                spoke_id=spoke_id,
+                epoch=epoch,
+                kind="bridge_inventory",
+                action="upsert",
+                key=spoke_id,
+                item=pub.model_dump(mode="json", exclude_none=True),
+            ),
+            now=now,
+        )
     )
 
 
@@ -882,7 +885,7 @@ async def test_explicit_transport_ssh_override_and_api_validation(
         assert r.status_code == 400
 
 
-def test_client_transport_capability_gating() -> None:
+def test_client_transport_capability_gating(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
 
     from agent_bridge.bridge_listing_cli import register as register_listing
@@ -909,7 +912,7 @@ def test_client_transport_capability_gating() -> None:
             captured_params.append(dict(params or {}))
             return _fresh_local_report(host="box-a", machine="box-a", bridges=[])
 
-        client._request = _fake_request  # type: ignore[method-assign]
+        monkeypatch.setattr(client, "_request", _fake_request)
         return client
 
     # Default auto transport does NOT require bridge_fleet_transport on older daemons.
@@ -1181,7 +1184,9 @@ async def test_review_hardening_chunking_disconnect_revalidation_dedup_and_age_s
 
 
 @pytest.mark.asyncio
-async def test_e2e_hub_ws_reflection_warm_latency_under_200ms_and_live_delta() -> None:
+async def test_e2e_hub_ws_reflection_warm_latency_under_200ms_and_live_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     port = _free_port()
     caller_tok = "caller-" + "token-val"
     spoke_tok = "spoke-" + "token-val"
@@ -1245,7 +1250,7 @@ async def test_e2e_hub_ws_reflection_warm_latency_under_200ms_and_live_delta() -
     def _build_spoke_app(
         *,
         local_key: str,
-        report_getter: Any,
+        report_getter: Callable[[], dict[str, Any]],
         machines: dict[str, Any],
     ) -> FastAPI:
         app = FastAPI()
@@ -1350,71 +1355,64 @@ async def test_e2e_hub_ws_reflection_warm_latency_under_200ms_and_live_delta() -
         app_a.state.remote_operations = _NoSsh()
         req_a = SimpleNamespace(app=app_a)
 
-        import agent_bridge.bridge_fleet_reflection as bfr
-
-        orig_inv = bfr.inventory
-
         async def _local_inv(_req: Any, **_kw: Any) -> dict[str, Any]:
             return report_a
 
-        bfr.inventory = _local_inv  # type: ignore[assignment]
-        try:
-            t0 = time.perf_counter()
-            fleet = await declared_fleet_inventory(req_a, [], coverage=True, transport="auto")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            assert elapsed_ms < 200.0, (
-                f"Warm reflected fleet read took {elapsed_ms:.1f}ms (>= 200ms)"
+        monkeypatch.setattr("agent_bridge.bridge_fleet_reflection.inventory", _local_inv)
+        t0 = time.perf_counter()
+        fleet = await declared_fleet_inventory(req_a, [], coverage=True, transport="auto")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 200.0, (
+            f"Warm reflected fleet read took {elapsed_ms:.1f}ms (>= 200ms)"
+        )
+        assert fleet["complete"] is True
+        assert fleet["complete_strict"] is True
+        assert fleet["federation_feed"]["mode"] == "spoke_reflection"
+        assert fleet["federation_feed"]["ssh_probes"] == 0
+        handles = {(row["route"]["host"], row["handle"]) for row in fleet["bridges"]}
+        assert ("box-a", "wt-a1") in handles
+        assert ("box-b", "wt-b1") in handles
+
+        # Live delta propagation: spoke-b updates bridges and wakes publisher -> spoke-a sees.
+        state_b["report"] = _fresh_local_report(
+            host="box-b",
+            machine="box-b",
+            bridges=[
+                _bridge_row(handle="wt-b1", machine="box-b", turn_state="active"),
+                _bridge_row(handle="wt-b2", machine="box-b", turn_state="idle"),
+            ],
+        )
+        rt_b.trigger_sync()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            updated = await declared_fleet_inventory(
+                req_a, [], coverage=True, transport="auto",
             )
-            assert fleet["complete"] is True
-            assert fleet["complete_strict"] is True
-            assert fleet["federation_feed"]["mode"] == "spoke_reflection"
-            assert fleet["federation_feed"]["ssh_probes"] == 0
-            handles = {(row["route"]["host"], row["handle"]) for row in fleet["bridges"]}
-            assert ("box-a", "wt-a1") in handles
-            assert ("box-b", "wt-b1") in handles
+            if ("box-b", "wt-b2") in {
+                (row["route"]["host"], row["handle"]) for row in updated["bridges"]
+            }:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("spoke-a did not receive live reflected delta wt-b2")
 
-            # Live delta propagation: spoke-b updates bridges and wakes publisher -> spoke-a sees.
-            state_b["report"] = _fresh_local_report(
-                host="box-b",
-                machine="box-b",
-                bridges=[
-                    _bridge_row(handle="wt-b1", machine="box-b", turn_state="active"),
-                    _bridge_row(handle="wt-b2", machine="box-b", turn_state="idle"),
-                ],
-            )
-            rt_b.trigger_sync()
-
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                updated = await declared_fleet_inventory(
-                    req_a, [], coverage=True, transport="auto",
-                )
-                if ("box-b", "wt-b2") in {
-                    (row["route"]["host"], row["handle"]) for row in updated["bridges"]
-                }:
-                    break
-                await asyncio.sleep(0.02)
-            else:
-                raise AssertionError("spoke-a did not receive live reflected delta wt-b2")
-
-            # Reconnect / epoch rotation on spoke-b propagates cleanly to spoke-a!
-            rt_b.epoch = "ep-b-2"
-            rt_b._bridge_inventory.reset_epoch()
-            rt_b.client.request_epoch_rotation("ep-b-2")
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                snap = app_a.state.federation_reflection.snapshot()
-                b_list = [
-                    s for s in snap.spokes
-                    if s.spoke_id == "spoke-b" and s.epoch == "ep-b-2" and s.report is not None
-                ]
-                if b_list:
-                    break
-                await asyncio.sleep(0.02)
-            else:
-                raise AssertionError("spoke-a did not observe spoke-b epoch rotation ep-b-2")
-        finally:
-            bfr.inventory = orig_inv  # type: ignore[assignment]
+        # Reconnect / epoch rotation on spoke-b propagates cleanly to spoke-a!
+        rt_b.epoch = "ep-b-2"
+        rt_b._bridge_inventory.reset_epoch()
+        rt_b.client.request_epoch_rotation("ep-b-2")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            snap = app_a.state.federation_reflection.snapshot()
+            b_list = [
+                s for s in snap.spokes
+                if s.spoke_id == "spoke-b" and s.epoch == "ep-b-2" and s.report is not None
+            ]
+            if b_list:
+                break
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("spoke-a did not observe spoke-b epoch rotation ep-b-2")
     finally:
         await rt_a.stop()
         await rt_b.stop()
