@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -692,3 +692,90 @@ def collect_managed_checkouts(
 
     existing = [path for path in candidates.values() if path.is_dir()]
     return existing, stale_keys
+
+
+_PendingLedgerWrites = dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]]
+_SyncOneResult = tuple[dict[str, Any] | None, dict[str, str] | None, _PendingLedgerWrites | None]
+
+
+def run_overlay_sync_batch(
+    targets: list[Path],
+    *,
+    sync_one: Callable[[Path, _PendingLedgerWrites | None], dict[str, Any]],
+    error_types: tuple[type[BaseException], ...],
+    use_parallel: bool,
+    capture_ledger: bool,
+    batch_trust: bool,
+    on_heartbeat: Callable[[int, int], None],
+    max_workers: int = 8,
+    heartbeat_interval: float = 15.0,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, str]],
+    list[tuple[int, str]],
+    _PendingLedgerWrites | None,
+]:
+    """Run per-checkout overlay sync across *targets*, optionally in a bounded worker pool."""
+    pending_ledger_writes: _PendingLedgerWrites | None = {} if capture_ledger else None
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    trust_indices: list[tuple[int, str]] = []
+    total_targets = len(targets)
+    last_heartbeat = time.monotonic()
+
+    def _maybe_heartbeat(done_count: int) -> None:
+        nonlocal last_heartbeat
+        now = time.monotonic()
+        if now - last_heartbeat >= heartbeat_interval:
+            on_heartbeat(done_count, total_targets)
+            last_heartbeat = now
+
+    if len(targets) <= 1 or not use_parallel:
+        for index, target in enumerate(targets, start=1):
+            _maybe_heartbeat(index)
+            try:
+                item = sync_one(target, pending_ledger_writes)
+                results.append(item)
+                if batch_trust and item.get("action") in {"stamped", "updated", "unchanged"}:
+                    trust_indices.append((len(results) - 1, str(item["checkout"])))
+            except error_types as exc:
+                errors.append({"checkout": str(target), "error": str(exc)})
+        return results, errors, trust_indices, pending_ledger_writes
+
+    def _worker(target: Path) -> _SyncOneResult:
+        local_pending: _PendingLedgerWrites | None = {} if capture_ledger else None
+        try:
+            item = sync_one(target, local_pending)
+            return item, None, local_pending
+        except error_types as exc:
+            return None, {"checkout": str(target), "error": str(exc)}, local_pending
+
+    ordered: list[_SyncOneResult] = [(None, None, None)] * total_targets
+    workers = min(max_workers, total_targets)
+    completed = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        in_flight: dict[Future[_SyncOneResult], int] = {}
+        next_idx = 0
+        while next_idx < total_targets or in_flight:
+            while next_idx < total_targets and len(in_flight) < workers * 2:
+                ctx = contextvars.copy_context()
+                in_flight[pool.submit(ctx.run, _worker, targets[next_idx])] = next_idx
+                next_idx += 1
+            remaining = max(0.05, heartbeat_interval - (time.monotonic() - last_heartbeat))
+            done, _ = wait(in_flight, timeout=remaining, return_when=FIRST_COMPLETED)
+            for fut in done:
+                idx = in_flight.pop(fut)
+                ordered[idx] = fut.result()
+                completed += 1
+            _maybe_heartbeat(completed)
+    for sync_item, sync_err, local_pending in ordered:
+        if pending_ledger_writes is not None and local_pending:
+            pending_ledger_writes.update(local_pending)
+        if sync_item is not None:
+            results.append(sync_item)
+            if batch_trust and sync_item.get("action") in {"stamped", "updated", "unchanged"}:
+                trust_indices.append((len(results) - 1, str(sync_item["checkout"])))
+        if sync_err is not None:
+            errors.append(sync_err)
+    return results, errors, trust_indices, pending_ledger_writes
+
