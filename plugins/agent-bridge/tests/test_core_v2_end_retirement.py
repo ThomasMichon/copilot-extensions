@@ -1579,13 +1579,14 @@ async def test_awaited_launch_origin_cannot_dispatch_after_detach_or_cancellatio
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("local", [False, True])
-@pytest.mark.parametrize("resume", [False, True])
-async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
+@pytest.mark.parametrize("mode", ["timeout-end", "timeout-resume", "prefork", "ambiguous-reply"])
+async def test_known_unsent_launch_leaves_no_origin_after_reopen(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: bool, resume: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: bool, mode: str,
 ) -> None:
     from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
     from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
+    from agent_bridge.session_host import far_side_v2
     from test_core_v2_driver_transport import _FakeRemoteTransport, _prepare_json, _ready_line
 
     original = _FakeTransport()
@@ -1613,7 +1614,7 @@ async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
         nonlocal prepares
         if "--prepare-launch" in command:
             prepares += 1
-            if prepares == 1:
+            if prepares == 1 and mode.startswith("timeout"):
                 raise TransportUnavailableError("fixture: prepare-launch timeout")
             return 0, _prepare_json(), ""
         if before_dispatch is not None:
@@ -1621,6 +1622,13 @@ async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
         launch_id = origin()
         assert "--launch-v2" in command and launch_id is not None
         assert f"--launch-id={launch_id}" in command
+        if prepares == 1:
+            error = json.dumps({
+                "contract": far_side_v2.LAUNCH_ERROR, "version": far_side_v2.VERSION, "error": "instance-mismatch",
+            })
+            if mode == "ambiguous-reply":
+                error = f"{far_side_v2.READY_PREFIX}malformed\n{error}"
+            return 2, error + "\n", ""
         dispatches.append(launch_id)
         reg = await original.launch(session_id=sid, launch_id=launch_id, secret_hex="")
         return 0, _ready_line(launch_id=launch_id, port=reg.remote_port), ""
@@ -1638,7 +1646,8 @@ async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
             state=SessionState.STOPPED,
         )
         actor = await current._ensure_actor_for_record(record)
-        with pytest.raises(TransportUnavailableError, match="prepare-launch timeout"):
+        match = "prepare-launch timeout" if mode.startswith("timeout") else "instance-mismatch"
+        with pytest.raises(RuntimeError, match=match):
             await actor.ensure()
         assert not dispatches
     finally:
@@ -1646,8 +1655,13 @@ async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
         db.close()
     current, db = reopen_facade(cast(Any, venue))
     try:
+        if mode == "ambiguous-reply":
+            assert origin() is not None
+            with pytest.raises(TransportUnavailableError, match="session-end-launch-origin-unconfirmed"):
+                await current.end_session(sid, force=True, dedup_key="after-launch")
+            return
         assert origin() is None
-        if resume:
+        if mode != "timeout-end":
             await current.resume_session(sid)
             assert current._require_record(sid).launch_id == dispatches[0]
             assert prepares == 2 and len(dispatches) == 1
@@ -1664,7 +1678,7 @@ async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["ambiguous", "unsent", "discard-failed", "detach-before-delete", "detach-after-delete"],
+    "mode", ["ambiguous", "unsent", "denied", "discard-failed", "detach-before-delete", "detach-after-delete"],
 )
 async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -1684,7 +1698,7 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
     attempts: list[str] = []
     current: CoreV2SessionFacade
     racing_detach = mode.startswith("detach-")
-    release_origin = mode == "unsent" or racing_detach
+    release_origin = mode in {"unsent", "denied"} or racing_detach
     discard_entered, release_discard = asyncio.Event(), asyncio.Event()
     launching: asyncio.Task[Any] | None = None
 
@@ -1706,6 +1720,8 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
         attempts.append(launch_id)
         if len(attempts) == 1:
             target = str(tmp_path / "pipe") if mode == "ambiguous" else argv[0]
+            if mode == "denied":
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), target)
         reg = await original.launch(session_id=sid, launch_id=launch_id, secret_hex="")
         return response(_ready_line(launch_id=launch_id, port=reg.remote_port))
@@ -1767,6 +1783,86 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
             assert len(attempts) == 1
     finally:
         await current.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proof", ["confirmed", "live", "unreadable"])
+@pytest.mark.parametrize("stage", ["launch", "attach"])
+async def test_stop_racing_launch_retires_only_a_proven_absent_origin(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proof: str, stage: str,
+) -> None:
+    sid = "ordinary-stop-racing-unpublished-launch"
+    launched, release = asyncio.Event(), asyncio.Event()
+
+    class StopRacingLaunch(_FakeTransport):
+        async def launch(self, **kwargs: Any) -> HostRegistration:
+            reg = await super().launch(**kwargs)
+            if self.launch_calls == 1 and stage == "launch":
+                launched.set()
+                await release.wait()
+            return reg
+
+        async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+            if proof == "unreadable" and self.stop_calls:
+                raise TransportUnavailableError("strict census unavailable")
+            return await super().list_registrations_for_end(session_id)
+
+        async def confirm_end_absence(self, session_id: str, original: HostRegistration) -> bool:
+            return proof != "live" and await super().confirm_end_absence(session_id, original)
+
+    transport = StopRacingLaunch()
+    before, db = reopen_facade(transport)
+    tasks: list[asyncio.Task[Any]] = []
+
+    async def hold_attach(*args: Any) -> Any:
+        launched.set()
+        await release.wait()
+        return await _fake_attach(*args)
+
+    if stage == "attach":
+        monkeypatch.setattr(before.engine._reconciler, "_attach_fn", hold_attach)
+    try:
+        record = before._registry.upsert(
+            session_id=sid, venue_id=transport.venue_id, cwd=str(tmp_path), secret_hex="00" * 32,
+        )
+        actor = await before._ensure_actor_for_record(record)
+        tasks.append(asyncio.create_task(actor.ensure()))
+        await asyncio.wait_for(launched.wait(), 2)
+
+        async def stop_started() -> None:
+            while not actor._stop_generation:
+                await asyncio.sleep(0)
+
+        tasks.append(asyncio.create_task(actor.stop()))
+        await asyncio.wait_for(stop_started(), 2)
+        release.set()
+        with pytest.raises(SessionStoppedError):
+            await tasks[0]
+        assert (await tasks[1]).state is SessionState.STOPPED
+        assert sid not in transport.registrations
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        origin = after._registry._conn.execute(
+            "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+        ).fetchone()
+        if proof == "confirmed":
+            assert origin is None
+            await after.resume_session(sid)
+            assert transport.launch_calls == 2
+        else:
+            assert origin is not None
+            with pytest.raises(TransportUnavailableError, match="session-end-launch-origin-unconfirmed"):
+                await after.end_session(sid, force=True, dedup_key="after-stop")
+            assert transport.launch_calls == 1
+    finally:
+        await after.shutdown_core_v2()
         db.close()
 
 

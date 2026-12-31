@@ -8,6 +8,8 @@ import sqlite3
 from contextlib import closing
 from typing import TYPE_CHECKING
 
+from agent_bridge.committed_cleanup import run_held
+
 from .transports import HostRegistration, TransportUnavailableError
 
 if TYPE_CHECKING:
@@ -105,16 +107,16 @@ def configure_end_launch_birth(
             log.warning("Owned launch origin could not be retained", exc_info=True)
             return False
 
-    def discard_undispatched(launch_id: str) -> bool:
+    def discard_unpublished(launch_id: str, *, retired: bool = False) -> bool:
         with closing(_open_custody_db(uri)) as conn:
             conn.execute("PRAGMA synchronous=FULL")
             return conn.execute(
                 "DELETE FROM v2_owned_launch_origins AS o "
                 "WHERE o.session_id=? AND o.launch_id=? AND o.created_at=? AND o.venue_id=? "
                 "AND NOT EXISTS (SELECT 1 FROM v2_launch_lineage l WHERE l.session_id=o.session_id "
-                "AND l.launch_id=o.launch_id) AND NOT EXISTS (SELECT 1 FROM v2_verified_launch_births b "
-                "WHERE b.session_id=o.session_id AND b.launch_id=o.launch_id)",
-                (sid, launch_id, created, venue),
+                "AND l.launch_id=o.launch_id) AND (? OR NOT EXISTS (SELECT 1 FROM v2_verified_launch_births b "
+                "WHERE b.session_id=o.session_id AND b.launch_id=o.launch_id))",
+                (sid, launch_id, created, venue, retired),
             ).rowcount == 1
 
     def remember(reg: HostRegistration) -> HostRegistration | None:
@@ -160,16 +162,49 @@ def configure_end_launch_birth(
         return await coordinator._run_store(own_launch, launch_id)
 
     async def discard_origin(launch_id: str) -> bool:
-        return await coordinator._run_store(discard_undispatched, launch_id)
+        return await coordinator._run_store(discard_unpublished, launch_id)
+
+    async def discard_retired_origin(launch_id: str) -> bool:
+        return await coordinator._run_store(discard_unpublished, launch_id, retired=True)
 
     async def record_birth(reg: HostRegistration) -> HostRegistration | None:
         return await coordinator._run_store(remember, reg)
 
     actor._record_launch_origin = record_origin
     actor._discard_launch_origin = discard_origin
+    actor._discard_retired_launch_origin = discard_retired_origin
     actor._remember_launch_birth = record_birth
     if record.launch_id is not None:
         actor._verified_launch_birth = retained_launch_birth(registry, record, record.launch_id)
+
+
+async def stop_interrupted_launch(actor: SessionActor, reg: HostRegistration) -> None:
+    """An ordinary stop won the admission race for a launch that never bound."""
+    import asyncio
+
+    transport = actor._transport
+    try:
+        stopped = await transport.stop_host(reg)
+    except TransportUnavailableError:
+        stopped = False
+    if not stopped:
+        actor._registration, actor._launch_id, actor._confirmed_stopped = reg, reg.launch_id, False
+        return
+    discard = actor._discard_retired_launch_origin
+    strict = getattr(transport, "list_registrations_for_end", None)
+    confirm = getattr(transport, "confirm_end_absence", None)
+    if discard is None or not callable(strict) or not callable(confirm):
+        return
+
+    async def settle_origin() -> bool:
+        registrations = await strict(reg.session_id)
+        if any(other.launch_id == reg.launch_id for other in registrations):
+            return False
+        return bool(await confirm(reg.session_id, reg)) and await discard(reg.launch_id)
+
+    _, interrupted = await run_held(settle_origin, "retired-unpublished-launch")
+    if interrupted:
+        raise asyncio.CancelledError
 
 
 def retained_launch_birth(

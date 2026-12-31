@@ -42,10 +42,11 @@ from .reconciler import (
     RegistrationReconciler,
     SessionHostTarget,
 )
+from .session_lineage import stop_interrupted_launch
 from .transports import (
     HostRegistration,
     LaunchOriginUnconfirmed,
-    LocalLaunchNotStarted,
+    LaunchNotStarted,
     TransportUnavailableError,
     VenueTransport,
 )
@@ -125,6 +126,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._remember_launch_birth: Callable[[HostRegistration], Awaitable[HostRegistration | None]] | None = None
         self._record_launch_origin: Callable[[str], Awaitable[bool]] | None = None
         self._discard_launch_origin: Callable[[str], Awaitable[bool]] | None = None
+        self._discard_retired_launch_origin: Callable[[str], Awaitable[bool]] | None = None
         self._on_passive_retry: Callable[[], None] | None = None
         self._admission_gated_retry = False
         self._passive_cleanup_active = False
@@ -627,7 +629,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             self._in_flight_launch = launch_done
             try:
                 reg = await self._launch_with_origin(new_launch_id, admitted_gen, eff_detach_gen)
-            except LocalLaunchNotStarted as exc:
+            except LaunchNotStarted as exc:
                 if self._launch_id != new_launch_id:
                     raise
                 cleared, interrupted = True, False
@@ -654,14 +656,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             detached_mid_flight = self._active_detaches > 0 or self._detach_generation != eff_detach_gen
             if self._closing or self._end_retirement_held or destructive_stop or detached_mid_flight:
                 if destructive_stop and not self._closing:
-                    try:
-                        stopped = await self._transport.stop_host(reg)
-                    except TransportUnavailableError:
-                        stopped = False
-                    if not stopped:
-                        self._registration = reg
-                        self._launch_id = reg.launch_id
-                        self._confirmed_stopped = False
+                    await stop_interrupted_launch(self, reg)
                 else:
                     self._registration = reg
                     self._launch_id = reg.launch_id
@@ -680,14 +675,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 if attached.connected is not None:
                     await attached.connected.close()
                 if destructive_stop and not self._closing:
-                    try:
-                        stopped = await self._transport.stop_host(reg)
-                    except TransportUnavailableError:
-                        stopped = False
-                    if not stopped:
-                        self._registration = reg
-                        self._launch_id = reg.launch_id
-                        self._confirmed_stopped = False
+                    await stop_interrupted_launch(self, reg)
                 raise SessionStoppedError(f"Session {self.session_id!r} stopped during attach")
             if attached.outcome is not ReconcileOutcome.RECONNECTED or attached.connected is None:
                 reason = attached.reason or attached.outcome.value

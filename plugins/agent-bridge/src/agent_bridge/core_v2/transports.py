@@ -25,8 +25,8 @@ class LaunchOriginUnconfirmed(TransportUnavailableError):
     """Unresolved launch provenance must not release placement ownership."""
 
 
-class LocalLaunchNotStarted(TransportUnavailableError):
-    """The OS rejected execution of the named local launch helper."""
+class LaunchNotStarted(TransportUnavailableError):
+    """A positive execution refusal proves no SessionHost was launched."""
 
 
 @dataclass(frozen=True)

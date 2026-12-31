@@ -39,7 +39,7 @@ from .driver_transport import (
 from .transports import (
     DirectTunnel,
     HostRegistration,
-    LocalLaunchNotStarted,
+    LaunchNotStarted,
     TransportUnavailableError,
     TunnelHandle,
     VenueCapabilities,
@@ -326,8 +326,11 @@ class LocalDriverVenueTransport:
             )
         except OSError as exc:
             message = f"local driver spawn failed ({type(exc).__name__})"
-            if before_dispatch is not None and isinstance(exc, FileNotFoundError) and exc.filename == argv[0]:
-                raise LocalLaunchNotStarted(message) from exc
+            if (
+                before_dispatch is not None and isinstance(exc, (FileNotFoundError, PermissionError))
+                and exc.filename == argv[0]
+            ):
+                raise LaunchNotStarted(message) from exc
             raise TransportUnavailableError(message) from exc
         try:
             out_b, err_b = await asyncio.wait_for(
@@ -577,7 +580,7 @@ class LocalDriverVenueTransport:
                 internal_env=internal_env,
                 before_dispatch=admit_launch,
             )
-        except LocalLaunchNotStarted:
+        except LaunchNotStarted:
             self._secrets.pop((session_id, launch_id), None)
             raise
         boot_id = str(prepared.instance["boot_id"])
@@ -585,7 +588,8 @@ class LocalDriverVenueTransport:
         if isinstance(outcome, far_side_v2.LaunchFailure):
             if outcome.code in _LAUNCH_REFUSAL_CODES:
                 self._secrets.pop((session_id, launch_id), None)
-                raise RuntimeError(f"driver launch refused: {outcome.code}")
+                error_type = LaunchNotStarted if outcome.before_fork else RuntimeError
+                raise error_type(f"driver launch refused: {outcome.code}")
             raise TransportUnavailableError(f"driver launch unsettled: {outcome.code}")
 
         raw_pidns = prepared.instance.get("pidns")

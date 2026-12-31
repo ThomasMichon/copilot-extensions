@@ -32,6 +32,7 @@ from .end_observer import ObserverBundle, ensure_bundle
 from .transports import (
     REMOTE_PID_OBSERVER,
     HostRegistration,
+    LaunchNotStarted,
     TransportUnavailableError,
     TunnelHandle,
     VenueCapabilities,
@@ -857,17 +858,14 @@ class DriverRemoteVenueTransport:
         if before_dispatch is not None:
             await before_dispatch()
         self._secrets[(session_id, launch_id)] = secret_hex
-        rc, out, _err = await self._run_remote(
-            launch_cmd,
-            timeout=self._launch_timeout_s,
-            input_bytes=stdin,
-        )
+        rc, out, _err = await self._run_remote(launch_cmd, timeout=self._launch_timeout_s, input_bytes=stdin)
         boot_id = str(prepared.instance["boot_id"])
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)
         if isinstance(outcome, far_side_v2.LaunchFailure):
             if outcome.code in _LAUNCH_REFUSAL_CODES:
                 self._secrets.pop((session_id, launch_id), None)
-                raise RuntimeError(f"driver launch refused: {outcome.code}")
+                error_type = LaunchNotStarted if outcome.before_fork else RuntimeError
+                raise error_type(f"driver launch refused: {outcome.code}")
             raise TransportUnavailableError(f"driver launch unsettled: {outcome.code}")
 
         raw_pidns = prepared.instance.get("pidns")
