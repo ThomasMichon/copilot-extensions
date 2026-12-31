@@ -228,7 +228,8 @@ def _sample_grant() -> _Grant:
 def test_native_receipt_matches_once_and_never_acts() -> None:
     grant = _sample_grant()
     incumbent = _NearObservation(object(), object(), 17)
-    with _fixture(grant, grant.expected, exchanges=2) as endpoint:
+    observation = replace(grant.expected)
+    with _fixture(grant, observation, exchanges=2) as endpoint:
         assert _qualify(endpoint.path, endpoint.peer, grant.correlation, lambda: incumbent) is _Verdict.MATCH
         assert _qualify(endpoint.path, endpoint.peer, grant.correlation, lambda: incumbent) is _Verdict.REFUSED
         assert endpoint.report.poll(2) and endpoint.report.recv() == 1
@@ -293,7 +294,8 @@ def test_extra_bytes_are_not_a_proof_request(valid_prefix: bool) -> None:
         budget = Deadline(2)
         with closing(connect(endpoint.path, endpoint.peer, budget)) as channel:
             prefix = _REQUEST_SIZE if valid_prefix else bytes([_CORRELATION_SIZE + 1])
-            channel.write_all(prefix + grant.correlation + b"x", budget)
+            extra = b"x" if valid_prefix else b""
+            channel.write_all(prefix + grant.correlation + extra, budget)
             channel._socket.shutdown(socket.SHUT_WR)
             with pytest.raises(PrivateIPCError) as refused:
                 channel.read_exact(1, budget)
