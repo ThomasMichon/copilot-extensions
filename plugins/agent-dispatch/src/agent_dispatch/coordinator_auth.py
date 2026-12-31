@@ -14,6 +14,7 @@ from .control_authority import ControlAuthority, as_control_authority
 from .control_authority import ControlTokenLike as ControlTokenLike
 from .control_token import scoped_control_token as scoped_control_token
 from .local_control_ipc import LOCAL_OS_PEER_SCOPE_KEY, LocalOSPeer
+from .queue_writer_epoch import WriterEpochRefused
 from .task_scope import TASK_SCOPE_HEADER, TaskScopeTokenError, verify_task_scope_token
 from .task_closeout_authority import CLOSEOUT_ROUTES
 
@@ -97,16 +98,19 @@ def _make_auth(token: str | None, control_token: str | ControlAuthority | None) 
             from .task_authority import resolve_task_authority
             from .task_closeout_authority import resolve_closeout_authority
 
-            if (request.method, getattr(route, "path", None)) in CLOSEOUT_ROUTES:
-                resolve_closeout_authority(
-                    request, request.app.state.queue, request.app.state.task_fencing_guard,
-                    request.path_params["task_id"],
-                )
-            else:
-                resolve_task_authority(
-                    request, request.app.state.queue, request.app.state.task_fencing_guard,
-                    request.path_params["task_id"], None,
-                )
+            try:
+                if (request.method, getattr(route, "path", None)) in CLOSEOUT_ROUTES:
+                    resolve_closeout_authority(
+                        request, request.app.state.queue, request.app.state.task_fencing_guard,
+                        request.path_params["task_id"],
+                    )
+                else:
+                    resolve_task_authority(
+                        request, request.app.state.queue, request.app.state.task_fencing_guard,
+                        request.path_params["task_id"], None,
+                    )
+            except WriterEpochRefused:
+                raise HTTPException(status_code=409, detail="coordinator writer epoch unavailable") from None
             return
         peer = request.scope.get(LOCAL_OS_PEER_SCOPE_KEY)
         if (

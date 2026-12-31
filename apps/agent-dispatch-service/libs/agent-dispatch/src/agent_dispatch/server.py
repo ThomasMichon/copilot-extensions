@@ -33,7 +33,7 @@ from .control_authority import ControlAuthority, as_control_authority
 from .coordinator import create_app
 from .epoch_task_queue import EpochTaskQueue
 from .queue import TaskQueue
-from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, require_unenrolled_queue
 from .registrar_discovery import RegistrarSources
 from .rendezvous import clear_endpoint, write_endpoint
 from .single_instance import SingleInstance
@@ -120,7 +120,9 @@ def build_app(
     """Construct the coordinator; only a trusted embedding selects replay or an epoch."""
     cfg = cfg or _default_config()
     database = Path(cfg.db_path).expanduser()
-    if writer_epoch is not None and writer_epoch.database != database.absolute():
+    if writer_epoch is None:
+        require_unenrolled_queue(database)
+    elif writer_epoch.database != database.absolute():
         raise WriterEpochRefused("coordinator database does not match the selected writer epoch")
     from .assignment_admission import configured_writer
 

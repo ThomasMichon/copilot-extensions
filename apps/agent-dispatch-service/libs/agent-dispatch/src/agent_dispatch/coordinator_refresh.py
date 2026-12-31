@@ -12,8 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from .core_v2.models import LeaseOwnershipError, TaskStoreError
 from .core_v2.store import TaskStoreV2
 from .core_v2.store_refresh import DEFAULT_REFRESH_GRACE_SECONDS
+from .epoch_task_queue import EpochTaskQueue
 from .events import EventBus
 from .queue import TaskQueue
+from .queue_writer_epoch import WriterEpochRefused
 from .task_authority import resolve_task_authority
 
 
@@ -46,11 +48,12 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
     """Register cooperative runtime/guidance refresh routes backed by a single coordinator-lifetime ``TaskStoreV2``."""
     store_lock = threading.Lock()
     store_holder: list[TaskStoreV2] = []
+    writer_epoch = queue.writer_epoch if isinstance(queue, EpochTaskQueue) else None
 
     def _get_store() -> TaskStoreV2:
         with store_lock:
             if not store_holder:
-                store_holder.append(TaskStoreV2(queue.db_path))
+                store_holder.append(TaskStoreV2(queue.db_path, writer_epoch=writer_epoch))
             return store_holder[0]
 
     def _close_store(holder: list[TaskStoreV2]) -> None:
@@ -62,8 +65,8 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
 
     @app.post("/tasks/{task_id}/refresh")
     def request_refresh(task_id: str, body: RefreshRequestBody) -> dict[str, Any]:
-        v2_store = _get_store()
         try:
+            v2_store = _get_store()
             if body.dry_run:
                 return v2_store.preview_cooperative_refresh(
                     task_id,
@@ -80,7 +83,7 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-        except (TaskStoreError, LeaseOwnershipError) as exc:
+        except (TaskStoreError, LeaseOwnershipError, WriterEpochRefused) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         result = req.to_dict()
         bus.publish({"type": "task.refresh_requested", **result})
@@ -88,7 +91,10 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
 
     @app.get("/tasks/{task_id}/refresh")
     def get_refresh(task_id: str) -> dict[str, Any]:
-        req = _get_store().get_refresh_request(task_id)
+        try:
+            req = _get_store().get_refresh_request(task_id)
+        except WriterEpochRefused as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         if req is None:
             raise HTTPException(status_code=404, detail=f"no refresh request for task {task_id!r}")
         return req.to_dict()
@@ -97,12 +103,12 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
     def suspend_for_update(
         task_id: str, body: SuspendForUpdateBody, request: Request
     ) -> dict[str, Any]:
-        fencing_guard = getattr(request.app.state, "task_fencing_guard", None)
-        worker_id, _ = resolve_task_authority(
-            request, queue, fencing_guard, task_id, body.worker_id
-        )
-        scope = getattr(request.state, "task_scope", None)
         try:
+            fencing_guard = getattr(request.app.state, "task_fencing_guard", None)
+            worker_id, _ = resolve_task_authority(
+                request, queue, fencing_guard, task_id, body.worker_id
+            )
+            scope = getattr(request.state, "task_scope", None)
             task, req = _get_store().acknowledge_refresh_update(
                 task_id,
                 worker_id,
@@ -116,7 +122,7 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-        except (TaskStoreError, LeaseOwnershipError) as exc:
+        except (TaskStoreError, LeaseOwnershipError, WriterEpochRefused) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         payload: dict[str, Any] = {
             "task_id": task.id,
