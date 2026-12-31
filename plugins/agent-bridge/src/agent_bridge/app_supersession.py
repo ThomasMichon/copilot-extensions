@@ -101,7 +101,7 @@ async def recover_owned_cold(
     manager = getattr(app.state, "session_manager", None)
     if manager is None or manager.is_draining:
         return 0
-    full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
+    full_pass = await recover_owned_exact_after_exit(app, manager, active)
     try:
         recovered = await cold_outages.recover(
             manager, automatic=automatic, confirmed_only=not full_pass,
@@ -223,6 +223,46 @@ async def source_self_retire_ready(
         return False
 
 
+async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, owner: Endpoint) -> bool:
+    """Follow ordinary publication's deferred exact-end pass after native exit and owner proof."""
+    from .config import config_dir
+    from .core_v2.end_startup import recover_startup_end_fences
+    from .core_v2.facade import CoreV2SessionFacade
+    from zdd import routing
+
+    full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
+    expected = getattr(app.state, "cold_predecessor", None)
+    if (
+        not full_pass or getattr(app.state, "independent_runtime_start", False)
+        or not isinstance(manager, CoreV2SessionFacade)
+        or not isinstance(expected, Endpoint) or expected.pid is None or not expected.process_start_time
+        or getattr(app.state, "exact_end_exit_recovery", None) == expected
+    ):
+        return full_pass
+    try:
+        if not await asyncio.to_thread(process_exit.observe_original_exit, expected.pid, expected.process_start_time):
+            return full_pass
+        table = await asyncio.to_thread(routing.read_table, config_dir(), strict=True)
+        if (
+            table is None or table.get("active") != owner.to_dict() or getattr(app.state, "shutting_down", False)
+            or manager.is_draining or getattr(app.state, "exact_end_exit_recovery", None) == expected
+        ):
+            return full_pass
+        app.state.exact_end_exit_recovery = expected
+        try:
+            if await recover_startup_end_fences(manager):
+                return full_pass
+        except BaseException:
+            if app.state.exact_end_exit_recovery == expected:
+                app.state.exact_end_exit_recovery = None
+            raise
+        if app.state.exact_end_exit_recovery == expected:
+            app.state.exact_end_exit_recovery = None
+    except (OSError, ValueError, RuntimeError, NotImplementedError):
+        log.warning("Post-exit exact-end recovery deferred", exc_info=True)
+    return full_pass
+
+
 async def retire_previous_daemon(
     app: FastAPI,
     previous: Endpoint,
@@ -243,6 +283,7 @@ async def retire_previous_daemon(
     from zdd import process_exit
 
     async def recover_after_exit() -> None:
+        app.state.cold_predecessor = previous
         if self_retire_only:
             from .config import config_dir
             from zdd import routing

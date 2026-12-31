@@ -100,18 +100,18 @@ async def test_key_cannot_follow_resume_during_stop_receipt_lookup(
         actor = facade.engine.get_actor(sid)
         assert actor is not None
         original = transport.registrations[sid]
-        attempt = facade._end_stop_attempt
+        attempt = facade._has_end_stop_witness
 
-        async def replace_after_replay(*args: Any, **kwargs: Any) -> str | None:
+        async def replace_after_replay(*args: Any, **kwargs: Any) -> bool:
             result = await attempt(*args, **kwargs)
             if not facade._is_stopping(sid):
                 replacement = replace(original, launch_id="replacement")
                 transport.registrations[sid] = replacement
                 actor._registration, actor._launch_id = replacement, replacement.launch_id
                 facade._sync_record(actor.snapshot())
-            return cast(str | None, result)
+            return cast(bool, result)
 
-        monkeypatch.setattr(facade, "_end_stop_attempt", replace_after_replay)
+        monkeypatch.setattr(facade, "_has_end_stop_witness", replace_after_replay)
         with pytest.raises(TransportUnavailableError, match="launch-changed"):
             await facade.end_session(sid, force=True, dedup_key="old-end")
         assert facade.engine._store.get(scope=f"session:{sid}", dedup_key="old-end") is None

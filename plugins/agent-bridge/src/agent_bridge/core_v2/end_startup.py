@@ -206,6 +206,36 @@ async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
         await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
 
+async def recover_startup_end_fences(facade: CoreV2SessionFacade, *, timeout: float = 1.0) -> bool:
+    """Revisit exact-end custody after a proved predecessor exit, without attaching Hosts."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    records = facade._registry.list_all()
+    preparations = await startup_end_candidates(facade, records, timeout=timeout)
+    if preparations is None:
+        return False
+    candidates = [rec for rec in records if rec.exact_end_phase is not None or rec.session_id in preparations]
+    results = await asyncio.gather(*(
+        wait_startup_end_record(facade, rec, timeout=deadline - loop.time()) for rec in candidates
+    ), return_exceptions=True)
+    if any(isinstance(result, BaseException) for result in results):
+        return False
+    deleting = [rec.session_id for rec in candidates if rec.exact_end_phase == "deleting"]
+    db = facade._legacy_db()
+    if not deleting or db is None:
+        return True
+
+    def split_is_settled() -> bool:
+        return not any(facade._registry.get(sid) is not None and db.get_session(sid) is None for sid in deleting)
+
+    try:
+        return await asyncio.wait_for(
+            facade._engine._coordinator._run_store(split_is_settled), max(0.0, deadline - loop.time()),
+        )
+    except Exception:
+        return False
+
+
 def _finish_transferred(
     facade: CoreV2SessionFacade, sid: str, op: OperationRecord, owner: str,
 ) -> bool:

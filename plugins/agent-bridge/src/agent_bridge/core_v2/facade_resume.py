@@ -252,12 +252,12 @@ class _FacadeResumeMixin:
         lineage = await coordinator._run_store(last_launch, facade._registry, sid)
         return f"{record.created_at.hex()}:{lineage or '-'}"
 
-    async def _end_stop_attempt(self, sid: str, key: str | None, *, internal: bool = False) -> str | None:
+    async def _has_end_stop_witness(self, sid: str, key: str | None, *, internal: bool = False) -> bool:
         from .end_retirement import read_end_stop_witness
 
         facade = cast("CoreV2SessionFacade", self)
-        attempt, _local_teardown = await read_end_stop_witness(facade, sid, key, internal=internal)
-        return attempt
+        attempt, local_teardown = await read_end_stop_witness(facade, sid, key, internal=internal)
+        return attempt is not None or local_teardown
 
     @staticmethod
     async def _discover_idle_end(sid: str, actor: SessionActor) -> None:

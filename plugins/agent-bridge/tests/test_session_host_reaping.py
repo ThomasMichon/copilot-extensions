@@ -271,7 +271,7 @@ async def test_v2_end_rechecks_orphan_after_strict_host_listing(
     monkeypatch.setattr(facade, "_reconcile_pending_receipt_turns", lambda _sid: None)
     monkeypatch.setattr(facade, "_is_adopted_turn_live", AsyncMock(return_value=False))
     monkeypatch.setattr(facade, "_require_current_end_replay", AsyncMock(return_value=None))
-    monkeypatch.setattr(facade, "_end_stop_attempt", AsyncMock(return_value=None))
+    monkeypatch.setattr(facade, "_has_end_stop_witness", AsyncMock(return_value=False))
     monkeypatch.setattr(facade, "_stop_exact_end", stop_after_census)
     monkeypatch.setattr(facade, "_retire_ended_session", retire)
 

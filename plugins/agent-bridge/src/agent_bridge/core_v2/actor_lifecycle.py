@@ -364,26 +364,30 @@ class _SessionActorLifecycleMixin:
                         before_prove()
                         return None
 
+                    async def reserve_local_teardown() -> None:
+                        nonlocal expected_terminal, local_marker
+                        assert dedup_key is not None
+                        marker = {"local_teardown": asdict(reg) if reg is not None else None}
+                        local_marker = marker
+                        marked, interrupted = await run_held(
+                            lambda: coordinator._run_store(
+                                coordinator._store.mark_end_local_teardown, scope=scope, alternate=alternate,
+                                dedup_key=dedup_key, owner=owner, marker=marker,
+                            ),
+                            "exact-end-local-teardown",
+                        )
+                        if interrupted:
+                            raise asyncio.CancelledError
+                        if marked is not True:
+                            raise _EndStopUnconfirmed("session-end-teardown-unconfirmed")
+                        expected_terminal = marker
+
                     try:
                         async def finish_local_teardown() -> None:
-                            nonlocal expected_terminal, local_marker
                             if not dispatched:
                                 check_target(sends_stop=False)
                                 if on_stop is not None and dedup_key is not None and expected_terminal is None:
-                                    marker = {"local_teardown": asdict(reg) if reg is not None else None}
-                                    local_marker = marker
-                                    marked, interrupted = await run_held(
-                                        lambda: coordinator._run_store(
-                                            coordinator._store.mark_end_local_teardown, scope=scope, alternate=alternate,
-                                            dedup_key=dedup_key, owner=owner, marker=marker,
-                                        ),
-                                        "exact-end-local-teardown",
-                                    )
-                                    if interrupted:
-                                        raise asyncio.CancelledError
-                                    if marked is not True:
-                                        raise _EndStopUnconfirmed("session-end-teardown-unconfirmed")
-                                    expected_terminal = marker
+                                    await reserve_local_teardown()
                                     check_target(sends_stop=False)
                                 begin_dispatch()
                             actor._state = SessionState.STOPPED
@@ -417,6 +421,8 @@ class _SessionActorLifecycleMixin:
                                 raise asyncio.CancelledError
                             if not reserved:
                                 raise _EndStopUnconfirmed("session-end-another-attempt-pending")
+                        elif reg is None and dedup_key is not None and expected_terminal is None:
+                            await reserve_local_teardown()
                         if retain_assignment is not None:
                             async def hold_or_defer() -> int | SessionBusyError:
                                 try:

@@ -1215,9 +1215,10 @@ async def test_uncertain_local_teardown_write_reconciles_only_its_exact_owned_re
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cached_registration", [False, True])
+@pytest.mark.parametrize("retry_mode", ["normal", "idle", "native"])
 async def test_local_teardown_crash_retains_custody_and_retries_without_a_stop(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached_registration: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached_registration: bool, retry_mode: str,
 ) -> None:
     class AbsentHost(_FakeTransport):
         async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Any) -> bool:
@@ -1235,6 +1236,8 @@ async def test_local_teardown_crash_retains_custody_and_retries_without_a_stop(
         await before.start_session(session_id=sid, cwd=str(tmp_path))
         if not cached_registration:
             await before.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        if retry_mode == "native":
+            scope, key = f"unkeyed-end:{sid}", await before._internal_end_key(sid)
         stops_before = transport.stop_calls
         assert db.reserve_worktree_ownership("retained-local", sid, now=time.time())
         before._registry.enqueue_pending_prompt(sid, "remove only after the witness", caller_id=None)
@@ -1248,7 +1251,10 @@ async def test_local_teardown_crash_retains_custody_and_retries_without_a_stop(
 
         monkeypatch.setattr(store, "complete_end_stop", interrupted_commit)
         with pytest.raises(asyncio.CancelledError):
-            await before.end_session(sid, force=True, dedup_key=key)
+            if retry_mode == "native":
+                await before.end_session_exact_v2(sid, f"acp-{sid}")
+            else:
+                await before.end_session(sid, force=True, dedup_key=key)
     finally:
         await before.shutdown_core_v2()
         db.close()
@@ -1258,9 +1264,108 @@ async def test_local_teardown_crash_retains_custody_and_retries_without_a_stop(
         assert await after.reattach_session_hosts() == 0
         assert db.exact_end_worktree_held(sid)
         assert db.get_worktree_ownership("retained-local") is not None
-        ended = await after.end_session(sid, force=True, dedup_key=key)
-        assert ended.status.value == "ended" and transport.stop_calls == stops_before
+        if retry_mode == "native":
+            native = await after.end_session_exact_v2(sid, f"acp-{sid}", if_idle=True)
+            assert native.session_id == sid and after._registry.is_ended(sid)
+        else:
+            end = after.end_session_if_idle if retry_mode == "idle" else after.end_session
+            ended = await end(sid, dedup_key=key)
+            assert ended.status.value == "ended"
+        assert transport.stop_calls == stops_before
         assert db.get_worktree_ownership("retained-local") is None
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("if_idle", [False, True])
+async def test_absence_only_end_does_not_hold_assignment_if_reattach_already_won(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]], tmp_path: Path, if_idle: bool,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, key = "absent-with-reattach-admitted", "exact-end"
+    scope = f"session:{sid}"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        await facade.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        assert db.reserve_worktree_ownership("reattach-owned", sid, now=time.time())
+        if not if_idle:
+            facade._registry.enqueue_pending_prompt(sid, "retain until end wins admission", caller_id=None)
+        end = facade.end_session_if_idle if if_idle else facade.end_session
+        store = facade.engine._store
+        assert store.reserve_reattach_admission(
+            scope=scope, alternate=f"unkeyed-end:{sid}", owner="reader",
+            birth={"pid": 1, "ticks": 1, "boot": "unqualified", "pidns": "synthetic"},
+        )
+        with pytest.raises(TransportUnavailableError, match="teardown-unconfirmed"):
+            await end(sid, dedup_key=key, force=not if_idle)
+        assert not db.exact_end_worktree_held(sid)
+        assert facade._require_record(sid).exact_end_phase is None
+        assert facade._registry.count_pending_prompts(sid) == int(not if_idle)
+        pending = store.get(scope=scope, dedup_key=key)
+        assert pending is not None and pending.result is None
+        assert store.finish_reattach_admission(scope=scope, owner="reader")
+        ended = await end(sid, dedup_key=key, force=not if_idle)
+        assert ended.status.value == "ended" and transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_startup_revisits_split_deletion_only_after_native_exit(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from zdd import diagnostics, process_exit, routing
+    from agent_bridge import app as bridge_app, cold_outages
+
+    transport = _FakeTransport()
+    sid = "legacy-delete-committed"
+    before, db = reopen_facade(transport)
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        transport.registrations.pop(sid)
+        persist_fence(before._registry, sid, "deleting")
+        db.delete_session(sid, release_ownership=True)
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        assert await after.reattach_session_hosts(recover_cold=False) == 0
+        assert after._require_record(sid).exact_end_phase == "deleting"
+        route = tmp_path / "routing"
+        route.mkdir()
+        monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(route))
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+        previous = routing.publish_active(
+            route, bind="127.0.0.1", port=31000, pid=300, process_start_time="300",
+        )
+        successor, _ = routing.publish_active_with_previous(
+            route, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
+        )
+        exited = False
+
+        def proof(pid: int, birth: str) -> bool:
+            assert (pid, birth) == (300, "300")
+            return exited
+
+        monkeypatch.setattr(process_exit, "observe_original_exit", proof)
+        monkeypatch.setattr(cold_outages, "recover", AsyncMock(return_value=0))
+        app = FastAPI()
+        app.state.ready = True
+        app.state.session_manager = after
+        app.state.cold_predecessor = previous
+        await bridge_app._recover_owned_cold(app, successor)
+        assert after.exact_end_cutover_blocked()
+        exited = True
+        await bridge_app._recover_owned_cold(app, successor)
+        assert after._registry.is_ended(sid) and not after.exact_end_cutover_blocked()
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
         db.close()

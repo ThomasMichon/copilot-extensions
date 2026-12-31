@@ -94,9 +94,9 @@ class _FacadeNativeCompatMixin:
                 if replay is not None:
                     return replay
                 if if_idle:
-                    attempted = await facade._end_stop_attempt(sid, key, internal=True)
+                    recovering_end = await facade._has_end_stop_witness(sid, key, internal=True)
                     absence_only = actor.driver is None
-                    if attempted is None:
+                    if not recovering_end:
                         if absence_only and (fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled):
                             await facade._discover_idle_end(sid, actor)
                         if fresh.state is SessionState.RUNNING or await facade._is_adopted_turn_live(sid, actor):

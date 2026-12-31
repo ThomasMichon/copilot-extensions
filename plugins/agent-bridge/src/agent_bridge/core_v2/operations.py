@@ -550,14 +550,17 @@ class OperationStore:
                 "AND json_type(result_json,'$.recovery') IS NULL",
                 (encoded, time.time(), scope, dedup_key, owner),
             )
-        return self._write_end_result(
-            "UPDATE v2_operations SET result_json=?, updated_at=?" + where
-            + " AND result_json IS NULL "
-            "AND NOT EXISTS (SELECT 1 FROM v2_reattach_admission WHERE scope IN (?,?)) "
-            "AND NOT EXISTS (SELECT 1 FROM v2_operations AS competing WHERE scope IN (?,?) "
-            "AND kind='end-stop' AND status='pending' AND result_json IS NOT NULL)",
-            (encoded, time.time(), scope, dedup_key, scope, alternate, scope, alternate),
-        )
+        from agent_bridge.db_end_retirement import exact_end_writer_admission
+
+        with exact_end_writer_admission(self.end_writer_route):
+            return self._write_end_result(
+                "UPDATE v2_operations SET result_json=?, updated_at=?" + where
+                + " AND result_json IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM v2_reattach_admission WHERE scope IN (?,?)) "
+                "AND NOT EXISTS (SELECT 1 FROM v2_operations AS competing WHERE scope IN (?,?) "
+                "AND kind='end-stop' AND status='pending' AND result_json IS NOT NULL)",
+                (encoded, time.time(), scope, dedup_key, scope, alternate, scope, alternate),
+            )
 
     def recoverable_end_keys(self, keyed_scopes: dict[str, str]) -> set[str]:
         with self._lock:
@@ -566,7 +569,8 @@ class OperationStore:
                 "ON op.scope = wanted.key AND op.dedup_key = wanted.value "
                 "WHERE op.kind = 'end-stop' AND (op.status = 'succeeded' OR "
                 "(op.status = 'pending' AND CASE WHEN json_valid(op.result_json) "
-                "THEN json_type(op.result_json, '$.attempted') = 'object' ELSE 0 END))",
+                "THEN json_type(op.result_json, '$.attempted') = 'object' "
+                "OR json_type(op.result_json, '$.local_teardown') IN ('object', 'null') ELSE 0 END))",
                 (json.dumps(keyed_scopes),),
             ).fetchall()
         return {str(row[0]) for row in rows}

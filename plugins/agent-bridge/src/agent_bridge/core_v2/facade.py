@@ -815,7 +815,7 @@ class CoreV2SessionFacade(
             await self._require_current_end_replay(sid, dedup_key, require_known_target=True, internal=_internal_end)
             if _require_end_stop else None
         )
-        recovering_end = _require_end_stop and await self._end_stop_attempt(sid, dedup_key, internal=_internal_end) is not None
+        recovering_end = _require_end_stop and await self._has_end_stop_witness(sid, dedup_key, internal=_internal_end)
         can_adopt_for_stop = not reap_host and not _automatic_reap and cancel_turn
 
         def require_stop_not_busy() -> None:
@@ -969,18 +969,18 @@ class CoreV2SessionFacade(
                 if replay is not None:
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement)
                 actor = await self._ensure_actor_for_record(fresh)
-                already_attempted = await self._end_stop_attempt(sid, key, internal=internal)
+                recovering_end = await self._has_end_stop_witness(sid, key, internal=internal)
                 absence_only = actor.driver is None
-                if already_attempted is None and absence_only and (
+                if not recovering_end and absence_only and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled
                 ):
                     await self._discover_idle_end(sid, actor)
-                if already_attempted is None and (sid in self._reattach_pending or await self._is_adopted_turn_live(sid, actor)):
+                if not recovering_end and (sid in self._reattach_pending or await self._is_adopted_turn_live(sid, actor)):
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
                 discovered = actor.snapshot()
                 if (
-                    dedup_key is not None and already_attempted is None
+                    dedup_key is not None and not recovering_end
                     and discovered.launch_id is not None and discovered.launch_id != fresh.launch_id
                 ):
                     self._sync_record(discovered, preserve_ownership=True)
