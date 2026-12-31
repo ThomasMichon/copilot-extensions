@@ -826,6 +826,14 @@ class FederationSpokeClient:
                     elif ftype == "state_delta":
                         resp = await client.post(f"{base_prefix}/delta", json=payload)
                         resp.raise_for_status()
+                        if self._on_bridge_inventory_resync is not None:
+                            with contextlib.suppress(ValueError):
+                                body = resp.json()
+                                if (
+                                    isinstance(body, dict)
+                                    and body.get("resync_bridge_inventory") is True
+                                ):
+                                    self._on_bridge_inventory_resync()
                     elif ftype in {"session_event", "live_session_event"}:
                         resp = await client.post(f"{base_prefix}/events", json=[payload])
                         resp.raise_for_status()
@@ -846,6 +854,14 @@ class FederationSpokeClient:
                         f"{base_prefix}/heartbeat", json={"epoch": self.epoch}
                     )
                     resp.raise_for_status()
+                    if self._on_bridge_inventory_resync is not None:
+                        with contextlib.suppress(ValueError):
+                            body = resp.json()
+                            if (
+                                isinstance(body, dict)
+                                and body.get("resync_bridge_inventory") is True
+                            ):
+                                self._on_bridge_inventory_resync()
 
             async def _commands_loop() -> None:
                 sse_timeout = httpx.Timeout(

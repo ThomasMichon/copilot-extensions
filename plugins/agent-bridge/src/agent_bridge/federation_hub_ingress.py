@@ -238,8 +238,17 @@ async def spoke_http_delta(
     _require_spoke_auth(request, spoke_id=spoke_id)
     if frame.spoke_id != spoke_id:
         raise HTTPException(status_code=400, detail="spoke_id mismatch")
-    accepted = _hub_store(request.app).apply_delta(frame)
+    store = _hub_store(request.app)
+    accepted = store.apply_delta(frame)
     if not accepted:
+        if (
+            frame.kind == "bridge_inventory"
+            and frame.action == "upsert"
+            and isinstance(frame.item, dict)
+            and frame.item.get("lease_renew") is True
+            and store.needs_bridge_inventory_baseline(spoke_id, epoch=frame.epoch)
+        ):
+            return {"ok": False, "resync_bridge_inventory": True}
         raise HTTPException(status_code=409, detail="Stale or unregistered spoke epoch")
     return {"ok": True}
 
@@ -282,9 +291,13 @@ async def spoke_http_heartbeat(
             effective_epoch = raw_epoch.strip()
     if not effective_epoch:
         raise HTTPException(status_code=422, detail="epoch is required")
-    if not _hub_store(request.app).record_heartbeat(spoke_id, epoch=effective_epoch):
+    store = _hub_store(request.app)
+    if not store.record_heartbeat(spoke_id, epoch=effective_epoch):
         raise HTTPException(status_code=409, detail="Stale or unregistered spoke epoch")
-    return PongFrame(spoke_id=spoke_id).model_dump(mode="json")
+    needs_resync = store.needs_bridge_inventory_baseline(spoke_id, epoch=effective_epoch)
+    return PongFrame(
+        spoke_id=spoke_id, resync_bridge_inventory=needs_resync
+    ).model_dump(mode="json")
 
 
 @ingress_router.get("/api/v1/federation/spokes/{spoke_id}/commands")

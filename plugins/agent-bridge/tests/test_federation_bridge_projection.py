@@ -1263,6 +1263,161 @@ async def test_hosts_query_normalizes_spoke_id_and_queue_saturation_backs_off() 
         delay_after_inv_reject = pub.next_deadline_delay(time.monotonic(), max_wait_s=60.0)
         assert 0.1 < delay_after_inv_reject <= 0.45
 
+        # Drain queue -> establish baseline -> fail with full queue -> recover unchanged (no-op).
+        spoke_client._clear_outbound()
+        sample_mode["fail"] = False
+        await pub.sync(asgi, generation=1, current_generation=lambda: 1, force_full=False)
+        assert pub._rev == 1
+        assert pub._prev_semantic is not None
+        spoke_client._clear_outbound()
+        for i in range(16):
+            assert spoke_client.enqueue_frame({"type": "ping", "spoke_id": f"fill2-{i}"})
+        sample_mode["fail"] = True
+        await pub.sync(asgi, generation=1, current_generation=lambda: 1, force_full=False)
+        assert pub._retry_after_mono is not None
+        sample_mode["fail"] = False
+        await pub.sync(asgi, generation=1, current_generation=lambda: 1, force_full=False)
+        assert pub._retry_after_mono is None
+        assert pub.next_deadline_delay(time.monotonic(), max_wait_s=60.0) > 1.0
+
+
+@pytest.mark.asyncio
+async def test_hosts_selector_detects_ambiguous_route_and_http_fallback_resyncs() -> None:
+    import httpx
+
+    # 1. Both hosts=spoke-a and hosts=box-a must detect ambiguous_spoke_route across claimants.
+    cfg = FederationHubConfig(
+        hub_id="hub-ambig-http",
+        caller_token="caller-secret",  # noqa: S106
+        spoke_token="spoke-secret",  # noqa: S106
+        heartbeat_timeout_s=5.0,
+    )
+    hub_app = create_hub_app(cfg)
+    store: FederationHubStore = hub_app.state.hub_store
+    _register_capable_spoke(store, spoke_id="spoke-a", machine="box-a", route_host="box-a")
+    _register_capable_spoke(store, spoke_id="spoke-b", machine="box-a", route_host="box-a")
+    http_client = TestClient(hub_app)
+    caller_headers = {"Authorization": "Bear" + "er caller-secret"}
+    for query in ("hosts=spoke-a", "hosts=box-a"):
+        resp = http_client.get(f"/api/v1/bridges?{query}", headers=caller_headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["complete"] is False
+        assert body["complete_strict"] is False
+        assert body["sources"]["hosts"]["box-a"]["reason"] == "ambiguous_spoke_route"
+        assert sorted(body["sources"]["hosts"]["box-a"]["conflicting_spokes"]) == [
+            "spoke-a",
+            "spoke-b",
+        ]
+
+    # 2. HTTP fallback propagates resync_bridge_inventory via heartbeat and delta without 409.
+    hub_cfg2 = FederationHubConfig(
+        hub_id="hub-http-resync",
+        caller_token="caller-secret",  # noqa: S106
+        spoke_token="spoke-secret",  # noqa: S106
+        heartbeat_timeout_s=5.0,
+    )
+    hub_app2 = create_hub_app(hub_cfg2)
+    store2: FederationHubStore = hub_app2.state.hub_store
+
+    local_app = FastAPI()
+    local_app.state.auth_token = "local-tok"  # noqa: S105
+    local_app.state.topology_ready = True
+    local_app.state.resolver = None
+    local_app.state.session_manager = None
+    local_app.state.live_event_store = None
+
+    @local_app.get("/api/v1/sessions")
+    async def _sessions() -> dict[str, Any]:
+        return {"sessions": []}
+
+    @local_app.get("/api/v1/live-sessions")
+    async def _live_sessions() -> dict[str, Any]:
+        return {"live_sessions": []}
+
+    @local_app.get("/api/v1/bridges")
+    async def _bridges(local_only: bool = False) -> dict[str, Any]:
+        assert local_only is True
+        return _fresh_local_report(
+            host="box-fb",
+            machine="box-fb",
+            bridges=[_bridge_row(handle="wt-fb", machine="box-fb")],
+        )
+
+    @asynccontextmanager
+    async def _reject_ws(_url: str, _headers: dict[str, str]) -> Any:
+        err = RuntimeError("no ws")
+        setattr(err, "status_code", 426)
+        raise err
+        yield  # pragma: no cover
+
+    def _http_factory(headers: dict[str, str]) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=hub_app2),
+            base_url="http://hub.local",
+            headers=headers,
+        )
+
+    spoke_cfg = FederationSpokeConfig(
+        endpoint="http://hub.local",
+        token="spoke-secret",  # noqa: S106
+        spoke_id="spoke-fb",
+        machine="box-fb",
+        route_host="box-fb",
+        heartbeat_interval_s=1.0,
+        snapshot_interval_s=0.0,
+    )
+    runtime = FederationSpokeRuntime(
+        local_app,
+        spoke_cfg,
+        epoch="ep-fb-1",
+        ws_connector=_reject_ws,
+        http_client_factory=_http_factory,
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=60.0,
+    )
+    runtime._bridge_inventory.full_refresh_interval_s = 600.0
+    runtime.start()
+    try:
+        assert await runtime.client.wait_connected(timeout=3.0)
+        assert runtime.client.transport_mode == "http_sse"
+        # Wait for initial HTTP bridge_inventory upload.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if store2.project_bridges_fleet()["complete"] is True:
+                break
+            await asyncio.sleep(0.05)
+        assert store2.project_bridges_fleet()["complete"] is True
+
+        # Reap stale -> heal via HTTP heartbeat (must return resync_bridge_inventory=True) -> republish.
+        spoke_rec = store2._spokes["spoke-fb"]
+        assert store2.reap_liveness(now=spoke_rec.last_heartbeat_at + 10.0)["staled"] == 1
+        assert store2.project_bridges_fleet()["complete"] is False
+
+        # Send a lease_renew via HTTP fallback -> must return 200 resync_bridge_inventory=True (not 409)
+        # and trigger immediate full republish while keeping transport_mode == "http_sse".
+        assert store2.record_heartbeat("spoke-fb", epoch="ep-fb-1")
+        assert runtime.client.enqueue_bridge_inventory(
+            BridgeInventoryPublication(
+                revision=runtime._bridge_inventory._rev + 1,
+                lease_renew=True,
+                source_ages={"managed": 0.1},
+            ),
+            action="upsert",
+        )
+        runtime._bridge_inventory._rev += 1
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if store2.project_bridges_fleet()["complete"] is True:
+                break
+            await asyncio.sleep(0.05)
+        assert store2.project_bridges_fleet()["complete"] is True
+        assert runtime.client.connected is True
+        assert runtime.client.transport_mode == "http_sse"
+    finally:
+        await runtime.stop()
+
+
 
 
 

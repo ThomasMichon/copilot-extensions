@@ -353,6 +353,15 @@ def project_hub_bridges_report(
         if only_hosts
         else None
     )
+    spoke_id_to_route_cf: dict[str, str] = {
+        spoke.spoke_id.casefold(): spoke_route_host(spoke).casefold()
+        for spoke in spokes
+    }
+    selected_routes_cf = (
+        {spoke_id_to_route_cf.get(item, item) for item in only_set}
+        if only_set is not None
+        else None
+    )
     excluded_set = {item.strip().casefold() for item in excluded_hosts if item and item.strip()}
     excluded_list: list[str] = []
     excluded_spoke_routes_cf: set[str] = set()
@@ -360,16 +369,10 @@ def project_hub_bridges_report(
     # Group spokes by casefolded route_host to detect duplicate/ambiguous route claims.
     by_route_cf: dict[str, list[SpokeRecord]] = {}
     canonical_route: dict[str, str] = {}
-    spoke_id_to_route_cf: dict[str, str] = {}
     for spoke in sorted(spokes, key=lambda s: s.spoke_id):
         route_key = spoke_route_host(spoke)
         route_cf = route_key.casefold()
-        spoke_id_to_route_cf[spoke.spoke_id.casefold()] = route_cf
-        if (
-            only_set is not None
-            and route_cf not in only_set
-            and spoke.spoke_id.casefold() not in only_set
-        ):
+        if selected_routes_cf is not None and route_cf not in selected_routes_cf:
             continue
         if (
             (exclude_spoke_id is not None and spoke.spoke_id == exclude_spoke_id)

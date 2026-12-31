@@ -202,6 +202,7 @@ class BridgeInventoryPublisher:
             return
         if generation != current_generation():
             return
+        self._retry_after_mono = None
         semantic = normalize_semantic_report(report)
         remaining_s = min_remaining_validity(report, elapsed_s)
         full_refresh_due = (
