@@ -48,6 +48,7 @@ def _make_complete_slot(
     receipt_version: str | None = None,
     receipt_state: str = "installed",
     with_interpreter: bool = True,
+    supports_auto_adopt_request: bool = True,
 ) -> Path:
     slot = install_root / "versions" / version
     slot.mkdir(parents=True, exist_ok=True)
@@ -72,6 +73,17 @@ def _make_complete_slot(
         py = slot / rel
         py.parent.mkdir(parents=True, exist_ok=True)
         py.write_bytes(b"stub-python")
+    sp_rel = (
+        Path(".venv/Lib/site-packages/agent_bridge/venue_cli.py")
+        if platform_name == "win32"
+        else Path(".venv/lib/python3.12/site-packages/agent_bridge/venue_cli.py")
+    )
+    venue_cli = slot / sp_rel
+    venue_cli.parent.mkdir(parents=True, exist_ok=True)
+    if supports_auto_adopt_request:
+        venue_cli.write_text('parser.add_argument("--auto-adopt-request")\n', encoding="utf-8")
+    else:
+        venue_cli.write_text('parser.add_argument("--reconcile-serving")\n', encoding="utf-8")
     return slot
 
 
@@ -135,6 +147,141 @@ def test_settings_respect_kill_switch_and_subdaemon(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("AGENT_BRIDGE_AUTO_ADOPT", "1")
     monkeypatch.setattr(auto_adopt, "is_subdaemon", lambda: True)
     assert auto_adopt.auto_adopt_settings().enabled is False
+
+
+def test_pid_alive_uses_windows_safe_diagnostics_never_os_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _forbidden_kill(_pid: int, _sig: int) -> None:
+        raise AssertionError("os.kill must never be called for PID liveness checks")
+
+    monkeypatch.setattr(os, "kill", _forbidden_kill)
+    monkeypatch.setattr(diagnostics, "_pid_alive", lambda _pid: True)
+    assert auto_adopt._pid_alive(12345) is True
+
+    monkeypatch.setattr(diagnostics, "_pid_alive", lambda _pid: False)
+    assert auto_adopt._pid_alive(12345) is False
+
+    def _boom(_pid: int) -> bool:
+        raise OSError("probe failed")
+
+    monkeypatch.setattr(diagnostics, "_pid_alive", _boom)
+    assert auto_adopt._pid_alive(12345) is True
+
+
+def test_evaluate_defers_historical_slot_without_auto_adopt_request_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    _, root = _setup_app_root(tmp_path, selected_version=None)
+    historical = f"1.99.0+source.{'b' * 40}.{'2' * 16}"
+    _make_complete_slot(
+        root, historical, platform_name="win32", supports_auto_adopt_request=False,
+    )
+    (root / "current-version").write_text(historical, encoding="utf-8")
+    ev = evaluate_auto_adopt_candidate(
+        running_version=f"1.99.0+source.{'a' * 40}.{'1' * 16}",
+        install_root=root,
+        config_root=root,
+        platform_name="win32",
+    )
+    assert ev.state == "deferred"
+    assert ev.reason == "target_slot_unsupported"
+    assert ev.plan is None
+
+
+def test_spawn_retains_request_on_uncertain_error_and_retries_confirmed_preadmission_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = AutoAdoptPlan(
+        install_root=tmp_path,
+        config_root=tmp_path,
+        target_version="1.99.1",
+        slot_dir=tmp_path / "versions" / "1.99.1",
+        slot_python=Path(sys.executable),
+        incumbent_pid=os.getpid(),
+        incumbent_process_start_time="123456789",
+        incumbent_generation=1,
+        incumbent_version="1.99.0",
+    )
+    settings = AutoAdoptSettings(
+        enabled=True,
+        initial_delay_seconds=0.05,
+        poll_seconds=0.05,
+        health_timeout_seconds=10.0,
+        drain_timeout_seconds=2.0,
+        backoff_base_seconds=0.05,
+        backoff_max_seconds=0.1,
+    )
+
+    class _UncertainError(RuntimeError):
+        process_created = True
+        cleanup_confirmed = False
+        admission_sent = False
+
+    class _SettledPreAdmissionError(RuntimeError):
+        process_created = True
+        cleanup_confirmed = True
+        admission_sent = False
+
+    import agent_bridge.service_process_cli as spc
+
+    # 1. Uncertain spawn error must retain the written request file.
+    def _raise_uncertain(*_a: Any, **_k: Any) -> Any:
+        raise _UncertainError("broker lost")
+
+    monkeypatch.setattr(spc, "_launch_bridge_daemon", _raise_uncertain)
+    uncertain_id = "1" * 32
+    with pytest.raises(_UncertainError):
+        auto_adopt.spawn_auto_adopt_reconcile(plan, attempt_id=uncertain_id, settings=settings)
+    assert (tmp_path / f"auto-adopt-request-{uncertain_id}.json").exists()
+
+    # 2. Confirmed pre-admission cleanup removes the request file and allows retry backoff.
+    def _raise_settled(*_a: Any, **_k: Any) -> Any:
+        raise _SettledPreAdmissionError("child cleaned up before admission")
+
+    monkeypatch.setattr(spc, "_launch_bridge_daemon", _raise_settled)
+    settled_id = "2" * 32
+    with pytest.raises(_SettledPreAdmissionError):
+        auto_adopt.spawn_auto_adopt_reconcile(plan, attempt_id=settled_id, settings=settings)
+    assert not (tmp_path / f"auto-adopt-request-{settled_id}.json").exists()
+
+    calls = {"n": 0}
+
+    def _fake_eval() -> AutoAdoptEvaluation:
+        return AutoAdoptEvaluation(
+            state="ready", reason=None, target_version="1.99.1", plan=plan,
+        )
+
+    def _retryable_spawn(*_a: Any, **_k: Any) -> Any:
+        calls["n"] += 1
+        raise _SettledPreAdmissionError("child cleaned up before admission")
+
+    monkeypatch.setattr(auto_adopt, "evaluate_auto_adopt_candidate", _fake_eval)
+    monkeypatch.setattr(auto_adopt, "spawn_auto_adopt_reconcile", _retryable_spawn)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            ready=True,
+            shutting_down=False,
+            uvicorn_server=SimpleNamespace(should_exit=False),
+            session_manager=SimpleNamespace(is_draining=False),
+            auto_adopt_status=default_auto_adopt_status(enabled=True),
+        )
+    )
+
+    async def _exercise() -> None:
+        task = asyncio.create_task(run_auto_adopt_loop(cast(Any, app), None, settings=settings))
+        try:
+            deadline = time.monotonic() + 2.0
+            while calls["n"] < 2 and time.monotonic() < deadline:
+                await asyncio.sleep(0.03)
+            assert calls["n"] >= 2
+            assert app.state.auto_adopt_status["state"] == "backoff"
+        finally:
+            task.cancel()
+            await task
+
+    asyncio.run(_exercise())
 
 
 def test_reason_sanitization_never_exposes_session_ids(tmp_path: Path) -> None:

@@ -507,6 +507,8 @@ def _cmd_deploy(
             class _LeasedRoutingProxy:
                 """Hold installer publication lease outside routing lock on forward publish only."""
 
+                _wrapped = routing
+
                 def __getattr__(self, name: str) -> Any:
                     return getattr(routing, name)
 

@@ -98,6 +98,7 @@ _ALLOWED_OUTCOME_REASONS = frozenset({
     "slot_interpreter_missing",
     "slot_invalid",
     "slot_missing_or_invalid",
+    "target_slot_unsupported",
     "update_in_progress",
     "retained_cutover_breadcrumb",
     "relation_current",
@@ -362,18 +363,13 @@ def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     try:
-        import psutil
-
-        return bool(psutil.pid_exists(pid))
+        return bool(diagnostics._pid_alive(pid))
     except Exception:
-        log.debug("psutil.pid_exists unavailable for pid %d", pid, exc_info=True)
-    try:
-        os.kill(pid, 0)
+        # Fail closed: if liveness cannot be observed safely (never calling
+        # os.kill(pid, 0) on Windows, which calls TerminateProcess), treat the
+        # fence owner as alive so migration fences are never bypassed.
+        log.debug("zdd.diagnostics._pid_alive unavailable for pid %d", pid, exc_info=True)
         return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
 
 
 def _suite_root_for(install_root: Path) -> Path | None:
@@ -455,6 +451,65 @@ def _read_strict_current_version(install_root: Path) -> tuple[str | None, str | 
     return value, None
 
 
+def _slot_site_packages_dirs(slot: Path) -> list[Path]:
+    """Return candidate ``site-packages`` directories inside *slot*."""
+    dirs: list[Path] = []
+    for base in (slot / ".venv", slot):
+        win_sp = base / "Lib" / "site-packages"
+        if win_sp.is_dir():
+            dirs.append(win_sp)
+        lib_dir = base / "lib"
+        if lib_dir.is_dir():
+            try:
+                for entry in sorted(lib_dir.iterdir()):
+                    sp = entry / "site-packages"
+                    if sp.is_dir():
+                        dirs.append(sp)
+            except OSError:
+                continue
+    return dirs
+
+
+def _slot_supports_auto_adopt_request(slot: Path) -> bool:
+    """True only when the selected slot's ``agent_bridge.venue_cli`` supports pinned requests.
+
+    Historical builds at the same base package version can pass ``different_build``
+    while predating ``--auto-adopt-request``. Inspect the slot's installed
+    ``venue_cli.py`` (or ``.pth``-referenced source tree) read-only without
+    spawning a child process; fail closed when support cannot be confirmed.
+    """
+    candidates: list[Path] = []
+    for sp in _slot_site_packages_dirs(slot):
+        direct = sp / "agent_bridge" / "venue_cli.py"
+        if direct.is_file():
+            candidates.append(direct)
+        try:
+            for pth in sorted(sp.glob("*.pth")):
+                if not pth.is_file():
+                    continue
+                for line in pth.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    raw = line.strip()
+                    if not raw or raw.startswith("#") or raw.startswith("import "):
+                        continue
+                    target = Path(raw)
+                    if not target.is_absolute():
+                        target = sp / target
+                    cand = target / "agent_bridge" / "venue_cli.py"
+                    if cand.is_file():
+                        candidates.append(cand)
+        except OSError:
+            continue
+    for venue_cli_path in candidates:
+        try:
+            if "--auto-adopt-request" in venue_cli_path.read_text(
+                encoding="utf-8", errors="ignore",
+            ):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _verify_complete_slot(
     install_root: Path,
     version: str,
@@ -519,6 +574,8 @@ def _verify_complete_slot(
                     continue
     if slot_python is None:
         return None, None, "slot_interpreter_missing"
+    if not _slot_supports_auto_adopt_request(slot):
+        return None, None, "target_slot_unsupported"
     return slot, slot_python, None
 
 
@@ -746,6 +803,18 @@ def _build_child_env(plan: AutoAdoptPlan) -> dict[str, str]:
     return env
 
 
+def _spawn_error_is_settled_no_effect(exc: BaseException) -> bool:
+    """True when a spawn error proves no detached helper survived past admission."""
+    process_created = getattr(exc, "process_created", None)
+    if process_created is False:
+        return True
+    return (
+        process_created is True
+        and getattr(exc, "cleanup_confirmed", None) is True
+        and getattr(exc, "admission_sent", None) is False
+    )
+
+
 def spawn_auto_adopt_reconcile(
     plan: AutoAdoptPlan,
     *,
@@ -788,11 +857,14 @@ def spawn_auto_adopt_reconcile(
             log_path=plan.install_root / "agent-bridge-auto-adopt.log",
             stderr_log_path=plan.install_root / "agent-bridge-auto-adopt-err.log",
         )
-    except Exception:
-        try:
-            request_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    except Exception as exc:
+        # Retain the request file whenever a detached helper may still be alive
+        # so it can read and clean up its own claimed request.
+        if _spawn_error_is_settled_no_effect(exc):
+            try:
+                request_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
@@ -1018,7 +1090,7 @@ async def run_auto_adopt_loop(
                         settings=cfg,
                     )
                 except Exception as exc:
-                    if getattr(exc, "process_created", None) is not False:
+                    if not _spawn_error_is_settled_no_effect(exc):
                         uncertain_blocked = True
                         status.update(
                             state="blocked",
