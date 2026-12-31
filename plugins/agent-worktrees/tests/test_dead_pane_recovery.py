@@ -271,12 +271,17 @@ def test_retire_dead_psmux_session_vetoes_before_sending_any_kill(
     expected_reason: str,
 ) -> None:
     kills: list[tuple[str, str]] = []
+
+    def _record_kill(sess: str, pane: str) -> bool:
+        kills.append((sess, pane))
+        return True
+
     ok, reason = dpr.retire_dead_psmux_session(
         "demo-dead-1234",
         expected_incarnation="$1:100",
         expected_pane_ids=frozenset({"%0"}),
         observe_mux=lambda _s: second_obs,
-        kill_pane=lambda s, p: kills.append((s, p)) or True,
+        kill_pane=_record_kill,
         confirm_timeout_s=0.1,
         poll_s=0.01,
     )
@@ -291,12 +296,16 @@ def test_retire_dead_psmux_session_fails_closed_on_partial_or_unknown_post_kill(
     def _obs(_s: str) -> Observation:
         return next(observations, Observation("unknown", "post-kill-lost"))
 
+    def _record_kill(sess: str, pane: str) -> bool:
+        kills.append((sess, pane))
+        return True
+
     ok, reason = dpr.retire_dead_psmux_session(
         "demo-dead-1234",
         expected_incarnation="$1:100",
         expected_pane_ids=frozenset({"%0"}),
         observe_mux=_obs,
-        kill_pane=lambda s, p: kills.append((s, p)) or True,
+        kill_pane=_record_kill,
         confirm_timeout_s=0.05,
         poll_s=0.01,
     )
@@ -363,30 +372,34 @@ def test_embody_resume_head_recovers_positively_dead_pane_on_exact_same_head(
     spawned: list[dict[str, Any]] = []
     prepared_resume: list[str | None] = []
 
+    def _fake_retire(
+        wt_id: str,
+        *,
+        expected_incarnation: str,
+        expected_pane_ids: frozenset[str],
+        **_k: Any,
+    ) -> tuple[bool, str]:
+        kills.append((expected_incarnation, ",".join(sorted(expected_pane_ids))))
+        state["obs"] = Observation("absent")
+        return True, "retired"
+
     monkeypatch.setattr(dpr, "embody_mux_occupancy", lambda _w: dpr.classify_observation(state["obs"]))
-    monkeypatch.setattr(
-        dpr, "retire_dead_psmux_session",
-        lambda wt_id, *, expected_incarnation, expected_pane_ids, **k: (
-            kills.append((expected_incarnation, ",".join(sorted(expected_pane_ids)))),
-            state.update(obs=Observation("absent")),
-            (True, "retired"),
-        )[-1],
-    )
+    monkeypatch.setattr(dpr, "retire_dead_psmux_session", _fake_retire)
     orig_prepare = embody_completion.prepare_mux_command
 
     def _spy_prepare(cmd: list[str], rp: Path, **kw: Any) -> list[str]:
         prepared_resume.append(kw.get("native_resume_session"))
         return orig_prepare(cmd, rp, **kw)
 
+    def _fake_spawn(
+        wt: str, wd: str, cmd: list[str], env: dict[str, str] | None, **_k: Any,
+    ) -> dict[str, Any]:
+        spawned.append({"wt": wt, "wd": wd, "cmd": list(cmd)})
+        return {"ok": True, "session": f"wt-{wt}", "new_pane": "%9", "error": None, "created": True}
+
     monkeypatch.setattr(embody_completion, "prepare_mux_command", _spy_prepare)
     monkeypatch.setattr(launch_seed_exec, "deferred_command", lambda cmd, *_a, **_k: list(cmd))
-    monkeypatch.setattr(
-        sessions, "mux_new_session",
-        lambda wt, wd, cmd, env, **k: (
-            spawned.append({"wt": wt, "wd": wd, "cmd": list(cmd)}),
-            {"ok": True, "session": f"wt-{wt}", "new_pane": "%9", "error": None, "created": True},
-        )[-1],
-    )
+    monkeypatch.setattr(sessions, "mux_new_session", _fake_spawn)
 
     rc = handoff_cli.cmd_embody(_embody_args())
     assert rc == 0
@@ -525,13 +538,18 @@ def test_restore_mux_dead_pane_requires_incarnation_provenance_and_respects_veto
     receipt_store = restore.RestoreReceiptStore(tmp_path / "receipts")
     veto_obs = iter([_dead_obs(), _dead_obs(), _dead_obs(clients=1)])
     veto_kills: list[tuple[str, str]] = []
+
+    def _record_veto_kill(sess: str, pane: str) -> bool:
+        veto_kills.append((sess, pane))
+        return True
+
     vetoed = restore.restore_worktree_mux(
         rec.worktree_id,
         resume_epoch=77,
         snapshot=snap_match,
         receipts=receipt_store,
         observe_mux=lambda _s: next(veto_obs),
-        kill_dead_pane=lambda s, p: veto_kills.append((s, p)) or True,
+        kill_dead_pane=_record_veto_kill,
         launcher=lambda *_a: pytest.fail("must not launch after retirement veto"),
         **common,
     )
