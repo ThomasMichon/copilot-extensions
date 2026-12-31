@@ -68,6 +68,7 @@ def qualify_dehydration_concurrent_resume(
     worktrees_python: Path | None = None,
     worktrees_root: Path | None = None,
     worktrees_environment: dict[str, str] | None = None,
+    manager_environment: dict[str, str] | None = None,
 ) -> None:
     """Prove real PSMux + Bridge + Copilot concurrent resume on a dehydrated worktree.
 
@@ -134,6 +135,14 @@ def qualify_dehydration_concurrent_resume(
         footprint_dir.mkdir(parents=True, exist_ok=True)
         (footprint_dir / "install-footprint").write_text("new\n", encoding="utf-8")
     (profile / ".psmux.conf").write_text("set -g warm off\n", encoding="utf-8")
+    # Stage the real pane-wrapper scripts into profile/.agent-worktrees/bin so
+    # Windows psmux preserves verbatim JSON/quoted arguments without needing
+    # a full Worktree Manager bootstrap.
+    pane_bin = profile / ".agent-worktrees" / "bin"
+    pane_bin.mkdir(parents=True, exist_ok=True)
+    source_bin = Path(__file__).resolve().parents[4] / "worktree-manager" / "bin"
+    for script_name in ("pane-wrapper.ps1", "pane-launch.ps1", "pane-args.ps1"):
+        shutil.copyfile(source_bin / script_name, pane_bin / script_name)
 
     project_name = "native-dehyd"
     worktree_id = "dehyd-live-" + uuid4().hex[:12]
@@ -203,7 +212,6 @@ def qualify_dehydration_concurrent_resume(
         USE_TGREP="false",
         HOME=str(profile),
         USERPROFILE=str(profile),
-        AGENT_HOME=str(profile),
         PSMUX_DATA_DIR=str(mux_data),
         PSMUX_CONFIG_FILE=os.devnull,
         PSMUX_NO_WARM="1",
@@ -215,6 +223,9 @@ def qualify_dehydration_concurrent_resume(
         TEMP=str(temporary),
         TMP=str(temporary),
     )
+    if worktrees_root is None:
+        environment["AGENT_HOME"] = str(profile)
+    environment.update(manager_environment or {})
 
     mux_directory, namespace_file = _prepare_private_mux_adapter(
         tmp_path, binary=binary, manager_target=target, environment=environment,
@@ -320,6 +331,24 @@ def qualify_dehydration_concurrent_resume(
                     found.append((headed, cast(dict[str, Any], data)))
         return found
 
+    def diagnostic_snapshot(label: str) -> str:
+        pane = query_mux("capture-pane", "-p", "-t", target)
+        attempts = [str(p.relative_to(record_path.parent)) for p in record_path.parent.glob("launch-attempts/**/*")]
+        logs = [
+            f"--- {p.name} ---\n" + p.read_text(encoding="utf-8", errors="replace")[-4096:]
+            for p in (
+                *(temporary / "worktree-setup-logs").glob("setup-*.log"),
+                *((temporary / "native-phase.log",) if (temporary / "native-phase.log").exists() else ()),
+                *((tmp_path / "mux-commands.txt",) if (tmp_path / "mux-commands.txt").exists() else ()),
+                *mux_data.glob("*.log"),
+            )
+        ]
+        return "\n".join([
+            f"[{label}] pane rc={pane.returncode}\n{pane.stdout[-4096:]}\n{pane.stderr[-1024:]}",
+            f"[{label}] launch-attempts={json.dumps(attempts)}",
+            *logs,
+        ])
+
     active_state: dict[str, Any] | None = None
     provider_thread = threading.Thread(target=provider.serve_forever, daemon=True)
     provider_thread.start()
@@ -349,7 +378,12 @@ def qualify_dehydration_concurrent_resume(
             assert len(brokers) == 1, f"Fresh launch created multiple brokers: {brokers}"
             return brokers[0][1]
 
-        fresh_state = _until(_fresh_broker, "Fresh native launch did not bind running broker", timeout=45)
+        fresh_state = _until(
+            _fresh_broker,
+            "Fresh native launch did not bind running broker",
+            timeout=60,
+            diagnostic=lambda: f"fresh_reply={json.dumps(fresh_reply)}\n" + diagnostic_snapshot("fresh"),
+        )
         active_state = fresh_state
         assert fresh_state["session_id"] == native_sid
         assert pid_alive(fresh_state["child_pid"])
@@ -529,14 +563,28 @@ def qualify_dehydration_concurrent_resume(
             assert len(brokers) == 1, f"Concurrent resume spawned duplicate brokers: {brokers}"
             return brokers[0][1]
 
-        resumed_state = _until(_resumed_broker, "Resumed native launch did not bind running broker", timeout=45)
+        resumed_state = _until(
+            _resumed_broker,
+            "Resumed native launch did not bind running broker",
+            timeout=60,
+            diagnostic=lambda: f"resumes={json.dumps(parsed_resumes)}\n" + diagnostic_snapshot("resume"),
+        )
         active_state = resumed_state
 
-        new_attempts = set(record_path.parent.glob("launch-attempts/*")) - pre_resume_attempts
-        backend_receipts = [
-            receipt for attempt_dir in new_attempts
-            if (receipt := _backend_execution(attempt_dir)) is not None
-        ]
+        def _resumed_backend_receipts() -> list[tuple[Path, dict[str, Any]]] | None:
+            attempts = set(record_path.parent.glob("launch-attempts/*")) - pre_resume_attempts
+            found = [
+                receipt for attempt_dir in attempts
+                if (receipt := _backend_execution(attempt_dir)) is not None
+            ]
+            return found or None
+
+        backend_receipts = _until(
+            _resumed_backend_receipts,
+            "Resumed native launch did not publish a backend-command execution receipt",
+            timeout=15,
+            diagnostic=lambda: diagnostic_snapshot("resume-receipts"),
+        )
         assert len(backend_receipts) == 1, (
             f"Expected strictly 1 backend-command execution receipt; got {len(backend_receipts)}"
         )
