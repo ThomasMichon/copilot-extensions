@@ -8,6 +8,7 @@ the fixture, not new runtime discovery or serving paths.
 
 from __future__ import annotations
 
+import errno
 import multiprocessing
 import os
 import secrets
@@ -25,17 +26,19 @@ from typing import Protocol
 
 import pytest
 
+if sys.platform != "linux":
+    pytest.skip("the proof fixture uses native Unix peer custody", allow_module_level=True)
+
 from agent_remote_driver.session_host.far_frontend import FrontendReceipt
 from zdd.diagnostics import process_start_time
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
-from zdd.private_unix import UnixChannel, UnixListener, connect
+from zdd.private_unix import _SO_PEERPIDFD, UnixChannel, UnixListener, connect
 
 pytestmark = [
     pytest.mark.portfolio_tier("T2"),
     pytest.mark.effect("filesystem"),
     pytest.mark.effect("process"),
     pytest.mark.effect("network"),
-    pytest.mark.skipif(sys.platform != "linux", reason="the proof fixture uses native Unix peer custody"),
 ]
 
 _CORRELATION_SIZE = 16
@@ -85,7 +88,20 @@ def _different_correlation(correlation: bytes) -> bytes:
     return bytes([correlation[0] ^ 1]) + correlation[1:]
 
 
-def _require_request_end(channel: UnixChannel, deadline: Deadline) -> None:
+@pytest.fixture(scope="module", autouse=True)
+def _native_peer_custody_is_available() -> None:
+    near, far = socket.socketpair()
+    with closing(near), closing(far):
+        try:
+            peer_fd = near.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD)
+        except OSError as exc:
+            if exc.errno in (errno.ENOPROTOOPT, errno.EOPNOTSUPP, errno.EINVAL):
+                pytest.skip("requires native SO_PEERPIDFD custody")
+            raise
+        os.close(peer_fd)
+
+
+def _require_message_end(channel: UnixChannel, deadline: Deadline) -> None:
     # Inspect the test socket's read half without closing its reply half on EOF.
     while True:
         channel.check_peer(deadline)
@@ -99,7 +115,7 @@ def _require_request_end(channel: UnixChannel, deadline: Deadline) -> None:
 
 def _registrar(
     path: Path, grant: _Grant, observed: FrontendReceipt | None, exchanges: int, report: _HarnessSignal,
-    wrong_echo: bool,
+    wrong_echo: bool, trailing_reply: bool,
 ) -> None:
     looked_up = 0
     used = False
@@ -112,7 +128,7 @@ def _registrar(
                     if channel.read_exact(len(_REQUEST_SIZE), budget) != _REQUEST_SIZE:
                         raise PrivateIPCError(Refusal.PROTOCOL)
                     correlation = channel.read_exact(_CORRELATION_SIZE, budget)
-                    _require_request_end(channel, budget)
+                    _require_message_end(channel, budget)
                     if correlation != grant.correlation or used:
                         verdict = _Verdict.REFUSED
                     elif time.monotonic() >= grant.valid_until:
@@ -127,7 +143,8 @@ def _registrar(
                     channel.check_peer(budget)
                     if wrong_echo:
                         correlation = _different_correlation(correlation)
-                    channel.write_all(correlation + verdict.value, budget)
+                    channel.write_all(correlation + verdict.value + (b"x" if trailing_reply else b""), budget)
+                    channel._socket.shutdown(socket.SHUT_WR)
             except PrivateIPCError:
                 continue
         report.send(looked_up)
@@ -143,13 +160,16 @@ class _Endpoint:
 
 @contextmanager
 def _fixture(
-    grant: _Grant, observed: FrontendReceipt | None, exchanges: int = 1, *, wrong_echo: bool = False,
+    grant: _Grant, observed: FrontendReceipt | None, exchanges: int = 1, *,
+    wrong_echo: bool = False, trailing_reply: bool = False,
 ) -> Iterator[_Endpoint]:
     context = multiprocessing.get_context("spawn")
-    with tempfile.TemporaryDirectory(prefix="receipt-proof-") as directory:
+    with tempfile.TemporaryDirectory(prefix="receipt-proof-", dir="/tmp") as directory:
         path = Path(directory) / "proof.sock"
         parent, child = context.Pipe()
-        process = context.Process(target=_registrar, args=(path, grant, observed, exchanges, child, wrong_echo))
+        process = context.Process(
+            target=_registrar, args=(path, grant, observed, exchanges, child, wrong_echo, trailing_reply),
+        )
         process.start()
         child.close()
         try:
@@ -180,7 +200,7 @@ def _qualify(
             channel.write_all(_REQUEST_SIZE + correlation, budget)
             channel._socket.shutdown(socket.SHUT_WR)
             reply = channel.read_exact(_CORRELATION_SIZE + 1, budget)
-            channel.check_peer(budget)
+            _require_message_end(channel, budget)
             if reply[:-1] != correlation:
                 return _Verdict.REFUSED
             verdict = _Verdict(reply[-1:])
@@ -190,7 +210,10 @@ def _qualify(
             budget.remaining()
             return verdict
     except PrivateIPCError as exc:
-        return _Verdict.REFUSED if exc.reason in (Refusal.IDENTITY, Refusal.PRINCIPAL) else _Verdict.UNKNOWN
+        return (
+            _Verdict.REFUSED
+            if exc.reason in (Refusal.IDENTITY, Refusal.PRINCIPAL, Refusal.PROTOCOL) else _Verdict.UNKNOWN
+        )
     except ValueError:
         return _Verdict.REFUSED
 
@@ -216,12 +239,14 @@ def test_native_receipt_matches_once_and_never_acts() -> None:
     [
         ("wrong-correlation", _Verdict.REFUSED, 0),
         ("wrong-reply-correlation", _Verdict.REFUSED, 1),
+        ("trailing-reply-data", _Verdict.REFUSED, 1),
         ("unbound-native-frontend", _Verdict.REFUSED, 1),
         ("wrong-launch", _Verdict.REFUSED, 1),
         ("expired", _Verdict.UNKNOWN, 0),
         ("absent", _Verdict.UNKNOWN, 1),
         ("wrong-issuer", _Verdict.REFUSED, 0),
         ("wrong-consumer", _Verdict.UNKNOWN, 0),
+        ("near-connection-changed", _Verdict.REFUSED, 1),
         ("near-waiter-changed", _Verdict.REFUSED, 1),
         ("near-cursor-changed", _Verdict.REFUSED, 1),
     ],
@@ -246,12 +271,16 @@ def test_receipt_requires_fresh_authority_binding_and_the_same_near_observation(
         observed = None
     elif case == "wrong-consumer":
         grant = replace(grant, near=_different_birth(grant.near))
+    elif case == "near-connection-changed":
+        after = replace(incumbent, connection=object())
     elif case == "near-waiter-changed":
         after = replace(incumbent, waiter=object())
     elif case == "near-cursor-changed":
         after = replace(incumbent, cursor=18)
     witnesses = iter((incumbent, after))
-    with _fixture(grant, observed, wrong_echo=case == "wrong-reply-correlation") as endpoint:
+    with _fixture(
+        grant, observed, wrong_echo=case == "wrong-reply-correlation", trailing_reply=case == "trailing-reply-data",
+    ) as endpoint:
         issuer = _different_birth(endpoint.peer) if case == "wrong-issuer" else endpoint.peer
         assert _qualify(endpoint.path, issuer, correlation, lambda: next(witnesses)) is verdict
         assert endpoint.report.poll(2) and endpoint.report.recv() == lookups
