@@ -7,13 +7,16 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
 from agent_dispatch import assignment_admission, identity, queue_writer_epoch, server, telemetry, tracking
+from agent_dispatch import queue as queue_module
 from agent_dispatch.config import Config
 from agent_dispatch.core_v2.admission import has_retained_v2_work
+from agent_dispatch.core_v2.lane_runner import run_local_headless_lane_v2
 from agent_dispatch.core_v2.store import TaskStoreV2
 from agent_dispatch.coordinator_loops import _reap_orphans
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
@@ -111,6 +114,30 @@ def test_retained_work_probe_cannot_migrate_an_enrolled_legacy_schema(tmp_path: 
         assert [row[1] for row in connection.execute("PRAGMA table_info(tasks)")] == ["id", "lease_until"]
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_headless_lane_refuses_epoch_enrollment_before_initializing_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initialized: bool,
+) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    if initialized:
+        advance_writer_epoch(database, previous=None, successor=1)
+    else:
+        database.with_name(f"{database.name}.writer-epoch.lock").touch(mode=0o600)
+    snapshot = database.read_bytes()
+
+    def unexpected_queue(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("guarded lane must refuse before constructing TaskQueue")
+
+    monkeypatch.setattr(queue_module, "TaskQueue", unexpected_queue)
+    with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
+        run_local_headless_lane_v2(
+            Namespace(), repo="example.invalid/fixture/queue", emit=lambda _: 0,
+            db_path=database, override_file=tmp_path / "overrides.json", machine="fixture",
+        )
+    assert database.read_bytes() == snapshot
 
 
 @pytest.mark.parametrize("operation", ["cached-handle", "heartbeat", "background-reap"])
