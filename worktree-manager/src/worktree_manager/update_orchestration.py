@@ -608,27 +608,56 @@ def run_update_steps(
         if prepared.engine_command is not None:
             options["engine_command"] = prepared.engine_command
         try:
+            should_reconcile_bridge = (
+                prepared.reused_bridge_slot is not None
+                and "--dry-run" not in prepared.arguments
+            )
             if prepared.all_runtimes_current:
                 run.say("All application runtimes are already current and verified healthy; running post-runtime stages")
-                phases: list[str] = []
-                if "--no-anchor-sync" not in prepared.arguments:
-                    phases.append("anchors")
-                if "--no-prune-pivots" not in prepared.arguments:
-                    phases.append("prune")
-                phases.append("integration")
                 rc = 0
-                for phase_name in phases:
-                    rc = ec.run_engine_passthrough(
-                        project, ["update", "--no-manager", *prepared.arguments, "--phase", phase_name],
-                        **options,
+                if should_reconcile_bridge:
+                    from ._unchanged_app_reuse import reconcile_reused_bridge
+
+                    assert prepared.reused_bridge_slot is not None
+                    run.say("Reconciling reused agent-bridge serving state")
+                    rc = reconcile_reused_bridge(
+                        prepared.reused_bridge_slot, environment=passthrough_env,
                     )
                     if rc != 0:
-                        break
+                        msg = f"Reused agent-bridge serving reconciliation exited {rc}"
+                        run.say(msg, state="failed")
+                        run.record_engine_error(msg, missing=False)
+                if rc == 0:
+                    phases: list[str] = []
+                    if "--no-anchor-sync" not in prepared.arguments:
+                        phases.append("anchors")
+                    if "--no-prune-pivots" not in prepared.arguments:
+                        phases.append("prune")
+                    phases.append("integration")
+                    for phase_name in phases:
+                        rc = ec.run_engine_passthrough(
+                            project, ["update", "--no-manager", *prepared.arguments, "--phase", phase_name],
+                            **options,
+                        )
+                        if rc != 0:
+                            break
             else:
                 rc = ec.run_engine_passthrough(
                     project, ["update", "--no-manager", *prepared.arguments],
                     **options,
                 )
+                if rc == 0 and should_reconcile_bridge:
+                    from ._unchanged_app_reuse import reconcile_reused_bridge
+
+                    assert prepared.reused_bridge_slot is not None
+                    run.say("Reconciling reused agent-bridge serving state")
+                    rc = reconcile_reused_bridge(
+                        prepared.reused_bridge_slot, environment=passthrough_env,
+                    )
+                    if rc != 0:
+                        msg = f"Reused agent-bridge serving reconciliation exited {rc}"
+                        run.say(msg, state="failed")
+                        run.record_engine_error(msg, missing=False)
         except ec.EngineError as error:
             run.say(str(error), state="failed")
             run.record_engine_error(

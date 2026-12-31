@@ -1,0 +1,13 @@
+{
+  "comment": "Allow canonical WORKTREE_MANAGER_ROOT in unchanged-app reuse, reuse healthy unchanged agent-bridge via direct __source-start reconciliation, and emit binstubs phase heartbeats",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

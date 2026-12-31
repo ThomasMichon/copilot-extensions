@@ -130,6 +130,13 @@ def _stamp_installed_app(
             "name": component,
             "module": f"{component.replace('-', '_')}.__main__:main",
             "commands": [component],
+            "root_environment": (
+                "AGENT_BRIDGE_INSTALL_DIR"
+                if component == "agent-bridge"
+                else f"{component.upper().replace('-', '_')}_ROOT"
+            ),
+            "setup": [],
+            "start": ["__source-start"] if component == "agent-bridge" else [],
             "construction": {
                 "extras": list(extras or []),
                 "payload_hash": payload_hash,
@@ -159,15 +166,28 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
     always_pub = lambda _s, _d: True
     deadline = time.monotonic() + 30.0
 
-    # 1. Exact commit match (no-op): universal/non-Bridge healthy apps are reusable;
-    #    agent-bridge is conservatively excluded so its __source-start reconciliation still runs.
+    # 1. Exact commit match (no-op): all healthy apps (including agent-bridge with verified
+    #    start-only __source-start contract) are reusable.
     resolved_c1 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, t1, c1, main_head=c1)
     found_c1 = reuse.find_reusable_applications(
         apps, ("agent-vault", "agent-bridge", "agent-worktrees"),
         resolved=resolved_c1, extras={}, deadline=deadline,
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     )
-    assert set(found_c1) == {"agent-vault", "agent-worktrees"}
+    assert set(found_c1) == {"agent-vault", "agent-bridge", "agent-worktrees"}
+
+    # 1b. agent-bridge with non-empty setup callback fails closed (not reusable).
+    bridge_app_json = apps / "agent-bridge" / "versions" / "1.0.0+source.deadbeef" / "application.json"
+    saved_bridge_doc = bridge_app_json.read_text(encoding="utf-8")
+    modified_bridge = json.loads(saved_bridge_doc)
+    modified_bridge["setup"] = ["__setup"]
+    bridge_app_json.write_text(json.dumps(modified_bridge), encoding="utf-8")
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-bridge", "agent-bridge",
+        resolved=resolved_c1, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    bridge_app_json.write_text(saved_bridge_doc, encoding="utf-8")
 
     # 2. Cross-commit incremental update (only agent-bridge changed): vault & worktrees reusable, bridge NOT.
     resolved_c2 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c2, t2, c2, main_head=c2)
@@ -618,6 +638,69 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
     rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
     assert rc == 7
 
+    # 4. Reused agent-bridge slot runs reconcile_reused_bridge on both no-op and incremental paths,
+    #    and propagates non-zero exit codes without running post-runtime stages on no-op failure.
+    bridge_calls: list[Path] = []
+    bridge_slot = Path("/fake/apps/agent-bridge/versions/1.0.0+source.deadbeef")
+
+    def _record_bridge(slot: Path, **_kw: Any) -> int:
+        bridge_calls.append(slot)
+        return 0
+
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", _fake_passthrough)
+    monkeypatch.setattr(reuse, "reconcile_reused_bridge", _record_bridge)
+    engine_calls.clear()
+    monkeypatch.setattr(
+        runtime_source_update, "prepare_suite",
+        lambda *_a, **_kw: runtime_source_update.PreparedSuite(
+            ["--no-anchor-sync", "--no-prune-pivots"], ["agent-worktrees"],
+            all_runtimes_current=True, reused_bridge_slot=bridge_slot,
+        ),
+    )
+    rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
+    assert rc == 0
+    assert bridge_calls == [bridge_slot]
+    assert engine_calls == [
+        ["update", "--no-manager", "--no-anchor-sync", "--no-prune-pivots", "--phase", "integration"],
+    ]
+
+    # 4b. Failure in reconcile_reused_bridge aborts before post-runtime phases and returns non-zero.
+    engine_calls.clear()
+    monkeypatch.setattr(reuse, "reconcile_reused_bridge", lambda _slot, **_kw: 9)
+    rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
+    assert rc == 9
+    assert engine_calls == []
+
+
+def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, c1, t1, _c2, _t2 = _init_repo(tmp_path)
+    apps = tmp_path / "apps"
+    app_root = _stamp_installed_app(apps, "agent-bridge", commit=c1, tree=t1)
+    slot = app_root / "versions" / "1.0.0+source.deadbeef"
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> Any:
+        captured["argv"] = list(argv)
+        captured["env"] = dict(kwargs["env"])
+        captured["timeout"] = kwargs["timeout"]
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    rc = reuse.reconcile_reused_bridge(slot, environment={"PYTHONPATH": "/bad", "KEEP": "1"})
+    assert rc == 0
+    assert captured["argv"][-1] == "__source-start"
+    assert captured["argv"][-2] == str(slot / "agent-bridge.py")
+    assert captured["env"]["AGENT_BRIDGE_INSTALL_DIR"] == str(app_root)
+    assert "PYTHONPATH" not in captured["env"]
+    assert captured["env"]["KEEP"] == "1"
+
+    # Selector drift fails closed without launching subprocess.
+    (app_root / "current-version").write_text("9.9.9\n", encoding="utf-8")
+    assert reuse.reconcile_reused_bridge(slot) == 1
+
 
 def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -704,14 +787,35 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     assert prepared_calls == []
     assert synced_commits == [c1]
 
-    # 2b. When agent-bridge is in inventory on a no-op commit, Bridge is excluded from reuse so
-    #     serving-state reconciliation still runs while agent-vault stays skipped.
+    # 2b. When agent-bridge is in inventory on a no-op commit, ALL 3 apps (including Bridge)
+    #     are reusable, prepare_applications is skipped, and reused_bridge_slot is recorded.
     monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory)
     prepared_calls.clear()
     suite_with_bridge = runtime_source_update.prepare_suite(None, ["--auto"], runtime_source=resolved_c1)
-    assert suite_with_bridge.all_runtimes_current is False
-    assert prepared_calls == [("agent-bridge", "agent-worktrees")]
-    assert "--skip-modules" in suite_with_bridge.arguments and "agent-vault" in suite_with_bridge.arguments
+    assert suite_with_bridge.all_runtimes_current is True
+    assert suite_with_bridge.reused_bridge_slot == (
+        apps / "agent-bridge" / "versions" / "1.0.0+source.deadbeef"
+    )
+    assert prepared_calls == []
+
+    # 2c. Global launchers always export WORKTREE_MANAGER_ROOT pointing at the canonical
+    #     profile root (~/.copilot-extensions/apps/worktree-manager); reuse MUST stay enabled.
+    fake_home = tmp_path / "canonical-home"
+    canonical_apps = fake_home / ".copilot-extensions" / "apps"
+    canonical_wm = _stamp_installed_app(canonical_apps, "worktree-manager", commit=c1, tree=t1)
+    for comp in ("agent-vault", "agent-bridge", "agent-worktrees"):
+        _stamp_installed_app(canonical_apps, comp, commit=c1, tree=t1)
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.setattr(runtime_source_update, "default_root", lambda: canonical_wm)
+    prepared_calls.clear()
+    suite_canonical_env = runtime_source_update.prepare_suite(
+        None, ["--auto"],
+        environment={"WORKTREE_MANAGER_ROOT": str(canonical_wm)},
+        runtime_source=resolved_c1,
+    )
+    assert suite_canonical_env.all_runtimes_current is True
+    assert prepared_calls == []
+    monkeypatch.setattr(runtime_source_update, "default_root", lambda: wm_root)
 
     # 3. With --force: disables reuse and prepares ALL 3 apps.
     prepared_calls.clear()

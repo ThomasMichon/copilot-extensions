@@ -13,11 +13,13 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
 import stat
+import subprocess
 import sys
 from typing import Any
 
@@ -38,9 +40,7 @@ _COMPONENT_EXTRA_PREFIXES: Mapping[str, tuple[str, ...]] = {
     "pr-service": ("plugins/ai-attribution/scripts/",),
 }
 _MAX_JSON_BYTES = 4 << 20
-# Bridge is explicitly excluded from current-version skips in update_runtime_plan.py
-# so its __source-start callback always reconciles serving state.
-_NON_REUSABLE_COMPONENTS = frozenset({"agent-bridge"})
+_BRIDGE_ROOT_ENV = "AGENT_BRIDGE_INSTALL_DIR"
 _LINUX_RETIREMENT_UNITS: Mapping[str, tuple[str, ...]] = {
     "agent-codespaces": ("agent-codespaces-owner.service",),
     "agent-bridge": ("agent-bridge.service",),
@@ -440,7 +440,7 @@ def installed_slot_if_reusable(
     publication_current_fn: PublicationCurrentFn | None = None,
 ) -> str | None:
     """Return the selected installed slot version iff verified healthy and unchanged for *resolved*."""
-    if component in _NON_REUSABLE_COMPONENTS or _has_linux_systemd_unit(component):
+    if _has_linux_systemd_unit(component):
         return None
     if _is_indirect(app_root) or not app_root.is_dir():
         return None
@@ -505,6 +505,12 @@ def installed_slot_if_reusable(
     app_doc = _read_json(slot / "application.json")
     if app_doc is None or app_doc.get("name") != component:
         return None
+    if component == "agent-bridge" and (
+        app_doc.get("root_environment") != _BRIDGE_ROOT_ENV
+        or app_doc.get("setup") != []
+        or app_doc.get("start") != ["__source-start"]
+    ):
+        return None
     if not _slot_launchers_ready(slot, app_doc):
         return None
     if not _installed_module_present(venv_dir, app_doc.get("module")):
@@ -557,6 +563,85 @@ def installed_slot_if_reusable(
         if not pub_checker(slot, app_doc):
             return None
     return selected
+
+
+def reconcile_reused_bridge(
+    slot: Path,
+    *,
+    environment: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> int:
+    """Reconcile serving state for a verified reused ``agent-bridge`` slot via ``__source-start``."""
+    if _is_indirect(slot) or not slot.is_dir() or slot.parent.name != "versions":
+        return 1
+    app_root = slot.parent.parent
+    if _is_indirect(app_root) or not app_root.is_dir() or _is_indirect(slot.parent):
+        return 1
+    if (
+        _read_selector(app_root, "current-version") != slot.name
+        or _read_selector(app_root, "last-known-good") != slot.name
+    ):
+        return 1
+    app_doc = _read_json(slot / "application.json")
+    if (
+        app_doc is None
+        or app_doc.get("name") != "agent-bridge"
+        or app_doc.get("root_environment") != _BRIDGE_ROOT_ENV
+        or app_doc.get("setup") != []
+        or app_doc.get("start") != ["__source-start"]
+    ):
+        return 1
+    module_spec = app_doc.get("module")
+    if not isinstance(module_spec, str) or not module_spec:
+        return 1
+    venv_dir = slot / ".venv"
+    python_rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
+    python_bin = venv_dir / python_rel
+    if _is_indirect(venv_dir) or _is_indirect(python_bin.parent) or not _interpreter_ready(python_bin):
+        return 1
+    if ":" in module_spec:
+        entry = slot / "agent-bridge.py"
+        if not _ordinary_file(entry, max_bytes=65536):
+            return 1
+        target = [str(entry)]
+    else:
+        target = ["-m", module_spec]
+    effective_timeout = 180.0
+    if timeout is not None:
+        effective_timeout = timeout
+    else:
+        declared = app_doc.get("callback_timeout_seconds")
+        if isinstance(declared, dict):
+            raw_start = declared.get("start")
+            if (
+                isinstance(raw_start, (int, float))
+                and not isinstance(raw_start, bool)
+                and math.isfinite(raw_start)
+                and 0 < raw_start <= 3600
+            ):
+                effective_timeout = float(raw_start)
+    child_env = dict(os.environ if environment is None else environment)
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+        child_env.pop(key, None)
+    child_env[_BRIDGE_ROOT_ENV] = str(app_root)
+    child_env["PYTHONUTF8"] = "1"
+    argv = [str(python_bin), "-I", "-B", "-X", "utf8", *target, "__source-start"]
+    kwargs: dict[str, Any] = {
+        "cwd": slot.anchor if os.name == "nt" else str(slot),
+        "env": child_env,
+        "stdin": subprocess.DEVNULL,
+        "timeout": effective_timeout,
+        "check": False,
+    }
+    if os.name == "nt":
+        from agent_procutil import no_window_kwargs
+
+        kwargs.update(no_window_kwargs())
+    try:
+        completed = subprocess.run(argv, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return 1
+    return int(completed.returncode)
 
 
 def parse_reuse_exclusions(arguments: Sequence[str]) -> tuple[bool, frozenset[str]]:
