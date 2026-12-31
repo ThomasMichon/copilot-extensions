@@ -108,7 +108,7 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         )
         assert same_name_other.returncode == 0, same_name_other.stdout + same_name_other.stderr
 
-        # 2. Start dead_sess with remain-on-exit in ns whose child exits non-zero.
+        # 2. Start dead_sess with TWO panes and remain-on-exit on, both exiting non-zero.
         dead_proc = _run_psmux(
             "new-session", "-d", "-s", dead_sess, "-P", "-F", "#{pane_id}",
             sys.executable, str(dead_script),
@@ -116,16 +116,21 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         assert dead_proc.returncode == 0, dead_proc.stdout + dead_proc.stderr
         opt = _run_psmux("set-option", "-t", dead_sess, "remain-on-exit", "on")
         assert opt.returncode == 0, opt.stdout + opt.stderr
+        split_proc = _run_psmux(
+            "split-window", "-t", dead_sess, "-P", "-F", "#{pane_id}",
+            sys.executable, str(dead_script),
+        )
+        assert split_proc.returncode == 0, split_proc.stdout + split_proc.stderr
 
-        # Wait until native observation confirms dead_sess in ns is positively all-dead.
+        # Wait until native observation confirms dead_sess in ns is positively all-dead (both panes).
         deadline = time.monotonic() + 15
         dead_occ = dpr.PaneOccupancy(status="unknown")
         while time.monotonic() < deadline:
             dead_occ = dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_private)
-            if dead_occ.status == "all-dead":
+            if dead_occ.status == "all-dead" and len(dead_occ.pane_ids) == 2:
                 break
             time.sleep(0.15)
-        assert dead_occ.status == "all-dead", f"Expected all-dead occupancy; got {dead_occ}"
+        assert dead_occ.status == "all-dead" and len(dead_occ.pane_ids) == 2, f"Expected 2-pane all-dead; got {dead_occ}"
 
         # Confirm live sibling AND same-name session in other_ns are live.
         live_occ = dpr.inspect_windows_psmux_occupancy(live_id, observe_mux=_observe_private)

@@ -330,32 +330,76 @@ def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_
     monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
     sent: list[tuple[int, str]] = []
 
-    def fake_tcp(port: int, key: str, command: str, *, timeout: float = 2.0) -> str | None:
+    def fake_tcp(
+        port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None,
+    ) -> str | None:
         assert key == "0123456789abcdef0123456789abcdef"
+        assert deadline is not None
         sent.append((port, command))
         if command.startswith("display-message"):
             return "wt-demo-1234\t$0:100\t3.4.0\n"
+        if "remain-on-exit off" in command:
+            return "ARMED\n"
+        if "respawn-pane" in command:
+            return "RETIRED\n"
         return ""
 
     monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp)
-    # Must NEVER spawn psmux.exe CLI and NEVER issue kill-session -t!
+    # Must NEVER spawn psmux.exe CLI, NEVER issue kill-session -t, and NEVER touch window/session options!
     with patch("subprocess.run", side_effect=AssertionError("must not spawn psmux CLI")):
         assert dpr._default_kill_pane(
             "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
         ) is True
-    assert len(sent) == 5
-    assert sent[-1] == (45123, 'respawn-pane -t %1 "cmd.exe /c exit 0"')
+    assert len(sent) == 3
+    assert "if-shell -t %1 -F" in sent[1][1] and "set-option -p -t %1 remain-on-exit off" in sent[1][1]
+    assert "session_attached" in sent[1][1] and "pane_dead" in sent[1][1]
+    assert "if-shell -t %1 -F" in sent[2][1] and 'respawn-pane -t %1 \\"cmd.exe /c exit 0\\"' in sent[2][1]
+    assert all("set-option -w" not in cmd and "set-option remain-on-exit" not in cmd for _p, cmd in sent)
     assert all("kill-session" not in cmd for _p, cmd in sent)
 
-    # Server-atomic refusal when pane became live returns False cleanly.
-    def fake_tcp_still_active(port: int, key: str, command: str, *, timeout: float = 2.0) -> str | None:
+    # Running 3.3.4 server endpoint is rejected BEFORE any option write or respawn!
+    sent_334: list[str] = []
+
+    def fake_tcp_334(
+        port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None,
+    ) -> str | None:
+        sent_334.append(command)
+        return "wt-demo-1234\t$0:100\t3.3.4\n"
+
+    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_334)
+    assert dpr._default_kill_pane(
+        "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
+    ) is False
+    assert len(sent_334) == 1 and sent_334[0].startswith("display-message")
+
+    # Server-atomic refusal on Step 1 (attached client or live pane) aborts BEFORE respawn!
+    sent_refused: list[str] = []
+
+    def fake_tcp_refused_arm(
+        port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None,
+    ) -> str | None:
+        sent_refused.append(command)
         if command.startswith("display-message"):
             return "wt-demo-1234\t$0:100\t3.4.0\n"
-        if command.startswith("respawn-pane"):
-            return "ERROR: respawn pane failed: pane wt-demo-1234:0.0 still active\n"
-        return ""
+        return "REFUSED\n"
 
-    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_still_active)
+    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_refused_arm)
+    assert dpr._default_kill_pane(
+        "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
+    ) is False
+    assert len(sent_refused) == 2 and all("respawn-pane" not in c for c in sent_refused)
+
+    # Server-atomic refusal on Step 2 (late attach or live pane) returns False cleanly.
+    def fake_tcp_refused_respawn(
+        port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None,
+    ) -> str | None:
+        if command.startswith("display-message"):
+            return "wt-demo-1234\t$0:100\t3.4.0\n"
+        if "remain-on-exit off" in command:
+            return "ARMED\n"
+        return "REFUSED\n"
+
+    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_refused_respawn)
     assert dpr._default_kill_pane(
         "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
     ) is False
@@ -489,6 +533,7 @@ def _setup_embody_fixture(
     monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: False)
     monkeypatch.setattr(dpr, "verify_mux_incarnation_provenance", lambda _r, _o: None)
     monkeypatch.setattr(dpr, "_default_creation_binary_check", lambda: None)
+    monkeypatch.setattr(dpr, "check_other_namespace_conflict", lambda _s, **_k: None)
     return rec, yaml_path
 
 
@@ -786,11 +831,27 @@ def test_restore_mux_dead_pane_requires_incarnation_provenance_and_respects_veto
             receipts=receipt_store,
             observe_mux=lambda _s: _dead_obs(),
             kill_dead_pane=lambda *_a: pytest.fail("must not kill while admission is busy"),
+            launcher=_launch,
             allow_dead_pane_recovery=True,
             **common,
         )
     assert busy["ok"] is False and busy["reason"] == "launch_admission_busy"
     assert receipt_store.get(rec.worktree_id, HEAD_UUID, 80) is None
+
+    # Restored pane dying again in the same resume epoch MUST return ok=False, restored=False!
+    died_again = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=78,
+        snapshot=snap_match,
+        receipts=receipt_store,
+        observe_mux=lambda _s: _dead_obs(),
+        kill_dead_pane=lambda *_a: pytest.fail("must not retire when already attempted"),
+        launcher=_launch,
+        allow_dead_pane_recovery=True,
+        **common,
+    )
+    assert died_again["ok"] is False and died_again["restored"] is False
+    assert died_again["already_attempted"] is True and died_again["prior_state"] == "restored"
 
     # Resident restorer schedules busy retries per-candidate so unrelated ready peers proceed immediately!
     now = [100.0]
@@ -825,3 +886,226 @@ def test_restore_mux_dead_pane_requires_incarnation_provenance_and_respects_veto
     now[0] += 3.0
     retried = restorer.take_due_candidate("psmux")
     assert retried is not None and retried.snapshot.worktree_id == rec.worktree_id
+
+
+def test_prepared_native_arguments_validates_windows_wrappers_json_payloads_and_short_aliases() -> None:
+    # 1. Windows launch-command.ps1 wrapper past `--`
+    ok_wrapper = ["pwsh.exe", "-File", r"C:\scripts\launch-command.ps1", "--", "copilot", f"--resume={HEAD_UUID}"]
+    assert dpr.check_prepared_native_arguments(ok_wrapper, expected_head=HEAD_UUID) is None
+    bad_wrapper_prompt = [*ok_wrapper, "-i", "sneaky prompt"]
+    assert dpr.check_prepared_native_arguments(bad_wrapper_prompt, expected_head=HEAD_UUID) == "startup-prompt-disallowed-during-dead-pane-recovery"
+    bad_wrapper_short_r = ["pwsh.exe", "-File", r"C:\scripts\launch-command.ps1", "--", "copilot", "-r", "other-head", f"--resume={HEAD_UUID}"]
+    assert dpr.check_prepared_native_arguments(bad_wrapper_short_r, expected_head=HEAD_UUID) == "conflicting-session-selector-during-dead-pane-recovery"
+
+    # 2. Windows default-setup.ps1 -NativeArgumentsJson payload
+    ok_json = [
+        "pwsh.exe", "-File", r"C:\scripts\default-setup.ps1",
+        "-NativeArgumentsJson", json.dumps({"args": ["--model", "gpt-5", f"--resume={HEAD_UUID}"]}),
+    ]
+    assert dpr.check_prepared_native_arguments(ok_json, expected_head=HEAD_UUID) is None
+    bad_json_prompt = [
+        "pwsh.exe", "-File", r"C:\scripts\default-setup.ps1",
+        "-NativeArgumentsJson", json.dumps({"args": ["-p", "run me", f"--resume={HEAD_UUID}"]}),
+    ]
+    assert dpr.check_prepared_native_arguments(bad_json_prompt, expected_head=HEAD_UUID) == "startup-prompt-disallowed-during-dead-pane-recovery"
+    bad_json_short_r = [
+        "pwsh.exe", "-File", r"C:\scripts\default-setup.ps1",
+        "-NativeArgumentsJson", json.dumps({"args": ["-r=other", f"--resume={HEAD_UUID}"]}),
+    ]
+    assert dpr.check_prepared_native_arguments(bad_json_short_r, expected_head=HEAD_UUID) == "conflicting-session-selector-during-dead-pane-recovery"
+    # Bare copilot without expected head selector refuses.
+    assert dpr.check_prepared_native_arguments(["copilot", "--model", "gpt-5"], expected_head=HEAD_UUID) == "conflicting-session-selector-during-dead-pane-recovery"
+    # Positional prompt after native `--` refuses.
+    assert dpr.check_prepared_native_arguments(["copilot", f"--resume={HEAD_UUID}", "--", "hello"], expected_head=HEAD_UUID) == "startup-prompt-disallowed-during-dead-pane-recovery"
+
+
+def test_restore_mux_validates_replayed_profile_args_in_dry_run_and_live_outside_fence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    rec, yaml_path = _make_record(tmp_path)
+    repo = SimpleNamespace(worktree_root=str(tmp_path / "worktrees"), anchor=str(tmp_path / "anchor"), name="demo")
+    fake_cfg = SimpleNamespace(repos={"demo": repo}, default_repo=repo, copilot_profiles=[], profile_assignment=None)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: yaml_path.parent)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: fake_cfg)
+    monkeypatch.setattr(tracking, "_repo_for_record", lambda *_a, **_k: repo)
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: False)
+    monkeypatch.setattr(dpr, "_default_creation_binary_check", lambda: None)
+    monkeypatch.setattr(handoff_cli, "_preflight_launch", lambda *_a, **_k: LaunchPreflight())
+    monkeypatch.setattr(
+        handoff_cli, "_build_launch_cmd",
+        lambda *_a, **_k: ["pwsh.exe", "-File", r"C:\scripts\launch-command.ps1", "--", "copilot", "-i", "bad-profile-prompt"],
+    )
+    fence_entered: list[bool] = []
+
+    def _forbid_fence(*_a: Any, **_k: Any) -> Any:
+        fence_entered.append(True)
+        raise AssertionError("must validate outside fence")
+
+    monkeypatch.setattr(bridge_acquisition_launch, "launch_fence", _forbid_fence)
+    snap = restore.LiveMuxSnapshot(
+        worktree_id=rec.worktree_id, project="demo", worktree_path=rec.worktree_path,
+        mux_session=f"wt-{rec.worktree_id}", session_incarnation="$1:100",
+        head_session_id=HEAD_UUID, head_revision=3, creation_nonce="0123456789abcdef",
+        observed_at=100.0,
+    )
+    receipt_store = restore.RestoreReceiptStore(tmp_path / "receipts")
+    for is_dry in (True, False):
+        res = restore.restore_worktree_mux(
+            rec.worktree_id,
+            resume_epoch=91,
+            dry_run=is_dry,
+            snapshot=snap,
+            receipts=receipt_store,
+            observe_mux=lambda _s: _dead_obs(),
+            observe_with_pid=lambda _s: _dead_pid_obs(),
+            check_liveness=lambda _sid: "dead",
+            has_conversation=lambda _sid: True,
+            find_bound_copilots=lambda _w, _p: [],
+            find_bridge_worktrees=lambda: set(),
+            checkout_blocker=lambda _p: None,
+            kill_dead_pane=lambda *_a: pytest.fail("must not retire when profile args fail validation"),
+            allow_dead_pane_recovery=True,
+        )
+        assert res["ok"] is False and res["reason"] == "startup-prompt-disallowed-during-dead-pane-recovery"
+    assert fence_entered == []
+
+
+def test_other_namespace_conflict_blocks_before_retiring_default_namespace_pane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import dead_pane_args
+
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        dead_pane_args.mux_inventory, "observe_registrations",
+        lambda **_k: {"wt-demo-dead-1234": ("wt-demo-dead-1234", 0), "alt__wt-demo-dead-1234": ("wt-demo-dead-1234", 0)},
+    )
+    assert dpr.check_other_namespace_conflict("wt-demo-dead-1234") == "other-namespace"
+    kills: list[tuple[str, str]] = []
+
+    def _record_ns_kill(sess: str, pane: str) -> bool:
+        kills.append((sess, pane))
+        return True
+
+    ok, reason = dpr.retire_dead_psmux_session(
+        "demo-dead-1234",
+        expected_incarnation="$1:100",
+        expected_pane_ids=frozenset({"%0"}),
+        observe_mux=None,
+        kill_pane=_record_ns_kill,
+    )
+    assert ok is False and reason == "other-namespace"
+    assert kills == []
+
+
+def test_associated_unreadable_windows_process_uses_census_command_line(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import procs, windows_process_census
+
+    wt_dir = tmp_path / "wt-assoc"
+    wt_dir.mkdir()
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr(procs, "parent_pid", lambda _pid: None)
+    monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
+    monkeypatch.setattr(procs, "_win_enum_pids", lambda strict=True: [424242])
+    monkeypatch.setattr(windows_process_census, "command_line", lambda pid: f"node.exe --cwd {wt_dir}" if pid == 424242 else None)
+    monkeypatch.setattr(procs, "_win_read_cwd", lambda _k32, _pid: ("", "node.exe"))
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda pid: pid == 424242)
+    blocker = dpr._associated_unreadable_process_blocker(str(wt_dir), worktree_id="demo-assoc-1234")
+    assert blocker is not None and "unreadable working directory" in blocker
+
+
+def test_embody_mux_occupancy_on_windows_ignores_patched_has_mux_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _w: True)
+    monkeypatch.setattr(
+        dpr, "observe_psmux_many",
+        lambda names, **_k: {names[0]: _dead_obs()},
+    )
+    occ = dpr.embody_mux_occupancy("demo-dead-1234")
+    assert occ.status == "all-dead"
+
+
+def test_retire_multi_pane_waits_for_each_dispatched_pane_to_disappear_and_refuses_live_peer() -> None:
+    # Multi-pane happy path: %1 runs exit helper briefly (dead=False on %1 while %2 stays dead), then disappears; then %2 retires.
+    seq = iter([
+        _dead_obs(panes=(Pane("%1", True, True, ""), Pane("%2", True, False, ""))),
+        Observation("present", incarnation="$1:100", clients=0, panes=(Pane("%1", False, True, ""), Pane("%2", True, False, ""))),
+        _dead_obs(panes=(Pane("%2", True, True, ""),)),
+        _dead_obs(panes=(Pane("%2", True, True, ""),)),
+        Observation("absent"),
+    ])
+    kills: list[str] = []
+
+    def _record_multi_kill(_s: str, pane: str) -> bool:
+        kills.append(pane)
+        return True
+
+    ok, reason = dpr.retire_dead_psmux_session(
+        "demo-multi-1234",
+        expected_incarnation="$1:100",
+        expected_pane_ids=frozenset({"%1", "%2"}),
+        observe_mux=lambda _s: next(seq, Observation("absent")),
+        kill_pane=_record_multi_kill,
+        confirm_timeout_s=1.0,
+        poll_s=0.005,
+    )
+    assert ok is True and reason == "retired"
+    assert kills == ["%1", "%2"]
+
+    # Abort immediately if the OTHER pane (%2) turns live while waiting for %1 to disappear!
+    seq_abort = iter([
+        _dead_obs(panes=(Pane("%1", True, True, ""), Pane("%2", True, False, ""))),
+        Observation("present", incarnation="$1:100", clients=0, panes=(Pane("%1", False, True, ""), Pane("%2", False, False, ""))),
+    ])
+    kills_abort: list[str] = []
+
+    def _record_abort_kill(_s: str, pane: str) -> bool:
+        kills_abort.append(pane)
+        return True
+
+    ok2, reason2 = dpr.retire_dead_psmux_session(
+        "demo-multi-1234",
+        expected_incarnation="$1:100",
+        expected_pane_ids=frozenset({"%1", "%2"}),
+        observe_mux=lambda _s: next(seq_abort, Observation("absent")),
+        kill_pane=_record_abort_kill,
+        confirm_timeout_s=1.0,
+        poll_s=0.005,
+    )
+    assert ok2 is False and reason2 == "pane-became-live"
+    assert kills_abort == ["%1"]
+
+
+def test_restore_mux_all_continues_batch_after_lifecycle_fence_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import reclaim_cli
+
+    rec1, y1 = _make_record(tmp_path, wt_id="wt-timeout-1")
+    rec2, _y2 = _make_record(tmp_path, wt_id="wt-ok-2")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: y1.parent)
+    seen: list[str] = []
+
+    def _fake_restore(wt_id: str, **_k: Any) -> dict[str, Any]:
+        seen.append(wt_id)
+        if wt_id == rec1.worktree_id:
+            raise TimeoutError("relocation fence timed out")
+        return {"contract": restore.CONTRACT, "worktree_id": wt_id, "eligible": False, "ok": True, "restored": False, "reason": "mux_already_live"}
+
+    monkeypatch.setattr(restore, "restore_worktree_mux", _fake_restore)
+    rc = reclaim_cli.cmd_restore_mux(argparse.Namespace(worktree_id=None, all=True, dry_run=False, resume_epoch=12, json=True))
+    assert rc == 1
+    assert set(seen) == {rec1.worktree_id, rec2.worktree_id}
+    payload = json.loads(capfd.readouterr().out)
+    by_id = {item["worktree_id"]: item for item in payload["results"]}
+    assert by_id[rec1.worktree_id]["ok"] is False and by_id[rec1.worktree_id]["reason"] == "lifecycle_fence_timeout"
+    assert by_id[rec2.worktree_id]["ok"] is True
+

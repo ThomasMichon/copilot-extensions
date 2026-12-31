@@ -402,6 +402,8 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         resume_session=profile_resume,
         **({"session_model": persisted_model} if persisted_model is not None else {}),
     )
+    if dead_pane_present and profile_resume and (arg_err := dead_pane_recovery.check_prepared_native_arguments(embody_resume.with_resume(launch_cmd, profile_resume), expected_head=profile_resume)):
+        return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {arg_err}", exit_code=3)
     env = _apply_assignment_env(
         _build_env(selection.profile, _repo_session_env(config, work_dir), work_dir=work_dir),
         selection,

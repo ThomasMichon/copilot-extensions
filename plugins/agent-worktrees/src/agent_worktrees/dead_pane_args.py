@@ -1,0 +1,220 @@
+"""Native Copilot argument validation and cross-namespace conflict checks for dead-pane recovery."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import json
+from pathlib import PureWindowsPath
+import re
+from typing import Any
+
+from agent_remote_driver import mux_inventory
+from agent_remote_driver.mux_observation import (
+    _data_dir as _driver_psmux_data_dir,
+    _namespace as _driver_psmux_namespace,
+)
+from agent_remote_driver.mux_observation_types import ObservationUnavailable
+
+from .native_arguments import (
+    SETUP_VALUE_OPTIONS,
+    VALUE_OPTIONS,
+    bash_command_index,
+    powershell_invocation,
+)
+
+_PROMPT_FLAGS = frozenset({"-i", "--interactive", "-p", "--prompt"})
+_CONFLICT_FLAGS = frozenset({"--continue", "--session-id"})
+_RESUME_FLAGS = frozenset({"-r", "--resume"})
+
+
+def _extract_setup_sh_args(tokens: Sequence[str]) -> list[str] | None:
+    setup_values = SETUP_VALUE_OPTIONS | {"--execution-directory"}
+    result: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = str(tokens[index])
+        if token == "--":
+            result.extend(str(item) for item in tokens[index:])
+            break
+        name, sep, _ = token.partition("=")
+        if name.casefold() in setup_values:
+            if not sep:
+                if index + 1 >= len(tokens):
+                    return None
+                index += 1
+            index += 1
+            continue
+        result.append(token)
+        index += 1
+    return result
+
+
+def extract_native_copilot_args(command: Sequence[str]) -> list[str] | None:
+    """Extract the actual Copilot CLI arguments from a prepared launch command."""
+    tokens = [str(item) for item in command]
+    if not tokens:
+        return None
+    has_default_setup_ps1 = any(
+        index and tokens[index - 1].casefold() == "-file"
+        and PureWindowsPath(arg).name.casefold() == "default-setup.ps1"
+        for index, arg in enumerate(tokens)
+    )
+    if has_default_setup_ps1:
+        if "-NativeArgumentsJson" not in tokens:
+            return None
+        payload_idx = tokens.index("-NativeArgumentsJson") + 1
+        if payload_idx >= len(tokens):
+            return None
+        try:
+            envelope = json.loads(tokens[payload_idx])
+        except ValueError:
+            return None
+        native = envelope.get("args") if isinstance(envelope, dict) else None
+        if not isinstance(native, list) or any(not isinstance(arg, str) for arg in native):
+            return None
+        return list(native)
+
+    for index, arg in enumerate(tokens):
+        if PureWindowsPath(arg).stem.casefold() not in {"pwsh", "powershell"}:
+            continue
+        for target in range(index + 1, len(tokens) - 1):
+            if tokens[target].casefold() == "-file":
+                break
+            if tokens[target].casefold() in {"-c", "-command"}:
+                source = tokens[target + 1]
+                if not source.startswith("& "):
+                    return None
+                values = [
+                    val.replace("''", "'")
+                    for val in re.findall(r"'((?:[^']|'')*)'", source)
+                ]
+                if not values or powershell_invocation(values) != source:
+                    return None
+                if PureWindowsPath(values[0]).stem.casefold() != "copilot":
+                    return None
+                return values[1:]
+
+    start = 0
+    for index, arg in enumerate(tokens):
+        if not index or PureWindowsPath(arg).name.casefold() not in {
+            "launch-command.ps1", "launch-command.sh",
+        }:
+            continue
+        prev = tokens[index - 1]
+        if prev.casefold() != "-file" and PureWindowsPath(prev).stem.casefold() != "bash":
+            continue
+        delimiter = index + 1
+        if delimiter < len(tokens) and tokens[delimiter] == "--recovery":
+            delimiter += 1
+        if delimiter < len(tokens) and tokens[delimiter] == "--":
+            start = delimiter + 1
+        else:
+            return None
+
+    if start >= len(tokens):
+        return None
+    executable = PureWindowsPath(tokens[start]).stem.casefold()
+    if executable == "copilot":
+        return tokens[start + 1:]
+    if executable == "bash" and start + 1 < len(tokens):
+        script = bash_command_index(tokens, start=start)
+        if script is not None:
+            return tokens[script + 2:]
+        if PureWindowsPath(tokens[start + 1]).name == "default-setup.sh":
+            return _extract_setup_sh_args(tokens[start + 2:])
+    return None
+
+
+def check_prepared_native_arguments(
+    command: Sequence[str],
+    *,
+    expected_head: str,
+) -> str | None:
+    """Reject startup prompts or conflicting selectors in the actual Copilot arguments."""
+    native_args = extract_native_copilot_args(command)
+    if native_args is None:
+        return "unverified-native-arguments-during-dead-pane-recovery"
+    matched_head = 0
+    index = 0
+    while index < len(native_args):
+        token = native_args[index]
+        if token == "--":
+            if index + 1 < len(native_args):
+                return "startup-prompt-disallowed-during-dead-pane-recovery"
+            break
+        name, sep, value = token.partition("=")
+        if name in _PROMPT_FLAGS or (
+            not token.startswith("--") and len(token) > 2 and token[:2] in {"-i", "-p"}
+        ):
+            return "startup-prompt-disallowed-during-dead-pane-recovery"
+        if name in _CONFLICT_FLAGS:
+            return "conflicting-session-selector-during-dead-pane-recovery"
+        if name in _RESUME_FLAGS or (
+            not token.startswith("--") and len(token) > 2 and token.startswith("-r")
+        ):
+            if not token.startswith("--") and len(token) > 2 and not sep:
+                val = token[2:]
+            elif sep:
+                val = value
+            else:
+                if index + 1 >= len(native_args) or native_args[index + 1].startswith("-"):
+                    return "conflicting-session-selector-during-dead-pane-recovery"
+                val = native_args[index + 1]
+                index += 1
+            if val != expected_head:
+                return "conflicting-session-selector-during-dead-pane-recovery"
+            matched_head += 1
+        elif not sep and (name in VALUE_OPTIONS or name == "-C"):
+            if index + 1 >= len(native_args):
+                return "unverified-native-arguments-during-dead-pane-recovery"
+            index += 1
+        elif not token.startswith("-"):
+            return "startup-prompt-disallowed-during-dead-pane-recovery"
+        index += 1
+    if matched_head == 0:
+        return "conflicting-session-selector-during-dead-pane-recovery"
+    return None
+
+
+def check_other_namespace_conflict(
+    session_name: str,
+    *,
+    namespace: str | None = None,
+    timeout: float = 1.5,
+) -> str | None:
+    """Refuse before retirement when default-namespace recovery collides with another namespace."""
+    if namespace is not None:
+        return None
+    if _driver_psmux_namespace():
+        return "named-namespace-unscoped"
+    bounded = min(max(float(timeout), 0.1), 5.0)
+    try:
+        registrations = mux_inventory.observe_registrations(
+            timeout=bounded, data_dir=_driver_psmux_data_dir(),
+        )
+    except (ObservationUnavailable, OSError, ValueError, TimeoutError):
+        return "other-namespace-unverified"
+    for base, (registered_name, _clients) in registrations.items():
+        if registered_name == session_name and base != session_name:
+            return "other-namespace"
+    return None
+
+
+def already_attempted_result(
+    decision: dict[str, Any],
+    prior_state: Any,
+    *,
+    dry_run: bool,
+    resume_epoch: int,
+) -> dict[str, Any]:
+    """Never report ``ok=True, restored=True`` for a target just observed dead or absent."""
+    return {
+        **decision,
+        "ok": False,
+        "restored": False,
+        "already_attempted": True,
+        "prior_state": prior_state,
+        "dry_run": dry_run,
+        "resume_epoch": resume_epoch,
+        "reason": "already_attempted",
+    }

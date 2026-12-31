@@ -40,6 +40,14 @@ def subject(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str | None]
     monkeypatch.setattr(core, "_launch_profile_selection", lambda *a, **k:
                         profile_assignment.LaunchProfileSelection(profile=None))
     monkeypatch.setattr(sessions, "has_mux_session", lambda *a: False)
+    from agent_remote_driver.mux_observation_types import Observation
+    from agent_worktrees import dead_pane_recovery
+
+    monkeypatch.setattr(
+        dead_pane_recovery,
+        "observe_psmux_many",
+        lambda names, **_k: {name: Observation("absent") for name in names},
+    )
     head: list[str | None] = ["history"]
     monkeypatch.setattr(sessions, "resolve_resume_target", lambda *a: head[0])
     return head
