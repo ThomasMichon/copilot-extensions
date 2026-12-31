@@ -1737,6 +1737,116 @@ async def test_round3_unclamped_budget_metadata_cap_explicit_stop_focus_and_rout
         await stop_task
 
 
+@pytest.mark.asyncio
+async def test_round4_linear_packing_invalid_overflow_budget_and_local_declared_focus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_bridge.federation_hub_reflection as hub_ref
+
+    # 1. Overflow aging branch rejects missing/zero budget and failed health!
+    from agent_bridge.federation_bridge_projection import _age_pushed_source
+
+    no_budget = {"age_seconds": 1e308, "state": "within_budget", "health": "healthy"}
+    assert _age_pushed_source(no_budget, 1e308) is False
+    zero_budget = {
+        "age_seconds": 1e308, "budget_s": 0.0, "state": "within_budget", "health": "healthy",
+    }
+    assert _age_pushed_source(zero_budget, 1e308) is False
+    failed_health = {
+        "age_seconds": 1e308, "budget_s": 1e308, "state": "within_budget", "health": "failed",
+    }
+    assert _age_pushed_source(failed_health, 1e308) is False
+
+    # 2. Local-only declared fleet (or all remotes excluded) allows activity_focus!
+    box_a = _make_machine("box-a", ssh_ready=True, environments=(("windows", "box-a"),))
+    box_b = _make_machine("box-b", ssh_ready=False)
+    local_report = _fresh_local_report(
+        host="box-a", machine="box-a", bridges=[_bridge_row(handle="wt-a", machine="box-a")],
+    )
+    seen_focus: list[str | None] = []
+
+    async def _local_inv(_req: Any, **kw: Any) -> dict[str, Any]:
+        seen_focus.append(kw.get("activity_focus"))
+        return local_report
+
+    monkeypatch.setattr("agent_bridge.bridge_fleet_reflection.inventory", _local_inv)
+    cache = FederationReflectionCache(local_spoke_id="spoke-a")
+    cache.on_connected(
+        HelloAckFrame(
+            hub_id="hub-f", hub_epoch="he-f",
+            capabilities={FLEET_BRIDGE_REFLECTION: FLEET_BRIDGE_REFLECTION_VERSION},
+        ),
+        transport_mode="ws",
+    )
+    cache.apply_snapshot(
+        FleetReflectionSnapshotFrame(hub_id="hub-f", hub_epoch="he-f", seq=1, spokes=[]),
+    )
+
+    lo_res = _make_resolver(local_key="box-a", local_platform="windows", machines={"box-a": box_a})
+    lo_rep = await declared_fleet_inventory(
+        _make_request(resolver=lo_res, reflection=cache),
+        [],
+        coverage=True,
+        activity_focus="wt-a",
+        transport="federation",
+    )
+    assert lo_rep["complete"] is True
+    assert seen_focus[-1] == "wt-a"
+
+    multi_res = _make_resolver(
+        local_key="box-a", local_platform="windows", machines={"box-a": box_a, "box-b": box_b},
+    )
+    excl_rep = await declared_fleet_inventory(
+        _make_request(resolver=multi_res, reflection=cache),
+        ["box-b"],
+        coverage=True,
+        activity_focus="wt-a-2",
+        transport="federation",
+    )
+    assert excl_rep["complete"] is True
+    assert "box-b" in excl_rep["excluded_hosts"]
+    assert seen_focus[-1] == "wt-a-2"
+
+    # 3. Large roster exceeding max_pending_bytes packs linearly (O(N), NOT O(N^2))!
+    store = FederationHubStore(hub_id="hub-lin")
+    broker = FederationHubReflectionBroker(
+        store, max_pending_bytes=12_000, max_snapshot_frame_bytes=4_000, send_timeout_s=2.0,
+    )
+    store.set_reflection_broker(broker)
+    _register_spoke(store, spoke_id="spoke-sub", route_host="box-sub")
+    roster_n = 30
+    for idx in range(roster_n):
+        sid = f"spoke-r{idx:02d}"
+        _register_spoke(store, spoke_id=sid, route_host=f"box-r{idx:02d}")
+        _push_report(
+            store, spoke_id=sid, epoch="ep-1", revision=1,
+            report=_fresh_local_report(
+                host=f"box-r{idx:02d}",
+                machine=f"box-r{idx:02d}",
+                bridges=[_bridge_row(handle=f"wt-r{idx:02d}", machine=f"box-r{idx:02d}")],
+            ),
+        )
+
+    serialize_calls = 0
+    real_size = hub_ref._serialized_size
+
+    def _counting_size(obj: Any) -> int:
+        nonlocal serialize_calls
+        serialize_calls += 1
+        return real_size(obj)
+
+    monkeypatch.setattr(hub_ref, "_serialized_size", _counting_size)
+    with store._lock:
+        chunks, fits = broker._build_snapshot_chunks_locked(
+            exclude_spoke_id="spoke-sub", seq=1, now_mono=time.monotonic(),
+        )
+    assert fits is True
+    assert sum(sz for _p, sz in chunks) <= 12_000
+    # Linear bound: at most ~2 serializations per entry + 1 per chunk (quadratic would be >450).
+    assert serialize_calls <= roster_n * 2 + len(chunks) + 4
+    broker.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # 5. End-to-End Real Loopback WebSocket Reflection + <200 ms Warm Latency
 # ---------------------------------------------------------------------------

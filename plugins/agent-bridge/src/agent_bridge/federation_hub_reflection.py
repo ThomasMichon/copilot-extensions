@@ -218,14 +218,29 @@ class FederationHubReflectionBroker:
         if frame_budget < 64:
             return [], False
 
-        def _pack(
-            entry_dicts: list[dict[str, Any]],
+        def _estimate_total_bytes(sizes: list[int]) -> int:
+            """O(N) pure-integer upper bound on packed chunk bytes (no JSON serialization)."""
+            if not sizes:
+                return envelope_overhead
+            cur = 0
+            total = 0
+            for sz in sizes:
+                sep = 1 if cur > 0 else 0
+                if cur > 0 and cur + sep + sz > frame_budget:
+                    total += envelope_overhead + cur
+                    cur = sz
+                else:
+                    cur += sep + sz
+            total += envelope_overhead + cur
+            return total
+
+        def _pack_once(
+            items: list[tuple[ReflectedSpokeEntry, dict[str, Any], int]],
         ) -> tuple[list[tuple[dict[str, Any], int]], int]:
             groups: list[list[dict[str, Any]]] = []
             current: list[dict[str, Any]] = []
             current_bytes = 0
-            for ed in entry_dicts:
-                sz = _serialized_size(ed)
+            for _entry, ed, sz in items:
                 sep = 1 if current else 0
                 if current and current_bytes + sep + sz > frame_budget:
                     groups.append(current)
@@ -254,8 +269,9 @@ class FederationHubReflectionBroker:
                 total += actual_bytes
             return packed, total
 
-        # First strip any single entry that cannot fit in one frame.
+        # Serialize each entry ONCE; strip single entries that cannot fit in one frame.
         prepared: list[tuple[ReflectedSpokeEntry, dict[str, Any], int]] = []
+        sizes: list[int] = []
         for entry in entries:
             ed = entry.model_dump(mode="json")
             sz = _serialized_size(ed)
@@ -266,13 +282,13 @@ class FederationHubReflectionBroker:
                 ed = entry.model_dump(mode="json")
                 sz = _serialized_size(ed)
             prepared.append((entry, ed, sz))
+            sizes.append(sz)
 
-        packed, total_bytes = _pack([ed for _, ed, _ in prepared])
-        if total_bytes > self._max_pending_bytes:
-            # Strip largest reports first until total serialized bytes (incl. envelopes) fit.
+        # Strip largest reports in O(N) using cached sizes before packing once.
+        if _estimate_total_bytes(sizes) > self._max_pending_bytes:
             by_size = sorted(
                 (
-                    (idx, sz) for idx, (entry, _ed, sz) in enumerate(prepared)
+                    (idx, sizes[idx]) for idx, (entry, _ed, _sz) in enumerate(prepared)
                     if entry.report is not None
                 ),
                 key=lambda pair: pair[1],
@@ -283,11 +299,13 @@ class FederationHubReflectionBroker:
                     update={"report": None, "error_reason": "bridge_inventory_oversized"}
                 )
                 ed = entry.model_dump(mode="json")
-                prepared[idx] = (entry, ed, _serialized_size(ed))
-                packed, total_bytes = _pack([d for _, d, _ in prepared])
-                if total_bytes <= self._max_pending_bytes:
+                new_sz = _serialized_size(ed)
+                prepared[idx] = (entry, ed, new_sz)
+                sizes[idx] = new_sz
+                if _estimate_total_bytes(sizes) <= self._max_pending_bytes:
                     break
 
+        packed, total_bytes = _pack_once(prepared)
         if total_bytes > self._max_pending_bytes or any(
             chunk_bytes > frame_limit for _p, chunk_bytes in packed
         ):

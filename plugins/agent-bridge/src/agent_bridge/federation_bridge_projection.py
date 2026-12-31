@@ -227,28 +227,35 @@ def apply_source_ages(
 def _age_pushed_source(src: Any, elapsed_s: float) -> bool:
     """Compare freshness using unclamped ages and saturate only serialized sums."""
     if not isinstance(src, dict):
-        return _age_source(src, elapsed_s)
+        return False
     raw_age = _safe_finite_float(src.get("age_seconds"))
     budget = _safe_finite_float(src.get("budget_s"))
-    safe_elapsed = max(0.0, float(elapsed_s)) if math.isfinite(elapsed_s) else sys.float_info.max
-    if raw_age is not None and not math.isfinite(raw_age + safe_elapsed):
+    if (
+        raw_age is None
+        or budget is None
+        or not (0.0 <= raw_age <= sys.float_info.max)
+        or not (0.0 < budget <= sys.float_info.max)
+    ):
+        return False
+    safe_elapsed = (
+        max(0.0, float(elapsed_s)) if math.isfinite(elapsed_s) else sys.float_info.max
+    )
+    if not math.isfinite(raw_age + safe_elapsed):
         # Overflow-free exact comparison when raw_age + safe_elapsed overflows float64.
         exceeded = (
-            budget is not None
-            and budget > 0.0
-            and (raw_age >= budget or safe_elapsed >= budget or raw_age >= budget - safe_elapsed)
+            raw_age >= budget
+            or safe_elapsed >= budget
+            or raw_age >= budget - safe_elapsed
         )
         src["age_seconds"] = sys.float_info.max
         if exceeded:
-            if src.get("state") == "within_budget":
-                src["state"] = "exceeded"
-            return False
-        return src.get("state") == "within_budget"
-    fresh = _age_source(src, safe_elapsed)
-    aged_val = _safe_finite_float(src.get("age_seconds"))
-    if "age_seconds" in src and src["age_seconds"] is not None and aged_val is None:
-        src["age_seconds"] = sys.float_info.max
-    return fresh
+            src["state"] = (
+                "refreshing_exceeded" if src.get("in_flight") is True else "exceeded"
+            )
+            if "freshness" in src:
+                src["freshness"] = "stale"
+        return src.get("state") == "within_budget" and src.get("health") == "healthy"
+    return _age_source(src, safe_elapsed)
 
 
 def _age_pushed_sources(evidence: dict[str, Any], elapsed_s: float) -> tuple[bool, bool | None]:

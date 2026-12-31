@@ -500,11 +500,6 @@ async def reflected_declared_fleet_inventory(
     **scope: Any,
 ) -> dict[str, Any]:
     """Build declared fleet Bridge inventory locally + from Hub reflection (0 SSH)."""
-    if activity_focus is not None:
-        raise ValueError(
-            "activity_focus requires direct host observation and is not supported "
-            "for remote hosts over federation reflection; pass transport='ssh'"
-        )
     state = request.app.state
     resolver = state.resolver
     cache: FederationReflectionCache | None = getattr(state, "federation_reflection", None)
@@ -631,12 +626,31 @@ async def reflected_declared_fleet_inventory(
         else _reflection_unavailable_reason(snap)
     )
     now_mono = snap.now_mono if snap is not None else time.monotonic()
+    effective_remote_targets: list[str] = []
     for host in sorted(dict.fromkeys(remote_targets)):
         if _is_route_excluded(
             host, exclusions_cf, alias_to_canonical, route_to_machine_cf,
         ):
             excluded_list.append(host)
             continue
+        if unready_reason is None:
+            matched_probe = by_route_cf.get(
+                _canonical_route(host, alias_to_canonical).casefold(),
+            )
+            if matched_probe and not any(
+                s.spoke_id.casefold() not in exclusions_cf for s in matched_probe
+            ):
+                excluded_list.append(host)
+                continue
+        effective_remote_targets.append(host)
+
+    if activity_focus is not None and effective_remote_targets:
+        raise ValueError(
+            "activity_focus requires direct host observation and is not supported "
+            "for remote hosts over federation reflection; pass transport='ssh'"
+        )
+
+    for host in effective_remote_targets:
         if unready_reason is not None:
             unreachable[host] = {"reason": unready_reason, "last_seen": None}
             continue
