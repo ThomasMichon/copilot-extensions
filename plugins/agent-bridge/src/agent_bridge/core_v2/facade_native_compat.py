@@ -249,8 +249,11 @@ class _FacadeNativeCompatMixin:
             if not no_resume:
                 pre_rec = facade._registry.get(sid)
                 if pre_rec is not None and pre_rec.state is not SessionState.STOPPED:
-                    pre_actor = await facade._ensure_actor_for_record(pre_rec)
-                    if pre_actor.driver is None or pre_actor.snapshot().state is SessionState.DISCONNECTED:
+                    pre_actor = facade._engine.get_actor(sid)
+                    if (
+                        pre_actor is None or pre_actor.driver is None
+                        or pre_actor.snapshot().state is SessionState.DISCONNECTED
+                    ):
                         if pre_rec.acp_session_id != request.expected_native_session_id:
                             raise ValueError("expected_native_mismatch")
                         saved_pre2 = stored_receipt(db, sid, request)
@@ -260,6 +263,9 @@ class _FacadeNativeCompatMixin:
                         require_unsettled(db, request)
                         if facade._closed or facade._is_draining():
                             raise DaemonDrainingError("turn")
+                        if pre_actor is None:
+                            pre_actor = await facade._ensure_actor_for_record(pre_rec)
+                        require_not_retiring()
                         snap = await pre_actor.ensure()
                         facade._sync_record(snap)
                         await facade._adopt_if_reattached(

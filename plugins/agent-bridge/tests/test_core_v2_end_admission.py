@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import shlex
 import sys
 import threading
@@ -25,6 +26,7 @@ from agent_bridge.core_v2.end_retirement import persist_fence
 from agent_bridge.core_v2.reconciler import ConnectedHost, ReconcileOutcome, ReconcileResult
 from agent_bridge.core_v2.session_view import canonical_payload_hash
 from agent_bridge.core_v2.transports import HostRegistration, TransportUnavailableError
+from agent_bridge.native_send_admission import NativeSendBusy, NativeSendPrompt
 from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_manager import SessionBusyError
 from agent_bridge.session_prompts import SessionStoppingError
@@ -618,8 +620,9 @@ async def test_refused_non_idle_native_end_does_not_change_pending_receipts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("corrupt_fence", [False, True])
 async def test_restart_with_retirement_hold_replays_receipt_but_refuses_new_prompts(
-    reopen_facade: Any, tmp_path: Path,
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt_fence: bool,
 ) -> None:
     class LostStopReply(_FakeTransport):
         async def stop_exact_host(
@@ -631,8 +634,13 @@ async def test_restart_with_retirement_hold_replays_receipt_but_refuses_new_prom
     transport = LostStopReply()
     before, db = reopen_facade(transport)
     sid, prompt, key = "held-admission-restart", "synthetic receipt", "existing"
+    native_request = NativeSendPrompt(
+        invocation_key="native-receipt", expected_native_session_id=f"acp-{sid}", prompt=prompt,
+    )
     try:
         await before.start_session(session_id=sid, cwd=str(tmp_path))
+        native_receipt = await before.submit_native_bound_prompt_v2(sid, native_request)
+        await before.wait_turn(sid)
         original_turn, _ = before._registry.allocate_turn_index(
             sid, prompt=prompt, dedup_key=key,
             payload_hash=canonical_payload_hash({"prompt": prompt}),
@@ -640,20 +648,39 @@ async def test_restart_with_retirement_hold_replays_receipt_but_refuses_new_prom
         with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
             await before.end_session(sid, force=True, dedup_key="retire")
         assert db.exact_end_worktree_held(sid)
+        if corrupt_fence:
+            row = before._registry._conn.execute(
+                "SELECT metadata_json FROM v2_sessions WHERE session_id=?", (sid,),
+            ).fetchone()
+            payload = json.loads(row["metadata_json"])
+            del payload["exact_end_transport_fence"]["revision"]
+            before._registry._conn.execute(
+                "UPDATE v2_sessions SET metadata_json=? WHERE session_id=?",
+                (json.dumps(payload), sid),
+            )
     finally:
         await before.shutdown_core_v2()
         db.close()
     after, db = reopen_facade(transport)
     try:
+        actor_construction = AsyncMock(side_effect=AssertionError("must not construct the actor"))
+        monkeypatch.setattr(after, "_ensure_actor_for_record", actor_construction)
+        turn_count = after._require_record(sid).turn_count
         replay = await after.submit_or_queue_prompt(sid, prompt, dedup_key=key)
         assert replay["turn_index"] == original_turn and not replay["queued"]
         assert await after.submit_prompt(sid, prompt, dedup_key=key) == original_turn
+        assert await after.submit_native_bound_prompt_v2(sid, native_request) == native_receipt
         with pytest.raises(SessionStoppingError, match="session_stopping"):
             await after.submit_or_queue_prompt(sid, "new work", dedup_key="new")
         with pytest.raises(SessionStoppingError, match="session_stopping"):
             await after.submit_prompt(sid, "new work", dedup_key="new")
+        with pytest.raises(NativeSendBusy, match="native_session_retiring"):
+            await after.submit_native_bound_prompt_v2(
+                sid, native_request.model_copy(update={"invocation_key": "new-native"}),
+            )
+        actor_construction.assert_not_awaited()
         assert after._registry.count_pending_prompts(sid) == 0
-        assert after._require_record(sid).turn_count == 1
+        assert after._require_record(sid).turn_count == turn_count
     finally:
         await after.shutdown_core_v2()
         db.close()

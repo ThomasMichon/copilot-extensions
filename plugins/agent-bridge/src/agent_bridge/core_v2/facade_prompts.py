@@ -649,8 +649,6 @@ class _FacadePromptsMixin:
         try:
             async with facade._turn_lock_for(sid):
                 fresh = facade._require_record(sid)
-                actor = await facade._ensure_actor_for_record(fresh)
-                snap = actor.snapshot()
                 if dedup_key is not None:
                     existing_turn = facade._peek_existing_turn_key(
                         sid,
@@ -658,12 +656,20 @@ class _FacadePromptsMixin:
                         canonical_payload_hash({"prompt": prompt}),
                     )
                     if existing_turn is not None:
+                        existing_actor = facade._engine.get_actor(sid)
+                        state = existing_actor.snapshot().state if existing_actor is not None else fresh.state
                         return {
                             "queued": False,
                             "turn_index": existing_turn,
-                            "status": STATE_TO_STATUS[snap.state].value,
+                            "status": STATE_TO_STATUS[state].value,
                             "session_id": sid,
                         }
+                if facade._end_assignment_held(sid):
+                    raise SessionStoppingError(
+                        f"{SessionStoppingError.code}: Session {sid} has an unresolved retirement"
+                    )
+                actor = await facade._ensure_actor_for_record(fresh)
+                snap = actor.snapshot()
                 if facade._is_stopping(sid, actor=actor) or facade._end_assignment_held(sid):
                     raise SessionStoppingError(
                         f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
