@@ -6,11 +6,16 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from agent_remote_driver.session_host.host_auth import HostAuth
 from agent_remote_driver.session_host.host import SessionHost
-from zdd import diagnostics
+from zdd import diagnostics, routing
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError
 from zdd.routing import Endpoint
 
@@ -42,8 +47,12 @@ except PrivateIPCError:
 """
 
 
-@pytest.mark.parametrize("case", ["match", "other-grant", "cancel"])
-def test_native_listener_consumes_only_its_registered_attachment_grant(case: str) -> None:
+@pytest.mark.parametrize("case", [
+    "match", "other-grant", "cancel", "locked-timeout", "locked-cancel", "public-directory", "host-drift",
+])
+def test_native_listener_consumes_only_its_registered_attachment_grant(
+    case: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario(root: Path) -> None:
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-c", "import sys; sys.stdin.buffer.read()", env={"PATH": os.defpath},
@@ -62,15 +71,59 @@ def test_native_listener_consumes_only_its_registered_attachment_grant(case: str
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         service: asyncio.Task[None] | None = None
+        holder: asyncio.Task[None] | None = None
+        release = threading.Event()
+        released = threading.Event()
+        attempted = threading.Event()
         try:
             birth = diagnostics.process_start_time(child.pid)
             assert birth
             peer = PeerIdentity(child.pid, birth, current.principal)
             frontend = Endpoint("127.0.0.1", 12345, child.pid, "fixture", 1, birth)
             publish(root, frontend)
-            grant = attachment.register(peer, frontend, AttachmentOperation.RESERVE, Deadline(3))
-            second = attachment.register(peer, frontend, AttachmentOperation.RESERVE, Deadline(3))
-            service = asyncio.create_task(serve_registered_attachment(attachment, address, grant, timeout=2))
+            grant = attachment.register(peer, frontend, AttachmentOperation.RESERVE, Deadline(5))
+            second = attachment.register(peer, frontend, AttachmentOperation.RESERVE, Deadline(5))
+            if case in ("public-directory", "host-drift"):
+                if case == "public-directory":
+                    directory.chmod(0o755)
+                else:
+                    host._attachment_epoch += 1
+                try:
+                    with pytest.raises(PrivateIPCError, match="authority"):
+                        await serve_registered_attachment(attachment, address, grant, timeout=1)
+                finally:
+                    if case == "public-directory":
+                        directory.chmod(0o700)
+                    else:
+                        host._attachment_epoch -= 1
+                assert not address.exists() and grant not in attachment._grants and second in attachment._grants
+                assert host.child_alive and attachment._stage is None
+                with pytest.raises(PrivateIPCError, match="authority"):
+                    await serve_registered_attachment(attachment, address, grant, timeout=1)
+                return
+            if case.startswith("locked"):
+                acquired = threading.Event()
+                original_lock = routing.routing_lock
+
+                @contextmanager
+                def observed_lock(config_dir: str | os.PathLike[str], *, deadline: float) -> Iterator[None]:
+                    attempted.set()
+                    with original_lock(config_dir, deadline=deadline):
+                        yield
+
+                def hold_lock() -> None:
+                    with original_lock(root, deadline=time.monotonic() + 2):
+                        acquired.set()
+                        assert attempted.wait(2)
+                        release.wait(2)
+                    released.set()
+
+                monkeypatch.setattr(routing, "routing_lock", observed_lock)
+                holder = asyncio.create_task(asyncio.to_thread(hold_lock))
+                assert await asyncio.to_thread(acquired.wait, 2)
+            service = asyncio.create_task(serve_registered_attachment(
+                attachment, address, grant, timeout=1 if case == "locked-timeout" else 2,
+            ))
             if case == "cancel":
                 async def wait_for_socket() -> None:
                     while not address.is_socket():
@@ -79,20 +132,35 @@ def test_native_listener_consumes_only_its_registered_attachment_grant(case: str
                 service.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await service
+            elif case == "locked-cancel":
+                assert child.stdin is not None
+                child.stdin.write(f"{grant}\n".encode())
+                await child.stdin.drain()
+                assert await asyncio.to_thread(attempted.wait, 2)
+                assert not release.is_set()
+                service.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await service
+                assert attachment._stage is None and not released.is_set()
             else:
-                token = grant if case == "match" else second
+                token = second if case == "other-grant" else grant
                 output, error = await asyncio.wait_for(child.communicate(f"{token}\n".encode()), 5)
                 assert child.returncode == 0, error
                 if case == "match":
                     await service
                     assert output == b"reserved\n" and attachment._stage is not None
                 else:
-                    with pytest.raises(PrivateIPCError, match="authority"):
+                    with pytest.raises(PrivateIPCError, match="deadline" if case == "locked-timeout" else "authority"):
                         await service
                     assert output == b"refused\n" and attachment._stage is None
+                    if case == "locked-timeout":
+                        assert attempted.is_set() and not released.is_set()
             assert not address.exists() and grant not in attachment._grants and second in attachment._grants
             assert host.child_alive and host._front is None and attachment._owner is None
         finally:
+            release.set()
+            if holder is not None:
+                await holder
             if service is not None and not service.done():
                 service.cancel()
                 await asyncio.gather(service, return_exceptions=True)
@@ -106,3 +174,24 @@ def test_native_listener_consumes_only_its_registered_attachment_grant(case: str
 
     with tempfile.TemporaryDirectory(prefix="attachment-native-", dir="/tmp") as name:
         asyncio.run(scenario(Path(name)))
+
+
+def test_v2_authenticated_host_refuses_private_attachment_before_binding(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        auth = HostAuth(b"\x01" * 32, "fixture-session", "a" * 32)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import sys; sys.stdin.buffer.read()", env={"PATH": os.defpath},
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        host = SessionHost(process, lifetime_policy="acp", v2_auth=auth)
+        try:
+            with pytest.raises(PrivateIPCError, match="authority"):
+                PrivateAttachment(host, tmp_path, "b" * 64, "fixture-session", acp_wire_boundary=True)
+            assert host._private_attachment is None and host._private_acp_boundary is None
+            assert host._v2_auth is auth and host.child_alive
+        finally:
+            await host.close()
+            if process.returncode is None:
+                await asyncio.wait_for(process.communicate(), 3)
+
+    asyncio.run(scenario())
