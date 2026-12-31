@@ -10,14 +10,17 @@ import signal
 import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from ..client_authority import AUTHORITY_ENV
 from ..config import WSL_WINDOWS_CLIENT_ENV, load_config, overrides_path
+from ..coordinator_writer_stores import CoordinatorWriterStores
 from ..identity import canonicalize_remote, resolve_machine
 from ..loop_governance import LoopGovernance
-from ..queue_writer_epoch import require_unenrolled_queue
+from ..queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, require_unenrolled_queue
 from .admission import (
     has_configured_pool_cohort,
     has_retained_legacy_work,
@@ -133,6 +136,15 @@ def _pool_cohort_env_active(environ: Mapping[str, str] | None = None) -> bool:
     return bool(alloc) and alloc.lower() not in {"0", "false", "no", "off"}
 
 
+def _selected_supervisor_writers(args: argparse.Namespace, database: Path) -> CoordinatorWriterStores | None:
+    generation = getattr(args, "writer_epoch", None)
+    if generation is None:
+        return None
+    if sys.platform != "linux" or type(generation) is not int or not 1 <= generation < 10**19:
+        raise WriterEpochRefused("supervisor requires an explicit committed Linux writer epoch")
+    return CoordinatorWriterStores(QueueWriterEpoch(database.absolute(), generation))
+
+
 def can_run_local_headless_lane_v2(
     args: argparse.Namespace,
     *,
@@ -165,6 +177,8 @@ def can_run_local_headless_lane_v2(
         return False
     if not _effective_authority_is_local(args, environ=environ):
         return False
+    if getattr(args, "writer_epoch", None) is not None:
+        return not _pool_cohort_env_active(environ)
 
     env = os.environ if environ is None else environ
     raw_db = env.get("AGENT_DISPATCH_DB")
@@ -252,8 +266,10 @@ class _ClassicStatusAdapter:
         *,
         stop_event: threading.Event | None = None,
         governance: LoopGovernance | None = None,
+        writer_checkout: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         self._supervisor = supervisor
+        self._writer_checkout = writer_checkout
         self._stop_event = stop_event or threading.Event()
         self._governance = (
             governance
@@ -271,7 +287,8 @@ class _ClassicStatusAdapter:
             sup_setter(fn)
 
     def poll_once(self) -> list[str]:
-        report: CycleReport = self._supervisor.run_cycle()
+        with self._writer_checkout() if self._writer_checkout is not None else contextlib.nullcontext():
+            report: CycleReport = self._supervisor.run_cycle()
         return list(report.dispatched)
 
     def serve(
@@ -414,9 +431,14 @@ def run_local_headless_lane_v2(
     # and enables shared-DB synchronization from the first cycle.
     from ..queue import TaskQueue
 
-    require_unenrolled_queue(eff_db)
-    TaskQueue(eff_db).close()
-    store, supervisor = create_supervisor_v2(
+    writers = _selected_supervisor_writers(args, eff_db)
+    epoch = writers.queue if writers is not None else None
+    writer_checkout = partial(writers.checkout, writers.identities()) if writers is not None else None
+    if writers is None:
+        require_unenrolled_queue(eff_db)
+        TaskQueue(eff_db).close()
+    start_supervisor = partial(
+        create_supervisor_v2,
         db_path=eff_db,
         supervisor_id=supervisor_id,
         repo=canonical_repo,
@@ -437,7 +459,7 @@ def run_local_headless_lane_v2(
         governance=eff_governance,
         heartbeat=not bool(getattr(args, "no_heartbeat", False)),
         reconcile_any_target=True,
-        allow_retired_cohort=_is_explicitly_forced_v2() and not _pool_cohort_env_active(),
+        allow_retired_cohort=writers is None and _is_explicitly_forced_v2() and not _pool_cohort_env_active(),
         auto_suspend_on_idle=auto_suspend_on_idle,
         idle_suspend_grace_seconds=DEFAULT_IDLE_SUSPEND_GRACE_SECONDS,
         pickup_timeout_seconds=DEFAULT_PICKUP_TIMEOUT_SECONDS,
@@ -452,7 +474,19 @@ def run_local_headless_lane_v2(
         bridge_copilot_args=copilot_args,
         bridge_model=model_name,
         bridge_effort=effort_name,
+        writer_epoch=epoch,
     )
+    with writer_checkout() if writer_checkout is not None else contextlib.nullcontext():
+        if epoch is not None:
+            if not can_run_local_headless_lane_v2(args, repo=repo, db_path=eff_db, managed_scope=managed_scope):
+                raise WriterEpochRefused("selected supervisor epoch requires a local headless v2 lane")
+            if has_configured_pool_cohort(eff_db, writer_epoch=epoch):
+                raise WriterEpochRefused("selected supervisor epoch does not replace configured pool custody")
+            if has_retained_legacy_work(
+                eff_db, repo=canonical_repo, labels=raw_labels or None, machine=eff_machine, writer_epoch=epoch,
+            ):
+                raise WriterEpochRefused("selected supervisor epoch cannot take over retained legacy work")
+        store, supervisor = start_supervisor()
     print(
         f"agent-dispatch supervise (core_v2): supervisor_id={supervisor_id} "
         f"repo={canonical_repo or '*'} target={target_agent} labels={raw_labels or '*'} "
@@ -461,7 +495,8 @@ def run_local_headless_lane_v2(
     )
     try:
         if getattr(args, "once", False):
-            report = supervisor.run_cycle()
+            with writer_checkout() if writer_checkout is not None else contextlib.nullcontext():
+                report = supervisor.run_cycle()
             return int(
                 emit(
                     {
@@ -494,7 +529,7 @@ def run_local_headless_lane_v2(
                     )
 
             serve_classic(
-                _ClassicStatusAdapter(supervisor, governance=eff_governance),
+                _ClassicStatusAdapter(supervisor, governance=eff_governance, writer_checkout=writer_checkout),
                 poll_interval,
                 Path(profile_raw),
                 profile_gen,
@@ -512,6 +547,7 @@ def run_local_headless_lane_v2(
                     max_cycles=1,
                     stop_event=stop_event,
                     governance=eff_governance,
+                    writer_checkout=writer_checkout,
                 )
                 if reports:
                     last = reports[-1]

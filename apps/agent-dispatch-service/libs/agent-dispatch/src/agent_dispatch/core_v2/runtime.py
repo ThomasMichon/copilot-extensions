@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -206,6 +207,7 @@ def run_supervisor_v2_loop(
     sleep_fn: Callable[[float], None] | None = None,
     clock_fn: Callable[[], float] = time.time,
     governance: Any | None = None,
+    writer_checkout: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> list[CycleReport]:
     """Drive ``supervisor.run_cycle()`` until ``stop_event`` is set or ``max_cycles`` completes."""
     reports: list[CycleReport] = []
@@ -228,7 +230,8 @@ def run_supervisor_v2_loop(
             cycle_report = CycleReport(paused=True)
         else:
             try:
-                cycle_report = supervisor.run_cycle(now=clock_fn())
+                with writer_checkout() if writer_checkout is not None else nullcontext():
+                    cycle_report = supervisor.run_cycle(now=clock_fn())
             except Exception as exc:
                 log.warning("core_v2 supervisor cycle %d failed: %s", cycle, exc, exc_info=True)
                 cycle_report = CycleReport(errors=[f"cycle:{type(exc).__name__}:{exc}"])

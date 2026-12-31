@@ -28,6 +28,7 @@ def register_supervise_commands(
     p.add_argument("--max-attempts", type=int, default=3, help="dead-letter a task after this many failed spawn attempts (default: 3; 0 = retry forever)")
     p.add_argument("--label-max-attempts", action="append", metavar="LABEL=N", help="per-label override of --max-attempts (repeatable), e.g. --label-max-attempts code-review=3 so raising one label's bound doesn't revive another label's stale tasks (N=0 = retry forever for that label)")
     p.add_argument("--no-heartbeat", action="store_true", help="don't hold the lease of confirmed-alive embodied workers")
+    p.add_argument("--writer-epoch", type=int, help="owner-selected committed writer epoch for a local headless v2 lane")
     p.add_argument("--embody-backend", choices=["headless", "cli", "script"], default="headless")
     p.add_argument("--headless-label", action="append", metavar="LABEL")
     p.add_argument("--cli-label", action="append", metavar="LABEL")
