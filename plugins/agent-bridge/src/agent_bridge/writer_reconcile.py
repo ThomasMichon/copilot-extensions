@@ -107,10 +107,18 @@ def _cutover_requested_drain(record: dict[str, Any]) -> bool:
     return isinstance(state, str) and state in {"draining", "flipped"}
 
 
-def _port_is_listening(host: str, port: int, *, timeout: float = 1.0) -> bool:
-    """Return False only on positive connection refusal; fail closed (True) on connect or timeout."""
+_PORT_PROBE_TIMEOUT_S = 5.0 if sys.platform == "win32" else 1.0
+
+
+def _port_is_listening(host: str, port: int, *, timeout: float | None = None) -> bool:
+    """Return False only on positive connection refusal; fail closed (True) on connect or timeout.
+
+    Windows TCP loopback SYN retransmits take ~2.0s before delivering WSAECONNREFUSED (10061),
+    so the default Windows timeout exceeds that retransmit window rather than timing out early.
+    """
+    probe_timeout = _PORT_PROBE_TIMEOUT_S if timeout is None else timeout
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((host, port), timeout=probe_timeout):
             return True
     except ConnectionRefusedError:
         return False
