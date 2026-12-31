@@ -153,7 +153,9 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                     environment = update_auth.environment(selection.repo, cwd=base)
                     cached_root = _cached_source_root(root, selection)
 
-                    def _prepare_from_acquire(acq_root: Path, *, compact: bool) -> tuple[str, str, Path]:
+                    def _prepare_from_acquire(acq_root: Path, *, compact: bool) -> tuple[str, str, Path | None]:
+                        from ._unchanged_app_reuse import installed_slot_if_reusable
+
                         attempt_output = acquisition_root / "footprints" / uuid.uuid4().hex
                         apps_reuse = root / "runtime-sources" / "applications"
                         reuse_root = apps_reuse if apps_reuse.is_dir() else None
@@ -164,6 +166,26 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                             promoted_footprint.validate_promoted_commit(
                                 resolved.checkout, resolved.commit, deadline=deadline,
                             )
+                            if (
+                                leased_override is None
+                                and not dry_run
+                                and previous is not None
+                            ):
+                                reusable = installed_slot_if_reusable(
+                                    root, "worktree-manager",
+                                    resolved=resolved,
+                                    deadline=deadline,
+                                    environment=environment,
+                                )
+                                if (
+                                    reusable is not None
+                                    and reusable == previous
+                                    and not self_install._binstubs_are_stale(
+                                        application_slot=root / "versions" / reusable,
+                                        root=root,
+                                    )
+                                ):
+                                    return resolved.commit, resolved.tree, None
                             footprint_path = (
                                 prepare_footprint(
                                     preparer(), resolved, attempt_output, deadline=deadline,
@@ -194,6 +216,12 @@ def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResul
                     else:
                         expected_commit, expected_tree, footprint = _prepare_from_acquire(
                             acquisition_root, compact=True,
+                        )
+                    if footprint is None:
+                        return self_install.SelfUpdateResult(
+                            action="already-current",
+                            previous=previous,
+                            version=previous,
                         )
                 applications = application_footprints.plan(
                     footprint, root.parent, selected=("worktree-manager",),

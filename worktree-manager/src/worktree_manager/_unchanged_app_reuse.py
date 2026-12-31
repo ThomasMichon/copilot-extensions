@@ -1,0 +1,393 @@
+"""Verified unchanged-application reuse fast path for suite and Manager updates.
+
+Per ``directive-installers-never-block-on-existing-impl-match-20261229``,
+matching an incumbent installation may ONLY select an optimized reuse path
+(skipping redundant release download, lock compilation, snapshot emission, and
+reinstall for verified healthy slots), and MUST NEVER block or veto an update
+or self-update. Any mismatch, missing file, symlink, shallow-clone gap, or
+incomplete health probe returns ``None`` so the caller runs the full isolated
+preparation and installation path.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import stat
+import sys
+from typing import Any
+
+from .runtime_source import ResolvedSource, SourceAcquisitionError, _git
+
+_HEX_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_VERSION_RE = re.compile(r"[0-9][A-Za-z0-9._+-]*")
+_DEV_SLOT_RE = re.compile(r"dev(?:-(?:[0-9a-f]{32}|[0-9a-f]{64}))?")
+_DIST_SEP_RE = re.compile(r"[-_.]+")
+_SHARED_CHANGE_PREFIXES = ("libs/", "tools/")
+_SHARED_CHANGE_FILES = frozenset({"pyproject.toml"})
+_MAX_JSON_BYTES = 4 << 20
+
+IsCompleteFn = Callable[[Path, str, str], bool]
+
+
+def current_marker_environment() -> dict[str, str]:
+    """Return the PEP 508 marker environment matching ``_query_marker_environment``."""
+    info = sys.implementation.version
+    impl_ver = f"{info.major}.{info.minor}.{info.micro}"
+    if info.releaselevel != "final":
+        impl_ver += info.releaselevel[0] + str(info.serial)
+    return {
+        "implementation_name": sys.implementation.name,
+        "implementation_version": impl_ver,
+        "os_name": os.name,
+        "platform_machine": platform.machine(),
+        "platform_release": platform.release(),
+        "platform_system": platform.system(),
+        "platform_version": platform.version(),
+        "python_full_version": platform.python_version(),
+        "platform_python_implementation": platform.python_implementation(),
+        "python_version": ".".join(platform.python_version_tuple()[:2]),
+        "sys_platform": sys.platform,
+    }
+
+
+def _is_indirect(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _ordinary_file(path: Path, *, max_bytes: int = _MAX_JSON_BYTES) -> bytes | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size > max_bytes
+    ):
+        return None
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(max_bytes + 1)
+    except OSError:
+        return None
+    return data if len(data) <= max_bytes else None
+
+
+def _strict_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key: {key}")
+        out[key] = value
+    return out
+
+
+def _read_json(path: Path, *, max_bytes: int = _MAX_JSON_BYTES) -> dict[str, Any] | None:
+    raw = _ordinary_file(path, max_bytes=max_bytes)
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_strict_pairs)
+    except (UnicodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_selector(root: Path, filename: str) -> str | None:
+    raw = _ordinary_file(root / filename, max_bytes=4096)
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8-sig").strip()
+    except UnicodeError:
+        return None
+
+
+def _normalize_dist(name: str) -> str:
+    return _DIST_SEP_RE.sub("-", name).lower()
+
+
+def _default_is_complete(app_root: Path, version: str, payload_hash: str) -> bool:
+    from .self_install import _runtime_installer
+
+    try:
+        runtime = _runtime_installer().runtime
+        return bool(runtime.is_complete(app_root, version, expect_hash=payload_hash))
+    except Exception:
+        return False
+
+
+def _changed_paths_between(
+    checkout: Path,
+    source_commit: str,
+    target_commit: str,
+    *,
+    deadline: float,
+    environment: dict[str, str] | None,
+    cache: dict[tuple[Path, str, str], frozenset[str] | None],
+) -> frozenset[str] | None:
+    key = (checkout, source_commit, target_commit)
+    if key in cache:
+        return cache[key]
+    git_dir = checkout / ".git"
+    if not git_dir.exists() or git_dir.is_symlink():
+        cache[key] = None
+        return None
+    try:
+        out = _git(
+            checkout, "diff", "--name-only", f"{source_commit}..{target_commit}",
+            deadline=deadline, environment=environment,
+        )
+    except SourceAcquisitionError:
+        cache[key] = None
+        return None
+    paths = frozenset(line.strip().replace("\\", "/") for line in out.splitlines() if line.strip())
+    cache[key] = paths
+    return paths
+
+
+def _component_unchanged_across_commits(
+    component: str,
+    distributions: Mapping[str, Any],
+    *,
+    checkout: Path,
+    source_commit: str,
+    target_commit: str,
+    deadline: float,
+    environment: dict[str, str] | None,
+    git_diff_cache: dict[tuple[Path, str, str], frozenset[str] | None],
+) -> bool:
+    changed = _changed_paths_between(
+        checkout, source_commit, target_commit,
+        deadline=deadline, environment=environment, cache=git_diff_cache,
+    )
+    if changed is None:
+        return False
+    if not changed:
+        return True
+    affected_prefixes: list[str] = list(_SHARED_CHANGE_PREFIXES)
+    if component == "worktree-manager":
+        affected_prefixes.append("worktree-manager/")
+    else:
+        # Only cross-commit-reuse ordinary plugins/<component> packages; non-standard
+        # standalone layouts conservatively require exact commit equality.
+        try:
+            listing = _git(
+                checkout, "ls-tree", target_commit, "--", f"plugins/{component}/pyproject.toml",
+                deadline=deadline, environment=environment,
+            )
+        except SourceAcquisitionError:
+            return False
+        if not listing.strip():
+            return False
+        affected_prefixes.append(f"plugins/{component}/")
+    for dist_name in distributions:
+        if isinstance(dist_name, str) and dist_name:
+            norm = _normalize_dist(dist_name)
+            if norm != component:
+                affected_prefixes.append(f"plugins/{norm}/")
+    for rel in changed:
+        if rel in _SHARED_CHANGE_FILES or any(rel.startswith(prefix) for prefix in affected_prefixes):
+            return False
+    return True
+
+
+def installed_slot_if_reusable(
+    app_root: Path,
+    component: str,
+    *,
+    resolved: ResolvedSource,
+    expected_extras: Sequence[str] = (),
+    marker_env: Mapping[str, str] | None = None,
+    deadline: float,
+    environment: dict[str, str] | None = None,
+    git_diff_cache: dict[tuple[Path, str, str], frozenset[str] | None] | None = None,
+    is_complete_fn: IsCompleteFn | None = None,
+) -> str | None:
+    """Return the selected installed slot version iff verified healthy and unchanged for *resolved*."""
+    if _is_indirect(app_root) or not app_root.is_dir():
+        return None
+    selected = _read_selector(app_root, "current-version")
+    if (
+        not selected
+        or _DEV_SLOT_RE.fullmatch(selected) is not None
+        or _VERSION_RE.fullmatch(selected) is None
+        or _read_selector(app_root, "last-known-good") != selected
+    ):
+        return None
+    versions_dir = app_root / "versions"
+    slot = versions_dir / selected
+    if _is_indirect(versions_dir) or _is_indirect(slot) or not slot.is_dir():
+        return None
+    try:
+        if not slot.resolve().is_relative_to(versions_dir.resolve()):
+            return None
+    except OSError:
+        return None
+
+    venv_dir = slot / ".venv"
+    python_rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
+    python_bin = venv_dir / python_rel
+    if (
+        _is_indirect(venv_dir)
+        or _is_indirect(python_bin.parent)
+        or _is_indirect(python_bin)
+        or not python_bin.is_file()
+    ):
+        return None
+
+    success_doc = _read_json(slot / "install-success.json", max_bytes=65536)
+    if success_doc != {"state": "installed", "version": selected}:
+        return None
+
+    runtime_src = _read_json(slot / "runtime-source.json", max_bytes=65536)
+    if (
+        runtime_src is None
+        or runtime_src.get("schema") != "copilot-extensions.runtime-source"
+        or runtime_src.get("version") != 1
+        or runtime_src.get("plugin") != component
+    ):
+        return None
+    source_commit = runtime_src.get("source_commit")
+    source_tree = runtime_src.get("source_tree")
+    if (
+        not isinstance(source_commit, str) or _HEX_SHA.fullmatch(source_commit) is None
+        or not isinstance(source_tree, str) or _HEX_SHA.fullmatch(source_tree) is None
+    ):
+        return None
+
+    app_doc = _read_json(slot / "application.json")
+    if app_doc is None or app_doc.get("name") != component:
+        return None
+    construction = app_doc.get("construction")
+    if not isinstance(construction, dict):
+        return None
+    payload_hash = construction.get("payload_hash")
+    if not isinstance(payload_hash, str) or _SHA256.fullmatch(payload_hash) is None:
+        return None
+    installed_extras = construction.get("extras")
+    if not isinstance(installed_extras, list) or sorted(installed_extras) != sorted(expected_extras):
+        return None
+    wheel_inputs = construction.get("wheel_inputs")
+    if not isinstance(wheel_inputs, dict):
+        return None
+    binding = wheel_inputs.get("binding")
+    distributions = wheel_inputs.get("distributions")
+    if not isinstance(binding, dict) or not isinstance(distributions, dict):
+        return None
+    target = binding.get("target")
+    if not isinstance(target, dict):
+        return None
+    expected_env = dict(current_marker_environment() if marker_env is None else marker_env)
+    if target.get("environment") != expected_env:
+        return None
+
+    exact_match = source_commit == resolved.commit and source_tree == resolved.tree
+    if not exact_match:
+        cache = git_diff_cache if git_diff_cache is not None else {}
+        if not _component_unchanged_across_commits(
+            component, distributions,
+            checkout=resolved.checkout, source_commit=source_commit, target_commit=resolved.commit,
+            deadline=deadline, environment=environment, git_diff_cache=cache,
+        ):
+            return None
+
+    checker = _default_is_complete if is_complete_fn is None else is_complete_fn
+    if not checker(app_root, selected, payload_hash):
+        return None
+    return selected
+
+
+def parse_reuse_exclusions(arguments: Sequence[str]) -> tuple[bool, frozenset[str]]:
+    """Return ``(reuse_allowed, forced_components)`` from forwarded update CLI arguments."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--recreate-venv", action="store_true")
+    parser.add_argument("--repair-engine", nargs="?")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--target")
+    parser.add_argument("--phase")
+    parser.add_argument("--plugin", action="append")
+    parser.add_argument("--force-runtime", action="append")
+    try:
+        opts, _unknown = parser.parse_known_args(list(arguments))
+    except argparse.ArgumentError:
+        return False, frozenset()
+    if (
+        opts.force
+        or opts.recreate_venv
+        or opts.repair_engine is not None
+        or opts.dry_run
+        or opts.target is not None
+        or opts.phase is not None
+        or opts.plugin
+    ):
+        return False, frozenset()
+    forced = frozenset(name for name in (opts.force_runtime or ()) if isinstance(name, str) and name)
+    return True, forced
+
+
+def find_reusable_applications(
+    apps_root: Path,
+    components: Sequence[str],
+    *,
+    resolved: ResolvedSource,
+    extras: Mapping[str, Sequence[str]],
+    forced_components: frozenset[str] = frozenset(),
+    deadline: float,
+    environment: dict[str, str] | None = None,
+    marker_env: Mapping[str, str] | None = None,
+    is_complete_fn: IsCompleteFn | None = None,
+) -> dict[str, str]:
+    """Return ``{component: slot_version}`` for every component verified healthy and unchanged."""
+    env_snapshot = current_marker_environment() if marker_env is None else marker_env
+    diff_cache: dict[tuple[Path, str, str], frozenset[str] | None] = {}
+    reusable: dict[str, str] = {}
+    for component in components:
+        if component in forced_components:
+            continue
+        slot = installed_slot_if_reusable(
+            apps_root / component,
+            component,
+            resolved=resolved,
+            expected_extras=extras.get(component, ()),
+            marker_env=env_snapshot,
+            deadline=deadline,
+            environment=environment,
+            git_diff_cache=diff_cache,
+            is_complete_fn=is_complete_fn,
+        )
+        if slot is not None:
+            reusable[component] = slot
+    return reusable
+
+
+def append_skip_modules(arguments: Sequence[str], skip_names: Sequence[str]) -> list[str]:
+    """Append *skip_names* to ``--skip-modules`` in *arguments* without dropping existing flags."""
+    if not skip_names:
+        return list(arguments)
+    out = list(arguments)
+    # Locate an existing --skip-modules flag if present; if bare (--skip-modules with no
+    # following module names), it already skips all non-engine modules so leave untouched.
+    for idx, token in enumerate(out):
+        if token == "--skip-modules":
+            end = idx + 1
+            while end < len(out) and not out[end].startswith("-"):
+                end += 1
+            if end == idx + 1:
+                return out
+            existing = set(out[idx + 1:end])
+            extras = [name for name in skip_names if name not in existing]
+            return [*out[:end], *extras, *out[end:]]
+    return [*out, "--skip-modules", *skip_names]

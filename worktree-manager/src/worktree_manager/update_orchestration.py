@@ -608,10 +608,21 @@ def run_update_steps(
         if prepared.engine_command is not None:
             options["engine_command"] = prepared.engine_command
         try:
-            rc = ec.run_engine_passthrough(
-                project, ["update", "--no-manager", *prepared.arguments],
-                **options,
-            )
+            if prepared.all_runtimes_current:
+                if "--no-anchor-sync" in prepared.arguments:
+                    run.say("All application runtimes are already current and verified healthy; skipping reinstall")
+                    rc = 0
+                else:
+                    run.say("All application runtimes are already current and verified healthy; syncing project anchors")
+                    rc = ec.run_engine_passthrough(
+                        project, ["update", "--no-manager", "--phase", "anchors"],
+                        **options,
+                    )
+            else:
+                rc = ec.run_engine_passthrough(
+                    project, ["update", "--no-manager", *prepared.arguments],
+                    **options,
+                )
         except ec.EngineError as error:
             run.say(str(error), state="failed")
             run.record_engine_error(
