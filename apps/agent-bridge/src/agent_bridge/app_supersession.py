@@ -52,6 +52,7 @@ async def source_self_retire_ready(
 ) -> bool | None:
     """Use the outgoing owner's ordinary host-preserving drain for Source handoff."""
     from .config import config_dir
+    from .self_retire import cutover_transition_owns_retirement
     from .source_build import is_source_build_version
     from zdd import routing
 
@@ -65,6 +66,10 @@ async def source_self_retire_ready(
         if owned == (current["source"], current["since"]):
             manager.set_draining(False, source="source-self-retire-aborted")
         app.state.source_retire_drain = None
+
+    # Never interfere with an active rollback-capable cutover transition.
+    if await asyncio.to_thread(cutover_transition_owns_retirement, config_dir()) is not None:
+        return False
 
     table = await asyncio.to_thread(routing.read_table, config_dir())
     raw = table.get("active") if isinstance(table, dict) else None

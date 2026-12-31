@@ -108,7 +108,7 @@ return cast(str, component.fingerprint_source(
     paths, _normalize_windows_extended_path=_normalize_windows_extended_path,
     _native_path=_native_path, on_progress=on_progress, file_hashes=file_hashes,
     on_file=on_file, _fingerprint_entries=fingerprint_entries,
-    _os_module=os,
+    _os_module=os, parallel_reads=parallel_reads,
 ))
 ''',),
     (_SOURCE, "fingerprint_entries"): ('''
@@ -117,7 +117,7 @@ return cast(str, component.fingerprint_entries(
     entries, label=label, root_label=root_label, roots=roots,
     normalize_link=normalize_link, path_type=path_type, file_hashes=file_hashes,
     on_file=on_file, on_progress=on_progress, io_path=io_path, reported_path=reported_path,
-    _os_module=os,
+    _os_module=os, parallel_reads=parallel_reads,
 ))
 ''',),
     (_PRIMITIVE, "_runtime_component"): (

@@ -18,7 +18,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-containers"
-version = "0.5.98-dev6"
+version = "0.5.99-dev1"
 description = "Local Docker dev-container fleet management, lease broker, and agent-bridge container: namespace resolver"
 readme = "README.md"
 license = "MIT"

@@ -717,28 +717,45 @@ def _file_sig(src: Path, native: Callable[[Path], str]) -> _FileSig:
     return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev, chg)
 
 
+def _map_files(
+    files: tuple[Path, ...], fn: Callable[[Path], Any],
+    on_progress: Callable[[], None] | None, content_map: Callable[..., list[Any]] | None,
+) -> list[Any]:
+    if content_map is not None and len(files) > 1:
+        return content_map(fn, files, on_result=(lambda _: on_progress()) if on_progress else None)
+    out: list[Any] = []
+    for s in files:
+        out.append(fn(s))
+        if on_progress:
+            on_progress()
+    return out
+
+
 def snapshot_regular_file_sigs(
     files: tuple[Path, ...], *, native_path: Callable[[Path], str],
     check_time: Callable[[], None], on_progress: Callable[[], None] | None = None,
+    content_map: Callable[..., list[Any]] | None = None,
 ) -> dict[Path, _FileSig]:
-    out: dict[Path, _FileSig] = {}
-    for s in files:
-        check_time(); out[s] = _file_sig(s, native_path)
-        if on_progress: on_progress()
-    return out
+    def _one(s: Path) -> tuple[Path, _FileSig]:
+        check_time()
+        return s, _file_sig(s, native_path)
+
+    return dict(_map_files(files, _one, on_progress, content_map))
 
 
 def verify_closed_sources(
     files: tuple[Path, ...], before: Mapping[Path, _FileSig], offs: Mapping[Path, tuple[int, int]],
     *, np: Callable[[Path], str], check_time: Callable[[], None],
     on_progress: Callable[[], None] | None = None,
+    content_map: Callable[..., list[Any]] | None = None,
 ) -> bool:
-    recheck = False
-    for s in files:
-        check_time(); bs, af = before[s], _file_sig(s, np)
-        if af != bs or offs[s][1] != af[0]: raise RuntimeError(_MUTATED)
-        if _IS_WINDOWS and None in (bs[5], af[5]): recheck = True
-        if on_progress: on_progress()
-    return not recheck
+    def _one(s: Path) -> bool:
+        check_time()
+        bs, af = before[s], _file_sig(s, np)
+        if af != bs or offs[s][1] != af[0]:
+            raise RuntimeError(_MUTATED)
+        return _IS_WINDOWS and None in (bs[5], af[5])
+
+    return not any(_map_files(files, _one, on_progress, content_map))
 
 

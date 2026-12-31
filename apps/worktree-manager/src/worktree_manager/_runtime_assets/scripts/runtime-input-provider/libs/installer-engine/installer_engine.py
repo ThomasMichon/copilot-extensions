@@ -184,6 +184,9 @@ def _source_input_files(
     return _source_files(roots, **options)
 
 
+_DEFAULT_BOUNDED_CONTENT_MAP = _bounded_content_map
+
+
 def freeze_inputs(
     plugin: Path, destination: Path, *, deadline: float | None = None,
     progress_deadline: Callable[[], float] | None = None,
@@ -223,7 +226,8 @@ def freeze_inputs(
             raise ValueError(f"Frozen input destination is inside runtime source: {destination}")
     progress: _ProgressOptions = {"on_progress": on_progress} if on_progress is not None else {}
     files = _source_input_files(roots, closed_wheel_source=closed_wheel_source, **progress)
-    before_stats = _sig_c(files, native_path=_native_retained_path, check_time=check_time, on_progress=on_progress) if closed_wheel_source else {}
+    sig_map = _bounded_content_map if _bounded_content_map is _DEFAULT_BOUNDED_CONTENT_MAP else None
+    before_stats = _sig_c(files, native_path=_native_retained_path, check_time=check_time, on_progress=on_progress, content_map=sig_map) if closed_wheel_source else {}
     Path(_native_retained_path(destination)).mkdir(parents=True, exist_ok=False)
     try:
         buffer_limit = 96 * 1024 * 1024
@@ -239,7 +243,7 @@ def freeze_inputs(
                 if buffer.write(data) != len(data):
                     raise OSError("Frozen source buffer write was incomplete")
 
-            before = runtime.fingerprint_source(files, on_file=retain_source, **progress)
+            before = runtime.fingerprint_source(files, on_file=retain_source, parallel_reads=True, **progress)
             # Finish the full baseline before copying, preserving the mutation barrier.
             def retained_sources() -> Iterator[tuple[Path, bytes]]:
                 for source in files:
@@ -287,7 +291,7 @@ def freeze_inputs(
         native_roots = tuple(Path(_native_retained_path(root)) for root in frozen_roots)
         frozen_files = _source_input_files(native_roots, closed_wheel_source=closed_wheel_source, **progress)
         source_verified = (
-            _ver_c(files, before_stats, offsets, np=_native_retained_path, check_time=check_time, on_progress=on_progress)
+            _ver_c(files, before_stats, offsets, np=_native_retained_path, check_time=check_time, on_progress=on_progress, content_map=sig_map)
             if closed_wheel_source else False
         )
         after = before if source_verified else runtime.fingerprint_source(files, **progress)

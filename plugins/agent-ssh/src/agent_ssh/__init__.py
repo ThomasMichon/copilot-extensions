@@ -1,7 +1,7 @@
 """agent-ssh runtime package."""
 
 # Fallback only for running from a source tree with no installed distribution.
-_FALLBACK_VERSION = "0.9.57-dev7"
+_FALLBACK_VERSION = "0.9.58-dev1"
 
 
 def __getattr__(name: str) -> str:

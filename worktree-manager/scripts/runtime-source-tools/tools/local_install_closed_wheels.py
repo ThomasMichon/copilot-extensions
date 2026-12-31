@@ -164,6 +164,7 @@ def _assemble_profile_snapshot(
     record: dict[str, Any], output: Path, *,
     acquired_paths: Mapping[str, Path], acquisition_bytes: bytes | None,
     policy_id: str, acquisition_id: str, uv: str, deadline: float,
+    move_payload: bool = False,
 ) -> Path:
     proj = selected.project
     archives = dict(acquired_paths)
@@ -176,7 +177,10 @@ def _assemble_profile_snapshot(
         rt = retained.subset(tuple(r["filename"] for r in profile.record()["wheels"]))
         inputs = _profile_wheels(profile, rt, deadline)
         inputs.verify()
-        prepared = profiles._write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
+        prepared = profiles._write_snapshot(
+            selected, output, profile, retained, deadline=deadline, uv=uv,
+            move_payload=move_payload,
+        )
         inputs.verify()
         if acquisition_bytes is not None:
             (output / "acquisition.json").write_bytes(acquisition_bytes)
@@ -373,6 +377,7 @@ def prepare_applications_batch(
     snapshot: Path, output: Path, components: list[str], *,
     extras: dict[str, list[str]], projects: dict[str, str],
     record: dict[str, Any], uv: str, deadline: float,
+    move_closed_source: bool = False,
 ) -> dict[str, str]:
     """Prepare multiple applications with parallel lock/snapshot steps and deduplicated acquisition."""
     from installer_wheel_acquisition import acquire_wheel_inputs
@@ -423,6 +428,23 @@ def prepare_applications_batch(
                         fn, sh = row["filename"], row["sha256"]
                         lookup[(gk, fn, sh)] = (acq.snapshot.paths[fn], erows[(fn, sh)], cseq, ev)
 
+        can_move = False
+        if move_closed_source and locked:
+            src_root = snapshot / "source"
+            payloads = [it.selected.payload for it in locked]
+            can_move = (
+                all(
+                    it.selected.closed_wheel_source
+                    and it.selected.payload.is_relative_to(src_root)
+                    and profiles.engine._package_roots(it.selected.payload, closed_wheels=True) == (it.selected.payload,)
+                    for it in locked
+                )
+                and not any(
+                    a == b or a.is_relative_to(b)
+                    for i, a in enumerate(payloads) for j, b in enumerate(payloads) if i != j
+                )
+            )
+
         def _emit_one(it: _LockedComponent) -> tuple[str, str]:
             _check_deadline(deadline)
             apaths: dict[str, Path] = {}
@@ -440,9 +462,10 @@ def prepare_applications_batch(
                 snapshot, it.selected, it.wheels, it.record, it.profile_output,
                 acquired_paths=apaths, acquisition_bytes=abytes,
                 policy_id=it.policy["policyId"], acquisition_id=it.feed.policy_id, uv=uv, deadline=deadline,
+                move_payload=can_move,
             )
             it.record.update({"phase": "profile-prepared", "install_ready": True, "snapshot": str(prepared)})
-            if profiles.source_inputs.select_project(snapshot, it.component).identity != it.selected.identity:
+            if not can_move and profiles.source_inputs.select_project(snapshot, it.component).identity != it.selected.identity:
                 raise ProfileError("selected source changed during native resolution")
             (it.profile_output / "registry-lock.json").write_text(json.dumps(it.record, sort_keys=True), encoding="utf-8")
             exp = it.profile_output / "snapshot"

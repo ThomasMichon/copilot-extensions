@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agent_procutil.daemon_instances import DaemonInstanceSpec
+from agent_procutil.daemon_instances import DaemonInstanceSpec, admitted_registry_root
 
 import argparse
 import datetime
@@ -396,7 +396,14 @@ def _daemon_root_env() -> dict[str, str]:
 
 
 def _launch_bridge_daemon(
-    argv: list[str], *, display: str, contained_last_resort: bool,
+    argv: list[str],
+    *,
+    display: str,
+    contained_last_resort: bool,
+    root_dir: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+    log_path: str | os.PathLike[str] | None = None,
+    stderr_log_path: str | os.PathLike[str] | None = None,
 ) -> Popen[bytes] | WindowsDaemonProcess:
     """Start a bridge daemon through ``spawn_daemon``; return its process handle.
 
@@ -406,29 +413,45 @@ def _launch_bridge_daemon(
     Bridge callers disable ``contained_last_resort``: a settled refusal must not
     become a caller-owned daemon that dies when the launcher exits.
     """
-    core = _core()
-    root = os.path.abspath(core._INSTALL_DIR)
-    os.makedirs(root, exist_ok=True)
-    environment = _daemon_root_env()
-    if (
-        argv and os.name == "nt" and os.path.isabs(argv[0])
-        and os.path.basename(argv[0]).lower() in ("python.exe", "pythonw.exe")
-    ):
-        from agent_procutil import direct_python
+    try:
+        core = _core()
+        root = os.path.abspath(core._INSTALL_DIR if root_dir is None else os.fspath(root_dir))
+        os.makedirs(root, exist_ok=True)
+        environment = {} if env is not None else _daemon_root_env()
+        if (
+            argv and os.name == "nt" and os.path.isabs(argv[0])
+            and os.path.basename(argv[0]).lower() in ("python.exe", "pythonw.exe")
+        ):
+            from agent_procutil import direct_python
 
-        python, extra_env = direct_python(argv[0])
-        argv = [python, *argv[1:]]
-        environment.update(extra_env)
-    launch = {
-        "cwd": root,
-        "log_path": os.path.join(root, "agent-bridge.log"),
-        "stderr_log_path": os.path.join(root, "agent-bridge-err.log"),
-        "env_overrides": environment,
-        "console_children": True,
-    }
+            python, extra_env = direct_python(argv[0])
+            argv = [python, *argv[1:]]
+            environment.update(extra_env)
+        launch: dict[str, Any] = {
+            "cwd": root,
+            "log_path": (
+                os.path.join(root, "agent-bridge.log") if log_path is None else os.fspath(log_path)
+            ),
+            "stderr_log_path": (
+                os.path.join(root, "agent-bridge-err.log")
+                if stderr_log_path is None
+                else os.fspath(stderr_log_path)
+            ),
+            "env_overrides": environment,
+            "console_children": True,
+        }
+        if env is not None:
+            launch["env"] = env
+        spec = DaemonInstanceSpec(
+            "agent-bridge", Path(root), Path(__file__).resolve(),
+            registry_root=admitted_registry_root(),
+        )
+    except Exception as error:
+        setattr(error, "process_created", False)
+        raise
     return cast("Popen[bytes] | WindowsDaemonProcess", core.spawn_daemon(
         argv, display=display, contained_fallback=contained_last_resort,
-        instance=DaemonInstanceSpec("agent-bridge", Path(root), Path(__file__).resolve()),
+        instance=spec,
         **launch,
     ))
 
