@@ -21,7 +21,7 @@ from . import breadcrumb, process_exit, routing
 from .cutover_lock import CutoverBorrowError, CutoverLock, lock_path
 from .diagnostics import process_start_time
 from .native_passive_runtime import RuntimeSupport, probe_runtime
-from .native_passive_stage import locked_stage
+from .native_passive_stage import locked_stage, sync_directory
 from .native_passive_unit import NativePreparationError, NativeUnit, linux_uid, read_native_unit
 from .private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 
@@ -164,6 +164,7 @@ def _write_new(path: Path, data: dict[str, object]) -> None:
         json.dump(data, stream)
         stream.flush()
         os.fsync(stream.fileno())
+    sync_directory(path.parent)
 
 
 def _read_request(selected: SelectedService) -> _Request:
@@ -323,16 +324,32 @@ def _clear_matched_request(
             or {entry.name for entry in selected.stage.iterdir()} != expected
         ):
             raise NativePreparationError("native preparation request changed before settlement")
-        # Terminalize the request before exposing an absent claim.
-        _request_path(selected).unlink()
-        dispatch.unlink()
-        if outcome_state == "released":
-            ready.unlink()
-        if retry_data is not None:
-            retry.unlink()
-        outcome.unlink()
-        claim.unlink()
-        selected.stage.rmdir()
+        _retire_stage(selected, request, current, expected)
+
+
+def _reap_retired_stage(retired: Path, identity: os.stat_result, entries: set[str]) -> None:
+    """Best-effort removal of exact terminal evidence after startup is unblocked."""
+    if not os.path.samestat(identity, retired.lstat()) or {p.name for p in retired.iterdir()} != entries:
+        return
+    for name in sorted(entries):
+        (retired / name).unlink()
+    retired.rmdir()
+    sync_directory(retired.parent)
+
+
+def _retire_stage(
+    selected: SelectedService, request: _Request, identity: os.stat_result, entries: set[str],
+) -> None:
+    retired = selected.root / f".native-passive-retired-{request.id}"
+    if os.path.lexists(retired):
+        raise NativePreparationError("native preparation has unexpected retirement evidence")
+    # Atomically take the startup name out of circulation before reaping any file.
+    selected.stage.rename(retired)
+    sync_directory(selected.root)
+    try:
+        _reap_retired_stage(retired, identity, entries)
+    except OSError:
+        pass  # Detached terminal evidence does not withhold normal startup.
 
 
 def _discard_unarmed_request(
@@ -345,8 +362,7 @@ def _discard_unarmed_request(
             and {entry.name for entry in selected.stage.iterdir()} == {"request.json"}
             and _read_request(selected) == request
         ):
-            _request_path(selected).unlink()
-            selected.stage.rmdir()
+            _retire_stage(selected, request, current, {"request.json"})
 
 
 def _listener(peer: PeerIdentity, fd: object, inode: object, port: int) -> int:
@@ -546,13 +562,20 @@ def _arm_request(
     admit_start: Callable[[], StartAdmission], inspect: ReadUnit, deadline: Deadline,
 ) -> os.stat_result:
     lease.require_owned()
-    selected.stage.mkdir(mode=0o700)
-    stage = selected.stage.lstat()
+    if os.path.lexists(selected.stage):
+        raise NativePreparationError("native preparation already has retained evidence")
+    staging = selected.root / f".native-passive-staging-{request.id}"
+    staging.mkdir(mode=0o700)
+    _write_new(staging / "request.json", request.wire(selected))
+    stage = staging.lstat()
+    if os.path.lexists(selected.stage):
+        raise NativePreparationError("another request already owns native preparation")
+    staging.rename(selected.stage)
     try:
+        sync_directory(selected.root)
         with locked_stage(selected.stage, deadline) as current:
             if not os.path.samestat(stage, current):
                 raise NativePreparationError("native preparation directory changed before request")
-            _write_new(_request_path(selected), request.wire(selected))
             _require_start_admission(admit_start)
             if inspect(selected.unit, deadline.remaining()) != initial:
                 raise NativePreparationError("selected native service changed before dispatch authorization")

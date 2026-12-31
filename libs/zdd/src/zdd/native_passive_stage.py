@@ -14,6 +14,16 @@ from .native_passive_unit import NativePreparationError, linux_uid
 from .private_protocol import Deadline
 
 
+def sync_directory(path: Path) -> None:
+    if sys.platform != "linux":
+        raise NativePreparationError("native preparation requires Linux")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def locked_stage(path: Path, deadline: Deadline) -> Iterator[os.stat_result]:
     if sys.platform != "linux":

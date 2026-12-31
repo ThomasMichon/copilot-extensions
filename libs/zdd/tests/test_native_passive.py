@@ -97,9 +97,10 @@ def supported_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-@pytest.mark.parametrize("inhibit_on", [2, 3])
+@pytest.mark.parametrize("inhibit_on,interrupt_reap", [(2, False), (3, False), (3, True)])
 def test_late_maintenance_refusal_leaves_no_startup_fence(
-    short_root: Path, supported_runtime: None, inhibit_on: int,
+    short_root: Path, supported_runtime: None, monkeypatch: pytest.MonkeyPatch,
+    inhibit_on: int, interrupt_reap: bool,
 ) -> None:
     root = short_root
     old = _incumbent(root, 9101)
@@ -120,6 +121,12 @@ def test_late_maintenance_refusal_leaves_no_startup_fence(
     def forbidden(*args: object) -> NoReturn:
         pytest.fail("late maintenance inhibition must never start the unit")
 
+    def interrupted(path: Path, _identity: os.stat_result, _entries: set[str]) -> None:
+        (path / "request.json").unlink()
+        raise OSError("fixture retirement cleanup interrupted")
+
+    if interrupt_reap:
+        monkeypatch.setattr(native_passive, "_reap_retired_stage", interrupted)
     before = routing.routing_table_path(root).read_bytes()
     with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="maintenance"):
         native_passive.prepare_native_unit(
@@ -128,6 +135,8 @@ def test_late_maintenance_refusal_leaves_no_startup_fence(
         )
     assert decisions == inhibit_on and not selected.stage.exists()
     assert routing.routing_table_path(root).read_bytes() == before
+    assert native_passive.serve_requested_preparation(selected, read_unit=forbidden) is False
+    assert bool(list(root.glob(".native-passive-retired-*"))) is interrupt_reap
 
 
 def test_inflight_start_cannot_claim_a_terminalized_stage(
@@ -186,13 +195,19 @@ def test_inflight_start_cannot_claim_a_terminalized_stage(
 @pytest.mark.parametrize("unit,settlement", [
     ("agent-bridge.service", "clean"), ("agent-dispatch.service", "clean"),
     ("agent-dispatch.service", "restart"), ("agent-dispatch.service", "stop-post"),
-    ("agent-dispatch.service", "late-exit-proof"),
+    ("agent-dispatch.service", "late-exit-proof"), ("agent-dispatch.service", "retired-cleanup-interrupted"),
 ])
 def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
     short_root: Path, monkeypatch: pytest.MonkeyPatch, unit: str, settlement: str,
     supported_runtime: None,
 ) -> None:
     root = short_root
+    if settlement == "retired-cleanup-interrupted":
+        def interrupted(path: Path, _identity: os.stat_result, _entries: set[str]) -> None:
+            (path / "request.json").unlink()
+            raise OSError("fixture retirement cleanup interrupted")
+
+        monkeypatch.setattr(native_passive, "_reap_retired_stage", interrupted)
     with socket.socket() as test_socket, socket.socket() as incumbent:
         incumbent.bind(("127.0.0.1", 0))
         incumbent.listen()
@@ -306,6 +321,10 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             assert routing.routing_table_path(root).read_bytes() == before
             assert not selected.stage.exists()
             assert stop_post_seen == (settlement == "stop-post")
+            assert native_passive.serve_requested_preparation(selected, read_unit=inspect) is False
+            assert bool(list(root.glob(".native-passive-retired-*"))) == (
+                settlement == "retired-cleanup-interrupted"
+            )
         finally:
             if child is not None and child.poll() is None:
                 child.terminate()
