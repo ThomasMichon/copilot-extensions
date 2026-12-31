@@ -1518,7 +1518,9 @@ async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["ambiguous", "unsent", "discard-failed"])
+@pytest.mark.parametrize(
+    "mode", ["ambiguous", "unsent", "discard-failed", "detach-before-delete", "detach-after-delete"],
+)
 async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
@@ -1527,6 +1529,7 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
     import os
 
     from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
+    from agent_bridge.core_v2.session_lineage import last_launch
     from test_core_v2_driver_transport import _prepare_json, _ready_line
 
     original = _FakeTransport()
@@ -1535,6 +1538,10 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
     sid = "local-launch-exec-refusal"
     attempts: list[str] = []
     current: CoreV2SessionFacade
+    racing_detach = mode.startswith("detach-")
+    release_origin = mode == "unsent" or racing_detach
+    discard_entered, release_discard = asyncio.Event(), asyncio.Event()
+    launching: asyncio.Task[Any] | None = None
 
     def origin() -> str | None:
         row = current._registry._conn.execute(
@@ -1571,18 +1578,40 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
         actor = await current._ensure_actor_for_record(record)
         if mode == "discard-failed":
             actor._discard_launch_origin = AsyncMock(side_effect=sqlite3.OperationalError("fixture: delete failed"))
+        elif racing_detach:
+            discard = actor._discard_launch_origin
+            assert discard is not None
+
+            async def hold_discard(launch_id: str) -> bool:
+                before = mode == "detach-before-delete"
+                cleared = False if before else await discard(launch_id)
+                discard_entered.set()
+                await release_discard.wait()
+                return await discard(launch_id) if before else cleared
+
+            actor._discard_launch_origin = hold_discard
+            launching = asyncio.create_task(actor.ensure())
+            await asyncio.wait_for(discard_entered.wait(), 2)
+            await asyncio.wait_for(current.stop_session(sid, force=True, cancel_turn=False), 2)
+            assert current._require_record(sid).launch_id is None
+            assert last_launch(current._registry, sid) is None
+            release_discard.set()
         match = "launch-origin-unconfirmed" if mode == "discard-failed" else "local driver spawn failed"
         with pytest.raises(TransportUnavailableError, match=match):
-            await actor.ensure()
+            await (actor.ensure() if launching is None else launching)
         assert len(attempts) == 1
-        assert actor.snapshot().launch_id == (None if mode == "unsent" else attempts[0])
+        assert actor.snapshot().launch_id == (None if release_origin else attempts[0])
     finally:
+        release_discard.set()
+        if launching is not None:
+            await asyncio.gather(launching, return_exceptions=True)
         await current.shutdown_core_v2()
         db.close()
     current, db = reopen_facade(cast(Any, venue))
     try:
-        if mode == "unsent":
+        if release_origin:
             assert origin() is None
+            assert last_launch(current._registry, sid) is None
             await current.resume_session(sid)
             assert len(attempts) == 2 and attempts[0] != attempts[1]
             assert current._require_record(sid).launch_id == attempts[1]

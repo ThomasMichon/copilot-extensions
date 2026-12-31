@@ -102,6 +102,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._keyed_submits: set[asyncio.Task[Any]] = set()
         self._pending_stop_tasks: set[asyncio.Task[Any]] = set()
         self._in_flight_launch: asyncio.Future[None] | None = None
+        self._launch_snapshot_base: tuple[str | None, int] | None = None
         self._drain_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._reconnect_probe: asyncio.Task[ReconcileResult] | None = None
@@ -197,11 +198,12 @@ class SessionActor(_SessionActorLifecycleMixin):
     def snapshot(self) -> SessionSnapshot:
         """Return an immutable snapshot of current session state."""
         last_acked = self._driver.last_acked if self._driver is not None else self._last_acked
+        launch_id, last_acked = self._launch_snapshot_base or (self._launch_id, last_acked)
         return SessionSnapshot(
             session_id=self.session_id,
             venue_id=self._transport.venue_id,
             state=self._state,
-            launch_id=self._launch_id,
+            launch_id=launch_id,
             last_acked=last_acked,
             queued_prompts=len(self._queue),
             last_error=self._last_error,
@@ -619,6 +621,8 @@ class SessionActor(_SessionActorLifecycleMixin):
 
             new_launch_id = secrets.token_hex(16)
             previous_launch = self._launch_id, self._registration, self._last_acked
+            # A concurrent detach can publish a snapshot while the exec outcome is still being settled.
+            self._launch_snapshot_base = self._launch_id, self._last_acked
             launch_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._in_flight_launch = launch_done
             try:
@@ -643,6 +647,7 @@ class SessionActor(_SessionActorLifecycleMixin):
             finally:
                 if self._in_flight_launch is launch_done:
                     self._in_flight_launch = None
+                    self._launch_snapshot_base = None
                 if not launch_done.done():
                     launch_done.set_result(None)
             destructive_stop = self._stopping or self._stop_generation != admitted_gen
