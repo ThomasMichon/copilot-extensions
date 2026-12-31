@@ -439,7 +439,7 @@ def test_hub_http_bridges_route_auth_cursor_and_warm_latency() -> None:
 
     # Measure warm full-fleet read over 200 rows.
     t0 = time.perf_counter()
-    resp = client.get("/api/v1/bridges", headers=caller_headers)
+    resp = client.get("/api/v1/bridges?coverage=true", headers=caller_headers)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert resp.status_code == 200
     body = resp.json()
@@ -1201,7 +1201,7 @@ async def test_hosts_query_normalizes_spoke_id_and_queue_saturation_backs_off() 
     )
     http_client = TestClient(hub_app)
     resp = http_client.get(
-        "/api/v1/bridges?hosts=spoke-a",
+        "/api/v1/bridges?hosts=spoke-a&coverage=true",
         headers={"Authorization": "Bear" + "er caller-secret"},
     )
     assert resp.status_code == 200
@@ -1298,7 +1298,7 @@ async def test_hosts_selector_detects_ambiguous_route_and_http_fallback_resyncs(
     _register_capable_spoke(store, spoke_id="spoke-b", machine="box-a", route_host="box-a")
     http_client = TestClient(hub_app)
     caller_headers = {"Authorization": "Bear" + "er caller-secret"}
-    for query in ("hosts=spoke-a", "hosts=box-a"):
+    for query in ("hosts=spoke-a&coverage=true", "hosts=box-a&coverage=true"):
         resp = http_client.get(f"/api/v1/bridges?{query}", headers=caller_headers)
         assert resp.status_code == 200
         body = resp.json()
@@ -1546,6 +1546,77 @@ def test_heartbeat_only_budget_expiry_emits_deduplicated_sse_event() -> None:
     assert len(after_second) == 2
     assert "session_host" in after_second[1].data["expired_sources"]
     assert "managed" not in after_second[1].data["expired_sources"]
+
+
+def test_huge_int_age_does_not_abort_reap_and_legacy_vs_coverage_http_modes() -> None:
+    cfg = FederationHubConfig(
+        hub_id="hub-cov-modes",
+        caller_token="caller-secret",  # noqa: S106
+        spoke_token="spoke-secret",  # noqa: S106
+        heartbeat_timeout_s=5.0,
+    )
+    app = create_hub_app(cfg)
+    store: FederationHubStore = app.state.hub_store
+    _register_capable_spoke(store, spoke_id="spoke-huge", machine="box-huge", route_host="box-huge", now=100.0)
+    _register_capable_spoke(store, spoke_id="spoke-drop", machine="box-drop", route_host="box-drop", now=100.0)
+    _register_capable_spoke(store, spoke_id="spoke-stale", machine="box-stale", route_host="box-stale", now=100.0)
+
+    huge_report = _fresh_local_report(
+        host="box-huge",
+        machine="box-huge",
+        bridges=[_bridge_row(handle="wt-huge", machine="box-huge")],
+    )
+    huge_report["sources"]["managed"]["age_seconds"] = 10**400
+    assert _push_inventory(store, spoke_id="spoke-huge", epoch="ep-1", revision=1, report=huge_report, now=100.0)
+    assert _push_inventory(
+        store,
+        spoke_id="spoke-drop",
+        epoch="ep-1",
+        revision=1,
+        report=_fresh_local_report(
+            host="box-drop",
+            machine="box-drop",
+            bridges=[_bridge_row(handle="wt-drop", machine="box-drop")],
+        ),
+        now=100.0,
+    )
+    assert store.mark_disconnected("spoke-drop", epoch="ep-1", now=102.0)
+
+    # reap_liveness must NOT abort with OverflowError on 10**400; spoke-stale still transitions to stale.
+    assert store.record_heartbeat("spoke-huge", epoch="ep-1", now=107.0)
+    reaped = store.reap_liveness(now=107.0)
+    assert reaped["staled"] == 1
+
+    # Now push a valid fresh report for spoke-huge and test coverage=false vs coverage=true HTTP modes.
+    assert _push_inventory(
+        store,
+        spoke_id="spoke-huge",
+        epoch="ep-1",
+        revision=2,
+        report=_fresh_local_report(
+            host="box-huge",
+            machine="box-huge",
+            bridges=[_bridge_row(handle="wt-huge", machine="box-huge")],
+        ),
+        now=108.0,
+    )
+    client = TestClient(app)
+    caller_headers = {"Authorization": "Bear" + "er caller-secret"}
+
+    legacy = client.get("/api/v1/bridges", headers=caller_headers).json()
+    assert legacy["complete"] is False
+    assert "complete_strict" not in legacy
+    assert "unreachable_hosts" not in legacy
+    assert "fleet_summary" not in legacy
+    assert legacy["sources"]["hosts"]["box-drop"]["availability"] == "unavailable"
+
+    cov = client.get("/api/v1/bridges?coverage=true", headers=caller_headers).json()
+    assert cov["complete"] is True
+    assert cov["complete_strict"] is False
+    assert "box-drop" in cov["unreachable_hosts"]
+    assert cov["fleet_summary"]["reachable_count"] == 1
+    assert cov["fleet_summary"]["unreachable_count"] == 2
+
 
 
 

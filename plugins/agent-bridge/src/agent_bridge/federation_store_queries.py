@@ -311,6 +311,7 @@ class _FederationHubQueriesMixin:
         exclude_spoke_id: str | None = None,
         expected_hosts: tuple[str, ...] | list[str] = (),
         only_hosts: tuple[str, ...] | list[str] | None = None,
+        report_coverage: bool = True,
         now_mono: float | None = None,
         now_wall: float | None = None,
     ) -> dict[str, Any]:
@@ -345,6 +346,7 @@ class _FederationHubQueriesMixin:
             exclude_spoke_id=exclude_spoke_id,
             expected_hosts=expected_hosts,
             only_hosts=only_hosts,
+            report_coverage=report_coverage,
         )
 
 

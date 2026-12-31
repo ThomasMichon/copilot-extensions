@@ -42,8 +42,7 @@ async def list_bridges(
         )
     if fleet and hosts is not None:
         raise HTTPException(status_code=400, detail="fleet conflicts with explicit hosts")
-    void_flags = (fleet, coverage)
-    del void_flags
+    del fleet
     store = _hub_store(request.app)
     selected_hosts = [h.strip() for h in hosts.split(",") if h.strip()] if hosts else []
     report = store.project_bridges_fleet(
@@ -61,6 +60,7 @@ async def list_bridges(
             else (expected_hosts.split(",") if expected_hosts else ())
         ),
         only_hosts=selected_hosts or None,
+        report_coverage=coverage,
     )
     feed = report.get("federation_feed") or {}
     return JSONResponse(

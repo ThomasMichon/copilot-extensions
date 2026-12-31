@@ -61,11 +61,8 @@ class BridgeInventoryPublication(BaseModel):
             for name, age in self.source_ages.items():
                 if not isinstance(name, str) or not name:
                     raise ValueError("source_ages keys must be non-empty strings")
-                if (
-                    isinstance(age, bool)
-                    or not isinstance(age, (int, float))
-                    or not (0.0 <= float(age) <= sys.float_info.max)
-                ):
+                age_f = _safe_finite_float(age)
+                if age_f is None or not (0.0 <= age_f <= sys.float_info.max):
                     raise ValueError("source_ages values must be finite non-negative numbers")
         if self.source_timestamps is not None:
             allowed_ts = {"last_attempt_at", "last_success_at"}
@@ -77,9 +74,22 @@ class BridgeInventoryPublication(BaseModel):
                         raise ValueError(f"unsupported source_timestamps field: {field_name}")
                     if isinstance(field_val, bool):
                         raise ValueError("source_timestamps value cannot be bool")
-                    if isinstance(field_val, (int, float)) and not math.isfinite(float(field_val)):
+                    if (
+                        isinstance(field_val, (int, float))
+                        and _safe_finite_float(field_val) is None
+                    ):
                         raise ValueError("source_timestamps numeric value must be finite")
         return self
+
+
+def _safe_finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _iso_utc(ts: float | None) -> str | None:
@@ -130,20 +140,16 @@ def extract_source_ages(report: dict[str, Any]) -> dict[str, float]:
     for name, src in sources.items():
         if not isinstance(src, dict):
             continue
-        age = src.get("age_seconds")
-        if isinstance(age, (int, float)) and not isinstance(age, bool):
-            age_f = float(age)
-            if 0.0 <= age_f <= sys.float_info.max:
-                ages[name] = age_f
+        age_f = _safe_finite_float(src.get("age_seconds"))
+        if age_f is not None and 0.0 <= age_f <= sys.float_info.max:
+            ages[name] = age_f
         if name == "worktrees" and isinstance(children := src.get("sources"), dict):
             for child_name, child_src in children.items():
                 if not isinstance(child_src, dict):
                     continue
-                child_age = child_src.get("age_seconds")
-                if isinstance(child_age, (int, float)) and not isinstance(child_age, bool):
-                    child_age_f = float(child_age)
-                    if 0.0 <= child_age_f <= sys.float_info.max:
-                        ages[f"worktrees.{child_name}"] = child_age_f
+                child_age_f = _safe_finite_float(child_src.get("age_seconds"))
+                if child_age_f is not None and 0.0 <= child_age_f <= sys.float_info.max:
+                    ages[f"worktrees.{child_name}"] = child_age_f
     return ages
 
 
@@ -335,16 +341,10 @@ def expired_bridge_inventory_sources(state: BridgeInventoryState, now_mono: floa
     def _exceeded(src: object) -> bool:
         if not isinstance(src, dict):
             return False
-        age = src.get("age_seconds")
-        budget = src.get("budget_s")
-        if (
-            isinstance(age, (int, float))
-            and not isinstance(age, bool)
-            and isinstance(budget, (int, float))
-            and not isinstance(budget, bool)
-            and float(budget) > 0.0
-        ):
-            return float(age) + elapsed_s >= float(budget)
+        age_f = _safe_finite_float(src.get("age_seconds"))
+        budget_f = _safe_finite_float(src.get("budget_s"))
+        if age_f is not None and budget_f is not None and budget_f > 0.0:
+            return age_f + elapsed_s >= budget_f
         return False
 
     expired: set[str] = set()
@@ -384,6 +384,7 @@ def project_hub_bridges_report(
     exclude_spoke_id: str | None = None,
     expected_hosts: tuple[str, ...] | list[str] = (),
     only_hosts: tuple[str, ...] | list[str] | None = None,
+    report_coverage: bool = True,
 ) -> dict[str, Any]:
     """Build a canonical fleet Bridge inventory report from pushed Hub spoke state."""
     scope: dict[str, Any] = {
@@ -574,8 +575,35 @@ def project_hub_bridges_report(
         )
         current_hosts += int(evidence["complete"])
 
+    strict_final = strict and bool(reached) and current_hosts == len(reached)
+    if not report_coverage:
+        for host_key, info in unreachable.items():
+            report["sources"]["hosts"][host_key] = {
+                "availability": "unavailable",
+                "transport": "federation_hub",
+                "reason": info.get("reason") or "inventory_unavailable",
+                **({"spoke_id": info["spoke_id"]} if info.get("spoke_id") else {}),
+                **({"last_seen": info["last_seen"]} if info.get("last_seen") is not None else {}),
+                "complete": False,
+            }
+        report["activity_complete"] = (
+            bool(reached) and not unreachable and report["activity_complete"]
+        )
+        report["complete"] = strict_final
+        report["federation_feed"] = {
+            "version": 1,
+            "mode": "hub",
+            "hub_id": hub_id,
+            "hub_epoch": hub_epoch,
+            "cursor": cursor,
+            "coverage_scope": coverage_scope,
+            "published_at": _iso_utc(now_wall),
+            "max_spoke_age_s": max_spoke_age_s,
+        }
+        return report
+
     report["activity_complete"] = bool(reached) and report["activity_complete"]
-    report["complete_strict"] = strict and bool(reached) and current_hosts == len(reached)
+    report["complete_strict"] = strict_final
     report["complete"] = bool(reached) and report["complete"] and current_hosts == len(reached)
     report["unreachable_hosts"] = unreachable
     if excluded_list:
