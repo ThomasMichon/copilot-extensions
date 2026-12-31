@@ -819,6 +819,70 @@ async def test_exact_stop_refuses_untrackable_preparer_before_retaining_assignme
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails_at", ["withdraw", "clear"])
+async def test_transferred_startup_preparation_retries_cleanup_in_the_same_process(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails_at: str,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+    from agent_bridge.core_v2.operations import end_binding_scope
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid, key = "transferred-preparation", "key"
+    scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+    prior_birth: dict[str, object] = {"fixture": "prior-preparer"}
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        record = before._require_record(sid)
+        store = before.engine._store
+        store.bind_end_target(
+            scope=end_binding_scope(scope), dedup_key=key,
+            target={"launch_id": record.launch_id, "lineage": record.launch_id, "created_at": record.created_at},
+        )
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": record.launch_id})
+        assert store.reserve_end_preparation(
+            scope=scope, alternate=alternate, dedup_key=key, owner="old", birth=prior_birth,
+        )
+        if fails_at == "withdraw":
+            assert before._retain_end_worktree(sid, receipt=(scope, key))
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        store = after.engine._store
+        monkeypatch.setattr(stop_forward_custody, "stop_preparer_absent", lambda item: item == prior_birth)
+        if fails_at == "withdraw":
+            withdraw = db.withdraw_exact_end_worktree_hold
+            monkeypatch.setattr(db, "withdraw_exact_end_worktree_hold", Mock(
+                side_effect=[OSError("fixture: withdrawal unavailable"), None],
+            ))
+        else:
+            clear = store.clear_end_preparation
+            monkeypatch.setattr(store, "clear_end_preparation", Mock(return_value=False))
+        assert await after.reattach_session_hosts() == 0
+        pending = store.get(scope=scope, dedup_key=key)
+        assert pending is not None and pending.result is not None
+        assert pending.result.get("recovery") is True
+        assert transport.stop_calls == 0
+        if fails_at == "withdraw":
+            assert db.exact_end_worktree_held(sid)
+            monkeypatch.setattr(db, "withdraw_exact_end_worktree_hold", withdraw)
+        else:
+            assert after._require_record(sid).exact_end_phase is None
+            monkeypatch.setattr(store, "clear_end_preparation", clear)
+        with pytest.raises(TransportUnavailableError, match="unsent-cleanup-complete"):
+            await after.end_session(sid, force=True, dedup_key=key)
+        cleaned = store.get(scope=scope, dedup_key=key)
+        assert cleaned is not None and cleaned.result is None
+        assert not db.exact_end_worktree_held(sid) and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("gap", ["before-fence", "after-withdrawal"])
 async def test_restart_reclaims_fenceless_preparation_only_after_its_process_exits(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

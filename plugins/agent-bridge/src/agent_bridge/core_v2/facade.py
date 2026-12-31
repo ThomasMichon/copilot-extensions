@@ -899,13 +899,12 @@ class CoreV2SessionFacade(
             key = await self._internal_end_key(sid) if dedup_key is None else dedup_key
             replay = await self._require_current_end_replay(sid, key, require_known_target=True, internal=internal)
 
-            def check_replay_busy() -> None:
-                self._require_end_not_busy(sid, check_persisted=False)
-
             if replay is not None:
                 return await self._retire_ended_session(
-                    sid, replay, check_busy=None if force else check_replay_busy,
+                    sid, replay,
+                    check_busy=None if force else lambda: self._require_end_not_busy(sid, check_persisted=False),
                 )
+            await self._retry_owned_unsent_end(sid, key, internal=internal)
             if not force:
                 self._require_end_not_busy(sid, check_persisted=False)
             await self.stop_session(

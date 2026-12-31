@@ -46,7 +46,9 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     """Bridges managed-message, keyed-creation, exact stop/end, and native-send routes to ``core_v2``."""
 
     async def _retry_owned_unsent_end(self, sid: str, key: str, *, internal: bool) -> None:
+        from .actor_lifecycle import _EndStopUnconfirmed
         from .end_retirement import end_stop_scope
+        from .end_startup import retry_transferred_end
 
         facade = cast("CoreV2SessionFacade", self)
         actor = facade._engine.get_actor(sid)
@@ -55,6 +57,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             await facade._stop_exact_end(
                 sid, actor, key, force=False, internal=internal, cleanup_only=True,
             )
+        if message := await retry_transferred_end(facade, sid, receipt):
+            raise _EndStopUnconfirmed(message)
 
     @property
     def _db(self) -> Any:

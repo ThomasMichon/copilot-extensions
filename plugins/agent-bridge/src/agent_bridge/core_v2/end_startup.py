@@ -61,6 +61,59 @@ async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
         await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
 
+def _finish_transferred(
+    facade: CoreV2SessionFacade, sid: str, op: OperationRecord, owner: str,
+) -> bool:
+    db = facade._legacy_db()
+    fence = read_fence(facade._registry, sid)
+    if fence is not None:
+        if db is None or fence.phase != "stopping" or fence.receipt != (op.scope, op.dedup_key):
+            return False
+        db.withdraw_exact_end_worktree_hold(sid, fence.revision)
+        if db.exact_end_worktree_held(sid):
+            return False
+        persist_fence(facade._registry, sid, None, expected_revision=fence.revision)
+        if read_fence(facade._registry, sid) is not None:
+            return False
+    elif db is not None and db.exact_end_worktree_held(sid):
+        return False
+    return facade._engine._coordinator._store.clear_end_preparation(
+        scope=op.scope, dedup_key=op.dedup_key, owner=owner,
+    )
+
+
+async def retry_transferred_end(
+    facade: CoreV2SessionFacade, sid: str, receipt: tuple[str, str],
+) -> str | None:
+    """Finish only this process's previously verified startup cleanup."""
+    from .stop_forward_custody import capture_stop_preparer
+
+    def finish() -> str | None:
+        store = facade._engine._coordinator._store
+        op = store.get(scope=receipt[0], dedup_key=receipt[1])
+        payload = op.result if op is not None else None
+        birth = capture_stop_preparer()
+        if (
+            op is None or op.kind != "end-stop" or op.status is not OperationStatus.PENDING
+            or payload is None or payload.get("recovery") is not True or "attempted" in payload
+            or birth is None or payload.get("preparer") != birth or type(owner := payload.get("preparing")) is not str
+        ):
+            return None
+        try:
+            if _finish_transferred(facade, sid, op, owner):
+                return "session-end-unsent-cleanup-complete; retry the same end"
+        except Exception:
+            log.warning("Transferred exact-end cleanup deferred for %s", sid, exc_info=True)
+        return "session-end-preparation-custody-pending"
+
+    result, interrupted = await run_held(lambda: asyncio.to_thread(finish), "startup-end-cleanup-retry")
+    if result is not None:
+        facade._sync_actor_end_hold(sid)
+    if interrupted:
+        raise asyncio.CancelledError
+    return result
+
+
 async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord | None:
     db = facade._legacy_db()
     coordinator = facade._engine._coordinator
@@ -73,8 +126,13 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
         payload = op.result
         if (
             payload is None or type(owner := payload.get("preparing")) is not str
-            or "attempted" in payload or not stop_preparer_absent(payload.get("preparer"))
+            or "attempted" in payload
         ):
+            return None
+        birth = capture_stop_preparer()
+        if birth is not None and payload.get("recovery") is True and payload.get("preparer") == birth:
+            return owner
+        if not stop_preparer_absent(payload.get("preparer")):
             return None
         if payload.get("forward_pending"):
             forward = payload.get("forward")
@@ -85,7 +143,6 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
             if pending:
                 return None
         replacement = uuid.uuid4().hex
-        birth = capture_stop_preparer()
         if birth is None or not coordinator._store.transfer_unsent_end_preparation(
             scope=op.scope, dedup_key=op.dedup_key, owner=owner, replacement=replacement,
             expected=payload, birth=birth,
@@ -104,9 +161,7 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
                 return None
             for orphan in coordinator._store.read_end_preparations(scope, alternate):
                 replacement = claim_dead_preparation(orphan)
-                if replacement is None or not coordinator._store.clear_end_preparation(
-                    scope=orphan.scope, dedup_key=orphan.dedup_key, owner=replacement,
-                ):
+                if replacement is None or not _finish_transferred(facade, sid, orphan, replacement):
                     return None
             return current
         if (
@@ -120,7 +175,6 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
                     op is not None and op.kind == "end-stop"
                     and op.status is OperationStatus.PENDING
                 ):
-                    replacement = None
                     if op.result is None:
                         if not current.venue_id.startswith("local"):
                             return current
@@ -128,15 +182,14 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
                         replacement = claim_dead_preparation(op)
                         if replacement is None:
                             return current
+                        if _finish_transferred(facade, sid, op, replacement):
+                            return facade._registry.get(sid)
+                        return None
                     db.withdraw_exact_end_worktree_hold(sid, fence.revision)
                     if not db.exact_end_worktree_held(sid):
                         persist_fence(
                             facade._registry, sid, None, expected_revision=fence.revision,
                         )
-                        if replacement is not None:
-                            coordinator._store.clear_end_preparation(
-                                scope=scope, dedup_key=key, owner=replacement,
-                            )
         return facade._registry.get(sid)
 
     try:

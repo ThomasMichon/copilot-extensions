@@ -107,6 +107,7 @@ _GATED_OWNER = """
 import asyncio
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from agent_bridge.core_v2.operations import OperationStore
@@ -121,6 +122,7 @@ private_forward.build_forward_ssh_args = lambda *_a, **_kw: [
 ]
 
 async def owner():
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
     birth = capture_stop_preparer()
     assert birth is not None
     key, label = "stop", "gated-owner"
@@ -132,7 +134,9 @@ async def owner():
 
         async def gated(guardian, native):
             proof = capture_stop_forward_births(guardian, native)
-            assert store.retain_end_forward(scope=scope, dedup_key=key, owner=label, forward=proof)
+            assert await asyncio.to_thread(
+                store.retain_end_forward, scope=scope, dedup_key=key, owner=label, forward=proof,
+            )
             os._exit(0)
 
         forward = PrivateUnixForward(SSHConfig(host_alias="unused-fixture"), 10000, caller_owned=True)

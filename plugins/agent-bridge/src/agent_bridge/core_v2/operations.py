@@ -363,7 +363,8 @@ class OperationStore:
             "UPDATE v2_operations SET result_json=json_set(result_json, "
             "'$.forward_pending',json('true'),'$.forward',json(?)), updated_at=? "
             "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
-            "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL",
+            "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
+            "AND json_type(result_json,'$.recovery') IS NULL",
             (json.dumps(forward), time.time(), scope, dedup_key, owner),
         )
 
@@ -372,7 +373,8 @@ class OperationStore:
         birth: dict[str, object] | None = None,
     ) -> bool:
         return self._write_end_result(
-            "UPDATE v2_operations SET result_json=json_set(result_json,'$.preparing',?,'$.preparer',json(?)), updated_at=? "
+            "UPDATE v2_operations SET result_json=json_set(result_json,"
+            "'$.preparing',?,'$.preparer',json(?),'$.recovery',json('true')), updated_at=? "
             "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
             "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
             "AND json(result_json)=json(?)",
@@ -419,7 +421,11 @@ class OperationStore:
         update = "UPDATE v2_operations SET status='succeeded', result_json=?, updated_at=?"
         args = (json.dumps(result), time.time(), scope, dedup_key)
         if owner is not None:
-            return self._write_end_result(update + where + " AND json_extract(result_json,'$.preparing')=?", (*args, owner))
+            return self._write_end_result(
+                update + where + " AND json_extract(result_json,'$.preparing')=? "
+                "AND json_type(result_json,'$.recovery') IS NULL",
+                (*args, owner),
+            )
         if expected is not None:
             return self._write_end_result(update + where + " AND json(result_json)=json(?)", (*args, json.dumps(expected)))
         return self._write_end_result(update + where + " AND result_json IS NULL", args)
@@ -448,7 +454,8 @@ class OperationStore:
             changed = self._write_end_result(
                 "UPDATE v2_operations SET result_json=json_patch(result_json,json(?)), updated_at=?"
                 + where + " AND json_extract(result_json,'$.preparing')=? "
-                "AND json_type(result_json,'$.attempted') IS NULL",
+                "AND json_type(result_json,'$.attempted') IS NULL "
+                "AND json_type(result_json,'$.recovery') IS NULL",
                 (json.dumps(witness), time.time(), scope, dedup_key, owner),
             )
         if not changed:

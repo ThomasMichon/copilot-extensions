@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from functools import partial
 import os
 import time
 from typing import TypeVar, cast
@@ -17,6 +20,7 @@ from .process import terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, ssh_process_env
 from .redaction import redacted_body, redacted_exit
 
+_GATED_STARTS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ssh-gated-start")
 _T = TypeVar("_T")
 
 
@@ -110,10 +114,16 @@ class PrivateUnixForward:
                         stored.cancel()
                         raise
 
-                startup = asyncio.create_task(asyncio.to_thread(
-                    lease.caller_owned.start, args, os.getcwd(), ssh_process_env(self._config) or dict(os.environ),
+                start = partial(
+                    lease.caller_owned.start, args, os.getcwd(),
+                    ssh_process_env(self._config) or dict(os.environ),
                     **({"before_exec": persist_guardian} if before_exec is not None else {}),
-                ))
+                )
+                # The gated callback's durable write may itself need the default executor.
+                startup = (
+                    loop.run_in_executor(_GATED_STARTS, copy_context().run, start)
+                    if before_exec is not None else asyncio.create_task(asyncio.to_thread(start))
+                )
                 if await _join_owned(startup):
                     if not startup.cancelled():
                         startup.exception()
