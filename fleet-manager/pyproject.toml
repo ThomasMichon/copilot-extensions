@@ -14,7 +14,7 @@ agent-ssh = "agent-ssh"
 
 [project]
 name = "fleet-manager"
-version = "0.7.14-dev3"
+version = "0.7.14-dev4"
 description = "Standalone fleet planner and opt-in authenticated Gateway runtime and SDK."
 readme = "README.md"
 license = "MIT"

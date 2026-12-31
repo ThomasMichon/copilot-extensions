@@ -776,6 +776,69 @@ strict publication and local-state rechecks, thread ownership and fence scope.
 This component does not enable automatic retirement or complete an application's
 capture/handoff contract.
 
+### `zdd.native_passive` -- selected Linux service preparation
+
+The scoped Bridge and Dispatch startup entrypoints can divert an explicitly
+requested selected-unit invocation into standby preparation before opening an
+application writer. The preparation owner must already hold the same
+installation's cutover lock and supply validated unit-definition and native start
+operations. The definition owner identifies the exact interpreter selected by
+the unit, which must pass a read-only preparation protocol probe before start.
+The loaded `ExecStart` must directly launch that interpreter from its physical
+version slot, so a `current-version` rollback cannot bypass a retained request.
+Pointer-resolving launchers are refused before staging; this does not change
+their ordinary startup. The definition and slot owners must preserve the bound
+entry and slot through retained custody. This slice does not enroll units or
+change their boot or restart policy. The direct entry is a preparation admission
+case, not a recommendation to permanently pin a normal service.
+The native peer proves its PID, birth, invocation, cgroup and
+reserved loopback listener over the existing authenticated Unix channel. Neither
+the incumbent publication nor the application database is changed.
+
+The finite preparation closes its own listener and ends before producing a
+settled receipt. The request remains until the manager confirms a successful
+exit of that exact process with no queued replacement or restart. The receipt
+is not application readiness, activation authority, or a
+replacement for the cutover orchestrator's publication and rollback. Ordinary
+startup without a request is unchanged. An uncertain start retains the request
+and refuses replay or ordinary startup; a restarted unit cannot consume the
+same request again. Refused startup exits with status 78 under the unit's
+normal restart policy. A positively identified native retry compares the
+retained claim and outcome to its own invocation and the incumbent route, and
+reports what it could prove. Finishing that diagnosis is not a serving-ready
+result. It neither consumes the request again nor opens the application.
+
+The start authority provides the actual scoped admission decision. An explicit
+maintenance inhibition refuses before writing the request or starting the
+unit. The complete request, including the original runtime identity, and
+dispatch record are published together after the last pre-dispatch checks.
+Startup and recovery recheck that witness against the loaded entry and runtime;
+matching exit evidence cannot settle a different slot. Loss during hidden staging does not withhold
+ordinary startup. Ordinary recovery does not require a maintenance exemption or a standing
+restart-prevention policy. With its existing cutover authority, the owner can
+settle a positively released preparation, or a refusal before listening that
+the native retry reconciled, via `reconcile_retained_preparation`. This
+rechecks exact native exit and the incumbent; unknown evidence remains fenced
+for inspection rather than force-cleared.
+After a released standby exits, recovery removes a leftover readback socket
+only when its persisted filesystem identity still matches. Replacement sockets
+and unrelated stage entries remain untouched.
+
+To qualify the existing rolling units, put a retained-request gate in the
+stable POSIX application launcher, before the ordinary or short-slot selector
+reads `current-version` (`installer-engine/runtime_application_binstubs.py`).
+For the selected native start command, a complete request must bind the exact
+physical preparation handler until verified retirement. An unreadable or
+mismatched request, handler, or bound installation must refuse with typed
+evidence before dispatch; unrelated commands and native starts with no request
+continue through ordinary selection. Native preparation must verify the loaded
+entry and this gate's capability before arming. Qualification should prove that
+an ordinary version change takes effect with no request, a pending request and
+selector rollback still reach the exact writer-free handler on retry, damaged
+or missing bound evidence never invokes the ordinary writer, and verified
+retirement restores ordinary version selection. No boot unit rewrite or
+permanent change to the manager's retry policy is needed for that boundary.
+
 ### `zdd.diagnostics` -- daemon-health audit + repair
 
 Diagnostic apply validates canonical guards through `CutoverLock.borrow()`

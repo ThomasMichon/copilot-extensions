@@ -288,6 +288,11 @@ def _cmd_print_endpoint(args: argparse.Namespace) -> int:
 
 @daemon_entrypoint("agent-dispatch-coordinator", source=__file__, purpose="production")
 def _cmd_serve(args: argparse.Namespace) -> int:
+    if sys.platform == "linux":
+        from .native_passive_start import run_if_pending
+
+        if run_if_pending():
+            return 0
     from .logging_setup import configure_coordinator_logging
     from .server import CoordinatorAlreadyLiveError, serve
 
