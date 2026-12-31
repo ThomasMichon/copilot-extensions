@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from .actor_types import (
@@ -31,6 +31,14 @@ class _EndListingUnavailable(TransportUnavailableError):
 
 class _EndStopUnconfirmed(TransportUnavailableError):
     """Only the bound end may resume the unresolved stop."""
+
+
+@dataclass(frozen=True)
+class _UnsentPreparation:
+    owner: str
+    revision: int
+    forward_started: bool
+    forward_scope: dict[str, object] | None
 
 
 class _SessionActorLifecycleMixin:
@@ -154,7 +162,7 @@ class _SessionActorLifecycleMixin:
         on_stop: Callable[[], None] | None = None,
         require_incumbent: bool = True,
         retain_assignment: Callable[[], Awaitable[int]] | None = None,
-        withdraw_assignment: Callable[[int], Awaitable[None]] | None = None,
+        withdraw_assignment: Callable[[int], Awaitable[bool | None]] | None = None,
     ) -> SessionSnapshot:
         from agent_bridge.committed_cleanup import run_held
         from agent_bridge.session_manager import SessionBusyError
@@ -195,6 +203,19 @@ class _SessionActorLifecycleMixin:
                         if fresh.status is not OperationStatus.PENDING:
                             raise TransportUnavailableError("session-end-target-unconfirmed")
                         if fresh.result is not None:
+                            observed_debt = actor._unsent_preparations.get((scope, dedup_key))
+                            if observed_debt is not None and fresh.result.get("preparing") == observed_debt.owner:
+                                settled, interrupted = await run_held(
+                                    lambda: actor._clear_unsent_preparation(
+                                        scope, dedup_key, observed_debt, withdraw_assignment,
+                                    ), "exact-end-unsent-retry",
+                                )
+                                if interrupted:
+                                    raise asyncio.CancelledError
+                                raise _EndStopUnconfirmed(
+                                    "session-end-unsent-cleanup-complete; retry the same end"
+                                    if settled == "settled" else settled or "session-end-preparation-custody-pending"
+                                )
                             if "preparing" in fresh.result and "attempted" not in fresh.result:
                                 raise _EndStopUnconfirmed("session-end-preparation-custody-pending")
                             attempted = actor._recorded_end_attempt(fresh.result, launch_id)
@@ -245,7 +266,6 @@ class _SessionActorLifecycleMixin:
                         check_incumbent()
 
                     new_hold = 0
-                    witness_started = False
                     owner = uuid.uuid4().hex if dedup_key is not None and reg is not None else None
                     reserved = False
                     forward_started = False
@@ -279,13 +299,6 @@ class _SessionActorLifecycleMixin:
                         )
                         return True
 
-                    async def clear_preparation() -> bool:
-                        assert dedup_key is not None and owner is not None
-                        return (await coordinator._run_store(
-                            coordinator._store.clear_end_preparation,
-                            scope=scope, dedup_key=dedup_key, owner=owner,
-                        )) is True
-
                     def check_target(*, sends_stop: bool) -> None:
                         if actor._launch_id not in (launch_id, None):
                             raise TransportUnavailableError("session-end-launch-changed")
@@ -306,12 +319,11 @@ class _SessionActorLifecycleMixin:
                         actor._active_stops += 1
                         actor._preserve_end_ownership = True
                         actor._stop_generation += 1
-                        actor._state = SessionState.STOPPED
 
                     async def prepare_dispatch(
                         preauth_deadline: float | None = None,
                     ) -> Callable[[], None] | None:
-                        nonlocal witness_started, wire_attempted
+                        nonlocal wire_attempted
 
                         def check_dispatch() -> None:
                             check_target(sends_stop=True)
@@ -320,7 +332,6 @@ class _SessionActorLifecycleMixin:
 
                         check_dispatch()
                         if dedup_key is not None and reg is not None:
-                            witness_started = True
                             recorded, interrupted = await run_held(
                                 lambda: write_witness(asdict(reg)), "exact-stop-witness",
                             )
@@ -345,6 +356,7 @@ class _SessionActorLifecycleMixin:
                             if not dispatched:
                                 check_target(sends_stop=False)
                                 begin_dispatch()
+                            actor._state = SessionState.STOPPED
                             if on_stop is not None and (
                                 local_receipt is None or actor._end_local_teardown_receipt != local_receipt
                             ):
@@ -399,49 +411,27 @@ class _SessionActorLifecycleMixin:
                         )
                     except BaseException as exc:
                         if not wire_attempted:
-                            interrupted = False
-                            if forward_started:
-                                from .stop_forward_custody import stop_forward_absent
-
-                                settle = getattr(actor._transport, "settle_unsent_exact_stop", None)
-                                if not callable(settle):
-                                    raise _EndStopUnconfirmed("hosted-stop-forward-cleanup-pending") from exc
-                                settled, interrupted = await run_held(
-                                    lambda: settle(actor.session_id), "exact-stop-forward-cleanup",
+                            if reserved:
+                                assert dedup_key is not None and owner is not None
+                                debt = _UnsentPreparation(
+                                    owner, new_hold if not dispatched else 0, forward_started, forward_scope,
                                 )
-                                if settled is True and forward_scope is not None:
-                                    settled, scope_interrupted = await run_held(
-                                        lambda: asyncio.to_thread(stop_forward_absent, forward_scope),
-                                        "exact-stop-forward-absence",
-                                    )
-                                    interrupted |= scope_interrupted
-                                if settled is not True:
-                                    if interrupted:
-                                        raise asyncio.CancelledError
-                                    raise _EndStopUnconfirmed("hosted-stop-forward-cleanup-pending") from exc
-                            if witness_started:
-                                cleared, clear_interrupted = await run_held(
-                                    lambda: write_witness(None), "exact-stop-witness-withdrawal",
+                                actor._unsent_preparations[(scope, dedup_key)] = debt
+                                outcome, interrupted = await run_held(
+                                    lambda: actor._clear_unsent_preparation(
+                                        scope, dedup_key, debt, withdraw_assignment,
+                                    ), "exact-end-unsent-cleanup",
                                 )
-                                interrupted |= clear_interrupted
-                                if cleared is not True:
-                                    if interrupted:
-                                        raise asyncio.CancelledError
-                                    raise _EndStopUnconfirmed("session-end-witness-unconfirmed") from exc
-                            if new_hold and not dispatched and attempted is None and withdraw_assignment is not None:
-                                _, hold_interrupted = await run_held(
+                                if interrupted:
+                                    raise asyncio.CancelledError
+                                if outcome != "settled":
+                                    raise _EndStopUnconfirmed(outcome or "session-end-preparation-unconfirmed") from exc
+                            elif new_hold and not dispatched and attempted is None and withdraw_assignment is not None:
+                                _, interrupted = await run_held(
                                     lambda: withdraw_assignment(new_hold), "exact-end-assignment-withdrawal",
                                 )
-                                interrupted |= hold_interrupted
-                            if reserved:
-                                cleared, clear_interrupted = await run_held(
-                                    clear_preparation, "exact-end-preparation-withdrawal",
-                                )
-                                interrupted |= clear_interrupted
-                                if cleared is not True and not interrupted:
-                                    raise _EndStopUnconfirmed("session-end-preparation-unconfirmed") from exc
-                            if interrupted:
-                                raise asyncio.CancelledError
+                                if interrupted:
+                                    raise asyncio.CancelledError
                         if not isinstance(exc, Exception):
                             raise
                         if dispatched or attempted is not None or isinstance(exc, (TransportUnavailableError, OSError)):
@@ -449,11 +439,11 @@ class _SessionActorLifecycleMixin:
                         raise
                     result = {"session_id": snap.session_id, "state": snap.state.value}
                     if dedup_key is not None:
-                        settled = await coordinator._run_store(
+                        committed = await coordinator._run_store(
                             coordinator._store.complete_end_stop, scope=scope, dedup_key=dedup_key, result=result,
                             owner=owner if reserved else None, expected=expected_terminal,
                         )
-                        if not settled:
+                        if not committed:
                             latest = await coordinator._run_store(
                                 coordinator._store.get, scope=scope, dedup_key=dedup_key,
                             )
@@ -483,6 +473,48 @@ class _SessionActorLifecycleMixin:
         if not res.executed and res.record.status is OperationStatus.PENDING:
             await run(recover_pending=True)
         return actor.snapshot()
+
+    async def _clear_unsent_preparation(
+        self, scope: str, key: str, debt: _UnsentPreparation,
+        withdraw_assignment: Callable[[int], Awaitable[bool | None]] | None,
+    ) -> str:
+        from .stop_forward_custody import stop_forward_absent
+
+        actor = cast("SessionActor", self)
+        coordinator = actor._coordinator
+        store = coordinator._store
+        fresh = await coordinator._run_store(store.get, scope=scope, dedup_key=key)
+        if (
+            fresh is None or fresh.status is not OperationStatus.PENDING
+            or fresh.result is None or fresh.result.get("preparing") != debt.owner
+        ):
+            return "session-end-preparation-custody-pending"
+        if debt.forward_started:
+            settle = getattr(actor._transport, "settle_unsent_exact_stop", None)
+            if not callable(settle) or not await settle(actor.session_id):
+                return "hosted-stop-forward-cleanup-pending"
+            if debt.forward_scope is not None and not await asyncio.to_thread(
+                stop_forward_absent, debt.forward_scope,
+            ):
+                return "hosted-stop-forward-cleanup-pending"
+        if "attempted" in fresh.result:
+            try:
+                await coordinator._run_store(
+                    store.set_end_stop_attempted,
+                    scope=scope, dedup_key=key, owner=debt.owner, registration=None,
+                )
+            except Exception:
+                return "session-end-witness-unconfirmed"
+        if debt.revision and (
+            withdraw_assignment is None or await withdraw_assignment(debt.revision) is False
+        ):
+            return "session-end-assignment-unconfirmed"
+        if not await coordinator._run_store(
+            store.clear_end_preparation, scope=scope, dedup_key=key, owner=debt.owner,
+        ):
+            return "session-end-preparation-unconfirmed"
+        actor._unsent_preparations.pop((scope, key), None)
+        return "settled"
 
     def _recorded_end_attempt(self, result: dict[str, Any], launch_id: str | None) -> HostRegistration:
         actor = cast("SessionActor", self)

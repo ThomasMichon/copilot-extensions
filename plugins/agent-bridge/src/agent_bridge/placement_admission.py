@@ -498,6 +498,8 @@ def assert_placement_free_in_tx(
     )
 
     if require_no_anchor_custody and eff_anchor_keys:
+        from .db_end_retirement import retirement_held_sql
+
         anchor_k = worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None
         historical_anchor = _anchor_historical_session_ids(
             conn, anchor_keys=eff_anchor_keys, anchor_key=anchor_k,
@@ -507,7 +509,7 @@ def assert_placement_free_in_tx(
             pred = retained_recovery_predicate or "0"
             held = conn.execute(
                 "SELECT 1 FROM sessions WHERE id=? AND "
-                f"(runtime_custody_json IS NOT NULL OR ({pred})) "
+                f"(runtime_custody_json IS NOT NULL OR ({pred}) OR ({retirement_held_sql('')})) "
                 "UNION ALL SELECT 1 FROM turns WHERE session_id=? "
                 "AND runtime_custody_json IS NOT NULL",
                 (sid, sid),

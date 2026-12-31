@@ -270,6 +270,8 @@ class _FacadeResumeMixin:
             raw = receipt.result.get("attempted")
             if type(raw) is dict and type(raw.get("launch_id")) is str:
                 return cast(str, raw["launch_id"])
+            if "attempted" not in receipt.result and type(receipt.result.get("preparing")) is str:
+                return None
             raise TransportUnavailableError("session-end-target-unconfirmed")
         return None
 
@@ -712,7 +714,7 @@ class _FacadeResumeMixin:
         held = getattr(facade._legacy_db(), "exact_end_worktree_held", None)
         return bool(callable(held) and held(sid))
 
-    async def _withdraw_end_assignment(self, sid: str, revision: int) -> None:
+    async def _withdraw_end_assignment(self, sid: str, revision: int) -> bool:
         from .end_retirement import persist_fence
 
         facade = cast("CoreV2SessionFacade", self)
@@ -722,6 +724,8 @@ class _FacadeResumeMixin:
             if not await asyncio.to_thread(db.exact_end_worktree_held, sid):
                 await asyncio.to_thread(persist_fence, facade._registry, sid, None, expected_revision=revision)
                 self._sync_actor_end_hold(sid)
+                return not self._end_assignment_held(sid)
+        return False
 
     def _require_end_not_busy(
         self, sid: str, *, check_persisted: bool, extra_busy_check: Callable[[], bool] | None = None,

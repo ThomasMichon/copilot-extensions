@@ -66,15 +66,24 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
     coordinator = facade._engine._coordinator
 
     def claim_dead_preparation(op: OperationRecord) -> str | None:
-        from .stop_forward_custody import capture_stop_preparer, stop_forward_absent, stop_preparer_absent
+        from .stop_forward_custody import (
+            capture_stop_preparer, stop_forward_absent, stop_preparer_absent, stop_preparer_boot_changed,
+        )
 
         payload = op.result
         if (
             payload is None or type(owner := payload.get("preparing")) is not str
             or "attempted" in payload or not stop_preparer_absent(payload.get("preparer"))
-            or (payload.get("forward_pending") and not stop_forward_absent(payload.get("forward")))
         ):
             return None
+        if payload.get("forward_pending"):
+            forward = payload.get("forward")
+            pending = (
+                not stop_preparer_boot_changed(payload.get("preparer"))
+                if forward is None else not stop_forward_absent(forward)
+            )
+            if pending:
+                return None
         replacement = uuid.uuid4().hex
         birth = capture_stop_preparer()
         if birth is None or not coordinator._store.transfer_unsent_end_preparation(

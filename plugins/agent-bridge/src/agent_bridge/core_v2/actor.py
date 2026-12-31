@@ -18,7 +18,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .actor_lifecycle import _SessionActorLifecycleMixin
+from .actor_lifecycle import _SessionActorLifecycleMixin, _UnsentPreparation
 from .actor_types import (
     DriverFactory as DriverFactory,
     SessionDriver as SessionDriver,
@@ -121,6 +121,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._end_retirement_released = asyncio.Event()
         self._end_retirement_released.set()
         self._end_local_teardown_receipt: tuple[str, str, str | None] | None = None
+        self._unsent_preparations: dict[tuple[str, str], _UnsentPreparation] = {}
         self._reattached_host = False
         self._last_reattach_absent = False
         self._closing = False

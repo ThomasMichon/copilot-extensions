@@ -669,7 +669,8 @@ async def test_exact_discovery_refuses_an_unpinned_ssh_alias_before_using_remote
 
 
 @pytest.mark.asyncio
-async def test_mesh_end_drain_joins_unwinding_command_and_can_roll_back() -> None:
+@pytest.mark.parametrize("permanent_close", [False, True])
+async def test_mesh_end_drain_joins_unwinding_command_and_can_roll_back(permanent_close: bool) -> None:
     from ssh_manager.generated_profile import GeneratedHostProfile
 
     from agent_bridge.core_v2.mesh_profile import drain_venue_mesh_commands
@@ -706,6 +707,13 @@ async def test_mesh_end_drain_joins_unwinding_command_and_can_roll_back() -> Non
             async with drain_venue_mesh_commands(venue, timeout=.02):
                 pytest.fail("placement release must not run while SSH cleanup is pending")
         assert path.is_file()
+        if permanent_close:
+            closing = asyncio.create_task(mesh.aclose(timeout=1))
+            await asyncio.sleep(0)
+            assert not closing.done()
+            finish.set()
+            assert await closing and not path.exists()
+            return
         finish.set()
 
         with pytest.raises(RuntimeError, match="fixture deletion failed"):

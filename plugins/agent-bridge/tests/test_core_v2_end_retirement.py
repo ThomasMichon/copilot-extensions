@@ -555,6 +555,75 @@ async def test_restart_clears_only_the_unattempted_fence_and_its_matching_hold(
 
 
 @pytest.mark.asyncio
+async def test_exact_hold_blocks_additional_anchor_creation_in_database(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    facade, db = reopen_facade(_FakeTransport())
+    sid = "held-anchor"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert await facade._hold_end_assignment(sid, (f"session:{sid}", "key"))
+        with pytest.raises(PlacementAdmissionError, match="Retained runtime or recovery custody"):
+            db.create_session(
+                "second-anchor", "second-anchor", None, str(tmp_path), "local", "starting",
+                time.time(), placement_anchor_dir=str(tmp_path), allow_additional_anchor=True,
+            )
+        assert db.get_session("second-anchor") is None and db.exact_end_worktree_held(sid)
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_live_unsent_owner_retries_cleanup_before_releasing_placement(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+    from test_core_v2_driver_transport import _FakeRemoteTransport
+
+    original = _FakeTransport()
+    venue = DriverRemoteVenueTransport(
+        _FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"],
+    )
+    facade, db = reopen_facade(cast(Any, venue))
+    sid, key = "live-unsent-forward", "key"
+    opened = 0
+    cleanup = AsyncMock(side_effect=[False, True])
+
+    async def exact(reg: HostRegistration, *, before_dispatch: Any, forward_custody: Any) -> bool:
+        nonlocal opened
+        opened += 1
+        await forward_custody(None)
+        if opened == 1:
+            return False
+        await before_dispatch()
+        return await original.stop_host(reg)
+
+    monkeypatch.setattr(venue, "launch", original.launch)
+    monkeypatch.setattr(venue, "list_registrations", original.list_registrations)
+    monkeypatch.setattr(venue, "list_registrations_for_end", original.list_registrations_for_end)
+    monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
+    monkeypatch.setattr(venue, "stop_exact_host", exact)
+    monkeypatch.setattr(venue, "settle_unsent_exact_stop", cleanup)
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        with pytest.raises(TransportUnavailableError, match="hosted-stop-forward-cleanup-pending"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        assert db.exact_end_worktree_held(sid) and original.stop_calls == 0
+        with pytest.raises(TransportUnavailableError, match="unsent-cleanup-complete"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        assert not db.exact_end_worktree_held(sid) and opened == 1 and original.stop_calls == 0
+        ended = await facade.end_session(sid, force=True, dedup_key=key)
+        assert ended.status.value == "ended" and opened == 2 and original.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("handoff_first", [False, True])
 async def test_legacy_placement_serializes_exact_hold_and_pending_successor(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -589,9 +658,10 @@ async def test_legacy_placement_serializes_exact_hold_and_pending_successor(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("after_reboot", [False, True])
 async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_reboot: bool,
 ) -> None:
     from agent_bridge.core_v2 import stop_forward_custody
 
@@ -600,7 +670,9 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
     sid, key, owner = "remote-preparation", "key", "prior"
     scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
     witness: dict[str, object] = {"scope": "fixture-forward"}
-    preparer: dict[str, object] = {"identity": "fixture-preparer"}
+    boot = "01234567-abcd-efab-1234-0123456789ab"
+    reboot = "11234567-abcd-efab-1234-0123456789ab"
+    preparer: dict[str, object] = {"pid": 64, "ticks": 5, "boot": boot, "pidns": "pid:[1]"}
     try:
         await before.start_session(session_id=sid, cwd=str(tmp_path))
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
@@ -620,10 +692,14 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
     after, db = reopen_facade(transport)
     gone = False
     try:
+        monkeypatch.setattr(
+            stop_forward_custody, "_read_local_boot_id", lambda: reboot if after_reboot and gone else boot,
+        )
         assert await after.reattach_session_hosts() == 0
         assert db.exact_end_worktree_held(sid)
         store = after.engine._store
-        assert store.retain_end_forward(scope=scope, dedup_key=key, owner=owner, forward=witness)
+        if not after_reboot:
+            assert store.retain_end_forward(scope=scope, dedup_key=key, owner=owner, forward=witness)
         monkeypatch.setattr(stop_forward_custody, "stop_preparer_absent", lambda item: item == preparer)
         monkeypatch.setattr(stop_forward_custody, "stop_forward_absent", lambda item: item == witness and gone)
         assert await after.reattach_session_hosts() == 0

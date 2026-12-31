@@ -132,7 +132,7 @@ async def drain_venue_mesh_commands(
         def finish() -> None:
             commit()
             if transport._generated is not None:
-                retain_cleanup(asyncio.create_task(asyncio.to_thread(transport._generated.close)))
+                retain_cleanup(asyncio.create_task(transport.aclose()))
 
         yield finish
 

@@ -51,13 +51,10 @@ def stop_preparer_absent(evidence: object) -> bool:
         or type(evidence["boot"]) is not str or type(evidence["pidns"]) is not str
     ):
         return False
+    if stop_preparer_boot_changed(evidence):
+        return True
     boot = _read_local_boot_id()
-    if boot is None:
-        return False
-    try:
-        if UUID(boot) != UUID(evidence["boot"]):
-            return True
-    except ValueError:
+    if boot is None or boot != evidence["boot"]:
         return False
     if _namespace() != evidence["pidns"]:
         return False
@@ -65,6 +62,16 @@ def stop_preparer_absent(evidence: object) -> bool:
     return state is _ProcTicksState.ABSENT or (
         state is _ProcTicksState.PRESENT and ticks is not None and ticks != evidence["ticks"]
     )
+
+
+def stop_preparer_boot_changed(evidence: object) -> bool:
+    boot = _read_local_boot_id()
+    if boot is None or not isinstance(evidence, dict) or type(evidence.get("boot")) is not str:
+        return False
+    try:
+        return UUID(boot) != UUID(evidence["boot"])
+    except ValueError:
+        return False
 
 
 def capture_stop_forward(tunnel: TunnelHandle) -> dict[str, object]:
