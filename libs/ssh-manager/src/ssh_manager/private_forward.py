@@ -21,6 +21,7 @@ from .proxy import create_ssh_subprocess, ssh_process_env
 from .redaction import redacted_body, redacted_exit
 
 _GATED_STARTS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ssh-gated-start")
+_GATED_START_TIMEOUT_S = 2.0
 _T = TypeVar("_T")
 
 
@@ -32,6 +33,26 @@ async def _join_owned(task: asyncio.Future[_T]) -> bool:
         except asyncio.CancelledError:
             interrupted = True
     return interrupted
+
+
+async def _start_gated(pipe: CommandPipe, start: Callable[[], None]) -> None:
+    deadline = time.monotonic() + _GATED_START_TIMEOUT_S
+    pipe.deadline = deadline
+    queued = _GATED_STARTS.submit(copy_context().run, start)
+    startup = asyncio.wrap_future(queued)
+    try:
+        done, _ = await asyncio.wait({startup}, timeout=max(0.0, deadline - time.monotonic()))
+        if not done:
+            raise TimeoutError("private forward start deadline")
+        startup.result()
+    except (asyncio.CancelledError, TimeoutError) as exc:
+        if not queued.cancel():
+            interrupted = await _join_owned(startup)
+            if not startup.cancelled():
+                startup.exception()
+            if interrupted:
+                raise asyncio.CancelledError from exc
+        raise
 
 
 def _process_scope_settled(process: asyncio.subprocess.Process) -> bool:
@@ -126,15 +147,15 @@ class PrivateUnixForward:
                     **({"before_exec": persist_guardian} if before_exec is not None else {}),
                 )
                 # The gated callback's durable write may itself need the default executor.
-                startup = (
-                    loop.run_in_executor(_GATED_STARTS, copy_context().run, start)
-                    if before_exec is not None else asyncio.create_task(asyncio.to_thread(start))
-                )
-                if await _join_owned(startup):
-                    if not startup.cancelled():
-                        startup.exception()
-                    raise asyncio.CancelledError
-                startup.result()
+                if before_exec is not None:
+                    await _start_gated(lease.caller_owned, start)
+                else:
+                    startup = asyncio.create_task(asyncio.to_thread(start))
+                    if await _join_owned(startup):
+                        if not startup.cancelled():
+                            startup.exception()
+                        raise asyncio.CancelledError
+                    startup.result()
             else:
                 spawning = asyncio.ensure_future(redacted_body(True, "private forward spawn", lambda:
                     create_ssh_subprocess(

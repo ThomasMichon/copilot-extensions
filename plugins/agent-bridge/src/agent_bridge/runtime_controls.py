@@ -207,11 +207,14 @@ class RuntimeControls:
         if callable(blocked) and blocked():
             raise PrivateIPCError(Refusal.CAPACITY)
         already_draining = manager.is_draining
-        manager.set_private_draining(True)
-        if callable(blocked) and blocked():
-            if not already_draining:
+        try:
+            manager.set_private_draining(True)
+            if callable(blocked) and blocked():
+                raise PrivateIPCError(Refusal.CAPACITY)
+        except BaseException:
+            if not already_draining and manager.is_draining:
                 manager.set_private_draining(False)
-            raise PrivateIPCError(Refusal.CAPACITY)
+            raise
         return {"draining": True}
 
     def _activate_resources(self) -> dict[str, object]:

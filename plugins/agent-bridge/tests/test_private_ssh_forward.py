@@ -150,6 +150,91 @@ def test_missing_private_socket_root_requires_trusted_ancestor(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_gated_forward_that_cannot_start_in_time_never_runs(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool,
+) -> None:
+    import threading
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    release = threading.Event()
+    submitted = asyncio.Event()
+    workers: list[Future[Any]] = []
+    start = Mock(side_effect=AssertionError("queued forward must not start"))
+    pipe = SimpleNamespace(start=start, close=Mock())
+    monkeypatch.setattr(private_forward, "CommandPipe", lambda: pipe)
+    monkeypatch.setattr(private_forward, "_GATED_START_TIMEOUT_S", .05, raising=False)
+    owner = PrivateUnixForward(SSHConfig(_ALIAS), 43126, caller_owned=True)
+    async with contextlib.AsyncExitStack() as tasks:
+        executor = tasks.enter_context(ThreadPoolExecutor(max_workers=1))
+        executor.submit(release.wait)
+        tasks.callback(release.set)
+        submit = executor.submit
+
+        def capture(*args: Any, **kwargs: Any) -> Future[Any]:
+            future = submit(*args, **kwargs)
+            workers.append(future)
+            submitted.set()
+            return future
+
+        monkeypatch.setattr(executor, "submit", capture)
+        monkeypatch.setattr(private_forward, "_GATED_STARTS", executor)
+        witness = AsyncMock()
+        task = asyncio.create_task(owner.establish(before_exec=witness))
+        try:
+            await asyncio.wait_for(submitted.wait(), 1)
+            if cancel:
+                task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=.5)
+            assert task in done and workers[0].cancelled()
+            with pytest.raises(asyncio.CancelledError if cancel else RedactedSSHConnectionError):
+                await task
+            start.assert_not_called()
+            witness.assert_not_awaited()
+            assert not owner.cleanup_pending
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_running_gated_start_settles_before_releasing_custody(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    entered = asyncio.Event()
+    release = threading.Event()
+    events: list[str] = []
+    loop = asyncio.get_running_loop()
+
+    def started(*_args: Any, **_kwargs: Any) -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(2)
+        events.append("start settled")
+
+    def closed(_deadline: float) -> None:
+        events.append("closed")
+
+    pipe = SimpleNamespace(start=started, close=closed)
+    monkeypatch.setattr(private_forward, "CommandPipe", lambda: pipe)
+    owner = PrivateUnixForward(SSHConfig(_ALIAS), 43126, caller_owned=True)
+    task = asyncio.create_task(owner.establish(before_exec=AsyncMock()))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done() and owner.cleanup_pending and not events
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not owner.cleanup_pending and events == ["start settled", "closed"]
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pinned", [None, {}])
 async def test_caller_owned_forward_distinguishes_empty_environment_from_inheritance(
     monkeypatch: pytest.MonkeyPatch, pinned: dict[str, str] | None,
