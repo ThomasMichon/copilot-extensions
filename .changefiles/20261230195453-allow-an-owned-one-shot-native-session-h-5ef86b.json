@@ -1,0 +1,9 @@
+{
+  "comment": "Allow an owned one-shot native Session Host listener for an already registered attachment grant.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}
