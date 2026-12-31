@@ -375,3 +375,27 @@ def test_connection_and_live_returning_cursor_collect_without_leaking_admission(
     assert reference() is None
     advance_writer_epoch(database, previous=None, successor=1)
     assert _cursor_values(database) == [11, 12]
+
+
+def test_ordinary_writer_preserves_native_thread_affinity(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    _seed_cursor_database(database)
+    with closing(open_legacy_connection(database)) as connection, ThreadPoolExecutor(max_workers=1) as threads:
+        cursor = connection.execute("SELECT value FROM sample ORDER BY value")
+        borrowed_operations = (
+            lambda: cursor.execute("UPDATE sample SET value=100"),
+            cursor.fetchone,
+            lambda: next(cursor),
+            cursor.close,
+            connection.commit,
+            connection.rollback,
+            connection.close,
+            lambda: setattr(connection, "isolation_level", None),
+        )
+        for operation in borrowed_operations:
+            with pytest.raises(sqlite3.ProgrammingError, match="another thread"):
+                threads.submit(operation).result(timeout=2)
+        assert cursor.fetchall() == [(1,), (2,)]
+        connection.execute("UPDATE sample SET value = value + 10")
+        connection.commit()
+    assert _cursor_values(database) == [11, 12]

@@ -7,19 +7,60 @@ import sqlite3
 import sys
 import threading
 from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Literal, TypeVar, overload
 from weakref import WeakSet
 
 from .queue_writer_epoch import WriterEpochRefused, acquire_legacy_writer
 
 _Cursor = TypeVar("_Cursor", bound=sqlite3.Cursor)
+_CONNECTION_METHODS = frozenset(
+    name for name in dir(sqlite3.Connection)
+    if not name.startswith("_") and name != "interrupt" and callable(getattr(sqlite3.Connection, name))
+)
+_CURSOR_METHODS = frozenset(
+    name for name in dir(sqlite3.Cursor)
+    if not name.startswith("_") and callable(getattr(sqlite3.Cursor, name))
+)
+
+
+def _thread_bound(method: Callable[..., Any], check: Callable[[], None]) -> Callable[..., Any]:
+    @wraps(method)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        check()
+        return method(*args, **kwargs)
+
+    return call
 
 
 class _LegacyCursor(sqlite3.Cursor):
     _writer: LegacyConnection | None = None
 
+    def _require_legacy_thread(self) -> None:
+        if self._writer is not None:
+            self._writer._require_legacy_thread()
+
+    def __getattribute__(self, name: str) -> Any:
+        value = super().__getattribute__(name)
+        if name in _CURSOR_METHODS and self._writer is not None and self._writer._legacy_thread is not None:
+            return _thread_bound(value, self._require_legacy_thread)
+        return value
+
+    def __iter__(self) -> _LegacyCursor:
+        self._require_legacy_thread()
+        return self
+
+    def __next__(self) -> Any:
+        self._require_legacy_thread()
+        return super().__next__()
+
     def close(self) -> None:
+        self._require_legacy_thread()
+        self._close_native()
+
+    def _close_native(self) -> None:
         writer = self._writer
         if writer is None:
             super().close()
@@ -32,13 +73,39 @@ class _LegacyCursor(sqlite3.Cursor):
 
     def __del__(self) -> None:
         if self._writer is not None:
-            self.close()
+            self._close_native()
 
 
 class LegacyConnection(sqlite3.Connection):
     _legacy_writer_fd: int | None = None
     _legacy_thread: threading.Thread | None = None
     _legacy_collecting = False
+
+    def _require_legacy_thread(self) -> None:
+        if self._legacy_thread is not None and self._legacy_thread is not threading.current_thread():
+            raise sqlite3.ProgrammingError("ordinary queue connection belongs to another thread")
+
+    def __getattribute__(self, name: str) -> Any:
+        value = super().__getattribute__(name)
+        if name in _CONNECTION_METHODS and self._legacy_thread is not None:
+            return _thread_bound(value, self._require_legacy_thread)
+        return value
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in {"autocommit", "isolation_level"}:
+            self._require_legacy_thread()
+        super().__setattr__(name, value)
+
+    def __enter__(self) -> LegacyConnection:
+        self._require_legacy_thread()
+        super().__enter__()
+        return self
+
+    def __exit__(
+        self, kind: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None,
+    ) -> Literal[False]:
+        self._require_legacy_thread()
+        return super().__exit__(kind, exc, tb)
 
     def _bind_legacy_writer(self, fd: int, *, check_same_thread: bool) -> None:
         self._legacy_mutex = threading.RLock()
@@ -52,7 +119,7 @@ class LegacyConnection(sqlite3.Connection):
             self._legacy_cursors.discard(cursor)
             self._legacy_outstanding -= 1
             if self._legacy_collecting and not self._legacy_outstanding:
-                LegacyConnection.close(self)
+                self._close_native()
 
     @overload
     def cursor(self, factory: None = None) -> sqlite3.Cursor: ...
@@ -63,8 +130,7 @@ class LegacyConnection(sqlite3.Connection):
     def cursor(self, factory: Callable[[sqlite3.Connection], sqlite3.Cursor] | None = None) -> sqlite3.Cursor:
         if self._legacy_writer_fd is None:
             return super().cursor() if factory is None else super().cursor(factory)
-        if self._legacy_thread is not None and self._legacy_thread is not threading.current_thread():
-            raise sqlite3.ProgrammingError("ordinary queue connection belongs to another thread")
+        self._require_legacy_thread()
         if factory is not None and factory is not sqlite3.Cursor:
             raise WriterEpochRefused("ordinary queue connection requires tracked SQLite cursors")
         with self._legacy_mutex:
@@ -90,13 +156,17 @@ class LegacyConnection(sqlite3.Connection):
         return self.cursor().executescript(sql_script)
 
     def close(self) -> None:
+        self._require_legacy_thread()
+        self._close_native()
+
+    def _close_native(self) -> None:
         if self._legacy_writer_fd is None:
             super().close()
             return
         with self._legacy_mutex:
             self._legacy_collecting = False
             for cursor in tuple(self._legacy_cursors):
-                cursor.close()
+                cursor._close_native()
             if self._legacy_outstanding:
                 raise WriterEpochRefused("ordinary queue still has unsettled SQLite cursors")
             super().close()
@@ -110,7 +180,7 @@ class LegacyConnection(sqlite3.Connection):
                 # Cyclic GC can clear the weak cursor references before finalizers.
                 self._legacy_collecting = True
                 if not self._legacy_outstanding:
-                    LegacyConnection.close(self)
+                    self._close_native()
 
 
 def open_legacy_connection(
