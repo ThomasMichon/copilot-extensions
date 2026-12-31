@@ -201,7 +201,10 @@ PROTECTED_GLOBALS = {
     "native_path", "_runtime", "_runtime_component", "_short_slot_reader",
     "os", "sys", "stat", "pathlib", "getattr", "hasattr", "compile", "exec", "importlib", "runpy", "type",
     "isinstance", "issubclass",
+    "functools", "lru_cache",
 }
+_READ_HELPERS = {name for _, name in REGIONS} | {"lru_cache"}
+_REFLECTIVE_CALLS = {"getattr", "hasattr", "setattr", "delattr"}
 _TYPE_CHECKS = {"isinstance": "builtins.isinstance", "issubclass": "builtins.issubclass"}
 
 
@@ -222,6 +225,8 @@ def native_binding_allowed(
         isinstance(node, ast.Constant) and node.value == "__class__"
     ):
         return False
+    if node not in region and not _read_helper_access_allowed(node, path):
+        return False
     if not isinstance(node, ast.Name) or node.id not in {"globals", "locals", "vars", "__builtins__"}:
         return True
     if node in region:
@@ -235,12 +240,34 @@ def native_binding_allowed(
     return False
 
 
+def _read_helper(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Name) and node.id in _READ_HELPERS
+        or isinstance(node, ast.Attribute) and node.attr in _READ_HELPERS
+    )
+
+
+def _read_helper_access_allowed(node: ast.AST, path: str) -> bool:
+    if isinstance(node, ast.Attribute) and _read_helper(node.value):
+        return isinstance(node.ctx, ast.Load) and not node.attr.startswith("__")
+    if (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id in _REFLECTIVE_CALLS and len(node.args) >= 2
+    ):
+        receiver, member = node.args[:2]
+        if _read_helper(receiver):
+            return False
+        if path in {_SOURCE, _PRIMITIVE, _CONSTRUCTION}:
+            return isinstance(member, ast.Constant) and isinstance(member.value, str)
+    return True
+
+
 def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
     # The matched construction adapter is the only owner of the string-based lookup.
     return isinstance(node, ast.Constant) and node.value == "_runtime_component" and node not in region
 
 
-_PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib", "argparse"}
+_PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib", "argparse", "functools"}
 _PLATFORM_PATHS = {"posixpath", "ntpath"}
 _PATH_CLASSES = {
     f"pathlib.{prefix}{suffix}"
@@ -450,6 +477,8 @@ def native_namespace_allowed(
     if any(target.startswith("argparse.") and target != "argparse.SUPPRESS" for target in owned):
         return _argparse_member_use(node, parents)
     parent = parents.get(node)
+    if "functools.lru_cache" in targets:
+        return isinstance(parent, ast.Call) and parent.func is node
     if "sys.modules" in targets:
         return (
             path == _PRIMITIVE and isinstance(parent, ast.Subscript)
@@ -484,7 +513,7 @@ def native_namespace_allowed(
         and isinstance(parent.args[1].value, str) and not parent.args[1].value.startswith("__")
         and all(
             f"{target}.{parent.args[1].value}" not in _PATH_NAMESPACES | _PATH_CLASSES | {"sys.modules"}
-            and target not in {"argparse", "os.path"}
+            and target not in {"argparse", "functools", "os.path"}
             for target in targets & _PATH_NAMESPACES
         )
     )

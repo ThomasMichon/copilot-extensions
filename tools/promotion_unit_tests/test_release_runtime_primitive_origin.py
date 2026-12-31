@@ -191,6 +191,8 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     "method_metadata = Path().with_name.__func__.__code__",
     "import argparse\nParser = argparse.ArgumentParser",
     "from argparse import ArgumentParser as RegisteredParser\nParser = RegisteredParser",
+    "import functools as decoration\ncache_factory = decoration.lru_cache",
+    "from functools import lru_cache as cache_decorator\ncache_factory = cache_decorator",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
@@ -211,6 +213,17 @@ def test_native_loader_rejects_class_recovery_from_stored_paths(body: str) -> No
     relative = RUNTIME + "versioned_runtime_construction.py"
     source = (ROOT / relative).read_text(encoding="utf-8")
     with pytest.raises(UnitEvidenceError, match="native global namespace|executable alias"):
+        dynamic_loads(ast.parse(source + "\n" + body), relative)
+
+
+@pytest.mark.parametrize(("relative", "body"), [
+    (RUNTIME + "versioned_runtime_construction.py", "metadata = native_path.__code__"),
+    (RUNTIME + "versioned_runtime_construction.py", "metadata = getattr(native_path, '__name__')"),
+    (RUNTIME + "versioned_runtime_source.py", "reader = getattr(_runtime(), requested_member)"),
+])
+def test_native_loader_rejects_unqualified_read_helper_reflection(relative: str, body: str) -> None:
+    source = (ROOT / relative).read_text(encoding="utf-8")
+    with pytest.raises(UnitEvidenceError, match="native global namespace"):
         dynamic_loads(ast.parse(source + "\n" + body), relative)
 
 
