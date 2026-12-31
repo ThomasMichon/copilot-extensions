@@ -109,6 +109,20 @@ def test_native_loader_rejects_unqualified_read_origin(relative: str, before: st
         dynamic_loads(ast.parse(source.replace(before, after)), relative)
 
 
+@pytest.mark.parametrize("statement", [
+    "if name == 'test_component':\n        return None",
+    "return _runtime_components[name]",
+])
+def test_component_loader_rejects_statements_outside_qualified_provider(statement: str) -> None:
+    relative = RUNTIME + "versioned_runtime.py"
+    source = (ROOT / relative).read_text(encoding="utf-8")
+    signature = "def _runtime_component(name: str) -> Any:\n"
+    assert signature in source
+    changed = source.replace(signature, f"{signature}    {statement}\n", 1)
+    with pytest.raises(UnitEvidenceError, match="native runtime provider has an unqualified statement"):
+        dynamic_loads(ast.parse(changed), relative)
+
+
 @pytest.mark.parametrize(("relative", "body"), [
     (RUNTIME + "versioned_runtime.py", "import builtins\nbuiltins.exec(candidate_bytes)"),
     (RUNTIME + "versioned_runtime.py", "from builtins import exec as execute\nexecute(candidate_bytes)"),
@@ -241,6 +255,13 @@ def test_native_loader_rejects_unqualified_read_helper_reflection(relative: str,
     (SLOT_OWNERSHIP, "os.path.abspath = replacement", "native loader namespace is mutated"),
     (SLOT_OWNERSHIP, "del sys.modules", "native loader namespace is mutated"),
     (SLOT_OWNERSHIP, "stat.S_ISREG = replacement", "native loader namespace is mutated"),
+    (RUNTIME + "versioned_runtime_source.py", "_retained_runtime = None", "native retained provider is rebound"),
+    (RUNTIME + "versioned_runtime.py", "_retained_runtime_component = None", "native retained provider is rebound"),
+    (RUNTIME + "versioned_runtime.py", "_runtime_components = {}", "native runtime component cache is rebound"),
+    (RUNTIME + "versioned_runtime_construction.py", "import io as reader\nreader.open = None",
+     "native loader namespace is mutated"),
+    (RUNTIME + "versioned_runtime_construction.py", "from pathlib import io as reader\nreader.open = None",
+     "native loader namespace is mutated"),
 ])
 def test_native_source_cannot_replace_shared_bindings(relative: str, body: str, reason: str) -> None:
     source = (ROOT / relative).read_text(encoding="utf-8")

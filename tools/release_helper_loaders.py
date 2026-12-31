@@ -11,8 +11,9 @@ from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
-    COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP,
-    indirect_component_reference, native_binding_allowed, native_initial_bindings, native_namespace_allowed,
+    COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS,
+    RETAINED_PROVIDER_GLOBALS, RUNTIME, RUNTIME_CACHE_INIT, SLOT_OWNERSHIP, indirect_component_reference,
+    match_native_region, native_binding_allowed, native_initial_bindings, native_namespace_allowed,
     ordinary_type_query, plain_type_reference,
 )
 from retained_actor_presentation import (
@@ -391,28 +392,21 @@ class _Discovery:
             self.fail(call, "loader binding is reassigned or unsupported")
         return target.id, parent
 
-    def native_region(self, scope: ast.AST, source: str) -> set[ast.AST]:
-        """Match consecutive origin and execution statements in one lexical block."""
-        expected = [ast.dump(node) for node in ast.parse(source).body]
-        size = len(expected)
-        matches = []
-        for parent in _scope_nodes(scope):
-            if parent is not scope and isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            for _, body in ast.iter_fields(parent):
-                if not isinstance(body, list) or len(body) < size:
-                    continue
-                for index, node in enumerate(body[:len(body) - size + 1]):
-                    if not isinstance(node, ast.stmt) or ast.dump(node) != expected[0]:
-                        continue
-                    region = body[index:index + size]
-                    if [ast.dump(statement) for statement in region] == expected:
-                        matches.append(region)
-        if len(matches) != 1:
+    def native_region(self, scope: ast.AST, source: str, *, direct: bool = False) -> set[ast.AST]:
+        parents = (
+            parent for parent in ([scope] if direct else _scope_nodes(scope))
+            if parent is scope or not isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        )
+        region = match_native_region(parents, source)
+        if region is None:
             self.fail(scope, "native read origin or loader sequence changed")
-        return {node for statement in matches[0] for node in ast.walk(statement)}
+        return region
 
     def native_loads(self, scope: ast.AST, writes: Counter[str], aliases: dict[str, str]) -> set[ast.AST]:
+        if scope is self.tree and self.relative == RUNTIME + "versioned_runtime.py":
+            if writes["_runtime_components"] != 1:
+                self.fail(scope, "native runtime component cache is rebound")
+            return self.native_region(scope, RUNTIME_CACHE_INIT, direct=True)
         if not isinstance(scope, ast.FunctionDef) or self.parents.get(scope) is not self.tree:
             return set()
         key = (self.relative, scope.name)
@@ -421,7 +415,10 @@ class _Discovery:
             return set()
         if any(writes[name] for name in READ_GLOBALS.get(key, ())):
             self.fail(scope, "canonical native read input is shadowed")
-        region = {node for template in templates for node in self.native_region(scope, template)}
+        runtime_provider = scope.name in {"_runtime", "_runtime_component"}
+        region = {
+            node for template in templates for node in self.native_region(scope, template, direct=runtime_provider)
+        }
         files = ORIGINS.get(key, ())
         if scope.name == "_load_fragments":
             declarations = [
@@ -441,10 +438,10 @@ class _Discovery:
             body = scope.body[1:] if ast.get_docstring(scope) is not None else scope.body
             if any(node not in region for node in body):
                 self.fail(scope, "native path transformation changed")
-        if scope.name == "_runtime" and any(
-            isinstance(node, ast.Return) and node not in region for node in _scope_nodes(scope)
-        ):
-            self.fail(scope, "native runtime provider returns an unqualified module")
+        if runtime_provider:
+            body = scope.body[1:] if ast.get_docstring(scope) is not None else scope.body
+            if any(node not in region for node in body):
+                self.fail(scope, "native runtime provider has an unqualified statement")
         decorators = scope.decorator_list
         if scope.name in {"_runtime", "_short_slot_reader"}:
             if (
@@ -745,6 +742,8 @@ class _Discovery:
                 self.fail(scope, "wildcard import is unsupported in an owned native source")
             if any(writes[name] for name in ("compile", "exec", "getattr", "globals", "str")):
                 self.fail(scope, "native loader builtin is rebound")
+            if any(writes[name] for name in RETAINED_PROVIDER_GLOBALS):
+                self.fail(scope, "native retained provider is rebound")
             if scope is self.tree:
                 owners = {name for path, name in REGIONS if path == self.relative}
                 definitions = {node.name for node in self.tree.body if isinstance(node, ast.FunctionDef)}

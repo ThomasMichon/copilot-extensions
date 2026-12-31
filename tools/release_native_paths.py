@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterable
 from textwrap import indent
 
 RUNTIME = "libs/versioned-runtime/"
@@ -13,6 +14,7 @@ _PRIMITIVE = RUNTIME + "versioned_runtime.py"
 _CONSTRUCTION = RUNTIME + "versioned_runtime_construction.py"
 _PUBLICATION = RUNTIME + "versioned_runtime_publication.py"
 _INSTALLATION = CONTEXT + "installation_context.py"
+RUNTIME_CACHE_INIT = '_runtime_components = globals().get("_retained_runtime_components", {})'
 _WINDOWS_PATH = r'''
 value = os.path.abspath(PATH)
 if not value.startswith("\\\\?\\"):
@@ -35,6 +37,26 @@ def _loader(
     )
 
 
+def match_native_region(parents: Iterable[ast.AST], source: str) -> set[ast.AST] | None:
+    """Match one consecutive sequence of origin and execution statements."""
+    expected = [ast.dump(node) for node in ast.parse(source).body]
+    size = len(expected)
+    match = None
+    for parent in parents:
+        for _, body in ast.iter_fields(parent):
+            if not isinstance(body, list) or len(body) < size:
+                continue
+            for index, node in enumerate(body[:len(body) - size + 1]):
+                if not isinstance(node, ast.stmt) or ast.dump(node) != expected[0]:
+                    continue
+                region = body[index:index + size]
+                if [ast.dump(statement) for statement in region] == expected:
+                    if match is not None:
+                        return None
+                    match = {child for statement in region for child in ast.walk(statement)}
+    return match
+
+
 # Only the origin and execution slices are matched. The surrounding functions
 # remain governed by the ordinary commit-bound dependency and coverage checks.
 REGIONS = {
@@ -42,7 +64,6 @@ REGIONS = {
 retained = globals().get("_retained_runtime")
 if retained is not None:
     return cast(ModuleType, retained)
-''', '''
 candidates: list[Path] = []
 for name in ("versioned_runtime.py", "_versioned_runtime.py"):
     path = Path(__file__).with_name(name)
@@ -63,7 +84,7 @@ path = candidates[0]
 ''' + _loader(
         '"source_identity_versioned_runtime"', "path", "module",
         'SourceIdentityError("Co-located runtime primitive is unavailable")',
-    ) + "return module\n"),
+    ) + "return module\n",),
     (_SOURCE, "fingerprint_source"): ('''
 component = _runtime()._runtime_component("versioned_runtime_fingerprint")
 return cast(str, component.fingerprint_source(
@@ -83,16 +104,25 @@ return cast(str, component.fingerprint_entries(
 ))
 ''',),
     (_PRIMITIVE, "_runtime_component"): (
-        'source = Path(__file__).with_name(name + ".py")\n'
-        'spec = importlib.util.spec_from_file_location(__name__ + "_" + name, source)\n'
-        'if spec is None or spec.loader is None:\n'
-        '    raise FileNotFoundError(f"Runtime component is unavailable: {name}")\n'
-        'component = importlib.util.module_from_spec(spec)\n'
-        'sys.modules[spec.name] = component\n'
-        'read_source = source\n'
-        'if os.name == "nt":\n'
-        + indent(_WINDOWS_PATH.replace("PATH", "source") + "read_source = Path(value)\n", "    ")
-        + 'exec(compile(read_source.read_bytes(), str(source), "exec"), component.__dict__)\n',
+        'if (retained := globals().get("_retained_runtime_component")) is not None:\n'
+        '    return retained(name)\n'
+        'with _runtime_components_lock:\n'
+        '    if name not in _runtime_components:\n'
+        + indent(
+            'source = Path(__file__).with_name(name + ".py")\n'
+            'spec = importlib.util.spec_from_file_location(__name__ + "_" + name, source)\n'
+            'if spec is None or spec.loader is None:\n'
+            '    raise FileNotFoundError(f"Runtime component is unavailable: {name}")\n'
+            'component = importlib.util.module_from_spec(spec)\n'
+            'sys.modules[spec.name] = component\n'
+            'read_source = source\n'
+            'if os.name == "nt":\n'
+            + indent(_WINDOWS_PATH.replace("PATH", "source") + "read_source = Path(value)\n", "    ")
+            + 'exec(compile(read_source.read_bytes(), str(source), "exec"), component.__dict__)\n'
+            '_runtime_components[name] = component\n',
+            "        ",
+        )
+        + '    return _runtime_components[name]\n',
     ),
     (_CONSTRUCTION, "_identity_component"): (
         'source = Path(__file__).with_name("versioned_runtime_identity.py")\n'
@@ -182,11 +212,7 @@ COMPOSED_IMPORTS = {
 PATH_PARAMETERS = {"_runtime_component": "name", "native_path": "path",
                    "_native_fragment": "path", "_fragment_directory": "script"}
 _AMBIENT_READS = {
-    _PRIMITIVE: (
-        'globals().get("_retained_runtime_components", {})',
-        '"_retained_runtime_component" not in globals()',
-        'globals().get("_retained_runtime_component")',
-    ),
+    _PRIMITIVE: ('"_retained_runtime_component" not in globals()',),
     _INSTALLATION: ('globals()["main"]()',),
     CONTEXT + "_installation_context_mode_cli.py": ("vars(arguments).items()",),
 }
@@ -196,11 +222,12 @@ AMBIENT_READS = {
     for path, expressions in _AMBIENT_READS.items()
 }
 
+RETAINED_PROVIDER_GLOBALS = {"_retained_runtime", "_retained_runtime_component", "_retained_runtime_components"}
 PROTECTED_GLOBALS = {
     "__file__", "Path", "cast", "_FRAGMENT_FILES", "_fragment_directory", "_native_fragment",
-    "native_path", "_runtime", "_runtime_component", "_short_slot_reader",
+    "native_path", "_runtime", "_runtime_component", "_runtime_components", "_short_slot_reader",
     "os", "sys", "stat", "pathlib", "getattr", "hasattr", "compile", "exec", "importlib", "runpy", "type",
-    "isinstance", "issubclass",
+    "isinstance", "issubclass", *RETAINED_PROVIDER_GLOBALS,
     "functools", "lru_cache",
 }
 _READ_HELPERS = {name for _, name in REGIONS} | {"lru_cache"}
@@ -225,6 +252,8 @@ def native_binding_allowed(
 ) -> bool:
     if isinstance(node, (ast.Global, ast.Nonlocal)):
         return PROTECTED_GLOBALS.isdisjoint(node.names)
+    if isinstance(node, ast.Name) and node.id == "_runtime_components":
+        return node in region
     if node not in region and not _read_helper_access_allowed(node, parents, path):
         return False
     if not isinstance(node, ast.Name) or node.id not in {"globals", "locals", "vars", "__builtins__"}:
@@ -292,7 +321,9 @@ def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
     return isinstance(node, ast.Constant) and node.value == "_runtime_component" and node not in region
 
 
-_PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib", "argparse", "functools"}
+_PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib", "argparse", "functools", "io", "_io"}
+_PATH_NAMESPACE_ALIASES = {"pathlib.os": "os", "pathlib.io": "io"}
+_DIRECT_NATIVE_MEMBERS = {"functools.lru_cache", "io.open", "_io.open"}
 _PLATFORM_PATHS = {"posixpath", "ntpath"}
 _PATH_CLASSES = {
     f"pathlib.{prefix}{suffix}"
@@ -490,8 +521,9 @@ def native_namespace_allowed(
             base = "os.path" + separator + tail
         target = ".".join((base, *reversed(members)))
         targets.add(target)
-        if target == "pathlib.os" or target.startswith("pathlib.os."):
-            targets.add(target.removeprefix("pathlib."))
+        for alias, origin in _PATH_NAMESPACE_ALIASES.items():
+            if target == alias or target.startswith(alias + "."):
+                targets.add(origin + target[len(alias):])
     owned = {target for target in targets if target.partition(".")[0] in _PATH_NAMESPACES}
     if any(member.startswith("__") for target in owned for member in target.split(".")[1:]):
         return False
@@ -502,7 +534,7 @@ def native_namespace_allowed(
     if any(target.startswith("argparse.") and target != "argparse.SUPPRESS" for target in owned):
         return _argparse_member_use(node, parents)
     parent = parents.get(node)
-    if "functools.lru_cache" in targets:
+    if targets & _DIRECT_NATIVE_MEMBERS:
         return isinstance(parent, ast.Call) and parent.func is node
     if "sys.modules" in targets:
         return (
@@ -537,8 +569,10 @@ def native_namespace_allowed(
         and parent.args[0] is node and isinstance(parent.args[1], ast.Constant)
         and isinstance(parent.args[1].value, str) and not parent.args[1].value.startswith("__")
         and all(
-            f"{target}.{parent.args[1].value}" not in _PATH_NAMESPACES | _PATH_CLASSES | {"sys.modules"}
-            and target not in {"argparse", "functools", "os.path"}
+            f"{target}.{parent.args[1].value}" not in (
+                _PATH_NAMESPACES | _PATH_CLASSES | _PATH_NAMESPACE_ALIASES.keys() | {"sys.modules"}
+            )
+            and target not in {"argparse", "functools", "os.path", "io", "_io"}
             for target in targets & _PATH_NAMESPACES
         )
     )
