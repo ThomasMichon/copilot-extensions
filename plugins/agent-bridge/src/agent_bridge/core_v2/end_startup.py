@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import uuid
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
 from agent_bridge.committed_cleanup import run_held
@@ -38,6 +40,52 @@ async def startup_end_candidates(
         log.warning("Exact end preparation census deferred at startup", exc_info=True)
         return None
     return {scopes[scope] for scope in preparing}
+
+
+@contextlib.asynccontextmanager
+async def retirement_safe_reattach(
+    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
+) -> AsyncIterator[bool]:
+    """Interlock passive attach with another process's exact-stop preparation."""
+    from .stop_forward_custody import capture_stop_preparer
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    sid = record.session_id
+    candidates = await startup_end_candidates(facade, [record], timeout=timeout)
+    if candidates is None:
+        yield False
+        return
+    if sid in candidates:
+        recovered = await wait_startup_end_record(facade, record, timeout=deadline - loop.time())
+        if recovered is None:
+            yield False
+            return
+    scope, alternate = end_stop_scope(sid, internal=False), end_stop_scope(sid, internal=True)
+    store = facade._engine._coordinator._store
+    owner = uuid.uuid4().hex
+
+    def reserve() -> bool:
+        birth = capture_stop_preparer()
+        if birth is None or facade._end_assignment_held(sid):
+            return False
+        return store.reserve_reattach_admission(
+            scope=scope, alternate=alternate, owner=owner, birth=birth,
+        )
+
+    reserved, interrupted = await run_held(lambda: asyncio.to_thread(reserve), "exact-reattach-admission")
+    try:
+        if interrupted:
+            raise asyncio.CancelledError
+        yield reserved is True and loop.time() < deadline
+    finally:
+        if reserved:
+            _, cleanup_interrupted = await run_held(
+                lambda: asyncio.to_thread(store.finish_reattach_admission, scope=scope, owner=owner),
+                "exact-reattach-admission-release",
+            )
+            if cleanup_interrupted:
+                raise asyncio.CancelledError
 
 
 async def wait_startup_end_record(
@@ -96,6 +144,9 @@ async def retry_transferred_end(
             or payload is None or "attempted" in payload
         ):
             return None
+        fence = read_fence(facade._registry, sid)
+        if fence is not None and (fence.phase != "stopping" or fence.receipt != receipt):
+            return "session-end-preparation-custody-pending"
         owner = _claim_dead_preparation(store, op)
         if owner is None:
             return None

@@ -137,12 +137,18 @@ class OperationStore:
     CREATE INDEX IF NOT EXISTS idx_v2_end_stop_witness
         ON v2_operations (scope, status, payload_hash, dedup_key)
         WHERE kind = 'end-stop' AND result_json IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS v2_reattach_admission (
+        scope TEXT PRIMARY KEY NOT NULL,
+        owner TEXT NOT NULL,
+        birth_json TEXT NOT NULL
+    );
     """
 
     def __init__(self, db_path: Path | str, *, busy_timeout_ms: int = 5000) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._finished_reattach: dict[str, str] = {}
         self._conn = sqlite3.connect(
             str(self._db_path),
             timeout=busy_timeout_ms / 1000.0,
@@ -342,19 +348,69 @@ class OperationStore:
         birth: dict[str, object] | None = None,
     ) -> bool:
         """One process and key own exact-stop preparation for a session."""
+        for candidate in (scope, alternate):
+            if not self._settle_old_reattach(candidate):
+                return False
         return self._write_end_result(
             "UPDATE v2_operations AS op SET result_json=?, updated_at=? "
             "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
-            "AND result_json IS NULL AND NOT EXISTS (SELECT 1 FROM v2_operations AS competing "
+            "AND result_json IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM v2_reattach_admission WHERE scope IN (?, ?)) "
+            "AND NOT EXISTS (SELECT 1 FROM v2_operations AS competing "
             "WHERE competing.scope IN (?, ?) AND competing.kind='end-stop' "
             "AND competing.result_json IS NOT NULL AND "
             "(competing.status='pending' OR "
             "(competing.status='succeeded' AND competing.payload_hash=op.payload_hash)))",
             (
                 json.dumps({"preparing": owner, "preparer": birth}), time.time(),
-                scope, dedup_key, scope, alternate,
+                scope, dedup_key, scope, alternate, scope, alternate,
             ),
         )
+
+    def read_reattach_admission(self, scope: str) -> tuple[str, object] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT owner,birth_json FROM v2_reattach_admission WHERE scope=?", (scope,),
+            ).fetchone()
+        return (str(row["owner"]), json.loads(row["birth_json"])) if row is not None else None
+
+    def reserve_reattach_admission(
+        self, *, scope: str, alternate: str, owner: str, birth: dict[str, object],
+    ) -> bool:
+        if not self._settle_old_reattach(scope):
+            return False
+        return self._write_end_result(
+            "INSERT OR IGNORE INTO v2_reattach_admission (scope,owner,birth_json) SELECT ?,?,? "
+            "WHERE NOT EXISTS (SELECT 1 FROM v2_operations WHERE scope IN (?,?) "
+            "AND kind='end-stop' AND status='pending' AND result_json IS NOT NULL)",
+            (scope, owner, json.dumps(birth), scope, alternate),
+        )
+
+    def finish_reattach_admission(self, *, scope: str, owner: str) -> bool:
+        with self._lock:
+            self._finished_reattach[scope] = owner
+            return self._clear_reattach_admission(scope=scope, owner=owner)
+
+    def _settle_old_reattach(self, scope: str) -> bool:
+        from .stop_forward_custody import stop_preparer_absent
+
+        with self._lock:
+            previous = self.read_reattach_admission(scope)
+            if previous is None:
+                self._finished_reattach.pop(scope, None)
+                return True
+            owner, birth = previous
+            if self._finished_reattach.get(scope) != owner and not stop_preparer_absent(birth):
+                return False
+            return self._clear_reattach_admission(scope=scope, owner=owner)
+
+    def _clear_reattach_admission(self, *, scope: str, owner: str) -> bool:
+        cleared = self._write_end_result(
+            "DELETE FROM v2_reattach_admission WHERE scope=? AND owner=?", (scope, owner),
+        )
+        if cleared and self._finished_reattach.get(scope) == owner:
+            self._finished_reattach.pop(scope)
+        return cleared
 
     def retain_end_forward(
         self, *, scope: str, dedup_key: str, owner: str, forward: dict[str, object] | None,

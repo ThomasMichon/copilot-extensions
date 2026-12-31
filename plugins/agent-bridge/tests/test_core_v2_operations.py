@@ -105,6 +105,9 @@ async def test_exact_preparation_and_dispatch_have_one_durable_owner(tmp_path: P
     with OperationStore(path) as first, OperationStore(path) as second:
         for store, scope in ((first, public), (second, internal)):
             store.acquire(scope=scope, dedup_key="key", kind="end-stop", payload={"launch_id": "same"})
+        assert first.reserve_reattach_admission(scope=public, alternate=internal, owner="probe", birth={})
+        assert not second.reserve_end_preparation(scope=internal, alternate=public, dedup_key="key", owner="second")
+        assert first.finish_reattach_admission(scope=public, owner="probe")
         first_won, second_won = await asyncio.gather(
             asyncio.to_thread(
                 first.reserve_end_preparation,
@@ -116,6 +119,7 @@ async def test_exact_preparation_and_dispatch_have_one_durable_owner(tmp_path: P
             ),
         )
         assert int(first_won) + int(second_won) == 1
+        assert not second.reserve_reattach_admission(scope=public, alternate=internal, owner="probe", birth={})
         scope, owner = (public, "first") if first_won else (internal, "second")
         other = "second" if first_won else "first"
         assert first.retain_end_forward(scope=scope, dedup_key="key", owner=owner, forward=None)
@@ -155,6 +159,35 @@ def test_stale_exact_terminal_writer_cannot_erase_a_new_owner(tmp_path: Path) ->
         assert record is not None and record.status is OperationStatus.PENDING
         assert record.result is not None and record.result["attempted"] == {"host_pid": 1234}
         assert new.complete_end_stop(scope=scope, dedup_key=key, result={"stopped": True}, owner="new")
+
+
+@pytest.mark.parametrize("release", ["locally-settled", "dead-owner"])
+def test_reattach_admission_never_strands_a_later_exact_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release: str,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+
+    path = tmp_path / "ops.db"
+    scope, alternate, key = "session:exact", "unkeyed-end:exact", "key"
+    birth: dict[str, object] = {"fixture": "predecessor"}
+    with OperationStore(path) as old, OperationStore(path) as new:
+        old.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": "original"})
+        assert old.reserve_reattach_admission(scope=scope, alternate=alternate, owner="probe", birth=birth)
+        assert not new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
+        if release == "locally-settled":
+            def refuse_clear(*_args: Any, **_kwargs: Any) -> bool:
+                raise OSError("fixture: release temporarily unavailable")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(old, "_write_end_result", refuse_clear)
+                with pytest.raises(OSError, match="release temporarily unavailable"):
+                    old.finish_reattach_admission(scope=scope, owner="probe")
+            assert not new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
+            assert old.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
+        else:
+            monkeypatch.setattr(stop_forward_custody, "stop_preparer_absent", lambda item: item == birth)
+            assert new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="stop")
+        assert new.read_reattach_admission(scope) is None
 
 
 def test_bulk_end_scan_excludes_other_stops_and_nonmatching_keys(tmp_path: Path) -> None:

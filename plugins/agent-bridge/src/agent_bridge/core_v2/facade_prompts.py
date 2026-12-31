@@ -207,7 +207,7 @@ class _FacadePromptsMixin:
             try:
                 async with facade._turn_lock_for(session_id):
                     while True:
-                        if facade._closed or facade._is_draining():
+                        if facade._closed or facade._is_draining() or facade._end_assignment_held(session_id):
                             return
                         if facade._is_stopping(session_id) or facade._is_starting(session_id):
                             return

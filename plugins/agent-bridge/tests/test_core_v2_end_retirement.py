@@ -1037,7 +1037,11 @@ os._exit(0)
             assert receipt.result["preparing"] == "old"
             child.stdin.close()
             assert await asyncio.wait_for(child.wait(), 3) == 0
-            assert await after.reattach_session_hosts() == 1
+            from agent_bridge import adopted_turn
+
+            monkeypatch.setattr(adopted_turn, "backed_off", lambda _: False)
+            await inspect_adopted_hosts_due(after, budget_seconds=1.0)
+            opened.assert_awaited_once()
             cleared = after.engine._store.get(scope=scope, dedup_key=key)
             assert cleared is not None and cleared.result is None
             assert transport.launch_calls == 1 and transport.stop_calls == 0
@@ -1053,7 +1057,7 @@ os._exit(0)
 @pytest.mark.asyncio
 async def test_retirement_hold_does_not_consume_either_queued_input(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class LostReply(_FakeTransport):
         async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Any) -> bool:
@@ -1067,10 +1071,22 @@ async def test_retirement_hold_does_not_consume_either_queued_input(
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
         facade._registry.enqueue_pending_prompt(sid, "v2 queued", caller_id=None)
         db.enqueue_prompt(sid, "managed queued", time.time())
+        ensure = facade._ensure_actor_for_record
+        async with facade._turn_lock_for(sid):
+            ending = asyncio.create_task(facade.end_session(sid, force=True, dedup_key="original"))
+            await asyncio.sleep(0)
+            facade._schedule_pending_drain(sid)
+            assert facade._drain_tasks
+
+            async def no_drain_recovery(record: Any) -> Any:
+                assert asyncio.current_task() is ending
+                return await ensure(record)
+
+            monkeypatch.setattr(facade, "_ensure_actor_for_record", no_drain_recovery)
+
         with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
-            await facade.end_session(sid, force=True, dedup_key="original")
+            await ending
         assert db.exact_end_worktree_held(sid)
-        facade._schedule_pending_drain(sid)
         await asyncio.gather(*facade._drain_tasks)
         await facade.kick_managed_messages(sid)
         assert facade._registry.count_pending_prompts(sid) == 1
@@ -1079,6 +1095,50 @@ async def test_retirement_hold_does_not_consume_either_queued_input(
         assert not facade._has_active_turn_task(sid)
     finally:
         await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_cannot_attach_when_preparation_wins_after_census(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
+    from agent_bridge.core_v2.stop_forward_custody import capture_stop_preparer
+
+    transport = _FakeTransport("ssh:fixture")
+    before, db = reopen_facade(transport)
+    sid, key = "racing-heartbeat-preparation", "key"
+    scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        launch = before._require_record(sid).launch_id
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        after.mark_startup_reattach_pending()
+        store = after.engine._store
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": launch})
+        reserve = store.reserve_reattach_admission
+        opened = AsyncMock(wraps=transport.open_tunnel)
+        monkeypatch.setattr(transport, "open_tunnel", opened)
+
+        def reserve_after_other_writer(**kwargs: Any) -> bool:
+            assert store.reserve_end_preparation(
+                scope=scope, alternate=alternate, dedup_key=key, owner="competing",
+                birth=capture_stop_preparer(),
+            )
+            return reserve(**kwargs)
+
+        monkeypatch.setattr(store, "reserve_reattach_admission", reserve_after_other_writer)
+        assert await inspect_adopted_hosts_due(after, budget_seconds=1) == []
+        assert after._require_record(sid).exact_end_phase is None
+        assert after.engine.get_actor(sid) is None and transport.stop_calls == 0
+        opened.assert_not_awaited()
+    finally:
+        await after.shutdown_core_v2()
         db.close()
 
 
