@@ -53,6 +53,7 @@ class CandidateServing:
         app.state.live_delivery_state = self._target.state.live_delivery_state
         if hasattr(self._target.state, "mux_hosting_observer"):
             app.state.mux_hosting_observer = self._target.state.mux_hosting_observer
+        app.state.mux_activity_observer = self._target.state.mux_activity_observer
         app.state.mux_questions = self._target.state.mux_questions
         from .status_runtime import StatusRuntime
         app.state.status_runtime = StatusRuntime(app)

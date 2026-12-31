@@ -305,6 +305,7 @@ def test_show_forwards_exact_selector_and_explicit_scope_without_ensuring(
         (
             "native-a",
             {
+                "observe_activity": True,
                 "project": None,
                 "machine": "host-a",
                 "namespace": "container",

@@ -122,6 +122,26 @@ def test_live_target_does_not_require_unrelated_process_identity(
         sessions.has_mux_session("missing", strict=True, timeout=0.05)
 
 
+def test_pane_pid_batch_uses_exact_rendezvous_without_inventory(
+    registered: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver import mux_observation
+
+    def exchange(_port: int, _key: str, _deadline: float, queries: tuple[bytes, ...]) -> str:
+        assert b"#{pane_pid}" in queries[0]
+        return (
+            "P\twt-other\t$7:100\t%2\t0\t1\t123\tC:\\fixture\n"
+            "I\twt-other\t$7:100\t%2\n"
+        )
+
+    monkeypatch.setattr(mux_observation, "_exchange", exchange)
+    monkeypatch.setattr(native, "servers", lambda: pytest.fail("scanned unrelated servers"))
+    result = mux_observation.observe_psmux_many(["wt-other", "missing"], with_pid=True)
+    assert result["missing"].status == "unknown"
+    assert result["wt-other"].incarnation == "$7:100"
+    assert result["wt-other"].panes[0].pid == 123
+
+
 @pytest.mark.parametrize("failure", [TimeoutError(), ConnectionRefusedError(), OSError()])
 def test_failed_native_query_cannot_admit_a_cold_prompt(
     registered: Path, monkeypatch: pytest.MonkeyPatch, failure: OSError,

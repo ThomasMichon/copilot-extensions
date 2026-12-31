@@ -423,6 +423,7 @@ async def _sse_event_stream(  # noqa: ANN001
 def _session_info(s: Session, manager: SessionManager | None = None) -> SessionInfo:
     """Convert an internal Session to the public SessionInfo model."""
     from datetime import datetime, timezone
+    from ..managed_turn_activity import managed_turn_activity
     from ..remote_relationships import inspection
     from ..session_activity import evaluate_session_quiescence
 
@@ -430,6 +431,7 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
     q = evaluate_session_quiescence(s, manager)
     is_stopping = bool(getattr(s, "stopping", False) or s.status == SessionStatus.STOPPING or getattr(s, "_stop_settling", False) or getattr(s, "_stopping_count", 0) > 0)
     return SessionInfo(
+        **managed_turn_activity(s, status, q, stopping=is_stopping),
         session_id=s.session_id, name=s.name, agent_name=s.agent_name,
         caller_id=s.caller_id, caller_session_id=getattr(s, "caller_session_id", None),
         acp_session_id=s.acp_session_id, durable_session_id=s.acp_session_id or s.session_id,
@@ -439,7 +441,7 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
         dispatch_origin=inspect_dispatch_origin(manager.db.get_session(s.session_id)) if manager else None,
         elevated=s.target.elevated, read_only=False,
         remote_relationship=(inspection(manager, s) if manager is not None and s.target.type == "remote-acp" else None),
-        status=SessionStatus.IDLE if is_stopping else status, stopping=is_stopping, resume_queued=bool(getattr(s, "resume_queued", False)), client_running=bool(s.client and s.client.is_running), pid=s.pid,
+        status=SessionStatus.IDLE if is_stopping else status, stopping=is_stopping, resume_queued=bool(getattr(s, "resume_queued", False)), client_running=bool(getattr(s.client, "is_running", False)), pid=s.pid,
         turn_count=s.turn_count, context_size=s.context_size, context_used=s.context_used, context_pct=s.context_pct,
         usage_model=s.usage_model,
         last_usage_at=(datetime.fromtimestamp(s.last_usage_at, tz=timezone.utc).isoformat() if s.last_usage_at else None),

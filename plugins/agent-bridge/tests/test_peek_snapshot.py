@@ -12,6 +12,7 @@ import pytest
 
 from agent_bridge import peek_snapshot as ps
 from agent_bridge import target_exec as tx
+from agent_bridge.mux_turn_state import fold_mux_turn
 
 
 def _write_session(root: str, acp_id: str, events: list[dict[str, Any]]) -> str:
@@ -243,7 +244,11 @@ def test_cmd_peek_container_target_fails_closed_instead_of_reading_local(
         def list_sessions(self) -> list[dict[str, str]]:
             return [session]
 
-    monkeypatch.setattr(main_mod, "_get_client", lambda: FakeClient())
+    def get_client(*, ensure: bool) -> FakeClient:
+        assert ensure is False
+        return FakeClient()
+
+    monkeypatch.setattr(main_mod, "_get_client", get_client)
 
     def _forbidden_snapshot_local(*_args: Any, **_kwargs: Any) -> NoReturn:
         raise AssertionError(
@@ -389,6 +394,26 @@ def test_ask_user_tool_and_input_notification_resolve_independently(tmp_path: Pa
     assert _presence(tmp_path / "settled", _TURN + [ask, request, *settled, end_ask, response])["state"] == "idle"
     gone = _presence(tmp_path / "gone", _TURN + [ask, _ev("session.shutdown", 4)])
     assert gone["state"] == "absent"
+
+
+def test_same_transcript_keeps_colliding_input_families_independent(tmp_path: Path) -> None:
+    turns = [
+        _ev("session.start", 0), _ev("user.message", 1, agentMode="autopilot"),
+        _ev("user_input.requested", 2, requestId="shared"),
+        _ev("elicitation.completed", 3, requestId="shared"), _ev("assistant.turn_end", 4),
+    ]
+    _write_session(str(tmp_path), _ACP, turns)
+    disk = ps.snapshot_local(_ACP, session_state_root=str(tmp_path))
+    mux_turn = fold_mux_turn(turns, started=0)
+    assert mux_turn is not None
+    state, timestamp = mux_turn
+    assert ps._parse_ts(disk["presence"]["last_event_at"]) == timestamp
+    observed = ps.merge_live_represented_snapshot(
+        disk, {"state": {"at_rest": True}},
+        live_registration={"turn_state": state, "turn_state_source": "mux", "last_activity_at": timestamp},
+    )
+    assert observed["presence"]["state"] == "awaiting_input"
+    assert disk["presence"]["state"] == "awaiting_input"
 
 
 @pytest.mark.parametrize("marker", [
@@ -647,7 +672,11 @@ def test_usage_is_found_beyond_the_presence_scan_cap(tmp_path: Path, monkeypatch
 def _set_client(monkeypatch: pytest.MonkeyPatch, **methods: Any) -> None:
     from agent_bridge import __main__ as core
 
-    monkeypatch.setattr(core, "_get_client", lambda: SimpleNamespace(**methods))
+    def get_client(*, ensure: bool) -> SimpleNamespace:
+        assert ensure is False
+        return SimpleNamespace(**methods)
+
+    monkeypatch.setattr(core, "_get_client", get_client)
 
 
 def _run_cli(*argv: str) -> None:
@@ -1062,6 +1091,46 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
     texts = [m["text"] for m in snap["recent_messages"]]
     assert texts[-1] == "Fresh live assistant update from driver-core"
     assert any(t["title"] == "powershell" for t in snap["recent_tool_calls"])
+
+
+@pytest.mark.parametrize(("current", "expected"), [("busy", "busy"), ("input_required", "awaiting_input")])
+def test_merge_live_snapshot_uses_exact_mux_state_over_the_idle_tail(current: str, expected: str) -> None:
+    disk = {
+        "ok": True,
+        "presence": {"state": "idle", "mode": "autopilot", "last_event_at": "2026-10-06T00:01:00Z"},
+    }
+    registration = {
+        "turn_state": current, "turn_state_source": "mux", "last_activity_at": "2026-10-06T00:01:01Z",
+    }
+    observed = ps.merge_live_represented_snapshot(
+        disk, {"state": {"at_rest": True, "session_status": "idle"}}, live_registration=registration,
+    )
+    assert observed["presence"]["state"] == expected
+
+
+@pytest.mark.parametrize(("source", "older", "disk_state", "expected"), [
+    ("mux", False, "idle", "busy"),
+    ("mux", False, "awaiting_input", "awaiting_input"),
+    ("mux", True, "idle", "idle"),
+    ("registry", False, "idle", "idle"),
+])
+def test_peek_only_exact_same_instant_activity_overrides_idle(
+    source: str, older: bool, disk_state: str, expected: str,
+) -> None:
+    disk = {
+        "ok": True,
+        "presence": {"state": disk_state, "mode": "autopilot", "last_event_at": "2026-10-06T00:01:00Z"},
+    }
+    registration = {
+        "turn_state": "busy", "turn_state_source": source,
+        "last_activity_at": "2026-10-06T00:00:59Z" if older else "2026-10-06T00:01:00Z",
+    }
+    result: dict[str, Any] = {"state": {"at_rest": True}}
+    if older:
+        result["incremental"] = {"items": [{"kind": "assistant_message", "summary": "Older turn",
+                                           "timestamp": "2026-10-06T00:01:01Z"}]}
+    observed = ps.merge_live_represented_snapshot(disk, result, live_registration=registration)
+    assert observed["presence"]["state"] == expected
 
 
 def test_merge_live_snapshot_orders_chronologically_and_respects_unset_or_settled_state() -> None:

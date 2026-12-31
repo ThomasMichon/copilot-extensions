@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .bridge_native_activity import registry_activity
+from .bridge_native_activity import registry_activity, turn_activity
 
 
 def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
@@ -157,10 +157,17 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
             else "native_identity_unconfirmed" if ambiguous or native is None
             else next(iter(unknown_reasons), "native_process_unconfirmed")
         )
-    merged.update(registry_activity(
-        primary if native and not ambiguous and primary.get("live") is True
-        and primary.get("session_id") == primary.get("registered_session_id") == native else None,
-    ))
+    exact_activity = [
+        row for row in ordered
+        if native and not ambiguous and merged.get("activity_reason") != "native_activity_conflict"
+        and row.get("live") is True and row.get("active") is not False and row.get("session_id") == native
+        and all(row.get(field) == primary.get(field) for field in ("project", "machine", "worktree_id"))
+    ]
+    exact_registration = (
+        primary if primary in exact_activity and primary.get("registered_session_id") == native else None
+    )
+    merged.update(registry_activity(exact_registration, projected=True))
+    merged.update(turn_activity(*exact_activity))
     routes = []
     for row in ordered:
         route = row.get("route")

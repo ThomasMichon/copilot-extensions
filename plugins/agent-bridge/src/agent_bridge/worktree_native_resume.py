@@ -56,7 +56,7 @@ async def list_bridges(
     hosts: str | None = None, local_only: bool = False, include_retained_managed: bool = False,
     active: bool = False,
     fleet: bool = False, excluded_hosts: str | None = None, archived: bool = False,
-    coverage: bool = False,
+    coverage: bool = False, activity_focus: str | None = None,
 ) -> dict[str, Any]:
     from .bridge_inventory import inventory
     from .bridge_fleet_inventory import declared_fleet_inventory, fleet_inventory
@@ -65,6 +65,10 @@ async def list_bridges(
     scope: dict[str, Any] = dict(
         project=project, machine=machine, namespace=namespace, status=status, live=live,
     )
+    if activity_focus is not None:
+        if not activity_focus.strip() or len(activity_focus) > 256:
+            raise HTTPException(400, detail="invalid_bridge_selector")
+        scope["activity_focus"] = activity_focus
     if active:
         scope["active"] = True
     if fleet and (hosts is not None or local_only) or excluded_hosts is not None and not fleet:

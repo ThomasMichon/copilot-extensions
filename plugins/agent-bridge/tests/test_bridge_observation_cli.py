@@ -322,7 +322,9 @@ def test_remote_wait_refuses_unconfirmed_registration_without_following(
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("state", [("live", "running"), ("wedged", "idle")])
+@pytest.mark.parametrize("state", [
+    ("live", "running"), ("live", "busy"), ("live", "input_required"), ("wedged", "idle"),
+])
 def test_remote_wait_does_not_settle_on_retained_idle_during_current_work(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -638,12 +640,14 @@ def test_bridge_wait_rechecks_registration_after_snapshot_before_settlement(
     assert len(calls) == 2
 
 
-def test_bridge_wait_prefers_current_running_turn_over_retained_idle_snapshot(
+@pytest.mark.parametrize("active", ["running", "busy", "input_required"])
+def test_bridge_wait_prefers_current_active_turn_over_retained_idle_snapshot(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    active: str,
 ) -> None:
     client, calls = client_for(monkeypatch, represented=True)
-    states = ["running", "idle"]
+    states = [active, "idle"]
 
     def registration(session_id: str) -> dict[str, str]:
         return {"session_id": session_id, "status": "live", "turn_state": states.pop(0)}
