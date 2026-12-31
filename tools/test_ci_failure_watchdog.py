@@ -189,6 +189,20 @@ def test_whole_job_signature_prefers_stderr_beyond_the_excerpt_window(watchdog: 
     assert "Configuration missing" in other.excerpt
 
 
+@pytest.mark.parametrize("stderr", ["", " \t "])
+def test_whole_job_signature_keeps_stdout_when_stderr_is_empty(
+    watchdog: ModuleType, stderr: str,
+) -> None:
+    prefix = "RuntimeError: external command exited 1; stdout_bytes=13 stderr_bytes=0\n[command stdout]\n"
+    suffix = f"\n[command stderr]\n{stderr}\n##[error]Process completed with exit code 1."
+    [first] = watchdog.build_signatures("external command", prefix + "Port occupied" + suffix)
+    [other] = watchdog.build_signatures("external command", prefix + "Missing input" + suffix)
+
+    assert first.key != other.key
+    assert "Port occupied" in first.excerpt
+    assert "Missing input" in other.excerpt
+
+
 def test_whole_job_signature_preserves_grouped_guard_errors(watchdog: ModuleType) -> None:
     prefix = "##[group]tools/check-example.py\n"
     summary = "\n##[endgroup]\n##[error]tools/check-example.py exited with status 1"

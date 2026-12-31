@@ -189,7 +189,7 @@ def _excerpt_around(log_text: str, needle: str, before: int = 15, after: int = 3
 def _whole_job_evidence(log_text: str) -> tuple[str, str]:
     raw = log_text.splitlines()
     diagnostic: tuple[int, str] | None = None
-    exit_status = upload_start = continuation_end = stderr_start = None
+    exit_status = upload_start = continuation_end = stdout_start = stderr_start = None
     guard_group = diagnostic_guard = None
     end = len(raw)
     excerpt_limit = end
@@ -231,11 +231,13 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
                     diagnostic = i, line
                     diagnostic_guard = guard_group
                     continuation_end = None
-                    stderr_start = None
+                    stdout_start = stderr_start = None
                     excerpt_limit = end
         if diagnostic is not None and i > diagnostic[0] and continuation_end is None:
             if line.startswith(("##", "::group::", "::endgroup::", "::error")):
                 continuation_end = i
+            elif line == "[command stdout]":
+                stdout_start = i
             elif line == "[command stderr]":
                 stderr_start = i
 
@@ -254,13 +256,20 @@ def _whole_job_evidence(log_text: str) -> tuple[str, str]:
             message = consumer[1]
         else:
             limit = min(end, continuation_end if continuation_end is not None else end)
-            context_start = stderr_start + 1 if stderr_start is not None else diagnostic[0] + 1
+            section_start = stdout_start
+            if stderr_start is not None and stderr_start < limit:
+                stderr = "\n".join(raw[stderr_start + 1:limit])
+                if _ACTIONS_LINE_PREFIX_RE.sub("", _strip_ansi(stderr)).strip():
+                    section_start = stderr_start
+                else:
+                    limit = stderr_start
+            context_start = section_start + 1 if section_start is not None else diagnostic[0] + 1
             lines = "\n".join(raw[context_start:limit])
             continuation = _ACTIONS_LINE_PREFIX_RE.sub("", _strip_ansi(lines)).strip()
             head = _VOLATILE_JOB_TEXT_RE.sub("<run-id>", diagnostic[1])
             detail = _VOLATILE_JOB_TEXT_RE.sub("<run-id>", continuation)
-            if stderr_start is not None and stderr_start < limit:
-                excerpt = "\n".join([raw[diagnostic[0]], *raw[stderr_start:min(limit, stderr_start + 19)]])
+            if section_start is not None and section_start < limit:
+                excerpt = "\n".join([raw[diagnostic[0]], *raw[section_start:min(limit, section_start + 19)]])
             return excerpt, f"{head[:300]}\n{detail[:199]}" if detail else head
     else:
         message = _ACTIONS_LINE_PREFIX_RE.sub("", _strip_ansi(excerpt))[-500:]
