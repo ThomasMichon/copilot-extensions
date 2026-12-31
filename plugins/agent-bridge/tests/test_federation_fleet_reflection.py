@@ -584,7 +584,27 @@ def test_spoke_reflection_cache_gap_resync_lease_renew_and_invalid_isolation() -
     assert after_renew.revision == 2
     assert after_renew.base_elapsed_s == pytest.approx(0.2)
 
-    # Sequence gap (seq=5 instead of 3) triggers resync & clears cache.
+    # Compact lease renewal for an invalid_bridge_inventory spoke keeps it isolated (no resync!).
+    bad_renew = FleetReflectionDeltaFrame(
+        hub_id="hub-1",
+        hub_epoch="he-1",
+        seq=3,
+        action="lease_renew",
+        spoke_id="spoke-bad",
+        epoch="ep-bad",
+        revision=2,
+        elapsed_s=0.1,
+        source_ages={"managed": 0.1},
+    )
+    assert cache.apply_delta(bad_renew, now_mono=1005.8) is True
+    assert resync_calls == []
+    after_bad_renew = {s.spoke_id: s for s in cache.snapshot(now_mono=1005.9).spokes}
+    assert after_bad_renew["spoke-bad"].revision == 2
+    assert after_bad_renew["spoke-bad"].report is None
+    assert after_bad_renew["spoke-bad"].error_reason == "invalid_bridge_inventory"
+    assert after_bad_renew["spoke-b"].report is not None
+
+    # Sequence gap (seq=5 instead of 4) triggers resync & clears cache.
     gap = FleetReflectionDeltaFrame(
         hub_id="hub-1",
         hub_epoch="he-1",
@@ -594,7 +614,7 @@ def test_spoke_reflection_cache_gap_resync_lease_renew_and_invalid_isolation() -
     )
     assert cache.apply_delta(gap, now_mono=1006.0) is False
     assert cache.snapshot().state == "resyncing"
-    assert resync_calls == [("he-1", 2)]
+    assert resync_calls == [("he-1", 3)]
 
     # Disconnect wipes state immediately.
     cache.on_disconnected()
@@ -1017,6 +1037,21 @@ async def test_local_route_conflict_and_extra_reflected_spoke_exclusion(
     assert report["fleet_summary"]["discovery_complete"] is False
     assert report["complete_strict"] is False
 
+    # Explicit-host read for local host also detects reflected-host collision!
+    explicit = await fleet_inventory(req, ["box-a"], coverage=True, transport="federation")
+    assert ("box-a", "wt-local") in {
+        (row["route"]["host"], row["handle"]) for row in explicit["bridges"]
+    }
+    explicit_conflicts = [
+        ev for ev in explicit["sources"]["hosts"].values()
+        if ev.get("reason") == "ambiguous_spoke_route"
+    ]
+    assert len(explicit_conflicts) == 1
+    assert explicit_conflicts[0]["conflicting_spokes"] == ["spoke-a", "spoke-rogue"]
+    assert explicit["fleet_summary"]["discovery_complete"] is False
+    assert explicit["complete"] is False
+    assert explicit["complete_strict"] is False
+
 
 @pytest.mark.asyncio
 async def test_review_hardening_chunking_disconnect_revalidation_dedup_and_age_saturation(
@@ -1310,6 +1345,109 @@ async def test_oversized_spoke_renewal_route_alias_canonicalization_and_single_s
     )
     assert len(explicit["bridges"]) == 1
     assert explicit["fleet_summary"]["reachable_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_blocked_ws_teardown_clears_reflection_cache_immediately() -> None:
+    """Reflection cache transitions to disconnected BEFORE awaiting stalled WS teardown."""
+    teardown_entered = asyncio.Event()
+    release_teardown = asyncio.Event()
+    fail_recv = asyncio.Event()
+
+    class _BlockingTeardownWs:
+        def __init__(self) -> None:
+            self._inbox: asyncio.Queue[str] = asyncio.Queue()
+
+        async def send(self, _raw: str) -> None:
+            return None
+
+        async def recv(self) -> str:
+            if not self._inbox.empty():
+                return self._inbox.get_nowait()
+            get_task = asyncio.create_task(self._inbox.get())
+            fail_task = asyncio.create_task(fail_recv.wait())
+            done, pending = await asyncio.wait(
+                (get_task, fail_task), return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if fail_task in done:
+                raise ConnectionError("simulated receive failure")
+            return get_task.result()
+
+    ws = _BlockingTeardownWs()
+    ws._inbox.put_nowait(
+        HelloAckFrame(
+            hub_id="hub-td",
+            hub_epoch="he-td",
+            capabilities={FLEET_BRIDGE_REFLECTION: FLEET_BRIDGE_REFLECTION_VERSION},
+        ).model_dump_json()
+    )
+    ws._inbox.put_nowait(
+        FleetReflectionSnapshotFrame(
+            hub_id="hub-td",
+            hub_epoch="he-td",
+            seq=1,
+            spokes=[
+                ReflectedSpokeEntry(
+                    spoke_id="spoke-peer",
+                    route_host="box-peer",
+                    epoch="ep-p",
+                    status="connected",
+                    bridge_inventory_supported=True,
+                    revision=1,
+                    elapsed_s=0.1,
+                    report=_fresh_local_report(host="box-peer", machine="box-peer", bridges=[]),
+                ),
+            ],
+        ).model_dump_json()
+    )
+
+    class _BlockingCtx:
+        async def __aenter__(self) -> _BlockingTeardownWs:
+            return ws
+
+        async def __aexit__(self, *_args: Any) -> None:
+            teardown_entered.set()
+            await release_teardown.wait()
+
+    app = FastAPI()
+    app.state.resolver = _make_resolver(
+        local_key="box-a", machines={"box-a": _make_machine("box-a")},
+    )
+    runtime = FederationSpokeRuntime(
+        app,
+        FederationSpokeConfig(
+            endpoint="http://127.0.0.1:9999",
+            spoke_id="spoke-td",
+            reflect_fleet_bridges=True,
+        ),
+        epoch="ep-td",
+        ws_connector=lambda _url, _headers: _BlockingCtx(),
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=60.0,
+    )
+    runtime.start()
+    try:
+        assert await runtime.client.wait_connected(timeout=3.0)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if app.state.federation_reflection.snapshot().state == "ready":
+                break
+            await asyncio.sleep(0.02)
+        assert app.state.federation_reflection.snapshot().state == "ready"
+
+        # Trigger receive failure while WS __aexit__ stays blocked on release_teardown!
+        fail_recv.set()
+        await asyncio.wait_for(teardown_entered.wait(), timeout=3.0)
+        assert runtime.client.connected is False
+        assert app.state.federation_reflection.snapshot().state == "disconnected"
+        assert app.state.federation_reflection.snapshot().reason == "hub_disconnected"
+        assert app.state.federation_reflection.snapshot().spokes == ()
+    finally:
+        release_teardown.set()
+        await runtime.stop()
 
 
 # ---------------------------------------------------------------------------

@@ -525,6 +525,15 @@ class FederationSpokeClient:
                     t.cancel()
             await asyncio.gather(*wait_tasks, return_exceptions=True)
 
+    async def _notify_disconnected(self) -> None:
+        was_connected = self._connected_event.is_set()
+        self._connected_event.clear()
+        self._transport_mode = "disconnected"
+        self._clear_active_replies()
+        if was_connected and self._on_disconnected is not None:
+            with contextlib.suppress(Exception):
+                await self._on_disconnected()
+
     async def _run_loop(self) -> None:
         backoff = self.config.reconnect_min_s
         while not self._stop_event.is_set():
@@ -567,13 +576,7 @@ class FederationSpokeClient:
                     exc,
                 )
             finally:
-                was_connected = self._connected_event.is_set()
-                self._connected_event.clear()
-                self._transport_mode = "disconnected"
-                self._clear_active_replies()
-                if was_connected and self._on_disconnected is not None:
-                    with contextlib.suppress(Exception):
-                        await self._on_disconnected()
+                await self._notify_disconnected()
 
             if self._stop_event.is_set():
                 break
@@ -781,6 +784,7 @@ class FederationSpokeClient:
                     all_tasks, return_when=asyncio.FIRST_COMPLETED
                 )
             finally:
+                await self._notify_disconnected()
                 for t in all_tasks:
                     if not t.done():
                         t.cancel()
@@ -794,7 +798,7 @@ class FederationSpokeClient:
                 if task_exc is not None:
                     raise task_exc
         finally:
-            self._clear_active_replies()
+            await self._notify_disconnected()
             with contextlib.suppress(Exception):
                 await ctx.__aexit__(None, None, None)
 

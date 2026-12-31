@@ -295,7 +295,10 @@ class FederationReflectionCache:
             ):
                 return False
             if existing.report is None:
-                if existing.error_reason == "bridge_inventory_oversized":
+                if existing.error_reason in (
+                    "bridge_inventory_oversized",
+                    "invalid_bridge_inventory",
+                ):
                     existing.revision = frame.revision
                     existing.base_elapsed_s = min(
                         _MAX_SAFE_AGE_S, max(0.0, float(frame.elapsed_s or 0.0)),

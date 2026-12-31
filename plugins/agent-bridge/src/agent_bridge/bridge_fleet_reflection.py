@@ -723,6 +723,27 @@ async def reflected_fleet_inventory(
     # Capture reflection snapshot AFTER local I/O so disconnect/expiry during await is observed.
     snap = cache.snapshot() if cache is not None else None
     by_route_cf, _canonical = _group_reflected(snap, alias_to_canonical=alias_to_canonical)
+    # Detect any remote connected spoke claiming a locally observed explicit host.
+    for host in local_targets:
+        local_canon_cf = _canonical_route(host, alias_to_canonical).casefold()
+        remote_claimants = [
+            s for s in by_route_cf.get(local_canon_cf, ())
+            if s.status == "connected"
+        ]
+        if remote_claimants:
+            ambiguous_routes.add(host)
+            local_spoke = cache.local_spoke_id if cache is not None else host
+            for rogue in remote_claimants:
+                conflict_key = f"{host}#conflict:{rogue.spoke_id}"
+                reached[conflict_key] = {
+                    "availability": "unavailable",
+                    "transport": "federation_reflection",
+                    "reason": "ambiguous_spoke_route",
+                    "route_host": host,
+                    "conflicting_spokes": sorted({local_spoke, rogue.spoke_id}),
+                    "complete": False,
+                    "bridges": [],
+                }
     unready_reason = (
         None if (snap is not None and snap.state == "ready")
         else _reflection_unavailable_reason(snap)
