@@ -18,7 +18,7 @@ from .queue_common import CreationOutcome, Task
 from .queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused
 
 _Cursor = TypeVar("_Cursor", bound=sqlite3.Cursor)
-_OPEN_LEASE: ContextVar[tuple[TaskQueue, QueueWriterLease]] = ContextVar("queue_open_lease")
+_OPEN_LEASE: ContextVar[tuple[TaskQueue | None, QueueWriterLease]] = ContextVar("queue_open_lease")
 
 
 class _EpochConnection(sqlite3.Connection):
@@ -138,6 +138,29 @@ class _EpochPooledConnection(_PooledConnection, _EpochConnection):
             return super().__exit__(exc_type, exc_value, traceback)
         finally:
             self.release_epoch()
+
+
+def open_epoch_store_connection(
+    epoch: QueueWriterEpoch, *, prepare: Callable[[QueueWriterLease], None],
+) -> _EpochConnection:
+    """Open a long-lived store handle with no admitted SQLite operation outstanding."""
+    lease = epoch.acquire()
+    context = _OPEN_LEASE.set((None, lease))
+    try:
+        prepare(lease)
+        connection = sqlite3.connect(
+            str(epoch.database), isolation_level=None, check_same_thread=False,
+            factory=_EpochConnection,
+        )
+        try:
+            connection.set_authorizer(connection._authorize_epoch)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+    finally:
+        _OPEN_LEASE.reset(context)
+        lease.close()
 
 
 class EpochTaskQueue(TaskQueue):
