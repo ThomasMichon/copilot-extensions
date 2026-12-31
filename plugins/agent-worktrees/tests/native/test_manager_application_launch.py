@@ -682,7 +682,9 @@ def _qualify_manager_application(
     rollback_application: Path | None = None, download_manager: bool = False,
 ) -> None:
     paired = worktrees_python is not None
-    assert not paired or (control in {"embody", "copilot"} and worktrees_environment is not None)
+    assert not paired or (
+        control in {"embody", "copilot", "dehydration-resume"} and worktrees_environment is not None
+    )
     selected_worktrees = {} if worktrees_environment is None else worktrees_environment
     assert not picker_decision or (not paired and control in {"manager-no-mux", "manager-mux"})
     monkeypatch.syspath_prepend(str(ROOT / "tools"))
@@ -824,23 +826,37 @@ def _qualify_manager_application(
                 assert time.monotonic() < deadline, "Manager construction exceeded 300 seconds"
                 native = tmp_path / "n"
                 native.mkdir()
-                command = [
-                    sys.executable, "-I", "-B", "-X", "utf8", "-c",
-                    "import os,sys;from pathlib import Path;"
-                    "sys.path[:0]=sys.argv[1:3];"
-                    "from test_headed_worktrees_copilot import _qualify_native_worktrees;"
-                    "_qualify_native_worktrees(Path(sys.argv[3]),sys.argv[7],"
-                    "worktrees_python=Path(sys.argv[4]),worktrees_root=Path(sys.argv[5]),"
-                    "worktrees_environment=dict(os.environ),caller_jobs=sys.argv[8]=='1',"
-                    "replacement_slot=Path(sys.argv[9]) if sys.argv[9] else None,"
-                    "rollback_application=Path(sys.argv[10]) if sys.argv[10] else None,"
-                    "manager_environment={'WORKTREE_MANAGER_ROOT':sys.argv[6]})",
-                    str(Path(__file__).parent), str(ROOT / "tools"), str(native),
-                    str(worktrees_python), str(worktrees_root), str(root), control,
-                    "1" if caller_jobs else "0",
-                    str(replacement_slot) if replacement_slot is not None else "",
-                    str(rollback_application) if rollback_application is not None else "",
-                ]
+                if control == "dehydration-resume":
+                    command = [
+                        sys.executable, "-I", "-B", "-X", "utf8", "-c",
+                        "import os,sys;from pathlib import Path;"
+                        "sys.path[:0]=sys.argv[1:3];"
+                        "from test_dehydration_concurrent_resume_native import qualify_dehydration_concurrent_resume;"
+                        "qualify_dehydration_concurrent_resume(Path(sys.argv[3]),"
+                        "worktrees_python=Path(sys.argv[4]),worktrees_root=Path(sys.argv[5]),"
+                        "worktrees_environment=dict(os.environ),"
+                        "manager_environment={'WORKTREE_MANAGER_ROOT':sys.argv[6]})",
+                        str(Path(__file__).parent), str(ROOT / "tools"), str(native),
+                        str(worktrees_python), str(worktrees_root), str(root),
+                    ]
+                else:
+                    command = [
+                        sys.executable, "-I", "-B", "-X", "utf8", "-c",
+                        "import os,sys;from pathlib import Path;"
+                        "sys.path[:0]=sys.argv[1:3];"
+                        "from test_headed_worktrees_copilot import _qualify_native_worktrees;"
+                        "_qualify_native_worktrees(Path(sys.argv[3]),sys.argv[7],"
+                        "worktrees_python=Path(sys.argv[4]),worktrees_root=Path(sys.argv[5]),"
+                        "worktrees_environment=dict(os.environ),caller_jobs=sys.argv[8]=='1',"
+                        "replacement_slot=Path(sys.argv[9]) if sys.argv[9] else None,"
+                        "rollback_application=Path(sys.argv[10]) if sys.argv[10] else None,"
+                        "manager_environment={'WORKTREE_MANAGER_ROOT':sys.argv[6]})",
+                        str(Path(__file__).parent), str(ROOT / "tools"), str(native),
+                        str(worktrees_python), str(worktrees_root), str(root), control,
+                        "1" if caller_jobs else "0",
+                        str(replacement_slot) if replacement_slot is not None else "",
+                        str(rollback_application) if rollback_application is not None else "",
+                    ]
                 native_environment = {
                     **selected_worktrees, **lifecycle,
                     "COPILOT_EXTENSIONS_TEST_SANDBOX": os.environ["COPILOT_EXTENSIONS_TEST_SANDBOX"],
