@@ -385,8 +385,7 @@ def _remove_managed_worktree(
                             expected_branch_oid,
                             cwd=repo.anchor,
                             check=False,
-                        ).returncode
-                        == 0
+                        ).returncode == 0
                     )
                 if not removed_branch:
                     warns.append("branch remove failed")
@@ -403,11 +402,12 @@ def _remove_managed_worktree(
         if retained:
             if not tracking.retire_record(rec, tracking_path):
                 return False, ["retained artifact ledger retirement was not confirmed"]
+            terminal_pair_progress.discharge_retired_receipt(yaml_path)
         elif removed_state.get("record_removed") is not True:
             return False, ["tracking/launch-seed removal was not confirmed"]
     except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:
         return False, [f"launch-seed remove failed: {exc}"]
-    disposition_history.remove(rec.worktree_id, tracking_path=tracking_path)
+    disposition_history.remove(rec.worktree_id, tracking_path)
     handoff_trace.remove_trace(rec.repo or cfg.active_project(), rec.worktree_id)
     return True, warns
 

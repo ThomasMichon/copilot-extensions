@@ -16,6 +16,7 @@ from agent_worktrees import (
     _terminal_pair_teardown,
     claim_providers,
     config as cfg,
+    config_authority,
     reap_cli,
     resource_producer as producer,
     session_tracking_cli,
@@ -63,6 +64,7 @@ def _setup_two_project_pair(
     sibling_resources: list[tracking.ResourceClaim] | None = None,
 ) -> dict[str, Any]:
     machine = "host-a"
+    platform = cfg.detect_platform()
     harness_id = "harness-wt-1111"
     sibling_id = "harness-wt-1111-k"
 
@@ -91,24 +93,15 @@ def _setup_two_project_pair(
         default_branch="main",
         remote="origin",
     )
-    h_config = cfg.Config(
-        srcroot=str(tmp_path),
-        machine=machine,
-        platform="windows",
-        repo_name="harness",
-        repos={"harness": h_repo},
-    )
-    k_config = cfg.Config(
-        srcroot=str(tmp_path),
-        machine=machine,
-        platform="windows",
-        repo_name="knowledge",
-        repos={"knowledge": k_repo},
-    )
-    configs = {"harness": h_config, "knowledge": k_config}
+    configs: dict[str, cfg.Config] = {}
 
     monkeypatch.setattr(cfg, "project_dir", lambda name=None: projects_root / str(name))
     monkeypatch.setattr(cfg, "load_project_config", lambda name, **kw: configs[name])
+    monkeypatch.setattr(
+        config_authority,
+        "load_project_authority_config",
+        lambda name=None, **kw: configs[str(name or "harness")],
+    )
     monkeypatch.setattr(cfg, "active_project", lambda: "harness")
     monkeypatch.setattr(
         tc,
@@ -142,10 +135,26 @@ def _setup_two_project_pair(
         str(k_wt_path),
         "knowledge",
         machine,
-        "windows",
+        platform,
         k_tracking,
     )
     owner_machine = k_rec.execution_machine
+    h_config = cfg.Config(
+        srcroot=str(tmp_path),
+        machine=owner_machine,
+        platform=platform,
+        repo_name="harness",
+        repos={"harness": h_repo},
+    )
+    k_config = cfg.Config(
+        srcroot=str(tmp_path),
+        machine=owner_machine,
+        platform=platform,
+        repo_name="knowledge",
+        repos={"knowledge": k_repo},
+    )
+    configs["harness"] = h_config
+    configs["knowledge"] = k_config
     h_ref = tracking.format_claim_ref(owner_machine, "harness", harness_id)
     k_ref = tracking.format_claim_ref(owner_machine, "knowledge", sibling_id)
     attempt = tracking.DispatchAttempt(
@@ -162,7 +171,7 @@ def _setup_two_project_pair(
         str(h_wt_path),
         "harness",
         machine,
-        "windows",
+        platform,
         h_tracking,
         dispatch_attempt=attempt,
     )
@@ -389,12 +398,138 @@ def test_conclude_disposable_remove_handles_retained_artifact_sibling_retirement
     assert not env["k_wt_path"].exists()
     assert not env["h_wt_path"].exists()
     assert not env["h_yaml"].exists()
-    # Retained artifact ledger stays archived on disk with reaped_at stamped.
+    # Retained artifact ledger stays archived on disk with reaped_at stamped,
+    # while its reciprocal .terminal-pair.json receipt is discharged so later
+    # collection after artifact close is not blocked by a missing primary.
     assert env["k_yaml"].exists()
+    assert not tpp.receipt_path(env["k_yaml"]).exists()
     archived = tracking.load_record(env["k_yaml"])
     assert archived.status == "archived"
     assert archived.reaped_at
     assert tpp.gc_preservation_reason(env["h_yaml"]) is None
+    assert tpp.gc_preservation_reason(env["k_yaml"]) is None
+
+
+def test_primary_retry_succeeds_after_retired_sibling_closes_last_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """If primary removal is interrupted after the artifact-retaining sibling
+    is retired and the sibling's last retained artifact is subsequently closed,
+    retrying primary teardown still recognizes the durable retirement and
+    completes primary removal."""
+    env = _setup_two_project_pair(tmp_path, monkeypatch, sibling_status="active")
+
+    def _call_producer(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return apply_resource_producer(
+            {
+                "schema": producer.SCHEMA,
+                "version": 1,
+                "yaml_path": str(env["k_yaml"]),
+                "owner_ref": env["k_ref"],
+                "operation": operation,
+                "input": payload,
+            }
+        )
+
+    reserved = _call_producer(
+        "reserve",
+        {
+            "kind": "artifact",
+            "namespace": "scratch",
+            "lifetime": producer.ARTIFACT_LIFETIME,
+            "recovery": {"allocation": "opaque"},
+        },
+    )
+    assert reserved.get("ok"), reserved
+    assert _call_producer("begin", {"token": reserved["token"]}).get("ok")
+    artifact_identity = {"immutable_id": "retained-close-1856", "daemon": "opaque"}
+    monkeypatch.setattr(
+        claim_providers,
+        "resolve_claim_status",
+        lambda ref: {
+            "available": True,
+            "exists": True,
+            "producer_verification": {
+                "version": 1,
+                "subject": ref,
+                "identity": copy.deepcopy(artifact_identity),
+                "allocation_finished": True,
+                "work_settled": True,
+                "retention": {
+                    "class": "disposable-scratch",
+                    "cleanup": "explicit-owner-pass",
+                },
+            },
+        },
+    )
+    bound = _call_producer(
+        "bind",
+        {"token": reserved["token"], "identity": artifact_identity},
+    )
+    assert bound.get("ok"), bound
+    assert _call_producer("retain", {"token": bound["token"]}).get("ok")
+    k_rec = tracking.load_record(env["k_yaml"])
+    k_rec.status = "finalized"
+    tracking.save_record(k_rec, env["k_yaml"])
+    h_rec = tracking.load_record(env["h_yaml"])
+    h_rec.resources[0].state = "at-rest"
+    tracking.save_record(h_rec, env["h_yaml"])
+
+    real_sweep = reap_cli.sweep_managed_worktrees
+    block_primary = {"active": True}
+
+    def flaky_primary_sweep(**kwargs: Any) -> dict[str, Any]:
+        if block_primary["active"] and env["harness_id"] in kwargs["worktree_ids"]:
+            return {
+                "removed": [],
+                "skipped": [{"id": env["harness_id"], "reason": "lifecycle-busy"}],
+            }
+        return real_sweep(**kwargs)
+
+    monkeypatch.setattr(cli, "sweep_managed_worktrees", flaky_primary_sweep)
+    args = argparse.Namespace(
+        worktree_id=env["harness_id"],
+        session_id=None,
+        owner="agent-dispatch",
+        policy=tc.DISPATCH_ATTEMPT_POLICY,
+        reservation_key="res-1856",
+        creation_nonce=None,
+        remove=True,
+    )
+    # Attempt 1 retires the sibling (and discharges its reciprocal receipt)
+    # while primary removal is transiently skipped.
+    assert cli.cmd_conclude_disposable(args) == 1
+    assert "lifecycle-busy" in json.loads(capfd.readouterr().out)["error"]
+    assert env["k_yaml"].exists() and not tpp.receipt_path(env["k_yaml"]).exists()
+    assert env["h_yaml"].exists()
+
+    # Now close the sibling's last retained artifact (clearing producer metadata
+    # so retains_artifact_metadata() becomes False).
+    monkeypatch.setattr(
+        claim_providers,
+        "resolve_claim_status",
+        lambda ref: {
+            "available": True,
+            "exists": False,
+            "producer_verification": {
+                "version": 1,
+                "subject": ref,
+                "absent": True,
+            },
+        },
+    )
+    closed = _call_producer("close", {"token": bound["token"]})
+    assert closed.get("ok") and closed["phase"] == "closed", closed
+    # Primary retry still recognizes durable retirement and removes primary.
+    block_primary["active"] = False
+    assert cli.cmd_conclude_disposable(args) == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["action"] == "removed", payload
+    assert not env["h_yaml"].exists()
+    assert not tpp.receipt_path(env["h_yaml"]).exists()
+    assert tpp.gc_preservation_reason(env["k_yaml"]) is None
 
 
 def test_pending_sibling_target_rejects_off_project_path_or_missing_reciprocal_receipt(

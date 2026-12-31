@@ -166,9 +166,39 @@ def _canonical_sibling_path_valid(
     return False
 
 
+def discharge_retired_receipt(sibling_path: Path) -> None:
+    """Remove a durably retired sibling's reciprocal ``.terminal-pair.json``
+    receipt while preserving its archived YAML and retained artifact ledger."""
+    path = receipt_path(sibling_path)
+    try:
+        path.lstat()
+    except OSError:
+        return
+    if path.is_symlink():
+        return
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict) or "receipt_role" in receipt:
+            return
+        document = _document(sibling_path)
+        if any(name in document for name in _PAIR_FIELDS):
+            return
+        retired = tracking.load_record(sibling_path)
+        if (
+            retired.status == "archived"
+            and bool(retired.reaped_at)
+            and retired.kind in tracking.MANAGED_KINDS
+            and retired.resolved_origin == "delegate"
+        ):
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return
+
+
 def _sibling_is_retired(other_path: Path, receipt: dict[str, Any]) -> bool:
-    """Whether an artifact-retaining sibling was durably retired to an archived
-    tombstone matching this exact primary receipt."""
+    """Whether a sibling was durably retired to an archived tombstone matching
+    this exact primary receipt, independently of whether its retained artifacts
+    remain open or were later closed."""
     try:
         other_path.lstat()
         if other_path.is_symlink():
@@ -181,8 +211,6 @@ def _sibling_is_retired(other_path: Path, receipt: dict[str, Any]) -> bool:
             return False
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
         return False
-    from .retirement_safety import retains_artifact_metadata
-
     if (
         retired.status != "archived"
         or not retired.reaped_at
@@ -190,7 +218,6 @@ def _sibling_is_retired(other_path: Path, receipt: dict[str, Any]) -> bool:
         or retired.resolved_origin != "delegate"
         or not retired.owner
         or retired.owner != receipt.get("owner")
-        or not retains_artifact_metadata(retired)
     ):
         return False
     expected_sibling = receipt.get("sibling")
