@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -139,3 +140,43 @@ def test_daemon_rejects_selected_companion_before_any_provider_or_retirement(
     assert not actual.launched
     if retained:
         assert daemon._units[rid].fingerprint == "original"
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("non-linux", "identified local Linux master"),
+        ("remote-coordinator", "identified local Linux master"),
+        ("missing-master-scope", "identified local Linux master"),
+        ("missing-machine-identity", "must select this machine's scope"),
+        ("different-machine-identity", "must select this machine's scope"),
+        ("unreadable-installed-binding", "installed machine binding is unreadable"),
+    ],
+)
+def test_packaged_master_refuses_before_coordinator_or_child_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str,
+) -> None:
+    from agent_dispatch import identity, procutil, remote_dispatch
+
+    machine = None if case == "missing-master-scope" else "fixture"
+    if case == "unreadable-installed-binding":
+        (tmp_path / "machine").mkdir()
+    elif case != "missing-machine-identity":
+        value = "another-machine" if case == "different-machine-identity" else "fixture"
+        (tmp_path / "machine").write_text(f"{value}\n", encoding="utf-8")
+    monkeypatch.setattr(procutil, "relocate_off_payload", lambda: None)
+    monkeypatch.setattr(supervise_cli, "configure_file_logging", lambda _: None)
+    monkeypatch.setattr(supervise_cli, "_registration_scope", lambda _: (machine, "default"))
+    monkeypatch.setattr(remote_dispatch, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(identity, "resolve_machine", lambda: None)
+    monkeypatch.setattr(
+        supervisor_registration, "sys", SimpleNamespace(platform="win32" if case == "non-linux" else "linux"),
+    )
+    monkeypatch.setattr(supervise_cli, "_client", lambda *_, **__: pytest.fail("opened coordinator client"))
+    monkeypatch.setattr(supervisor_registration, "SubprocessLauncher", lambda: pytest.fail("built child launcher"))
+    args = _arguments(
+        "--shared" if case == "remote-coordinator" else "--local",
+        "supervise", "serve", "--lane-writer-epoch", "declared:fixture:reviews=17",
+    )
+    with pytest.raises(SystemExit, match=message):
+        supervise_cli._cmd_supervise_serve(args)
