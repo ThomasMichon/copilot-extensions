@@ -233,8 +233,7 @@ async def test_expired_authenticated_handshake_keeps_queue_and_withdraws_unsent_
         monkeypatch.setattr(host_auth, "PREAUTH_DEADLINE_S", .35)
         async with _running_incumbent() as incumbent:
             cast(Any, actor.driver).acp_client = incumbent
-            message = "handshake-expired" if stall_at == "witness" else "stop was not confirmed"
-            with pytest.raises(TransportUnavailableError, match=message):
+            with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
                 await facade.end_session(sid, dedup_key="same-key")
             admit.assert_not_called()
             receipt = coordinator._store.get(scope=f"session:{sid}", dedup_key="same-key")
