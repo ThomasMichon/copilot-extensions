@@ -251,6 +251,27 @@ def session_status(
     return result
 
 
+def named_session_exists(session_name: str, *, timeout: float = 5) -> bool:
+    """Observe an exact caller-supplied PSMux session name with full diagnostics."""
+    from agent_remote_driver.mux_observation import (
+        last_inventory_errors, observe_psmux_many,
+    )
+
+    budget = min(timeout, 5)
+    observations = observe_psmux_many([session_name], timeout=budget)
+    observed = observations.get(session_name)
+    if observed is not None and observed.status in {"present", "absent"}:
+        return observed.status == "present"
+    inventory_errors = last_inventory_errors()
+    reason = (observed.reason if observed is not None else "") or "unknown"
+    inv_error = inventory_errors.get(session_name, "")
+    if reason == "native-query-unavailable" and inv_error:
+        reason = f"{reason}: {inv_error}"
+    raise MuxObservationUnavailable(
+        f"Native mux presence observation is unavailable ({session_name}={reason})"
+    )
+
+
 def list_session_counts(*, timeout: float = 5.0) -> dict[str, int] | None:
     from agent_remote_driver.mux_observation import list_psmux
 
