@@ -33,7 +33,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -60,6 +59,8 @@ from ._promoted_overlay_discovery import (
     list_live_git_worktrees as _list_live_git_worktrees_impl,
     resolve_git_common_dir as _resolve_git_common_dir,
     resolve_local_pair_worktree as _resolve_local_pair_worktree,
+    run_overlay_sync_batch as _run_overlay_sync_batch,
+    snapshot_reuse as _snapshot_reuse,
 )
 from .promoted_footprint_ledger import (
     LEDGER_FILE_NAME as LEDGER_FILE_NAME,
@@ -577,6 +578,9 @@ def sync_checkout_overlay(
     }
 
 
+_DEFAULT_SYNC_CHECKOUT_OVERLAY = sync_checkout_overlay
+
+
 def sync_checkout_overlay_best_effort(
     checkout_path: str | Path,
     *,
@@ -721,69 +725,61 @@ def refresh_managed_overlays(
                 "errors": [],
             }
 
-    stale_keys: list[str] = []
-    if checkouts is not None:
-        targets = [Path(path).resolve() for path in checkouts]
-    else:
-        targets, stale_keys = _collect_managed_checkouts(
-            anchors=anchors,
-            worktrees=worktrees,
-            retiring=resolved_override is None,
-            suite_root=suite_root,
+    with _snapshot_reuse():
+        stale_keys: list[str] = []
+        if checkouts is not None:
+            targets = [Path(path).resolve() for path in checkouts]
+        else:
+            targets, stale_keys = _collect_managed_checkouts(
+                anchors=anchors,
+                worktrees=worktrees,
+                retiring=resolved_override is None,
+                suite_root=suite_root,
+            )
+
+        ledger_file = ledger_path(effective_suite_root)
+        ledger_snapshot: dict[str, dict[str, Any]] | None = None
+        try:
+            ledger_file.lstat()
+        except FileNotFoundError:
+            ledger_snapshot = {}
+        else:
+            try:
+                with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
+                    ledger_snapshot = _load_ledger_unlocked(ledger_file)
+            except (OSError, TimeoutError, PromotedFootprintOverlayError):
+                ledger_snapshot = None
+
+        batch_trust = (
+            ensure_trust
+            and resolved_override is not None
+            and permissions.ensure_trusted_folder is permissions._DEFAULT_ENSURE_TRUSTED_FOLDER
         )
-
-    ledger_file = ledger_path(effective_suite_root)
-    ledger_snapshot: dict[str, dict[str, Any]] | None = None
-    try:
-        ledger_file.lstat()
-    except FileNotFoundError:
-        ledger_snapshot = {}
-    else:
-        try:
-            with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
-                ledger_snapshot = _load_ledger_unlocked(ledger_file)
-        except (OSError, TimeoutError, PromotedFootprintOverlayError):
-            ledger_snapshot = None
-
-    batch_trust = (
-        ensure_trust
-        and resolved_override is not None
-        and permissions.ensure_trusted_folder is permissions._DEFAULT_ENSURE_TRUSTED_FOLDER
-    )
-    pending_ledger_writes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = (
-        {} if ledger_snapshot is not None else None
-    )
-    results: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-    trust_indices: list[tuple[int, str]] = []
-    total_targets = len(targets)
-    last_heartbeat = time.monotonic()
-    for index, target in enumerate(targets, start=1):
-        now = time.monotonic()
-        if now - last_heartbeat >= 15.0:
-            output._human(f"Refreshing promoted overlays ({index}/{total_targets})...")
-            last_heartbeat = now
-        try:
-            item = sync_checkout_overlay(
+        results, errors, trust_indices, pending_ledger_writes = _run_overlay_sync_batch(
+            targets,
+            sync_one=lambda target, local_pending: sync_checkout_overlay(
                 target,
                 override=resolved_override,
                 suite_root=suite_root,
                 env=env,
                 ensure_trust=False if batch_trust else ensure_trust,
                 _ledger_snapshot=ledger_snapshot,
-                _pending_ledger_writes=pending_ledger_writes,
-            )
-            results.append(item)
-            if batch_trust and item.get("action") in {"stamped", "updated", "unchanged"}:
-                trust_indices.append((len(results) - 1, str(item["checkout"])))
-        except (
-            PromotedFootprintOverlayError,
-            PromotedOverrideError,
-            overlay.KnowledgePluginError,
-            permissions.FolderTrustError,
-            OSError,
-        ) as exc:
-            errors.append({"checkout": str(target), "error": str(exc)})
+                _pending_ledger_writes=local_pending,
+            ),
+            error_types=(
+                PromotedFootprintOverlayError,
+                PromotedOverrideError,
+                overlay.KnowledgePluginError,
+                permissions.FolderTrustError,
+                OSError,
+            ),
+            use_parallel=sync_checkout_overlay is _DEFAULT_SYNC_CHECKOUT_OVERLAY,
+            capture_ledger=ledger_snapshot is not None,
+            batch_trust=batch_trust,
+            on_heartbeat=lambda done_count, total_targets: output._human(
+                f"Refreshing promoted overlays ({done_count}/{total_targets})..."
+            ),
+        )
 
     if batch_trust and trust_indices:
         try:

@@ -214,58 +214,61 @@ def finish(
             output.err(f"Adopted Manager changed during integration: {error}")
             update_events.record("binstubs", "manager-adoption", f"failed: {error}")
             return False
-    overlay_started = time.monotonic()
-    try:
-        from . import promoted_footprint_overlay
+    from . import _promoted_overlay_discovery
 
-        with _selected_payload(payload, environment):
-            overlay_report = promoted_footprint_overlay.refresh_managed_overlays()
-        if overlay_report["errors"]:
-            detail = "; ".join(
-                f"{item['checkout']}: {item['error']}" for item in overlay_report["errors"][:3]
-            )
-            output.warn(f"Promoted-footprint overlay refresh had errors: {detail}")
+    with _promoted_overlay_discovery.snapshot_reuse():
+        overlay_started = time.monotonic()
+        try:
+            from . import promoted_footprint_overlay
+
+            with _selected_payload(payload, environment):
+                overlay_report = promoted_footprint_overlay.refresh_managed_overlays()
+            if overlay_report["errors"]:
+                detail = "; ".join(
+                    f"{item['checkout']}: {item['error']}" for item in overlay_report["errors"][:3]
+                )
+                output.warn(f"Promoted-footprint overlay refresh had errors: {detail}")
+                update_events.record(
+                    "binstubs", "promoted-overlays", f"partial: {detail}",
+                    started=overlay_started, required=False,
+                )
+            elif overlay_report["override_active"] or overlay_report["changed"]:
+                update_events.record(
+                    "binstubs", "promoted-overlays",
+                    f"OK ({overlay_report['processed']} checked, {overlay_report['changed']} updated)",
+                    started=overlay_started, required=False,
+                )
+        except Exception as error:
+            output.warn(f"Promoted-footprint overlay refresh skipped: {error}")
             update_events.record(
-                "binstubs", "promoted-overlays", f"partial: {detail}",
+                "binstubs", "promoted-overlays", f"failed: {error}",
                 started=overlay_started, required=False,
             )
-        elif overlay_report["override_active"] or overlay_report["changed"]:
-            update_events.record(
-                "binstubs", "promoted-overlays",
-                f"OK ({overlay_report['processed']} checked, {overlay_report['changed']} updated)",
-                started=overlay_started, required=False,
-            )
-    except Exception as error:
-        output.warn(f"Promoted-footprint overlay refresh skipped: {error}")
-        update_events.record(
-            "binstubs", "promoted-overlays", f"failed: {error}",
-            started=overlay_started, required=False,
-        )
-    knowledge_overlay_started = time.monotonic()
-    try:
-        from . import knowledge_overlay_refresh
+        knowledge_overlay_started = time.monotonic()
+        try:
+            from . import knowledge_overlay_refresh
 
-        with _selected_payload(payload, environment):
-            knowledge_report = knowledge_overlay_refresh.refresh_paired_overlays()
-        if knowledge_report["errors"]:
-            detail = "; ".join(
-                f"{item['checkout']}: {item['error']}" for item in knowledge_report["errors"][:3]
-            )
-            output.warn(f"Knowledge plugin overlay refresh had errors: {detail}")
+            with _selected_payload(payload, environment):
+                knowledge_report = knowledge_overlay_refresh.refresh_paired_overlays()
+            if knowledge_report["errors"]:
+                detail = "; ".join(
+                    f"{item['checkout']}: {item['error']}" for item in knowledge_report["errors"][:3]
+                )
+                output.warn(f"Knowledge plugin overlay refresh had errors: {detail}")
+                update_events.record(
+                    "binstubs", "knowledge-overlays", f"partial: {detail}",
+                    started=knowledge_overlay_started, required=False,
+                )
+            elif knowledge_report["processed"] or knowledge_report["changed"]:
+                update_events.record(
+                    "binstubs", "knowledge-overlays",
+                    f"OK ({knowledge_report['processed']} checked, {knowledge_report['changed']} updated)",
+                    started=knowledge_overlay_started, required=False,
+                )
+        except Exception as error:
+            output.warn(f"Knowledge plugin overlay refresh skipped: {error}")
             update_events.record(
-                "binstubs", "knowledge-overlays", f"partial: {detail}",
+                "binstubs", "knowledge-overlays", f"failed: {error}",
                 started=knowledge_overlay_started, required=False,
             )
-        elif knowledge_report["processed"] or knowledge_report["changed"]:
-            update_events.record(
-                "binstubs", "knowledge-overlays",
-                f"OK ({knowledge_report['processed']} checked, {knowledge_report['changed']} updated)",
-                started=knowledge_overlay_started, required=False,
-            )
-    except Exception as error:
-        output.warn(f"Knowledge plugin overlay refresh skipped: {error}")
-        update_events.record(
-            "binstubs", "knowledge-overlays", f"failed: {error}",
-            started=knowledge_overlay_started, required=False,
-        )
     return current

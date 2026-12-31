@@ -76,6 +76,8 @@ class ConfigCacheSession:
         self._ttl = ttl
         self._lock = threading.Lock()
         self._entries: dict[Any, tuple[float, Any]] = {}
+        self._inflight: dict[Any, tuple[threading.Event, int, list[Any]]] = {}
+        self._generation = 0
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[ConfigCacheSession]:
@@ -87,22 +89,61 @@ class ConfigCacheSession:
             _current_session.reset(token)
 
     def get_or_compute(self, key: Any, compute: Callable[[], _T]) -> _T:
-        now = time.monotonic()
-        with self._lock:
-            hit = self._entries.get(key)
-            if hit is not None:
-                stamp, value = hit
-                if self._ttl is None or (now - stamp) < self._ttl:
-                    return cast(_T, value)
-        value = compute()
-        with self._lock:
-            self._entries[key] = (now, value)
-        return value
+        tid = threading.get_ident()
+        while True:
+            now = time.monotonic()
+            wait_slot: tuple[threading.Event, list[Any]] | None = None
+            own_slot: tuple[threading.Event, int, list[Any]] | None = None
+            gen = 0
+            with self._lock:
+                hit = self._entries.get(key)
+                if hit is not None:
+                    stamp, value = hit
+                    if self._ttl is None or (now - stamp) < self._ttl:
+                        return cast(_T, value)
+                inflight = self._inflight.get(key)
+                if inflight is not None:
+                    if inflight[1] != tid:
+                        wait_slot = (inflight[0], inflight[2])
+                    else:
+                        # Same-thread re-entrant call: bypass coalescing to avoid self-deadlock.
+                        gen = self._generation
+                else:
+                    own_slot = (threading.Event(), tid, [])
+                    self._inflight[key] = own_slot
+                    gen = self._generation
+            if wait_slot is not None:
+                wait_event, wait_box = wait_slot
+                wait_event.wait()
+                if wait_box:
+                    return cast(_T, wait_box[0])
+                continue
+            try:
+                computed = compute()
+            except BaseException:
+                if own_slot is not None:
+                    with self._lock:
+                        if self._inflight.get(key) is own_slot:
+                            self._inflight.pop(key, None)
+                    own_slot[0].set()
+                raise
+            completed_at = time.monotonic()
+            with self._lock:
+                if self._generation == gen:
+                    self._entries[key] = (completed_at, computed)
+                    if own_slot is not None:
+                        own_slot[2].append(computed)
+                if own_slot is not None and self._inflight.get(key) is own_slot:
+                    self._inflight.pop(key, None)
+            if own_slot is not None:
+                own_slot[0].set()
+            return computed
 
     def invalidate(self) -> None:
         """Drop every cached entry (e.g. after a config file write)."""
         with self._lock:
             self._entries.clear()
+            self._generation += 1
 
 
 @contextlib.contextmanager
