@@ -69,6 +69,7 @@ async def complete_source_start(
     from .config import config_dir
     from .elevated import is_subdaemon
     from .install_paths import install_dir
+    from .relay_recovery import adopt_relay_after_exit, mark_relay_pending
     from .routing_state import (
         ForwardedRouteRefused,
         skip_forwarded_daemon_start,
@@ -84,6 +85,7 @@ async def complete_source_start(
             await asyncio.sleep(.1)
         else:
             return
+        mark_relay_pending(app)
         current, previous = await settled_thread_call(
             _publish_selected_route,
             install_dir(),
@@ -110,12 +112,8 @@ async def complete_source_start(
         table = await settled_thread_call(routing.read_table, config_dir())
         if not isinstance(table, dict) or table.get("active") != current.to_dict():
             return
-        if (
-            app.state.cold_recovery_ready and not app.state.shutting_down
-            and app.state.config.enable_credential_relay
-            and not getattr(app.state, "credential_relay_ready", False)
-        ):
-            await app.state.adopt_relay()
+        if app.state.cold_recovery_ready:
+            await adopt_relay_after_exit(app)
         if previous is not None:
             if app.state.cold_recovery_ready and not app.state.shutting_down:
                 try:
@@ -318,25 +316,39 @@ def _selected_endpoint(core: ModuleType, version: str) -> Endpoint | None:
 
 def _healthy_selected(
     core: ModuleType, version: str, *, pid: int | None = None, port: int | None = None,
-) -> bool:
+) -> tuple[Endpoint, dict[str, Any]] | None:
     endpoint = _selected_endpoint(core, version)
     if endpoint is None or endpoint.pid is None or (
         pid is not None and endpoint.pid != pid
         or port is not None and endpoint.port != port
     ):
-        return False
-    body = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
+        return None
+    body = _healthy_endpoint(core, endpoint)
+    return (endpoint, body) if body is not None else None
+
+
+def _healthy_endpoint(
+    core: ModuleType, endpoint: Endpoint, *, timeout: float | None = None,
+) -> dict[str, Any] | None:
+    if endpoint.pid is None:
+        return None
+    if timeout is None:
+        body = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
+    else:
+        body = core._service_health_on_port(endpoint.port, host=endpoint.client_host, timeout=timeout)
     slot = body.get("slot") if isinstance(body, dict) else None
-    return (
+    if (
         isinstance(body, dict)
-        and body.get("version") == version
+        and body.get("version") == endpoint.version
         and body.get("ready") is True
         and body.get("draining") is not True
         and isinstance(slot, dict) and slot.get("pid") == endpoint.pid
         and slot.get("role") == "active" and slot.get("active") == endpoint.to_dict()
         and core._active_endpoint() == endpoint
         and diagnostics.process_start_time(endpoint.pid) == endpoint.process_start_time
-    )
+    ):
+        return body
+    return None
 
 
 def _route_published_for_candidate(
@@ -385,6 +397,7 @@ def start_selected_source(
     from . import __version__
     from .config import config_dir, load_config
     from .install_paths import install_dir
+    from .relay_recovery import relay_degraded_reason, wait_for_relay
 
     core = _core()
     root = selection_root or install_dir()
@@ -392,11 +405,38 @@ def start_selected_source(
     _check_selection(root, selected)
     if core._active_endpoint_is_forward():
         return False
-    if _healthy_selected(core, __version__):
-        return True
     effective_timeout = default_source_start_timeout() if timeout is None else timeout
     started = time.monotonic()
     deadline = started + effective_timeout
+
+    def verify_relay(
+        observed: tuple[Endpoint, dict[str, Any]], *, lock_fd: int | None = None,
+    ) -> bool:
+        endpoint, health = observed
+        reason = relay_degraded_reason(health)
+        if reason is not None:
+            last_renew = time.monotonic()
+
+            def read_health(timeout: float) -> dict[str, Any] | None:
+                nonlocal last_renew
+                now = time.monotonic()
+                if lock_fd is not None and now - last_renew >= _ENSURE_LOCK_RENEW_INTERVAL_S:
+                    _renew_ensure_lock(core, lock_fd)
+                    last_renew = now
+                _check_selection(root, selected)
+                return _healthy_endpoint(core, endpoint, timeout=timeout)
+
+            reason = wait_for_relay(
+                reason, read_health, deadline=min(deadline, last_renew + 15.0),
+            )
+        if reason is None:
+            return True
+        print(f"agent-bridge: selected source is serving with degraded credential relay ({reason})",
+              file=sys.stderr)
+        return False
+
+    if (observed := _healthy_selected(core, __version__)) is not None:
+        return verify_relay(observed)
 
     def wait(
         *,
@@ -416,12 +456,12 @@ def start_selected_source(
             _check_selection(root, selected)
             if core._active_endpoint_is_forward():
                 return False
-            if _healthy_selected(core, __version__, pid=pid, port=port):
-                return True
+            if (observed := _healthy_selected(core, __version__, pid=pid, port=port)) is not None:
+                return verify_relay(observed, lock_fd=lock_fd)
             exit_code = poll() if callable(poll) else None
             if exit_code is not None:
-                if _healthy_selected(core, __version__, pid=pid, port=port):
-                    return True
+                if (observed := _healthy_selected(core, __version__, pid=pid, port=port)) is not None:
+                    return verify_relay(observed, lock_fd=lock_fd)
                 elapsed = max(0.0, time.monotonic() - started)
                 print(
                     "agent-bridge: selected source generation exited before becoming ready "
@@ -458,8 +498,8 @@ def start_selected_source(
         _check_selection(root, selected)
         if core._active_endpoint_is_forward():
             return False
-        if _healthy_selected(core, __version__):
-            return True
+        if (observed := _healthy_selected(core, __version__)) is not None:
+            return verify_relay(observed, lock_fd=fd)
         if _selected_endpoint(core, __version__) is not None:
             return wait(lock_fd=fd)
         cfg = load_config()

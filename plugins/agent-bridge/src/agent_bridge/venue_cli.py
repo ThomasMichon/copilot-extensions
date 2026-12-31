@@ -256,7 +256,7 @@ def _cmd_deploy(
 
     if getattr(args, "require_live_predecessor", False) and serving is None:
         from .serving_reconcile import (
-            ServingReconcileError, compare_serving_version, observe_serving,
+            ServingReconcileError, compare_serving_version, degraded_serving_result, observe_serving,
             verify_target_protocol,
         )
 
@@ -270,6 +270,13 @@ def _cmd_deploy(
                 raise ServingReconcileError("required cutover has no verified live local predecessor")
             if compare_serving_version(observed.version, __version__) == "current":
                 verify_target_protocol(getattr(observed, "protocol_version", None))
+                if (reason := getattr(observed, "relay_degraded", None)) is not None:
+                    degraded_result = degraded_serving_result(reason)
+                    if getattr(args, "json", False):
+                        _core()._json_out(degraded_result)
+                    else:
+                        print(f"[WARN] Required graceful cutover: {degraded_result['error']}", file=sys.stderr)
+                    sys.exit(1)
                 current_result = {"ok": True, "serving_reconcile": "current", "skipped": False}
                 if getattr(args, "json", False):
                     core = _core()
@@ -670,6 +677,7 @@ def _cmd_deploy(
             print(f"[SKIP] agent-bridge deploy: {forwarded_skip}")
         sys.exit(0)
 
+    active = None
     if res.ok:
         active = routing.read_active_endpoint(config_dir(), verify_listener=False)
         if active is not None and active.pid:
@@ -752,17 +760,29 @@ def _cmd_deploy(
             res.ok = False
             res.error = str(exc)
 
+    from .relay_recovery import RELAY_UNAVAILABLE
+    from .serving_reconcile import verify_cutover_relay
+
+    degraded = None
+    if res.ok and active is not None:
+        degraded = verify_cutover_relay(active, health_timeout=args.health_timeout)
+        if degraded is not None:
+            res.steps.append(f"credential relay degraded: {degraded}")
+            res.ok = False
+            res.error = f"cutover completed with degraded credential relay ({degraded})"
+
     if auto_adopt_request is not None:
         from datetime import datetime, timezone
 
         from .auto_adopt import sanitize_auto_adopt_reason, write_auto_adopt_outcome
 
         final_active = routing.read_active_endpoint(config_dir(), verify_listener=False)
-        safe_reason = (
-            None
-            if res.ok
-            else sanitize_auto_adopt_reason(res.error, rolled_back=bool(res.rolled_back))
-        )
+        safe_reason = None
+        if degraded is not None:
+            safe_reason = RELAY_UNAVAILABLE
+        elif not res.ok:
+            safe_reason = sanitize_auto_adopt_reason(res.error, rolled_back=bool(res.rolled_back))
+        serving_successor = active if degraded is not None else final_active if res.ok else None
         write_auto_adopt_outcome(
             Path(auto_adopt_request["config_root"]),
             {
@@ -770,11 +790,14 @@ def _cmd_deploy(
                 "attempt_id": auto_adopt_request["attempt_id"],
                 "target_version": auto_adopt_request["target_version"],
                 "incumbent_pid": auto_adopt_request["incumbent_pid"],
-                "successor_pid": final_active.pid if res.ok and final_active is not None else None,
+                "successor_pid": serving_successor.pid if serving_successor is not None else None,
                 "successor_generation": (
-                    final_active.generation if res.ok and final_active is not None else None
+                    serving_successor.generation if serving_successor is not None else None
                 ),
-                "outcome": "succeeded" if res.ok else ("rolled_back" if res.rolled_back else "failed"),
+                "outcome": (
+                    "degraded" if degraded is not None else "succeeded" if res.ok
+                    else "rolled_back" if res.rolled_back else "failed"
+                ),
                 "rolled_back": bool(res.rolled_back),
                 "reason": safe_reason,
                 "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -782,12 +805,17 @@ def _cmd_deploy(
         )
 
     if args.json:
-        core._json_out(res.to_dict())
+        payload = res.to_dict()
+        if degraded is not None:
+            payload.update(degraded=True, degraded_reason=RELAY_UNAVAILABLE)
+        core._json_out(payload)
     else:
         for step in res.steps:
             print(f"  - {step}")
         if res.ok:
             print(f"Cutover complete: active daemon now on port {res.new_port}.")
+        elif degraded is not None:
+            print(f"[WARN] Cutover degraded: {res.error}", file=sys.stderr)
         elif res.rolled_back:
             print(f"[WARN] Cutover rolled back: {res.error}", file=sys.stderr)
         else:

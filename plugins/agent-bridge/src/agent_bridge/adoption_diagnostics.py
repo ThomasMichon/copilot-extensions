@@ -645,6 +645,15 @@ def evaluate_adoption(
     selected_version = relaunch.get("selected_version")
     relaunch_status = relaunch.get("status")
 
+    if live_state == "degraded":
+        from .relay_recovery import RELAY_UNAVAILABLE
+
+        return {
+            "state": "degraded",
+            "reason": error or RELAY_UNAVAILABLE,
+            "install_valid": install_valid,
+            "owner_action": owner_action or "agent-bridge service status",
+        }
     if live_state == "forwarded":
         return {
             "state": "forwarded",

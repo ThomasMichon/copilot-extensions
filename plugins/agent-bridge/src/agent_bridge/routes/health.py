@@ -189,10 +189,31 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
     # render process -> slot -> owner -> alive?. Read-only and best-effort; see
     # slot_descriptor's own docstring for why agent-bridge's shape omits the
     # abandoned_passive_reap key agent-dispatch's coordinator publishes.
-    body["slot"] = slot_descriptor(
+    slot = slot_descriptor(
         config_dir(),
         self_retire_status=getattr(request.app.state, "self_retire_status", None),
     )
+    body["slot"] = slot
+    relay = getattr(request.app.state, "credential_relay", None)
+    relay_error = getattr(request.app.state, "credential_relay_error", None)
+    relay_expected = getattr(request.app.state, "credential_relay_expected", False)
+    if relay is not None and not getattr(relay, "running", False):
+        body["credential_relay_ready"] = False
+        relay_expected = True
+        relay_error = relay_error or "listener_stopped"
+    if not body["credential_relay_ready"]:
+        if (
+            not relay_expected
+            and getattr(request.app.state, "passive", False)
+            and slot.get("role") == "active"
+            and getattr(request.app.state, "_relay_needs_probe", True)
+        ):
+            from ..relay_recovery import relay_configured
+
+            relay_expected = relay_configured(request.app)
+        if relay_expected or relay_error:
+            body["credential_relay_expected"] = True
+            body["credential_relay_error"] = str(relay_error or "adoption_pending")
     from ..auto_adopt import snapshot_auto_adopt_status
 
     body["auto_adopt"] = snapshot_auto_adopt_status(request.app.state, Path(config_dir()))

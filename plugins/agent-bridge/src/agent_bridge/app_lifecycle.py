@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 import contextvars
 import functools
 import logging
-import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
@@ -45,75 +44,59 @@ async def settled_thread_call(
     return result
 
 
-async def start_credential_relay(app: FastAPI, *, start_listener: bool = True) -> Any:
+async def start_credential_relay(
+    app: FastAPI, *, start_listener: bool = True, bind_retry_timeout: float = 2.0,
+    bind_retry_initial_delay: float = 0.1, prepared_builder: Any = None,
+) -> Any:
     """Register credential sources and idempotently start the shared listener."""
     from .app import _run_in_daemon_thread
     from .relay_activation import RelayOwnershipLost, observe_owner
+    from .relay_recovery import activate_relay, recovery_owner, relay_configured, relay_not_required
+
     run_in_daemon_thread: Callable[..., Awaitable[object]] = _run_in_daemon_thread
 
+    if start_listener and not relay_configured(app):
+        relay_not_required(app)
+        return None
+    if start_listener and getattr(app.state, "shutting_down", False):
+        raise RelayOwnershipLost("relay frontend is shutting down")
+    ownership = (recovery_owner(app) or observe_owner(app)) if start_listener else None
+    if ownership is not None:
+        ownership.verify(app)
     existing = getattr(app.state, "credential_relay", None)
     if start_listener and existing is not None and getattr(existing, "running", False):
         return existing
-    relay_server = None
     try:
         from credential_relay import RelayBuilder
 
         from .agent_registry import register_credential_sources
         from .http_provider_sources import register_http_credential_sources
-
-        try:
-            ownership = observe_owner(app) if start_listener else None
-        except RelayOwnershipLost:
-            if not getattr(app.state, "passive", False):
-                raise
-            start_listener = False
-            ownership = None
+    except ImportError:
+        relay_not_required(app)
+        log.debug("credential-relay lib not installed -- credential relay disabled")
+        return None
+    builder = (
+        prepared_builder if prepared_builder is not None
+        else getattr(app.state, "_prepared_relay_builder", None)
+    ) if start_listener else None
+    if builder is None:
         builder = RelayBuilder()
         register_sources = register_credential_sources if start_listener else register_http_credential_sources
         await run_in_daemon_thread(register_sources, builder)
         manager = getattr(app.state, "session_manager", None)
         if manager is not None and manager._remote_credential_policy is not None:
             manager._remote_credential_policy.register_sources(builder.http_sources)
-        if not start_listener:
-            return None
-        if builder.empty:
-            log.debug("No credential-relay sources registered -- relay disabled")
-            return None
-        with ownership.activation(app) if ownership is not None else nullcontext():
-            relay_server = builder.build()
-            try:
-                await relay_server.start(reclaim=False)
-                from .relay_state import set_live_relay_port
-                set_live_relay_port(relay_server.port, strict=True)
-                app.state.credential_relay = relay_server
-            except BaseException:
-                await relay_server.stop()
-                raise
-        log.info(
-            "Credential relay started on port %d (%d sources)",
-            relay_server.port, len(builder.sources),
-        )
-        return relay_server
-    except RelayOwnershipLost:
-        log.info("Prepared credential relay discarded after frontend reselection")
-    except ImportError:
-        log.debug("credential-relay lib not installed -- credential relay disabled")
-    except OSError as exc:
-        # A bind conflict leaves tunneled authentication unavailable.
-        port = getattr(relay_server, "port", None) or "9857"
-        log.error(
-            "Credential relay FAILED to bind (port %s): %s -- CodeSpace git/ADO "
-            "auth over the tunnel will NOT work until this is resolved. Check "
-            "for a stray process holding the relay port and restart the daemon "
-            "(agent-bridge service restart).",
-            port, exc,
-        )
-        print(
-            f"[agent-bridge] ERROR: credential relay failed to bind on port "
-            f"{port}: {exc} -- CodeSpace auth will be broken until resolved.",
-            file=sys.stderr,
-        )
-    return None
+    if not start_listener:
+        return None
+    if builder.empty:
+        relay_not_required(app)
+        return None
+    app.state.credential_relay_expected = True
+    app.state._prepared_relay_builder = builder
+    return await activate_relay(
+        app, builder, ownership, bind_retry_timeout=bind_retry_timeout,
+        bind_retry_initial_delay=bind_retry_initial_delay,
+    )
 
 
 def writer_running(db: Database) -> bool:
@@ -235,6 +218,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             async with _lifespan(app):
                 from .auto_adopt import arm_auto_adopt
+                from .relay_recovery import relay_configured, watch_relay_predecessor
 
                 auto_adopt_task = arm_auto_adopt(app, getattr(app.state, "loop_governance", None))
                 hygiene_task = asyncio.create_task(
@@ -242,6 +226,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     name="bridge-daemon-hygiene",
                 )
                 fed_promote_task: asyncio.Task[None] | None = None
+                relay_predecessor_task: asyncio.Task[None] | None = None
+                if relay_configured(app) and (
+                    getattr(app.state, "passive", False)
+                    or getattr(app.state, "relay_predecessor", None) is not None
+                ):
+                    relay_predecessor_task = asyncio.create_task(
+                        watch_relay_predecessor(app), name="bridge-relay-predecessor-watch",
+                    )
                 cfg = getattr(app.state, "config", None)
                 fed_cfg = getattr(cfg, "federation", None)
                 if fed_cfg is not None and fed_cfg.is_active:
@@ -261,6 +253,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 try:
                     yield
                 finally:
+                    if relay_predecessor_task is not None:
+                        relay_predecessor_task.cancel()
+                        try:
+                            await relay_predecessor_task
+                        except asyncio.CancelledError:
+                            pass
                     if auto_adopt_task is not None:
                         auto_adopt_task.cancel()
                         try:

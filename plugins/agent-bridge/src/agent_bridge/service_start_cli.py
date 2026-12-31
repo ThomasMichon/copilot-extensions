@@ -307,6 +307,7 @@ def _run_start(
 
     stale_forward: dict[str, Any] | None = None
     reason = ""
+    configured_relay = bool(cfg.enable_credential_relay)
     if passive:
         cfg.enable_credential_relay = False
     elif core._active_endpoint_is_forward():
@@ -395,6 +396,7 @@ def _run_start(
         logging.getLogger("agent-bridge").warning(message)
 
     app = create_app(config=cfg, token=token)
+    app.state.configured_enable_credential_relay = configured_relay
     if runtime_origins is not None:
         app.state.runtime_origins = runtime_origins
     app.state.single_instance = singleton

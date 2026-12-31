@@ -648,6 +648,7 @@ def evaluate_serving_identity(
     )
 
     from .adoption_diagnostics import evaluate_adoption, inspect_relaunch_selection
+    from .relay_recovery import RELAY_UNAVAILABLE, relay_degraded_reason
 
     relaunch_selection = inspect_relaunch_selection(
         install_root=resolved_root if resolved_root is not None else install_root,
@@ -667,6 +668,9 @@ def evaluate_serving_identity(
     elif slot_role != "active" or routed_cmp["status"] != "match":
         adoption_live_state = "unknown"
         adoption_error = "routed_active_unverified"
+    elif relay_degraded_reason(info) is not None:
+        adoption_live_state = "degraded"
+        adoption_error = RELAY_UNAVAILABLE
     else:
         adoption_live_state = "serving"
     adoption = evaluate_adoption(
@@ -908,8 +912,12 @@ def print_status_health(
     info: dict[str, Any], *, base: str = "", forwarded: bool = False,
 ) -> None:
     """Print human-readable daemon health, explicit identity line, and any skew warning."""
+    from .relay_recovery import relay_degraded_reason
+
     svc = info.get("service", "agent-bridge")
-    if base:
+    if (reason := relay_degraded_reason(info)) is not None:
+        print(f"[WARN] agent-bridge is running (degraded: credential relay unavailable -- {reason})")
+    elif base:
         print(f"[OK] agent-bridge is running -- {svc} ({base})")
     else:
         print(f"[OK] agent-bridge is running -- {svc}")

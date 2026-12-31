@@ -23,6 +23,7 @@ async def test_relay_preparation_cannot_activate_a_demoted_frontend(
 ) -> None:
     import credential_relay
     from agent_bridge import app as app_module, relay_state
+    from agent_bridge.relay_activation import RelayOwnershipLost
     from agent_bridge.app_lifecycle import start_credential_relay
 
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
@@ -74,11 +75,13 @@ async def test_relay_preparation_cannot_activate_a_demoted_frontend(
         calls.append("publish")
 
     monkeypatch.setattr(relay_state, "set_live_relay_port", publish)
-    result = await start_credential_relay(app)
     if change == "none":
+        result = await start_credential_relay(app)
         assert result is not None and calls == ["prepare", "build", "bind", "publish"]
     else:
-        assert result is None and calls == ["prepare"]
+        with pytest.raises(RelayOwnershipLost):
+            await start_credential_relay(app)
+        assert calls == ["prepare"]
         assert not hasattr(app.state, "credential_relay")
 
 
