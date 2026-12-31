@@ -27,6 +27,7 @@ from .db import Database
 from .heartbeat_loop import HeartbeatHooks, run_heartbeat_loop
 from .loop_governance import LoopGovernance
 from .owned_passes import cancel_all as cancel_owned_passes
+from .relay_activation import RelayOwnershipLost
 from .relay_recovery import arm_relay_recovery, stop_relay_recovery
 from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
@@ -381,9 +382,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                         "HTTP credential sources remain available"
                     )
                 else:
-                    await _ensure_relay(bind_retry_timeout=0.0 if previous_endpoint else None)
-                    if previous_endpoint is None and app.state.credential_relay_expected:
-                        arm_relay_recovery(app)
+                    try:
+                        await _ensure_relay(bind_retry_timeout=0.0 if previous_endpoint else None)
+                    except RelayOwnershipLost:
+                        log.info("Prepared credential relay discarded after frontend reselection")
+                    else:
+                        if previous_endpoint is None and app.state.credential_relay_expected:
+                            arm_relay_recovery(app)
 
                 session_count = len(mgr.list_sessions())
                 app.state.readiness_error = None

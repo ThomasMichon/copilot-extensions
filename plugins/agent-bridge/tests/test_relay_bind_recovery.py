@@ -592,7 +592,7 @@ def test_deploy_retries_unverified_initial_health_and_stays_degraded_if_unconfir
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["lease", "cleanup"])
+@pytest.mark.parametrize("failure", ["lease", "cleanup", "reselected"])
 async def test_background_readiness_records_terminal_relay_failure_without_retrying_topology(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
@@ -601,7 +601,11 @@ async def test_background_readiness_records_terminal_relay_failure_without_retry
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "absent-projects.yaml"))
     monkeypatch.setattr(relay_state, "_live_relay_port", None)
-    monkeypatch.setattr(agent_registry, "register_credential_sources", lambda _: None)
+    def register_sources(_builder: object) -> None:
+        if failure == "reselected":
+            publish(tmp_path)
+
+    monkeypatch.setattr(agent_registry, "register_credential_sources", register_sources)
     resolver_calls = 0
 
     def counting_resolver(_cfg: ServiceConfig) -> AgentResolver:
@@ -660,10 +664,13 @@ async def test_background_readiness_records_terminal_relay_failure_without_retry
         health = (await client.get("/health")).json()
         assert health["ready"] is True
         assert health["credential_relay_ready"] is False
+        assert app.state._relay_recovery_task is None
+        if failure == "reselected":
+            assert bind_calls == 0
+            return
         assert health["credential_relay_expected"] is True
         expected_prefix = "lease_failed:" if failure == "lease" else "cleanup_failed:"
         assert health["credential_relay_error"].startswith(expected_prefix)
-        assert app.state._relay_recovery_task is None
         if failure == "cleanup":
             assert app.state._relay_activation_blocked is True
             assert bind_calls == 1
