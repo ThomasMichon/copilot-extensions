@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import gc
 import multiprocessing
 import os
 import socket
 import sqlite3
 import sys
+import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -24,10 +26,12 @@ from zdd.private_unix import UnixChannel, UnixListener, connect
 
 from agent_dispatch import queue_writer_epoch
 from agent_dispatch.coordinator_writer_stores import CoordinatorWriterStores
+from agent_dispatch.core_v2.admission import has_configured_pool_cohort
 from agent_dispatch.core_v2.runtime import create_supervisor_v2
 from agent_dispatch.core_v2.store import TaskStoreV2
 from agent_dispatch.core_v2.supervisor import KeyedBridgeClient
 from agent_dispatch.legacy_writer_admission import FirstEnrollmentAdmission
+from agent_dispatch.legacy_sqlite_connection import open_legacy_connection
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
 from agent_dispatch.queue_writer_epoch import (
@@ -281,3 +285,117 @@ def test_drain_timeout_never_closes_and_failed_callback_is_not_replayed() -> Non
         admission.close_admission(_ATTEMPT, Deadline(2), failed_close)
     with pytest.raises(WriterEpochRefused, match="closure has not settled"):
         admission.require_closed(_ATTEMPT)
+
+
+@pytest.mark.parametrize("writer", ["coordinator-pool", "supervisor-store", "steering", "relay"])
+def test_native_enrollment_excludes_packaged_sqlite_handles(tmp_path: Path, writer: str) -> None:
+    writers = _prepare(tmp_path)
+    identities = writers.identities()
+    epochs = (writers.queue, *writers.side_epochs)
+    members = tuple(zip((epoch.database for epoch in epochs), identities, strict=True))
+    with ExitStack() as stack:
+        if writer == "coordinator-pool":
+            queue = stack.enter_context(closing(TaskQueue(writers.queue.database, reuse_connections=True)))
+            queue.create("retained", repo=_REPO)
+        elif writer == "supervisor-store":
+            stack.enter_context(closing(TaskStoreV2(writers.queue.database)))
+        elif writer == "steering":
+            stack.enter_context(WorktreeSteerStore(epochs[1].database)._connect())
+        else:
+            stack.enter_context(WorktreeStatusRelayStore(epochs[2].database)._connect())
+        with pytest.raises(WriterEpochRefused, match="custody is unavailable"):
+            enroll_writer_epochs(
+                members, generation=1, attempt=_ATTEMPT,
+                authorize_enrollment=lambda: pytest.fail("live SQLite writer must preclude authorization"),
+            )
+        assert not any(queue_writer_epoch._lock_file(epoch.database).exists() for epoch in epochs)
+
+    def authorize() -> None:
+        # A competing launcher may arrive before the first epoch marker exists.
+        with pytest.raises(WriterEpochRefused, match="custody is unavailable"):
+            TaskQueue(writers.queue.database)
+        with pytest.raises(WriterEpochRefused, match="custody is unavailable"):
+            TaskStoreV2(writers.queue.database)
+        with pytest.raises(WriterEpochRefused, match="custody is unavailable"):
+            has_configured_pool_cohort(writers.queue.database)
+        with pytest.raises(WriterEpochRefused, match="custody is unavailable"):
+            advance_writer_epoch(writers.queue.database, previous=None, successor=1)
+        with pytest.raises(WriterEpochRefused, match="custody is unavailable"):
+            with WorktreeSteerStore(epochs[1].database)._connect():
+                pytest.fail("replacement steering writer admitted")
+        with pytest.raises(WriterEpochRefused, match="custody is unavailable"):
+            with WorktreeStatusRelayStore(epochs[2].database)._connect():
+                pytest.fail("replacement relay writer admitted")
+
+    enroll_writer_epochs(members, generation=1, attempt=_ATTEMPT, authorize_enrollment=authorize)
+    with writers.checkout(identities):
+        pass
+
+
+def _seed_cursor_database(database: Path) -> None:
+    with closing(open_legacy_connection(database, isolation_level=None)) as connection:
+        connection.executescript("CREATE TABLE sample (value INT); INSERT INTO sample VALUES (1), (2)")
+
+
+def _cursor_values(database: Path) -> list[int]:
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        return [row[0] for row in connection.execute("SELECT value FROM sample ORDER BY value")]
+
+
+def test_ordinary_close_settles_returning_before_epoch_publication(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    _seed_cursor_database(database)
+    with closing(open_legacy_connection(database, isolation_level=None)) as connection:
+        cursor = connection.execute("UPDATE sample SET value = value + 10 RETURNING value")
+        with pytest.raises(WriterEpochRefused, match="custody"):
+            advance_writer_epoch(database, previous=None, successor=1)
+        connection.close()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            cursor.fetchone()
+        assert _cursor_values(database) == [11, 12]
+        advance_writer_epoch(database, previous=None, successor=1)
+    del cursor
+    gc.collect()
+    assert _cursor_values(database) == [11, 12]
+
+
+def test_connection_and_live_returning_cursor_collect_without_leaking_admission(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    _seed_cursor_database(database)
+
+    def abandon() -> weakref.ReferenceType[sqlite3.Connection]:
+        connection = open_legacy_connection(database, isolation_level=None)
+        cursor = connection.execute("UPDATE sample SET value = value + 10 RETURNING value")
+        connection.row_factory = lambda *_: cursor  # Deliberately retain a cursor/connection cycle.
+        return weakref.ref(connection)
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        reference = threads.submit(abandon).result(timeout=2)
+    gc.collect()
+    assert reference() is None
+    advance_writer_epoch(database, previous=None, successor=1)
+    assert _cursor_values(database) == [11, 12]
+
+
+def test_ordinary_writer_preserves_native_thread_affinity(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    _seed_cursor_database(database)
+    with closing(open_legacy_connection(database)) as connection, ThreadPoolExecutor(max_workers=1) as threads:
+        cursor = connection.execute("SELECT value FROM sample ORDER BY value")
+        borrowed_operations = (
+            lambda: cursor.execute("UPDATE sample SET value=100"),
+            cursor.fetchone,
+            lambda: next(cursor),
+            cursor.close,
+            connection.commit,
+            connection.rollback,
+            connection.close,
+            lambda: setattr(connection, "isolation_level", None),
+        )
+        for operation in borrowed_operations:
+            with pytest.raises(sqlite3.ProgrammingError, match="another thread"):
+                threads.submit(operation).result(timeout=2)
+        assert cursor.fetchall() == [(1,), (2,)]
+        connection.execute("UPDATE sample SET value = value + 10")
+        connection.commit()
+    assert _cursor_values(database) == [11, 12]

@@ -1,0 +1,9 @@
+{
+  "comment": "Exclude live and replacement Dispatch SQLite writers during first enrollment",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

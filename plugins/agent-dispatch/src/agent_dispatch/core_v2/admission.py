@@ -14,6 +14,7 @@ from ..action_controls import action_inhibited
 from ..admission_holds import STATE_NAME as HOLDS_STATE_NAME, inhibited as scoped_hold_inhibited, read_holds
 from ..identity import canonicalize_remote
 from ..install_paths import install_dir
+from ..legacy_sqlite_connection import open_legacy_connection
 from ..overrides import load_overrides, overridden_off_ids
 from ..queue_common import machine_matches
 from ..queue_execution_handoff import closed_execution
@@ -107,7 +108,7 @@ def _ensure_pre_marker_v2_migrated(path: Path) -> None:
     require_unenrolled_queue(path)
     if not path.exists():
         return
-    conn = sqlite3.connect(str(path))
+    conn = open_legacy_connection(path)
     conn.row_factory = sqlite3.Row
     try:
         if not has_table(conn, "tasks"):
@@ -137,7 +138,7 @@ def has_retained_v2_work(
     if not path.exists():
         return False
     _ensure_pre_marker_v2_migrated(path)
-    conn = sqlite3.connect(str(path))
+    conn = open_legacy_connection(path)
     conn.row_factory = sqlite3.Row
     try:
         if not has_table(conn, "tasks"):
@@ -593,7 +594,7 @@ def has_configured_pool_cohort(db_path: Path | str) -> bool:
     path = Path(db_path)
     if not path.exists():
         return False
-    conn = sqlite3.connect(str(path))
+    conn = open_legacy_connection(path)
     conn.row_factory = sqlite3.Row
     try:
         if has_table(conn, "pool_catalog_clock"):
@@ -631,7 +632,7 @@ def has_retained_legacy_work(
     if not path.exists():
         return False
     _ensure_pre_marker_v2_migrated(path)
-    conn = sqlite3.connect(str(path))
+    conn = open_legacy_connection(path)
     conn.row_factory = sqlite3.Row
     try:
         if not has_table(conn, "tasks"):

@@ -99,6 +99,8 @@ def test_legacy_startup_cannot_open_an_enrolled_queue(tmp_path: Path, markers: s
         server.build_app(Config(db_path=str(database)))
     with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
         TaskStoreV2(database)
+    with pytest.raises(WriterEpochRefused, match="ordinary startup refused"):
+        TaskQueue(database)
     after = database.stat()
     assert (after.st_ino, after.st_mtime_ns, after.st_mode) == (before.st_ino, before.st_mtime_ns, before.st_mode)
 
@@ -237,8 +239,10 @@ def test_epoch_cannot_authorize_a_replacement_database(tmp_path: Path) -> None:
                 pytest.fail("replacement admitted while a real idle WAL handle survived")
         queue.close()
         with hold_queue_replacement(database, expected_epoch=1):
+            replacement = tmp_path / "replacement.db"
+            TaskQueue(replacement).close()
             database.rename(tmp_path / "prior.db")
-            TaskQueue(database).close()
+            replacement.rename(database)
     finally:
         queue.close()
     with pytest.raises(WriterEpochRefused, match="stale"):
@@ -390,7 +394,8 @@ def test_epoch_checkout_durability_work_stays_constant_with_pool_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database = tmp_path / "tasks.db"
-    ordinary = TaskQueue(database, reuse_connections=True)
+    ordinary = TaskQueue(tmp_path / "ordinary.db", reuse_connections=True)
+    TaskQueue(database).close()
     advance_writer_epoch(database, previous=None, successor=1)
     guarded = EpochTaskQueue(QueueWriterEpoch(database, 1), reuse_connections=True)
     sync = os.fsync
