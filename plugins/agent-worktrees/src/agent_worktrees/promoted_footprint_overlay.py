@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import contextvars
 import json
 import os
 import stat
@@ -35,6 +36,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,7 @@ from ._promoted_overlay_discovery import (
     list_live_git_worktrees as _list_live_git_worktrees_impl,
     resolve_git_common_dir as _resolve_git_common_dir,
     resolve_local_pair_worktree as _resolve_local_pair_worktree,
+    snapshot_reuse as _snapshot_reuse,
 )
 from .promoted_footprint_ledger import (
     LEDGER_FILE_NAME as LEDGER_FILE_NAME,
@@ -577,6 +580,9 @@ def sync_checkout_overlay(
     }
 
 
+_DEFAULT_SYNC_CHECKOUT_OVERLAY = sync_checkout_overlay
+
+
 def sync_checkout_overlay_best_effort(
     checkout_path: str | Path,
     *,
@@ -721,69 +727,150 @@ def refresh_managed_overlays(
                 "errors": [],
             }
 
-    stale_keys: list[str] = []
-    if checkouts is not None:
-        targets = [Path(path).resolve() for path in checkouts]
-    else:
-        targets, stale_keys = _collect_managed_checkouts(
-            anchors=anchors,
-            worktrees=worktrees,
-            retiring=resolved_override is None,
-            suite_root=suite_root,
-        )
-
-    ledger_file = ledger_path(effective_suite_root)
-    ledger_snapshot: dict[str, dict[str, Any]] | None = None
-    try:
-        ledger_file.lstat()
-    except FileNotFoundError:
-        ledger_snapshot = {}
-    else:
-        try:
-            with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
-                ledger_snapshot = _load_ledger_unlocked(ledger_file)
-        except (OSError, TimeoutError, PromotedFootprintOverlayError):
-            ledger_snapshot = None
-
-    batch_trust = (
-        ensure_trust
-        and resolved_override is not None
-        and permissions.ensure_trusted_folder is permissions._DEFAULT_ENSURE_TRUSTED_FOLDER
-    )
-    pending_ledger_writes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = (
-        {} if ledger_snapshot is not None else None
-    )
-    results: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-    trust_indices: list[tuple[int, str]] = []
-    total_targets = len(targets)
-    last_heartbeat = time.monotonic()
-    for index, target in enumerate(targets, start=1):
-        now = time.monotonic()
-        if now - last_heartbeat >= 15.0:
-            output._human(f"Refreshing promoted overlays ({index}/{total_targets})...")
-            last_heartbeat = now
-        try:
-            item = sync_checkout_overlay(
-                target,
-                override=resolved_override,
+    with _snapshot_reuse():
+        stale_keys: list[str] = []
+        if checkouts is not None:
+            targets = [Path(path).resolve() for path in checkouts]
+        else:
+            targets, stale_keys = _collect_managed_checkouts(
+                anchors=anchors,
+                worktrees=worktrees,
+                retiring=resolved_override is None,
                 suite_root=suite_root,
-                env=env,
-                ensure_trust=False if batch_trust else ensure_trust,
-                _ledger_snapshot=ledger_snapshot,
-                _pending_ledger_writes=pending_ledger_writes,
             )
-            results.append(item)
-            if batch_trust and item.get("action") in {"stamped", "updated", "unchanged"}:
-                trust_indices.append((len(results) - 1, str(item["checkout"])))
-        except (
-            PromotedFootprintOverlayError,
-            PromotedOverrideError,
-            overlay.KnowledgePluginError,
-            permissions.FolderTrustError,
-            OSError,
-        ) as exc:
-            errors.append({"checkout": str(target), "error": str(exc)})
+
+        ledger_file = ledger_path(effective_suite_root)
+        ledger_snapshot: dict[str, dict[str, Any]] | None = None
+        try:
+            ledger_file.lstat()
+        except FileNotFoundError:
+            ledger_snapshot = {}
+        else:
+            try:
+                with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
+                    ledger_snapshot = _load_ledger_unlocked(ledger_file)
+            except (OSError, TimeoutError, PromotedFootprintOverlayError):
+                ledger_snapshot = None
+
+        batch_trust = (
+            ensure_trust
+            and resolved_override is not None
+            and permissions.ensure_trusted_folder is permissions._DEFAULT_ENSURE_TRUSTED_FOLDER
+        )
+        pending_ledger_writes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = (
+            {} if ledger_snapshot is not None else None
+        )
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        trust_indices: list[tuple[int, str]] = []
+        total_targets = len(targets)
+        last_heartbeat = time.monotonic()
+
+        def _maybe_heartbeat(done_count: int) -> None:
+            nonlocal last_heartbeat
+            now = time.monotonic()
+            if now - last_heartbeat >= 15.0:
+                output._human(f"Refreshing promoted overlays ({done_count}/{total_targets})...")
+                last_heartbeat = now
+
+        if len(targets) <= 1 or sync_checkout_overlay is not _DEFAULT_SYNC_CHECKOUT_OVERLAY:
+            for index, target in enumerate(targets, start=1):
+                _maybe_heartbeat(index)
+                try:
+                    item = sync_checkout_overlay(
+                        target,
+                        override=resolved_override,
+                        suite_root=suite_root,
+                        env=env,
+                        ensure_trust=False if batch_trust else ensure_trust,
+                        _ledger_snapshot=ledger_snapshot,
+                        _pending_ledger_writes=pending_ledger_writes,
+                    )
+                    results.append(item)
+                    if batch_trust and item.get("action") in {"stamped", "updated", "unchanged"}:
+                        trust_indices.append((len(results) - 1, str(item["checkout"])))
+                except (
+                    PromotedFootprintOverlayError,
+                    PromotedOverrideError,
+                    overlay.KnowledgePluginError,
+                    permissions.FolderTrustError,
+                    OSError,
+                ) as exc:
+                    errors.append({"checkout": str(target), "error": str(exc)})
+        else:
+            def _sync_one(
+                target: Path,
+            ) -> tuple[
+                dict[str, Any] | None,
+                dict[str, str] | None,
+                dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None,
+            ]:
+                local_pending: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = (
+                    {} if ledger_snapshot is not None else None
+                )
+                try:
+                    item = sync_checkout_overlay(
+                        target,
+                        override=resolved_override,
+                        suite_root=suite_root,
+                        env=env,
+                        ensure_trust=False if batch_trust else ensure_trust,
+                        _ledger_snapshot=ledger_snapshot,
+                        _pending_ledger_writes=local_pending,
+                    )
+                    return item, None, local_pending
+                except (
+                    PromotedFootprintOverlayError,
+                    PromotedOverrideError,
+                    overlay.KnowledgePluginError,
+                    permissions.FolderTrustError,
+                    OSError,
+                ) as exc:
+                    return None, {"checkout": str(target), "error": str(exc)}, local_pending
+
+            ordered: list[
+                tuple[
+                    dict[str, Any] | None,
+                    dict[str, str] | None,
+                    dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None,
+                ]
+            ] = [(None, None, None)] * total_targets
+            workers = min(8, total_targets)
+            completed = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                in_flight: dict[
+                    Future[
+                        tuple[
+                            dict[str, Any] | None,
+                            dict[str, str] | None,
+                            dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None,
+                        ]
+                    ],
+                    int,
+                ] = {}
+                next_idx = 0
+                while next_idx < total_targets or in_flight:
+                    while next_idx < total_targets and len(in_flight) < workers * 2:
+                        ctx = contextvars.copy_context()
+                        fut = pool.submit(ctx.run, _sync_one, targets[next_idx])
+                        in_flight[fut] = next_idx
+                        next_idx += 1
+                    remaining = max(0.05, 15.0 - (time.monotonic() - last_heartbeat))
+                    done, _ = wait(in_flight, timeout=remaining, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        idx = in_flight.pop(fut)
+                        ordered[idx] = fut.result()
+                        completed += 1
+                    _maybe_heartbeat(completed)
+            for item, err, local_pending in ordered:
+                if pending_ledger_writes is not None and local_pending:
+                    pending_ledger_writes.update(local_pending)
+                if item is not None:
+                    results.append(item)
+                    if batch_trust and item.get("action") in {"stamped", "updated", "unchanged"}:
+                        trust_indices.append((len(results) - 1, str(item["checkout"])))
+                if err is not None:
+                    errors.append(err)
 
     if batch_trust and trust_indices:
         try:

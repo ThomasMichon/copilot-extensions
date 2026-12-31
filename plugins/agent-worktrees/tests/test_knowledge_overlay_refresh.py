@@ -1001,6 +1001,27 @@ def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_s
     assert real_head_probe is not None
 
 
+def test_has_knowledge_overlay_marker_skips_promoted_only_overlays_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import knowledge_overlay as ko
+
+    missing = tmp_path / "missing.json"
+    assert kor._has_knowledge_overlay_marker(missing) is False
+
+    promoted_only = tmp_path / "promoted.json"
+    promoted_only.write_text('{"extraKnownMarketplaces": {"copilot-extensions": {}}}\n', encoding="utf-8")
+    assert kor._has_knowledge_overlay_marker(promoted_only) is False
+
+    with_marker = tmp_path / "knowledge.json"
+    with_marker.write_text(f'{{"{ko._OVERLAY_KEY}": {{"marketplaces": {{}}}}}}\n', encoding="utf-8")
+    assert kor._has_knowledge_overlay_marker(with_marker) is True
+
+    oversized = tmp_path / "oversized.json"
+    oversized.write_bytes(b" " * ((1 << 20) + 1))
+    assert kor._has_knowledge_overlay_marker(oversized) is True
+
+
 def test_assert_untracked_uses_dirc_v2_fast_path_and_refuses_tracked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

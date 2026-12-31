@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import os
+import stat
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -11,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from . import config as cfg
-from . import installer, knowledge_plugins, output, repos, state_root, tracking
+from . import installer, knowledge_overlay, knowledge_plugins, output, repos, state_root, tracking
 from ._promoted_overlay_discovery import is_local_admitted_record, load_config_cached, snapshot_reuse
+
+_DEFAULT_LOAD_CONFIG_CACHED = load_config_cached
 from .promoted_footprint_ledger import PromotedFootprintOverlayError, _normalize_key
 from .promoted_footprint_overlay import (
     _SETTINGS_REL,
@@ -38,6 +41,19 @@ def _key_matches_root(target: str, root: str) -> bool:
         return True
     prefix = root if root.endswith(os.sep) else root + os.sep
     return target.startswith(prefix)
+
+
+def _has_knowledge_overlay_marker(settings_path: Path) -> bool:
+    """Return True if ``settings_path`` carries a managed knowledge-overlay marker (fail closed)."""
+    try:
+        info = settings_path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > 1 << 20:
+            return True
+        return knowledge_overlay._OVERLAY_KEY in settings_path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def _is_bare_git_repo(path: Path) -> bool:
@@ -199,7 +215,7 @@ def compose_for_record_best_effort(
         }
     # Only touch checkouts that are currently paired or carry a managed marker to retire.
     settings_path = harness_path / _SETTINGS_REL
-    if not record.is_paired and not settings_path.is_file():
+    if not record.is_paired and not _has_knowledge_overlay_marker(settings_path):
         return {
             "action": "no-op",
             "paired": False,
@@ -295,20 +311,22 @@ def refresh_paired_overlays(
             last_heartbeat = now
 
     with snapshot_reuse():
-        for repo_name in _discover_tracked_repo_names():
-            _maybe_heartbeat(f"{len(pending)} queued")
+        repo_names = _discover_tracked_repo_names()
+
+        def _discover_repo(repo_name: str) -> list[tuple[str, Path, tracking.WorktreeRecord, cfg.Config]]:
+            found: list[tuple[str, Path, tracking.WorktreeRecord, cfg.Config]] = []
             try:
                 records = tracking.list_records(
                     cfg.tracking_dir(repo_name), copy_records=False,
                 )
             except Exception:
-                continue
+                return found
             if not records:
-                continue
+                return found
             project_config: cfg.Config | None = None
             config_loaded = False
+            local_seen: set[str] = set()
             for record in records:
-                _maybe_heartbeat(f"{len(pending)} queued")
                 if record.pair_role == "knowledge" or not record.worktree_path:
                     continue
                 if record.status in {"finalizing", "complete", "completed", "finalized", "archived"}:
@@ -319,10 +337,10 @@ def refresh_paired_overlays(
                 harness_key = _normalize_key(harness_path)
                 if filter_keys is not None and harness_key not in filter_keys:
                     continue
-                if harness_key in seen_harnesses:
+                if harness_key in local_seen:
                     continue
                 settings_path = harness_path / _SETTINGS_REL
-                if not record.is_paired and not settings_path.is_file():
+                if not record.is_paired and not _has_knowledge_overlay_marker(settings_path):
                     continue
                 if not config_loaded:
                     project_config = load_config_cached(repo_name, loaded_configs)
@@ -331,8 +349,36 @@ def refresh_paired_overlays(
                     continue
                 if not is_local_admitted_record(record, project_config):
                     continue
-                seen_harnesses.add(harness_key)
-                pending.append((harness_path, record, project_config))
+                local_seen.add(harness_key)
+                found.append((harness_key, harness_path, record, project_config))
+            return found
+
+        if len(repo_names) <= 1 or load_config_cached is not _DEFAULT_LOAD_CONFIG_CACHED:
+            repo_groups = [_discover_repo(rn) for rn in repo_names]
+        else:
+            repo_groups = [[] for _ in repo_names]
+            d_workers = min(4, len(repo_names))
+            with ThreadPoolExecutor(max_workers=d_workers) as pool:
+                d_flight: dict[Future[list[tuple[str, Path, tracking.WorktreeRecord, cfg.Config]]], int] = {}
+                next_r = 0
+                queued_so_far = 0
+                while next_r < len(repo_names) or d_flight:
+                    while next_r < len(repo_names) and len(d_flight) < d_workers * 2:
+                        ctx = contextvars.copy_context()
+                        d_flight[pool.submit(ctx.run, _discover_repo, repo_names[next_r])] = next_r
+                        next_r += 1
+                    rem = max(0.05, 15.0 - (time.monotonic() - last_heartbeat))
+                    done_r, _ = wait(d_flight, timeout=rem, return_when=FIRST_COMPLETED)
+                    for fut in done_r:
+                        ridx = d_flight.pop(fut)
+                        repo_groups[ridx] = fut.result()
+                        queued_so_far += len(repo_groups[ridx])
+                    _maybe_heartbeat(f"{queued_so_far} queued")
+        for group in repo_groups:
+            for harness_key, harness_path, record, project_config in group:
+                if harness_key not in seen_harnesses:
+                    seen_harnesses.add(harness_key)
+                    pending.append((harness_path, record, project_config))
 
         def _process_one(
             harness_path: Path, record: tracking.WorktreeRecord, project_config: cfg.Config,

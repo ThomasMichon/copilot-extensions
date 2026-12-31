@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import hashlib
+import inspect
 import os
 import stat
 import struct
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +21,7 @@ from plugin_resolve import PromotedMarketplaceOverride
 from plugin_resolve.promoted_override import MAIN_MARKETPLACE_DIR_NAME
 
 from . import config as cfg
-from . import git_ops, inrepo_config_source, installer, repos, tracking
+from . import config_cache, git_ops, inrepo_config_source, installer, repos, tracking
 
 _TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
 _MANAGED_REPO_CLASSES = frozenset({"worktree", "knowledge"})
@@ -238,22 +240,28 @@ def gitignore_has_negation(checkout: Path) -> bool:
     return False
 
 
+_CONFIG_CACHE_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def snapshot_reuse() -> Iterator[None]:
-    """Reuse committed-config snapshots across independent per-project probe deadlines.
+    """Reuse committed-config snapshots and memoized configs across per-project probes.
 
     Unlike ``inrepo_config_source.resolution_budget``, this scope sets only the
-    snapshot cache and leaves ``_shared_deadline`` unset so each uncached probe
-    or nested ``load_config()`` keeps its own fresh probe deadline.
+    snapshot cache (leaving ``_shared_deadline`` unset so each uncached probe
+    keeps its own fresh probe deadline) and enters ``config_cache.cached_load_config_scope()``
+    so nested ``load_config()``, ``load_project_config()``, and ``detect_platform()``
+    calls reuse cached results within the discovery/refresh pass.
     """
-    if inrepo_config_source._shared_snapshots.get() is not None:
-        yield
-        return
-    token = inrepo_config_source._shared_snapshots.set({})
-    try:
-        yield
-    finally:
-        inrepo_config_source._shared_snapshots.reset(token)
+    with config_cache.cached_load_config_scope():
+        if inrepo_config_source._shared_snapshots.get() is not None:
+            yield
+            return
+        token = inrepo_config_source._shared_snapshots.set({})
+        try:
+            yield
+        finally:
+            inrepo_config_source._shared_snapshots.reset(token)
 
 
 def load_config_cached(
@@ -262,33 +270,40 @@ def load_config_cached(
 ) -> cfg.Config | None:
     """Load one project's ``config.yaml`` at most once per discovery pass.
 
-    When called inside :func:`snapshot_reuse`, sets a fresh per-load probe
-    deadline before delegating to ``cfg.load_config()`` so its nested
-    ``inrepo_config_source.resolution_budget(reuse_snapshots=True)`` keeps
-    both the fresh per-project deadline and the shared ``_shared_snapshots``
-    dictionary intact across projects.
+    Skips control-plane PR map and knowledge-preference reads when supported by
+    ``cfg.load_config`` (preserving test-double compatibility via signature check).
     """
-    if repo_name not in cache:
-        deadline_token = (
-            inrepo_config_source._shared_deadline.set(
-                time.monotonic() + inrepo_config_source._RESOLUTION_BUDGET
-            )
-            if (
-                inrepo_config_source._shared_snapshots.get() is not None
-                and inrepo_config_source._shared_deadline.get() is None
-            )
-            else None
+    with _CONFIG_CACHE_LOCK:
+        if repo_name in cache:
+            return cache[repo_name]
+    deadline_token = (
+        inrepo_config_source._shared_deadline.set(
+            time.monotonic() + inrepo_config_source._RESOLUTION_BUDGET
         )
-        try:
-            cache[repo_name] = cfg.load_config(
-                cfg.project_dir(repo_name) / "config.yaml", project=repo_name,
-            )
-        except Exception:
-            cache[repo_name] = None
-        finally:
-            if deadline_token is not None:
-                inrepo_config_source._shared_deadline.reset(deadline_token)
-    return cache[repo_name]
+        if (
+            inrepo_config_source._shared_snapshots.get() is not None
+            and inrepo_config_source._shared_deadline.get() is None
+        )
+        else None
+    )
+    loaded: cfg.Config | None
+    try:
+        params = inspect.signature(cfg.load_config).parameters
+        extra_kw: dict[str, Any] = {}
+        if "include_control_plane_related_pr" in params:
+            extra_kw["include_control_plane_related_pr"] = False
+        if "include_knowledge_preferences" in params:
+            extra_kw["include_knowledge_preferences"] = False
+        loaded = cfg.load_config(
+            cfg.project_dir(repo_name) / "config.yaml", project=repo_name, **extra_kw,
+        )
+    except Exception:
+        loaded = None
+    finally:
+        if deadline_token is not None:
+            inrepo_config_source._shared_deadline.reset(deadline_token)
+    with _CONFIG_CACHE_LOCK:
+        return cache.setdefault(repo_name, loaded)
 
 
 def is_healable_footprint_marketplace_entry(
@@ -473,7 +488,10 @@ def _pair_worktree_key_if_present(
         pair_record = tracking.load_record(pair_record_path)
         if not pair_record.worktree_path:
             return True, None
-        return True, normalize_key(Path(pair_record.worktree_path).expanduser().resolve())
+        pair_path = Path(pair_record.worktree_path).expanduser()
+        if not pair_path.is_dir():
+            return True, None
+        return True, normalize_key(pair_path.resolve())
     except Exception:
         return True, None
 
@@ -590,26 +608,32 @@ def collect_managed_checkouts(
                         continue
                     _add(wt_path)
 
-            for repo_name in tracked_repo_names:
+            candidate_keys = set(candidates)
+
+            def _scan_repo_records(repo_name: str) -> list[Path | str]:
+                found: list[Path | str] = []
                 try:
                     records = tracking.list_records(cfg.tracking_dir(repo_name), copy_records=False)
                 except Exception:
-                    continue
+                    return found
                 if not records:
-                    continue
+                    return found
                 repo_config: cfg.Config | None = None
                 config_loaded = False
                 for record in records:
                     if record.status in _TERMINAL_STATUSES or not record.worktree_path:
                         continue
+                    has_pair, pair_key = _pair_worktree_key_if_present(record, normalize_key)
+                    pair_missing_from_candidates = bool(has_pair and pair_key is not None and pair_key not in candidate_keys)
+                    rec_path = Path(record.worktree_path).expanduser()
+                    if not rec_path.is_dir() and not pair_missing_from_candidates:
+                        continue
                     try:
-                        rec_key = normalize_key(Path(record.worktree_path).expanduser().resolve())
+                        rec_key = normalize_key(rec_path.resolve())
                     except OSError:
                         rec_key = ""
-                    if rec_key and rec_key in candidates:
-                        has_pair, pair_key = _pair_worktree_key_if_present(record, normalize_key)
-                        if not has_pair or pair_key is None or pair_key in candidates:
-                            continue
+                    if rec_key and rec_key in candidate_keys and not pair_missing_from_candidates:
+                        continue
                     if not config_loaded:
                         repo_config = load_config_cached(repo_name, loaded_configs)
                         config_loaded = True
@@ -617,10 +641,24 @@ def collect_managed_checkouts(
                         continue
                     if not is_local_admitted_record(record, repo_config):
                         continue
-                    _add(record.worktree_path)
+                    found.append(record.worktree_path)
                     pair_path = resolve_local_pair_worktree(record, config_cache=loaded_configs)
                     if pair_path is not None:
-                        _add(pair_path)
+                        found.append(pair_path)
+                return found
+
+            if len(tracked_repo_names) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(tracked_repo_names))) as pool:
+                    repo_futures = [
+                        pool.submit(contextvars.copy_context().run, _scan_repo_records, rn)
+                        for rn in tracked_repo_names
+                    ]
+                    scanned_groups = [fut.result() for fut in repo_futures]
+            else:
+                scanned_groups = [_scan_repo_records(rn) for rn in tracked_repo_names]
+            for group in scanned_groups:
+                for raw_path in group:
+                    _add(raw_path)
 
     stale_keys: list[str] = []
     if ledger_file.is_file():
