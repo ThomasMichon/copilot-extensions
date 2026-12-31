@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from .actor import SessionActor, SessionState
+from .actor_types import SessionSnapshot
 
 if TYPE_CHECKING:
-    from .actor_types import SessionSnapshot
     from .facade import CoreV2SessionFacade
     from .session_view import CoreV2SessionView
 
@@ -109,23 +109,60 @@ class _FacadeResumeMixin:
                     return True
         return False
 
-    def _require_current_end_replay(self, sid: str, dedup_key: str | None) -> None:
+    async def _require_current_end_replay(self, sid: str, dedup_key: str | None) -> SessionSnapshot | None:
         if dedup_key is None:
-            return
-        from .operations import OperationStatus
+            return None
+        from .operations import OperationConflictError, OperationStatus
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
-        store = getattr(getattr(facade._engine, "_coordinator", None), "_store", None)
-        previous = store.get(scope=f"session:{sid}", dedup_key=dedup_key) if store is not None else None
-        if previous is None or previous.kind != "stop" or previous.status is not OperationStatus.SUCCEEDED:
-            return
+        coordinator = facade._engine._coordinator
+        store = coordinator._store
+        scope, binding_scope = f"session:{sid}", f"session:{sid}:end-target"
+        previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
+        binding = await coordinator._run_store(store.get, scope=binding_scope, dedup_key=dedup_key)
+        if binding is None and previous is None:
+            target = facade._require_record(sid).launch_id
+
+            async def select_target() -> dict[str, object]:
+                return {"launch_id": target}
+
+            try:
+                claimed = await coordinator.run(
+                    scope=binding_scope, dedup_key=dedup_key, kind="end-target",
+                    payload={"launch_id": target}, fn=select_target,
+                )
+            except OperationConflictError:
+                raise TransportUnavailableError("session-end-launch-changed") from None
+            binding = claimed.record
+            previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
+
         record = facade._require_record(sid)
         actor = facade._engine.get_actor(sid)
-        if record.launch_id is not None or record.state is not SessionState.STOPPED or self._is_starting(sid, actor=actor):
+        current = actor.snapshot() if actor is not None else None
+        if self._is_starting(sid, actor=actor):
             raise TransportUnavailableError("session-end-launch-changed")
-        if actor is not None:
-            self._require_stopped_end_snapshot(actor.snapshot(), actor)
+        target_data = binding.result if binding is not None else None
+        bound = (
+            binding is not None and binding.kind == "end-target" and binding.status is OperationStatus.SUCCEEDED
+            and type(target_data) is dict and set(target_data) == {"launch_id"}
+            and (target_data["launch_id"] is None or type(target_data["launch_id"]) is str)
+        )
+        if binding is not None and not bound:
+            raise TransportUnavailableError("session-end-target-unconfirmed")
+        target = target_data["launch_id"] if bound and target_data is not None else None
+        if previous is not None and (previous.kind != "stop" or (not bound and previous.status is not OperationStatus.SUCCEEDED)):
+            raise TransportUnavailableError("session-end-target-unconfirmed")
+        if previous is None or previous.status is not OperationStatus.SUCCEEDED:
+            if record.launch_id != target or (current is not None and current.launch_id != target):
+                raise TransportUnavailableError("session-end-launch-changed")
+            return None
+
+        if record.launch_id not in (target, None) or (record.launch_id is None and record.state is not SessionState.STOPPED):
+            raise TransportUnavailableError("session-end-launch-changed")
+        stopped = current or SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, record.last_acked, 0, None)
+        self._require_stopped_end_snapshot(stopped, actor)
+        return stopped
 
     @contextlib.contextmanager
     def _stopping_scope(self, session_id: str, *, dedup_key: str | None = None) -> Iterator[None]:

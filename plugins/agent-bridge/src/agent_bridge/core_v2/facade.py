@@ -809,7 +809,8 @@ class CoreV2SessionFacade(
                 raise SessionBusyError(sid, busy_items)
 
         if _require_end_stop:
-            self._require_current_end_replay(sid, dedup_key)
+            if replay := await self._require_current_end_replay(sid, dedup_key):
+                return self._view_from_record(self._require_record(sid), snapshot=replay)
         self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
         handle = self._turn_handles.get(sid)
         if handle is not None and (cancel_turn or not handle.dispatched):
@@ -893,7 +894,8 @@ class CoreV2SessionFacade(
             return await self._legacy.end_session(session_id, force=force)
         sid = record.session_id
         async with self._turn_lock_for(sid):
-            self._require_current_end_replay(sid, dedup_key)
+            if replay := await self._require_current_end_replay(sid, dedup_key):
+                return await self._retire_ended_session(sid, replay)
             if not force:
                 actor = self._engine.get_actor(sid)
                 busy_items = self._active_async_busy_items(sid, actor)
@@ -943,12 +945,14 @@ class CoreV2SessionFacade(
             return await self.end_session(sid, force=True, dedup_key=dedup_key)
         with self._exact_end_fence_scope(sid):
             async with self._turn_lock_for(sid):
-                self._require_current_end_replay(sid, dedup_key)
+                replay = await self._require_current_end_replay(sid, dedup_key)
                 self._reconcile_pending_receipt_turns(sid)
                 fresh = self._require_record(sid)
                 if extra_busy_check is not None and extra_busy_check():
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, [])
+                if replay is not None:
+                    return await self._retire_ended_session(sid, replay)
                 actor = await self._ensure_actor_for_record(fresh)
                 if actor.driver is None and (
                     fresh.state is not SessionState.STOPPED or fresh.background_recovery_enabled

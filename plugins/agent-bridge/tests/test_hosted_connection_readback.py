@@ -23,7 +23,7 @@ from agent_bridge.core_v2 import hosted_connection_readback as readback, mesh_pr
 from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
 from agent_bridge.core_v2.actor_types import SessionSnapshot, SessionState
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, ForwardTunnel
-from agent_bridge.core_v2.operations import OperationStore
+from agent_bridge.core_v2.operations import AsyncOperationCoordinator, OperationStore
 from agent_bridge.core_v2.reconciler import ConnectedHost
 from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TransportUnavailableError, tunnel_dial
 from agent_bridge.session_host import far_side_client
@@ -423,12 +423,13 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             facade._drain_tasks = set()
             operations = OperationStore(tmp_path / "end-operations.db")
             store = operations
+            coordinator = AsyncOperationCoordinator(store)
             record = SimpleNamespace(
                 session_id=sid, launch_id=registration.launch_id, state=SessionState.IDLE,
                 background_recovery_enabled=True,
             )
             stopped = SessionSnapshot(sid, venue.venue_id, SessionState.STOPPED, None, 0, 0, None)
-            snapshot = stopped
+            snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, registration.launch_id, 0, 0, None)
             actor = SimpleNamespace(snapshot=lambda: snapshot, is_stopping=False, is_starting=False, driver=None)
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
@@ -450,7 +451,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             ), raising=False)
             monkeypatch.setattr(facade, "_clear_legacy_managed_queue", lambda _: clear(legacy_queue), raising=False)
             monkeypatch.setattr(facade, "_engine", SimpleNamespace(
-                get_actor=lambda _: actor, _coordinator=SimpleNamespace(_store=operations),
+                get_actor=lambda _: actor, _coordinator=coordinator,
             ), raising=False)
             monkeypatch.setattr(facade, "_is_draining", lambda: False, raising=False)
             async def no_resume(*args: object, **kwargs: object) -> None:
@@ -470,12 +471,14 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_ensure_actor_for_record", current_actor, raising=False)
 
             async def stop(*args: object, **kwargs: object) -> None:
+                nonlocal snapshot
                 assert kwargs["dedup_key"] == "end-request" and kwargs["_require_end_stop"] is True
-                if snapshot is not stopped:
+                if snapshot.launch_id != registration.launch_id:
                     pytest.fail("stale keyed end reached stop and its turn effects")
                 assert close_calls == 1
                 store.acquire(scope=f"session:{sid}", dedup_key="end-request", kind="stop", payload={})
                 store.complete(scope=f"session:{sid}", dedup_key="end-request", result={"state": "stopped"})
+                snapshot = stopped
 
             class RemovalReached(Exception):
                 pass
@@ -527,6 +530,14 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     assert not deletes
                     assert managed_queue == ["replacement managed prompt"] and legacy_queue == ["replacement legacy prompt"]
                     assert facade._turn_generations[sid] == 7 and not turn.interrupted
+                    target_scope = f"session:{sid}:end-target"
+                    original_target = {"launch_id": registration.launch_id}
+                    store.acquire(scope=target_scope, dedup_key="pending-end", kind="end-target", payload=original_target)
+                    store.complete(scope=target_scope, dedup_key="pending-end", result=original_target)
+                    store.acquire(scope=f"session:{sid}", dedup_key="pending-end", kind="stop", payload={})
+                    with pytest.raises(TransportUnavailableError, match="session-end-launch-changed"):
+                        await facade.end_session(sid, force=True, dedup_key="pending-end")
+                    assert managed_queue == ["replacement managed prompt"] and legacy_queue == ["replacement legacy prompt"]
                     assert facade._transports[sid] is venue and id(facade._require_record(sid)) == id(record)
                     assert actor.snapshot() == snapshot and record.launch_id == "replacement-launch"
                     snapshot = stopped
@@ -551,6 +562,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     finally:
                         continue_start.set()
                         await starting
+                    record.state, record.launch_id = SessionState.IDLE, registration.launch_id
+                    with pytest.raises(RemovalReached):
+                        await facade.end_session(sid, force=True, dedup_key="end-request")
+                    assert record.state is SessionState.STOPPED and record.launch_id is None
                     monkeypatch.setattr(facade, "_flush_meta_patches_sync", lambda: None, raising=False)
                     with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
                         await facade._retire_ended_session(sid, stopped, native=True)
