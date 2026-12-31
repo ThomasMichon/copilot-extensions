@@ -326,7 +326,7 @@ def resolve_registry_wheel_cache_dir(raw: str | Path | None = None, *, create: b
 
 def _parse_valid_meta(
     whl: Path, mp: Path, *, ts: float, ttl_s: float, hx: str,
-    policy_id: str | None = None, tk_sha: str | None = None, fn: str | None = None,
+    tk_sha: str | None = None, fn: str | None = None,
     sh: str | None = None, cutoff: datetime | None = None,
 ) -> tuple[dict[str, Any], os.stat_result, os.stat_result] | None:
     import local_install_wheel_cache as wc
@@ -346,7 +346,7 @@ def _parse_valid_meta(
         or _digest_hex(m.get("sha256")) != hx or type(m.get("size")) is not int or m["size"] != wi.st_size
         or isinstance(cat, bool) or not isinstance(cat, (int, float)) or not math.isfinite(cat)
         or cat > ts + 300 or ts - cat > ttl_s
-        or (policy_id is not None and (m.get("policy_id") != policy_id or m.get("transport_key_sha256") != tk_sha or m.get("filename") != fn or m.get("sha256") != sh))
+        or (tk_sha is not None and (m.get("transport_key_sha256") != tk_sha or m.get("filename") != fn or m.get("sha256") != sh))
     ):
         return None
     if fn is not None:
@@ -374,7 +374,7 @@ def _parse_valid_meta(
 
 def lookup_registry_wheel_cache(
     cache_dir: Path, rows: Sequence[Mapping[str, Any]], *,
-    policy_id: str, transport_key_sha256: str, cutoffs: Mapping[str, datetime] | None = None,
+    transport_key_sha256: str, cutoffs: Mapping[str, datetime] | None = None,
     now: float | None = None, ttl_s: float = REGISTRY_WHEEL_CACHE_TTL_S,
 ) -> tuple[dict[tuple[str, str], tuple[Path, dict[str, Any]]], list[dict[str, Any]]]:
     import local_install_wheel_cache as wc
@@ -387,7 +387,7 @@ def lookup_registry_wheel_cache(
         slot = cache_dir / hx[:2] / hx if isinstance(fn, str) and isinstance(sh, str) and _SAFE_WHL.fullmatch(fn) and hx else None
         p = (
             _parse_valid_meta(
-                slot / fn, slot / f"{fn}.meta.json", ts=ts, ttl_s=ttl_s, hx=hx, policy_id=policy_id,
+                slot / fn, slot / f"{fn}.meta.json", ts=ts, ttl_s=ttl_s, hx=hx,
                 tk_sha=transport_key_sha256, fn=fn, sh=sh,
                 cutoff=cutoffs.get(canonicalize_name(str(row.get("name", "")))) if cutoffs else None,
             )
@@ -520,7 +520,7 @@ def _retain_verified_hits(
     owner: ExitStack, rows: list[dict[str, Any]],
     hits: Mapping[tuple[str, str], tuple[Path, dict[str, Any]]], *, deadline: float,
 ) -> tuple[list[tuple[list[dict[str, Any]], dict[str, Path]]], list[dict[str, Any]]]:
-    from installer_wheel_inputs import WheelError
+    from installer_wheel_inputs import WheelDeadlineError, WheelError
 
     try:
         ret = owner.enter_context(profiles._retain_wheels(
@@ -528,6 +528,8 @@ def _retain_verified_hits(
             {r["filename"]: r["sha256"] for r in rows}, deadline=deadline, read_only=False,
         ))
         return [(rows, dict(ret.paths))], []
+    except WheelDeadlineError:
+        raise
     except (WheelError, OSError):
         if len(rows) == 1:
             fn, sh = rows[0]["filename"], rows[0]["sha256"]
@@ -547,7 +549,7 @@ def acquire_with_registry_cache(
     results: list[tuple[list[dict[str, Any]], dict[str, Path], dict[str, Any]]] = []
     misses = list(chunk_files)
     if cache_dir is not None:
-        hits, misses = lookup_registry_wheel_cache(cache_dir, chunk_files, policy_id=kwargs["policy_id"], transport_key_sha256=transport_key_sha256, cutoffs=chunk_cutoffs)
+        hits, misses = lookup_registry_wheel_cache(cache_dir, chunk_files, transport_key_sha256=transport_key_sha256, cutoffs=chunk_cutoffs)
         if hits:
             good, bad = _retain_verified_hits(owner, [r for r in chunk_files if (r["filename"], r["sha256"]) in hits], hits, deadline=kwargs["deadline"])
             misses.extend(bad)

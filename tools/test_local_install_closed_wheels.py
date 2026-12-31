@@ -949,21 +949,54 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
         else:
             os.environ["COPILOT_EXTENSIONS_CONTEXT"] = prev_ctx
 
-    # 4. Different policy_id or stricter cutoff misses cache.
-    hits_diff_pol, misses_diff_pol = closed.lookup_registry_wheel_cache(
-        cache_dir, [rows_v1[0]], policy_id="f" * 64, transport_key_sha256=tk_hash, cutoffs=cutoffs,
+    # 4. Cross-commit and cross-application reuse using production _profile_policy():
+    #    a different commit or component (e.g. suite app vs worktree-manager) generates a different
+    #    source-bound policyId, yet unchanged wheels still hit on the same transport_key and emit
+    #    the current source's acquisition policyId; a different transport_key or stricter cutoff misses.
+    sel_suite = SimpleNamespace(identity=SimpleNamespace(document=lambda: {"plugin": "agent-vault", "source_commit": "c" * 40}))
+    sel_mgr = SimpleNamespace(identity=SimpleNamespace(document=lambda: {"plugin": "worktree-manager", "source_commit": "d" * 40}))
+    _, pol_suite = profiles._profile_policy(sel_suite, {}, ())  # type: ignore[arg-type]
+    _, pol_mgr = profiles._profile_policy(sel_mgr, {}, ())  # type: ignore[arg-type]
+    assert pol_suite["policyId"] != pol_mgr["policyId"]
+    downloaded_batches.clear()
+    with ExitStack() as owner:
+        res_mgr = closed.acquire_with_registry_cache(
+            owner, [rows_v1[0]], cutoffs, acquire_fn=_fake_acquire,
+            kwargs={"policy_id": pol_mgr["policyId"], "deadline": time.monotonic() + 60.0},
+            transport_key_sha256=tk_hash, cache_dir=cache_dir,
+        )
+        assert downloaded_batches == []
+        assert res_mgr[0][2]["policy_id"] == pol_mgr["policyId"]
+
+    hits_diff_tk, misses_diff_tk = closed.lookup_registry_wheel_cache(
+        cache_dir, [rows_v1[0]], transport_key_sha256="f" * 64, cutoffs=cutoffs,
     )
-    assert hits_diff_pol == {} and len(misses_diff_pol) == 1
+    assert hits_diff_tk == {} and len(misses_diff_tk) == 1
     strict_cutoff = {"alpha-pkg": datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)}
     hits_cut, misses_cut = closed.lookup_registry_wheel_cache(
-        cache_dir, [rows_v1[0]], policy_id=policy_id, transport_key_sha256=tk_hash, cutoffs=strict_cutoff,
+        cache_dir, [rows_v1[0]], transport_key_sha256=tk_hash, cutoffs=strict_cutoff,
     )
     assert hits_cut == {} and len(misses_cut) == 1
+
+    # 4b. Expired deadline propagates WheelDeadlineError without deleting valid cached wheels.
+    from installer_wheel_inputs import WheelDeadlineError
+
+    hex_a = sh_a.removeprefix("sha256:")
+    cached_a_path = cache_dir / hex_a[:2] / hex_a / fn_a
+    assert cached_a_path.is_file()
+    with pytest.raises(WheelDeadlineError):
+        with ExitStack() as owner:
+            closed.acquire_with_registry_cache(
+                owner, [rows_v1[0]], cutoffs, acquire_fn=_fake_acquire,
+                kwargs={"policy_id": policy_id, "deadline": time.monotonic() - 1.0},
+                transport_key_sha256=tk_hash, cache_dir=cache_dir,
+            )
+    assert cached_a_path.is_file()
 
     # 5. >48h TTL expires on lookup and is deleted by prune_registry_wheel_cache.
     future = time.time() + closed.REGISTRY_WHEEL_CACHE_TTL_S + 60.0
     hits_exp, misses_exp = closed.lookup_registry_wheel_cache(
-        cache_dir, [rows_v1[0]], policy_id=policy_id, transport_key_sha256=tk_hash, cutoffs=cutoffs, now=future,
+        cache_dir, [rows_v1[0]], transport_key_sha256=tk_hash, cutoffs=cutoffs, now=future,
     )
     assert hits_exp == {} and len(misses_exp) == 1
     pruned_lru = closed.prune_registry_wheel_cache(cache_dir, max_entries=1)
