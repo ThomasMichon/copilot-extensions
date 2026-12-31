@@ -74,9 +74,17 @@ def _read(path: Path) -> tuple[int, tuple[int, int]]:
     return epoch, (device, inode)
 
 
-def _publish(path: Path, epoch: int, identity: tuple[int, int]) -> None:
+def _sync_parent(path: Path) -> None:
     if sys.platform != "linux":
         raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def _publish(path: Path, epoch: int, identity: tuple[int, int]) -> None:
     fd, filename = tempfile.mkstemp(prefix=".writer-epoch-", dir=path.parent)
     temporary = Path(filename)
     try:
@@ -85,11 +93,7 @@ def _publish(path: Path, epoch: int, identity: tuple[int, int]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
-        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+        _sync_parent(path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -144,6 +148,10 @@ class QueueWriterEpoch:
                 self.generation, _database_identity(self.database),
             ):
                 raise WriterEpochRefused("stale queue writer epoch")
+            # A failed publisher can leave a visible marker or replacement.
+            # Confirm both durable boundaries before letting SQLite start.
+            os.fsync(fd)
+            _sync_parent(lock)
             return fd
         except OSError:
             os.close(fd)

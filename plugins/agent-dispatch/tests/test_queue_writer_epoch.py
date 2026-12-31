@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -168,3 +170,26 @@ def test_initialization_retries_an_interrupted_uncommitted_epoch(
     lock.with_suffix("").unlink()
     with pytest.raises(WriterEpochRefused, match="initialization"):
         advance_writer_epoch(database, previous=None, successor=1)
+
+
+def test_visible_epoch_does_not_authorize_checkout_when_sync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    sync = os.fsync
+
+    def fail_marker_sync(fd: int) -> None:
+        if sys.platform == "linux" and stat.S_ISREG(os.fstat(fd).st_mode) and os.pread(fd, 2, 0) == b"A":
+            raise OSError("fixture stopped after marker write")
+        sync(fd)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "fsync", fail_marker_sync)
+        with pytest.raises(WriterEpochRefused, match="publication"):
+            advance_writer_epoch(database, previous=None, successor=1)
+        assert queue_writer_epoch._lock_file(database).read_bytes() == b"A"
+        with pytest.raises(WriterEpochRefused, match="unavailable"):
+            EpochTaskQueue(QueueWriterEpoch(database, 1))
+    admitted = EpochTaskQueue(QueueWriterEpoch(database, 1))
+    admitted.close()
