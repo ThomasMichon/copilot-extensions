@@ -209,6 +209,47 @@ command returns a clear error. Existing KEKs and sealed tokens remain compatible
 - Non-interactive SSH sessions fail fast instead of popping a GUI the operator
   cannot see.
 
+## When Vault reports locked (Vault-Engagement Protocol)
+
+The operator receives **no automatic dialog, toast, or mobile notification**
+when `agent-vault` is locked. Never spin or repeatedly report "vault is still
+locked" across turns or scheduled checks. Run this five-step protocol before
+asking for an unlock:
+
+1. **Question why Vault is in the path and inspect context + persistent cache.**
+   Confirm whether the operation actually needs KeePassXC at all (vendor OAuth /
+   `gh`, SSH identity keys, and allowlisted GCM hosts do not). Run
+   `agent-vault which --json`, `agent-vault cache-status --json`, and
+   `agent-vault cache-verify --entry "<path>"`. Never treat `agent-vault ping`'s
+   `status=locked, 0 cached` (in-memory unlocked RAM cache only) as proof that
+   the encrypted persistent cache is empty; a mismatched `.agent-vault.json`
+   ancestor selecting the wrong named vault also masquerades as a locked-vault
+   cache miss.
+2. **Use any already-cached or non-Vault authorized route.**
+   If `cache-verify` shows the entry is readable in the persistent cache, use
+   the cached route (`--cache-only` or the configured consumer) with no unlock.
+   If `which --json` resolved the wrong vault, fix the repo/caller context
+   instead of asking for an unlock.
+3. **Exhaust unblocked work and architectural/caching decisions first.**
+   Finish all code, tests, docs, and local commits that do not need an unlock.
+   Evaluate whether an architectural fix removes the recurring lock dependency
+   (adding a repo-local `.agent-vault.json`, adding the entry to the persistent
+   cache target list via `cache-populate`, using an approved `agent-vault curl`
+   binding, or moving the consumer to vendor OAuth / GCM / a central relay).
+4. **Prepare ONE consolidated Vault Docket.**
+   Never ask the operator to unlock for one entry only to hit another missing
+   or uncached entry immediately after. Batch every pending Vault need into one
+   concise docket naming, per item: (a) **consumer and purpose** (plus why
+   persistent cache or non-Vault auth cannot serve it), (b) **action class**
+   (`one-time read`, `provision new entry`, `cache-populate` for future locked
+   runs, or `architectural migration`), and (c) **exact copy-paste operator
+   commands** for a single unlock window.
+5. **Send ONE operator-reachable notification packet, then park or switch work.**
+   Deliver the complete Vault Docket once through a channel the operator will
+   actually see (an active front-door session or configured broker/push
+   notifier, never silent background polling), pause only the genuinely
+   Vault-dependent step, and continue independent work.
+
 ## SUDO_ASKPASS (Linux / WSL)
 
 The POSIX installer writes `~/.local/bin/vault-askpass`:
