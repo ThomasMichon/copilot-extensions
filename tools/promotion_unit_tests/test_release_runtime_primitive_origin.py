@@ -140,6 +140,8 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
      '\ndef change():\n    global _FRAGMENT_FILES\n    _FRAGMENT_FILES = ()\n_load_fragments()\n'),
     (SLOT_OWNERSHIP, '"_installation_slot_binding.py"', '"/tmp/unqualified.py"'),
     (SLOT_OWNERSHIP, "def _short_slot_reader()", "def _short_slot_reader(_native_fragment=None)"),
+    (SLOT_OWNERSHIP, "            reader = _short_slot_reader()",
+     "            _short_slot_reader = fixture_reader\n            reader = _short_slot_reader()"),
     (SLOT_OWNERSHIP, "    import runpy\n", "    return None\n    import runpy\n"),
 ])
 def test_native_loader_rejects_unqualified_read_origin(relative: str, before: str, after: str) -> None:
@@ -286,6 +288,8 @@ def test_native_loader_rejects_class_recovery_from_stored_paths(body: str) -> No
     (RUNTIME + "versioned_runtime_source.py", "reader_type = getattr(_runtime(), 'Path')"),
     (RUNTIME + "versioned_runtime_publication.py", "type_inputs = _RecoveryEntries.__args__"),
     (RUNTIME + "versioned_runtime_publication.py", "from typing import get_args as type_inputs"),
+    (RUNTIME + "versioned_runtime_publication.py", "provider = lease_component()\nresult = getattr(provider, member)"),
+    (RUNTIME + "versioned_runtime_publication.py", "result = getattr(lease_component(), member)"),
     (RUNTIME + "versioned_runtime_construction.py", "value = fixture_frame.f_locals"),
     (RUNTIME + "versioned_runtime_construction.py", "from sys import _getframe as probe"),
     (RUNTIME + "versioned_runtime_source.py", "value = getattr(_runtime(), 'io')"),

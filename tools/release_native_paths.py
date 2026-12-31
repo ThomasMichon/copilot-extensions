@@ -363,9 +363,90 @@ def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], 
             and member.value in _PROTECTED_REFLECTIVE_NAMES
         ):
             return False
-        if path in {_SOURCE, _PRIMITIVE, _CONSTRUCTION}:
-            return isinstance(member, ast.Constant) and isinstance(member.value, str)
+        return (
+            isinstance(member, ast.Constant) and isinstance(member.value, str)
+            or node.func.id == "getattr" and _bounded_probe_member(node, member, parents, path)
+        )
     return True
+
+
+_STAT_PROBE_FIELDS = frozenset({"st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_nlink"})
+_WINDOWS_PROBE_FIELDS = frozenset({
+    "GetCurrentProcess", "CloseHandle", "LocalFree", "CreateDirectoryW", "CreateFileW",
+    "OpenProcessToken", "GetTokenInformation", "ConvertSidToStringSidW", "GetNamedSecurityInfoW",
+    "ConvertSecurityDescriptorToStringSecurityDescriptorW",
+    "ConvertStringSecurityDescriptorToSecurityDescriptorW", "SetFileSecurityW",
+})
+_BOUNDED_PROBES: dict[tuple[str, str], tuple[int | None, frozenset[str]]] = {
+    (_PUBLICATION, "state_fd"): (None, _STAT_PROBE_FIELDS),
+    (RUNTIME + "versioned_runtime_leases.py", "_read_runtime_reference_state"): (None, _STAT_PROBE_FIELDS),
+    (RUNTIME + "versioned_runtime_leases.py", "_windows_private_lease_file"): (1, _WINDOWS_PROBE_FIELDS),
+    (RUNTIME + "versioned_runtime_cache.py", "maintain"): (1, frozenset({"collect", "collect_legacy"})),
+}
+
+
+def _probe_binding_matches(node: ast.For | ast.comprehension, name: str, column: int | None) -> bool:
+    target = node.target
+    if column is not None:
+        if not isinstance(target, ast.Tuple) or len(target.elts) <= column:
+            return False
+        target = target.elts[column]
+    return isinstance(target, ast.Name) and target.id == name
+
+
+def _bounded_probe_member(
+    call: ast.Call, member: ast.AST, parents: dict[ast.AST, ast.AST], path: str,
+) -> bool:
+    if not isinstance(member, ast.Name) or len(call.args) != 2 or call.keywords:
+        return False
+    owner = parents.get(call)
+    loops: list[ast.For | ast.comprehension] = []
+    while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        if isinstance(owner, ast.For):
+            loops.append(owner)
+        elif isinstance(owner, ast.GeneratorExp):
+            loops.extend(owner.generators)
+        owner = parents.get(owner)
+    if not isinstance(owner, ast.FunctionDef) or not isinstance(parents.get(owner), ast.Module):
+        return False
+    policy = _BOUNDED_PROBES.get((path, owner.name))
+    if policy is None:
+        return False
+    column, allowed = policy
+    loops = [loop for loop in loops if _probe_binding_matches(loop, member.id, column)]
+    if len(loops) != 1 or _binding_count(owner, member.id) != 1:
+        return False
+    values = loops[0].iter
+    if isinstance(values, ast.Name):
+        if _binding_count(owner, values.id) != 1:
+            return False
+        value = next((
+            statement.value for statement in owner.body
+            if isinstance(statement, (ast.Assign, ast.AnnAssign))
+            and (targets := statement.targets if isinstance(statement, ast.Assign) else [statement.target])
+            and len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id == values.id
+        ), None)
+        if not isinstance(value, ast.Tuple):
+            return False
+        values = value
+    if not isinstance(values, ast.Tuple) or not values.elts:
+        return False
+    for value in values.elts:
+        if column is not None:
+            if not isinstance(value, ast.Tuple) or len(value.elts) <= column:
+                return False
+            value = value.elts[column]
+        if not isinstance(value, ast.Constant) or not isinstance(value.value, str) or value.value not in allowed:
+            return False
+    return True
+
+
+def _binding_count(scope: ast.FunctionDef, name: str) -> int:
+    return sum(
+        isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load)
+        or _implicit_binding(node, None) == name
+        for node in ast.walk(scope)
+    )
 
 
 def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
@@ -452,7 +533,7 @@ def _parser_bindings(
                     return False
             elif node.id == "subparsers":
                 return False
-        if _additional_parser_binding(node, allowed_parameter) in parser_nodes:
+        if _implicit_binding(node, allowed_parameter) in parser_nodes:
             return False
     for name, constructor in expected.items():
         writes = [
@@ -469,7 +550,7 @@ def _parser_bindings(
     return True
 
 
-def _additional_parser_binding(node: ast.AST, allowed_parameter: ast.arg | None) -> str | None:
+def _implicit_binding(node: ast.AST, allowed_parameter: ast.arg | None) -> str | None:
     if isinstance(node, ast.alias):
         return node.asname or node.name.split(".")[0]
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):

@@ -733,7 +733,7 @@ class _Discovery:
                     self.fail(scope, "composed native context import is rebound")
             if any(writes[name] for name in ("_fragment_directory", "_native_fragment", "_FRAGMENT_FILES")):
                 self.fail(scope, "composed native context origin helper is rebound")
-        if (is_context or is_fragment) and not is_slot and writes["_short_slot_reader"]:
+        if (is_context or is_fragment) and writes["_short_slot_reader"] != int(is_slot and scope is self.tree):
             self.fail(scope, "composed native slot reader is rebound")
         if owned_native:
             if "*" in imports:
