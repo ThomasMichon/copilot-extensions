@@ -42,7 +42,7 @@ from .reconciler import (
     RegistrationReconciler,
     SessionHostTarget,
 )
-from .session_lineage import stop_interrupted_launch
+from .session_lineage import ensure_launch_custody, stop_interrupted_launch
 from .transports import (
     HostRegistration,
     LaunchOriginUnconfirmed,
@@ -110,6 +110,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._paused_reconnect_probe: asyncio.Task[ReconcileResult] | None = None
         self._unclosed_reconnects: dict[int, tuple[ConnectedHost, SessionDriver | None]] = {}
         self._ensure_lock = asyncio.Lock()
+        self._retired_launches_pending: dict[str, HostRegistration] = {}
         self._stop_lock = asyncio.Lock()
         self._stop_generation = 0
         self._active_stops = 0
@@ -443,7 +444,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         """Passively rediscover and attach an existing live Host without ever launching one."""
         admitted_gen = self._stop_generation
         admitted_detach_gen = self._detach_generation
-        async with self._ensure_lock:
+        async with ensure_launch_custody(self):
             self._last_reattach_absent = False
             if (
                 self._closing
@@ -551,7 +552,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         allow_launch: bool,
         background_drain: bool,
     ) -> SessionSnapshot:
-        async with self._ensure_lock:
+        async with ensure_launch_custody(self):
             if self._closing:
                 raise RuntimeError(f"SessionActor {self.session_id!r} is shutting down")
             if background_drain and self.awaiting_passive_retry:

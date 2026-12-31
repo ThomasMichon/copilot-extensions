@@ -1868,13 +1868,13 @@ async def test_stop_racing_launch_retires_only_a_proven_absent_origin(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("confirm", [False, True])
-@pytest.mark.parametrize("resuming", [False, True])
+@pytest.mark.parametrize("stage", ["standalone", "attach", "census"])
 async def test_ordinary_stop_retires_confirmed_unpublished_origin_recovered_after_restart(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirm: bool, resuming: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirm: bool, stage: str,
 ) -> None:
     sid = "stop-same-launch-after-lost-reply"
-    attaching, release = asyncio.Event(), asyncio.Event()
+    reconciling, release = asyncio.Event(), asyncio.Event()
 
     class LostLaunch(_FakeTransport):
         async def launch(self, **kwargs: Any) -> HostRegistration:
@@ -1905,21 +1905,36 @@ async def test_ordinary_stop_retires_confirmed_unpublished_origin_recovered_afte
     workers: list[asyncio.Task[Any]] = []
     try:
         actor = await after._ensure_actor_for_record(after._require_record(sid))
-        if resuming:
+        if stage != "standalone":
             async def block_attach(*args: Any) -> Any:
-                attaching.set()
+                reconciling.set()
                 await release.wait()
                 return await _fake_attach(*args)
+
+            registrations = transport.list_registrations
+
+            async def block_first_census(session_id: str | None = None) -> list[HostRegistration]:
+                if not reconciling.is_set():
+                    reconciling.set()
+                    await release.wait()
+                return await registrations(session_id)
 
             async def stop_started() -> None:
                 while not actor._stop_generation:
                     await asyncio.sleep(0)
 
-            monkeypatch.setattr(after.engine._reconciler, "_attach_fn", block_attach)
+            if stage == "attach":
+                monkeypatch.setattr(after.engine._reconciler, "_attach_fn", block_attach)
+            else:
+                monkeypatch.setattr(transport, "list_registrations", block_first_census)
             workers.append(asyncio.create_task(after.resume_session(sid)))
-            await asyncio.wait_for(attaching.wait(), 2)
+            await asyncio.wait_for(reconciling.wait(), 2)
             workers.append(asyncio.create_task(actor.stop()))
-            await asyncio.wait_for(stop_started(), 2)
+            if stage == "census":
+                assert (await asyncio.wait_for(workers[1], 2)).state is SessionState.STOPPED
+                assert sid not in transport.registrations
+            else:
+                await asyncio.wait_for(stop_started(), 2)
             release.set()
             with pytest.raises(SessionStoppedError):
                 await workers[0]

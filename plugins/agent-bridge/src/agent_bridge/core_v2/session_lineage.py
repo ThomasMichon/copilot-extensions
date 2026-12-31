@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from contextlib import closing
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, closing
 from typing import TYPE_CHECKING
 
 from agent_bridge.committed_cleanup import run_held
 
+from .actor_types import SessionStoppedError
 from .transports import HostRegistration, TransportUnavailableError
 
 if TYPE_CHECKING:
@@ -202,6 +204,33 @@ async def stop_interrupted_launch(actor: SessionActor, reg: HostRegistration) ->
         actor._registration, actor._launch_id, actor._confirmed_stopped = reg, reg.launch_id, False
         return
     await settle_retired_launch_origin(actor, reg)
+
+
+async def settle_after_ordinary_stop(actor: SessionActor, reg: HostRegistration) -> None:
+    if actor._ensure_lock.locked():
+        actor._retired_launches_pending[reg.launch_id] = reg
+    else:
+        await settle_retired_launch_origin(actor, reg)
+
+
+@asynccontextmanager
+async def ensure_launch_custody(actor: SessionActor) -> AsyncIterator[None]:
+    async with actor._ensure_lock:
+        pending = actor._retired_launches_pending
+        stopped: SessionStoppedError | None = None
+        try:
+            try:
+                yield
+            except SessionStoppedError as exc:
+                stopped = exc
+            # Only a settled or cleanly interrupted ensure proves local attachment cleanup.
+            while pending:
+                _, reg = pending.popitem()
+                await settle_retired_launch_origin(actor, reg)
+            if stopped is not None:
+                raise stopped
+        finally:
+            pending.clear()
 
 
 async def settle_retired_launch_origin(actor: SessionActor, reg: HostRegistration) -> None:
