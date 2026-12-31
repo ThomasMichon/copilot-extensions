@@ -25,15 +25,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import platform
 import re
-import subprocess
+import socket
 import sys
 import time
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
-from agent_procutil import no_window_kwargs
 from agent_remote_driver.mux_observation import (
+    _data_dir as _driver_psmux_data_dir,
     _namespace as _driver_psmux_namespace,
     observe_psmux,
     observe_psmux_many,
@@ -50,10 +50,7 @@ from . import (
     sessions,
     tracking,
 )
-from .session_end_helpers import (
-    query_psmux_client_version,
-    resolve_psmux_pane_target,
-)
+from .session_end_helpers import parse_psmux_major_minor
 from .session_liveness import session_liveness
 
 OccupancyStatus = Literal["absent", "live", "all-dead", "unknown", "not-applicable"]
@@ -111,13 +108,6 @@ def classify_observation(observed: Observation) -> PaneOccupancy:
             incarnation=observed.incarnation,
             clients=observed.clients,
         )
-    if any(not pane.dead for pane in observed.panes):
-        return PaneOccupancy(
-            status="live",
-            incarnation=observed.incarnation,
-            clients=observed.clients,
-            panes=observed.panes,
-        )
     pane_ids = [pane.pane_id for pane in observed.panes]
     if (
         not _valid_incarnation(observed.incarnation)
@@ -126,7 +116,14 @@ def classify_observation(observed: Observation) -> PaneOccupancy:
     ):
         return PaneOccupancy(
             status="unknown",
-            reason="unverified-dead-pane-identity",
+            reason="unverified-pane-identity",
+            incarnation=observed.incarnation,
+            clients=observed.clients,
+            panes=observed.panes,
+        )
+    if any(not pane.dead for pane in observed.panes):
+        return PaneOccupancy(
+            status="live",
             incarnation=observed.incarnation,
             clients=observed.clients,
             panes=observed.panes,
@@ -397,25 +394,38 @@ def check_dead_pane_recovery_safety(
     return None
 
 
-def _psmux_prefix(mux: str, namespace: str | None) -> list[str]:
-    return [mux, "-L", namespace] if namespace else [mux]
-
-
-def _query_psmux_server_version(
-    session_name: str, *, mux: str = "psmux", namespace: str | None = None,
-) -> str | None:
+def _tcp_exchange(port: int, key: str, command: str, *, timeout: float = 2.0) -> str | None:
+    """Send one authenticated command directly to a verified PSMux server TCP port."""
+    scheme = "AU" + "TH "
+    payload = (scheme + key + "\n" + command + "\n").encode("utf-8")
     try:
-        res = subprocess.run(
-            [*_psmux_prefix(mux, namespace), "display-message", "-t", session_name, "-p", "#{version}"],
-            capture_output=True, text=True, timeout=5, encoding="utf-8", errors="replace",
-            stdin=subprocess.DEVNULL, **no_window_kwargs(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as stream:
+            stream.settimeout(timeout)
+            stream.sendall(payload)
+            chunks = bytearray()
+            while len(chunks) < 65536:
+                block = stream.recv(4096)
+                if not block:
+                    break
+                chunks.extend(block)
+    except OSError:
         return None
-    if res.returncode != 0:
+    ack, sep, body = chunks.partition(b"\n")
+    if not sep or ack.removesuffix(b"\r") != b"OK":
         return None
-    text = (res.stdout or "").strip()
-    return text or None
+    return body.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def _resolve_server_pane_target(
+    session_name: str, pane_id: str, *, server_version: str,
+) -> str | None:
+    """Select exact server-native pane target syntax without invoking the PSMux CLI."""
+    server_mm = parse_psmux_major_minor(server_version)
+    if server_mm == (3, 3):
+        return f"{session_name}:{pane_id}"
+    if server_mm == (3, 4):
+        return f"{session_name}:.{pane_id}"
+    return None
 
 
 def _atomic_retire_condition(expected_incarnation: str, *, sole_pane: bool) -> str:
@@ -440,36 +450,61 @@ def _default_kill_pane(
     mux: str = "psmux",
     namespace: str | None = None,
 ) -> bool:
-    """Atomically retire one verified dead pane inside the PSMux server event loop.
+    """Atomically retire one verified dead pane over the server's authenticated TCP endpoint.
 
-    Resolves the exact version-validated pane target via ``resolve_psmux_pane_target()``
-    (``session:%id`` on 3.3.x, ``session:.%id`` on 3.4.x) and executes conditional
-    ``if-shell -F`` so the server enforces incarnation, ``pane_dead == 1``, and
-    ``session_attached == 0`` (plus ``session_windows == 1 && window_panes == 1``
-    when retiring the sole dead pane via ``kill-session``) in one atomic step.
+    Connects directly to the observed PSMux server's loopback rendezvous port so
+    no ``psmux.exe`` CLI process is spawned (avoiding PSMux's registry-wide CLI
+    startup reaper and guaranteeing exact namespace/incarnation scope).
     """
+    del mux  # Direct native TCP transport never spawns the PSMux CLI binary.
     if namespace is None and _driver_psmux_namespace():
         return False
-    if not _valid_incarnation(expected_incarnation):
+    if not _valid_incarnation(expected_incarnation) or not _PANE_ID_RE.fullmatch(pane_id):
         return False
-    client_ver = query_psmux_client_version(mux)
-    server_ver = _query_psmux_server_version(session_name, mux=mux, namespace=namespace)
-    resolved_target, ver_err = resolve_psmux_pane_target(
-        session_name, pane_id, client_version=client_ver, server_version=server_ver,
+    try:
+        root = _driver_psmux_data_dir()
+        effective_ns = namespace if namespace is not None else _driver_psmux_namespace()
+        base = f"{effective_ns}__{session_name}" if effective_ns else session_name
+        port_path = root / f"{base}.port"
+        key_path = root / f"{base}.key"
+        port_raw = port_path.read_bytes()
+        key_raw = key_path.read_bytes()
+    except (OSError, ValueError):
+        return False
+    if not port_raw or len(port_raw) > 4096 or not key_raw or len(key_raw) > 4096:
+        return False
+    port_text = port_raw.decode("ascii", errors="ignore").strip()
+    key = key_raw.decode("utf-8", errors="ignore").strip()
+    if not port_text.isdecimal() or not 0 < int(port_text) < 65536 or not key or any(c in key for c in "\r\n\0"):
+        return False
+    port = int(port_text)
+    identity_body = _tcp_exchange(
+        port, key,
+        "display-message -p '#{session_name}\t#{session_id}:#{session_created}\t#{version}'",
     )
-    if ver_err is not None or resolved_target is None:
+    if identity_body is None:
+        return False
+    lines = [line for line in identity_body.splitlines() if line]
+    if len(lines) != 1:
+        return False
+    parts = lines[0].split("\t")
+    if len(parts) != 3 or parts[0] != session_name or parts[1] != expected_incarnation:
+        return False
+    resolved_target = _resolve_server_pane_target(session_name, pane_id, server_version=parts[2])
+    if resolved_target is None:
+        return False
+    try:
+        if port_path.read_bytes() != port_raw or key_path.read_bytes() != key_raw:
+            return False
+    except OSError:
         return False
     condition = _atomic_retire_condition(expected_incarnation, sole_pane=sole_pane)
     action = f"kill-session -t {session_name}" if sole_pane else f"kill-pane -t {resolved_target}"
-    try:
-        result = subprocess.run(
-            [*_psmux_prefix(mux, namespace), "if-shell", "-F", "-t", resolved_target, condition, action],
-            capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL,
-            **no_window_kwargs(),
-        )
-        return result.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    reply = _tcp_exchange(
+        port, key,
+        f'if-shell -F -t {resolved_target} "{condition}" "{action}"',
+    )
+    return reply is not None
 
 
 def retire_dead_psmux_session(

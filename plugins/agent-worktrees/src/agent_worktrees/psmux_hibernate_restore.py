@@ -35,7 +35,7 @@ from typing import Any
 from uuid import UUID
 
 from agent_remote_driver.mux_creation import is_psmux
-from agent_remote_driver.mux_observation import observe_psmux
+from agent_remote_driver.mux_observation import observe_psmux_many
 from agent_remote_driver.mux_observation_types import Observation
 
 from . import (
@@ -142,7 +142,9 @@ def _canonical_uuid(value: str | None) -> bool:
 
 
 def _default_observe_mux(mux_session: str) -> Observation:
-    return observe_psmux(mux_session, timeout=1.5)
+    return observe_psmux_many([mux_session], timeout=1.5).get(
+        mux_session, Observation("unknown", "mux-observation-unavailable"),
+    )
 
 
 def _default_bound_copilots(
@@ -462,17 +464,11 @@ def restore_worktree_mux(
                 worktree_id, project=effective_project or record.repo,
             )
         decision = evaluate_worktree_for_restore(
-            record,
-            yaml_path=yaml_path,
-            snapshot=effective_snapshot,
-            managed_mux_live=managed_mux_live,
-            observe_mux=observe_mux,
-            observe_with_pid=observe_with_pid,
-            check_liveness=check_liveness,
-            has_conversation=has_conversation,
-            find_bound_copilots=find_bound_copilots,
-            find_bridge_worktrees=find_bridge_worktrees,
-            checkout_blocker=checkout_blocker,
+            record, yaml_path=yaml_path, snapshot=effective_snapshot,
+            managed_mux_live=managed_mux_live, observe_mux=observe_mux,
+            observe_with_pid=observe_with_pid, check_liveness=check_liveness,
+            has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
+            find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
         )
         head_id = decision.get("head_session_id")
         if not decision["eligible"] or not isinstance(head_id, str):
@@ -678,6 +674,7 @@ class ResidentPsmuxResumeRestorer:
         self._pending_settle_until: float = 0.0
         self._pending_queue: list[LiveMuxSnapshot] = []
         self._post_resume_unresolved: set[str] = set()
+        self._busy_retries: dict[tuple[str, int], int] = {}
 
     def observe_live_mux(
         self,
@@ -869,13 +866,13 @@ class ResidentPsmuxResumeRestorer:
         """True while a post-resume recovery queue is settling or pending."""
         return bool(self._pending_epoch is not None and self._pending_queue)
 
-    def requeue_candidate(self, due: DueRestoreCandidate) -> None:
-        """Return a governance-deferred candidate to the front of the queue."""
+    def requeue_candidate(self, due: DueRestoreCandidate, *, delay_s: float = 0.0) -> None:
+        """Return a deferred/busy candidate to the queue with optional bounded backoff."""
         if not any(item.worktree_id == due.snapshot.worktree_id for item in self._pending_queue):
             self._pending_queue.insert(0, due.snapshot)
         if self._pending_epoch is None or self._pending_epoch < due.resume_epoch:
             self._pending_epoch = due.resume_epoch
-        self._pending_settle_until = 0.0
+        self._pending_settle_until = (self._clock() + delay_s) if delay_s > 0 else 0.0
 
     def execute_candidate(self, due: DueRestoreCandidate) -> dict[str, Any] | None:
         """Run probes, fencing, and launch OUTSIDE state_lock with explicit project context."""
@@ -889,8 +886,15 @@ class ResidentPsmuxResumeRestorer:
                 managed_mux_live=due.managed_mux_live,
                 receipts=self._receipts,
             )
+            key = (due.snapshot.worktree_id, due.resume_epoch)
             if isinstance(outcome, dict) and outcome.get("restored") is True:
                 self._post_resume_unresolved.discard(due.snapshot.worktree_id)
+                self._busy_retries.pop(key, None)
+            elif isinstance(outcome, dict) and outcome.get("reason") == "launch_admission_busy":
+                attempts = self._busy_retries.get(key, 0) + 1
+                self._busy_retries[key] = attempts
+                if attempts <= 3:
+                    self.requeue_candidate(due, delay_s=2.0)
             return outcome
         except Exception:
             return None

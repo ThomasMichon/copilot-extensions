@@ -146,6 +146,9 @@ def test_classify_observation_distinguishes_absent_live_all_dead_and_unknown() -
     assert dpr.classify_observation(mixed).status == "live"
     # All-dead without valid incarnation fails closed.
     assert dpr.classify_observation(Observation("present", incarnation="", clients=0, panes=(Pane("%0", True, True, ""),))).status == "unknown"
+    # Duplicate pane IDs fail closed even when one row is marked live.
+    dup_live = Observation("present", incarnation="$1:1", clients=0, panes=(Pane("%0", False, True, ""), Pane("%0", True, False, "")))
+    assert dpr.classify_observation(dup_live).status == "unknown"
     # All-dead with duplicate pane IDs fails closed.
     dup = Observation("present", incarnation="$1:1", clients=0, panes=(Pane("%0", True, True, ""), Pane("%0", True, False, "")))
     assert dpr.classify_observation(dup).status == "unknown"
@@ -166,7 +169,7 @@ def test_inspect_windows_psmux_occupancy_uses_multi_namespace_observer(
         seen.append(list(names))
         return {names[0]: Observation("unknown", "other-namespace")}
 
-    monkeypatch.setattr(dpr.platform, "system", lambda: "Windows")
+    monkeypatch.setattr("platform.system", lambda: "Windows")
     monkeypatch.setattr(dpr, "observe_psmux_many", _fake_many)
     occ = dpr.inspect_windows_psmux_occupancy("demo-dead-1234")
     assert seen == [["wt-demo-dead-1234"]]
@@ -284,44 +287,49 @@ def test_corrupt_launch_seed_file_fails_closed(tmp_path: Path) -> None:
 # -- 3. Exact targeting & TOCTOU retirement vetoes ---------------------------
 
 
-def test_default_kill_pane_uses_version_resolved_target_and_atomic_if_shell(
+def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_cli(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    captured: list[list[str]] = []
+    (tmp_path / "wt-demo-1234.port").write_text("45123\n", encoding="utf-8")
+    (tmp_path / "wt-demo-1234.key").write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+    monkeypatch.setenv("PSMUX_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+    sent: list[tuple[int, str]] = []
 
-    def fake_run(argv: list[str], **_kwargs: Any) -> Any:
-        captured.append(list(argv))
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    def fake_tcp(port: int, key: str, command: str, *, timeout: float = 2.0) -> str | None:
+        assert key == "0123456789abcdef0123456789abcdef"
+        sent.append((port, command))
+        if command.startswith("display-message"):
+            return "wt-demo-1234\t$0:100\t3.4.0\n"
+        return ""
 
-    monkeypatch.setattr(dpr, "query_psmux_client_version", lambda _m: "psmux 3.4.0")
-    monkeypatch.setattr(dpr, "_query_psmux_server_version", lambda *_a, **_k: "3.4.0")
-    with patch("subprocess.run", side_effect=fake_run):
+    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp)
+    # Must NEVER spawn psmux.exe CLI (avoiding registry-wide startup reaping).
+    with patch("subprocess.run", side_effect=AssertionError("must not spawn psmux CLI")):
         assert dpr._default_kill_pane(
-            "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True, mux="psmux",
+            "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
         ) is True
-    assert len(captured) == 1
-    cmd = captured[0]
-    assert cmd[:5] == ["psmux", "if-shell", "-F", "-t", "wt-demo-1234:.%1"]
-    assert "$0:100" in cmd[5] and "#{pane_dead},1" in cmd[5] and "#{session_attached},0" in cmd[5]
-    assert cmd[6] == "kill-session -t wt-demo-1234"
+    assert len(sent) == 2
+    assert sent[1][0] == 45123
+    assert sent[1][1].startswith('if-shell -F -t wt-demo-1234:.%1 "')
+    assert "$0:100" in sent[1][1] and "#{pane_dead},1" in sent[1][1] and "#{session_attached},0" in sent[1][1]
+    assert sent[1][1].endswith('" "kill-session -t wt-demo-1234"')
 
     # Refuses when COPILOT_DRIVER_PSMUX_NAMESPACE is set without explicit namespace scope.
-    captured.clear()
+    sent.clear()
     monkeypatch.setenv("COPILOT_DRIVER_PSMUX_NAMESPACE", "other-ns")
-    with patch("subprocess.run", side_effect=fake_run):
-        assert dpr._default_kill_pane(
-            "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True, mux="psmux",
-        ) is False
-    assert captured == []
+    assert dpr._default_kill_pane(
+        "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
+    ) is False
+    assert sent == []
 
-    # Refuses unsupported 3.4 client -> 3.3 server pair before mutation.
+    # Refuses mismatched server incarnation before sending if-shell.
     monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
-    monkeypatch.setattr(dpr, "_query_psmux_server_version", lambda *_a, **_k: "3.3.6")
-    with patch("subprocess.run", side_effect=fake_run):
-        assert dpr._default_kill_pane(
-            "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True, mux="psmux",
-        ) is False
-    assert captured == []
+    assert dpr._default_kill_pane(
+        "wt-demo-1234", "%1", expected_incarnation="$9:999", sole_pane=True,
+    ) is False
+    assert len(sent) == 1 and sent[0][1].startswith("display-message")
 
 
 @pytest.mark.parametrize(
@@ -546,7 +554,7 @@ def test_embody_join_result_rechecks_occupancy_on_windows_and_never_reports_fals
     assert rc == 3
     out = json.loads(capfd.readouterr().out)
     assert out["ok"] is False and "false reuse" in out["error"]
-    assert out["launch_action"] != "reuse"
+    assert out["launch_action"] == "attempted"
 
 
 def test_embody_join_result_preserves_posix_join_without_extra_probe(
@@ -720,3 +728,19 @@ def test_restore_mux_dead_pane_requires_incarnation_provenance_and_respects_veto
         )
     assert busy["ok"] is False and busy["reason"] == "launch_admission_busy"
     assert receipt_store.get(rec.worktree_id, HEAD_UUID, 80) is None
+
+    # Resident restorer requeues launch_admission_busy with bounded backoff instead of dropping it.
+    now = [100.0]
+    restorer = restore.ResidentPsmuxResumeRestorer(
+        sleep_bias_reader=lambda: 80,
+        clock=lambda: now[0],
+        receipts=receipt_store,
+        restore_fn=lambda *_a, **_k: {"ok": False, "restored": False, "reason": "launch_admission_busy"},
+    )
+    due = restore.DueRestoreCandidate(snapshot=snap_match, resume_epoch=80, managed_mux_live=False)
+    restorer.execute_candidate(due)
+    assert restorer.has_demand is True
+    assert restorer.take_due_candidate("psmux") is None  # held during 2s backoff
+    now[0] += 3.0
+    retried = restorer.take_due_candidate("psmux")
+    assert retried is not None and retried.snapshot.worktree_id == rec.worktree_id

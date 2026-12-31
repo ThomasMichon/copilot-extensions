@@ -140,7 +140,7 @@ def test_evaluate_worktree_for_restore_enforces_fail_closed_safety_gates(
         rec, **{**kwargs, "observe_mux": lambda _s: Observation("unknown", "native-query-unavailable")},
     )["reason"] == "mux_observation_unverified"
     assert restore.evaluate_worktree_for_restore(
-        rec, **{**kwargs, "observe_mux": lambda _s: Observation("present", panes=(Pane("%1", False, True, ""),))},
+        rec, **{**kwargs, "observe_mux": lambda _s: Observation("present", incarnation="$1:100", panes=(Pane("%1", False, True, ""),))},
     )["reason"] == "mux_already_live"
 
     # Active process/bridge owner or unreadable owner checks: fail closed.
