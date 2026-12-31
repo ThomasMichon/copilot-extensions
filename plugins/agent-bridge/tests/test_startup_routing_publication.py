@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -187,6 +188,7 @@ def test_normal_start_preserves_held_writer_until_native_exit(
 
     from agent_bridge import source_start
     from agent_bridge.db import Database
+    from agent_bridge.runtime_version import RUNNING_VERSION_FILE, write_running_version
     from zdd import diagnostics, process_exit
 
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
@@ -209,6 +211,11 @@ def test_normal_start_preserves_held_writer_until_native_exit(
 
     monkeypatch.setattr(process_exit, "observe_original_exit", native_exit)
     config = _config(tmp_path)
+    if not confirmed_exit:
+        config.enable_credential_relay = True
+    write_running_version(tmp_path, pid=original.pid, version="incumbent", generation_id="incumbent-generation")
+    marker = tmp_path / RUNNING_VERSION_FILE
+    original_marker = marker.read_bytes()
     db = Database(config.db_path)
     try:
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
@@ -232,13 +239,37 @@ def test_normal_start_preserves_held_writer_until_native_exit(
             assert client.get("/health").status_code == 200
             table = routing.read_table(tmp_path)
             assert table is not None and table["previous"] == original.to_dict()
+            running = json.loads(marker.read_text(encoding="utf-8"))
+            assert running["pid"] == os.getpid()
+            assert running["generation_id"] == app.state.session_manager._generation_id
     else:
         with pytest.raises(RuntimeError, match="Cannot start agent-bridge"):
             with TestClient(app):
                 pass
         table = routing.read_table(tmp_path)
         assert table is not None and table["active"] == original.to_dict()
+        assert marker.read_bytes() == original_marker
     assert observed["active"] == original.to_dict() and observed["previous"] == older.to_dict()
+
+
+def test_marker_publication_never_overwrites_a_newer_route_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import runtime_version
+    from zdd import diagnostics
+
+    monkeypatch.setattr(runtime_version, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    stale = routing.publish_active(tmp_path, bind="127.0.0.1", port=41023, pid=301, process_start_time="301")
+    routing.publish_active(tmp_path, bind="127.0.0.1", port=41024, pid=302, process_start_time="302")
+    runtime_version.write_running_version(tmp_path, pid=302, generation_id="newer-generation")
+    marker = tmp_path / runtime_version.RUNNING_VERSION_FILE
+    previous = marker.read_bytes()
+    runtime_version.record_startup_version(
+        SimpleNamespace(_generation_id="stale-generation"), published=stale, stage=False,
+        write_without_generation=True,
+    )
+    assert marker.read_bytes() == previous
 
 
 def test_startup_failure_restores_previous_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -182,6 +182,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     from . import __version__ as _ver, lifecycle_hooks
     from .app_lifecycle import close_database
     from .install_paths import install_dir
+    from .runtime_version import record_startup_version
     from .source_start import _check_ordinary_selection, _publish_selected_route
 
     cfg = app.state.config
@@ -191,13 +192,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     publish_on_ready = getattr(app.state, "publish_on_ready", False) and not independent_source
     if publish_on_ready:
         _check_ordinary_selection(install_dir(), _ver)
-    # Only the primary publishes its running version; the elevated sub-daemon
-    # shares the runtime dir and would otherwise clobber the primary marker.
-    if getattr(cfg, "enable_credential_relay", True) and not independent_source:
-        from .runtime_version import write_running_version
-
-        write_running_version()
-
     db_path = Path(cfg.db_path).expanduser()
     db = Database(db_path)
     db.start_writer()
@@ -224,20 +218,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             mgr, _root(), getattr(app.state, "bound_port", cfg.port),
             shutting_down=lambda: bool(getattr(app.state, "shutting_down", False)))
     app.state.session_manager = mgr
-    # Record/stage this process's real generation_id -- see
-    # runtime_version.py's own module docstring for the full rationale (why
-    # this file not /health, and why a passive successor stages rather than
-    # writes the canonical marker directly). Role signal is_subdaemon(), NOT
-    # enable_credential_relay -- the latter is user-configurable persisted
-    # config, so a relay-disabled NORMAL primary must still record directly.
     from .elevated import is_subdaemon
-    from .runtime_version import record_manager_generation_id, stage_manager_generation_id
-    if is_subdaemon():
-        pass  # shares the primary's runtime dir, never promoted -- skip.
-    elif getattr(app.state, "passive", False) or independent_source:
-        stage_manager_generation_id(mgr)
-    else:
-        record_manager_generation_id(mgr)
     governance = LoopGovernance()
     app.state.loop_governance = governance
     from .agent_registry_resolver import AgentResolver
@@ -288,6 +269,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             raise RuntimeError(
                 "Cannot start agent-bridge without publishing its active endpoint"
             ) from exc
+
+    # A passive candidate stages its ID; an elevated sub-daemon never owns the shared marker.
+    if not is_subdaemon():
+        await asyncio.to_thread(
+            record_startup_version, mgr, published=published_endpoint,
+            stage=defer_sessions or independent_source,
+            write_without_generation=getattr(cfg, "enable_credential_relay", True),
+        )
 
     app.state.cold_recovery_ready = previous_endpoint is None and not independent_source
     app.state.relay_predecessor = previous_endpoint
