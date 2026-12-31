@@ -102,6 +102,13 @@ class FederationSpokeConfig(BaseModel):
     rpc_timeout_s: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
     verify_tls: bool = True
     enabled: bool = True
+    reflect_fleet_bridges: bool = Field(
+        default=False,
+        description=(
+            "Opt in to receiving Hub-reflected fleet Bridge inventory over the "
+            "persistent federation WebSocket so local fleet reads avoid SSH fan-out."
+        ),
+    )
 
     @field_validator("endpoint")
     @classmethod
@@ -196,6 +203,20 @@ class FederationHubConfig(BaseModel):
     max_events_per_session: int = Field(default=2000, ge=1)
     max_fleet_events: int = Field(default=2000, ge=1)
     rpc_timeout_s: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    reflection_spokes: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Explicit allowlist of spoke_ids authorized to receive Hub-reflected "
+            "fleet Bridge inventory over WebSocket."
+        ),
+    )
+    reflection_allow_all_spokes: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in authorizing all authenticated spokes to receive "
+            "Hub-reflected fleet Bridge inventory."
+        ),
+    )
     allow_insecure_no_auth: bool = False
 
     def validate_auth_ready(self) -> None:
@@ -263,6 +284,40 @@ class FederationHubConfig(BaseModel):
             return True
         return False
 
+    def authorize_spoke_reflection(
+        self, spoke_id: str, *, provided_token: str | None = None
+    ) -> bool:
+        """Fail closed unless *spoke_id* is explicitly authorized for fleet reflection.
+
+        Per-spoke allowlist entries require an identity-bound per-spoke credential
+        from ``spoke_tokens`` that is distinct from any shared ``spoke_token`` or
+        other spoke's token so an ingestion-only spoke cannot impersonate an
+        allowlisted ID. Shared credentials are only accepted under the explicit
+        ``reflection_allow_all_spokes`` policy.
+        """
+        if self.reflection_allow_all_spokes:
+            return True
+        cleaned = spoke_id.strip()
+        if not cleaned:
+            return False
+        if not any(entry.strip() == cleaned for entry in self.reflection_spokes if entry.strip()):
+            return False
+        if self.allow_insecure_no_auth:
+            return True
+        if provided_token is None:
+            return False
+        expected = self.spoke_tokens.get(cleaned, "").strip()
+        if not expected or not hmac.compare_digest(provided_token, expected):
+            return False
+        shared = (self.spoke_token or "").strip()
+        if shared and hmac.compare_digest(expected, shared):
+            return False
+        for other_id, other_token in self.spoke_tokens.items():
+            other_clean = other_token.strip()
+            if other_id != cleaned and other_clean and hmac.compare_digest(expected, other_clean):
+                return False
+        return True
+
     @classmethod
     def from_env(
         cls,
@@ -299,6 +354,17 @@ class FederationHubConfig(BaseModel):
             data["rpc_timeout_s"] = float(
                 environ["AGENT_BRIDGE_HUB_RPC_TIMEOUT_S"].strip()
             )
+        if environ.get("AGENT_BRIDGE_HUB_REFLECTION_SPOKES"):
+            data["reflection_spokes"] = [
+                item.strip()
+                for item in environ["AGENT_BRIDGE_HUB_REFLECTION_SPOKES"].split(",")
+                if item.strip()
+            ]
+        raw_allow_all = environ.get("AGENT_BRIDGE_HUB_REFLECTION_ALLOW_ALL", "").strip().lower()
+        if raw_allow_all in {"1", "true", "yes"}:
+            data["reflection_allow_all_spokes"] = True
+        elif raw_allow_all in {"0", "false", "no"}:
+            data["reflection_allow_all_spokes"] = False
         if overrides:
             for key, value in overrides.items():
                 if value is not None:

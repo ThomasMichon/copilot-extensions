@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import posixpath
 import socket
 import time
 import uuid
@@ -26,6 +25,7 @@ from .federation_local_snapshot import (
     managed_session_rows,
     observe_collection,
 )
+from .federation_reflection import attach_spoke_reflection
 from .federation_snapshot_replay import (
     LegacySnapshotReplay,
     collection_deltas,
@@ -33,6 +33,12 @@ from .federation_snapshot_replay import (
     supersede_live_endings,
 )
 from .federation_spoke_client import FederationSpokeClient
+from .federation_spoke_rpc import (
+    _READONLY_PERMISSION_DETAIL as _READONLY_PERMISSION_DETAIL,  # noqa: F401
+    execute_local_asgi_rpc,
+    normalize_rpc_path as _normalize_rpc_path,  # noqa: F401
+    permission_target_session as _permission_target_session,  # noqa: F401
+)
 from .federation_wire import (
     DeltaKind,
     HelloAckFrame,
@@ -55,13 +61,6 @@ log = logging.getLogger("agent-bridge.federation.runtime")
 _SYNC_POLL_INTERVAL_S = 1.0
 _EVENT_POLL_INTERVAL_S = 0.2
 _EVENT_BATCH_LIMIT = 200
-_READONLY_PERMISSION_DETAIL = {
-    "reason": "represented_permission_readonly",
-    "message": (
-        "Permissions on represented live sessions are read-only and must be "
-        "answered in the terminal."
-    ),
-}
 
 
 def _resolve_spoke_id(config: FederationSpokeConfig) -> str:
@@ -71,33 +70,6 @@ def _resolve_spoke_id(config: FederationSpokeConfig) -> str:
         env = (config.environment or "").strip()
         return f"{config.machine.strip()}-{env}" if env else config.machine.strip()
     return socket.gethostname() or "spoke-local"
-
-
-def _normalize_rpc_path(raw_path: str) -> str | None:
-    if not isinstance(raw_path, str) or not raw_path.startswith("/"):
-        return None
-    if "?" in raw_path or "#" in raw_path or "\\" in raw_path:
-        return None
-    normalized = posixpath.normpath(raw_path)
-    if not normalized.startswith("/api/v1/"):
-        return None
-    return normalized
-
-
-def _permission_target_session(path: str) -> tuple[bool, str | None]:
-    """Return (is_live_path, session_id) when *path* targets a permission endpoint."""
-    stripped = path.rstrip("/")
-    parts = stripped.split("/")
-    if (
-        len(parts) == 6
-        and parts[1:3] == ["api", "v1"]
-        and parts[5] in {"permission", "permissions"}
-    ):
-        if parts[3] == "live-sessions":
-            return True, parts[4]
-        if parts[3] == "sessions":
-            return False, parts[4]
-    return False, None
 
 
 class FederationSpokeRuntime:
@@ -167,12 +139,21 @@ class FederationSpokeRuntime:
             if publish_bridge_inventory is not None
             else app_has_route_path(getattr(app, "routes", ()), "/api/v1/bridges")
         )
+        self._reflection = attach_spoke_reflection(
+            app,
+            spoke_id=self.spoke_id,
+            enabled=config.reflect_fleet_bridges,
+            on_resync_needed=lambda hub_epoch, last_seq: self.client.request_reflection_resync(
+                hub_epoch, last_seq,
+            ),
+        )
         self.client = FederationSpokeClient(
             config,
             spoke_id=self.spoke_id,
             epoch=self.epoch,
             rpc_handler=self.execute_rpc,
             on_connected=self._handle_connected,
+            on_disconnected=self._handle_disconnected,
             should_reconnect=self._should_reconnect,
             ws_connector=ws_connector,
             http_client_factory=http_client_factory,
@@ -182,6 +163,10 @@ class FederationSpokeRuntime:
             publish_freshness=True,
             publish_bridge_inventory=has_bridges_route,
             on_bridge_inventory_resync=self._handle_bridge_inventory_resync,
+            reflect_fleet_bridges=config.reflect_fleet_bridges,
+            on_reflection_frame=(
+                self._reflection.handle_frame if self._reflection is not None else None
+            ),
         )
         self._freshness = CoveragePublisher(app, self.client)
         self._bridge_inventory = BridgeInventoryPublisher(self.client)
@@ -293,6 +278,11 @@ class FederationSpokeRuntime:
                     await task
         await self.client.stop()
         await self._freshness.stop()
+        if (
+            self._reflection is not None
+            and getattr(self._app.state, "federation_reflection", None) is self._reflection
+        ):
+            self._app.state.federation_reflection = None
         if self._asgi_client is not None:
             await self._asgi_client.aclose()
             self._asgi_client = None
@@ -457,86 +447,27 @@ class FederationSpokeRuntime:
 
     def status_summary(self) -> dict[str, Any]:
         return {
-            "enabled": True,
-            "spoke_id": self.spoke_id,
-            "epoch": self.epoch,
-            "endpoint": self.config.endpoint,
-            "connected": self.client.connected,
-            "transport": self.client.transport_mode,
-            "hub_id": self.client.hub_id,
+            "enabled": True, "spoke_id": self.spoke_id, "epoch": self.epoch,
+            "endpoint": self.config.endpoint, "connected": self.client.connected,
+            "transport": self.client.transport_mode, "hub_id": self.client.hub_id,
             "hub_epoch": self.client.hub_epoch,
             "bridge_inventory_snapshots": self._bridge_inventory.enabled,
+            **(
+                {"fleet_bridge_reflection": self._reflection.status_summary()}
+                if self._reflection is not None
+                else {}
+            ),
             "last_error": self.client.last_error,
         }
 
     async def execute_rpc(self, frame: RpcRequestFrame) -> RpcResponseFrame:
         """Execute one inbound hub RPC against this daemon's local ASGI app."""
-        normalized = _normalize_rpc_path(frame.path)
-        if normalized is None:
-            return RpcResponseFrame(
-                rpc_id=frame.rpc_id,
-                status_code=400,
-                error="Invalid RPC path; must target /api/v1/*",
-            )
-        # Defense-in-depth two-writer safety: never answer represented permissions.
-        is_live_perm, perm_sid = _permission_target_session(normalized)
-        if perm_sid is not None:
-            is_represented = is_live_perm or (
-                perm_sid in self._prev_live_sessions
-                or (
-                    getattr(self._app.state, "live_event_store", None) is not None
-                    and self._app.state.live_event_store.get(perm_sid) is not None
-                )
-            )
-            if frame.method != "POST":
-                return RpcResponseFrame(
-                    rpc_id=frame.rpc_id,
-                    status_code=405,
-                    body={"detail": "Permission answers require POST"},
-                )
-            if is_represented:
-                return RpcResponseFrame(
-                    rpc_id=frame.rpc_id,
-                    status_code=409,
-                    body={"detail": _READONLY_PERMISSION_DETAIL},
-                )
-        client = self._get_asgi_client()
-        timeout = min(frame.timeout_s, self.config.rpc_timeout_s)
-        kwargs: dict[str, Any] = {"params": frame.query or None, "timeout": timeout}
-        if frame.body is not None and frame.method in {"POST", "PUT", "PATCH"}:
-            kwargs["json"] = frame.body
-        # httpx.ASGITransport awaits the ASGI app directly without enforcing
-        # httpx timeouts, so enforce an explicit asyncio deadline here.
-        try:
-            resp = await asyncio.wait_for(
-                client.request(frame.method, normalized, **kwargs),
-                timeout=timeout,
-            )
-        except (asyncio.TimeoutError, httpx.TimeoutException):
-            return RpcResponseFrame(
-                rpc_id=frame.rpc_id,
-                status_code=504,
-                error=f"Local ASGI RPC timed out after {timeout:.1f}s",
-            )
-        headers: dict[str, str] = {}
-        ct = resp.headers.get("content-type")
-        if ct:
-            headers["content-type"] = ct
-        body: Any
-        if not resp.content:
-            body = None
-        elif ct and "application/json" in ct.lower():
-            try:
-                body = resp.json()
-            except ValueError:
-                body = resp.text
-        else:
-            body = resp.text
-        return RpcResponseFrame(
-            rpc_id=frame.rpc_id,
-            status_code=resp.status_code,
-            headers=headers,
-            body=body,
+        return await execute_local_asgi_rpc(
+            frame,
+            app=self._app,
+            client=self._get_asgi_client(),
+            prev_live_sessions=self._prev_live_sessions,
+            rpc_timeout_s=self.config.rpc_timeout_s,
         )
 
     async def collect_snapshot(self) -> SnapshotFrame:
@@ -574,6 +505,10 @@ class FederationSpokeRuntime:
             ),
         )
 
+    async def _handle_disconnected(self) -> None:
+        if self._reflection is not None:
+            self._reflection.on_disconnected()
+
     async def _handle_connected(self, ack: HelloAckFrame) -> None:
         self._connection_generation += 1
         self._legacy_replay.pending.clear()
@@ -582,6 +517,8 @@ class FederationSpokeRuntime:
         self._bridge_inventory.attach(
             enabled=supports_bridge_inventory_snapshots(ack.capabilities),
         )
+        if self._reflection is not None:
+            self._reflection.on_connected(ack, transport_mode=self.client.transport_mode)
         self._bi_wake.set()
         self._freshness.attach(enabled=negotiated)
         self._snapshot_pending = negotiated

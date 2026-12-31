@@ -44,6 +44,8 @@ from .federation_wire import (
     BRIDGE_INVENTORY_SNAPSHOTS_VERSION,
     COLLECTION_SNAPSHOTS,
     COLLECTION_SNAPSHOTS_VERSION,
+    FLEET_BRIDGE_REFLECTION,
+    FLEET_BRIDGE_REFLECTION_VERSION,
     HelloAckFrame,
     HelloFrame,
     LiveSessionEventFrame,
@@ -54,6 +56,7 @@ from .federation_wire import (
     sanitize_represented_event,
     supports_bridge_inventory_snapshots,
     supports_collection_snapshots,
+    supports_fleet_bridge_reflection,
 )
 
 
@@ -107,12 +110,23 @@ class FederationHubStore(_FederationHubQueriesMixin):
         self._live_owner: dict[str, str] = {}
         self._worktree_owner: dict[str, str] = {}
         self._agent_owners: dict[str, list[str]] = {}
+        self._reflection_broker: Any = None
         self.fleet_event_log = EventLog(
             db=None,
             session_id=f"federation:{hub_id}",
             telemetry_source="federation",
             max_events=max_fleet_events,
         )
+
+    def set_reflection_broker(self, broker: Any) -> None:
+        with self._lock:
+            self._reflection_broker = broker
+
+    def _notify_reflection_locked(
+        self, spoke: SpokeRecord, *, action: str = "upsert", **kwargs: Any,
+    ) -> None:
+        if self._reflection_broker is not None:
+            self._reflection_broker.publish_spoke_locked(spoke, action=action, **kwargs)
 
     def _emit_fleet(self, event: str, data: dict[str, Any]) -> SseEvent:
         return self.fleet_event_log.append(event, data)
@@ -262,12 +276,21 @@ class FederationHubStore(_FederationHubQueriesMixin):
             if evicted_spoke is not None:
                 evicted_spoke.live_cursors.pop(evicted_key[1], None)
 
-    def register_spoke(self, hello: HelloFrame, *, now: float | None = None) -> HelloAckFrame:
+    def register_spoke(
+        self,
+        hello: HelloFrame,
+        *,
+        now: float | None = None,
+        allow_reflection: bool = False,
+    ) -> HelloAckFrame:
         """Register or reconnect a spoke and return ingested cursor watermarks."""
         ts = time.time() if now is None else now
         negotiated = supports_freshness(hello.capabilities)
         collections_negotiated = supports_collection_snapshots(hello.capabilities)
         bridge_inventory_negotiated = supports_bridge_inventory_snapshots(hello.capabilities)
+        reflection_negotiated = (
+            allow_reflection and supports_fleet_bridge_reflection(hello.capabilities)
+        )
         with self._acquire_spoke_lock(hello.spoke_id, create=True):
             with self._lock:
                 existing = self._spokes.get(hello.spoke_id)
@@ -336,6 +359,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 spoke.coverage.retained = None
                 if negotiated or had_coverage:
                     self._emit_coverage_locked(spoke, status=None if negotiated else "unsupported")
+                self._notify_reflection_locked(spoke, action="upsert")
                 self._emit_fleet("spoke_connected", {"spoke": summary, "resumed_epoch": same_epoch})
 
             return HelloAckFrame(
@@ -353,6 +377,10 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     **(
                         {BRIDGE_INVENTORY_SNAPSHOTS: BRIDGE_INVENTORY_SNAPSHOTS_VERSION}
                         if bridge_inventory_negotiated else {}
+                    ),
+                    **(
+                        {FLEET_BRIDGE_REFLECTION: FLEET_BRIDGE_REFLECTION_VERSION}
+                        if reflection_negotiated else {}
                     ),
                 } or None,
             )
@@ -416,6 +444,8 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 summary = spoke.to_summary()
                 if recovered and supports_freshness(spoke.capabilities):
                     self._emit_coverage_locked(spoke)
+                if recovered:
+                    self._notify_reflection_locked(spoke, action="upsert")
                 self._emit_fleet(
                     "spoke_snapshot",
                     {
@@ -449,6 +479,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     needs_rebuild = True
                     if supports_freshness(spoke.capabilities):
                         self._emit_coverage_locked(spoke)
+                    self._notify_reflection_locked(spoke, action="upsert")
 
                 mapping_by_kind: dict[str, dict[str, Any]] = {
                     "agent": spoke.agents,
@@ -522,6 +553,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 if spoke.status == "stale":
                     spoke.status = "connected"
                     self._rebuild_indexes_locked()
+                    self._notify_reflection_locked(spoke, action="upsert")
                 if frame.seq <= self._seen_session_seqs.get(dedup_key, 0):
                     return None
                 event_log = self._session_logs.get(stream_key)
@@ -584,6 +616,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 if spoke.status == "stale":
                     spoke.status = "connected"
                     self._rebuild_indexes_locked()
+                    self._notify_reflection_locked(spoke, action="upsert")
                 if frame.seq <= self._seen_live_seqs.get(dedup_key, 0):
                     return None
                 event_log = self._live_logs.get(stream_key)
@@ -705,6 +738,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     state.error_reason = (pub.reason or "bridge_inventory_unavailable").strip()
                     state.expired_sources.clear()
                     event_action = "invalidated"
+                    self._notify_reflection_locked(spoke, action="upsert", now_mono=received_mono)
                 elif pub.lease_renew:
                     if state.report is None:
                         return False
@@ -726,6 +760,13 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     state.error_reason = None
                     state.expired_sources.clear()
                     event_action = "lease_renewed"
+                    self._notify_reflection_locked(
+                        spoke,
+                        action="lease_renew",
+                        now_mono=received_mono,
+                        source_ages=provided_ages,
+                        source_timestamps=pub.source_timestamps,
+                    )
                 else:
                     if pub.report is None:
                         return False
@@ -738,6 +779,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     state.error_reason = None
                     state.expired_sources.clear()
                     event_action = "updated"
+                    self._notify_reflection_locked(spoke, action="upsert", now_mono=received_mono)
                 spoke.last_heartbeat_at = ts
                 self._emit_fleet(
                     "bridge_inventory",
@@ -794,6 +836,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     self._rebuild_indexes_locked()
                     if supports_freshness(spoke.capabilities):
                         self._emit_coverage_locked(spoke)
+                    self._notify_reflection_locked(spoke, action="upsert")
                     self._emit_fleet("spoke_recovered", {"spoke_id": spoke_id})
             return True
 
@@ -823,6 +866,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                 spoke.coverage.retained = None
                 if supports_freshness(spoke.capabilities):
                     self._emit_coverage_locked(spoke)
+                self._notify_reflection_locked(spoke, action="upsert")
                 self._emit_fleet("spoke_disconnected", {"spoke_id": spoke_id, "disconnected_at": ts})
             return True
 
@@ -862,6 +906,12 @@ class FederationHubStore(_FederationHubQueriesMixin):
                         newly_expired = current_expired - spoke.bridge_inventory.expired_sources
                         if newly_expired:
                             spoke.bridge_inventory.expired_sources.update(newly_expired)
+                            self._notify_reflection_locked(
+                                spoke,
+                                action="source_expired",
+                                now_mono=mono,
+                                expired_sources=sorted(newly_expired),
+                            )
                             self._emit_fleet(
                                 "bridge_inventory",
                                 {
@@ -896,6 +946,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                         candidate.coverage.retained = None
                         if supports_freshness(candidate.capabilities):
                             self._emit_coverage_locked(candidate)
+                        self._notify_reflection_locked(candidate, action="upsert", now_mono=mono)
                         self._emit_fleet("spoke_stale", {"spoke_id": spoke_id})
                         staled += 1
 
@@ -916,6 +967,7 @@ class FederationHubStore(_FederationHubQueriesMixin):
                         self._rebuild_indexes_locked()
                         if supports_freshness(candidate.capabilities):
                             self._emit_coverage_locked(candidate, status="evicted")
+                        self._notify_reflection_locked(candidate, action="remove", now_mono=mono)
                         self._emit_fleet("spoke_evicted", {"spoke_id": spoke_id})
                         evicted += 1
                         self._spoke_locks.pop(spoke_id, None)

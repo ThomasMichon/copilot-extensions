@@ -53,6 +53,18 @@ def register_hub_command(sub: argparse._SubParsersAction[Any]) -> None:
         default=None,
         help="Disconnected spoke eviction TTL in seconds",
     )
+    hub_p.add_argument(
+        "--reflection-spoke",
+        dest="reflection_spokes",
+        action="append",
+        default=None,
+        help="Authorize this spoke_id to receive reflected fleet Bridge inventory (repeatable)",
+    )
+    hub_p.add_argument(
+        "--reflection-allow-all-spokes",
+        action="store_true",
+        help="Authorize all authenticated spokes to receive reflected fleet Bridge inventory",
+    )
     hub_p.add_argument("--log-level", default="info", help="Uvicorn log level")
     hub_p.add_argument(
         "--allow-insecure-no-auth",
