@@ -1677,24 +1677,22 @@ def current_mux_session(
 
 
 def has_mux_session_named(
-    session_name: str,
-    *,
-    mux: str | None = None,
+    session_name: str, *, mux: str | None = None, timeout: float = 5,
 ) -> bool:
     """Check whether an exact, caller-supplied mux session exists."""
     import subprocess
 
     mux_bin = _mux_bin(mux)
     if _is_psmux(mux_bin):
-        from agent_remote_driver.mux_observation import observe_psmux
+        from .psmux_observation import named_session_exists
 
-        return observe_psmux(session_name).presence()
+        return named_session_exists(session_name, timeout=min(timeout, 5))
     target = _mux_named_session_target(session_name, mux_bin)
     try:
         result = subprocess.run(
             [mux_bin, "has-session", "-t", target],
             capture_output=True,
-            timeout=5,
+            timeout=timeout,
         )
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
