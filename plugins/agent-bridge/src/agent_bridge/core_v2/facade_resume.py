@@ -559,7 +559,7 @@ class _FacadeResumeMixin:
     async def _stop_exact_end(
         self, sid: str, actor: SessionActor, dedup_key: str | None, *, force: bool,
         check_idle: Callable[[], None] | None = None, absence_only: bool = False, internal: bool = False,
-        deadline: float | None = None,
+        deadline: float | None = None, cleanup_only: bool = False,
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
         from .actor_lifecycle import _EndStopUnconfirmed
@@ -632,6 +632,11 @@ class _FacadeResumeMixin:
         on_stop = None if check_idle is not None else lambda: self._admit_stop_turn(sid, cancel_turn=True, ending=True)
 
         verify_binding()
+        if cleanup_only:
+            assert receipt is not None
+            await actor._retry_owned_unsent_preparation(
+                receipt, launch_id, verify_binding, lambda revision: self._withdraw_end_assignment(sid, revision),
+            )
         return await actor._stop_for_end(
             dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None,
             absence_only=absence_only or (check_idle is not None and actor.driver is None),

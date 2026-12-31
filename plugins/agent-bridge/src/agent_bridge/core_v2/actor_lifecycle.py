@@ -7,7 +7,7 @@ import contextlib
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from .actor_types import (
     SessionSnapshot,
@@ -515,6 +515,32 @@ class _SessionActorLifecycleMixin:
             return "session-end-preparation-unconfirmed"
         actor._unsent_preparations.pop((scope, key), None)
         return "settled"
+
+    async def _retry_owned_unsent_preparation(
+        self, receipt: tuple[str, str], launch_id: str | None,
+        verify_binding: Callable[[], None],
+        withdraw_assignment: Callable[[int], Awaitable[bool | None]],
+    ) -> NoReturn:
+        from agent_bridge.committed_cleanup import run_held
+
+        actor = cast("SessionActor", self)
+        async with actor._stop_lock:
+            verify_binding()
+            if actor._closing or actor._ensure_lock.locked() or actor._launch_id != launch_id:
+                raise TransportUnavailableError("session-end-launch-changed")
+            debt = actor._unsent_preparations.get(receipt)
+            if debt is None:
+                raise _EndStopUnconfirmed("session-end-preparation-custody-pending")
+            settled, interrupted = await run_held(
+                lambda: actor._clear_unsent_preparation(*receipt, debt, withdraw_assignment),
+                "exact-end-unsent-retry",
+            )
+            if interrupted:
+                raise asyncio.CancelledError
+            raise _EndStopUnconfirmed(
+                "session-end-unsent-cleanup-complete; retry the same end"
+                if settled == "settled" else settled or "session-end-preparation-custody-pending"
+            )
 
     def _recorded_end_attempt(self, result: dict[str, Any], launch_id: str | None) -> HostRegistration:
         actor = cast("SessionActor", self)

@@ -576,9 +576,10 @@ async def test_exact_hold_blocks_additional_anchor_creation_in_database(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("if_idle", [False, True])
 async def test_live_unsent_owner_retries_cleanup_before_releasing_placement(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, if_idle: bool,
 ) -> None:
     from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
     from test_core_v2_driver_transport import _FakeRemoteTransport
@@ -610,14 +611,28 @@ async def test_live_unsent_owner_retries_cleanup_before_releasing_placement(
     try:
         await facade.start_session(session_id=sid, cwd=str(tmp_path))
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
-        with pytest.raises(TransportUnavailableError, match="hosted-stop-forward-cleanup-pending"):
-            await facade.end_session(sid, force=True, dedup_key=key)
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and actor.driver is not None
+        if if_idle:
+            async with _running_incumbent() as incumbent:
+                cast(Any, actor.driver).acp_client = incumbent
+                with pytest.raises(TransportUnavailableError, match="hosted-stop-forward-cleanup-pending"):
+                    await facade.end_session_if_idle(sid, dedup_key=key)
+            await actor.on_disconnect()
+            assert actor.driver is None and sid in original.registrations
+        else:
+            with pytest.raises(TransportUnavailableError, match="hosted-stop-forward-cleanup-pending"):
+                await facade.end_session(sid, force=True, dedup_key=key)
         assert db.exact_end_worktree_held(sid) and original.stop_calls == 0
         with pytest.raises(TransportUnavailableError, match="unsent-cleanup-complete"):
-            await facade.end_session(sid, force=True, dedup_key=key)
+            if if_idle:
+                await facade.end_session_if_idle(sid, dedup_key=key)
+            else:
+                await facade.end_session(sid, force=True, dedup_key=key)
         assert not db.exact_end_worktree_held(sid) and opened == 1 and original.stop_calls == 0
-        ended = await facade.end_session(sid, force=True, dedup_key=key)
-        assert ended.status.value == "ended" and opened == 2 and original.stop_calls == 1
+        if not if_idle:
+            ended = await facade.end_session(sid, force=True, dedup_key=key)
+            assert ended.status.value == "ended" and opened == 2 and original.stop_calls == 1
     finally:
         await facade.shutdown_core_v2()
         db.close()

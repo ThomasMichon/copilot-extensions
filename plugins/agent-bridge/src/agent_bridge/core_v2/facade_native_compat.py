@@ -69,9 +69,6 @@ class _FacadeNativeCompatMixin:
                 raise ValueError("native_end_owner_unsupported")
 
             actor = await facade._ensure_actor_for_record(fresh)
-            busy_items = facade._active_async_busy_items(sid, actor, include_in_flight=if_idle)
-            if busy_items:
-                raise SessionBusyError(sid, busy_items)
 
             def check_identity() -> None:
                 current = facade._registry.get(sid)
@@ -90,6 +87,10 @@ class _FacadeNativeCompatMixin:
                 replay = await facade._require_current_end_replay(
                     sid, key, claim=False, require_known_target=True, internal=True,
                 )
+                await facade._retry_owned_unsent_end(sid, key, internal=True)
+                busy_items = facade._active_async_busy_items(sid, actor, include_in_flight=if_idle)
+                if busy_items:
+                    raise SessionBusyError(sid, busy_items)
                 if replay is not None:
                     return replay
                 if if_idle:

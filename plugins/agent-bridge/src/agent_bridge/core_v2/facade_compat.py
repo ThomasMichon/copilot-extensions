@@ -45,6 +45,17 @@ def resolve_keyed_create_id(
 class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     """Bridges managed-message, keyed-creation, exact stop/end, and native-send routes to ``core_v2``."""
 
+    async def _retry_owned_unsent_end(self, sid: str, key: str, *, internal: bool) -> None:
+        from .end_retirement import end_stop_scope
+
+        facade = cast("CoreV2SessionFacade", self)
+        actor = facade._engine.get_actor(sid)
+        receipt = (end_stop_scope(sid, internal=internal), key)
+        if actor is not None and receipt in getattr(actor, "_unsent_preparations", ()):
+            await facade._stop_exact_end(
+                sid, actor, key, force=False, internal=internal, cleanup_only=True,
+            )
+
     @property
     def _db(self) -> Any:
         facade = cast("CoreV2SessionFacade", self)

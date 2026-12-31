@@ -962,6 +962,7 @@ class CoreV2SessionFacade(
                     sid, key, claim=self._require_record(sid).launch_id is not None,
                     require_known_target=True, internal=internal,
                 )
+                await self._retry_owned_unsent_end(sid, key, internal=internal)
                 fresh = self._require_record(sid)
                 if extra_busy_check is not None and extra_busy_check():
                     from agent_bridge.session_manager import SessionBusyError
