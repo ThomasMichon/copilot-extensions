@@ -16,7 +16,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-dispatch"
-version = "0.30.6-dev1"
+version = "0.30.7-dev1"
 description = "Portable agent task-queue + per-host coordinator: a single-writer SQLite work queue so agents coordinate without push latency or an account per agent."
 readme = "README.md"
 license = "MIT"
@@ -34,7 +34,7 @@ dependencies = [
     # fastapi>=0.166.0 avoids the fastapi==0.165.1 TypeError/HTTP 500 in
     # fastapi/telemetry/_asgi.py:332 under opentelemetry-api>=1.46.0.
     "fastapi>=0.166.0",
-    "opentelemetry-api>=1.44.0,<1.47.0",
+    "opentelemetry-api>=1.46.2,<1.47.0",
     "uvicorn>=0.58.0",
     "httpx>=0.29.0",
     "packaging>=26.4",

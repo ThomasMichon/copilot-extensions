@@ -63,6 +63,10 @@ NATIVE_PACKETS = {
         "agent-worktrees", "test_native_seed_application", "test_public_embody",
         "native-worktrees-public-caller",
     ),
+    "native-worktrees-dehydration-resume": (
+        "agent-worktrees", "test_native_seed_application", "test_public_dehydration_concurrent_resume",
+        "native-worktrees-dehydration-resume",
+    ),
     "native-worktrees-copilot": (
         "agent-worktrees", "test_native_seed_application", "test_public_copilot",
         "native-worktrees-public-tty",

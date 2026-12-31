@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -26,16 +27,124 @@ def receipt_path(root: Path, launch_id: str) -> Path:
     return root / f"serving-launch-{launch_id}.json"
 
 
+def launch_revision_path(root: Path) -> Path:
+    return root / "serving-launches.revision.json"
+
+
+def read_launch_state(root: Path) -> dict[str, Any]:
+    """Read the tiny O(1) serving-launch revision/fence file (never walks the directory)."""
+    path = launch_revision_path(root)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {
+            "version": 1,
+            "revision": 0,
+            "pending_launch_ids": [],
+            "pending_enforced": False,
+            "reconciled": False,
+        }
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ServingReconcileError("serving-launch revision state is unreadable or malformed") from exc
+    if (
+        not isinstance(raw, dict)
+        or raw.get("version") != 1
+        or type(raw.get("revision")) is not int
+        or raw["revision"] < 0
+        or not isinstance(raw.get("pending_launch_ids"), list)
+        or any(not isinstance(item, str) for item in raw["pending_launch_ids"])
+        or type(raw.get("reconciled")) is not bool
+        or ("pending_enforced" in raw and type(raw["pending_enforced"]) is not bool)
+    ):
+        raise ServingReconcileError("serving-launch revision state is malformed")
+    return {
+        "version": 1,
+        "revision": raw["revision"],
+        "pending_launch_ids": raw["pending_launch_ids"],
+        "pending_enforced": bool(raw.get("pending_enforced", raw["reconciled"])),
+        "reconciled": raw["reconciled"],
+    }
+
+
+def _write_launch_state_unlocked(root: Path, state: dict[str, Any]) -> None:
+    path = launch_revision_path(root)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    with tmp.open("w", encoding="utf-8") as stream:
+        json.dump(state, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(tmp, path)
+
+
+def register_pending_launch(root: Path, launch_id: str) -> None:
+    """Record a pending serving launch before detaching so reconciliation cannot race it."""
+    if uuid.UUID(launch_id).hex != launch_id:
+        raise ValueError("invalid serving launch identity")
+    with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
+        state = read_launch_state(root)
+        pending = list(state["pending_launch_ids"])
+        if launch_id not in pending:
+            pending.append(launch_id)
+        _write_launch_state_unlocked(
+            root,
+            {
+                "version": 1,
+                "revision": int(state["revision"]) + 1,
+                "pending_launch_ids": pending,
+                "pending_enforced": True,
+                "reconciled": False,
+            },
+        )
+
+
+def mark_launches_reconciled_unlocked(root: Path, expected_revision: int) -> None:
+    """Invalidate any queued delayed worker launches under the caller's held ``routing_lock``."""
+    state = read_launch_state(root)
+    if int(state["revision"]) != expected_revision:
+        raise ServingReconcileError(
+            "serving-launch state changed during reconciliation; breadcrumb retained"
+        )
+    _write_launch_state_unlocked(
+        root,
+        {
+            "version": 1,
+            "revision": expected_revision + 1,
+            "pending_launch_ids": [],
+            "pending_enforced": True,
+            "reconciled": True,
+        },
+    )
+
+
 def record_worker(root: Path, launch_id: str) -> None:
     """Only the actual CLI worker records its native birth, never the broker."""
     pid = os.getpid()
     start = diagnostics.process_start_time(pid)
     if not start:
         raise ServingReconcileError("successor native birth is unavailable")
-    with receipt_path(root, launch_id).open("x", encoding="utf-8") as stream:
-        json.dump({"launch_id": launch_id, "pid": pid, "process_start_time": start}, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
+    with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
+        state = read_launch_state(root)
+        if (state["pending_enforced"] or state["reconciled"]) and (
+            launch_id not in state["pending_launch_ids"]
+        ):
+            raise ServingReconcileError(
+                "serving launch identity is no longer pending; aborting delayed worker startup"
+            )
+        with receipt_path(root, launch_id).open("x", encoding="utf-8") as stream:
+            json.dump({"launch_id": launch_id, "pid": pid, "process_start_time": start}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending = [item for item in state["pending_launch_ids"] if item != launch_id]
+        _write_launch_state_unlocked(
+            root,
+            {
+                "version": 1,
+                "revision": int(state["revision"]) + 1,
+                "pending_launch_ids": pending,
+                "pending_enforced": bool(state["pending_enforced"]),
+                "reconciled": False,
+            },
+        )
 
 
 class ServingCandidate:
