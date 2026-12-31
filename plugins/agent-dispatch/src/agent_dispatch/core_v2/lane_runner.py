@@ -415,7 +415,7 @@ def run_local_headless_lane_v2(
     from ..queue import TaskQueue
 
     require_unenrolled_queue(eff_db)
-    TaskQueue(eff_db)
+    TaskQueue(eff_db).close()
     store, supervisor = create_supervisor_v2(
         db_path=eff_db,
         supervisor_id=supervisor_id,
