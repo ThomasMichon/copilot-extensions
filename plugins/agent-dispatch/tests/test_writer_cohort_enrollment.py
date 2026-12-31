@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import multiprocessing
 import os
 import socket
 import sqlite3
 import sys
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import replace
@@ -29,6 +31,7 @@ from agent_dispatch.core_v2.runtime import create_supervisor_v2
 from agent_dispatch.core_v2.store import TaskStoreV2
 from agent_dispatch.core_v2.supervisor import KeyedBridgeClient
 from agent_dispatch.legacy_writer_admission import FirstEnrollmentAdmission
+from agent_dispatch.legacy_sqlite_connection import open_legacy_connection
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
 from agent_dispatch.queue_writer_epoch import (
@@ -327,3 +330,48 @@ def test_native_enrollment_excludes_packaged_sqlite_handles(tmp_path: Path, writ
     enroll_writer_epochs(members, generation=1, attempt=_ATTEMPT, authorize_enrollment=authorize)
     with writers.checkout(identities):
         pass
+
+
+def _seed_cursor_database(database: Path) -> None:
+    with closing(open_legacy_connection(database, isolation_level=None)) as connection:
+        connection.executescript("CREATE TABLE sample (value INT); INSERT INTO sample VALUES (1), (2)")
+
+
+def _cursor_values(database: Path) -> list[int]:
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        return [row[0] for row in connection.execute("SELECT value FROM sample ORDER BY value")]
+
+
+def test_ordinary_close_settles_returning_before_epoch_publication(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    _seed_cursor_database(database)
+    with closing(open_legacy_connection(database, isolation_level=None)) as connection:
+        cursor = connection.execute("UPDATE sample SET value = value + 10 RETURNING value")
+        with pytest.raises(WriterEpochRefused, match="custody"):
+            advance_writer_epoch(database, previous=None, successor=1)
+        connection.close()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            cursor.fetchone()
+        assert _cursor_values(database) == [11, 12]
+        advance_writer_epoch(database, previous=None, successor=1)
+    del cursor
+    gc.collect()
+    assert _cursor_values(database) == [11, 12]
+
+
+def test_connection_and_live_returning_cursor_collect_without_leaking_admission(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    _seed_cursor_database(database)
+
+    def abandon() -> weakref.ReferenceType[sqlite3.Connection]:
+        connection = open_legacy_connection(database, isolation_level=None)
+        cursor = connection.execute("UPDATE sample SET value = value + 10 RETURNING value")
+        connection.row_factory = lambda *_: cursor  # Deliberately retain a cursor/connection cycle.
+        return weakref.ref(connection)
+
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        reference = threads.submit(abandon).result(timeout=2)
+    gc.collect()
+    assert reference() is None
+    advance_writer_epoch(database, previous=None, successor=1)
+    assert _cursor_values(database) == [11, 12]
