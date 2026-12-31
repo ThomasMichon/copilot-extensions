@@ -360,9 +360,11 @@ def project_hub_bridges_report(
     # Group spokes by casefolded route_host to detect duplicate/ambiguous route claims.
     by_route_cf: dict[str, list[SpokeRecord]] = {}
     canonical_route: dict[str, str] = {}
+    spoke_id_to_route_cf: dict[str, str] = {}
     for spoke in sorted(spokes, key=lambda s: s.spoke_id):
         route_key = spoke_route_host(spoke)
         route_cf = route_key.casefold()
+        spoke_id_to_route_cf[spoke.spoke_id.casefold()] = route_cf
         if (
             only_set is not None
             and route_cf not in only_set
@@ -465,11 +467,12 @@ def project_hub_bridges_report(
     coverage_scope = "expected_hosts" if expected_clean else "enrolled_spokes"
     for host in expected_clean:
         host_cf = host.casefold()
-        if host_cf in effective_excluded_cf:
-            if host not in excluded_list and canonical_route.get(host_cf) not in excluded_list:
-                excluded_list.append(host)
+        resolved_cf = spoke_id_to_route_cf.get(host_cf, host_cf)
+        if host_cf in effective_excluded_cf or resolved_cf in effective_excluded_cf:
+            if host not in excluded_list and canonical_route.get(resolved_cf) not in excluded_list:
+                excluded_list.append(canonical_route.get(resolved_cf, host))
             continue
-        if host_cf not in by_route_cf:
+        if resolved_cf not in by_route_cf:
             unreachable.setdefault(
                 host,
                 {

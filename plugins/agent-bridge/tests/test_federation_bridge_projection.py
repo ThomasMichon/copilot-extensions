@@ -1173,5 +1173,97 @@ async def test_expired_and_advisory_sources_backoff_and_deadline_loop_renews_ear
         await runtime.stop()
 
 
+@pytest.mark.asyncio
+async def test_hosts_query_normalizes_spoke_id_and_queue_saturation_backs_off() -> None:
+    import httpx
+    from agent_bridge.federation_bridge_publisher import BridgeInventoryPublisher
+    from agent_bridge.federation_spoke_client import FederationSpokeClient
+
+    # 1. HTTP GET /api/v1/bridges?hosts=spoke-a with route_host=box-a stays complete_strict=True.
+    cfg = FederationHubConfig(
+        hub_id="hub-hosts-norm",
+        caller_token="caller-secret",  # noqa: S106
+        spoke_token="spoke-secret",  # noqa: S106
+    )
+    hub_app = create_hub_app(cfg)
+    store: FederationHubStore = hub_app.state.hub_store
+    _register_capable_spoke(store, spoke_id="spoke-a", machine="box-a", route_host="box-a")
+    assert _push_inventory(
+        store,
+        spoke_id="spoke-a",
+        epoch="ep-1",
+        revision=1,
+        report=_fresh_local_report(
+            host="box-a",
+            machine="box-a",
+            bridges=[_bridge_row(handle="wt-a", machine="box-a")],
+        ),
+    )
+    http_client = TestClient(hub_app)
+    resp = http_client.get(
+        "/api/v1/bridges?hosts=spoke-a",
+        headers={"Authorization": "Bear" + "er caller-secret"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["complete"] is True
+    assert body["complete_strict"] is True
+    assert body["unreachable_hosts"] == {}
+    assert [row["handle"] for row in body["bridges"]] == ["wt-a"]
+
+    # 2. Full outbound queue backs off without advancing baseline or returning zero delay.
+    local_app = FastAPI()
+    sample_mode = {"fail": False}
+
+    @local_app.get("/api/v1/bridges")
+    async def _bridges(local_only: bool = False) -> dict[str, Any]:
+        assert local_only is True
+        if sample_mode["fail"]:
+            raise RuntimeError("boom")
+        return _fresh_local_report(
+            host="box-q",
+            machine="box-q",
+            bridges=[_bridge_row(handle="wt-q", machine="box-q")],
+        )
+
+    async def _noop_rpc(_req: Any) -> Any:
+        raise AssertionError("unexpected rpc")
+
+    spoke_client = FederationSpokeClient(
+        FederationSpokeConfig(
+            endpoint="https://hub.example/agent-bridge-hub",
+            token="spoke-secret",  # noqa: S106
+            spoke_id="spoke-q",
+        ),
+        spoke_id="spoke-q",
+        epoch="ep-q",
+        rpc_handler=_noop_rpc,
+        max_queue_size=16,
+    )
+    spoke_client._connected_event.set()
+    for i in range(16):
+        assert spoke_client.enqueue_frame({"type": "ping", "spoke_id": f"fill-{i}"})
+
+    pub = BridgeInventoryPublisher(spoke_client, enqueue_retry_backoff_s=0.4)
+    pub.attach(enabled=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=local_app), base_url="http://local"
+    ) as asgi:
+        await pub.sync(asgi, generation=1, current_generation=lambda: 1, force_full=False)
+        assert pub._prev_semantic is None
+        assert pub._rev == 0
+        delay_after_reject = pub.next_deadline_delay(time.monotonic(), max_wait_s=60.0)
+        assert 0.1 < delay_after_reject <= 0.45
+
+        # Rejected invalidation also sets retry backoff without marking _last_error.
+        sample_mode["fail"] = True
+        await pub.sync(asgi, generation=1, current_generation=lambda: 1, force_full=False)
+        assert pub._last_error is None
+        assert pub._rev == 0
+        delay_after_inv_reject = pub.next_deadline_delay(time.monotonic(), max_wait_s=60.0)
+        assert 0.1 < delay_after_inv_reject <= 0.45
+
+
+
 
 

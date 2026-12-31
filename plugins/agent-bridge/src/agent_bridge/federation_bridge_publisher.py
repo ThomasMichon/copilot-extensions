@@ -20,6 +20,7 @@ from .federation_spoke_client import FederationSpokeClient
 
 _DEFAULT_RENEW_INTERVAL_S = 15.0
 _DEFAULT_FULL_REFRESH_INTERVAL_S = 60.0
+_DEFAULT_ENQUEUE_RETRY_BACKOFF_S = 0.25
 
 
 def app_has_route_path(routes: Any, target: str, *, prefix: str = "") -> bool:
@@ -96,17 +97,20 @@ class BridgeInventoryPublisher:
         *,
         renew_interval_s: float = _DEFAULT_RENEW_INTERVAL_S,
         full_refresh_interval_s: float = _DEFAULT_FULL_REFRESH_INTERVAL_S,
+        enqueue_retry_backoff_s: float = _DEFAULT_ENQUEUE_RETRY_BACKOFF_S,
     ) -> None:
         self._client = client
         self.enabled = False
         self.renew_interval_s = renew_interval_s
         self.full_refresh_interval_s = full_refresh_interval_s
+        self.enqueue_retry_backoff_s = enqueue_retry_backoff_s
         self._rev = 0
         self._prev_semantic: dict[str, Any] | None = None
         self._last_push_mono: float = 0.0
         self._last_full_push_mono: float = 0.0
         self._last_remaining_s: float | None = None
         self._last_error: str | None = None
+        self._retry_after_mono: float | None = None
         self._sync_lock = asyncio.Lock()
 
     def attach(self, *, enabled: bool) -> None:
@@ -116,17 +120,21 @@ class BridgeInventoryPublisher:
         self._last_full_push_mono = 0.0
         self._last_remaining_s = None
         self._last_error = None
+        self._retry_after_mono = None
 
     def invalidate_baseline(self) -> None:
         """Force the next sync pass to send a full report (e.g. after Hub stale reap)."""
         self._prev_semantic = None
         self._last_full_push_mono = 0.0
         self._last_remaining_s = None
+        self._retry_after_mono = None
 
     def next_deadline_delay(self, now_mono: float, max_wait_s: float) -> float:
         """Return seconds until the next scheduled bridge-inventory renewal/refresh."""
         if not self.enabled or not self._client.connected:
             return min(max_wait_s, 0.25)
+        if self._retry_after_mono is not None:
+            return max(0.02, min(max_wait_s, self._retry_after_mono - now_mono))
         if self._prev_semantic is None:
             if self._last_error is not None:
                 due = self._last_push_mono + min(self.renew_interval_s, max_wait_s)
@@ -145,6 +153,7 @@ class BridgeInventoryPublisher:
         self._last_full_push_mono = 0.0
         self._last_remaining_s = None
         self._last_error = None
+        self._retry_after_mono = None
 
     async def sync(
         self,
@@ -187,6 +196,9 @@ class BridgeInventoryPublisher:
                     self._prev_semantic = None
                     self._last_remaining_s = None
                     self._last_error = reason
+                    self._retry_after_mono = None
+                else:
+                    self._retry_after_mono = time.monotonic() + self.enqueue_retry_backoff_s
             return
         if generation != current_generation():
             return
@@ -215,6 +227,9 @@ class BridgeInventoryPublisher:
                 self._last_full_push_mono = sampled_at
                 self._last_remaining_s = remaining_s
                 self._last_error = None
+                self._retry_after_mono = None
+            else:
+                self._retry_after_mono = time.monotonic() + self.enqueue_retry_backoff_s
             return
         renew_interval = effective_renew_interval(self._last_remaining_s, self.renew_interval_s)
         if sampled_at - self._last_push_mono >= renew_interval:
@@ -231,3 +246,6 @@ class BridgeInventoryPublisher:
                 self._last_push_mono = sampled_at
                 self._last_remaining_s = remaining_s
                 self._last_error = None
+                self._retry_after_mono = None
+            else:
+                self._retry_after_mono = time.monotonic() + self.enqueue_retry_backoff_s
