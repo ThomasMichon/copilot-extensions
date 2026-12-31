@@ -598,9 +598,12 @@ async def test_background_readiness_records_terminal_relay_failure_without_retry
 ) -> None:
     import credential_relay
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "absent-projects.yaml"))
     monkeypatch.setattr(relay_state, "_live_relay_port", None)
+
     def register_sources(_builder: object) -> None:
         if failure == "reselected":
             publish(tmp_path)
@@ -736,6 +739,40 @@ async def test_cancellation_with_cleanup_failure_preserves_cancellation_and_bloc
     assert builds == 1
     assert await start_credential_relay(owner, prepared_builder=builder) is None
     assert builds == 1
+
+
+def test_deploy_marks_degraded_when_post_cutover_route_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "_active_endpoint_is_forward", lambda: False)
+    monkeypatch.setattr(cli, "_reap_abandoned_passive", lambda *_: {})
+    monkeypatch.setattr(cli, "_reconcile_service_marker", lambda *_: None)
+    output: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "_json_out", output.append)
+    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture")
+    monkeypatch.setattr(breadcrumb, "recover_stale_cutover", lambda *_a, **_kw: {})
+    result = cutover.CutoverResult(ok=True, committed=True, new_port=41002)
+    monkeypatch.setattr(cutover, "CutoverOrchestrator", lambda *_a, **_kw: SimpleNamespace(
+        run=lambda **_: result,
+    ))
+    args = Namespace(json=True, health_timeout=0.5, drain_timeout=1, force=False)
+    with pytest.raises(SystemExit) as exc:
+        venue_cli._cmd_deploy(args, auto_adopt_request={
+            "attempt_id": "fixture", "config_root": str(tmp_path), "target_version": __version__,
+            "incumbent_pid": 101,
+        })
+    assert exc.value.code == 1
+    payload, = output
+    assert payload["ok"] is False and payload["degraded"] is True
+    assert payload["degraded_reason"] == "credential_relay_unavailable"
+    assert "health_unverified" in result.steps[-1]
+    outcome = auto_adopt.read_last_auto_adopt_outcome(tmp_path)
+    assert outcome is not None and outcome["outcome"] == "degraded"
+    assert outcome["reason"] == "credential_relay_unavailable"
+    assert outcome["successor_pid"] is None
+
 
 
 

@@ -764,8 +764,12 @@ def _cmd_deploy(
     from .serving_reconcile import verify_cutover_relay
 
     degraded = None
-    if res.ok and active is not None:
-        degraded = verify_cutover_relay(active, health_timeout=args.health_timeout)
+    if res.ok:
+        degraded = (
+            "health_unverified"
+            if active is None
+            else verify_cutover_relay(active, health_timeout=args.health_timeout)
+        )
         if degraded is not None:
             res.steps.append(f"credential relay degraded: {degraded}")
             res.ok = False

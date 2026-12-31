@@ -162,7 +162,11 @@ async def activate_relay(
         try:
             with ownership.activation(app) if ownership is not None else contextlib.nullcontext():
                 _verify(app, None)
-                relay = builder.build()
+                try:
+                    relay = builder.build()
+                except Exception as exc:
+                    _record_failure(app, "build_failed", 0, exc, retry=False)
+                    return None
                 try:
                     await relay.start(reclaim=False)
                 except OSError as exc:
