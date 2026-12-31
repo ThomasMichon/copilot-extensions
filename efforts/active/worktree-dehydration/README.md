@@ -39,7 +39,7 @@ consumer, not only an isolated or range-only resolver result.
 - **Repo:** copilot-extensions
 - **Branch(es):** one reviewed design PR; later dependency-ordered delivery PRs
 - **Created:** 2026-11-20
-- **Status:** Done (pending archive)
+- **Status:** Active
 - **Vision:** [checkout hydration](../../../visions/plugins/agent-worktrees/checkout-hydration/README.md)
 - **Umbrella issue:** #13781
 - **Sub-issues:** #13790 (agenda placement/doctor), #13783 (storage/recovery), #13784 (automatic lifecycle), #13785 (Manager/qualification)
@@ -189,7 +189,7 @@ unresolved mechanics rather than treat recommendations as settled API.
 ### Phase 5 - Prove the complete operator flow (#13785)
 
 - [x] Add `(D)`, visible hold/refusal reasons, auto/manual policy and manual Manager actions (#17274, #17688).
-- [x] Qualify native Windows and Linux/WSL flows, storage reduction and resume cost with disposable fixtures.
+- [ ] Qualify native Windows and Linux/WSL flows, storage reduction and resume cost with disposable fixtures (storage/latency/controls/agenda-doctor proved on Windows and WSL2 Linux; live native mux/Bridge concurrent-resume remains open).
 - [x] Publish implementation and update reality docs only after their actual behavior is proved.
 
 ## Validation Plan
@@ -213,7 +213,7 @@ unresolved mechanics rather than treat recommendations as settled API.
 - [x] Failure injection at each persisted transition is recoverable, including a failed final catalog removal.
 - [x] Removing operational tracking in an isolated fixture permits catalog-based reconstruction without fabricated authority.
 - [x] Passive reads never hydrate; no claim, PR, effort, session or pair is concluded by checkout absence.
-- [x] Concurrent dehydration and real mux/Bridge entry cannot remove a live checkout or start duplicate agents.
+- [ ] Concurrent dehydration and real mux/Bridge entry cannot remove a live checkout or start duplicate agents.
 - [x] Fresh native fixtures, supported mixed providers and rollback produce truthful results; measure bytes and cold/warm latency.
 
 ## Proposal
@@ -354,63 +354,4 @@ kickoff; the full capability remains future work under #13781.
   reconciliation and the real mux and Bridge entry functions. These are
   fixture results, not a native Linux/WSL qualification, an installed
   rollout or a storage/latency measurement; those remain with #13785.
-
-### 2026-12-31 - Phase 5 controls, native Windows + WSL2 Linux qualification, and regression fixes (#13785)
-
-- Phase 5 source delivery merged and promoted to `main`: provider controls
-  (#17274: persisted per-worktree holds, machine-local `policy`/`set-mode`,
-  `--dry-run`, `list --json` hydration projection) and Worktree Manager UI
-  (#17688: `(D)`/`(D…)`/`(D!)` 12-cell display, TTL capability discovery,
-  `HoldReasonScreen`, `DehydrationPolicyScreen`, fail-closed unprobed ops,
-  and real-Git byte savings tests).
-- Native Windows 11 x64 qualification (Python 3.12.16, Git 2.56.1.windows.2,
-  installed `agent-worktrees 1.53.3-dev1` + installed `worktree-manager 0.22.15-dev1`)
-  in disposable real-Git fixtures (~8 MiB tracked + 12 MiB ignored build output):
-  - Checkout bytes reclaimed: `20,971,671 B` -> `1,447 B` catalog entry
-    (`20,970,224 B` reclaimed, `99.993%`); tracked-only `8,388,759 B` -> `1,447 B`.
-  - Latency: cold dehydrate `5,792 ms`, cold rehydrate `2,160 ms`; warm dehydrate
-    `4,652 ms`, warm rehydrate `2,205 ms`.
-  - Verified installed `dehydrate --capabilities --json`, mixed/older provider skew
-    (`parse_capabilities` fail-closed on unrecognized/Phase-3 providers),
-    `(D)`/`(D…)`/`(D!)` cells for CONVO/WIP/MERGED/FINAL/interrupted/hold/older,
-    real Windows child-process liveness refusal (`live-process`), two automatic
-    stop/resume cycles, and rollback to `manual`.
-  - Full Windows pytest run across `worktree-manager` (`test_hydration_controls.py`,
-    9 passed), `efforts` (`test_agenda_doctor.py`, 14 passed), and `agent-worktrees`
-    (`test_checkout_hydration*.py` + `test_agenda_doctor.py`) caught two regressions
-    introduced on `dev` after Phases 3-4:
-    1. `retained_checkout.retired_matches()` could admit an absent checkout outside
-       the current root even when a `.dehydrated/<id>.json` catalog entry existed
-       and disagreed with the record (`test_mismatched_placement_evidence_is_refused_by_real_admission`,
-       5 cases). Fixed `retired_matches()` to fail closed whenever a catalog entry
-       exists or `.dehydrated` is a symlink, leaving admission solely to
-       `checkout_hydration_catalog.placement_matches()`.
-    2. `test_monitor_exit_waits_for_a_running_dehydration_pass` (4 cases) asserted
-       `close.body[-1]` was `dehydration.shutdown_or_raise()`, which broke after a
-       later commit added `guarded_anchors.settle_resident_preparation(guard_prep)`
-       after it outside `state_lock`. Updated the AST check to verify
-       `dehydration.shutdown_or_raise()` runs in `_close_monitor_admission` after
-       the `with state_lock:` block.
-    All 10 previously failing cases now pass; `test_retired_root_namespace.py`
-    preserves `#15555` behavior (32 passed; 1 Windows host symlink-elevation
-    `WinError 448` in `Temp`).
-- Native Linux / WSL2 qualification (`Linux 6.18.64.2-microsoft-standard-WSL2 x86_64`,
-  Python 3.14.10, Git 2.56.1, native ext4 `/tmp` disposable fixtures):
-  - Checkout bytes reclaimed: `20,971,639 B` -> `1,286 B` catalog entry
-    (`20,970,353 B` reclaimed, `99.994%`); tracked-only `8,388,727 B` -> `1,286 B`.
-  - Latency: cold dehydrate `513 ms`, cold rehydrate `179 ms`; warm dehydrate
-    `303 ms`, warm rehydrate `170 ms`.
-  - Verified CONVO/WIP/MERGED/FINAL round trips, passive non-hydration, all 7
-    dirty/branch/unfinished-op/legacy-agenda refusals, `git gc --prune=now` commit
-    preservation, external branch movement (`branch-tip-conflict`) without reset,
-    interrupted-removal rollback & interrupted-rehydrate reconciliation, lost
-    operational tracking catalog-only reconstruction & branch reservation,
-    persisted holds, auto/manual policy switching, real Linux `/proc` child-process
-    liveness blocking (`live-process`), two automatic stop/resume cycles, rollback
-    to `manual`, and report-first `agenda_doctor` lossless migration + idempotent
-    repeat + post-migration dehydrate/rehydrate preserving `store_id` and `revision`.
-  - Qualification boundary: interactive Textual TUI modal tests ran natively on
-    Windows and in Linux CI; the local WSL2 image lacked `textual`/`tmux`, so
-    WSL2 exercised the native Linux provider, Git, `/proc`, catalog, projection,
-    controls, automatic lifecycle, and agenda-doctor flows. Live operator agenda
-    migration and fleet rollout remain separately gated and out of scope.
+- 2026-12-31: [Phase 5 controls, native Windows + WSL2 Linux qualification, and regression fixes](journal/2026/12.31-phase5-native-qualification.md) (#13785).

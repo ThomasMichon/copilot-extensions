@@ -1279,12 +1279,13 @@ def test_monitor_exit_waits_for_a_running_dehydration_pass(
     def record(name: str) -> Any:
         return lambda *args, **kwargs: events.append(name)
 
-    runtime = SimpleNamespace(
+    runtime: Any = SimpleNamespace(
         shutdown=lambda: None, shutdown_and_wait=lambda: None,
         feed=SimpleNamespace(wait_closed=lambda _t: None),
         agendas=SimpleNamespace(feed=SimpleNamespace(wait_closed=lambda _t: None)),
         observation_wait_closed=lambda _t: None,
     )
+    control_server: Any = SimpleNamespace(close=lambda: None)
     from agent_worktrees import locks, status_monitor_cutover
 
     monkeypatch.setattr(status_monitor_cutover, "clear_route_if_owner", record("ownership-released"))
@@ -1297,10 +1298,10 @@ def test_monitor_exit_waits_for_a_running_dehydration_pass(
         retirement.retire_monitor(
             close_admission=close_admission, repositories_runtime=runtime,
             worktrees_runtime=runtime, close_request_surfaces=lambda: None,
-            control_server=SimpleNamespace(close=lambda: None),
+            control_server=control_server,
             receipts=SimpleNamespace(wait_idle=lambda: None),
             worktree_status_runtime=runtime, managed_mux_runtime=runtime,
-            lock="unused.lock", original_error=original,
+            lock=Path("unused.lock"), original_error=original,
             retirement_guard=SimpleNamespace(release=record("guard-release")),
         )
     except ValueError as exc:
