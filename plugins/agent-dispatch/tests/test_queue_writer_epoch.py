@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_dispatch import identity, queue_writer_epoch, tracking
+from agent_dispatch import assignment_admission, identity, queue_writer_epoch, server, telemetry, tracking
+from agent_dispatch.config import Config
 from agent_dispatch.coordinator_loops import _reap_orphans
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
 from agent_dispatch.pool_fit_snapshot import read_pool_fit
@@ -24,6 +25,58 @@ from agent_dispatch.queue_writer_epoch import (
 )
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux queue writer epoch custody")
+
+
+def test_coordinator_embedding_fences_its_queue_and_retains_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    relationship_writer = object()
+    monkeypatch.setattr(assignment_admission, "configured_writer", lambda *_: relationship_writer)
+    checked: list[bool] = []
+    monkeypatch.setattr(server, "require_worker_admission", lambda: checked.append(True))
+    monkeypatch.setattr(telemetry, "load_sink_from_config", lambda: True)
+    cfg = Config(db_path=str(database), relationship_admission="fixture:writer", relationship_authority="local")
+    old = server.build_app(cfg, writer_epoch=QueueWriterEpoch(database, 1)).state.queue
+    try:
+        old.require_worker_admission()
+        assert checked == [True]
+        assert old._relationship_writer is relationship_writer
+        assert old._relationship_authority == "local"
+        task = old.create("retained", repo="example.invalid/fixture/queue", exclusive_key="fixture-exclusive")
+        assert isinstance(task, Task)
+        reservation, acquired = old.reserve_spawn(task.id)
+        assert acquired
+        old.record_spawn_worktree(
+            reservation.key, "fixture-created", ownership="created",
+            creating_host="fixture-host", driver="agent-dispatch",
+        )
+        releasing = old.request_spawn_release(reservation.key, detail="unsettled fixture")
+        assert releasing.state == "releasing" and not releasing.exclusive_released
+        advance_writer_epoch(database, previous=1, successor=2)
+        with pytest.raises(WriterEpochRefused, match="stale"):
+            old.create("stale writer", repo="example.invalid/fixture/queue")
+        new = server.build_app(cfg, writer_epoch=QueueWriterEpoch(database, 2)).state.queue
+        try:
+            assert new.get(task.id) == task
+            assert new.get_reservation(reservation.key) == releasing
+            assert new.create("successor writer", repo="example.invalid/fixture/queue") is not None
+        finally:
+            new.close()
+    finally:
+        old.close()
+
+
+def test_coordinator_refuses_an_epoch_for_another_database(tmp_path: Path) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    unrelated = tmp_path / "unexpected" / "other.db"
+    with pytest.raises(WriterEpochRefused, match="does not match"):
+        server.build_app(Config(db_path=str(unrelated)), writer_epoch=QueueWriterEpoch(database, 1))
+    assert not unrelated.parent.exists()
 
 
 @pytest.mark.parametrize("operation", ["cached-handle", "heartbeat", "background-reap"])

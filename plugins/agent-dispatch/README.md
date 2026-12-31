@@ -965,9 +965,11 @@ final result read. Initialization can resume an owner-validated empty lock
 with missing or exactly matching evidence; an initialized lock with missing
 or conflicting state refuses rather than allowing a reset.
 The same task, reservation and worker lease remain in that database across the
-change. Ordinary coordinator startup does not enable this source path. It
-does not fence separate stores such as `WorktreeSteerStore`, unqualified
-clients, or native services, and is not authority to transfer a live writer.
+change. A trusted coordinator embedding can pass the exact epoch to
+`build_app`; this retains worker admission and relationship ownership and
+refuses any other configured database. Ordinary coordinator startup remains
+unchanged. This option does not fence separately opened stores, qualify
+native activation, or authorize a live writer transfer.
 
 ```python
 from agent_dispatch import TaskQueue
