@@ -1375,10 +1375,13 @@ async def test_absence_only_preparation_without_an_assignment_is_reclaimable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("defer_first", [False, True])
 async def test_ordinary_startup_revisits_split_deletion_only_after_native_exit(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_first: bool,
 ) -> None:
+    import sqlite3
+
     from fastapi import FastAPI
     from zdd import diagnostics, process_exit, routing
     from agent_bridge import app as bridge_app, cold_outages
@@ -1398,6 +1401,17 @@ async def test_ordinary_startup_revisits_split_deletion_only_after_native_exit(
     try:
         assert await after.reattach_session_hosts(recover_cold=False) == 0
         assert after._require_record(sid).exact_end_phase == "deleting"
+        remove = after._complete_end_retirement
+        deferred = defer_first
+
+        def remove_after_retry(target: str) -> None:
+            nonlocal deferred
+            if deferred:
+                deferred = False
+                raise sqlite3.OperationalError("fixture: transient retirement database failure")
+            return remove(target)
+
+        monkeypatch.setattr(after, "_complete_end_retirement", remove_after_retry)
         route = tmp_path / "routing"
         route.mkdir()
         monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(route))
@@ -1424,10 +1438,45 @@ async def test_ordinary_startup_revisits_split_deletion_only_after_native_exit(
         assert after.exact_end_cutover_blocked()
         exited = True
         await bridge_app._recover_owned_cold(app, successor)
+        if defer_first:
+            assert after.exact_end_cutover_blocked()
+            await bridge_app._recover_owned_cold(app, successor)
         assert after._registry.is_ended(sid) and not after.exact_end_cutover_blocked()
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_withdrawing_a_retirement_hold_reschedules_both_drains_after_stopping(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    try:
+        sid = "wake-held-durable-queues"
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        facade._registry.enqueue_pending_prompt(sid, "v2 queued", caller_id=None)
+        db.enqueue_prompt(sid, "managed queued", time.time())
+        direct, managed = Mock(), Mock()
+        monkeypatch.setattr(facade, "_schedule_pending_drain", direct)
+        monkeypatch.setattr(facade, "_schedule_managed_message_drain", managed)
+        async with facade._end_turn_scope(sid):
+            with facade._stopping_scope(sid):
+                revision = await facade._hold_end_assignment(sid, (f"session:{sid}", "key"))
+                assert await facade._withdraw_end_assignment(sid, revision)
+                direct.assert_not_called()
+                managed.assert_not_called()
+            direct.assert_not_called()
+            managed.assert_not_called()
+        direct.assert_called_once_with(sid)
+        managed.assert_called_once_with(sid)
+        assert facade._registry.count_pending_prompts(sid) == 1
+        assert db.count_pending_prompts(sid) == 1 and transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
         db.close()
 
 

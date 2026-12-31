@@ -776,11 +776,12 @@ previous reader cannot rebuild the held venue or move its worktree assignment.
 The drain contract does not authenticate a successor's ability to preserve
 those fences. Until it can, an unresolved retirement blocks cutover rather
 than assuming a version or a reachable endpoint is proof of safe ownership.
-Normal and Source startup check the shared assignment store and preparation
-ledger before publishing over a live predecessor. A demoted writer cannot
-begin exact preparation. Source central fallback repeats the check at the
-identity-pinned signal without holding the writer lease while waiting for
-exit. Confirmed predecessor exit remains eligible for durable recovery.
+Normal startup, Source startup, and ordinary installer deployment check the
+shared assignment store and preparation ledger before publishing over a live
+predecessor. A demoted writer cannot begin exact preparation. Central fallback
+repeats the check at the identity-pinned signal without holding the writer
+lease while waiting for exit. Confirmed predecessor exit remains eligible
+for durable recovery.
 Startup can defer a slow retirement check without unlocking its worker or
 allowing a retry to race the assignment hold. Remote recovery can revalidate
 the previously verified observer recorded in the fence after a bundle upgrade;

@@ -885,7 +885,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             )
             assert last_launch(registry, sid) == registration.launch_id
             record = SimpleNamespace(
-                session_id=sid, launch_id=registration.launch_id, state=SessionState.IDLE,
+                session_id=sid, venue_id=venue.venue_id, launch_id=registration.launch_id, state=SessionState.IDLE,
                 background_recovery_enabled=True, created_at=persisted.created_at, acp_session_id="synthetic-session",
                 exact_end_phase=None,
             )
@@ -906,7 +906,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             async def absent(_sid: str) -> list[HostRegistration]:
                 return []
 
-            actor._transport = SimpleNamespace(list_registrations_for_end=absent)
+            actor._transport = SimpleNamespace(venue_id=venue.venue_id, list_registrations_for_end=absent)
             managed_queue: list[str] = []
             legacy_queue: list[str] = []
             admitted_queue: list[str] = []
@@ -1152,6 +1152,17 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         await facade.end_session(sid, force=True, dedup_key="end-request")
                     assert facade._transports[sid] is venue and deletes == [(sid, True)]
                     actor._confirmed_stopped = False
+                    birth = HostRegistration(sid, "replacement-launch", 0, 2000, 23, "fixture-boot", "pid:[40]")
+                    registry._conn.execute(
+                        "INSERT INTO v2_verified_launch_births VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (sid, birth.launch_id, record.created_at, venue.venue_id,
+                         birth.host_pid, birth.host_start_ticks, birth.boot_id, birth.pidns),
+                    )
+
+                    async def confirm_retained(session_id: str, original: HostRegistration) -> bool:
+                        return session_id == sid and original == birth
+
+                    actor._transport.confirm_end_absence = confirm_retained
                     assert await facade._require_current_end_replay(
                         sid, "fresh-confirmed-absence", require_known_target=True,
                     ) is None
@@ -1165,12 +1176,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.DISCONNECTED, None, 0, 0, None)
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="unknown-launch")
-                    assert store.get(scope=target_scope, dedup_key="unknown-launch") is None
-                    store.bind_end_target(
-                        scope=target_scope, dedup_key="unknown-launch", target={
-                            "launch_id": None, "lineage": "replacement-launch", "created_at": record.created_at,
-                        },
-                    )
+                    unknown_binding = store.get(scope=target_scope, dedup_key="unknown-launch")
+                    assert unknown_binding is not None and unknown_binding.result == {
+                        "launch_id": None, "lineage": "replacement-launch", "created_at": record.created_at,
+                    }
                     store.acquire(
                         scope=f"session:{sid}", dedup_key="unknown-launch", kind="end-stop", payload={"launch_id": None},
                     )
@@ -1271,8 +1280,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "rediscovered", 0, 0, None)
                     actor._launch_id, actor.driver = snapshot.launch_id, object()
                     persist_stopped(snapshot)
-                    with pytest.raises(RemovalReached):
+                    with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session_if_idle(sid, dedup_key="rediscovered-end")
+                    with pytest.raises(RemovalReached):
+                        await facade.end_session_if_idle(sid, dedup_key="rediscovered-end-current")
 
                     record.state, record.launch_id = SessionState.IDLE, "zero-turn-launch"
                     record.venue_id, record.turn_count, record.updated_at = "local-fixture", 0, 0.0

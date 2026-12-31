@@ -112,6 +112,8 @@ class _FacadeResumeMixin:
 
     @contextlib.contextmanager
     def _exact_end_fence_scope(self, session_id: str) -> Iterator[None]:
+        from .end_retirement import wake_released_end_drains
+
         facade = cast("CoreV2SessionFacade", self)
         counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
         counts[session_id] = counts.get(session_id, 0) + 1
@@ -121,6 +123,7 @@ class _FacadeResumeMixin:
             rem = counts.get(session_id, 1) - 1
             if rem <= 0:
                 counts.pop(session_id, None)
+                wake_released_end_drains(facade, session_id)
             else:
                 counts[session_id] = rem
 
@@ -275,7 +278,7 @@ class _FacadeResumeMixin:
             return None
         from .end_retirement import end_stop_scope
         from .operations import OperationStatus, end_binding_scope, payload_hash
-        from .session_lineage import last_launch
+        from .session_lineage import last_launch, retained_launch_birth
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
@@ -303,18 +306,6 @@ class _FacadeResumeMixin:
         if binding is None and previous is None:
             if initial is None:
                 return None
-            actor = facade._engine.get_actor(sid)
-            if require_known_target and initial.launch_id is None:
-                if actor is None and initial.state is SessionState.STOPPED and not initial.background_recovery_enabled:
-                    actor = await facade._ensure_actor_for_record(initial)
-                require_known_launch(None, actor)
-                if actor is not None:
-                    await actor._verify_unbound_end_absence(remember=False)
-                if (
-                    facade._require_record(sid).launch_id is not None or self._is_starting(sid)
-                    or last_launch(facade._registry, sid) != initial_lineage
-                ):
-                    raise TransportUnavailableError("session-end-launch-changed")
             binding = await coordinator._run_store(
                 store.bind_end_target, scope=binding_scope, dedup_key=dedup_key,
                 target={"launch_id": initial.launch_id, "lineage": initial_lineage, "created_at": initial.created_at},
@@ -356,11 +347,19 @@ class _FacadeResumeMixin:
                 or (current is not None and current.launch_id != target and not already_locally_stopped)
             ):
                 raise TransportUnavailableError("session-end-launch-changed")
-            if require_known_target and target is None and actor is None and durable_stopped:
+            if (
+                require_known_target and target is None and actor is None and bound
+                and record.state is SessionState.STOPPED and not record.background_recovery_enabled
+            ):
                 actor = await facade._ensure_actor_for_record(record)
             require_known_launch(target, actor)
             if require_known_target and target is None and actor is not None:
-                await actor._verify_unbound_end_absence(remember=False)
+                original = None
+                if lineage is not None:
+                    original = await coordinator._run_store(retained_launch_birth, facade._registry, record, lineage)
+                    if original is None:
+                        raise TransportUnavailableError("session-end-retained-process-unconfirmed")
+                await actor._verify_unbound_end_absence(remember=False, original=original)
                 latest_lineage = await coordinator._run_store(last_launch, facade._registry, sid)
                 if (
                     latest_lineage != lineage or facade._engine.get_actor(sid) is not actor or self._is_starting(sid, actor=actor)
@@ -402,6 +401,8 @@ class _FacadeResumeMixin:
 
     @contextlib.contextmanager
     def _stopping_scope(self, session_id: str, *, dedup_key: str | None = None) -> Iterator[None]:
+        from .end_retirement import wake_released_end_drains
+
         counts = self._stopping_counts()
         seqs = self._stop_seqs()
         events = self._stop_done_events()
@@ -424,6 +425,7 @@ class _FacadeResumeMixin:
             if rem <= 0:
                 counts.pop(session_id, None)
                 ev.set()
+                wake_released_end_drains(cast("CoreV2SessionFacade", self), session_id)
             else:
                 counts[session_id] = rem
 
@@ -709,7 +711,7 @@ class _FacadeResumeMixin:
         return bool(callable(held) and held(sid))
 
     async def _withdraw_end_assignment(self, sid: str, revision: int) -> bool:
-        from .end_retirement import persist_fence
+        from .end_retirement import persist_fence, wake_released_end_drains
 
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
@@ -718,7 +720,9 @@ class _FacadeResumeMixin:
             if not await asyncio.to_thread(db.exact_end_worktree_held, sid):
                 await asyncio.to_thread(persist_fence, facade._registry, sid, None, expected_revision=revision)
                 self._sync_actor_end_hold(sid)
-                return not self._end_assignment_held(sid)
+                if not self._end_assignment_held(sid):
+                    wake_released_end_drains(facade, sid, released=True)
+                    return True
         return False
 
     def _require_end_not_busy(

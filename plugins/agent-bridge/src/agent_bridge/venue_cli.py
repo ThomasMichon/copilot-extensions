@@ -504,6 +504,7 @@ def _cmd_deploy(
             make_client=lambda owner: BridgeClient(
                 owner.base_url, token, timeout=2, connect_grace=0,
             ),
+            source_retirement_db=Path(cfg.db_path).expanduser(),
         )
 
     def refuse_serving(active: dict[str, Any] | None) -> str | None:
@@ -605,6 +606,14 @@ def _cmd_deploy(
                     )
 
             routing_adapter = _LeasedRoutingProxy()
+
+        if ordinary_predecessor is not None:
+            from .routing_state import RetirementPublicationRouting
+
+            routing_adapter = RetirementPublicationRouting(
+                routing_adapter or routing, Path(config_dir()), Path(cfg.db_path).expanduser(),
+                lambda: ordinary_successor is not None,
+            )
 
         orch_routing_kwargs: dict[str, Any] = (
             {"routing_mod": routing_adapter} if routing_adapter is not None else {}

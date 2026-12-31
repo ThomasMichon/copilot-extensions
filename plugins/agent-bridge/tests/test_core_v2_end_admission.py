@@ -35,6 +35,79 @@ reopen_facade = _reopen_facade
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_null_launch_binding_survives_failed_listing_and_cannot_follow_resume(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: bool,
+) -> None:
+    from agent_bridge.core_v2.operations import end_binding_scope
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, key = "retained-null-launch", "bound-before-listing"
+    scope = f"session:{sid}"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        original = transport.registrations[sid].launch_id
+        await facade.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        listing = transport.list_registrations_for_end
+        monkeypatch.setattr(transport, "list_registrations_for_end", AsyncMock(
+            side_effect=TransportUnavailableError("fixture: strict listing unavailable"),
+        ))
+        with pytest.raises(TransportUnavailableError, match="strict listing unavailable"):
+            await facade.end_session(sid, dedup_key=key)
+        binding = facade.engine._store.get(scope=end_binding_scope(scope), dedup_key=key)
+        assert binding is not None and binding.result is not None
+        assert binding.result["launch_id"] is None and binding.result["lineage"] == original
+        monkeypatch.setattr(transport, "list_registrations_for_end", listing)
+        if restart:
+            await facade.shutdown_core_v2()
+            db.close()
+            facade, db = reopen_facade(transport)
+            assert facade.engine.get_actor(sid) is None
+            ended = await facade.end_session(sid, dedup_key=key)
+            assert ended.status.value == "ended"
+        else:
+            await facade.resume_session(sid)
+            assert transport.registrations[sid].launch_id != original
+            with pytest.raises(TransportUnavailableError, match="target-unconfirmed|launch-changed"):
+                await facade.end_session(sid, dedup_key=key)
+            assert not facade._registry.is_ended(sid)
+        assert transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retained_birth", [False, True])
+async def test_empty_listing_does_not_replace_retained_process_absence_proof(
+    reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained_birth: bool,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "stopped-with-history"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        launch = transport.registrations[sid].launch_id
+        await facade.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        if not retained_birth:
+            facade._registry._conn.execute("DELETE FROM v2_verified_launch_births WHERE session_id=?", (sid,))
+        confirm = AsyncMock(return_value=False)
+        monkeypatch.setattr(transport, "confirm_end_absence", confirm)
+        with pytest.raises(TransportUnavailableError, match="retained-process-unconfirmed"):
+            await facade.end_session(sid, force=True, dedup_key="prove-the-original")
+        if retained_birth:
+            confirm.assert_awaited_once()
+            assert confirm.await_args is not None and confirm.await_args.args[1].launch_id == launch
+        else:
+            confirm.assert_not_awaited()
+        assert transport.stop_calls == 1 and not facade._registry.is_ended(sid)
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_exact_admission_never_enables_ordinary_reap_for_inflight_ensure(
     reopen_facade: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -451,7 +524,14 @@ async def test_failed_adoption_settles_the_same_candidate_before_opening_another
 async def test_empty_restart_listing_cannot_prove_a_known_launch_absent(
     reopen_facade: Any, tmp_path: Path,
 ) -> None:
-    transport = _FakeTransport()
+    class LegacyCensus(_FakeTransport):
+        async def launch(self, **kwargs: Any) -> HostRegistration:
+            original = await super().launch(**kwargs)
+            legacy = replace(original, host_start_ticks=None, boot_id=None, pidns=None)
+            self.registrations[legacy.session_id] = legacy
+            return legacy
+
+    transport = LegacyCensus()
     before, db = reopen_facade(transport)
     sid = "unverified-original-host"
     try:

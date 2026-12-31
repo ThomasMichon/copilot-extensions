@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING
 from agent_bridge.committed_cleanup import run_held
 
 from .actor_types import SessionState
-from .end_retirement import end_stop_scope, persist_fence, read_fence
+from .end_retirement import end_stop_scope, persist_fence, read_fence, wake_released_end_drains
 from .operations import OperationRecord, OperationStatus, OperationStore
+from .transports import TransportUnavailableError
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
@@ -187,14 +188,17 @@ async def wait_startup_end_record(
 ) -> CoreV2SessionRecord | None:
     if facade._closed or timeout <= 0:
         return None
-    workers: dict[str, asyncio.Task[CoreV2SessionRecord | None]] = facade.__dict__.setdefault(
+    workers: dict[str, asyncio.Task[tuple[CoreV2SessionRecord | None] | None]] = facade.__dict__.setdefault(
         "_startup_end_workers", {},
     )
     sid = record.session_id
     if (worker := workers.get(sid)) is None:
         worker = workers[sid] = asyncio.create_task(_prepare(facade, sid))
         worker.add_done_callback(lambda _: workers.pop(sid, None))
-    return await asyncio.wait_for(asyncio.shield(worker), timeout)
+    outcome = await asyncio.wait_for(asyncio.shield(worker), timeout)
+    if outcome is None:
+        raise TransportUnavailableError("session-end-startup-recovery-deferred")
+    return outcome[0]
 
 
 async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
@@ -288,6 +292,8 @@ async def retry_transferred_end(
     result, interrupted = await run_held(lambda: asyncio.to_thread(finish), "startup-end-cleanup-retry")
     if result is not None:
         facade._sync_actor_end_hold(sid)
+        if result == "session-end-unsent-cleanup-complete; retry the same end":
+            wake_released_end_drains(facade, sid, released=True)
     if interrupted:
         raise asyncio.CancelledError
     return result
@@ -332,7 +338,7 @@ def _claim_dead_preparation(store: OperationStore, op: OperationRecord, venue_id
     return replacement
 
 
-async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord | None:
+async def _prepare(facade: CoreV2SessionFacade, sid: str) -> tuple[CoreV2SessionRecord | None] | None:
     db = facade._legacy_db()
     coordinator = facade._engine._coordinator
 
@@ -378,26 +384,29 @@ async def _prepare(facade: CoreV2SessionFacade, sid: str) -> CoreV2SessionRecord
                         )
         return facade._registry.get(sid)
 
+    async def reopen() -> tuple[CoreV2SessionRecord | None]:
+        return (await asyncio.to_thread(reopen_if_undispatched),)
+
     try:
         async with facade._end_turn_scope(sid):
             if facade._closed:
-                return None
+                return (None,)
             current = facade._registry.get(sid)
             if current is None:
-                return None
+                return (None,)
             if current.exact_end_phase == "unqualified":
                 log.warning("Unqualified exact end retirement for %s", sid)
-                return None
+                return (None,)
             if (
                 current.exact_end_phase == "deleting"
                 and db is not None and db.get_session(sid) is None
             ):
                 facade._complete_end_retirement(sid)
-                return None
+                return (None,)
             if current.exact_end_phase not in (None, "stopping") or coordinator.has_pending_end_stop():
-                return current if current.exact_end_phase is not None else None
+                return (current if current.exact_end_phase is not None else None,)
             result, interrupted = await run_held(
-                lambda: asyncio.to_thread(reopen_if_undispatched), "startup-end-recovery",
+                reopen, "startup-end-recovery",
             )
             facade._sync_actor_end_hold(sid)
             if interrupted:

@@ -85,7 +85,7 @@ class _FacadeNativeCompatMixin:
             async def stop_bound_host() -> SessionSnapshot:
                 key = await facade._internal_end_key(sid)
                 replay = await facade._require_current_end_replay(
-                    sid, key, claim=False, require_known_target=True, internal=True,
+                    sid, key, internal=True,
                 )
                 await facade._retry_owned_unsent_end(sid, key, internal=True)
                 busy_items = facade._active_async_busy_items(sid, actor, include_in_flight=if_idle)
@@ -142,7 +142,10 @@ class _FacadeNativeCompatMixin:
                 lock.release()
             rem_count = fence_counts.get(sid, 1) - 1
             if rem_count <= 0:
+                from .end_retirement import wake_released_end_drains
+
                 fence_counts.pop(sid, None)
+                wake_released_end_drains(facade, sid)
             else:
                 fence_counts[sid] = rem_count
         return ExactEndResult(session_id=sid, native_session_id=native_session_id)

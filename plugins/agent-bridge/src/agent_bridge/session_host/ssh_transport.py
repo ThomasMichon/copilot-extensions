@@ -601,6 +601,7 @@ class MeshSshTransport:
     async def close_generated_profile_for_end(self) -> None:
         """Close scratch copies; only the same immutable profile can be restored on retry."""
         if self._generated is not None and not self._profile_needs_restore:
+            await self._manager.disconnect(self._key, redact_diagnostics=True)
             self._retained_profile_cleanup.append(self._generated)
             self._profile_needs_restore = True
         for profile in tuple(self._retained_profile_cleanup):

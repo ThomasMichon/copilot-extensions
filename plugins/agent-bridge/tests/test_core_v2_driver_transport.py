@@ -751,6 +751,8 @@ async def test_mesh_profile_close_refusal_is_retryable_without_changing_original
     filename = mesh.ssh_config().config_file
     assert filename is not None
     old_path = Path(filename)
+    cached = await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+    assert cached.config.config_file == str(old_path)
     close = original.close
     attempts = 0
 
@@ -770,6 +772,8 @@ async def test_mesh_profile_close_refusal_is_retryable_without_changing_original
         active = mesh.ssh_config().config_file
         assert active is not None and Path(active).read_bytes() == profile.data
         assert Path(active) != old_path and mesh._retained_profile_cleanup == [original]
+        retry = await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+        assert retry.config.config_file == active and retry is not cached
         async with drain_venue_mesh_commands(venue, timeout=1) as commit:
             assert commit is not None
             assert not old_path.exists() and not Path(active).exists() and attempts == 2

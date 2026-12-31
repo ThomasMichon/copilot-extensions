@@ -73,6 +73,9 @@ class _FakeTransport:
             launch_id=launch_id,
             remote_port=41000 + self.launch_calls,
             host_pid=50000 + self.launch_calls,
+            host_start_ticks=200 + self.launch_calls,
+            boot_id="12345678-9abc-4def-8123-456789abcdef",
+            pidns="pid:[100]",
         )
         self.registrations[session_id] = reg
         return reg
@@ -87,6 +90,9 @@ class _FakeTransport:
     ) -> bool:
         await before_dispatch()
         return await self.stop_host(reg)
+
+    async def confirm_end_absence(self, session_id: str, original: HostRegistration) -> bool:
+        return original.session_id == session_id and session_id not in self.registrations
 
     async def is_target_awake(self) -> bool:
         return True

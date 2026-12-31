@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 import contextlib
 from dataclasses import asdict, dataclass
@@ -35,6 +36,21 @@ class UnqualifiedEndFence(ValueError):
 
 def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
+
+
+def wake_released_end_drains(facade: CoreV2SessionFacade, sid: str, *, released: bool = False) -> None:
+    pending: set[str] = facade.__dict__.setdefault("_released_end_drains", set())
+    if released:
+        pending.add(sid)
+    if sid not in pending or facade.__dict__.get("_exact_end_fence_counts", {}).get(sid) or facade._is_stopping(sid):
+        return
+    try:
+        if not facade._closed and not facade._end_assignment_held(sid):
+            facade._schedule_pending_drain(sid)
+            facade._schedule_managed_message_drain(sid)
+    except (OSError, sqlite3.Error):
+        return
+    pending.discard(sid)
 
 
 async def read_end_stop_witness(

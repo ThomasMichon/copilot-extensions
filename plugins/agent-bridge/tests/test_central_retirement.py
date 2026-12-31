@@ -54,6 +54,7 @@ def generations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generations:
     class Pin:
         def __init__(self, pid: int, birth: str) -> None:
             assert pid in (101, 202) and birth == f"native:{pid}"
+            self.signaled = False
 
         def __enter__(self) -> Pin:
             calls.append("pin")
@@ -64,7 +65,11 @@ def generations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generations:
 
         def exited(self, timeout: float = 0) -> bool:
             calls.append(("wait", timeout))
-            return False
+            return self.signaled
+
+        def request_termination(self) -> None:
+            calls.append("request-central")
+            self.signaled = True
 
         def terminate(self, timeout: float = 5) -> None:
             calls.append(("terminate-central", timeout))
@@ -386,6 +391,7 @@ def test_successor_health_lost_during_exit_wait_preserves_predecessor(
     "stale-active",
     "slow-reattach",
     "unknown-previous",
+    "retirement-held",
     pytest.param(
         "interrupted",
         marks=[pytest.mark.portfolio_tier("T2"), pytest.mark.effect("filesystem"), pytest.mark.effect("process")],
@@ -397,8 +403,15 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
 ) -> None:
     from agent_bridge import __main__ as core, config, venue_cli
     from agent_bridge import client as client_module
+    from agent_bridge.db import Database
 
     root, _, _, _, calls = generations
+    path = root / "bridge.db"
+    database = Database(path)
+    if case == "retirement-held":
+        database.create_session("held", "held", None, str(root), "local", "idle", time.time())
+        assert database.retain_worktree_for_exact_end("held")
+    database.close()
     monkeypatch.setattr(routing, "_listening", lambda _host, port: port != 41003)
     monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid in (101, 202, 303))
     if case == "stale-active":
@@ -415,7 +428,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
         previous = replace(active, pid=None, process_start_time=None)
         routing._atomic_write(routing.routing_table_path(root), {"previous": previous.to_dict()})
     monkeypatch.setattr(config, "config_dir", lambda: root)
-    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1"))
+    monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1", db_path=path))
     monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture-token")
     monkeypatch.setattr(core, "_active_endpoint_is_forward", lambda: False)
     monkeypatch.setattr(core, "_reap_abandoned_passive", lambda *_: {})
@@ -424,10 +437,22 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
         core, "_ensure_retired_daemon_exited",
         lambda *_: pytest.fail("ordinary deploy cannot use legacy tree retirement"),
     )
-    monkeypatch.setattr(
-        core, "_launch_bridge_daemon",
-        lambda *_a, **_kw: SimpleNamespace(pid=303, poll=lambda: None),
-    )
+    class Candidate:
+        pid = 303
+        terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+            calls.append("candidate-refused")
+
+        def poll(self) -> int | None:
+            return 0 if self.terminated else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            assert self.terminated
+            return 0
+
+    monkeypatch.setattr(core, "_launch_bridge_daemon", lambda *_a, **_kw: Candidate())
 
     class Response:
         status = 200
@@ -469,7 +494,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             if case == "unknown-previous":
                 calls.append("relay-unconfirmed")
                 return {"adopted": False}
-            assert ("terminate-central", 5.0) in calls
+            assert "request-central" in calls
             calls.append("relay")
             return {"adopted": True}
 
@@ -504,7 +529,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
                 original_start(pid) if pid == os.getpid() else str(pid)
             )
             config.config_dir = lambda: root
-            config.load_config = lambda: SimpleNamespace(bind="127.0.0.1")
+            config.load_config = lambda: SimpleNamespace(bind="127.0.0.1", db_path=root / "bridge.db")
             config.load_or_create_auth_token = lambda: "fixture-token"
             routing._listening = lambda *_: True
             routing._pid_alive = lambda *_: True
@@ -547,8 +572,14 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
         assert not json.loads(capsys.readouterr().out).get("refused")
     with pytest.raises(SystemExit) as result:
         venue_cli._cmd_deploy(args)
-    assert result.value.code == 0
     outcome = json.loads(capsys.readouterr().out)
+    if case == "retirement-held":
+        assert result.value.code != 0 and not outcome["ok"]
+        assert "retirement keeps the current predecessor active" in outcome["error"]
+        assert (routing.read_table(root) or {})["active"]["pid"] == 202
+        assert "request-central" not in calls and "relay" not in calls
+        return
+    assert result.value.code == 0
     assert outcome["ok"]
     if case == "unknown-previous":
         assert outcome["retirement_pending"]

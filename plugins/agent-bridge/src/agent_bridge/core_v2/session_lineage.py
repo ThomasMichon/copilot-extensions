@@ -87,16 +87,21 @@ def configure_end_launch_birth(
 
     actor._remember_launch_birth = remember
     if record.launch_id is not None:
-        with registry._lock:
-            row = registry._conn.execute(
-                "SELECT pid, ticks, boot, pidns FROM v2_verified_launch_births "
-                "WHERE session_id = ? AND launch_id = ? AND created_at = ? AND venue_id = ?",
-                (sid, record.launch_id, created, venue),
-            ).fetchone()
-        if row is not None:
-            actor._verified_launch_birth = HostRegistration(
-                sid, record.launch_id, 0, row["pid"], row["ticks"], row["boot"], row["pidns"],
-            )
+        actor._verified_launch_birth = retained_launch_birth(registry, record, record.launch_id)
+
+
+def retained_launch_birth(
+    registry: SessionRegistryStore, record: CoreV2SessionRecord, launch_id: str,
+) -> HostRegistration | None:
+    with registry._lock:
+        row = registry._conn.execute(
+            "SELECT pid, ticks, boot, pidns FROM v2_verified_launch_births "
+            "WHERE session_id = ? AND launch_id = ? AND created_at = ? AND venue_id = ?",
+            (record.session_id, launch_id, record.created_at, record.venue_id),
+        ).fetchone()
+    if row is None:
+        return None
+    return HostRegistration(record.session_id, launch_id, 0, row["pid"], row["ticks"], row["boot"], row["pidns"])
 
 
 def last_launch(registry: SessionRegistryStore, session_id: str) -> str | None:

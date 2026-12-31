@@ -272,6 +272,47 @@ def set_aside_stale_forward(
     return True
 
 
+def _retirement_publication_refusal(
+    config_dir: str | Path, active: dict[str, Any] | None, held: Callable[[], bool],
+) -> str | None:
+    from zdd import process_exit, routing
+
+    if not held():
+        return None
+    raw = active if active is not None else (routing.read_table(config_dir, strict=True) or {}).get("previous")
+    if raw is not None:
+        previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+        if (
+            previous is None or previous.pid is None or not previous.process_start_time
+            or not process_exit.observe_original_exit(previous.pid, previous.process_start_time)
+        ):
+            return "Exact retirement keeps the current predecessor active"
+    return None
+
+
+class RetirementPublicationRouting:
+    """Keep the assignment admission across ordinary deploy's guarded routing write."""
+
+    def __init__(self, routing: Any, root: Path, database: Path, published: Callable[[], bool]) -> None:
+        self._wrapped, self._root, self._db, self._published = routing, root, database, published
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+    def publish_active_with_previous_guarded(self, *args: Any, **kwargs: Any) -> Any:
+        from .db_end_retirement import source_retirement_admission
+
+        if self._published():
+            return self._wrapped.publish_active_with_previous_guarded(*args, **kwargs)
+        prior_guard = kwargs.pop("refuse_current", None)
+        with source_retirement_admission(self._db) as held:
+            def refuse(active: dict[str, Any] | None) -> str | None:
+                reason = prior_guard(active) if prior_guard is not None else None
+                return reason or _retirement_publication_refusal(self._root, active, held)
+
+            return self._wrapped.publish_active_with_previous_guarded(*args, refuse_current=refuse, **kwargs)
+
+
 def publish_daemon_route_unless_forwarded(
     config_dir: str | Path,
     *,
@@ -294,18 +335,11 @@ def publish_daemon_route_unless_forwarded(
     def refuse_forward(active: dict[str, Any] | None) -> str | None:
         if active_route_is_forward(active):
             return "active route is a venue-forwarded host bridge"
-        if source_retirement_held is not None and source_retirement_held():
-            from zdd import process_exit
+        if source_retirement_held is not None:
             from .serving_reconcile import ServingReconcileError
 
-            raw = active if active is not None else (routing.read_table(config_dir, strict=True) or {}).get("previous")
-            if raw is not None:
-                previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
-                if (
-                    previous is None or previous.pid is None or not previous.process_start_time
-                    or not process_exit.observe_original_exit(previous.pid, previous.process_start_time)
-                ):
-                    raise ServingReconcileError("Exact retirement keeps the current Source predecessor active")
+            if refusal := _retirement_publication_refusal(config_dir, active, source_retirement_held):
+                raise ServingReconcileError(refusal)
         from .source_build import is_source_build_version
 
         if version is not None and is_source_build_version(version):
