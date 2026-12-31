@@ -12,6 +12,10 @@ concurrency:
 
 jobs:
   linux-dehydration-concurrent-resume:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch'
+      && github.actor == github.repository_owner
+      && github.triggering_actor == github.repository_owner }}
     name: Native Linux tmux + Bridge dehydration concurrent resume
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -130,8 +134,8 @@ jobs:
               raise SystemExit(f"Installed agent-worktrees console script missing at {console}")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
               output.write(f"COPILOT_DRIVER_BRIDGE_PYTHON={bridge_python}\n")
-              output.write(f"AGENT_WORKTREES_NATIVE_ROOT={aw_root}\n")
-              output.write(f"AGENT_WORKTREES_NATIVE_CONSOLE={console}\n")
+              output.write(f"COPILOT_DRIVER_WORKTREES_INSTALL={aw_root}\n")
+              output.write(f"COPILOT_DRIVER_WORKTREES_CONSOLE={console}\n")
       - name: Qualify native Linux tmux + Bridge concurrent resume on dehydrated worktree
         env:
           COPILOT_DRIVER_HEADED_MUX_E2E: "1"
@@ -145,7 +149,7 @@ jobs:
       - name: Qualify Worktree Manager hydration controls on Linux
         run: >-
           python tools/run-plugin-tests.py worktree-manager
-          --test-file tests/test_hydration_controls.py
+          --test-file tests/production_picker/test_hydration_controls.py
           --timeout 120 --plugin-timeout 180 --test-timeout 60
           --junit-dir "${{ runner.temp }}/linux-dehydration-tui-${{ github.run_id }}"
       - name: Retain Linux dehydration concurrent-resume qualification evidence

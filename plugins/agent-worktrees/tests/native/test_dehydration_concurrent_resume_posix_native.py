@@ -181,8 +181,8 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
     executable = base_env.get("COPILOT_NATIVE_TEST_EXECUTABLE")
     binary = base_env.get("TMUX_TEST_BIN") or shutil.which("tmux")
     bridge_python = base_env.get("COPILOT_DRIVER_BRIDGE_PYTHON")
-    worktrees_root_env = base_env.get("AGENT_WORKTREES_NATIVE_ROOT")
-    worktrees_console_env = base_env.get("AGENT_WORKTREES_NATIVE_CONSOLE")
+    worktrees_root_env = base_env.get("COPILOT_DRIVER_WORKTREES_INSTALL")
+    worktrees_console_env = base_env.get("COPILOT_DRIVER_WORKTREES_CONSOLE")
     assert executable and Path(executable).is_absolute() and Path(executable).is_file(), (
         "Set COPILOT_NATIVE_TEST_EXECUTABLE to native Linux copilot binary"
     )
@@ -191,10 +191,10 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
         "Set COPILOT_DRIVER_BRIDGE_PYTHON to installed agent-bridge python"
     )
     assert worktrees_root_env and Path(worktrees_root_env).is_dir(), (
-        "Set AGENT_WORKTREES_NATIVE_ROOT to installed agent-worktrees runtime root"
+        "Set COPILOT_DRIVER_WORKTREES_INSTALL to installed agent-worktrees runtime root"
     )
     assert worktrees_console_env and Path(worktrees_console_env).is_file(), (
-        "Set AGENT_WORKTREES_NATIVE_CONSOLE to installed agent-worktrees console script"
+        "Set COPILOT_DRIVER_WORKTREES_CONSOLE to installed agent-worktrees console script"
     )
 
     worktrees_root = Path(worktrees_root_env).resolve()
@@ -532,6 +532,12 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
         assert catalog_entry.is_file(), "Dehydrate must persist the catalog entry"
         assert _git(anchor, environment, "rev-parse", branch) == wip_sha
 
+        # Verify idempotent repeat dehydrate on an already-dehydrated worktree separately.
+        idempotent_dehyd = run_aw("dehydrate", worktree_id, "--json", cwd=anchor, timeout=60)
+        assert idempotent_dehyd.returncode == 0, idempotent_dehyd.stdout + idempotent_dehyd.stderr
+        idempotent_reply = _parse_json_stdout(idempotent_dehyd.stdout)
+        assert idempotent_reply.get("already") is True and idempotent_reply.get("state") == "dehydrated"
+
         # --- LEG 2: TWO CONCURRENT NATIVE RESUME CALLS + COMPETING DEHYDRATE ---
         pre_resume_attempts = set(record_path.parent.glob("launch-attempts/*"))
         barrier = threading.Barrier(3)
@@ -552,7 +558,21 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
 
         def _competing_dehydrate() -> subprocess.CompletedProcess[str]:
             barrier.wait(timeout=15)
-            time.sleep(0.05)
+            # Wait until a resume caller actually enters the hydration/launch boundary so
+            # dehydration is guaranteed to contend with live entry rather than finishing early.
+            entered_window = False
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if (
+                    checkout.exists()
+                    or not catalog_entry.exists()
+                    or (set(record_path.parent.glob("launch-attempts/*")) - pre_resume_attempts)
+                    or query_mux("has-session", "-t", f"={target}").returncode == 0
+                ):
+                    entered_window = True
+                    break
+                time.sleep(0.01)
+            assert entered_window, "Resume callers did not enter the hydration/launch window within 30s"
             return run_aw("dehydrate", worktree_id, "--json", cwd=anchor, timeout=60)
 
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -616,16 +636,14 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
             "entry-pending", "live-session", "live-process", "busy",
             "pending-launch", "checkout-in-use", "missing-checkout",
         }
-        if proc_d.returncode == 0:
-            assert dehyd_race.get("already") is True and dehyd_race.get("state") == "dehydrated", (
-                f"Competing dehydrate unexpectedly removed live checkout: {dehyd_race}"
-            )
-        else:
-            assert proc_d.returncode == 1, f"Expected refusal exit code 1; got {proc_d.returncode}: {dehyd_race}"
-            assert dehyd_race.get("complete") is False
-            assert dehyd_race.get("code") in expected_dehyd_refusal_codes, (
-                f"Unexpected competing dehydrate refusal code: {dehyd_race}"
-            )
+        assert proc_d.returncode == 1, (
+            f"Competing dehydrate during active resume/hydration must refuse with exit code 1; "
+            f"got {proc_d.returncode}: {dehyd_race}"
+        )
+        assert dehyd_race.get("complete") is False
+        assert dehyd_race.get("code") in expected_dehyd_refusal_codes, (
+            f"Unexpected competing dehydrate refusal code: {dehyd_race}"
+        )
 
         def _resumed_broker() -> dict[str, Any] | None:
             new_attempts = set(record_path.parent.glob("launch-attempts/*")) - pre_resume_attempts
