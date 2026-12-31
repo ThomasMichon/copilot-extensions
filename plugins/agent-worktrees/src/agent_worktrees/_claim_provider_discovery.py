@@ -303,12 +303,18 @@ def discover_active_claim_providers(
             continue
         legacy_targets.append((plugin_dir, legacy_source, None))
     if legacy_targets:
-        _ignored_providers, legacy_findings = _scan_claim_provider_targets(
+        _ignored_providers, raw_legacy_findings = _scan_claim_provider_targets(
             legacy_targets,
             lambda: activation,
             classify_fn,
             registry_name=registry_name,
             subdir=subdir,
         )
+        legacy_findings = [
+            replace(finding, status="inactive")
+            if getattr(finding.status, "value", finding.status) == "indeterminate"
+            else finding
+            for finding in raw_legacy_findings
+        ]
 
     return providers, tuple([*source_findings, *scan_findings, *legacy_findings])

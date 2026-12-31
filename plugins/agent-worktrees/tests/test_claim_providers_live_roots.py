@@ -652,3 +652,66 @@ def test_default_discovery_retains_not_enabled_for_disabled_legacy_without_shado
     assert len(findings) == 1
     assert findings[0].reason == "not-enabled"
     assert "agent-codespaces@copilot-extensions" in (findings[0].detail or "")
+
+
+def test_disabled_legacy_dispatch_scan_error_does_not_block_healthy_active_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A disabled legacy agent-dispatch@other-marketplace with a non-directory
+    claim-providers path retains an inactive diagnostic rather than emitting
+    activation uncertainty that blocks healthy active Dispatch reconciliation."""
+    home, copilot_home = _isolate_home(tmp_path, monkeypatch)
+
+    active_dir = home / ".copilot-extensions" / "main-marketplace" / "plugins" / "agent-dispatch"
+    _write_binstub(active_dir, "agent-dispatch")
+    _write_manifest(
+        active_dir,
+        "dispatch-local-task",
+        status_command=["agent-dispatch", "--local"],
+        no_self_provision_env="AGENT_DISPATCH_NO_SELFPROVISION",
+    )
+
+    disabled_dispatch = (
+        copilot_home / "installed-plugins" / "other-marketplace" / "agent-dispatch"
+    )
+    disabled_dispatch.mkdir(parents=True)
+    (disabled_dispatch / "claim-providers").write_text("not-a-directory", encoding="utf-8")
+
+    active_src = "agent-dispatch@copilot-extensions"
+
+    def fake_resolve(**_kw: Any) -> ActivationReport:
+        return ActivationReport(
+            authority=ScanAuthority.COMPLETE,
+            decisions={
+                active_src: EntryDecision.active(
+                    ActivePlugin(
+                        source=active_src,
+                        name="agent-dispatch",
+                        marketplace="copilot-extensions",
+                        root=active_dir.resolve(),
+                        scopes=("global",),
+                        roots=(
+                            ActivePluginRoot(
+                                root=active_dir.resolve(),
+                                scopes=("global",),
+                                kind="directory",
+                            ),
+                        ),
+                    )
+                ),
+            },
+        )
+
+    monkeypatch.setattr(cp, "resolve_active_plugins", fake_resolve)
+
+    providers, findings = cp.discover_claim_providers()
+    assert set(providers) == {"dispatch-local-task"}
+    assert len(findings) == 1
+    assert findings[0].status == "inactive"
+    assert findings[0].owner == "agent-dispatch@other-marketplace"
+
+    verified, err = cleanup_task._verified_dispatch_providers()
+    assert err is None
+    assert verified is not None
+    assert set(verified) == {"dispatch-local-task"}
