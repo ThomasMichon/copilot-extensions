@@ -167,6 +167,14 @@ class _FacadeResumeMixin:
             if record.launch_id != target or (current is not None and current.launch_id != target):
                 raise TransportUnavailableError("session-end-launch-changed")
             require_known_launch(target, actor)
+            if require_known_target and target is None and actor is not None:
+                await actor._verify_unbound_end_absence(remember=False)
+                latest_lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+                if (
+                    latest_lineage != lineage or facade._engine.get_actor(sid) is not actor or self._is_starting(sid, actor=actor)
+                    or self._stop_seqs().get(sid, 0) != stop_sequence or facade._require_record(sid).launch_id is not None
+                ):
+                    raise TransportUnavailableError("session-end-launch-changed")
             return None
 
         if record.launch_id not in (target, None) or (record.launch_id is None and record.state is not SessionState.STOPPED):

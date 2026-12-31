@@ -32,7 +32,7 @@ class _SessionActorLifecycleMixin:
         ):
             raise TransportUnavailableError("session-end-target-unconfirmed")
 
-    async def _verify_unbound_end_absence(self) -> None:
+    async def _verify_unbound_end_absence(self, *, remember: bool = True) -> None:
         actor = cast("SessionActor", self)
         actor._require_unbound_end()
         if not (actor._confirmed_stopped or actor.last_reattach_absent):
@@ -40,7 +40,8 @@ class _SessionActorLifecycleMixin:
         if await actor._transport.list_registrations(actor.session_id):
             raise TransportUnavailableError("session-end-target-unconfirmed")
         actor._require_unbound_end()
-        actor._confirmed_stopped = True
+        if remember:
+            actor._confirmed_stopped = True
 
     async def stop(
         self, *, dedup_key: str | None = None, retry_failed: bool = False, require_absent: bool = False,
