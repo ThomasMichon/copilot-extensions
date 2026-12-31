@@ -1,0 +1,9 @@
+{
+  "comment": "Wait for post-exit pane wrapper callbacks to release checkout before dehydrate in POSIX qualification test",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}

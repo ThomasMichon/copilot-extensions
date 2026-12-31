@@ -24,6 +24,7 @@ from agent_procutil.owned_process import run_caller_owned
 from agent_remote_driver.session_host.client import SessionHostClient
 from agent_remote_driver.session_host.osutil import pid_alive
 from agent_worktrees.git_repository_environment import repository_identity_env
+from agent_worktrees.procs import checkout_retirement_blocker
 
 pytestmark = [
     pytest.mark.timeout(240),
@@ -529,6 +530,12 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
             "Private tmux session did not close before dehydration",
             timeout=15,
         )
+        _until(
+            lambda: checkout_retirement_blocker(str(checkout)) is None,
+            "Post-exit pane wrapper callbacks did not release checkout before dehydration",
+            timeout=30,
+            diagnostic=lambda: f"blocker={checkout_retirement_blocker(str(checkout))}",
+        )
         active_state = None
 
         # --- REAL DEHYDRATION ---
@@ -751,6 +758,10 @@ def test_posix_dehydrated_resume(tmp_path: Path) -> None:
             query_mux("kill-session", "-t", f"={target}")
             mux_deadline = time.monotonic() + 10
             while query_mux("has-session", "-t", f"={target}").returncode == 0 and time.monotonic() < mux_deadline:
+                time.sleep(0.1)
+        if checkout.is_dir():
+            settle_deadline = time.monotonic() + 15
+            while checkout_retirement_blocker(str(checkout)) is not None and time.monotonic() < settle_deadline:
                 time.sleep(0.1)
         provider.shutdown()
         provider.server_close()
