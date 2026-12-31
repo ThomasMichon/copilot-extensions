@@ -33,6 +33,7 @@ _SHARED_CHANGE_FILES = frozenset({"pyproject.toml"})
 _MAX_JSON_BYTES = 4 << 20
 
 IsCompleteFn = Callable[[Path, str, str], bool]
+PublicationCurrentFn = Callable[[Path, dict[str, Any]], bool]
 
 
 def current_marker_environment() -> dict[str, str]:
@@ -128,6 +129,37 @@ def _default_is_complete(app_root: Path, version: str, payload_hash: str) -> boo
         return False
 
 
+def _default_publication_current(slot: Path, app_doc: dict[str, Any]) -> bool:
+    """Verify non-Manager published launchers match the canonical installer output."""
+    try:
+        import importlib
+        from .self_install import _runtime_installer
+
+        _runtime_installer()
+        owner: Any
+        try:
+            from .runtime_application_inputs import provider_root
+
+            owner = importlib.import_module("runtime_application_install")._load(
+                provider_root() / "libs" / "installer-engine" / "runtime_application_install.py",
+                "_manager_reuse_publication_owner",
+            )
+        except Exception:
+            owner = importlib.import_module("runtime_application_install")
+        replacements = owner._global_replacements(slot, app_doc, None)
+        if not isinstance(replacements, dict) or not replacements:
+            return False
+        for target_path, expected_bytes in replacements.items():
+            if not isinstance(expected_bytes, bytes):
+                return False
+            actual = _ordinary_file(Path(target_path), max_bytes=65536)
+            if actual != expected_bytes:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _changed_paths_between(
     checkout: Path,
     source_commit: str,
@@ -145,14 +177,16 @@ def _changed_paths_between(
         cache[key] = None
         return None
     try:
+        # Disable rename detection so moved files report their removed source path,
+        # and use NUL delimiters (-z) so paths with spaces/quotes are never C-escaped.
         out = _git(
-            checkout, "diff", "--name-only", f"{source_commit}..{target_commit}",
+            checkout, "diff", "--no-renames", "-z", "--name-only", f"{source_commit}..{target_commit}",
             deadline=deadline, environment=environment,
         )
     except SourceAcquisitionError:
         cache[key] = None
         return None
-    paths = frozenset(line.strip().replace("\\", "/") for line in out.splitlines() if line.strip())
+    paths = frozenset(item.replace("\\", "/") for item in out.split("\0") if item)
     cache[key] = paths
     return paths
 
@@ -214,6 +248,7 @@ def installed_slot_if_reusable(
     environment: dict[str, str] | None = None,
     git_diff_cache: dict[tuple[Path, str, str], frozenset[str] | None] | None = None,
     is_complete_fn: IsCompleteFn | None = None,
+    publication_current_fn: PublicationCurrentFn | None = None,
 ) -> str | None:
     """Return the selected installed slot version iff verified healthy and unchanged for *resolved*."""
     if _is_indirect(app_root) or not app_root.is_dir():
@@ -241,15 +276,19 @@ def installed_slot_if_reusable(
     python_bin = venv_dir / python_rel
     if (
         _is_indirect(venv_dir)
+        or _ordinary_file(venv_dir / "pyvenv.cfg", max_bytes=65536) is None
         or _is_indirect(python_bin.parent)
         or _is_indirect(python_bin)
         or not python_bin.is_file()
     ):
         return None
 
-    success_doc = _read_json(slot / "install-success.json", max_bytes=65536)
-    if success_doc != {"state": "installed", "version": selected}:
-        return None
+    # Normal Manager installs complete via versioned_runtime.mark_complete without
+    # emitting install-success.json; non-Manager applications always publish it.
+    if component != "worktree-manager":
+        success_doc = _read_json(slot / "install-success.json", max_bytes=65536)
+        if success_doc != {"state": "installed", "version": selected}:
+            return None
 
     runtime_src = _read_json(slot / "runtime-source.json", max_bytes=65536)
     if (
@@ -277,7 +316,11 @@ def installed_slot_if_reusable(
     if not isinstance(payload_hash, str) or _SHA256.fullmatch(payload_hash) is None:
         return None
     installed_extras = construction.get("extras")
-    if not isinstance(installed_extras, list) or sorted(installed_extras) != sorted(expected_extras):
+    if (
+        not isinstance(installed_extras, list)
+        or not all(isinstance(item, str) for item in installed_extras)
+        or sorted(installed_extras) != sorted(expected_extras)
+    ):
         return None
     wheel_inputs = construction.get("wheel_inputs")
     if not isinstance(wheel_inputs, dict):
@@ -293,8 +336,10 @@ def installed_slot_if_reusable(
     if target.get("environment") != expected_env:
         return None
 
-    exact_match = source_commit == resolved.commit and source_tree == resolved.tree
-    if not exact_match:
+    if source_commit == resolved.commit:
+        if source_tree != resolved.tree:
+            return None
+    else:
         cache = git_diff_cache if git_diff_cache is not None else {}
         if not _component_unchanged_across_commits(
             component, distributions,
@@ -306,6 +351,10 @@ def installed_slot_if_reusable(
     checker = _default_is_complete if is_complete_fn is None else is_complete_fn
     if not checker(app_root, selected, payload_hash):
         return None
+    if component != "worktree-manager":
+        pub_checker = _default_publication_current if publication_current_fn is None else publication_current_fn
+        if not pub_checker(slot, app_doc):
+            return None
     return selected
 
 
@@ -349,6 +398,7 @@ def find_reusable_applications(
     environment: dict[str, str] | None = None,
     marker_env: Mapping[str, str] | None = None,
     is_complete_fn: IsCompleteFn | None = None,
+    publication_current_fn: PublicationCurrentFn | None = None,
 ) -> dict[str, str]:
     """Return ``{component: slot_version}`` for every component verified healthy and unchanged."""
     env_snapshot = current_marker_environment() if marker_env is None else marker_env
@@ -367,6 +417,7 @@ def find_reusable_applications(
             environment=environment,
             git_diff_cache=diff_cache,
             is_complete_fn=is_complete_fn,
+            publication_current_fn=publication_current_fn,
         )
         if slot is not None:
             reusable[component] = slot
@@ -374,20 +425,33 @@ def find_reusable_applications(
 
 
 def append_skip_modules(arguments: Sequence[str], skip_names: Sequence[str]) -> list[str]:
-    """Append *skip_names* to ``--skip-modules`` in *arguments* without dropping existing flags."""
+    """Merge *skip_names* into the final effective ``--skip-modules`` flag."""
     if not skip_names:
         return list(arguments)
     out = list(arguments)
-    # Locate an existing --skip-modules flag if present; if bare (--skip-modules with no
-    # following module names), it already skips all non-engine modules so leave untouched.
+    last_idx: int | None = None
+    last_eq = False
     for idx, token in enumerate(out):
         if token == "--skip-modules":
-            end = idx + 1
-            while end < len(out) and not out[end].startswith("-"):
-                end += 1
-            if end == idx + 1:
-                return out
-            existing = set(out[idx + 1:end])
-            extras = [name for name in skip_names if name not in existing]
-            return [*out[:end], *extras, *out[end:]]
-    return [*out, "--skip-modules", *skip_names]
+            last_idx = idx
+            last_eq = False
+        elif token.startswith("--skip-modules="):
+            last_idx = idx
+            last_eq = True
+    if last_idx is None:
+        return [*out, "--skip-modules", *skip_names]
+    if last_eq:
+        val = out[last_idx].partition("=")[2]
+        if not val:
+            return out
+        extras = [name for name in skip_names if name != val]
+        return [*out[:last_idx], "--skip-modules", val, *extras, *out[last_idx + 1:]]
+    end = last_idx + 1
+    while end < len(out) and not out[end].startswith("-"):
+        end += 1
+    if end == last_idx + 1:
+        # Bare --skip-modules already skips all non-engine modules.
+        return out
+    existing = set(out[last_idx + 1:end])
+    extras = [name for name in skip_names if name not in existing]
+    return [*out[:end], *extras, *out[end:]]

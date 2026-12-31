@@ -75,11 +75,13 @@ def _stamp_installed_app(
     py_rel = Path(".venv/Scripts/python.exe") if os.name == "nt" else Path(".venv/bin/python")
     (slot / py_rel).parent.mkdir(parents=True, exist_ok=True)
     (slot / py_rel).write_bytes(b"python")
+    (slot / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
     (app_root / "current-version").write_text(version + "\n", encoding="utf-8")
     (app_root / "last-known-good").write_text(version + "\n", encoding="utf-8")
-    (slot / "install-success.json").write_text(
-        json.dumps({"state": "installed", "version": version}), encoding="utf-8",
-    )
+    if component != "worktree-manager":
+        (slot / "install-success.json").write_text(
+            json.dumps({"state": "installed", "version": version}), encoding="utf-8",
+        )
     (slot / "runtime-source.json").write_text(
         json.dumps({
             "schema": "copilot-extensions.runtime-source",
@@ -123,13 +125,15 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
         _stamp_installed_app(apps, comp, commit=c1, tree=t1)
 
     always_complete = lambda _r, _v, _h: True
+    always_pub = lambda _s, _d: True
     deadline = time.monotonic() + 30.0
 
     # 1. Exact commit match (no-op): every installed healthy component is reusable.
     resolved_c1 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, t1, c1, main_head=c1)
     found_c1 = reuse.find_reusable_applications(
         apps, ("agent-vault", "agent-bridge", "agent-worktrees"),
-        resolved=resolved_c1, extras={}, deadline=deadline, is_complete_fn=always_complete,
+        resolved=resolved_c1, extras={}, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
     )
     assert set(found_c1) == {"agent-vault", "agent-bridge", "agent-worktrees"}
 
@@ -137,7 +141,8 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
     resolved_c2 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c2, t2, c2, main_head=c2)
     found_c2 = reuse.find_reusable_applications(
         apps, ("agent-vault", "agent-bridge", "agent-worktrees"),
-        resolved=resolved_c2, extras={}, deadline=deadline, is_complete_fn=always_complete,
+        resolved=resolved_c2, extras={}, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
     )
     assert set(found_c2) == {"agent-vault", "agent-worktrees"}
 
@@ -149,11 +154,25 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
     )
     found_dep = reuse.find_reusable_applications(
         apps, ("agent-vault", "agent-worktrees"),
-        resolved=resolved_c2, extras={}, deadline=deadline, is_complete_fn=always_complete,
+        resolved=resolved_c2, extras={}, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
     )
     assert set(found_dep) == {"agent-worktrees"}
 
-    # 4. Shared libs/ change invalidates cross-commit reuse for ALL apps.
+    # 4. File moved out of plugins/agent-vault into another plugin must invalidate agent-vault (--no-renames).
+    _stamp_installed_app(apps, "agent-vault", commit=c2, tree=t2)
+    _git(repo, "mv", "plugins/agent-vault/mod.py", "plugins/agent-bridge/moved_from_vault.py")
+    _git(repo, "commit", "--quiet", "-m", "move file out of agent-vault")
+    c_mv = _git(repo, "rev-parse", "HEAD")
+    t_mv = _git(repo, "rev-parse", "HEAD^{tree}")
+    resolved_mv = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c_mv, t_mv, c_mv, main_head=c_mv)
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved_mv, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+
+    # 5. Shared libs/ change invalidates cross-commit reuse for ALL apps.
     (repo / "libs" / "agent-procutil" / "lib.py").write_text("L = 2\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "--quiet", "-m", "change shared lib")
@@ -162,7 +181,8 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
     resolved_c3 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c3, t3, c3, main_head=c3)
     found_c3 = reuse.find_reusable_applications(
         apps, ("agent-vault", "agent-bridge", "agent-worktrees"),
-        resolved=resolved_c3, extras={}, deadline=deadline, is_complete_fn=always_complete,
+        resolved=resolved_c3, extras={}, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
     )
     assert found_c3 == {}
 
@@ -172,19 +192,37 @@ def test_unhealthy_mismatched_or_forced_slots_never_reuse_and_never_veto(tmp_pat
     apps = tmp_path / "apps"
     resolved = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, t1, c1, main_head=c1)
     deadline = time.monotonic() + 30.0
+    always_complete = lambda _r, _v, _h: True
+    always_pub = lambda _s, _d: True
 
     # Incomplete slot (is_complete=False) -> returns None (never raises/vetoes).
     _stamp_installed_app(apps, "agent-vault", commit=c1, tree=t1)
     assert reuse.installed_slot_if_reusable(
         apps / "agent-vault", "agent-vault",
-        resolved=resolved, deadline=deadline, is_complete_fn=lambda _r, _v, _h: False,
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=lambda _r, _v, _h: False, publication_current_fn=always_pub,
+    ) is None
+
+    # Missing/stale published launcher -> returns None.
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=lambda _s, _d: False,
+    ) is None
+
+    # Same commit with mismatched source_tree -> rejected (never falls through to self-diff).
+    bad_tree_resolved = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c1, "0" * 40, c1, main_head=c1)
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=bad_tree_resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
 
     # Extras mismatch -> returns None.
     assert reuse.installed_slot_if_reusable(
         apps / "agent-vault", "agent-vault",
         resolved=resolved, expected_extras=("gpu",), deadline=deadline,
-        is_complete_fn=lambda _r, _v, _h: True,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
 
     # Marker environment mismatch (e.g., Python upgrade) -> returns None.
@@ -193,14 +231,39 @@ def test_unhealthy_mismatched_or_forced_slots_never_reuse_and_never_veto(tmp_pat
     assert reuse.installed_slot_if_reusable(
         apps / "agent-vault", "agent-vault",
         resolved=resolved, marker_env=diff_env, deadline=deadline,
-        is_complete_fn=lambda _r, _v, _h: True,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
 
-    # Missing install-success.json -> returns None.
-    (apps / "agent-vault" / "versions" / "1.0.0+source.deadbeef" / "install-success.json").unlink()
+    # Non-string extras element in damaged application.json -> returns None without TypeError.
+    slot_dir = apps / "agent-vault" / "versions" / "1.0.0+source.deadbeef"
+    app_json = slot_dir / "application.json"
+    saved_app_json = app_json.read_text(encoding="utf-8")
+    damaged = json.loads(saved_app_json)
+    damaged["construction"]["extras"] = ["gpu", {}]
+    app_json.write_text(json.dumps(damaged), encoding="utf-8")
     assert reuse.installed_slot_if_reusable(
         apps / "agent-vault", "agent-vault",
-        resolved=resolved, deadline=deadline, is_complete_fn=lambda _r, _v, _h: True,
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    app_json.write_text(saved_app_json, encoding="utf-8")
+
+    # Missing .venv/pyvenv.cfg -> returns None.
+    pyvenv = slot_dir / ".venv" / "pyvenv.cfg"
+    pyvenv.unlink()
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    pyvenv.write_text("home = /usr/bin\n", encoding="utf-8")
+
+    # Missing install-success.json -> returns None for non-Manager apps.
+    (slot_dir / "install-success.json").unlink()
+    assert reuse.installed_slot_if_reusable(
+        apps / "agent-vault", "agent-vault",
+        resolved=resolved, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
 
     # CLI exclusion flags disable reuse cleanly.
@@ -216,6 +279,12 @@ def test_append_skip_modules_merges_and_preserves_bare_skip() -> None:
     assert reuse.append_skip_modules(
         ["--skip-modules", "agent-ssh", "--auto"], ["agent-ssh", "agent-vault"],
     ) == ["--skip-modules", "agent-ssh", "agent-vault", "--auto"]
+    assert reuse.append_skip_modules(
+        ["--skip-modules=agent-ssh", "--auto"], ["agent-ssh", "agent-vault"],
+    ) == ["--skip-modules", "agent-ssh", "agent-vault", "--auto"]
+    assert reuse.append_skip_modules(
+        ["--skip-modules", "agent-a", "--auto", "--skip-modules", "agent-b"], ["agent-vault"],
+    ) == ["--skip-modules", "agent-a", "--auto", "--skip-modules", "agent-b", "agent-vault"]
     assert reuse.append_skip_modules(["--skip-modules", "--auto"], ["agent-vault"]) == ["--skip-modules", "--auto"]
 
 
@@ -296,7 +365,7 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
         lambda **_kw: self_install.SelfUpdateResult(action="already-current", previous="1.0", version="1.0"),
     )
 
-    # 1. With --no-anchor-sync: zero agent-worktrees calls at all!
+    # 1. With --no-anchor-sync: still runs prune and integration (never skips non-runtime stages).
     monkeypatch.setattr(
         runtime_source_update, "prepare_suite",
         lambda *_a, **_kw: runtime_source_update.PreparedSuite(
@@ -305,9 +374,13 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
     )
     rc = update_orchestration.run_update_steps(["--no-anchor-sync"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
     assert rc == 0
-    assert engine_calls == []
+    assert engine_calls == [
+        ["update", "--no-manager", "--phase", "prune"],
+        ["update", "--no-manager", "--phase", "integration"],
+    ]
 
-    # 2. Without --no-anchor-sync: runs --phase anchors only (no runtime reinstall).
+    # 2. Without --no-anchor-sync / --no-prune-pivots: runs anchors, prune, and integration.
+    engine_calls.clear()
     monkeypatch.setattr(
         runtime_source_update, "prepare_suite",
         lambda *_a, **_kw: runtime_source_update.PreparedSuite(
@@ -316,7 +389,20 @@ def test_run_update_steps_skips_engine_reinstall_when_all_runtimes_current(
     )
     rc = update_orchestration.run_update_steps([], _FakeRun(), version="1.0")  # type: ignore[arg-type]
     assert rc == 0
-    assert engine_calls == [["update", "--no-manager", "--phase", "anchors"]]
+    assert engine_calls == [
+        ["update", "--no-manager", "--phase", "anchors"],
+        ["update", "--no-manager", "--phase", "prune"],
+        ["update", "--no-manager", "--phase", "integration"],
+    ]
+
+    # 3. Failure in integration stage propagates non-zero exit code.
+    engine_calls.clear()
+    monkeypatch.setattr(
+        engine_client, "run_engine_passthrough",
+        lambda _p, argv, **_kw: 7 if argv[-1] == "integration" else 0,
+    )
+    rc = update_orchestration.run_update_steps(["--no-anchor-sync", "--no-prune-pivots"], _FakeRun(), version="1.0")  # type: ignore[arg-type]
+    assert rc == 7
 
 
 def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
@@ -377,6 +463,7 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     monkeypatch.setattr(main_marketplace, "has_interrupted_mirror", lambda: False)
     monkeypatch.setattr(main_marketplace, "sync_main_marketplace", _fake_sync_marketplace)
     monkeypatch.setattr(reuse, "_default_is_complete", lambda _r, _v, _h: True)
+    monkeypatch.setattr(reuse, "_default_publication_current", lambda _s, _d: True)
 
     # 1. Incremental update (c1 -> c2, only agent-bridge changed): prepares ONLY agent-bridge & agent-worktrees,
     #    skips agent-vault via --skip-modules.

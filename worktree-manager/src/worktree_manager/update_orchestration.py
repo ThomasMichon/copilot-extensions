@@ -609,15 +609,21 @@ def run_update_steps(
             options["engine_command"] = prepared.engine_command
         try:
             if prepared.all_runtimes_current:
-                if "--no-anchor-sync" in prepared.arguments:
-                    run.say("All application runtimes are already current and verified healthy; skipping reinstall")
-                    rc = 0
-                else:
-                    run.say("All application runtimes are already current and verified healthy; syncing project anchors")
+                run.say("All application runtimes are already current and verified healthy; running post-runtime stages")
+                phases: list[str] = []
+                if "--no-anchor-sync" not in prepared.arguments:
+                    phases.append("anchors")
+                if "--no-prune-pivots" not in prepared.arguments:
+                    phases.append("prune")
+                phases.append("integration")
+                rc = 0
+                for phase_name in phases:
                     rc = ec.run_engine_passthrough(
-                        project, ["update", "--no-manager", "--phase", "anchors"],
+                        project, ["update", "--no-manager", "--phase", phase_name],
                         **options,
                     )
+                    if rc != 0:
+                        break
             else:
                 rc = ec.run_engine_passthrough(
                     project, ["update", "--no-manager", *prepared.arguments],
