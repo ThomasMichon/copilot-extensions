@@ -636,7 +636,11 @@ async def test_live_unsent_owner_retries_cleanup_before_releasing_placement(
         await before_dispatch()
         return await original.stop_host(reg)
 
-    monkeypatch.setattr(venue, "launch", original.launch)
+    async def launch(*, before_dispatch: Callable[[], Awaitable[None]], **kwargs: Any) -> HostRegistration:
+        await before_dispatch()
+        return await original.launch(**kwargs)
+
+    monkeypatch.setattr(venue, "launch", launch)
     monkeypatch.setattr(venue, "list_registrations", original.list_registrations)
     monkeypatch.setattr(venue, "list_registrations_for_end", original.list_registrations_for_end)
     monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
@@ -705,7 +709,8 @@ async def test_failed_forward_before_witness_keeps_exact_end_hold(
         async def cancel(self, endpoint: Any) -> None:
             await cancel(endpoint)
 
-    async def launch(**kwargs: Any) -> HostRegistration:
+    async def launch(*, before_dispatch: Callable[[], Awaitable[None]], **kwargs: Any) -> HostRegistration:
+        await before_dispatch()
         reg = await original.launch(**kwargs)
         venue._secrets[(reg.session_id, reg.launch_id)] = kwargs["secret_hex"]
         return reg
@@ -1424,6 +1429,91 @@ async def test_awaited_launch_origin_cannot_dispatch_after_detach_or_cancellatio
         release.set()
         await asyncio.gather(ensure, return_exceptions=True)
         await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("resume", [False, True])
+async def test_prepare_launch_timeout_leaves_no_origin_after_reopen(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: bool, resume: bool,
+) -> None:
+    from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+    from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
+    from test_core_v2_driver_transport import _FakeRemoteTransport, _prepare_json, _ready_line
+
+    original = _FakeTransport()
+    venue = (
+        LocalDriverVenueTransport(venue_id="fixture", child_argv=["copilot"])
+        if local else DriverRemoteVenueTransport(
+            _FakeRemoteTransport(), venue_id="fixture", child_argv=["copilot"],
+        )
+    )
+    sid = "prepare-launch-timeout"
+    prepares = 0
+    dispatches: list[str] = []
+    current: CoreV2SessionFacade
+
+    def origin() -> str | None:
+        row = current._registry._conn.execute(
+            "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    async def execute(
+        command: str | list[str], *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        **_kwargs: Any,
+    ) -> tuple[int, str, str]:
+        nonlocal prepares
+        if "--prepare-launch" in command:
+            prepares += 1
+            if prepares == 1:
+                raise TransportUnavailableError("fixture: prepare-launch timeout")
+            return 0, _prepare_json(), ""
+        if before_dispatch is not None:
+            await before_dispatch()
+        launch_id = origin()
+        assert "--launch-v2" in command and launch_id is not None
+        assert f"--launch-id={launch_id}" in command
+        dispatches.append(launch_id)
+        reg = await original.launch(session_id=sid, launch_id=launch_id, secret_hex="")
+        return 0, _ready_line(launch_id=launch_id, port=reg.remote_port), ""
+
+    monkeypatch.setattr(venue, "_run_bundle" if local else "_run_remote", execute)
+    if not local:
+        monkeypatch.setattr(venue, "_ensure_bundle", AsyncMock(return_value="/fixture/bundle.pyz"))
+    monkeypatch.setattr(venue, "list_registrations", original.list_registrations)
+    monkeypatch.setattr(venue, "list_registrations_for_end", original.list_registrations_for_end)
+    monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
+    current, db = reopen_facade(cast(Any, venue))
+    try:
+        record = current._registry.upsert(
+            session_id=sid, venue_id=venue.venue_id, cwd=str(tmp_path), secret_hex="00" * 32,
+            state=SessionState.STOPPED,
+        )
+        actor = await current._ensure_actor_for_record(record)
+        with pytest.raises(TransportUnavailableError, match="prepare-launch timeout"):
+            await actor.ensure()
+        assert not dispatches
+    finally:
+        await current.shutdown_core_v2()
+        db.close()
+    current, db = reopen_facade(cast(Any, venue))
+    try:
+        assert origin() is None
+        if resume:
+            await current.resume_session(sid)
+            assert current._require_record(sid).launch_id == dispatches[0]
+            assert prepares == 2 and len(dispatches) == 1
+        else:
+            actor = await current._ensure_actor_for_record(current._require_record(sid))
+            await actor.try_reattach(passive=False, background_retry=False)
+            assert actor.last_reattach_absent
+            ended = await current.end_session(sid, force=True, dedup_key="after-timeout")
+            assert ended.status.value == "ended" and not dispatches and prepares == 1
+    finally:
+        await current.shutdown_core_v2()
         db.close()
 
 

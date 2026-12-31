@@ -801,6 +801,7 @@ class DriverRemoteVenueTransport:
         launch_id: str,
         secret_hex: str,
         env: Mapping[str, str] | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> HostRegistration:
         from .stop_forward_custody import require_original_ssh_venue
 
@@ -817,7 +818,6 @@ class DriverRemoteVenueTransport:
             else None
         )
         _validate_env_overrides(merged_env)
-
         bundle = await self._ensure_bundle()
         try:
             prep_cmd = far_side_v2.prepare_command(bundle, session_id)
@@ -849,13 +849,11 @@ class DriverRemoteVenueTransport:
         except far_side_v2.FarSideError as exc:
             raise ValueError(f"invalid launch arguments: {exc.code}") from None
 
-        env_cmd = _prefix_posix_env(raw_launch_cmd, merged_env)
-        launch_cmd = (
-            wrap_login_shell(env_cmd, shell=self._login_shell)
-            if self._login_shell is not None
-            else env_cmd
-        )
-        # Cache before dispatch so lost-reply recovery can still authenticate stop_host().
+        launch_cmd = _prefix_posix_env(raw_launch_cmd, merged_env)
+        if self._login_shell is not None:
+            launch_cmd = wrap_login_shell(launch_cmd, shell=self._login_shell)
+        if before_dispatch is not None:
+            await before_dispatch()
         self._secrets[(session_id, launch_id)] = secret_hex
         rc, out, _err = await self._run_remote(
             launch_cmd,

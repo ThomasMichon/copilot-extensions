@@ -44,7 +44,6 @@ from .reconciler import (
 )
 from .transports import (
     HostRegistration,
-    LaunchOriginUnconfirmed,
     TransportUnavailableError,
     VenueTransport,
 )
@@ -617,33 +616,10 @@ class SessionActor(_SessionActorLifecycleMixin):
                 return self.snapshot()
 
             new_launch_id = secrets.token_hex(16)
-            if (record_origin := self._record_launch_origin) is not None:
-                # Keep the ensure lock until the worker settles, even if the caller is cancelled.
-                retained, interrupted = await run_held(lambda: record_origin(new_launch_id), "launch-origin")
-                stale = (
-                    self._closing or self._stopping or self._end_retirement_held or self._active_detaches > 0
-                    or self._stop_generation != admitted_gen or self._detach_generation != eff_detach_gen
-                )
-                if retained and (interrupted or stale) and (discard := self._discard_launch_origin) is not None:
-                    _, interrupted_cleanup = await run_held(lambda: discard(new_launch_id), "undispatched-launch")
-                    interrupted = interrupted or interrupted_cleanup
-                if interrupted:
-                    raise asyncio.CancelledError
-                if stale:
-                    raise SessionStoppedError(f"Session {self.session_id!r} stopped before launch")
-                if not retained:
-                    raise LaunchOriginUnconfirmed("launch-origin-unconfirmed")
-            self._launch_id = new_launch_id
-            self._registration = None
-            self._last_acked = 0
             launch_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._in_flight_launch = launch_done
             try:
-                reg = await self._transport.launch(
-                    session_id=self.session_id,
-                    launch_id=new_launch_id,
-                    secret_hex=self._secret_hex,
-                )
+                reg = await self._launch_with_origin(new_launch_id, admitted_gen, eff_detach_gen)
             finally:
                 if self._in_flight_launch is launch_done:
                     self._in_flight_launch = None

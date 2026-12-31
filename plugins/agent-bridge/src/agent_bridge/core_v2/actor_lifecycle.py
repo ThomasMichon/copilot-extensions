@@ -17,7 +17,7 @@ from .actor_types import (
     invoke_driver_interrupt,
 )
 from .operations import OperationStatus, payload_hash
-from .transports import HostRegistration, TransportUnavailableError, select_registration
+from .transports import HostRegistration, LaunchOriginUnconfirmed, TransportUnavailableError, select_registration
 
 if TYPE_CHECKING:
     from agent_bridge.session_host.far_side_client import StopDispatch
@@ -862,6 +862,46 @@ class _SessionActorLifecycleMixin:
         actor = cast("SessionActor", self)
         if actor._end_retirement_held:
             raise SessionBusyError(actor.session_id, ["exact_end_retirement"])
+
+    async def _launch_with_origin(self, launch_id: str, stop_gen: int, detach_gen: int) -> HostRegistration:
+        from agent_bridge.committed_cleanup import run_held
+
+        from .driver_transport import DriverRemoteVenueTransport
+        from .local_driver_transport import LocalDriverVenueTransport
+
+        actor = cast("SessionActor", self)
+
+        def stale() -> bool:
+            return bool(
+                actor._closing or actor._stopping or actor._end_retirement_held or actor._active_detaches
+                or actor._stop_generation != stop_gen or actor._detach_generation != detach_gen
+            )
+
+        async def before_dispatch() -> None:
+            if stale():
+                raise SessionStoppedError(f"Session {actor.session_id!r} stopped before launch")
+            if (record := actor._record_launch_origin) is not None:
+                retained, interrupted = await run_held(lambda: record(launch_id), "launch-origin")
+                changed = stale()
+                if retained and (interrupted or changed) and (discard := actor._discard_launch_origin) is not None:
+                    _, interrupted_cleanup = await run_held(lambda: discard(launch_id), "undispatched-launch")
+                    interrupted = interrupted or interrupted_cleanup
+                if interrupted:
+                    raise asyncio.CancelledError
+                if changed:
+                    raise SessionStoppedError(f"Session {actor.session_id!r} stopped before launch")
+                if not retained:
+                    raise LaunchOriginUnconfirmed("launch-origin-unconfirmed")
+            actor._launch_id, actor._registration, actor._last_acked = launch_id, None, 0
+
+        transport = actor._transport
+        if type(transport) is DriverRemoteVenueTransport or type(transport) is LocalDriverVenueTransport:
+            return await transport.launch(
+                session_id=actor.session_id, launch_id=launch_id, secret_hex=actor._secret_hex,
+                before_dispatch=before_dispatch,
+            )
+        await before_dispatch()
+        return await transport.launch(session_id=actor.session_id, launch_id=launch_id, secret_hex=actor._secret_hex)
 
     async def _stop_locked(
         self, *, end_registration: tuple[HostRegistration | None] | None = None,

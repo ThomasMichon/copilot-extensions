@@ -14,7 +14,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -301,6 +301,7 @@ class LocalDriverVenueTransport:
         input_bytes: bytes | None = None,
         env: Mapping[str, str] | None = None,
         internal_env: Mapping[str, str] | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[int, str, str]:
         bundle = await self._ensure_bundle()
         argv = [self._python_executable, "-I", "-S", str(bundle), *args]
@@ -310,6 +311,8 @@ class LocalDriverVenueTransport:
             if input_bytes is not None
             else asyncio.subprocess.DEVNULL
         )
+        if before_dispatch is not None:
+            await before_dispatch()
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -489,6 +492,7 @@ class LocalDriverVenueTransport:
         launch_id: str,
         secret_hex: str,
         env: Mapping[str, str] | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> HostRegistration:
         try:
             stdin = far_side_v2.launch_input(secret_hex)
@@ -555,13 +559,18 @@ class LocalDriverVenueTransport:
         args.extend(["--", *child_argv])
 
         # Cache before dispatch so lost-reply recovery can still authenticate stop_host().
-        self._secrets[(session_id, launch_id)] = secret_hex
+        async def admit_launch() -> None:
+            if before_dispatch is not None:
+                await before_dispatch()
+            self._secrets[(session_id, launch_id)] = secret_hex
+
         rc, out, _err = await self._run_bundle(
             args,
             timeout=self._launch_timeout_s,
             input_bytes=stdin,
             env=launch_env,
             internal_env=internal_env,
+            before_dispatch=admit_launch,
         )
         boot_id = str(prepared.instance["boot_id"])
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)
