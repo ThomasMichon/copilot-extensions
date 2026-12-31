@@ -144,6 +144,7 @@ class Client:
                     "plugins/agent-worktrees/tests/native/test_native_seed_application.py",
                     "plugins/agent-worktrees/tests/native/test_manager_application_launch.py",
                     "plugins/agent-worktrees/tests/native/test_headed_worktrees_copilot.py",
+                    "plugins/agent-worktrees/tests/native/test_dehydration_concurrent_resume_native.py",
                 ]
             elif native and native[0] == "agent-remote-driver":
                 files = [
