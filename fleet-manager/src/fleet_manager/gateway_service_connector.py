@@ -39,7 +39,7 @@ from .gateway_controller_services import (
     PROFILE as CONTROLLER_PROFILE, ControllerService, service_values, services as parse_services,
 )
 from .gateway_service_ws import (
-    CHANNEL_WEBSOCKETS, WS_HANDLER_PROFILE, ChannelWriter, ReassemblyBudget,
+    WS_HANDLER_PROFILE, ChannelWriter, ReassemblyBudget,
     WebSocketSession, is_orderly_ws_close_code, run_ws_handler,
     sanitize_ws_reason, valid_ws_close_code,
 )
