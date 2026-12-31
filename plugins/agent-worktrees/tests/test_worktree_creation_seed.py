@@ -333,3 +333,44 @@ def test_companion_trust_failure_cannot_return_a_successful_launch(
     assert len(retained) == 1
     staged = launch_seed_state.peek(retained[0].yaml_path)
     assert (staged.text if staged else None) == seed
+
+
+def test_missing_required_marketplace_cannot_return_a_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import local_marketplace_redirects, promoted_footprint_overlay, resolve_cli, tracking
+    from test_resolve_seed_delivery import _args
+
+    resolver_args = cast(Callable[..., argparse.Namespace], _args)
+    config = _create_config(tmp_path)
+    records = cfg.project_dir(config.repo_name) / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: records)
+    _stub_create_worktree_core_internals(monkeypatch, tmp_path, config)
+    monkeypatch.setattr(promoted_footprint_overlay, "default_suite_root", lambda: tmp_path / "suite")
+
+    def create(_anchor: str, path: str, *_args: Any, **_kwargs: Any) -> None:
+        checkout = Path(path)
+        settings = checkout / ".github" / "copilot" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"extraKnownMarketplaces": {
+            "suite": {"source": {"source": "github", "repo": "example-org/example-suite"}},
+        }}), encoding="utf-8")
+        policy = checkout / local_marketplace_redirects.POLICY_REL
+        policy.parent.mkdir(parents=True)
+        policy.write_text(json.dumps({"schema_version": 1, "redirects": [{
+            "id": "suite-local",
+            "match": {"source": "github", "repo": "example-org/example-suite"},
+            "target": {"local_source_id": "suite-local"},
+            "on_missing": "fail",
+        }]}), encoding="utf-8")
+
+    monkeypatch.setattr(git_ops, "create_worktree", create)
+    assert resolve_cli.cmd_resolve(resolver_args(new_worktree=True, worktree_id=None, seed="New task")) == 3
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["created"] is True
+    assert payload["recovery"]["repeat_new"] is False
+    assert "Local source 'suite-local' is not registered" in payload["error"]
+    assert "launch" not in payload
+    retained = tracking.list_records(records)
+    assert len(retained) == 1
+    assert not (Path(retained[0].worktree_path) / ".github" / "copilot" / "settings.local.json").exists()

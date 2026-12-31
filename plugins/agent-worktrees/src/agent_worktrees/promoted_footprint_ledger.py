@@ -1,9 +1,4 @@
-"""Reader for the marketplace overlay ownership ledger.
-
-Packaged alongside ``knowledge_overlay.py`` in ``worktree-manager``'s standalone
-``knowledge_composition`` assets so composition can identify generated marketplace
-entries without importing the full ``agent_worktrees`` runtime.
-"""
+"""Read marketplace ownership without the full Worktrees runtime."""
 
 from __future__ import annotations
 

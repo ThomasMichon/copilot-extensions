@@ -24,6 +24,7 @@ def sync_checkout_overlay(
     suite_root: Path | None = None,
     env: Mapping[str, str] | None = None,
     ensure_trust: bool = True,
+    raise_on_error: bool = False,
     lock_timeout: float = 30.0,
     _ledger_snapshot: Mapping[str, dict[str, Any]] | None = None,
     _pending_ledger_writes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None,
@@ -39,11 +40,16 @@ def sync_checkout_overlay(
         promoted.resolve_promoted_marketplace_override(root=root, env=env) if override is _UNSET
         else cast(PromotedMarketplaceOverride | None, override)
     )
+    ledger_path = ledger.ledger_path(root)
+    if _ledger_snapshot is None and os.path.lexists(ledger_path):
+        _ledger_snapshot = ledger.OverlayLedgerSnapshot(ledger._load_ledger_unlocked(ledger_path))
     redirects = _sync_redirects(
         checkout, root, promoted_active=resolved_override is not None,
         lock_timeout=lock_timeout, snapshot=_ledger_snapshot,
     )
     if redirects is not None and redirects["action"] == "error":
+        if raise_on_error:
+            raise ledger.PromotedFootprintOverlayError(str(redirects["error"]))
         return redirects
     result = promoted._sync_promoted_overlay(
         checkout, resolved_override, root, ensure_trust=ensure_trust,

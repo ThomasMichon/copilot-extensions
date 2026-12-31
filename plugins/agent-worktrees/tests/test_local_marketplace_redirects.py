@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 import os
 import subprocess
@@ -5,6 +6,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+
+from plugin_resolve import PromotedMarketplaceOverride
 
 from agent_worktrees import knowledge_overlay, knowledge_plugins
 from agent_worktrees import local_marketplace_redirects as redirect
@@ -219,6 +222,37 @@ def test_unchanged_redirect_sweep_reads_ledger_once(
     assert report["results"][0]["action"] == "retired"
     assert _read(checkouts[0] / LOCAL) == operator
     assert reads > 1
+
+
+def test_direct_promoted_sync_reuses_index_and_revalidates_before_writes(
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, timeout=10)
+    directory = _directory(tmp_path / "marketplace")
+    override = PromotedMarketplaceOverride(directory, directory, directory, "a" * 40, None, {})
+    assert overlay.sync_checkout_overlay(checkout, override=override, ensure_trust=False)["action"] == "stamped"
+
+    reads = 0
+    load = ledger._load_ledger_unlocked
+
+    def count_reads(path: Path) -> dict[str, dict[str, Any]]:
+        nonlocal reads
+        reads += 1
+        return load(path)
+
+    monkeypatch.setattr(ledger, "_load_ledger_unlocked", count_reads)
+    monkeypatch.setattr(overlay, "_load_ledger_unlocked", count_reads)
+    result = overlay.sync_checkout_overlay(checkout, override=override, ensure_trust=False)
+    assert (result["action"], result["changed"], reads) == ("unchanged", False, 1)
+
+    reads = 0
+    override = replace(override, source_commit="b" * 40)
+    overlay.sync_checkout_overlay(checkout, override=override, ensure_trust=False)
+    assert reads >= 2
+    recorded = _read(ledger.ledger_path(suite))["entries"][ledger._normalize_key(checkout / LOCAL)]
+    assert recorded["source_commit"] == override.source_commit
 
 
 @pytest.mark.parametrize("definition", [None, _remote("example-org/other"), _remote(ref="dev"), _remote(sha="1234")])
@@ -506,6 +540,27 @@ def test_paired_opt_out_excludes_operator_directory_at_portable_alias(tmp_path: 
     settings = _read(harness / LOCAL)
     assert "suite" not in settings.get("extraKnownMarketplaces", {})
     assert "tool@suite" not in settings.get("enabledPlugins", {})
+
+
+@pytest.mark.parametrize("pin", [{"ref": "stable"}, {"sha": "a" * 40}])
+def test_paired_opt_out_preserves_pinned_local_github_override(
+    tmp_path: Path, pin: dict[str, str],
+) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    _write(knowledge / SETTINGS, {
+        "extraKnownMarketplaces": {"suite": _remote()}, "enabledPlugins": {"tool@suite": True},
+    })
+    pinned = _remote(**pin)
+    _write(knowledge / LOCAL, {"extraKnownMarketplaces": {"suite": pinned}})
+    _policy(knowledge, compose_to_paired_harness=False, on_missing="fail")
+
+    summary = knowledge_plugins.compose(harness, knowledge)
+    assert summary["excluded_marketplaces"] == []
+    assert summary["excluded_enabled_plugins"] == []
+    settings = _read(harness / LOCAL)
+    assert settings["extraKnownMarketplaces"]["suite"] == pinned
+    assert settings["enabledPlugins"]["tool@suite"] is True
 
 
 @pytest.mark.parametrize("also_committed", [False, True])

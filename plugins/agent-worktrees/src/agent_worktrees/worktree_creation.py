@@ -351,7 +351,9 @@ def _carve_paired_knowledge(
             codename_source=fresh_policy_kwargs["codename_source"],
         )
     permissions.ensure_trusted_folder(knowledge_wt_path)
-    promoted_footprint_overlay.sync_checkout_overlay(knowledge_wt_path, ensure_trust=False)
+    promoted_footprint_overlay.sync_checkout_overlay(
+        knowledge_wt_path, ensure_trust=False, raise_on_error=True,
+    )
     # Permission cloning remains independent from folder trust.
     try:
         permissions.clone_permissions(knowledge_anchor, knowledge_wt_path)
@@ -919,7 +921,7 @@ def _create_worktree_core(
         if build_launch_plan and permissions.ensure_extension_permission_approvals(worktree_path):
             print("Pre-approved facility extension permissions for worktree path.", file=sys.stderr)
         if build_launch_plan:
-            promoted_footprint_overlay.sync_checkout_overlay(worktree_path, ensure_trust=True)
+            promoted_footprint_overlay.sync_checkout_overlay(worktree_path, raise_on_error=True)
         checked_profile = getattr(launch_preflight, "checked_profile", None)
         tool_options = {"checked_profile": checked_profile} if checked_profile is not None else {}
         local_cache_refresh.prepare_tool_roster(worktree_path, config=config, **tool_options)

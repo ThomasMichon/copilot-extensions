@@ -34,12 +34,7 @@ from .knowledge_plugin_committed import (
 
 _is_local_marketplace = committed_settings.is_local_marketplace
 
-# A knowledge repo's own `<repo>-harness` plugin is a self-referential
-# maintenance surface for *that* repo (same convention as other named-repo
-# `-harness` adapters), not a generically graftable capability -- the same
-# reasoning that keeps a `*-agent` plugin venue-scoped and never loaded
-# centrally. Composing it into a different harness's session would introduce
-# an extra sessionStart/agent surface authored for a different repository.
+# Keep a knowledge checkout's own harness adapter scoped to that checkout.
 SELF_HARNESS_SUFFIX = "-harness"
 
 
@@ -193,14 +188,7 @@ def _read_harness_settings(
     local_disables: set[str] | None = None,
     local_marketplaces: set[str] | None = None,
 ) -> RepoPluginSettings:
-    """Read every harness tier while excluding generated overlay ownership.
-
-    ``native_local`` has already had exact marker-owned values retired. For a
-    markerless legacy overlay, only values whose ownership was independently
-    proven are omitted so they can be adopted once; lower-precedence
-    Claude/native tiers and all unproven local values still participate in
-    conflict detection.
-    """
+    """Read every tier but omit proven generated entries; unowned values still govern conflicts."""
     return _read_repo_settings_strict(
         repo_dir,
         source_name="harness source",
@@ -495,21 +483,10 @@ def _compose_locked(
     origin_slug: object = _ORIGIN_UNSET,
     read_redirect_yaml: Callable[[Path], Any] | None = None,
 ) -> dict[str, Any]:
-    """Compose knowledge plugin settings into the harness's local overlay.
+    """Compose portable and local contributions without overwriting operator settings.
 
-    Local marketplaces are re-pointed at ``knowledge_path``.  Remote
-    marketplaces and enabled plugins are carried when the committed harness
-    base does not already provide them, or when the base's own value is an
-    explicit opt-in ``false`` (the operator's knowledge-bound ``true`` wins --
-    that is exactly what an opt-in flag is for).  Existing unmanaged local settings are
-    preserved.  A private ownership marker records exact managed values, so a
-    later re-point/removal can retire stale entries without deleting operator
-    edits.
-
-    The knowledge repo's own local self-referential ``*-harness`` plugin is
-    never composed in -- see
-    :func:`knowledge_composition_is_self_referential_harness_plugin`.
-    It is reported separately under ``excluded_enabled_plugins``.
+    Record exact managed values for safe retirement. Keep knowledge-local harness
+    adapters out of the paired harness.
     """
     harness = Path(harness_path).resolve()
     knowledge = Path(knowledge_path).resolve()
@@ -551,7 +528,8 @@ def _compose_locked(
     excluded_marketplaces.update(
         alias
         for alias, definition in portable_marketplaces.items()
-        if (rule := redirect.matching_redirect(definition, redirect_rules)) is not None
+        if _is_local_marketplace(knowledge_settings.marketplaces.get(alias, {}))
+        and (rule := redirect.matching_redirect(definition, redirect_rules)) is not None
         and not rule.compose_to_paired_harness
     )
     redirected: dict[str, dict[str, Any]] = {}

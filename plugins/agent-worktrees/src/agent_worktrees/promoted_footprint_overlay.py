@@ -459,15 +459,25 @@ def _sync_promoted_overlay(
         existing = overlay._load_json_object(settings_path)
         marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
         current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
+        ledger_record = {
+            "checkout": str(checkout),
+            "settings_local": str(settings_path),
+            "marketplace": PROMOTED_MARKETPLACE_NAME,
+            "value": desired,
+            "footprint_root": str(resolved_override.footprint_root),
+            "generation_dir": resolved_override.generation_dir,
+            "source_commit": resolved_override.source_commit,
+        }
+        settings_ready = (
+            overlay.same_json_value(current, desired)
+            and _git_exclude_already_present(checkout)
+            and not _gitignore_has_negation(checkout)
+        )
 
-        # If snapshot disagrees with actual settings (e.g. a concurrent sync updated
-        # this checkout before we acquired its lock), re-read the live ledger entry
-        # under the checkout lock so ownership decisions use fresh state.
+        # A snapshot can prove a no-op or seed a CAS, not authorize a write.
         if used_snapshot and not (
-            current is not None
-            and prior_value is not None
-            and overlay.same_json_value(current, prior_value)
-            and overlay.same_json_value(current, desired)
+            settings_ready and overlay.same_json_value(current, prior_value)
+            and (prior == ledger_record or _pending_ledger_writes is not None)
         ):
             prior = _read_ledger_entry(ledger_file, entry_key, lock_timeout=lock_timeout)
             prior_value = prior.get("value") if isinstance(prior, dict) else None
@@ -506,22 +516,7 @@ def _sync_promoted_overlay(
                         "trusted": False,
                     }
 
-        ledger_record = {
-            "checkout": str(checkout),
-            "settings_local": str(settings_path),
-            "marketplace": PROMOTED_MARKETPLACE_NAME,
-            "value": desired,
-            "footprint_root": str(resolved_override.footprint_root),
-            "generation_dir": resolved_override.generation_dir,
-            "source_commit": resolved_override.source_commit,
-        }
-        if (
-            owned_by_ledger
-            and not transfer_from_knowledge
-            and overlay.same_json_value(current, desired)
-            and _git_exclude_already_present(checkout)
-            and not _gitignore_has_negation(checkout)
-        ):
+        if owned_by_ledger and not transfer_from_knowledge and settings_ready:
             # settings.local.json already matches desired and git exclude is present:
             # skip git probes and file writes; defer metadata-only ledger refresh to CAS batch.
             changed = False
