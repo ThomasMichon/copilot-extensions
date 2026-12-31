@@ -327,3 +327,107 @@ def test_resolve_claim_status_app_slot_falls_back_for_same_named_provider_withou
     assert str(alt_shim) in captured["cmd"]
 
 
+def test_resolve_claim_status_app_slot_caches_target_and_invalidates_on_version_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated callbacks reuse verified slot metadata until TTL or selector/metadata change,
+    while still honoring per-call override checks and argument/env construction."""
+    from agent_worktrees import _claim_provider_app_slot as app_slot
+
+    app_slot.clear_app_slot_cache()
+    _suite, worktrees_root, app_root, python1, entry1, payload_root = _stage_standalone_app(
+        tmp_path,
+        "agent-dispatch",
+        "agent-dispatch",
+        root_env="AGENT_DISPATCH_INSTALL_DIR",
+    )
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_PLUGINS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
+    monkeypatch.setattr(app_footprint, "current", lambda: app_footprint.Layout(worktrees_root))
+
+    verify_calls = 0
+    orig_verify = app_slot._verify_app_slot_target
+
+    def counting_verify(suite: Path, payload: Path, cmd_stem: str) -> Any:
+        nonlocal verify_calls
+        verify_calls += 1
+        return orig_verify(suite, payload, cmd_stem)
+
+    monkeypatch.setattr(app_slot, "_verify_app_slot_target", counting_verify)
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"exists": False}), "")
+
+    shim = payload_root / "bin" / ("agent-dispatch.cmd" if os.name == "nt" else "agent-dispatch")
+
+    def fake_discover(
+        _plugins_root: str | os.PathLike[str] | None = None,
+    ) -> tuple[dict[str, cp.ClaimProviderManifest], tuple[Any, ...]]:
+        provider = cp.ClaimProviderManifest(
+            namespace="dispatch-task",
+            plugin="agent-dispatch@copilot-extensions",
+            plugin_root=str(payload_root),
+            status_command=(str(shim),),
+        )
+        return {"dispatch-task": provider}, ()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cp, "discover_claim_providers", fake_discover)
+
+    # First two calls reuse the cached verified slot target (1 verification total).
+    assert cp.resolve_claim_status("dispatch-task:task-1")["available"] is True
+    assert cp.resolve_claim_status("dispatch-task:task-2")["available"] is True
+    assert verify_calls == 1
+    assert seen_cmds[0][0] == str(python1) and str(entry1) in seen_cmds[0]
+    assert seen_cmds[0][-1] == "task-1"
+    assert seen_cmds[1][0] == str(python1) and seen_cmds[1][-1] == "task-2"
+
+    # Per-call env override still forces fallback even while cache entry is warm.
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "override-root"))
+    assert cp.resolve_claim_status("dispatch-task:task-3")["available"] is True
+    assert verify_calls == 1
+    assert str(shim) in seen_cmds[2]
+    monkeypatch.delenv("AGENT_DISPATCH_INSTALL_DIR", raising=False)
+
+    # Updating current-version to a new slot invalidates the cache immediately.
+    new_ver = "0.30.10-dev1"
+    slot2 = app_root / "versions" / new_ver
+    venv2 = slot2 / ".venv"
+    py_sub2 = venv2 / ("Scripts" if os.name == "nt" else "bin")
+    py_sub2.mkdir(parents=True)
+    (slot2 / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (venv2 / "pyvenv.cfg").write_text("home = /fake\n", encoding="utf-8")
+    python2 = py_sub2 / ("python.exe" if os.name == "nt" else "python")
+    python2.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        python2.chmod(0o755)
+    entry2 = slot2 / "agent-dispatch.py"
+    entry2.write_text("print('{}')\n", encoding="utf-8")
+    (slot2 / "application.json").write_text(
+        json.dumps(
+            {
+                "name": "agent-dispatch",
+                "commands": ["agent-dispatch"],
+                "root_environment": "AGENT_DISPATCH_INSTALL_DIR",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cv_path = app_root / "current-version"
+    cv_path.write_text(f"{new_ver}\n", encoding="utf-8")
+    st = cv_path.stat()
+    os.utime(cv_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+    assert cp.resolve_claim_status("dispatch-task:task-4")["available"] is True
+    assert verify_calls == 2
+    assert seen_cmds[3][0] == str(python2) and str(entry2) in seen_cmds[3]
+
+
+
