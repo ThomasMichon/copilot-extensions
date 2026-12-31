@@ -683,6 +683,7 @@ def test_local_cache_worker_pending_rerun_refreshes_changed_composition_policy(
 
 def test_config_cache_session_coalesces_concurrent_misses() -> None:
     import threading
+    import time
     from concurrent.futures import ThreadPoolExecutor
 
     from agent_worktrees import config_cache
@@ -713,6 +714,38 @@ def test_config_cache_session_coalesces_concurrent_misses() -> None:
 
     assert results == ["marketplace-id"] * 8
     assert calls == 1
+
+    # Finite TTL: computation longer than TTL still shares the completed value
+    # across coalesced callers and timestamps the cache entry at completion.
+    ttl_session = config_cache.ConfigCacheSession(ttl=0.05)
+    ttl_calls = 0
+    ttl_entered = threading.Event()
+    ttl_release = threading.Event()
+
+    def _slow_compute() -> str:
+        nonlocal ttl_calls
+        with calls_lock:
+            ttl_calls += 1
+        ttl_entered.set()
+        assert ttl_release.wait(timeout=5.0)
+        return "ttl-value"
+
+    def _ttl_worker() -> str:
+        with ttl_session.scope():
+            return config_cache.memoize_in_scope(_slow_compute)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ttl_futs = [pool.submit(_ttl_worker) for _ in range(4)]
+        assert ttl_entered.wait(timeout=5.0)
+        time.sleep(0.08)
+        ttl_release.set()
+        ttl_results = [f.result(timeout=5.0) for f in ttl_futs]
+
+    assert ttl_results == ["ttl-value"] * 4
+    assert ttl_calls == 1
+    with ttl_session.scope():
+        assert config_cache.memoize_in_scope(_slow_compute) == "ttl-value"
+    assert ttl_calls == 1
 
 
 def test_resolve_pair_keeps_cwd_lookup_independent_of_harness_config(
