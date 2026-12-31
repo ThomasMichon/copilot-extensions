@@ -258,7 +258,11 @@ _WHEEL_PHASE = re.compile(
     r" state=(starting|completed|failed)\b"
 )
 _INST_PHASE = re.compile(r"^Installer phase: ([a-z][a-z0-9-]{0,63})$")
-_CRED = re.compile(r"\b(?:authorization|http\.extraheader|" + "bea" + "rer|" + "ba" + r"sic)\b", re.I)
+_CRED = re.compile(
+    r"\b(?:auth\w*|extraheader|cookie|set-cookie|token|secret|pass\w*|key|cred\w*|session|sig|jwt|"
+    + "bea" + "rer|" + "ba" + r"sic)\b|gh[pousr]_|github_pat_",
+    re.I,
+)
 _SKIP_LINE = re.compile(
     r"^(?:\[(?:invocation|sensitive|oversized) diagnostic record omitted\]"
     r"|Traceback \(most recent call last\):\s*"
@@ -267,16 +271,7 @@ _SKIP_LINE = re.compile(
 )
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
 _CARET = re.compile(r"^[~^\s]+$")
-_HTTP_URL = re.compile(r"""\bhttps?://[^\s"'<>|{}\[\]]+""", re.I)
-_SAFE_URL = re.compile(r"^https?://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~-]*)*$", re.I)
-_QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|(?:~|\.{1,2})[/\\]|[/\\][^\s\"'<>|])"
-_QPATH = re.compile(rf'''(?:"{_QP}[^"]*"|'{_QP}[^']*')''')
-_UPATH = re.compile(
-    r"(?:\\\\\?\\|(?<![A-Za-z0-9_]))[A-Za-z]:[/\\][^\s\"'<>|,)(\]]+"
-    r"|(?<![A-Za-z0-9_.-])(?:~|\.{1,2})?[/\\][^\s\"'<>|,)(\]]+"
-)
-_LEAK_PATH = re.compile(r"[/\\]|<path>\w")
-_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+_SAFE_DIAG = re.compile(r"^[A-Za-z0-9 .,:;()_+\[\]-]+$")
 
 
 def _extract_safe_lines(lines: list[str]) -> list[str]:
@@ -292,40 +287,15 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
                 continue
         if line[:1] in " \t" and idx + 1 < len(lines) and _CARET.match(lines[idx + 1]):
             continue
-        if "\n" in line or "\x1b" in line:
+        if any(ord(ch) < 32 and ch != "\t" or ord(ch) == 127 for ch in line):
             continue
-        s = line.strip()
-        if not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s):
+        s = " ".join(line.split())
+        if (
+            not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s)
+            or not _SAFE_DIAG.fullmatch(s) or _CRED.search(s)
+        ):
             continue
-        urls: list[str] = []
-        bad = False
-        src = _CTRL.sub(" ", s)
-        if _CRED.search(src):
-            continue
-
-        def _stash(m: re.Match[str]) -> str:
-            nonlocal bad
-            raw, prev = m.group(0), src[m.start() - 1 : m.start()]
-            cl = ")" if prev == "(" and raw.endswith(")") else ""
-            base = (raw[:-1] if cl else raw).partition("?")[0].partition("#")[0]
-            if not _SAFE_URL.fullmatch(base) or (("?" in raw or "#" in raw) and (prev in "'\"" or src[m.end():].strip(" )"))):
-                bad = True
-            urls.append(base + cl)
-            return f"\x01{len(urls) - 1}\x01"
-
-        clean = _HTTP_URL.sub(_stash, src)
-        if bad:
-            continue
-        q = _QPATH.sub("<path>", clean)
-        if any(q[m.end():].strip(" ,;)]}") for m in _UPATH.finditer(q)):
-            continue
-        safe = _UPATH.sub("<path>", q)
-        if _LEAK_PATH.search(safe) or ("<path>" in safe and ("'" in safe or '"' in safe)):
-            continue
-        for ui, u in enumerate(urls):
-            safe = safe.replace(f"\x01{ui}\x01", u)
-        if safe := " ".join(safe.split()):
-            kept.append(safe)
+        kept.append(s)
     return kept
 
 
