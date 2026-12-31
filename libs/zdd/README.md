@@ -784,13 +784,13 @@ application writer. The preparation owner must already hold the same
 installation's cutover lock and supply validated unit-definition and native start
 operations. The definition owner identifies the exact interpreter selected by
 the unit, which must pass a read-only preparation protocol probe before start.
-The loaded `ExecStart` must directly launch that interpreter from its physical
-version slot, so a `current-version` rollback cannot bypass a retained request.
-Pointer-resolving launchers are refused before staging; this does not change
-their ordinary startup. The definition and slot owners must preserve the bound
-entry and slot through retained custody. This slice does not enroll units or
-change their boot or restart policy. The direct entry is a preparation admission
-case, not a recommendation to permanently pin a normal service.
+The loaded `ExecStart` must directly launch the physical runtime or use the
+qualified stable POSIX launcher. A launcher that just follows `current-version`
+is refused before staging; this does not change its ordinary startup. The direct
+entry is a preparation admission case, not a recommendation to permanently pin
+a normal service. The definition and slot owners must preserve the bound entry
+and slot through retained custody. This mechanism neither enrolls units nor
+changes their boot or restart policy.
 The native peer proves its PID, birth, invocation, cgroup and
 reserved loopback listener over the existing authenticated Unix channel. Neither
 the incumbent publication nor the application database is changed.
@@ -824,20 +824,26 @@ After a released standby exits, recovery removes a leftover readback socket
 only when its persisted filesystem identity still matches. Replacement sockets
 and unrelated stage entries remain untouched.
 
-To qualify the existing rolling units, put a retained-request gate in the
-stable POSIX application launcher, before the ordinary or short-slot selector
-reads `current-version` (`installer-engine/runtime_application_binstubs.py`).
-For the selected native start command, a complete request must bind the exact
-physical preparation handler until verified retirement. An unreadable or
-mismatched request, handler, or bound installation must refuse with typed
-evidence before dispatch; unrelated commands and native starts with no request
-continue through ordinary selection. Native preparation must verify the loaded
-entry and this gate's capability before arming. Qualification should prove that
-an ordinary version change takes effect with no request, a pending request and
-selector rollback still reach the exact writer-free handler on retry, damaged
-or missing bound evidence never invokes the ordinary writer, and verified
-retirement restores ordinary version selection. No boot unit rewrite or
-permanent change to the manager's retry policy is needed for that boundary.
+The stable POSIX launcher checks retained evidence before both slot selectors.
+Its `zdd.native-passive-launcher` v1 capability and the selected runtime's
+preparation v2 capability are both needed for a rolling request. That request
+uses v3 to bind the exact launcher and physical runtime; direct entry keeps
+request v2 compatibility. The dedicated retained handler can never fall through
+to ordinary startup, even if the request retires between dispatch and entry.
+Missing or mismatched evidence returns a typed refusal. Unrelated commands
+and native starts without a request continue through ordinary selection.
+
+Arming shares the installer's selector and global artifact publication leases.
+The canonical publisher and startup rollback check the launcher's existing
+owner, even when a different root would rebind the shared global command.
+Launcher replacement waits for exact retirement; a selector change that leaves the launcher
+intact is not a launcher replacement. Provider-first rollout must qualify both
+the retained-aware launcher and its publication/recovery owner before using
+rolling preparation. An older publisher that does not honor this boundary,
+destructive replacement of the bound slot, or a separately changed native unit
+definition is not supported during retained custody. Neither writer-free
+preparation nor launcher protocol support proves application activation,
+endpoint continuity, or permission to retire the incumbent or its durable work.
 
 ### `zdd.diagnostics` -- daemon-health audit + repair
 

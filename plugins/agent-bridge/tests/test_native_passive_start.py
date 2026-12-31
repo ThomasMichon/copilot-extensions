@@ -70,6 +70,9 @@ def test_no_staging_does_not_read_selected_native_definition(
     read = Mock(side_effect=AssertionError("ordinary startup must not need a native observer"))
     monkeypatch.setattr(native_passive_start, "_selected_launcher", read)
     assert native_passive_start.run_if_pending() is False
+    with pytest.raises(SystemExit) as result:
+        native_passive_start.run_if_pending(retained_only=True)
+    assert result.value.code == 78
     read.assert_not_called()
 
 

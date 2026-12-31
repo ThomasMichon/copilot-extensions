@@ -792,26 +792,36 @@ def read_vault_boot_pin(root: Path, content: str, body: str) -> Path | None:
 
 def _bootstrap_inside(bootstrap: PurePath, root: PurePath) -> bool:
     def native_key(path: PurePath) -> PurePath:
-        if not isinstance(path, PureWindowsPath):
-            return path
         text = str(path)
-        if text.startswith("\\\\?\\"):
-            return path
-        return PureWindowsPath("\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text)
+        if isinstance(path, PureWindowsPath) and not text.startswith("\\\\?\\"):
+            return PureWindowsPath("\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text)
+        return path
 
     return native_key(bootstrap).is_relative_to(native_key(root))
 
 
 def _global_power(root_line: str, environment: str, command: str, *, before: str = "", inside: str = "") -> str:
+    target = f"& (Join-Path $slot '{command}.ps1') @args"
     return (
-        "$ErrorActionPreference = 'Stop'\n" + root_line + before
-        + f"$priorRoot = $env:{environment}\n$env:{environment} = $root\ntry {{\n" + inside
-        + "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
-        f"        (Get-Variable input -ValueOnly) | & (Join-Path $slot '{command}.ps1') @args\n"
-        "    } else {\n"
-        f"        & (Join-Path $slot '{command}.ps1') @args\n"
+        f"$ErrorActionPreference = 'Stop'\n{root_line}{before}$priorRoot = $env:{environment}\n"
+        f"$env:{environment} = $root\ntry {{\n{inside}    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {{\n"
+        f"        (Get-Variable input -ValueOnly) | {target}\n    }} else {{\n        {target}\n"
         f"    }}\n}} finally {{\n    $env:{environment} = $priorRoot\n}}\nexit $LASTEXITCODE\n"
     )
+
+
+def _native_gate(name: str, environment: str, root: Path | None) -> str:
+    if root is None or name not in ("agent-bridge", "agent-dispatch"):
+        return ""
+    paths = list(Path(__file__).parent.glob(".venv/lib/python*/site-packages/zdd/native_passive_launcher.py"))
+    if not paths:
+        return ""
+    source = paths[0].read_bytes()
+    if len(paths) != 1 or hashlib.sha256(source).hexdigest() != "e9096aa608daba44e08ef47f02f938254071fd439602e28078971dd9d63e4ef1":
+        raise ValueError("Unverified native passive launcher component")
+    scope = globals().copy()
+    exec(compile(source, str(paths[0]), "exec"), scope)
+    return str(scope["render"](name, environment, str(root / ".native-passive")))
 
 
 def _short_global_binstubs(
@@ -841,7 +851,7 @@ def _short_global_binstubs(
     )
     shell = (
         "#!/bin/sh\n"
-        + _inherited_shell_root(root_environment, default_directory, root)
+        + _inherited_shell_root(root_environment, default_directory, root) + _native_gate(name, root_environment, root)
         + 'selector_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit\n'
         'lookup_root=$root\n'
         f'lookup_helper="$selector_dir/{helper}"\n'
@@ -900,7 +910,7 @@ def global_binstubs(
     name: str, root_environment: str, default_directory: str, *, root: Path | None = None,
     slot_directory: str = "", short_selector: tuple[Path, str] | None = None,
 ) -> dict[str, str]:
-    """Resolve the selected slot, ignoring stale footprint defaults but not custom root overrides."""
+    """Render global commands, preserving explicit root overrides."""
     if (
         not _NAME.fullmatch(name) or not _ENVIRONMENT.fullmatch(root_environment)
         or not re.fullmatch(r"\.[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*", default_directory)
@@ -909,32 +919,28 @@ def global_binstubs(
         raise ValueError("global launchers require an ordinary app and root binding")
     command = f"{slot_directory}/{name}" if slot_directory else name
     windows_command = command.replace("/", "\\")
-    if root is not None:
-        root = _launcher_root(root)
+    root = _launcher_root(root) if root is not None else None
     if short_selector is not None:
         if root is None:
             raise ValueError("Short application selection requires its publication root")
-        return _short_global_binstubs(
-            name, root_environment, default_directory, root, command, *short_selector,
+        return _short_global_binstubs(name, root_environment, default_directory, root, command, *short_selector)
+    if root is None:
+        shell_root = f'root="${{{root_environment}:-$HOME/{default_directory}}}"\n'
+        ps_root = (
+            f"$root = if ($env:{root_environment}) {{ $env:{root_environment} }} "
+            f"else {{ Join-Path $env:USERPROFILE '{default_directory}' }}\n"
         )
-    shell_root = (
-        f'root="${{{root_environment}:-$HOME/{default_directory}}}"\n' if root is None else
-        _inherited_shell_root(root_environment, default_directory, root)
-    )
-    ps_root = (
-        f"$root = if ($env:{root_environment}) {{ $env:{root_environment} }} "
-        f"else {{ Join-Path $env:USERPROFILE '{default_directory}' }}\n" if root is None else
-        _inherited_powershell_root(root_environment, default_directory, root)
-    )
-    cmd_root = (
-        f'if not defined {root_environment} set "{root_environment}=%USERPROFILE%\\'
-        + default_directory.replace("/", "\\") + '"\r\n'
-        if root is None else
-        _inherited_cmd_root(root_environment, default_directory, str(root).replace("%", "%%"))
-    )
+        cmd_root = (
+            f'if not defined {root_environment} set "{root_environment}=%USERPROFILE%\\'
+            + default_directory.replace("/", "\\") + '"\r\n'
+        )
+    else:
+        shell_root = _inherited_shell_root(root_environment, default_directory, root)
+        ps_root = _inherited_powershell_root(root_environment, default_directory, root)
+        cmd_root = _inherited_cmd_root(root_environment, default_directory, str(root).replace("%", "%%"))
     shell = (
         "#!/bin/sh\n"
-        + shell_root +
+        + shell_root + _native_gate(name, root_environment, root) +
         'version=$(cat "$root/current-version") || exit\n'
         'case "$version" in [0-9]*) ;; *) '
         "echo 'Invalid current application version' >&2; exit 1;; esac\n"
