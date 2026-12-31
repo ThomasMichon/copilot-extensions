@@ -6,7 +6,8 @@ import os
 import sqlite3
 import threading
 from types import TracebackType
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal, TypeVar, overload
@@ -161,6 +162,35 @@ def open_epoch_store_connection(
     finally:
         _OPEN_LEASE.reset(context)
         lease.close()
+
+
+@contextmanager
+def epoch_store_checkout(epoch: QueueWriterEpoch, *, timeout: float) -> Iterator[sqlite3.Connection]:
+    """Keep side-store writer and namespace custody until SQLite actually closes."""
+    lease = epoch.acquire()
+    context = _OPEN_LEASE.set((None, lease))
+    try:
+        connection = sqlite3.connect(
+            str(epoch.database), timeout=timeout, isolation_level=None, factory=_EpochConnection,
+        )
+    except BaseException:
+        lease.close()
+        raise
+    finally:
+        _OPEN_LEASE.reset(context)
+    try:
+        connection.bind_epoch(lease)
+    except BaseException:
+        try:
+            connection.close()
+        finally:
+            lease.close()
+        raise
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 class EpochTaskQueue(TaskQueue):
