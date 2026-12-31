@@ -585,14 +585,9 @@ class _LiveSessionsMixin(LiveControlsMixin):
         the check and the write (the register-after-check window the #2879 guard
         only narrows).
 
-        A non-``reclaim`` claim succeeds only when **no fresh live CLI** holds
-        the worktree **and** any existing reservation is either ours or owned by
-        a session that is no longer active (running/idle) -- so a stale
-        reservation from a crashed/ended owner is reclaimable unless exact end
-        is still retiring it. ``reclaim=True`` only overrides ordinary claims.
-
-        Returns True if the reservation is now held by ``session_id``, False if
-        another party holds it (a fresh live CLI, or another active owner).
+        A normal claim requires no fresh live CLI and either our own reservation
+        or an inactive owner. Even ``reclaim=True`` respects exact-end retention.
+        Returns whether ``session_id`` holds the reservation.
         """
         from .db_end_retirement import retirement_held_sql
 
@@ -651,7 +646,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
         Returns how many reservations were removed."""
         if worktree_id is None and session_id is None:
             return 0
-        from .placement_resume import release_or_transfer_worktree_ownership_in_tx
+        from .db_end_retirement import release_or_transfer_worktree_ownership_in_tx
 
         with self._runtime_transaction(write=True) as conn:
             return release_or_transfer_worktree_ownership_in_tx(

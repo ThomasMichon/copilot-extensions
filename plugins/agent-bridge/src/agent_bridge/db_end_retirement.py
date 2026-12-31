@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 
 _HOLD_PATH = "$.exact_end_retirement"
 
@@ -46,3 +47,45 @@ def remove_retirement_hold_for_deletion(conn: sqlite3.Connection, session_id: st
     if not release_ownership:
         raise RuntimeError("Exact end must release the retained assignment in the deletion transaction")
     conn.execute("UPDATE sessions SET config_json=json_remove(config_json, ?) WHERE id=?", (_HOLD_PATH, session_id))
+
+
+def release_or_transfer_worktree_ownership_in_tx(
+    conn: sqlite3.Connection, *, worktree_id: str | None = None,
+    session_id: str | None = None, now: float | None = None,
+) -> int:
+    """Release ownership or transfer to a pending handoff successor."""
+    if retirement_held(conn, session_id=session_id, worktree_id=worktree_id):
+        return 0
+    predicates, values = [], []
+    if worktree_id is not None:
+        predicates.append("worktree_id=?")
+        values.append(worktree_id)
+    if session_id is not None:
+        predicates.append("session_id=?")
+        values.append(session_id)
+    if not values:
+        return 0
+    where = " AND ".join(predicates)
+    if session_id is not None:
+        replacement = conn.execute(
+            "SELECT id FROM sessions "
+            "WHERE target_type = 'local' "
+            "AND status IN ('created', 'starting', 'running', 'idle') "
+            "AND json_valid(config_json) = 1 "
+            "AND json_type(config_json, '$.placement_replaces') = 'array' "
+            "AND COALESCE(json_extract(config_json, '$.allow_additional_anchor'), 0) = 0 "
+            "AND EXISTS ("
+            "  SELECT 1 FROM json_each(json_extract(config_json, '$.placement_replaces')) "
+            "  WHERE value = ?"
+            ") "
+            "ORDER BY created_at DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if replacement is not None:
+            ts = time.time() if now is None else now
+            conn.execute(
+                f"UPDATE worktree_ownership SET session_id=?, updated_at=? WHERE {where}",
+                (replacement["id"], ts, *values),
+            )
+            return 0
+    return conn.execute(f"DELETE FROM worktree_ownership WHERE {where}", values).rowcount

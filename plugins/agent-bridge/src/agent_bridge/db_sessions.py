@@ -620,7 +620,7 @@ class _SessionsMixin:
         ]
 
     def delete_session(self, session_id: str, *, release_ownership: bool = False) -> None:
-        from .db_end_retirement import remove_retirement_hold_for_deletion
+        from .db_end_retirement import release_or_transfer_worktree_ownership_in_tx, remove_retirement_hold_for_deletion
 
         self = cast("Database", self)
         self.flush()
@@ -655,8 +655,6 @@ class _SessionsMixin:
                 conn.execute("DELETE FROM pending_prompts WHERE session_id=?", (session_id,))
                 remove_retirement_hold_for_deletion(conn, session_id, release_ownership=release_ownership)
                 if release_ownership:
-                    from .placement_resume import release_or_transfer_worktree_ownership_in_tx
-
                     release_or_transfer_worktree_ownership_in_tx(conn, session_id=session_id)
                 conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
                 conn.commit()

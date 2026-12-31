@@ -76,14 +76,14 @@ class _SessionActorLifecycleMixin:
         self, *, dedup_key: str | None = None, retry_failed: bool = False, on_stop: Callable[[], None] | None = None,
     ) -> SessionSnapshot:
         """Idempotently stop the SessionHost and transition to ``STOPPED``."""
+        from agent_bridge.session_manager import SessionBusyError
+
         actor = cast("SessionActor", self)
         if actor._closing:
             raise RuntimeError(f"SessionActor {actor.session_id!r} is shutting down")
 
         async def _do_stop() -> dict[str, Any]:
-            if on_stop is not None:
-                on_stop()
-            snap = await actor._stop_impl()
+            snap = await actor._stop_impl(on_stop=on_stop)
             return {"session_id": snap.session_id, "state": snap.state.value}
 
         if dedup_key is not None:
@@ -94,6 +94,7 @@ class _SessionActorLifecycleMixin:
                 payload={},
                 fn=_do_stop,
                 retry_failed=retry_failed,
+                defer_on=(SessionBusyError,) if on_stop is not None else (),
             )
             if res.record.status is OperationStatus.FAILED:
                 raise RuntimeError(res.record.error or "stop failed")
@@ -141,9 +142,7 @@ class _SessionActorLifecycleMixin:
                 return await recovery_task
             return actor.snapshot()
 
-        if on_stop is not None:
-            on_stop()
-        return await actor._stop_impl()
+        return await actor._stop_impl(on_stop=on_stop)
 
     async def _stop_for_end(
         self, *, dedup_key: str, launch_id: str | None,
@@ -457,14 +456,19 @@ class _SessionActorLifecycleMixin:
                 actor._stop_settled_event.set()
         return actor.snapshot()
 
-    async def _stop_impl(self) -> SessionSnapshot:
+    async def _stop_impl(self, *, on_stop: Callable[[], None] | None = None) -> SessionSnapshot:
         actor = cast("SessionActor", self)
         actor._active_stops += 1
         actor._stop_settled_event.clear()
-        actor._stop_generation += 1
-        actor._state = SessionState.STOPPED
+        if on_stop is None:
+            actor._stop_generation += 1
+            actor._state = SessionState.STOPPED
         try:
             async with actor._stop_lock:
+                if on_stop is not None:
+                    on_stop()
+                    actor._stop_generation += 1
+                    actor._state = SessionState.STOPPED
                 await actor._stop_locked()
         finally:
             actor._active_stops -= 1
