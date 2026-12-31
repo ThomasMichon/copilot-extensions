@@ -429,10 +429,14 @@ def test_default_publication_checker_rejects_deleted_or_non_executable_slot_laun
     shim = global_bin / "agent-vault.sh"
     shim.write_bytes(b"#!/bin/sh\nexec slot\n")
 
-    fake_owner = types.SimpleNamespace(
-        _load=lambda *_a, **_kw: fake_owner,
-        _global_replacements=lambda _s, _d, _g: {shim: b"#!/bin/sh\nexec slot\n"},
-    )
+    class _FakeOwner:
+        def _load(self, *_a: Any, **_kw: Any) -> _FakeOwner:
+            return self
+
+        def _global_replacements(self, _s: Path, _d: dict[str, Any], _g: Path | None) -> dict[Path, bytes]:
+            return {shim: b"#!/bin/sh\nexec slot\n"}
+
+    fake_owner = _FakeOwner()
     monkeypatch.setattr(self_install, "_runtime_installer", lambda: types.SimpleNamespace())
     monkeypatch.setitem(
         __import__("sys").modules, "runtime_application_install", fake_owner,
