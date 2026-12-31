@@ -408,6 +408,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         f"sys.stderr.write({markers!r})\n"
         "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-secret\\n')\n"
         "sys.stderr.write('RuntimeError: startup probe failed ([WinError 5] Access is denied)\\n')\n"
+        "sys.stderr.write('installer_wheel_inputs.WheelError: backend reported invalid build requirements\\n')\n"
+        "sys.stderr.write('Native Worktrees installer failed (exit 1)\\n')\n"
         "sys.stderr.write('Request failed: access_token=\"synthetic-access-token\"\\n')\n"
         "sys.stderr.write('Request failed: access_token: opaquevalue123\\n')\n"
         "sys.stderr.write('Request failed: client_secret: opaquevalue456\\n')\n"
@@ -475,7 +477,11 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert caller["phases"]["installer"] == {"phase": "prepare", "state": "entered"}
     assert caller["phases"]["installer_tail"] == {"phase": "start", "state": "entered"}
     diagnostic = caller["diagnostic"]
-    expected_msg = "RuntimeError: startup probe failed ([WinError 5] Access is denied)"
+    expected_msg = (
+        "RuntimeError: startup probe failed ([WinError 5] Access is denied)\n"
+        "installer_wheel_inputs.WheelError: backend reported invalid build requirements\n"
+        "Native Worktrees installer failed (exit 1)"
+    )
     assert expected_msg in diagnostic
     for forbidden in (
         "synthetic-secret", "synthetic-access-token", "opaquevalue123", "opaquevalue456",
@@ -525,6 +531,30 @@ def test_clipped_tail_boundary_cannot_spoof_terminal_phase(
     assert "installer" not in caller["phases"]
     assert caller["diagnostic"] == "RuntimeError: plain terminal failure"
     assert "installer_tail" not in caller["phases"]
+
+
+@pytest.mark.parametrize("header", [b"client_secret:\n", b"api_key:\n", b"access_token:\n", b"ret:\n"])
+def test_tail_boundary_credential_header_omits_value_after_blank_and_chain(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    header: bytes,
+) -> None:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    ending = b"RuntimeError: safe final failure\n"
+    records = header + b"\napi_key:\n\nRuntimeError: leaked-boundary-value\n" + ending
+    padding = b"p" * (4096 - len(records))
+    data = b"prefix\n" + padding + records
+    with (tmp_path / "out-cred-boundary").open("wb") as stream:
+        res = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.buffer.write({data!r}); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-dispatch", output_fd=stream.fileno(),
+        )
+    assert res.rc == 1
+    assert res.diagnostics is not None
+    diag = res.diagnostics["caller_output"]["diagnostic"]
+    assert diag == "RuntimeError: safe final failure"
+    assert "leaked-boundary-value" not in diag
 
 
 def test_unusable_tail_falls_back_to_usable_prefix_diagnostic(

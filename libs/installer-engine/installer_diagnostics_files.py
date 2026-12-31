@@ -239,13 +239,13 @@ def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
     first = next((r for r in recs if not _tail_record_is_blank(r)), "")
     c = "".join(first.casefold().split()).lstrip("\ufffd")
     omit = split_header.search(first) is not None or (
-        bool(c) and any(m.endswith(c) for m in ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic"))
+        bool(c) and (c.endswith((":", "=")) or any(m.endswith(c) for m in ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")))
     )
     kept = []
     for r in recs:
         if omit and _tail_record_is_blank(r):
             continue
-        hdr = split_header.search(r) is not None
+        hdr = split_header.search(r) is not None or (_CRED.search(r) is not None and r.rstrip().endswith((":", "=")))
         if not (omit or hdr):
             kept.append(r)
         omit = hdr
@@ -267,8 +267,8 @@ _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
 _CARET = re.compile(r"^[~^\s]+$")
 _SAFE_DIAG = re.compile(r"^[A-Za-z0-9 .,:;()_+\[\]-]+$")
 _KNOWN_DIAG = re.compile(
-    r"^(?:[A-Z][A-Za-z0-9]*(?:Error|Exception|Warning|Failed|Uncertain)(?::\s+\S.*)?$"
-    r"|(?:Installer child failed|Native [a-z][a-z0-9-]* installer failed)\b)"
+    r"^(?:(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9]*(?:Error|Exception|Warning|Failed|Uncertain)(?::\s+\S.*)?$"
+    r"|(?:Installer child failed|Native (?:Worktrees|[a-z][a-z0-9-]*) installer failed)\b)"
 )
 
 
