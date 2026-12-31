@@ -56,12 +56,14 @@ def init_launch_lineage(conn: sqlite3.Connection) -> None:
         CREATE TRIGGER IF NOT EXISTS v2_owned_launch_origin_published
         AFTER UPDATE OF launch_id ON v2_sessions
         BEGIN
-            DELETE FROM v2_owned_launch_origins AS o
-            WHERE o.session_id = NEW.session_id AND o.created_at = NEW.created_at AND o.venue_id = NEW.venue_id
-                AND o.launch_id IN (OLD.launch_id, NEW.launch_id)
+            DELETE FROM v2_owned_launch_origins
+            WHERE session_id = NEW.session_id AND created_at = NEW.created_at AND venue_id = NEW.venue_id
+                AND launch_id IN (OLD.launch_id, NEW.launch_id)
                 AND EXISTS (SELECT 1 FROM v2_verified_launch_births b
-                            WHERE b.session_id = o.session_id AND b.launch_id = o.launch_id
-                              AND b.created_at = o.created_at AND b.venue_id = o.venue_id);
+                            WHERE b.session_id = v2_owned_launch_origins.session_id
+                              AND b.launch_id = v2_owned_launch_origins.launch_id
+                              AND b.created_at = v2_owned_launch_origins.created_at
+                              AND b.venue_id = v2_owned_launch_origins.venue_id);
         END;
         CREATE TRIGGER IF NOT EXISTS v2_launch_lineage_delete
         AFTER DELETE ON v2_sessions
