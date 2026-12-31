@@ -102,6 +102,9 @@ def no_governed_relationship_sql(conn: sqlite3.Connection, table_alias: str = "t
 
 def _ensure_pre_marker_v2_migrated(path: Path) -> None:
     """Upgrade a pre-marker V2 DB so ``core_v2_managed`` is backfilled before engine selection."""
+    from ..queue_writer_epoch import require_unenrolled_queue
+
+    require_unenrolled_queue(path)
     if not path.exists():
         return
     conn = sqlite3.connect(str(path))

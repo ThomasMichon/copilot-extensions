@@ -29,6 +29,24 @@ def _namespace_lock(database: Path) -> Path:
     return database.with_name(f"{database.name}.writer-namespace.lock")
 
 
+def require_unenrolled_queue(database: Path) -> None:
+    """Prevent ordinary startup from opening a queue with explicit epoch custody."""
+    if sys.platform != "linux":
+        return
+    try:
+        lock = _lock_file(database.resolve())
+    except (OSError, RuntimeError):
+        raise WriterEpochRefused("queue writer enrollment cannot be inspected") from None
+    for marker in (lock, lock.with_suffix("")):
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise WriterEpochRefused("queue writer enrollment cannot be inspected") from None
+        raise WriterEpochRefused("queue has a selected writer epoch; ordinary startup refused")
+
+
 def _database_identity(database: Path) -> tuple[int, int]:
     info = database.lstat()
     if not stat.S_ISREG(info.st_mode):

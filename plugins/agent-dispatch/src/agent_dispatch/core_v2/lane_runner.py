@@ -17,6 +17,7 @@ from ..client_authority import AUTHORITY_ENV
 from ..config import WSL_WINDOWS_CLIENT_ENV, load_config, overrides_path
 from ..identity import canonicalize_remote, resolve_machine
 from ..loop_governance import LoopGovernance
+from ..queue_writer_epoch import require_unenrolled_queue
 from .admission import (
     has_configured_pool_cohort,
     has_retained_legacy_work,
@@ -413,6 +414,7 @@ def run_local_headless_lane_v2(
     # and enables shared-DB synchronization from the first cycle.
     from ..queue import TaskQueue
 
+    require_unenrolled_queue(eff_db)
     TaskQueue(eff_db)
     store, supervisor = create_supervisor_v2(
         db_path=eff_db,

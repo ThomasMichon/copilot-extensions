@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from ..queue_writer_epoch import require_unenrolled_queue
+
 
 def _tighten_files(database: Path, suffixes: tuple[str, ...]) -> None:
     if sys.platform != "win32":
@@ -18,6 +20,7 @@ def _tighten_files(database: Path, suffixes: tuple[str, ...]) -> None:
 
 
 def open_ordinary_store(database: Path) -> sqlite3.Connection:
+    require_unenrolled_queue(database)
     database.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform != "win32":
         if not database.exists():
