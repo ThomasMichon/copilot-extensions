@@ -962,15 +962,17 @@ class CoreV2SessionFacade(
                     self._sync_record(discovered)
                 if replay := await self._require_current_end_replay(sid, dedup_key, require_known_target=True):
                     return await self._retire_ended_session(sid, replay, check_busy=check_retirement, verify_absence=True)
-                if dedup_key is not None:
-                    snap = await self._stop_exact_end(sid, actor, dedup_key, force=False, check_idle=check_idle)
-                else:
-                    snap = await actor.stop_if_idle(dedup_key=None, extra_busy_check=stop_busy_check)
-                self._require_stopped_end_snapshot(snap, actor)
-                self._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
-                return await self._retire_ended_session(
-                    sid, snap, check_busy=check_retirement, verify_absence=dedup_key is not None,
-                )
+                scope = self._stopping_scope(sid, dedup_key=dedup_key) if dedup_key is not None else contextlib.nullcontext()
+                with scope:
+                    if dedup_key is not None:
+                        snap = await self._stop_exact_end(sid, actor, dedup_key, force=False, check_idle=check_idle)
+                    else:
+                        snap = await actor.stop_if_idle(dedup_key=None, extra_busy_check=stop_busy_check)
+                    self._require_stopped_end_snapshot(snap, actor)
+                    self._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
+                    return await self._retire_ended_session(
+                        sid, snap, check_busy=check_retirement, verify_absence=dedup_key is not None,
+                    )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

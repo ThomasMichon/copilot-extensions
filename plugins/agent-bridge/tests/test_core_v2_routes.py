@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -505,6 +506,74 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
         assert db.get_session(sid) is None and db.get_worktree_ownership("exact-end-worktree") is None
     finally:
         client.__exit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.db import Database
+    from agent_bridge.session_manager import SessionManager
+
+    _stub_v2_platform(monkeypatch)
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    db = Database(tmp_path / "bridge.db")
+    registry = SessionRegistryStore(tmp_path / "registry.db")
+    transport = _FakeTransport()
+    engine = SessionEngine(
+        tmp_path / "ops.db", reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+        driver_factory=lambda connected: _FakeDriver(connected, registry),
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=SessionManager(db, defer_rehydrate=True), engine=engine, registry=registry,
+        transport_factory=lambda _sid, _meta: transport, enabled=True,
+    )
+    receipt_entered, receipt_release = asyncio.Event(), asyncio.Event()
+    policy_entered, policy_release = asyncio.Event(), asyncio.Event()
+    tasks: list[asyncio.Task[Any]] = []
+    try:
+        view = await facade.start_session(session_id="receipt-race", cwd=str(tmp_path))
+        sid = view.session_id
+        run_store = engine._coordinator._run_store
+
+        async def hold_acquisition(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            if fn == engine._store.acquire and kwargs.get("dedup_key") == "keyed-idle-end":
+                receipt_entered.set()
+                await receipt_release.wait()
+            return await run_store(fn, *args, **kwargs)
+
+        async def hold_resume_policy(*_args: Any, **_kwargs: Any) -> None:
+            policy_entered.set()
+            await policy_release.wait()
+
+        monkeypatch.setattr(engine._coordinator, "_run_store", hold_acquisition)
+        monkeypatch.setattr(facade, "_check_hosting_policy", hold_resume_policy)
+        ending = asyncio.create_task(facade.end_session_if_idle(sid, dedup_key="keyed-idle-end"))
+        tasks.append(ending)
+        await asyncio.wait_for(receipt_entered.wait(), 2)
+        resuming = asyncio.create_task(facade.resume_session(sid, drain=False))
+        entered_policy = asyncio.create_task(policy_entered.wait())
+        tasks.extend([resuming, entered_policy])
+        done, _ = await asyncio.wait((resuming, entered_policy), timeout=2, return_when=asyncio.FIRST_COMPLETED)
+        assert resuming in done and resuming.result().resume_queued and not policy_entered.is_set()
+        queued = facade._queued_resume_tasks()[sid]
+        tasks.append(queued)
+        assert not queued.done() and transport.launch_calls == 1
+        receipt_release.set()
+        assert (await asyncio.wait_for(ending, 2)).status.value == "ended"
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert registry.get(sid) is None and not policy_entered.is_set() and transport.stop_calls == 1
+    finally:
+        receipt_release.set()
+        policy_release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
 
 
 @pytest.mark.asyncio
