@@ -1,4 +1,4 @@
-"""Emit copyable wheel-first uv application projects; never install or publish."""
+"""Emit wheel-first uv application projects without installing them."""
 from __future__ import annotations
 
 import ast
@@ -9,6 +9,7 @@ import shutil
 import sys
 from collections.abc import Iterable
 from typing import Any, TypedDict
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "libs" / "installer-engine"))
@@ -16,7 +17,6 @@ from runtime_application_binstubs import slot_binstubs  # noqa: E402
 from runtime_application_install import callback_timeouts, removal_callback  # noqa: E402
 
 def helper_supports_runtime_scope(payload_dir: Path) -> bool:
-    """Return True when the snapshot's ``scripts/install_source.py`` supports ``runtime_scope``."""
     helper = payload_dir / "scripts" / "install_source.py"
     if not helper.is_file() or helper.is_symlink():
         return False
@@ -91,7 +91,6 @@ def root_binding(name: str) -> tuple[str, str]:
 def runtime_scope(
     name: str, *, metadata: dict[str, Any] | None = None, payload: Path | None = None,
 ) -> str | None:
-    """Resolve an application's installable runtime scope independently of plugin.json."""
     tool = (metadata or {}).get("tool", {})
     settings = tool.get("copilot-extensions", {}) if isinstance(tool, dict) else {}
     declaration = settings.get("application") if isinstance(settings, dict) else None
@@ -163,7 +162,6 @@ def install_callbacks(
 
 
 def target_python_request(target_environment: dict[str, str] | None, target_tags: list[str] | None) -> str | None:
-    """Select a native interpreter, without changing dependency-marker semantics."""
     if target_environment is not None and target_environment["sys_platform"] == "win32":
         platforms = {tag.rsplit("-", 1)[-1] for tag in target_tags or []} - {"any"}
         targets = {
@@ -190,6 +188,18 @@ def target_python_request(target_environment: dict[str, str] | None, target_tags
     return None
 
 
+def publication_renderer(source: Path, wheel: Path | None) -> bytes:
+    renderer = source.read_bytes()
+    if wheel and wheel.is_file():
+        with ZipFile(wheel) as archive:
+            parts = [p for p in archive.infolist() if p.filename == "zdd/native_passive_launcher.py"]
+            if parts:
+                if len(parts) != 1 or parts[0].file_size > 65536:
+                    raise ValueError("Invalid native launcher wheel member")
+                renderer += b"\n" + archive.read(parts[0]) + b"\n_render_native_gate = render\n"
+    return renderer
+
+
 def emit(
     destination: Path, *, distribution: str, version: str, requires_python: str,
     commands: dict[str, str], wheels: dict[str, Path], primary: str | None = None,
@@ -203,7 +213,7 @@ def emit(
     remove: str | None = None,
     runtime_scope: str | None = None,
 ) -> Path:
-    """First-party wheel paths are relative; uv creates/checks the actual lock."""
+    """Stage relative inputs for uv locking."""
     if not commands:
         raise ValueError(f"{distribution}: a declared application command is required")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", distribution):
@@ -249,8 +259,7 @@ def emit(
     if distribution not in sources:
         raise ValueError("the application has no associated root wheel")
     tool = "package = false\n"
-    # Closed profiles already admit every wheel; a relative resolver cutoff
-    # would make their retained lock depend on the later installation time.
+    # A time-relative cutoff would make a closed profile's lock drift.
     if construction is None:
         tool += 'exclude-newer = "7 days"\n'
     if target_environment is not None:
@@ -313,8 +322,9 @@ def emit(
             path.chmod(0o700)
     canonical = ROOT / "libs" / "installer-engine"
     shutil.copyfile(canonical / "runtime_application_install.py", destination / "install.py")
-    shutil.copyfile(canonical / "runtime_application_binstubs.py",
-                    destination / "runtime_application_binstubs.py")
+    renderer = canonical / "runtime_application_binstubs.py"
+    zdd = wheels.get("agent-zdd") if {"agent-bridge", "agent-dispatch"} & commands.keys() else None
+    (destination / renderer.name).write_bytes(publication_renderer(renderer, destination / "wheels" / zdd.name if zdd else None))
     runtime = destination / "runtime"
     runtime.mkdir()
     for directory in (canonical, ROOT / "libs" / "versioned-runtime"):

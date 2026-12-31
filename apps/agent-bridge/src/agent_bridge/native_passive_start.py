@@ -34,10 +34,12 @@ def _retained_target(root: Path) -> tuple[Path, str]:
     return root, systemd_unit_name(root)
 
 
-def run_if_pending() -> bool:
+def run_if_pending(*, retained_only: bool = False) -> bool:
     root = install_dir()
     try:
         if not preparation_pending(root):
+            if retained_only:
+                raise NativePreparationError("the bound Bridge preparation is no longer present")
             return False
         selected, name = _retained_target(root.resolve(strict=True))
         result = serve_requested_preparation(
@@ -57,4 +59,7 @@ def run_if_pending() -> bool:
 
 
 if __name__ == "__main__":
-    emit_contract("agent-bridge", __version__, _selected_target)
+    if sys.argv[1:] == ["--retained"]:
+        run_if_pending(retained_only=True)
+    else:
+        emit_contract("agent-bridge", __version__, _selected_target)

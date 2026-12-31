@@ -12,7 +12,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -20,8 +20,8 @@ from pathlib import Path
 from . import breadcrumb, process_exit, routing
 from .cutover_lock import CutoverBorrowError, CutoverLock, lock_path
 from .diagnostics import process_start_time
-from .native_passive_runtime import RuntimeSupport, probe_runtime, require_pinned_start
-from .native_passive_stage import locked_stage, sync_directory
+from .native_passive_runtime import RuntimeSupport, probe_runtime, qualify_start_binding, verify_start_binding
+from .native_passive_stage import locked_launcher_publication, locked_stage, sync_directory
 from .native_passive_unit import NativePreparationError, NativeUnit, PreparationReason, linux_uid, read_native_unit
 from .private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 
@@ -94,15 +94,19 @@ class _Request:
     port: int
     expires: float
     runtime: RuntimeSupport
+    launcher: RuntimeSupport | None = None
 
     def wire(self, selected: SelectedService) -> dict[str, object]:
-        return {
+        record: dict[str, object] = {
             "version": 2, "id": self.id, "unit": selected.unit, "generation": selected.generation,
             "root": str(selected.root), "routing_root": str(selected.routing_root),
             "owner_pid": self.owner.pid, "owner_birth": self.owner.start_time,
             "predecessor": self.predecessor.to_dict(), "port": self.port, "expires": self.expires,
             "runtime": self.runtime.wire(),
         }
+        if self.launcher is not None:
+            record.update(version=3, launcher=self.launcher.wire())
+        return record
 
     def deadline(self) -> Deadline:
         left = self.expires - time.monotonic()
@@ -190,9 +194,11 @@ def _read_request(selected: SelectedService) -> _Request:
         or re.fullmatch(r"[a-f0-9]{32}", identity) is None or type(data.get("version")) is not int
     ):
         raise NativePreparationError("native preparation request is invalid")
+    launcher = data.get("launcher")
     request = _Request(
         identity, PeerIdentity(data["owner_pid"], data["owner_birth"], str(linux_uid())),
         predecessor, port, expires, RuntimeSupport.from_wire(data.get("runtime")),
+        RuntimeSupport.from_wire(launcher) if launcher is not None else None,
     )
     if request.wire(selected) != data:
         raise NativePreparationError("native preparation request does not match selected service")
@@ -469,7 +475,7 @@ def serve_requested_preparation(
         # deadline. It does not get a fresh deadline for the original effects.
         unit = inspect(selected.unit, 2.0)
         selected.verify_unit(unit)
-        require_pinned_start(unit, request.runtime.executable, selected.root)
+        verify_start_binding(unit, request.runtime.executable, selected.root, request.launcher)
         request.runtime.verify_unchanged(Path(sys.executable))
         peer = unit.peer()
         if peer.pid != os.getpid() or unit.invocation != os.environ.get("INVOCATION_ID"):
@@ -549,8 +555,7 @@ def reconcile_retained_preparation(
         prior = PeerIdentity(claim["pid"], claim["birth"], str(linux_uid()))
         unit = inspect(selected.unit, 2.0)
         selected.verify_unit(unit)
-        request.runtime.verify_unchanged(verify_definition(unit))
-        require_pinned_start(unit, request.runtime.executable, selected.root)
+        _verify_runtime_binding(selected, unit, request, verify_definition)
         if (
             type(last.get("restarts")) is not int or not isinstance(last.get("invocation"), str)
             or re.fullmatch(r"[a-f0-9]{32}", last["invocation"]) is None
@@ -569,7 +574,7 @@ def reconcile_retained_preparation(
         lease.require_owned()
         if inspect(selected.unit, 2.0) != unit:
             raise NativePreparationError("native manager state changed during preparation recovery")
-        request.runtime.verify_unchanged(verify_definition(unit))
+        _verify_runtime_binding(selected, unit, request, verify_definition)
         _verify_incumbent(selected, request.predecessor)
         _clear_matched_request(selected, request, claim, outcome_state, stage, deadline, retry)
     except (OSError, ValueError, KeyError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
@@ -669,18 +674,29 @@ def _arm_request(
 def _wait_for_clean_exit(
     selected: SelectedService, started: NativeUnit, runtime: RuntimeSupport,
     verify_definition: Callable[[NativeUnit], Path], inspect: ReadUnit, deadline: Deadline,
+    launcher: RuntimeSupport | None = None,
 ) -> None:
     delay = 0.25
     while True:
         settled = inspect(selected.unit, deadline.remaining())
         selected.verify_unit(settled)
-        runtime.verify_unchanged(verify_definition(settled))
+        if launcher is not None:
+            verify_start_binding(settled, runtime.executable, selected.root, launcher)
+        runtime.verify_unchanged(verify_definition(settled) if launcher is None else runtime.executable)
         if settled.clean_exit_of(started):
             return
         if settled != started and not settled.clean_stop_post_of(started):
             raise NativePreparationError("native preparation exit or pending restart is unconfirmed")
         time.sleep(min(delay, deadline.remaining()))
         delay = min(delay * 2, 2.0)
+
+
+def _verify_runtime_binding(
+    selected: SelectedService, unit: NativeUnit, request: _Request, verify_definition: Callable[[NativeUnit], Path],
+) -> None:
+    executable = verify_definition(unit) if request.launcher is None else request.runtime.executable
+    request.runtime.verify_unchanged(executable)
+    verify_start_binding(unit, executable, selected.root, request.launcher)
 
 
 def prepare_native_unit(
@@ -694,8 +710,8 @@ def prepare_native_unit(
 
     The definition owner must return the exact interpreter the verified unit
     selects. That interpreter must answer the read-only preparation probe.
-    The loaded entry must directly launch it, without a rollback-sensitive
-    selector, and the definition owner must preserve it during retained custody.
+    The loaded entry must either launch it directly or provide the stable
+    retained-request gate before its ordinary rolling selector.
     The start authority must refuse if the supplied exact unit state changed;
     admission comes from that owner's existing scoped controls.
     """
@@ -729,11 +745,13 @@ def prepare_native_unit(
     ):
         raise NativePreparationError("selected native service is not independently inactive")
     executable = verify_definition(initial)
-    require_pinned_start(initial, executable, selected.root)
-    runtime = probe_runtime(executable, selected.unit, selected.generation, selected.root, deadline.remaining())
+    launcher = qualify_start_binding(initial, executable, selected.root, deadline.remaining())
+    runtime = probe_runtime(
+        executable, selected.unit, selected.generation, selected.root, deadline.remaining(), launcher is not None,
+    )
     request = _Request(
         uuid.uuid4().hex, PeerIdentity(os.getpid(), birth, str(os.getuid())),
-        predecessor, port, expires, runtime,
+        predecessor, port, expires, runtime, launcher,
     )
     try:
         lease.require_owned()
@@ -742,6 +760,7 @@ def prepare_native_unit(
             raise NativePreparationError("selected native service changed before preparation start")
         if probe_runtime(
             verify_definition(initial), selected.unit, selected.generation, selected.root, deadline.remaining(),
+            launcher is not None,
         ) != runtime:
             raise NativePreparationError("selected native runtime changed before preparation start")
         runtime.verify_unchanged(verify_definition(initial))
@@ -750,7 +769,9 @@ def prepare_native_unit(
         if before_start != initial:
             raise NativePreparationError("selected native service changed during runtime verification")
         _verify_predecessor(selected, request)
-        stage = _arm_request(selected, request, before_start, lease, admit_start, inspect, deadline)
+        with locked_launcher_publication(selected.root, launcher.executable, deadline) if launcher else nullcontext():
+            _verify_runtime_binding(selected, before_start, request, verify_definition)
+            stage = _arm_request(selected, request, before_start, lease, admit_start, inspect, deadline)
         # A failed or uncertain start retains the request. Never replay it or
         # remove the fence while the native manager may still execute it.
         lease.require_owned()
@@ -761,7 +782,7 @@ def prepare_native_unit(
         selected.verify_unit(unit)
         if unit.entrypoint != initial.entrypoint:
             raise NativePreparationError("selected native startup changed during preparation")
-        runtime.verify_unchanged(verify_definition(unit))
+        _verify_runtime_binding(selected, unit, request, verify_definition)
         peer = unit.peer()
         if peer.pid == predecessor.pid or peer.pid == request.owner.pid or unit.invocation == initial.invocation:
             raise NativePreparationError("passive start did not produce an independent native invocation")
@@ -784,7 +805,7 @@ def prepare_native_unit(
                     raise NativePreparationError("native preparation release is unconfirmed")
             while not process.wait(min(deadline.remaining(), 30.0)):
                 pass
-        _wait_for_clean_exit(selected, unit, runtime, verify_definition, inspect, deadline)
+        _wait_for_clean_exit(selected, unit, runtime, verify_definition, inspect, deadline, launcher)
         lease.require_owned()
         _verify_predecessor(selected, request)
         _release_matched_request(selected, request, peer, unit, stage, deadline)

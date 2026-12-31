@@ -1,4 +1,4 @@
-"""Slot-local install entry: stage is environment-only; regular install activates."""
+"""Activate a qualified application, or stage its environment."""
 from __future__ import annotations
 
 import argparse
@@ -26,14 +26,12 @@ APPLICATION_INSTALL_CAPABILITIES = ("global-bin/v1",)
 
 
 def publication_directory(directory: Path, *, root: Path | None = None) -> Path:
-    """Validate an explicit publication selection without creating its ancestry."""
     return cast(Path, _qualification().publication_directory(
         sys.modules[__name__], directory, root=root,
     ))
 
 
 def require_publication_selection(helper: Path) -> None:
-    """Read support from the selected helper, without executing a preflight."""
     _qualification().require_publication_selection(sys.modules[__name__], helper)
 
 
@@ -123,12 +121,10 @@ def _application(slot: Path) -> dict[str, Any]:
 
 
 def callback_timeouts(record: dict[str, Any]) -> dict[str, float]:
-    """Read finite per-phase process budgets without changing legacy defaults."""
     return cast(dict[str, float], _qualification().callback_timeouts(sys.modules[__name__], record))
 
 
 def application_install_timeout(record: dict[str, Any]) -> float:
-    """Leave publication/qualification room outside explicitly budgeted callbacks."""
     return cast(float, _qualification().application_install_timeout(sys.modules[__name__], record))
 
 
@@ -137,7 +133,6 @@ def _validate_application(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def removal_callback(value: Any) -> str:
-    """Require one explicit application-owned removal entry point."""
     return cast(str, _qualification().removal_callback(sys.modules[__name__], value))
 
 
@@ -736,7 +731,6 @@ def _global_replacements(
 def _publication_current(
     slot: Path, record: dict[str, Any], *, global_bin: Path | None = None,
 ) -> bool:
-    """Verify publication only; the caller retains and health-gates the candidate."""
     return cast(bool, _qualification()._publication_current(
         sys.modules[__name__], slot, record, global_bin=global_bin,
     ))
@@ -808,6 +802,7 @@ def install(
         }, sort_keys=True).encode("utf-8") + b"\n"
         publication = runtime._runtime_component("versioned_runtime_publication")
         with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
+            _qualification().check_launcher_custody(root, {p: previous[p] for p in replacements if previous[p] != replacements[p]})
             selector_before = {path: _read(path) for path in selectors}
             written = {}
             publishing = False

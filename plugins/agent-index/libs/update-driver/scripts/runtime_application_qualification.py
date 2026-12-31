@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable, Iterator, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, cast
 
 if TYPE_CHECKING:
     from runtime_application_install import InstalledApplicationSource
@@ -621,13 +622,29 @@ def _active_route_names_slot(_installer: ModuleType, root: Path, slot: Path) -> 
     return any(_active_route_file_names_slot(_installer, candidate / "active.json", slot.name) for candidate in roots)
 
 
+def check_launcher_custody(root: Path, changed: Mapping[Path, bytes | None]) -> None:
+    if sys.platform != "linux":
+        return
+    for path, prior in changed.items():
+        if path.name not in ("agent-bridge", "agent-dispatch"):
+            continue
+        _, tag, tail = (prior or b"").partition(b"\n# zdd-native-passive-launcher:v1 ")
+        stage = Path(os.fsdecode(tail.partition(b"\n")[0])) if tag else root / ".native-passive"
+        if stage.is_absolute() and stage.name == ".native-passive" and ".." not in stage.parts:
+            try:
+                stage.lstat()
+            except FileNotFoundError:
+                continue
+        raise RuntimeError("retained native preparation prevents launcher replacement")
+
+
 def _rollback_failed_startup(
     _installer: ModuleType, error: Exception, *, root: Path, slot: Path, runtime: ModuleType,
     publication: ModuleType, selectors: tuple[Path, Path], selector_before: dict[Path, bytes | None],
     selector_forms: tuple[bytes, ...], replacements: dict[Path, bytes], written: dict[Path, bytes],
     previous: dict[Path, bytes | None], attempt_marker: Path, attempt_token: bytes | None,
 ) -> None:
-    """Restore previous verified selection when start definitely failed before cutover."""
+    """Restore verified selection after definite pre-cutover failure."""
     prior_selector = selector_before[selectors[0]]
     if (
         getattr(error, "returncode", None) != _installer.STARTUP_ROLLED_BACK_EXIT_CODE
@@ -638,6 +655,7 @@ def _rollback_failed_startup(
         return
     try:
         with runtime._publication_lease(root), publication.target_leases(root, list(replacements)):
+            check_launcher_custody(root, written)
             if (
                 _installer._read(attempt_marker) == attempt_token
                 and not _active_route_names_slot(_installer, root, slot)
@@ -664,7 +682,7 @@ def _global_replacements(
     _installer: ModuleType, slot: Path, record: dict[str, Any], global_bin: Path | None, *,
     verified_short_sources: tuple[bytes, bytes] | None = None,
 ) -> dict[Path, bytes]:
-    """Short renderer and reader bytes must come from verified inputs outside the slot."""
+    """Require external proof for short-slot inputs."""
     root = slot.parent.parent
     renderer = slot / "runtime_application_binstubs.py"
     selector: dict[str, tuple[Path, str]] = {}
@@ -684,6 +702,7 @@ def _global_replacements(
             raise ValueError("Short application selection requires an existing bootstrap")
         selector["short_selector"] = (Path(base), reader_bytes.decode("utf-8"))
         launchers = ModuleType("_verified_application_binstubs")
+        launchers.__file__ = str(renderer)
         exec(compile(renderer_bytes, str(renderer), "exec"), launchers.__dict__)
     else:
         launchers = _installer._load(renderer, "_application_binstubs")

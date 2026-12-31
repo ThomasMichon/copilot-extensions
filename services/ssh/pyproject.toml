@@ -16,7 +16,7 @@ agent-ssh = "agent-ssh"
 
 [project]
 name = "agent-ssh-service"
-version = "0.5.16-dev4"
+version = "0.5.16-dev5"
 description = "Gateway-registered SSH enrollment and public-directory service."
 readme = "README.md"
 license = "MIT"
