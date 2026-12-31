@@ -55,7 +55,9 @@ class NativeCoordinatorWriterTransfer:
     predecessor_generation: int
     successor_generation: int
 
-    def capture(self, database: Path, candidate: routing.Endpoint, deadline: Deadline) -> BoundCoordinatorTransfer:
+    def capture(
+        self, database: Path, candidate: routing.Endpoint, deadline: Deadline, *, prepared_attempt: str,
+    ) -> BoundCoordinatorTransfer:
         before, after = self.predecessor_generation, self.successor_generation
         if type(before) is not int or type(after) is not int or not 1 <= before < after < 10**19:
             raise NativePreparationError("native writer transfer requires an advancing generation")
@@ -70,6 +72,8 @@ class NativeCoordinatorWriterTransfer:
         identities = writers.identities()
         with routing.routing_lock(root, deadline=time.monotonic() + deadline.remaining()):
             started_at = require_cutover_phase_locked(root, old, candidate, owner, activating=False)
+            if started_at != prepared_attempt:
+                raise NativePreparationError("native writer transfer preparation attempt changed")
             with writers.checkout(identities):
                 deadline.remaining()
         return BoundCoordinatorTransfer(self, writers, identities, owner, candidate, unit, started_at)

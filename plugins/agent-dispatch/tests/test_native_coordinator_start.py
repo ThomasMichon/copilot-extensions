@@ -25,7 +25,7 @@ from zdd.diagnostics import process_start_time
 from zdd.native_activation import NativeActivation, NativeContinuity
 from zdd.native_passive import Preparation, SelectedService
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
-from zdd.private_protocol import PeerIdentity, PrivateIPCError, Refusal
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal
 from zdd.private_unix import UnixListener
 
 from agent_dispatch import __version__, config, native_coordinator_start, queue_writer_epoch, server
@@ -35,7 +35,7 @@ from agent_dispatch.coordinator_worktree_steering import register_worktree_steer
 from agent_dispatch.coordinator_writer_stores import CoordinatorWriterStores
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
 from agent_dispatch.events import EventBus
-from agent_dispatch.native_coordinator_transfer import NativeCoordinatorWriterTransfer
+from agent_dispatch.native_coordinator_transfer import BoundCoordinatorTransfer, NativeCoordinatorWriterTransfer
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
@@ -82,7 +82,7 @@ def test_native_owner_refuses_async_callable_before_opening_control(
 @pytest.mark.parametrize(
     "case", [
         "activate", "disconnect", "before-flip", "untransferred", "partial", "unenrolled",
-        "wrong-generation", "other-writer", "busy", "changed-attempt",
+        "wrong-generation", "other-writer", "busy", "changed-attempt", "changed-before-capture",
     ],
 )
 def test_native_start_needs_private_release_before_opening_the_real_app(
@@ -142,7 +142,9 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     )
     preparation = Preparation("fixture", old, port, incumbent, selected.unit, "a" * 32, 1, selected)
     writer = incumbent
-    managed_transfer = case in {"activate", "before-flip", "busy", "changed-attempt", "wrong-generation"}
+    managed_transfer = case in {
+        "activate", "before-flip", "busy", "changed-attempt", "changed-before-capture", "wrong-generation",
+    }
     successor_writers = CoordinatorWriterStores(QueueWriterEpoch(database, 2))
     identities = successor_writers.identities()
 
@@ -219,6 +221,21 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
             if job.done():
                 job.result()
             pytest.fail("native control listener did not become ready")
+        if case == "changed-before-capture":
+            capture = NativeCoordinatorWriterTransfer.capture
+
+            def replace_before_capture(
+                self: NativeCoordinatorWriterTransfer, database: Path, endpoint: routing.Endpoint,
+                deadline: Deadline, *, prepared_attempt: str,
+            ) -> BoundCoordinatorTransfer:
+                replaced = breadcrumb.write_breadcrumb(
+                    root, state="conditional-started", old=old.to_dict(), new_port=port,
+                    new_pid=owner.pid, new_process_start_time=owner.start_time,
+                )
+                assert prepared_attempt == started["started_at"] != replaced["started_at"]
+                return capture(self, database, endpoint, deadline, prepared_attempt=prepared_attempt)
+
+            monkeypatch.setattr(NativeCoordinatorWriterTransfer, "capture", replace_before_capture)
         prepare = native_coordinator_start.prepare_native_coordinator(
             listener, candidate, cfg=cfg, timeout=4, attest_ready=attest,
             writer_transfer=(
@@ -226,13 +243,17 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
                 if managed_transfer else None
             ),
         )
-        if case in {"unenrolled", "wrong-generation"}:
-            with pytest.raises(PrivateIPCError), prepare:
-                pytest.fail("an unqualified predecessor or mismatched successor prepared")
+        if case in {"unenrolled", "wrong-generation", "changed-before-capture"}:
+            owner_error = NativePreparationError if case == "changed-before-capture" else PrivateIPCError
+            with pytest.raises(owner_error), prepare:
+                pytest.fail("an unqualified or replaced attempt prepared")
             with pytest.raises(WriterEpochRefused if case == "unenrolled" else PrivateIPCError):
                 job.result(timeout=5)
             assert (routing.read_table(root) or {})["active"] == old.to_dict()
             assert not servers and not listener.exists()
+            if case == "changed-before-capture":
+                with CoordinatorWriterStores(QueueWriterEpoch(database, 1)).checkout(identities):
+                    assert not servers
             return
         try:
             with prepare as (proof, release):

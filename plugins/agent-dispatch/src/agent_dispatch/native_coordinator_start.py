@@ -158,6 +158,7 @@ class NativeCoordinatorStart:
                     prepared: dict[str, object] = {"prepared": identity}
                     if binds_generations:
                         prepared["writer_generations"] = expected
+                        prepared["attempt"] = started_at
                     write_frame(channel, prepared, deadline)
                     request = read_frame(channel, deadline)
                     active = _endpoint_from_frame(request.get("endpoint"))
@@ -212,11 +213,17 @@ def prepare_native_coordinator(
             prepare_request["writer_generations"] = generations
             prepared["writer_generations"] = generations
         write_frame(channel, prepare_request, deadline)
-        if read_frame(channel, deadline) != prepared:
+        report = read_frame(channel, deadline)
+        transfer = None
+        if writer_transfer is not None:
+            attempt = report.pop("attempt", None)
+            if not isinstance(attempt, str) or not attempt or report != prepared:
+                raise PrivateIPCError(Refusal.AUTHORITY)
+            transfer = writer_transfer.capture(
+                Path(cfg.db_path).expanduser(), endpoint, deadline, prepared_attempt=attempt,
+            )
+        elif report != prepared:
             raise PrivateIPCError(Refusal.AUTHORITY)
-        transfer = None if writer_transfer is None else writer_transfer.capture(
-            Path(cfg.db_path).expanduser(), endpoint, deadline,
-        )
 
         def release(active: routing.Endpoint) -> None:
             if transfer is not None:
