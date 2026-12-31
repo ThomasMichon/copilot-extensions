@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import os
 import socket
-import stat
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -24,8 +23,9 @@ from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusa
 from zdd.private_unix import UnixListener, connect
 
 from . import __version__, config
+from .coordinator_writer_stores import CoordinatorWriterStores
 from .native_passive_start import _selected_target
-from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+from .queue_writer_epoch import QueueWriterEpoch
 from .source_start import behavior_identity, config_identity
 
 if TYPE_CHECKING:
@@ -38,13 +38,6 @@ NativeCoordinatorRelease = Callable[[routing.Endpoint], None]
 def runtime_identity(cfg: Config) -> str:
     """Bind the effective Dispatch configuration and behavior, not credentials."""
     return f"{config_identity(cfg)}:{behavior_identity(cfg)}"
-
-
-def _database_identity(path: Path) -> tuple[int, int]:
-    result = path.lstat()
-    if not stat.S_ISREG(result.st_mode):
-        raise NativePreparationError("native coordinator queue must be an existing regular file")
-    return result.st_dev, result.st_ino
 
 
 def _endpoint_from_frame(value: object) -> routing.Endpoint:
@@ -62,7 +55,12 @@ class ActivatedCoordinatorSocket:
     socket: socket.socket
     routing_root: Path
     endpoint: routing.Endpoint
-    writer_epoch: QueueWriterEpoch
+    writer_stores: CoordinatorWriterStores
+    database_identities: tuple[tuple[int, int], ...]
+
+    @property
+    def writer_epoch(self) -> QueueWriterEpoch:
+        return self.writer_stores.queue
 
     def owns_route(self) -> bool:
         try:
@@ -76,15 +74,15 @@ class ActivatedCoordinatorSocket:
 class NativeCoordinatorStart:
     """Receiver-owned checks for a trusted embedding, not a CLI start option.
 
-    The adopter must confirm continuity of the task queue and independent
-    resources in ``activation.observe``. This entry neither transfers their
-    ownership nor substitutes the task epoch for side-store writer custody.
+    The adopter must confirm continuity in ``activation.observe`` and arrange
+    a committed epoch for each database. This entry never transfers ownership.
     """
 
     activation: NativeActivation
     owner: PeerIdentity
     control_socket: Path
     writer_epoch: QueueWriterEpoch
+    predecessor_writer_generation: int
     timeout: float = 60.0
 
     def _verify_selection(self) -> None:
@@ -131,12 +129,17 @@ class NativeCoordinatorStart:
             type(self.timeout) not in (int, float) or not 0 < self.timeout <= 120
             or cfg.host != _HOST or not database.is_absolute()
             or database.resolve(strict=True) != database or epoch.database != database
+            or type(self.predecessor_writer_generation) is not int
+            or type(epoch.generation) is not int
+            or not 0 < self.predecessor_writer_generation < epoch.generation
             or not self.control_socket.is_absolute()
             or self.control_socket.parent.resolve(strict=True) != self.control_socket.parent
         ):
             raise NativePreparationError("invalid native coordinator launch context")
         identity = runtime_identity(cfg)
-        inode = _database_identity(database)
+        writers = CoordinatorWriterStores(epoch)
+        identities = writers.identities()
+        predecessor_writers = CoordinatorWriterStores(QueueWriterEpoch(database, self.predecessor_writer_generation))
         self._verify_selection()
         deadline = Deadline(self.timeout)
         birth = process_start_time(os.getpid())
@@ -160,6 +163,8 @@ class NativeCoordinatorStart:
                         raise PrivateIPCError(Refusal.PROTOCOL)
                     self._verify_route(candidate, activating=False, deadline=deadline)
                     self.activation.verify(old, candidate, unit, writer=old)
+                    with predecessor_writers.checkout(identities):
+                        self._verify_route(candidate, activating=False, deadline=deadline)
                     write_frame(channel, {"prepared": identity}, deadline)
                     request = read_frame(channel, deadline)
                     active = _endpoint_from_frame(request.get("endpoint"))
@@ -172,17 +177,12 @@ class NativeCoordinatorStart:
                     self._verify_selection()
                     self._verify_route(active, activating=True, deadline=deadline)
                     self.activation.verify(old, active, unit, writer=active)
-                    lease = epoch.acquire()
-                    try:
-                        if _database_identity(database) != inode:
-                            raise WriterEpochRefused("native coordinator queue identity changed")
+                    with writers.checkout(identities):
                         self._verify_route(active, activating=True, deadline=deadline)
                         self._verify_selection()
                         channel.check_peer(deadline)
                         write_frame(channel, {"activation": "admitted"}, deadline)
-                    finally:
-                        lease.close()
-            yield ActivatedCoordinatorSocket(bound, selected.routing_root, active, epoch)
+            yield ActivatedCoordinatorSocket(bound, selected.routing_root, active, writers, identities)
 
 
 def _request(operation: str, endpoint: routing.Endpoint) -> dict[str, object]:

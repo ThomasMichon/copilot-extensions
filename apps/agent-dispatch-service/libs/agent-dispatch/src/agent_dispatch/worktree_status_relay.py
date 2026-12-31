@@ -13,10 +13,14 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping, SupportsFloat, SupportsIndex, cast
 
 from .queue_common import worker_id_for
+from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+from .side_store_connection import open_side_store
 
 log = logging.getLogger("agent-dispatch.worktree-status-relay")
 
@@ -35,32 +39,30 @@ CREATE TABLE IF NOT EXISTS worktree_status_relay (
 """
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(
-        str(db_path), timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None
-    )
-    conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute(_SCHEMA)
-    return conn
-
-
 class WorktreeStatusRelayStore:
     """Small WAL-backed relay keyed by canonical ``(repo, worktree_id)``."""
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, writer_epoch: QueueWriterEpoch | None = None) -> None:
         self.db_path = Path(db_path)
+        self._writer_epoch = writer_epoch
         self._migrate()
 
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with open_side_store(self.db_path, self._writer_epoch, busy_timeout_ms=_BUSY_TIMEOUT_MS) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(_SCHEMA)
+            yield conn
+
     def _migrate(self) -> None:
-        with _connect(self.db_path):
+        with self._connect():
             return
 
     def get(self, repo: str, worktree_id: str) -> dict[str, Any] | None:
         try:
-            with _connect(self.db_path) as conn:
+            with self._connect() as conn:
                 row = conn.execute(
                     "SELECT entry_json FROM worktree_status_relay"
                     " WHERE repo = ? AND worktree_id = ?",
@@ -86,7 +88,7 @@ class WorktreeStatusRelayStore:
         if not refs:
             return results
         try:
-            with _connect(self.db_path) as conn:
+            with self._connect() as conn:
                 for repo, worktree_id in refs:
                     row = conn.execute(
                         "SELECT entry_json FROM worktree_status_relay"
@@ -122,7 +124,7 @@ class WorktreeStatusRelayStore:
             "poll_interval_seconds": poll_interval_seconds,
         }
         try:
-            with _connect(self.db_path) as conn:
+            with self._connect() as conn:
                 conn.execute(
                     "INSERT INTO worktree_status_relay (repo, worktree_id, entry_json, fetched_at)"
                     " VALUES (?, ?, ?, ?)"
@@ -146,7 +148,7 @@ class WorktreeStatusRelayStore:
         cutoff = (time.time() if now is None else now) - max(0.0, retention_seconds)
         removed = 0
         try:
-            with _connect(self.db_path) as conn:
+            with self._connect() as conn:
                 rows = conn.execute(
                     "SELECT repo, worktree_id, fetched_at"
                     " FROM worktree_status_relay WHERE fetched_at < ?",
@@ -163,7 +165,7 @@ class WorktreeStatusRelayStore:
                     )
                     if deleted.rowcount:
                         removed += 1
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError, WriterEpochRefused):
             log.debug("relay prune failed", exc_info=True)
         return removed
 

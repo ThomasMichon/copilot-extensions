@@ -62,6 +62,7 @@ from .coordinator_status import _slot_descriptor, register_status_routes
 from .coordinator_tasks import register_task_routes
 from .coordinator_worktree_status import register_worktree_status_routes
 from .coordinator_worktree_steering import register_worktree_steering_routes
+from .coordinator_writer_stores import CoordinatorWriterStores, coordinator_side_stores
 from .events import EventBus
 from .lease import FencingGuard
 from .loop_governance import LoopGovernance
@@ -70,7 +71,6 @@ from .registrar_discovery import RegistrarSources
 from .run_waiter_recovery import recover_run_waiters
 from .waiter_maintenance import WaiterMaintenance
 from .satellites import FleetDirectory
-from .worktree_status_relay import WorktreeStatusRelayStore
 
 log = logging.getLogger("agent-dispatch.coordinator")
 
@@ -164,7 +164,7 @@ def create_app(
     periodic_relevance_interval: float = 0.0,
     consumer_telemetry: Any = LEGACY,
     local_control_ipc: bool = False,
-    native_lifecycle: bool = False,
+    native_writers: CoordinatorWriterStores | None = None,
 ) -> FastAPI:
     """Build the coordinator app over an existing :class:`TaskQueue`.
 
@@ -227,9 +227,8 @@ def create_app(
     # fencing check trivially passes, preserving today's non-federated
     # behavior exactly (agent-dispatch-fleet-authority effort, Phase 1).
     fencing_guard = FencingGuard(directory)
-    relay = WorktreeStatusRelayStore(
-        Path(queue.db_path).parent / "worktree-status-relay.sqlite3"
-    )
+    native_lifecycle = native_writers is not None
+    relay, steering = coordinator_side_stores(Path(queue.db_path), native_writers)
 
     coordinator_mcp = None
     mcp_app = None
@@ -988,7 +987,7 @@ def create_app(
     register_execution_runtime_routes(app, queue, bus, control_token=control_token)
     register_refresh_routes(app, queue, bus)
     register_worktree_status_routes(app, relay)
-    register_worktree_steering_routes(app, Path(queue.db_path).parent / "worktree-steers.sqlite3", bus)
+    register_worktree_steering_routes(app, steering, bus)
 
     if mcp_app is not None:
         # Mounted last so the coordinator's own routes take precedence.
