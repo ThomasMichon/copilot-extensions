@@ -32,6 +32,10 @@ def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
 
 
+def discard_caller_end_metadata(metadata: dict[str, Any]) -> None:
+    metadata.pop(_FENCE, None)
+
+
 def _decode(raw: str) -> tuple[dict[str, Any], EndFence | None]:
     try:
         value = json.loads(raw)
@@ -40,15 +44,14 @@ def _decode(raw: str) -> tuple[dict[str, Any], EndFence | None]:
     if not isinstance(value, dict):
         raise UnqualifiedEndFence("Invalid exact-end retirement metadata")
     meta = value
-    if _FENCE not in meta and meta.get("target") != _UNSUPPORTED_TARGET:
+    if meta.get("target") != _UNSUPPORTED_TARGET:
         return meta, None
     fence = meta.pop(_FENCE, None)
     if not isinstance(fence, dict) or set(fence) != {"phase", "revision", "receipt", "target"}:
         raise UnqualifiedEndFence("Invalid exact-end retirement fence")
     phase, revision, receipt = fence["phase"], fence["revision"], fence.get("receipt")
     if (
-        phase not in ("stopping", "deleting") or meta.get("target") != _UNSUPPORTED_TARGET
-        or type(revision) is not int or revision <= 0
+        phase not in ("stopping", "deleting") or type(revision) is not int or revision <= 0
         or (fence["target"] is not None and not isinstance(fence["target"], dict))
         or (receipt is not None and (
             type(receipt) is not list or len(receipt) != 2

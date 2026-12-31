@@ -496,6 +496,7 @@ class CoreV2SessionFacade(
         try:
             from agent_bridge.session_manager import SessionConflictError, _workspace_key
             from agent_bridge.session_status import SessionStatus
+            from .end_retirement import discard_caller_end_metadata
 
             replace_session_id = kwargs.get("replace_session_id")
             effective_key = dedup_key if dedup_key is not None else creation_key
@@ -538,6 +539,7 @@ class CoreV2SessionFacade(
                     continue
                 if isinstance(value, (str, int, float, bool)) or value is None:
                     meta.setdefault(key, value)
+            discard_caller_end_metadata(meta)
 
             if effective_key is not None:
                 create_payload = {

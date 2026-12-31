@@ -681,7 +681,10 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError("remote bundle verification failed after upload")
         return f"{remote_dir}/{local_path.name}"
 
-    async def _ensure_bundle(self) -> str:
+    async def _ensure_bundle(self, *, read_only: bool = False) -> str:
+        if read_only:
+            from .stop_forward_custody import require_original_ssh_venue
+            require_original_ssh_venue(self._transport)
         async with self._bundle_lock:
             if self._remote_bundle_path is not None:
                 return self._remote_bundle_path
@@ -695,11 +698,11 @@ class DriverRemoteVenueTransport:
             remote_dir = await self._resolve_remote_dir()
             verdict = await self._verify_remote_bundle(remote_dir, local_path.name, size, digest)
             if verdict == "DIR_UNSAFE":
-                raise TransportUnavailableError(
-                    "remote bundle cache directory failed ownership/permission check"
-                )
+                raise TransportUnavailableError("remote bundle cache directory failed ownership/permission check")
             if verdict == "MATCH":
                 remote_bundle = f"{remote_dir}/{local_path.name}"
+            elif read_only:
+                raise TransportUnavailableError("preprovisioned-remote-observer-unavailable")
             else:
                 remote_bundle = await self._install_remote_bundle(
                     local_path, remote_dir, size, digest
@@ -773,7 +776,7 @@ class DriverRemoteVenueTransport:
         return await self.list_registrations(session_id, require_complete=True)
 
     async def list_registrations(self, session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:
-        bundle = await self._ensure_bundle()
+        bundle = await self._ensure_bundle(read_only=True) if require_complete else await self._ensure_bundle()
         try:
             command = far_side_v2.list_command(bundle, session_id, require_complete=require_complete)
         except far_side_v2.FarSideError as exc:

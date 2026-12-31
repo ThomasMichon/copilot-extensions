@@ -511,7 +511,8 @@ async def test_strict_listing_never_filters_live_hints_using_a_different_namespa
     venue = DriverRemoteVenueTransport(_FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"])
     inspected = False
 
-    async def bundle() -> str:
+    async def bundle(*, read_only: bool = False) -> str:
+        assert read_only
         return "fixture.pyz"
 
     async def run(command: str, *, timeout: float) -> tuple[int, str, str]:
@@ -637,12 +638,56 @@ async def test_verified_remote_reboot_requires_pinned_venue_and_strict_empty_cen
         assert proc.returncode is not None
         return proc.returncode, out.decode(), err.decode()
 
-    monkeypatch.setattr(transport, "_ensure_bundle", lambda: asyncio.sleep(0, result="fixture.pyz"))
+    async def cached_observer(*, read_only: bool = False) -> str:
+        assert read_only
+        return "fixture.pyz"
+
+    monkeypatch.setattr(transport, "_ensure_bundle", cached_observer)
     monkeypatch.setattr(transport, "_run_remote", run)
     try:
         assert await transport.confirm_end_absence(reg.session_id, reg) is confirmed
     finally:
         await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_exact_discovery_refuses_an_unpinned_ssh_alias_before_using_remote_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    mesh = MeshSshTransport("fixture")
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    remote = AsyncMock(side_effect=AssertionError("must not query unpinned SSH alias"))
+    monkeypatch.setattr(venue, "_run_remote", remote)
+    try:
+        with pytest.raises(TransportUnavailableError, match="original-venue-unverified"):
+            await venue.list_registrations_for_end("original-venue")
+        remote.assert_not_awaited()
+    finally:
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_strict_end_discovery_does_not_install_a_missing_remote_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = tmp_path / "observer.pyz"
+    bundle.write_bytes(b"fixture")
+    venue = DriverRemoteVenueTransport(
+        _FakeRemoteTransport(boundary="container"), venue_id="fixture", child_argv=["copilot"],
+        bundle_builder=lambda: (bundle, "unused"),
+    )
+    monkeypatch.setattr(venue, "_resolve_remote_dir", AsyncMock(return_value="/fixture/cache"))
+    monkeypatch.setattr(venue, "_verify_remote_bundle", AsyncMock(return_value="MISSING"))
+    install = AsyncMock(side_effect=AssertionError("must not stage during a read-only end"))
+    monkeypatch.setattr(venue, "_install_remote_bundle", install)
+    try:
+        with pytest.raises(TransportUnavailableError, match="preprovisioned-remote-observer-unavailable"):
+            await venue.list_registrations_for_end("cache-miss")
+        install.assert_not_awaited()
+    finally:
+        await venue.aclose()
 
 
 @pytest.mark.asyncio

@@ -66,6 +66,78 @@ with socket.socket(socket.AF_UNIX) as server:
         connection.close()
 """
 
+_ORPHANED_SCOPE = """
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+def spawn(stdin):
+    return subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+def identity(pid):
+    stat = Path(f"/proc/{pid}/stat").read_bytes()
+    return [pid, int(stat.rpartition(b")")[2].split()[19])]
+
+helper = os.fork()
+if not helper:
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    os.close(1)
+    os.close(2)
+    os.read(int(sys.argv[1]), 1)
+    os._exit(0)
+ssh = spawn(subprocess.PIPE)
+witness = {
+    "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    "pidns": os.readlink("/proc/self/ns/pid"),
+    "session": os.getpid(),
+    "processes": [identity(os.getpid()), identity(ssh.pid)],
+}
+ssh.stdin.close()
+ssh.wait()
+print(json.dumps({"witness": witness, "helper": helper}), flush=True)
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux native process session observation")
+async def test_stop_forward_absence_requires_empty_session_not_just_gone_roots() -> None:
+    reader, writer = os.pipe()
+    owner = None
+    try:
+        owner = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", _ORPHANED_SCOPE, str(reader),
+            start_new_session=True, pass_fds=(reader,),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        os.close(reader)
+        reader = -1
+        assert owner.stdout is not None
+        observed = json.loads(await asyncio.wait_for(owner.stdout.readline(), 3))
+        assert await asyncio.wait_for(owner.wait(), 2) == 0
+        witness = observed["witness"]
+        assert getattr(os, "getsid")(observed["helper"]) == witness["session"]
+        assert not stop_forward_absent(witness)
+        os.close(writer)
+        writer = -1
+        deadline = asyncio.get_running_loop().time() + 3
+        while not stop_forward_absent(witness):
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(.025)
+    finally:
+        if reader >= 0:
+            os.close(reader)
+        if writer >= 0:
+            os.close(writer)
+        if owner is not None and owner.returncode is None:
+            owner.kill()
+            await owner.wait()
+
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux caller-owned native process custody")

@@ -550,9 +550,10 @@ async def test_restart_clears_only_the_unattempted_fence_and_its_matching_hold(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", ["hold", "census"])
 async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall_at: str,
 ) -> None:
     from agent_bridge import managed_exact_end
 
@@ -577,7 +578,17 @@ async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
         session = await facade.start_session(session_id="expired-native-end", cwd=str(tmp_path))
         sid = session.session_id
         monkeypatch.setattr(managed_exact_end, "_END_TIMEOUT_SECONDS", .4)
-        monkeypatch.setattr(facade, "_retain_end_worktree", retain_after_timeout)
+        if stall_at == "hold":
+            monkeypatch.setattr(facade, "_retain_end_worktree", retain_after_timeout)
+        else:
+            normal_list = transport.list_registrations_for_end
+
+            async def list_after_timeout(session_id: str) -> list[HostRegistration]:
+                entered.set()
+                await asyncio.to_thread(release.wait, 3)
+                return await normal_list(session_id)
+
+            monkeypatch.setattr(transport, "list_registrations_for_end", list_after_timeout)
         ending = asyncio.create_task(facade.end_session_exact_v2(sid, f"acp-{sid}"))
         await asyncio.wait_for(entered.wait(), 2)
         with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
@@ -587,11 +598,64 @@ async def test_native_deadline_outlives_the_shielded_caller_without_dispatching(
         await asyncio.wait_for(settled(), 2)
         assert transport.stop_calls == 0 and sid in transport.registrations
         assert not facade.exact_end_cutover_blocked()
+        resumed = await facade.end_session_exact_v2(sid, f"acp-{sid}")
+        assert resumed.session_id == sid and transport.stop_calls == 1
     finally:
         release.set()
         if ending is not None:
             await asyncio.gather(ending, return_exceptions=True)
         await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_caller_cannot_inject_internal_end_fence_metadata(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    facade, db = reopen_facade(transport := _FakeTransport())
+    try:
+        view = await facade.start_session(
+            session_id="metadata-collision", cwd=str(tmp_path),
+            metadata={"exact_end_transport_fence": {"phase": "deleting"}},
+        )
+        record = facade._require_record(view.session_id)
+        assert record.exact_end_phase is None and not facade.exact_end_cutover_blocked()
+        assert "exact_end_transport_fence" not in record.metadata and transport.launch_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_stalled_retirement_does_not_prevent_healthy_startup_reattachment(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    held, healthy = "stalled-retirement", "healthy-candidate"
+    try:
+        for sid in (held, healthy):
+            cwd = tmp_path / sid
+            cwd.mkdir()
+            await before.start_session(session_id=sid, cwd=str(cwd))
+        persist_fence(before._registry, held, "stopping")
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+
+    after, db = reopen_facade(transport)
+    try:
+        lock = after._turn_lock_for(held)
+        async with lock:
+            reattached = await asyncio.wait_for(after.reattach_session_hosts(remote_recovery_timeout=.3), 1)
+            assert reattached == 1
+        assert after._require_record(held).exact_end_phase == "stopping"
+        assert after.engine.get_actor(held) is None and after.engine.get_actor(healthy) is not None
+        assert transport.launch_calls == 2 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
         db.close()
 
 

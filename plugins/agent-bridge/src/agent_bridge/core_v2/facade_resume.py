@@ -602,6 +602,7 @@ class _FacadeResumeMixin:
         deadline: float | None = None,
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
+        from .actor_lifecycle import _EndStopUnconfirmed
         from .end_retirement import end_stop_scope
         from .transports import TransportUnavailableError
 
@@ -615,7 +616,7 @@ class _FacadeResumeMixin:
 
         def admit() -> None:
             if deadline is not None and attempted_launch is None and asyncio.get_running_loop().time() >= deadline:
-                raise TransportUnavailableError("native_end_unconfirmed")
+                raise _EndStopUnconfirmed("native_end_unconfirmed")
             current = facade._require_record(sid)
             if (
                 facade._engine.get_actor(sid) is not actor or current.created_at != created_at

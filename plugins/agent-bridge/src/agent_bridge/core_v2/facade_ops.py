@@ -556,32 +556,28 @@ class _FacadeOpsMixin:
             reconcile_interrupted_v2_reservations(facade)
         budget = max(0.0, float(remote_recovery_timeout))
         deadline = _monotonic() + budget
-        eligible = []
-        for record in facade._registry.list_all():
-            current = await facade._prepare_startup_end_record(record) if claim_hosts and recover_cold else record
-            if current is None:
-                continue
-            record, sid = current, current.session_id
-            facade._restore_progress_from_events(sid)
-            for unknown_turn in facade._registry.list_turns_by_status(sid, "dispatched"):
-                facade._registry.update_turn_status(
-                    sid, int(unknown_turn["turn_index"]), "unknown_interrupted"
-                )
-                facade._event_log_for(sid).append(
-                    "turn_recovery_unknown",
-                    {
-                        "turn_index": int(unknown_turn["turn_index"]),
-                        "dedup_key": unknown_turn.get("dedup_key"),
-                    },
-                )
-            if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
-                continue
-            eligible.append(record)
-            facade._reattach_pending.add(sid)
+        records = facade._registry.list_all()
+        eligible_states: dict[str, SessionState] = {}
 
         async def _reattach_one(record: Any) -> bool:
             sid = record.session_id
             try:
+                if record.exact_end_phase is not None and claim_hosts and recover_cold:
+                    record = await asyncio.wait_for(
+                        facade._prepare_startup_end_record(record), max(0, min(1.0, deadline - _monotonic())),
+                    )
+                    if record is None:
+                        return False
+                facade._restore_progress_from_events(sid)
+                for turn in facade._registry.list_turns_by_status(sid, "dispatched"):
+                    facade._registry.update_turn_status(sid, int(turn["turn_index"]), "unknown_interrupted")
+                    facade._event_log_for(sid).append("turn_recovery_unknown", {
+                        "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
+                    })
+                if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
+                    return False
+                eligible_states[sid] = record.state
+                facade._reattach_pending.add(sid)
                 remaining = deadline - _monotonic()
                 if remaining <= 0.0 or await asyncio.wait_for(asyncio.to_thread(facade._end_assignment_held, sid), remaining):
                     return False
@@ -639,10 +635,9 @@ class _FacadeOpsMixin:
                 return False
 
         reattached = 0
-        eligible_states = {rec.session_id: rec.state for rec in eligible}
-        if budget > 0.0 and eligible:
+        if records:
             outcomes = await asyncio.gather(
-                *(_reattach_one(rec) for rec in eligible),
+                *(_reattach_one(rec) for rec in records),
                 return_exceptions=True,
             )
             from .adopted_reconcile import record_v2_reattach_outcomes
@@ -650,7 +645,7 @@ class _FacadeOpsMixin:
             record_v2_reattach_outcomes(
                 facade,
                 eligible_states,
-                [(rec.session_id, item is True) for rec, item in zip(eligible, outcomes, strict=True)],
+                [(rec.session_id, item is True) for rec, item in zip(records, outcomes, strict=True)],
             )
             reattached += sum(1 for item in outcomes if item is True)
             if reattached > 0:
