@@ -793,7 +793,8 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError(f"registration-list-{exc.code}") from None
 
         regs = _registrations_from_listing(listing, session_id=session_id, require_complete=require_complete)
-        return await self._filter_live_remote_registrations(regs, pin_instance=require_complete)
+        # A dead registrar can still have an undrained child; only its own drain removes the claim.
+        return regs if require_complete else await self._filter_live_remote_registrations(regs)
 
     async def _open_forward(self, reg: HostRegistration) -> TunnelHandle:
         lock = self._borrow_cleanup_lock(reg.session_id)

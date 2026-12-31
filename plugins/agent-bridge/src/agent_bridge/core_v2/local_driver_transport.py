@@ -394,6 +394,7 @@ class LocalDriverVenueTransport:
                 raise TransportUnavailableError("registration-list-instance-unreadable") from exc
             if listing.instance["boot_id"] != _read_local_boot_id() or listing.instance["pidns"] != pidns:
                 raise TransportUnavailableError("registration-list-instance-changed")
+            return regs
         return _filter_live_local_registrations(regs)
 
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:

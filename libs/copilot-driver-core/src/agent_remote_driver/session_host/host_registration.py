@@ -537,22 +537,6 @@ def prepare_launch(session_id: str) -> dict[str, object]:
     }
 
 
-def _host_claim_confirmed_dead(claim: Mapping[str, object], instance: Mapping[str, object]) -> bool:
-    if claim["pidns"] != instance["pidns"] or instance["init_start"] is None or claim["init_start"] != instance["init_start"]:
-        return False
-    try:
-        with open(f"/proc/{claim['host_pid']}/stat", "rb") as handle:
-            data = handle.read(4096)
-    except (FileNotFoundError, ProcessLookupError):
-        return True
-    except OSError:
-        return False
-    fields = data.rpartition(b")")[2].split()
-    if len(fields) < 20 or not fields[19].isdigit():
-        return False
-    return fields[0] in (b"Z", b"X", b"x") or int(fields[19]) != claim["host_start_ticks"]
-
-
 def list_registrations(session_id: str, *, require_complete: bool = False) -> dict[str, object]:
     with session_dir(session_id, create=False) as dirfd:
         instance = instance_check(dirfd)
@@ -568,8 +552,6 @@ def list_registrations(session_id: str, *, require_complete: bool = False) -> di
             if not isinstance(body, dict) or body["kind"] != "host" or body["boot_id"] != instance["boot_id"]:
                 continue
             hint = published.get(claim["launch_id"])
-            if hint is None and _host_claim_confirmed_dead(body, instance):
-                continue
             if (
                 hint is None or any(body[key] != instance[key] for key in ("pidns", "init_start"))
                 or any(hint[key] != body[key] for key in ("boot_id", "host_pid", "host_start_ticks", "host_sid"))

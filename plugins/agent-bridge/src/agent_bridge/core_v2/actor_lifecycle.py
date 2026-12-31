@@ -142,7 +142,6 @@ class _SessionActorLifecycleMixin:
         admit: Callable[[], None], if_idle: bool = False, on_stop: Callable[[], None] | None = None,
         require_incumbent: bool = True,
     ) -> SessionSnapshot:
-        from agent_bridge.acp_client import AcpClient
         from agent_bridge.session_manager import SessionBusyError
 
         actor = cast("SessionActor", self)
@@ -177,15 +176,20 @@ class _SessionActorLifecycleMixin:
                     else:
                         reg = await actor._verify_end_target(launch_id)
                     verify_admission()
-                    actor._preserve_end_ownership = True
                     dispatched = False
                     incumbent = actor.driver
                     client = getattr(incumbent, "acp_client", None)
                     connection = getattr(client, "_connection", None)
 
                     def check_incumbent() -> None:
-                        if require_incumbent and (
-                            incumbent is None or not isinstance(client, AcpClient) or not client.is_running or connection is None
+                        if not require_incumbent:
+                            return
+                        if incumbent is None or client is None or connection is None:
+                            raise SessionBusyError(actor.session_id, ["hosted_activity_unavailable"])
+                        from agent_bridge.acp_client import AcpClient
+
+                        if (
+                            not isinstance(client, AcpClient) or not client.is_running
                             or actor.driver is not incumbent or getattr(incumbent, "acp_client", None) is not client
                             or getattr(client, "_connection", None) is not connection
                             or any(getattr(incumbent, flag, False) for flag in (
@@ -210,6 +214,7 @@ class _SessionActorLifecycleMixin:
                                 await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=None)
                                 raise
                         dispatched = True
+                        actor._preserve_end_ownership = True
                         if on_stop is not None:
                             on_stop()
                         actor._stop_generation += 1
@@ -218,8 +223,10 @@ class _SessionActorLifecycleMixin:
 
                     try:
                         snap = await actor._stop_locked(end_registration=(reg,), before_dispatch=before_dispatch)
-                    except (TransportUnavailableError, OSError) as exc:
-                        raise _EndStopUnconfirmed(str(exc)) from exc
+                    except Exception as exc:
+                        if dispatched or attempted is not None or isinstance(exc, (TransportUnavailableError, OSError)):
+                            raise _EndStopUnconfirmed(str(exc)) from exc
+                        raise
                     if not dispatched and attempted is None and on_stop is not None:
                         on_stop()
                     result = {"session_id": snap.session_id, "state": snap.state.value}
@@ -498,6 +505,7 @@ class _SessionActorLifecycleMixin:
                     f"SessionHost stop was not confirmed for launch {reg.launch_id}"
                 )
         if end_registration is not None:
+            actor._preserve_end_ownership = True
             await quiesce()
             await actor._close_local_connection()
         actor._registration = None

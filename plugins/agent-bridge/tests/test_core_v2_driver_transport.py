@@ -529,7 +529,9 @@ async def test_strict_listing_never_filters_live_hints_using_a_different_namespa
     monkeypatch.setattr(venue, "_ensure_bundle", bundle)
     monkeypatch.setattr(venue, "_run_remote", run)
     if namespace_present:
-        assert [reg.launch_id for reg in await venue.list_registrations_for_end("sess-1")] == [_LAUNCH_ID]
+        regs = await venue.list_registrations_for_end("sess-1")
+        assert [reg.launch_id for reg in regs] == [_LAUNCH_ID] and not inspected
+        assert not await venue.confirm_end_absence("sess-1", regs[0])
         assert inspected
     else:
         with pytest.raises(TransportUnavailableError, match="instance-unreadable"):

@@ -745,8 +745,9 @@ that read-only capability cannot qualify the end. A keyed idle end does not
 reattach a live Host that lacks an independent ACP observer. Before stop
 admission a retry can continue only against the original launch. After an
 unconfirmed stop it checks absence and settles cleanup without sending another
-stop. It cannot inherit a replacement. Regular and native exact end release
-the worktree assignment in the successful deletion transaction.
+stop. A retained current Host claim or hint cannot prove absence from PID
+death alone. A retry cannot inherit a replacement. Regular and native exact
+end release the worktree assignment in the successful deletion transaction.
 If a zero-turn idle sweep has already confirmed its stop, later sweeps can
 retry retirement after observers leave without stopping the Host again.
 

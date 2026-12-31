@@ -244,7 +244,7 @@ def test_strict_list_requires_a_matching_published_host_identity(home: Path, cap
     status, permissive = _cli(argv, capsys)
     assert status == 0 and bool(permissive["hints"]) == (difference not in ("missing", "spent")) and permissive["claims"]
     status, strict = _cli([*argv, "--require-complete"], capsys)
-    if difference in ("none", "spent"):
+    if difference == "none":
         assert status == 0 and strict == permissive
     else:
         assert (status, strict["error"]) == (2, "bad-registration")

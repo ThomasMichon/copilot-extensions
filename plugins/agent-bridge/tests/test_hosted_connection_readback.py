@@ -253,6 +253,11 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
         async def setup_not_yet(*_args: object, **_kwargs: object) -> bool:
             raise OSError("fixture: forward setup is pending")
 
+        async def hold_drain() -> None:
+            await asyncio.Event().wait()
+
+        drain = asyncio.create_task(hold_drain())
+        actor._drain_task = drain
         monkeypatch.setattr(transport, "list_registrations", empty)
         with monkeypatch.context() as patch:
             patch.setattr(transport, "stop_exact_host", setup_not_yet, raising=False)
@@ -263,10 +268,28 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
             pending = engine._store.get(scope="session:known-end", dedup_key="known-end")
             assert pending is not None and pending.status.value == "pending" and pending.result is None
             assert not transport.stops and actor.driver is not None
-        snap = await actor._stop_for_end(
-            dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None, require_incumbent=False,
-        )
+            assert not drain.done() and not actor._preserve_end_ownership
+
+        async def close_not_yet() -> None:
+            raise RuntimeError("fixture: incumbent close is pending after stop")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(actor.driver, "close", close_not_yet, raising=False)
+            with pytest.raises(TransportUnavailableError, match="incumbent close is pending"):
+                await actor._stop_for_end(
+                    dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None, require_incumbent=False,
+                )
+            pending = engine._store.get(scope="session:known-end", dedup_key="known-end")
+            assert pending is not None and pending.status.value == "pending" and pending.result is not None
+            assert not transport.registrations and drain.cancelled()
+
+        async def confirm(_sid: str, reg: HostRegistration | None) -> bool:
+            return reg is not None and reg.launch_id == connected.launch_id and not transport.registrations
+
+        monkeypatch.setattr(transport, "confirm_end_absence", confirm, raising=False)
+        snap = await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
         assert snap.state is SessionState.STOPPED and not transport.registrations
+        assert int(transport.stops) == 1
     finally:
         await engine.shutdown()
 
