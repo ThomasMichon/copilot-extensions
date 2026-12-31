@@ -498,7 +498,7 @@ async def test_spoke_runtime_uploads_semantic_changes_lease_renewals_and_invalid
         assert local_only is True
         if current["fail"]:
             raise RuntimeError("local inventory boom")
-        return current["report"]
+        return dict(current["report"])
 
     ws = _InMemoryWs()
 

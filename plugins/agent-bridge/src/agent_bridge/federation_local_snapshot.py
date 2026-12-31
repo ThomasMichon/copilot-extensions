@@ -204,6 +204,8 @@ async def local_bridge_inventory(
     report = validate_report(raw)
     elapsed = max(0.0, finished - started)
     offset = report.get("freshness_sample_offset_s")
-    if type(offset) in (int, float) and 0.0 <= float(offset) <= elapsed:
-        elapsed = max(0.0, elapsed - float(offset))
+    if isinstance(offset, (int, float)) and not isinstance(offset, bool):
+        offset_s = float(offset)
+        if 0.0 <= offset_s <= elapsed:
+            elapsed = max(0.0, elapsed - offset_s)
     return report, elapsed, finished

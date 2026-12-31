@@ -28,16 +28,18 @@ def effective_renew_interval(report: dict[str, Any], default_s: float) -> float:
             if not isinstance(src, dict):
                 continue
             budget = src.get("budget_s")
-            if type(budget) in (int, float) and float(budget) > 0:
+            if isinstance(budget, (int, float)) and not isinstance(budget, bool):
                 val = float(budget)
-                min_budget = val if min_budget is None else min(min_budget, val)
+                if val > 0:
+                    min_budget = val if min_budget is None else min(min_budget, val)
             if name == "worktrees" and isinstance(children := src.get("sources"), dict):
                 for child in children.values():
                     if isinstance(child, dict):
                         cb = child.get("budget_s")
-                        if type(cb) in (int, float) and float(cb) > 0:
+                        if isinstance(cb, (int, float)) and not isinstance(cb, bool):
                             val = float(cb)
-                            min_budget = val if min_budget is None else min(min_budget, val)
+                            if val > 0:
+                                min_budget = val if min_budget is None else min(min_budget, val)
     if min_budget is None:
         return default_s
     return min(default_s, max(0.5, min_budget * 0.5))

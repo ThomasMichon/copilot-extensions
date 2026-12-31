@@ -111,18 +111,19 @@ def extract_source_ages(report: dict[str, Any]) -> dict[str, float]:
         if not isinstance(src, dict):
             continue
         age = src.get("age_seconds")
-        if type(age) in (int, float) and 0.0 <= float(age) <= sys.float_info.max:
-            ages[name] = float(age)
+        if isinstance(age, (int, float)) and not isinstance(age, bool):
+            age_f = float(age)
+            if 0.0 <= age_f <= sys.float_info.max:
+                ages[name] = age_f
         if name == "worktrees" and isinstance(children := src.get("sources"), dict):
             for child_name, child_src in children.items():
                 if not isinstance(child_src, dict):
                     continue
                 child_age = child_src.get("age_seconds")
-                if (
-                    type(child_age) in (int, float)
-                    and 0.0 <= float(child_age) <= sys.float_info.max
-                ):
-                    ages[f"worktrees.{child_name}"] = float(child_age)
+                if isinstance(child_age, (int, float)) and not isinstance(child_age, bool):
+                    child_age_f = float(child_age)
+                    if 0.0 <= child_age_f <= sys.float_info.max:
+                        ages[f"worktrees.{child_name}"] = child_age_f
     return ages
 
 
