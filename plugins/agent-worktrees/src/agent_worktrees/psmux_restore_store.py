@@ -88,15 +88,24 @@ class RestoreReceiptStore:
         )
 
     def _write_temp(self, entry: dict[str, Any]) -> Path:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".receipt-", suffix=".tmp", dir=str(self.directory),
-        )
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".receipt-", suffix=".tmp", dir=str(self.directory),
+            )
+        except OSError as exc:
+            raise ReceiptStoreError(f"Could not create restore receipt temp file: {exc}") from exc
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 json.dump(entry, handle, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
+        except OSError as exc:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise ReceiptStoreError(f"Could not write restore receipt temp file: {exc}") from exc
         except BaseException:
             try:
                 os.unlink(tmp_name)

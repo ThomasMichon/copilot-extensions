@@ -31,21 +31,6 @@ _NON_INTERACTIVE_FLAGS = frozenset({
 })
 
 
-def _bash_command_index(command: Sequence[str], *, start: int = 0) -> int | None:
-    index = start + 1
-    while index < len(command):
-        arg = command[index]
-        if not arg.startswith("-") or arg == "--":
-            break
-        if arg in {"-o", "-O", "--rcfile", "--init-file"}:
-            index += 2
-            continue
-        if not arg.startswith("--") and "c" in arg[1:]:
-            return index + 1
-        index += 1
-    return None
-
-
 def _extract_setup_sh_args(tokens: Sequence[str]) -> list[str] | None:
     setup_values = SETUP_VALUE_OPTIONS | {"--execution-directory"}
     result: list[str] = []
@@ -136,9 +121,6 @@ def extract_native_copilot_args(command: Sequence[str]) -> list[str] | None:
     if executable == "copilot":
         return tokens[start + 1:]
     if executable == "bash" and start + 1 < len(tokens):
-        script = _bash_command_index(tokens, start=start)
-        if script is not None:
-            return tokens[script + 2:]
         if PureWindowsPath(tokens[start + 1]).name == "default-setup.sh":
             return _extract_setup_sh_args(tokens[start + 2:])
     return None
@@ -221,6 +203,48 @@ def check_other_namespace_conflict(
     return None
 
 
+def supports_automatic_restore(
+    command: list[str],
+    record_path: Any,
+    *,
+    environment: dict[str, str] | None = None,
+    mux: bool = True,
+) -> bool:
+    """Read-only prerequisite probe matching ``deferred_command(..., automatic_restore=True)``."""
+    from . import launch_seed_exec
+
+    return (
+        launch_seed_exec._native_setup_command(
+            command, record_path, seed_id=None, admission_only=True,
+            preserve_seed_id=None, native_resume_session=None,
+            automatic_restore=True, correlation=None, copy_only=False,
+            environment=environment, mux=mux, dry_run=True,
+        )
+        is not None
+    )
+
+
+def embody_dead_pane_target_matches(
+    *,
+    dead_pane_present: bool,
+    record: Any,
+    admitted_record: Any,
+    profile_resume: str | None,
+    admitted_resume: str | None,
+    initial_occupancy: Any,
+    admitted_occupancy: Any,
+) -> bool:
+    """Require fenced dead-pane retirement to match the exact preflight-qualified target."""
+    return bool(
+        dead_pane_present
+        and record is not None
+        and getattr(admitted_record, "creation_nonce", "") == getattr(record, "creation_nonce", "")
+        and admitted_resume == profile_resume
+        and admitted_occupancy.incarnation == initial_occupancy.incarnation
+        and frozenset(admitted_occupancy.pane_ids) == frozenset(initial_occupancy.pane_ids)
+    )
+
+
 def already_attempted_result(
     decision: dict[str, Any],
     prior_state: Any,
@@ -254,6 +278,8 @@ def prepare_restore_under_admission(
     kill_pane: Any,
     retire_fn: Any,
     expected_record: Any | None = None,
+    expected_dead_incarnation: str | None = None,
+    expected_dead_panes: list[str] | None = None,
     prepared: Any | None = None,
 ) -> tuple[Any | None, dict[str, Any], Any | None, dict[str, Any] | None]:
     """Hold ``launch_admission.guard`` across bounded revalidation, durable receipt reservation, and retirement."""
@@ -296,11 +322,34 @@ def prepare_restore_under_admission(
         dead_panes = recheck.get("dead_mux_panes")
         dead_incarnation = recheck.get("dead_mux_incarnation")
         needs_retire = bool(isinstance(dead_panes, list) and dead_panes and isinstance(dead_incarnation, str))
-        reserve_detail = "retiring-dead-pane" if needs_retire else "launch-dispatched"
+        if needs_retire:
+            assert isinstance(dead_panes, list) and isinstance(dead_incarnation, str)
+            if (
+                not expected_dead_panes
+                or expected_dead_incarnation != dead_incarnation
+                or set(str(p) for p in dead_panes) != set(str(p) for p in expected_dead_panes)
+            ):
+                return None, recheck, None, {
+                    **recheck, "ok": False, "restored": False, "dry_run": False,
+                    "resume_epoch": resume_epoch, "reason": "dead_pane_target_changed_retry_preflight",
+                }
+        reserve_detail = "pre-retire-reserved" if needs_retire else "launch-dispatched"
         try:
             reserved, receipt_entry = store.reserve_uncertain(
                 worktree_id, head_id, resume_epoch, detail=reserve_detail,
             )
+            if (
+                not reserved
+                and receipt_entry.get("state") == "uncertain"
+                and receipt_entry.get("detail") == "pre-retire-reserved"
+            ):
+                # Prior process crashed before sending any retirement command; reclaim safely under admission.
+                store.release_if_detail(
+                    worktree_id, head_id, resume_epoch, expected_detail="pre-retire-reserved",
+                )
+                reserved, receipt_entry = store.reserve_uncertain(
+                    worktree_id, head_id, resume_epoch, detail=reserve_detail,
+                )
         except receipt_error_cls:
             return None, recheck, None, {
                 **recheck, "ok": False, "restored": False, "dry_run": False,
@@ -312,10 +361,19 @@ def prepare_restore_under_admission(
             )
         if needs_retire:
             assert isinstance(dead_panes, list) and isinstance(dead_incarnation, str)
-            dispatched: list[bool] = []
+            dispatch_state: dict[str, bool] = {"sent": False, "confirmed_refused": False, "receipt_error": False}
 
-            def _mark_dispatched() -> None:
-                dispatched.append(True)
+            def _on_before_dispatch() -> bool:
+                try:
+                    store.mark_detail(worktree_id, head_id, resume_epoch, detail="retire-dispatched")
+                except receipt_error_cls:
+                    dispatch_state["receipt_error"] = True
+                    return False
+                dispatch_state["sent"] = True
+                return True
+
+            def _on_confirmed_refused() -> None:
+                dispatch_state["confirmed_refused"] = True
 
             retired, retire_reason = retire_fn(
                 worktree_id,
@@ -323,12 +381,26 @@ def prepare_restore_under_admission(
                 expected_pane_ids=frozenset(str(p) for p in dead_panes),
                 observe_mux=observe_mux,
                 kill_pane=kill_pane,
-                on_dispatched=_mark_dispatched,
+                namespace_verified=True,
+                on_before_dispatch=_on_before_dispatch,
+                on_confirmed_refused=_on_confirmed_refused,
             )
             if not retired:
-                if not dispatched:
+                if dispatch_state["receipt_error"]:
                     store.release_if_detail(
-                        worktree_id, head_id, resume_epoch, expected_detail="retiring-dead-pane",
+                        worktree_id, head_id, resume_epoch, expected_detail="pre-retire-reserved",
+                    )
+                    return None, recheck, None, {
+                        **recheck, "ok": False, "restored": False, "dry_run": False,
+                        "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
+                    }
+                if not dispatch_state["sent"]:
+                    store.release_if_detail(
+                        worktree_id, head_id, resume_epoch, expected_detail="pre-retire-reserved",
+                    )
+                elif dispatch_state["confirmed_refused"]:
+                    store.release_if_detail(
+                        worktree_id, head_id, resume_epoch, expected_detail="retire-dispatched",
                     )
                 else:
                     try:

@@ -199,11 +199,9 @@ def copied_setup_command(command: list[str], record_path: Path) -> list[str]:
 def _native_setup_command(
     command: list[str], record_path: Path, *, seed_id: str | None,
     admission_only: bool, preserve_seed_id: str | None, native_resume_session: str | None,
-    automatic_restore: bool = False,
-    correlation: launch_execution.Correlation | None,
-    copy_only: bool = False,
-    environment: dict[str, str] | None = None,
-    mux: bool = False,
+    automatic_restore: bool = False, correlation: launch_execution.Correlation | None,
+    copy_only: bool = False, environment: dict[str, str] | None = None,
+    mux: bool = False, dry_run: bool = False,
 ) -> list[str] | None:
     if not command:
         return None
@@ -222,13 +220,11 @@ def _native_setup_command(
         inner = _native_setup_command(
             command[delimiter + 1:], record_path, seed_id=seed_id, admission_only=admission_only,
             preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
-            automatic_restore=automatic_restore,
-            correlation=correlation, copy_only=copy_only,
-            environment=environment,
-            mux=mux,
+            automatic_restore=automatic_restore, correlation=correlation, copy_only=copy_only,
+            environment=environment, mux=mux, dry_run=dry_run,
         )
-        if inner is None:
-            return None
+        if inner is None or dry_run:
+            return inner
         copied_setup = Path(inner[cast(int, _script_index(inner))])
         return [
             *command[:outer], str(copied_setup.with_name("launch-command" + suffix)),
@@ -278,6 +274,9 @@ def _native_setup_command(
             encoding="utf-8-sig",
         ).splitlines():
             return None
+
+    if dry_run:
+        return list(command)
 
     prepared = session_shell.prepare(
         record_path.absolute(), script.absolute(),

@@ -59,6 +59,8 @@ from .dead_pane_args import (
     already_attempted_result as already_attempted_result,
     check_other_namespace_conflict as check_other_namespace_conflict,
     check_prepared_native_arguments as check_prepared_native_arguments,
+    embody_dead_pane_target_matches as embody_dead_pane_target_matches,
+    supports_automatic_restore as supports_automatic_restore,
 )
 from .session_end_helpers import parse_psmux_major_minor
 from .session_liveness import session_liveness
@@ -345,19 +347,19 @@ def _read_psmux_rendezvous(
     return port_path, key_path, port_raw, key_raw, int(port_text), key
 
 
-def verify_running_server_version(
+def _verify_rendezvous_endpoint(
     session_name: str,
     *,
     expected_incarnation: str,
     namespace: str | None = None,
     deadline: float | None = None,
-) -> str | None:
-    """Read-only server capability probe: require matching incarnation and PSMux 3.4+."""
+) -> tuple[int, str, str | None]:
+    """Read `.port`/`.key` ONCE and verify matching incarnation + PSMux 3.4+ on that endpoint."""
     if not _valid_incarnation(expected_incarnation):
-        return "mux-server-version-unsupported"
+        return 0, "", "mux-server-version-unsupported"
     rendezvous = _read_psmux_rendezvous(session_name, namespace=namespace)
     if rendezvous is None:
-        return "mux-server-version-unsupported"
+        return 0, "", "mux-server-version-unsupported"
     port_path, key_path, port_raw, key_raw, port, key = rendezvous
     eff_deadline = deadline if deadline is not None else (time.monotonic() + 2.0)
     identity_body = _tcp_exchange(
@@ -366,22 +368,37 @@ def verify_running_server_version(
         deadline=eff_deadline,
     )
     if identity_body is None:
-        return "mux-server-version-unsupported"
+        return 0, "", "mux-server-version-unsupported"
     lines = [line for line in identity_body.splitlines() if line]
     if len(lines) != 1:
-        return "mux-server-version-unsupported"
+        return 0, "", "mux-server-version-unsupported"
     parts = lines[0].split("\t")
     if len(parts) != 3 or parts[0] != session_name or parts[1] != expected_incarnation:
-        return "mux-server-identity-mismatch"
+        return 0, "", "mux-server-identity-mismatch"
     parsed_version = parse_psmux_major_minor(parts[2])
     if parsed_version is None or parsed_version < (3, 4):
-        return "mux-server-version-unsupported"
+        return 0, "", "mux-server-version-unsupported"
     try:
         if port_path.read_bytes() != port_raw or key_path.read_bytes() != key_raw:
-            return "mux-server-identity-mismatch"
+            return 0, "", "mux-server-identity-mismatch"
     except OSError:
-        return "mux-server-version-unsupported"
-    return None
+        return 0, "", "mux-server-version-unsupported"
+    return port, key, None
+
+
+def verify_running_server_version(
+    session_name: str,
+    *,
+    expected_incarnation: str,
+    namespace: str | None = None,
+    deadline: float | None = None,
+) -> str | None:
+    """Read-only server capability probe: require matching incarnation and PSMux 3.4+."""
+    _port, _key, err = _verify_rendezvous_endpoint(
+        session_name, expected_incarnation=expected_incarnation,
+        namespace=namespace, deadline=deadline,
+    )
+    return err
 
 
 def _associated_unreadable_process_blocker(
@@ -650,32 +667,28 @@ def _default_kill_pane(
     mux: str = "psmux",
     namespace: str | None = None,
     deadline: float | None = None,
+    on_before_dispatch: Callable[[], bool] | None = None,
+    on_confirmed_refused: Callable[[], None] | None = None,
 ) -> bool:
-    """Atomically retire one verified dead pane directly on its PSMux 3.4+ TCP endpoint.
-
-    Uses ONE server-atomic ``if-shell -t <pane_id> -F`` guarded by both
-    ``session_attached == 0`` and ``pane_dead == 1`` over the verified server's
-    authenticated loopback TCP socket (``cmd.exe /d /c exit 0`` disables AutoRun).
-    """
+    """Atomically retire one verified dead pane on its single verified PSMux 3.4+ TCP endpoint."""
     del mux, sole_pane
     eff_deadline = deadline if deadline is not None else (time.monotonic() + 2.0)
     if not _valid_incarnation(expected_incarnation) or not _PANE_ID_RE.fullmatch(pane_id):
         return False
-    if verify_running_server_version(
+    port, key, err = _verify_rendezvous_endpoint(
         session_name, expected_incarnation=expected_incarnation,
         namespace=namespace, deadline=eff_deadline,
-    ) is not None:
+    )
+    if err is not None:
         return False
-    rendezvous = _read_psmux_rendezvous(session_name, namespace=namespace)
-    if rendezvous is None:
-        return False
-    _port_path, _key_path, _port_raw, _key_raw, port, key = rendezvous
     orig_opt_reply = _tcp_exchange(
         port, key, f"show-options -p -t {pane_id} -v remain-on-exit", deadline=eff_deadline,
     )
     if orig_opt_reply is None or "ERROR:" in orig_opt_reply:
         return False
     orig_opt = orig_opt_reply.strip()
+    if on_before_dispatch is not None and not on_before_dispatch():
+        return False
     guard = "#{&&:#{==:#{session_attached},0},#{==:#{pane_dead},1}}"
     retire_cmd = (
         f'if-shell -t {pane_id} -F "{guard}" '
@@ -687,13 +700,20 @@ def _default_kill_pane(
     retire_reply = _tcp_exchange(port, key, retire_cmd, deadline=eff_deadline)
     if retire_reply is not None and retire_reply.strip() == "RETIRED":
         return True
-    if retire_reply is None or retire_reply.strip() != "REFUSED":
-        restore_cmd = (
+    if retire_reply is not None and retire_reply.strip() == "REFUSED":
+        if on_confirmed_refused is not None:
+            on_confirmed_refused()
+        return False
+    # Only roll back if the server explicitly returned an ERROR proving set-option ran
+    # and respawn failed, still guarded so a newly live/attached pane is never modified.
+    if retire_reply is not None and "ERROR:" in retire_reply:
+        restore_opt = (
             f"set-option -p -t {pane_id} remain-on-exit {orig_opt}"
             if orig_opt in {"on", "off", "failed"}
             else f"set-option -p -u -t {pane_id} remain-on-exit"
         )
-        _tcp_exchange(port, key, restore_cmd, deadline=eff_deadline)
+        rollback_cmd = f'if-shell -t {pane_id} -F "{guard}" "{restore_opt}" "display-message -p SKIP"'
+        _tcp_exchange(port, key, rollback_cmd, deadline=eff_deadline)
     return False
 
 
@@ -708,7 +728,9 @@ def retire_dead_psmux_session(
     namespace: str | None = None,
     confirm_timeout_s: float = 2.5,
     poll_s: float = 0.05,
-    on_dispatched: Callable[[], None] | None = None,
+    namespace_verified: bool = False,
+    on_before_dispatch: Callable[[], bool] | None = None,
+    on_confirmed_refused: Callable[[], None] | None = None,
 ) -> tuple[bool, str]:
     """Re-verify exact incarnation/deadness/zero-clients and atomically retire dead pane(s)."""
     if namespace is None and observe_mux is None and _driver_psmux_namespace():
@@ -719,13 +741,14 @@ def retire_dead_psmux_session(
         return False, "unverified-dead-pane-identity"
     session_name = sessions.mux_session_name(worktree_id)
     deadline = time.monotonic() + max(0.05, float(confirm_timeout_s))
-    if namespace is None and observe_mux is None:
+    if not namespace_verified and namespace is None and observe_mux is None:
         rem = deadline - time.monotonic()
         if rem <= 0:
             return False, "retire-deadline-exceeded"
         if ns_reason := check_other_namespace_conflict(session_name, timeout=rem):
             return False, ns_reason
     remaining_expected = set(expected_pane_ids)
+    any_dispatched = False
 
     def _observe() -> PaneOccupancy:
         rem = deadline - time.monotonic()
@@ -759,13 +782,18 @@ def retire_dead_psmux_session(
         pane_id = sorted(current_ids)[0]
         sole_pane = len(current_ids) == 1
         if kill_pane is None:
+            first_refused = on_confirmed_refused if not any_dispatched else None
             killed = _default_kill_pane(
                 session_name, pane_id,
                 expected_incarnation=expected_incarnation,
                 sole_pane=sole_pane, mux=mux, namespace=namespace,
                 deadline=deadline,
+                on_before_dispatch=on_before_dispatch if not any_dispatched else None,
+                on_confirmed_refused=first_refused,
             )
         else:
+            if not any_dispatched and on_before_dispatch is not None and not on_before_dispatch():
+                return False, "kill-pane-failed"
             killed = kill_pane(session_name, pane_id)
         try:
             reap_audit.record(
@@ -779,8 +807,7 @@ def retire_dead_psmux_session(
             pass
         if not killed:
             return False, "kill-pane-failed"
-        if on_dispatched is not None:
-            on_dispatched()
+        any_dispatched = True
         while True:
             after = _observe()
             if after.status == "absent":
@@ -822,42 +849,23 @@ def retire_dead_psmux_session(
 
 
 def embody_dead_pane_intent_error(
-    wt_id: str,
-    *,
-    make_new: bool,
-    anchor_mode: bool,
-    fresh: bool,
-    seed: object,
-    acquisition: object,
-    extra: object = None,
+    wt_id: str, *, make_new: bool, anchor_mode: bool, fresh: bool, seed: object, acquisition: object, extra: object = None,
 ) -> str | None:
-    """Restrict dead-pane replacement in ``embody`` to seedless same-head recovery."""
     if make_new or anchor_mode or fresh or seed or acquisition or extra:
-        return (
-            f"positively dead PSMux pane occupies wt-{wt_id}; automatic dead-pane "
-            "replacement is restricted to seedless same-head recovery"
-        )
+        return f"positively dead PSMux pane occupies wt-{wt_id}; automatic dead-pane replacement is restricted to seedless same-head recovery"
     return None
 
 
 def embody_unknown_occupancy_error(wt_id: str, occupancy: PaneOccupancy) -> str:
-    return (
-        f"cannot verify Windows PSMux pane liveness for wt-{wt_id} "
-        f"({occupancy.reason or 'unknown'}); refusing to reuse or replace"
-    )
+    return f"cannot verify Windows PSMux pane liveness for wt-{wt_id} ({occupancy.reason or 'unknown'}); refusing to reuse or replace"
 
 
 def evaluate_restore_present_mux(
-    record: tracking.WorktreeRecord,
-    mux_obs: Observation,
-    *,
-    snapshot: Any,
+    record: tracking.WorktreeRecord, mux_obs: Observation, *, snapshot: Any,
     checkout_blocker: Callable[[str], str | None] = _default_checkout_blocker,
     observe_with_pid: Callable[[str], Observation] | None = None,
     check_creation_binary: Callable[[], str | None] | None = None,
-    namespace: str | None = None,
-    allow_dead_pane_recovery: bool = False,
-    fast_fenced: bool = False,
+    namespace: str | None = None, allow_dead_pane_recovery: bool = False, fast_fenced: bool = False,
 ) -> tuple[str | None, dict[str, Any]]:
     """Classify a ``present`` PSMux observation for ``restore-mux`` (fail-closed)."""
     occupancy = classify_observation(mux_obs)
@@ -940,49 +948,30 @@ def evaluate_restore_present_mux(
 
 
 def check_embody_occupancy_gate(
-    wt_id: str,
-    *,
-    make_new: bool,
-    anchor_mode: bool,
-    fresh: bool,
-    seed: object,
-    acquisition: object,
-    extra: object = None,
+    wt_id: str, *, make_new: bool, anchor_mode: bool, fresh: bool, seed: object, acquisition: object, extra: object = None,
 ) -> tuple[PaneOccupancy, str | None]:
-    """Inspect ``embody`` mux occupancy and reject unknown or ineligible dead-pane intents."""
     occ = embody_mux_occupancy(wt_id)
     if occ.status == "unknown":
         return occ, embody_unknown_occupancy_error(wt_id, occ)
     if occ.status == "all-dead":
-        return occ, embody_dead_pane_intent_error(
-            wt_id, make_new=make_new, anchor_mode=anchor_mode, fresh=fresh,
-            seed=seed, acquisition=acquisition, extra=extra,
-        )
+        return occ, embody_dead_pane_intent_error(wt_id, make_new=make_new, anchor_mode=anchor_mode, fresh=fresh, seed=seed, acquisition=acquisition, extra=extra)
     return occ, None
 
 
 def prepare_restore_under_admission(
-    worktree_id: str,
-    yaml_path: Path,
-    head_id: str,
-    resume_epoch: int,
-    *,
-    store: Any,
-    receipt_error_cls: type[Exception],
-    evaluate: Callable[[tracking.WorktreeRecord], dict[str, Any]],
-    observe_mux: Callable[..., Observation],
-    kill_pane: Callable[..., bool] | None,
-    expected_record: tracking.WorktreeRecord | None = None,
-    prepared: Any | None = None,
+    worktree_id: str, yaml_path: Path, head_id: str, resume_epoch: int, *, store: Any,
+    receipt_error_cls: type[Exception], evaluate: Callable[[tracking.WorktreeRecord], dict[str, Any]],
+    observe_mux: Callable[..., Observation], kill_pane: Callable[..., bool] | None,
+    expected_record: tracking.WorktreeRecord | None = None, expected_dead_incarnation: str | None = None,
+    expected_dead_panes: list[str] | None = None, prepared: Any | None = None,
 ) -> tuple[tracking.WorktreeRecord | None, dict[str, Any], Any | None, dict[str, Any] | None]:
     from . import dead_pane_args
 
     return dead_pane_args.prepare_restore_under_admission(
-        worktree_id, yaml_path, head_id, resume_epoch,
-        store=store, receipt_error_cls=receipt_error_cls, evaluate=evaluate,
-        observe_mux=observe_mux, kill_pane=kill_pane,
-        retire_fn=retire_dead_psmux_session,
-        expected_record=expected_record, prepared=prepared,
+        worktree_id, yaml_path, head_id, resume_epoch, store=store, receipt_error_cls=receipt_error_cls,
+        evaluate=evaluate, observe_mux=observe_mux, kill_pane=kill_pane, retire_fn=retire_dead_psmux_session,
+        expected_record=expected_record, expected_dead_incarnation=expected_dead_incarnation,
+        expected_dead_panes=expected_dead_panes, prepared=prepared,
     )
 
 

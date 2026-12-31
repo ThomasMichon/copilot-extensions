@@ -303,8 +303,6 @@ def _prepare_same_head_restore(
     ), head_session_id)
     if arg_err := dead_pane_recovery.check_prepared_native_arguments(command, expected_head=head_session_id):
         return None, arg_err
-    if not materialize:
-        return None, None
     env = cli._apply_assignment_env(
         cli._build_env(
             selection.profile, cli._repo_session_env(config, record.worktree_path),
@@ -314,6 +312,10 @@ def _prepare_same_head_restore(
     )
     session_driver.apply_saved(env, record)
     yaml_path = cfg.tracking_dir(record.repo) / f"{record.worktree_id}.yaml"
+    if not materialize:
+        if not dead_pane_recovery.supports_automatic_restore(command, yaml_path, environment=env, mux=True):
+            return None, "automatic_restore_native_setup_unsupported"
+        return None, None
     admitted_command = launch_seed_exec.deferred_command(
         command, yaml_path, admission_only=True, native_resume_session=head_session_id,
         automatic_restore=True, environment=env, mux=True,
@@ -477,7 +479,9 @@ def restore_worktree_mux(
                 **decision, "ok": False, "restored": False, "dry_run": dry_run,
                 "resume_epoch": resume_epoch, "reason": "receipt_store_unavailable",
             }
-        if prior is not None:
+        if prior is not None and not (
+            not dry_run and prior.get("state") == "uncertain" and prior.get("detail") == "pre-retire-reserved"
+        ):
             return dead_pane_recovery.already_attempted_result(
                 decision, prior.get("state"), dry_run=dry_run, resume_epoch=resume_epoch,
             )
@@ -521,7 +525,10 @@ def restore_worktree_mux(
                         allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
                     ),
                     observe_mux=observe_mux, kill_pane=kill_dead_pane,
-                    expected_record=record if use_default_launcher else None, prepared=prepared,
+                    expected_record=record if use_default_launcher else None,
+                    expected_dead_incarnation=decision.get("dead_mux_incarnation"),
+                    expected_dead_panes=decision.get("dead_mux_panes"),
+                    prepared=prepared,
                 )
                 if early is not None or fresh is None:
                     return {"contract": CONTRACT, **(early or {**recheck, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch})}

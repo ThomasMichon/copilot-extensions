@@ -94,19 +94,35 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
     dead_script = tmp_path / "dead_child.py"
     dead_script.write_text("import time\ntime.sleep(1.5)\nraise SystemExit(1)\n", encoding="utf-8")
 
+    owned_endpoints: list[tuple[str, str, int, str, str]] = []
+
+    def _record_owned(target_ns: str, sess: str) -> None:
+        base = f"{target_ns}__{sess}"
+        port = int((mux_data / f"{base}.port").read_text(encoding="ascii").strip())
+        key = (mux_data / f"{base}.key").read_text(encoding="utf-8").strip()
+        ident = dpr._tcp_exchange(
+            port, key, "display-message -p '#{session_name}\t#{session_id}:#{session_created}'", timeout=2.0,
+        )
+        assert ident is not None and ident.strip().startswith(f"{sess}\t"), f"failed to verify fixture server {sess}: {ident!r}"
+        incarnation = ident.strip().split("\t", 1)[1]
+        owned_endpoints.append((target_ns, sess, port, key, incarnation))
+
     try:
-        # 1. Start a live sibling in ns AND a live SAME-NAME session in other_ns!
+        # 1. Start a live sibling in ns (with remain-on-exit on) AND a live SAME-NAME session in other_ns!
         live_proc = _run_psmux(
             "new-session", "-d", "-s", live_sess, "-P", "-F", "#{pane_id}",
             sys.executable, str(live_script),
         )
         assert live_proc.returncode == 0, live_proc.stdout + live_proc.stderr
+        _record_owned(ns, live_sess)
+        assert _run_psmux("set-option", "-t", live_sess, "remain-on-exit", "on").returncode == 0
         same_name_other = _run_psmux_ns(
             other_ns_args,
             "new-session", "-d", "-s", dead_sess, "-P", "-F", "#{pane_id}",
             sys.executable, str(live_script),
         )
         assert same_name_other.returncode == 0, same_name_other.stdout + same_name_other.stderr
+        _record_owned(other_ns, dead_sess)
 
         # 2. Start dead_sess with TWO panes and remain-on-exit on, both exiting non-zero.
         dead_proc = _run_psmux(
@@ -114,6 +130,7 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
             sys.executable, str(dead_script),
         )
         assert dead_proc.returncode == 0, dead_proc.stdout + dead_proc.stderr
+        _record_owned(ns, dead_sess)
         opt = _run_psmux("set-option", "-t", dead_sess, "remain-on-exit", "on")
         assert opt.returncode == 0, opt.stdout + opt.stderr
         split_proc = _run_psmux(
@@ -138,6 +155,18 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         other_occ = dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_other)
         assert other_occ.status == "live", f"Expected live same-name session in other_ns; got {other_occ}"
 
+        # Direct real server-side if-shell guard proof on a LIVE pane (bypassing Python observer):
+        # MUST return False, keep pane live, and leave remain-on-exit unchanged!
+        live_pane_id = live_occ.pane_ids[0]
+        assert dpr._default_kill_pane(
+            live_sess, live_pane_id, expected_incarnation=live_occ.incarnation, namespace=ns,
+        ) is False
+        live_after_direct = dpr.inspect_windows_psmux_occupancy(live_id, observe_mux=_observe_private)
+        assert live_after_direct.status == "live" and live_after_direct.incarnation == live_occ.incarnation
+        live_port, live_key = owned_endpoints[0][2], owned_endpoints[0][3]
+        assert (dpr._tcp_exchange(live_port, live_key, "show-options -v remain-on-exit") or "").strip() == "on"
+        assert (dpr._tcp_exchange(live_port, live_key, f"show-options -p -t {live_pane_id} -v remain-on-exit") or "").strip() != "off"
+
         refused_ok, refused_reason = dpr.retire_dead_psmux_session(
             live_id,
             expected_incarnation=live_occ.incarnation,
@@ -158,7 +187,7 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
             time.sleep(0.1)
         assert pid_reason is None, f"Expected dead pane PID to settle; got {pid_reason}"
 
-        # Atomically retire dead_sess in ns via direct TCP respawn-pane (no -k, no kill-session -t).
+        # Atomically retire dead_sess in ns via direct TCP if-shell respawn-pane (no -k, no kill-session -t).
         t_start = time.monotonic()
         retired_ok, retired_reason = dpr.retire_dead_psmux_session(
             dead_id,
@@ -183,8 +212,10 @@ def test_native_psmux_atomic_dead_pane_retire_preserves_live_sibling(
         other_after = dpr.inspect_windows_psmux_occupancy(dead_id, observe_mux=_observe_other)
         assert other_after.status == "live" and other_after.incarnation == other_occ.incarnation
     finally:
-        for sess in (dead_sess, live_sess):
-            if _run_psmux("has-session", "-t", sess).returncode == 0:
-                _run_psmux("kill-session", "-t", sess)
-        if _run_psmux_ns(other_ns_args, "has-session", "-t", dead_sess).returncode == 0:
-            _run_psmux_ns(other_ns_args, "kill-session", "-t", dead_sess)
+        # Clean up ONLY recorded fixture servers through their verified authenticated endpoints (exact incarnation).
+        for _target_ns, sess, port, key, inc in owned_endpoints:
+            ident = dpr._tcp_exchange(
+                port, key, "display-message -p '#{session_name}\t#{session_id}:#{session_created}'", timeout=1.0,
+            )
+            if ident is not None and ident.strip() == f"{sess}\t{inc}":
+                dpr._tcp_exchange(port, key, "kill-session", timeout=1.0)

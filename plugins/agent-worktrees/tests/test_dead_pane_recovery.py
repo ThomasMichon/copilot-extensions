@@ -393,7 +393,7 @@ def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_
     ) is False
     assert len(sent_refused) == 3  # no rollback needed because REFUSED never ran set-option
 
-    # Unexpected ERROR from respawn inside if-shell restores the pane's original remain-on-exit!
+    # Unexpected ERROR from respawn inside if-shell runs guarded rollback to original remain-on-exit!
     sent_err: list[str] = []
 
     def fake_tcp_err(
@@ -404,7 +404,7 @@ def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_
             return "wt-demo-1234\t$0:100\t3.4.0\n"
         if command.startswith("show-options -p"):
             return "failed\n"
-        if command.startswith("if-shell"):
+        if command.startswith("if-shell") and "respawn-pane" in command:
             return "ERROR: respawn failed\n"
         return ""
 
@@ -412,7 +412,45 @@ def test_default_kill_pane_uses_direct_authenticated_tcp_without_spawning_psmux_
     assert dpr._default_kill_pane(
         "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
     ) is False
-    assert sent_err[-1] == "set-option -p -t %1 remain-on-exit failed"
+    assert "if-shell -t %1 -F" in sent_err[-1] and "set-option -p -t %1 remain-on-exit failed" in sent_err[-1]
+
+    # Ambiguous/lost reply (None) MUST NOT send any rollback!
+    sent_none: list[str] = []
+
+    def fake_tcp_none(
+        port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None,
+    ) -> str | None:
+        sent_none.append(command)
+        if command.startswith("display-message"):
+            return "wt-demo-1234\t$0:100\t3.4.0\n"
+        if command.startswith("show-options -p"):
+            return "on\n"
+        return None
+
+    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_none)
+    assert dpr._default_kill_pane(
+        "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
+    ) is False
+    assert len(sent_none) == 3  # no rollback after ambiguous None reply
+
+    # Rendezvous swapped after identity reply MUST fail before touching the replacement server!
+    swapped_ports: list[int] = []
+
+    def fake_tcp_swap(
+        port: int, key: str, command: str, *, timeout: float = 2.0, deadline: float | None = None,
+    ) -> str | None:
+        swapped_ports.append(port)
+        if command.startswith("display-message"):
+            (tmp_path / "wt-demo-1234.port").write_text("55555\n", encoding="utf-8")
+            return "wt-demo-1234\t$0:100\t3.4.0\n"
+        raise AssertionError("must not send options or respawn after rendezvous swap")
+
+    monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp_swap)
+    assert dpr._default_kill_pane(
+        "wt-demo-1234", "%1", expected_incarnation="$0:100", sole_pane=True,
+    ) is False
+    assert swapped_ports == [45123]
+    (tmp_path / "wt-demo-1234.port").write_text("45123\n", encoding="utf-8")
 
     # Refuses when COPILOT_DRIVER_PSMUX_NAMESPACE is set without explicit namespace scope.
     monkeypatch.setattr(dpr, "_tcp_exchange", fake_tcp)
@@ -1161,6 +1199,9 @@ def test_restore_mux_dry_run_writes_no_shell_files_reserves_receipt_before_retir
     monkeypatch.setattr(dpr, "_default_creation_binary_check", lambda: None)
     monkeypatch.setattr(handoff_cli, "_preflight_launch", lambda *_a, **_k: LaunchPreflight())
     monkeypatch.setattr(handoff_cli, "_build_launch_cmd", lambda *_a, **_k: ["copilot"])
+    monkeypatch.setattr(handoff_cli, "_build_env", lambda *_a, **_k: {})
+    monkeypatch.setattr(handoff_cli, "_repo_session_env", lambda *_a, **_k: {})
+    monkeypatch.setattr(dpr, "supports_automatic_restore", lambda *_a, **_k: True)
     monkeypatch.setattr(
         launch_seed_exec, "deferred_command",
         lambda *_a, **_k: pytest.fail("dry-run must not materialize deferred launch scripts"),
@@ -1257,5 +1298,97 @@ def test_retire_passes_remaining_budget_to_observer_and_restore_all_handles_miss
     assert by_id[r1.worktree_id]["reason"] == "missing_worktree_record"
     assert "hosting refused" in by_id[r2.worktree_id]["reason"]
     assert by_id[r3.worktree_id]["ok"] is True
+
+
+def test_round6_bash_c_refusal_3phase_receipt_target_pinning_and_dry_run_native_capability(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 1. Unrecognized bash -c launcher refuses even when trailing args contain --resume=<head>.
+    bash_c = ["bash", "/scripts/launch-command.sh", "--", "bash", "-c", "copilot --fresh", "_", f"--resume={HEAD_UUID}"]
+    assert dpr.check_prepared_native_arguments(bash_c, expected_head=HEAD_UUID) == "unverified-native-arguments-during-dead-pane-recovery"
+
+    # 2. _write_temp OSError translates to ReceiptStoreError in mark_detail / reserve_uncertain.
+    store = restore.RestoreReceiptStore(tmp_path / "receipts-io")
+    monkeypatch.setattr("tempfile.mkstemp", lambda **_k: (_ for _ in ()).throw(OSError("ENOSPC")))
+    with pytest.raises(restore.ReceiptStoreError):
+        store.mark_detail("wt-1", HEAD_UUID, 1, detail="launch-dispatched")
+    monkeypatch.undo()
+
+    # 3. 3-phase receipt: pre-retire-reserved crash is reclaimable under admission; ambiguous TCP outcome is retained!
+    rec, yaml_path = _make_record(tmp_path)
+    repo = SimpleNamespace(worktree_root=str(tmp_path / "worktrees"), anchor=str(tmp_path / "anchor"), name="demo")
+    fake_cfg = SimpleNamespace(repos={"demo": repo}, default_repo=repo, copilot_profiles=[], profile_assignment=None)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: yaml_path.parent)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: fake_cfg)
+    monkeypatch.setattr(tracking, "_repo_for_record", lambda *_a, **_k: repo)
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: False)
+    monkeypatch.setattr(dpr, "_default_creation_binary_check", lambda: None)
+    snap = restore.LiveMuxSnapshot(
+        worktree_id=rec.worktree_id, project="demo", worktree_path=rec.worktree_path,
+        mux_session=f"wt-{rec.worktree_id}", session_incarnation="$1:100",
+        head_session_id=HEAD_UUID, head_revision=3, creation_nonce="0123456789abcdef",
+        observed_at=100.0,
+    )
+    common: dict[str, Any] = dict(
+        observe_with_pid=lambda _s: _dead_pid_obs(),
+        check_liveness=lambda _sid: "dead",
+        has_conversation=lambda _sid: True,
+        find_bound_copilots=lambda _w, _p: [],
+        find_bridge_worktrees=lambda: set(),
+        checkout_blocker=lambda _p: None,
+    )
+    # Simulated crash after pre-retire-reserved (no command sent): retry under admission reclaims & succeeds!
+    rstore = restore.RestoreReceiptStore(tmp_path / "receipts-3p")
+    rstore.reserve_uncertain(rec.worktree_id, HEAD_UUID, 101, detail="pre-retire-reserved")
+    # Ambiguous failure on dispatch (kill_pane returns False without confirmed refusal) MUST retain uncertain receipt!
+    ambig = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=101,
+        snapshot=snap,
+        receipts=rstore,
+        observe_mux=lambda _s: _dead_obs(),
+        kill_dead_pane=lambda *_a: False,
+        launcher=lambda *_a: pytest.fail("must not launch"),
+        allow_dead_pane_recovery=True,
+        **common,
+    )
+    assert ambig["ok"] is False and ambig["reason"] == "dead_pane_retire_failed:kill-pane-failed"
+    retained = rstore.get(rec.worktree_id, HEAD_UUID, 101)
+    assert retained is not None and retained["state"] == "uncertain" and retained["detail"] == "retire-uncertain"
+
+    # 4. Preflight saw absent, fenced probe sees dead pane -> refuses dead_pane_target_changed_retry_preflight without retiring!
+    seq = iter([Observation("absent"), _dead_obs()])
+    changed = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=102,
+        snapshot=snap,
+        receipts=rstore,
+        observe_mux=lambda _s: next(seq),
+        kill_dead_pane=lambda *_a: pytest.fail("must not retire unqualified dead pane"),
+        launcher=lambda *_a: pytest.fail("must not launch"),
+        allow_dead_pane_recovery=True,
+        **common,
+    )
+    assert changed["ok"] is False and changed["reason"] == "dead_pane_target_changed_retry_preflight"
+
+    # 5. Dry-run checks automatic_restore native setup prerequisite without writing files!
+    monkeypatch.setattr(handoff_cli, "_preflight_launch", lambda *_a, **_k: LaunchPreflight())
+    monkeypatch.setattr(handoff_cli, "_build_launch_cmd", lambda *_a, **_k: ["copilot"])
+    monkeypatch.setattr(handoff_cli, "_build_env", lambda *_a, **_k: {})
+    monkeypatch.setattr(handoff_cli, "_repo_session_env", lambda *_a, **_k: {})
+    monkeypatch.setattr(dpr, "supports_automatic_restore", lambda *_a, **_k: False)
+    dry_unsup = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=103,
+        dry_run=True,
+        snapshot=snap,
+        receipts=rstore,
+        observe_mux=lambda _s: _dead_obs(),
+        allow_dead_pane_recovery=True,
+        **common,
+    )
+    assert dry_unsup["ok"] is False and dry_unsup["reason"] == "automatic_restore_native_setup_unsupported"
+
 
 
