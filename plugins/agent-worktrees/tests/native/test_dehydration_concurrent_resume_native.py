@@ -135,6 +135,14 @@ def qualify_dehydration_concurrent_resume(
         footprint_dir.mkdir(parents=True, exist_ok=True)
         (footprint_dir / "install-footprint").write_text("new\n", encoding="utf-8")
     (profile / ".psmux.conf").write_text("set -g warm off\n", encoding="utf-8")
+    # Stage the real pane-wrapper scripts into profile/.agent-worktrees/bin so
+    # Windows psmux preserves verbatim JSON/quoted arguments without needing
+    # a full Worktree Manager bootstrap.
+    pane_bin = profile / ".agent-worktrees" / "bin"
+    pane_bin.mkdir(parents=True, exist_ok=True)
+    source_bin = Path(__file__).resolve().parents[4] / "worktree-manager" / "bin"
+    for script_name in ("pane-wrapper.ps1", "pane-launch.ps1", "pane-args.ps1"):
+        shutil.copyfile(source_bin / script_name, pane_bin / script_name)
 
     project_name = "native-dehyd"
     worktree_id = "dehyd-live-" + uuid4().hex[:12]

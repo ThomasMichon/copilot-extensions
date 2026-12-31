@@ -1581,7 +1581,7 @@ def _qualify_native_application(
         ], cwd=caller, env=environment, deadline=deadline)
     assert json.loads(described.stdout)["contract"] == "agent-worktrees.native-seed"
     print(f"Application packaged admission checked: {time.monotonic() - started:.2f}s", flush=True)
-    if broker in {"embody", "copilot", "dehydration-resume"}:
+    if broker in {"embody", "copilot"}:
         assert time.monotonic() < deadline, "Public caller preparation exceeded 420 seconds"
         from test_manager_application_launch import _qualify_manager_application as qualify_manager
 
@@ -1593,6 +1593,39 @@ def _qualify_native_application(
             caller_jobs=caller_jobs, replacement_slot=replacement,
             rollback_application=application if replacement is not None else None,
         )
+    elif broker == "dehydration-resume":
+        assert time.monotonic() < deadline, "Application construction exceeded 420 seconds"
+        native_root = tmp_path / "native-dehyd"
+        native_root.mkdir()
+        dehyd_cleanup: list[InstanceCleanupResult] = []
+        try:
+            with daemon_test_lifecycle(
+                owner="worktrees-application-dehydration-fixture",
+                registry_root=tmp_path / "daemon-instances", deadline=time.monotonic() + 240,
+                cleanup_results=dehyd_cleanup,
+            ) as lifecycle:
+                qualified = run_caller_owned(
+                    [sys.executable, "-I", "-B", "-X", "utf8", "-c",
+                     "import os,sys;from pathlib import Path;"
+                     "sys.path[:0]=sys.argv[1:3];"
+                     "from test_dehydration_concurrent_resume_native import qualify_dehydration_concurrent_resume;"
+                     "qualify_dehydration_concurrent_resume(Path(sys.argv[3]),"
+                     "worktrees_python=Path(sys.argv[4]),worktrees_root=Path(sys.argv[5]),"
+                     "worktrees_environment=dict(os.environ))",
+                     str(Path(__file__).parent), str(ROOT / "tools"),
+                     str(native_root), str(python), str(root)],
+                    env={
+                        **environment, **lifecycle,
+                        "COPILOT_EXTENSIONS_TEST_SANDBOX": os.environ["COPILOT_EXTENSIONS_TEST_SANDBOX"],
+                    },
+                    cwd=caller, timeout=240,
+                    max_stdout_bytes=65536, max_stderr_bytes=65536,
+                )
+                print(qualified.stdout, flush=True)
+                assert qualified.returncode == 0, qualified.stdout + qualified.stderr
+        finally:
+            assert all(result.status == "settled" for result in dehyd_cleanup), dehyd_cleanup
+        assert dehyd_cleanup, "The installed dehydration fixture did not admit its owned native processes"
     elif broker:
         assert time.monotonic() < deadline, "Application construction exceeded 300 seconds"
         native_root = tmp_path / "native-flow"
