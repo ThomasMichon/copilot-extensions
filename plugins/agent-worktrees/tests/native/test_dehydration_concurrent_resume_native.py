@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import pytest
@@ -85,7 +85,10 @@ def qualify_dehydration_concurrent_resume(
          with all pre- and post-dehydration turns in one continuous `events.jsonl`.
        - A live `dehydrate` call against the resumed session refuses cleanly.
     """
-    from plugin_test_command_safety import private_mux_args
+    if TYPE_CHECKING:
+        from tools.plugin_test_command_safety import private_mux_args
+    else:
+        from plugin_test_command_safety import private_mux_args
 
     base_env = worktrees_environment if worktrees_environment is not None else dict(os.environ)
     executable = base_env.get("COPILOT_NATIVE_TEST_EXECUTABLE") or os.environ.get("COPILOT_NATIVE_TEST_EXECUTABLE")
@@ -229,10 +232,12 @@ def qualify_dehydration_concurrent_resume(
         )
 
     def run_aw(*args: str, cwd: Path | None = None, timeout: float = 60) -> subprocess.CompletedProcess[str]:
-        return run_caller_owned(
+        # Run under the outer fixture-lifetime owner (daemon_test_lifecycle) instead of
+        # run_caller_owned so detached private mux/Copilot descendants outlive the embody CLI call.
+        return subprocess.run(
             [str(worktrees_console), "--project", project_name, *args],
-            env=environment, cwd=cwd or anchor, timeout=timeout,
-            max_stdout_bytes=65536, max_stderr_bytes=65536,
+            env=environment, cwd=cwd or anchor, capture_output=True, text=True,
+            encoding="utf-8", timeout=timeout, **no_window_kwargs(),
         )
 
     # Create real Git anchor + real linked managed worktree with an unpushed WIP commit.
@@ -476,16 +481,46 @@ def qualify_dehydration_concurrent_resume(
         if reused_callers:
             assert reused_callers[0]["launch_action"] == "reuse"
             assert reused_callers[0]["session"] == target
+        else:
+            refused_rc, refused_reply = refused_callers[0]
+            assert refused_rc == 3, f"Expected admission fence exit code 3, got {refused_rc}: {refused_reply}"
+            assert refused_reply.get("ok") is False
+            assert refused_reply.get("created") in (None, False)
+            assert refused_reply.get("launch_action") in (None, "not-started")
+            reason = str(refused_reply.get("reason") or "")
+            code = str(refused_reply.get("code") or "")
+            err_lower = str(refused_reply.get("error") or "").lower()
+            is_hydration_fence = (
+                reason == "checkout-dehydrated" and code in {"busy", "entry-pending"}
+            )
+            is_admission_fence = any(
+                token in err_lower
+                for token in ("busy", "in progress", "already launching", "admission", "launch lock", "concurrent")
+            )
+            assert is_hydration_fence or is_admission_fence, (
+                f"Unexpected non-contention refusal from concurrent resume caller: {refused_reply}"
+            )
 
-        # Competing dehydrate must NEVER remove the hydrated/live checkout: either refused
-        # or saw already-dehydrated before entry began.
+        # Competing dehydrate must NEVER remove the hydrated/live checkout: either it ran
+        # before entry began (already dehydrated) or returned exit code 1 with an explicit
+        # entry-pending / live-checkout / busy refusal code (never generic code="error").
         dehyd_race = _parse_json_stdout(proc_d.stdout)
+        expected_dehyd_refusal_codes = {
+            "entry-pending", "live-session", "live-process", "busy",
+            "pending-launch", "checkout-in-use", "missing-checkout",
+        }
         if proc_d.returncode == 0:
-            assert dehyd_race.get("already") is True, (
+            assert dehyd_race.get("already") is True and dehyd_race.get("state") == "dehydrated", (
                 f"Competing dehydrate unexpectedly removed live checkout: {dehyd_race}"
             )
         else:
+            assert proc_d.returncode == 1, (
+                f"Expected structured refusal exit code 1 from competing dehydrate; got {proc_d.returncode}: {dehyd_race}"
+            )
             assert dehyd_race.get("complete") is False
+            assert dehyd_race.get("code") in expected_dehyd_refusal_codes, (
+                f"Unexpected competing dehydrate refusal code: {dehyd_race}"
+            )
 
         # Verify strictly ONE running broker, ONE backend execution receipt, and ONE mux pane!
         def _resumed_broker() -> dict[str, Any] | None:

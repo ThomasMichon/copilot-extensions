@@ -980,7 +980,10 @@ def test_actual_provider_support_refuses_before_staging_or_creating_request_stat
         "plugins/agent-worktrees/tests/native/test_native_seed_application.py",
         "plugins/agent-worktrees/tests/native/test_manager_application_launch.py",
         "plugins/agent-worktrees/tests/native/test_headed_worktrees_copilot.py",
-        "plugins/agent-worktrees/tests/native/test_dehydration_concurrent_resume_native.py",
+        *(
+            ["plugins/agent-worktrees/tests/native/test_dehydration_concurrent_resume_native.py"]
+            if packet == "native-worktrees-dehydration-resume" else []
+        ),
     ] if packet in {
         "native-worktrees-dehydration-resume",
         "native-worktrees-copilot", "native-worktrees-caller-jobs",
