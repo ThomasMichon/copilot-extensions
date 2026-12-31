@@ -284,7 +284,6 @@ def apply_replayed_turn_state(
         log = store.get(session_id) if store is not None else None
         if (
             replayed_state == "idle"
-            and not settled_by_terminal_event(raw)
             and log is not None
             and (
                 log.active_tool_call(include_nested=False) is not None
@@ -329,7 +328,6 @@ def apply_live_turn_state(
     log = store.get(session_id)
     if (
         new_state == "idle"
-        and not settled_by_terminal_event(raw)
         and log is not None
         and (
             log.active_tool_call(include_nested=False) is not None

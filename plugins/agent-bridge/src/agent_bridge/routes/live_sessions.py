@@ -79,11 +79,9 @@ from ..result_snapshot import (
 from .sessions import _sse_event_stream
 from .live_message_receipts import router as receipt_router
 from .live_session_shutdown import (
-    _live_sync_projection,
-    _require_finite as _require_finite_start,
-    finish_live_session,
-    router as shutdown_router,
-    wake_federation,
+    _live_registration_changed, _live_sync_projection,
+    _require_finite as _require_finite_start, finish_live_session,
+    router as shutdown_router, wake_federation,
 )
 from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
@@ -190,6 +188,7 @@ async def _register_with_fold_receipt(
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
     producer_folds: list[ProducerFold] = []
     store = getattr(request.app.state, "live_event_store", None)
+    prev_row = db.get_live_session(body.session_id)
     prev_head = _backfill.latest_id(store, body.session_id) if store is not None else 0
     try:
         status = await asyncio.to_thread(
@@ -228,7 +227,7 @@ async def _register_with_fold_receipt(
             store.alias(alias_id, row["session_id"])
     bf.finish_folds(ready)
     row = _backfill.on_registration(request, row, body) or row
-    wake_federation(request, sync=True, events=(store is not None and _backfill.latest_id(store, row["session_id"]) != prev_head))
+    wake_federation(request, sync=_live_registration_changed(prev_row, row), events=(store is not None and _backfill.latest_id(store, row["session_id"]) != prev_head))
     return _to_info(row)
 
 

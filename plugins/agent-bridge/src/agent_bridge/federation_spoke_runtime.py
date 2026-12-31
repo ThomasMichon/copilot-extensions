@@ -732,14 +732,27 @@ class FederationSpokeRuntime:
                 log.debug("Federation bridge inventory pass failed", exc_info=True)
 
     async def _sync_loop(self) -> None:
+        last_sync_mono = 0.0
         while not self._stop_event.is_set():
-            with contextlib.suppress(asyncio.TimeoutError):
+            woken = False
+            try:
                 await asyncio.wait_for(
                     self._sync_wake.wait(), timeout=self._sync_poll_interval_s
                 )
+                woken = True
+            except asyncio.TimeoutError:
+                pass
             if self._stop_event.is_set():
                 return
+            if woken and last_sync_mono > 0.0:
+                coalesce_rem = _BI_COALESCE_S - (time.monotonic() - last_sync_mono)
+                if coalesce_rem > 0.0:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=coalesce_rem)
+                    if self._stop_event.is_set():
+                        return
             self._sync_wake.clear()
+            last_sync_mono = time.monotonic()
             try:
                 await self._sync_once()
             except asyncio.CancelledError:

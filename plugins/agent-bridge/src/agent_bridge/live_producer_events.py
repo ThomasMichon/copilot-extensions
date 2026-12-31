@@ -148,14 +148,15 @@ def _track_tool(tools: ProducerTools, event: dict[str, Any], stamp: float | None
         return tools.start_permission(pkey, stamp, cap=_MAX_OPEN_TOOLS)
     if kind == "permission.completed" and stamp is not None:
         completed_key = _permission_key(event)
-        if completed_key is not None and tools.settle_permission(completed_key, stamp, cap=_MAX_OPEN_TOOLS):
+        if completed_key is not None:
+            tools.settle_permission(completed_key, stamp, cap=_MAX_OPEN_TOOLS)
             return True
         return None
     if kind in _TURN_IDLE_TYPES and stamp is not None:
         return True if tools.settle_permissions_through(stamp, cap=_MAX_OPEN_TOOLS) else None
     if kind in _TURN_TERMINAL_SETTLE_TYPES and stamp is not None:
-        settled = tools.record_terminal_settlement(stamp, cap=_MAX_OPEN_TOOLS)
-        return True if settled else None
+        tools.record_terminal_settlement(stamp, cap=_MAX_OPEN_TOOLS)
+        return True
     return None
 
 

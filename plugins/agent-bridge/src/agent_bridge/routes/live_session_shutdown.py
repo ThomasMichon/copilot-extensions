@@ -50,6 +50,15 @@ def _live_sync_projection(row: dict[str, Any] | None) -> tuple[Any, ...]:
     )
 
 
+def _live_registration_changed(prev: dict[str, Any] | None, current: dict[str, Any]) -> bool:
+    if prev is None:
+        return True
+    return any(
+        prev.get(k) != current.get(k)
+        for k in ("session_id", "worktree_id", "machine", "cwd", "repo", "branch", "status", "turn_state", "latest_progress")
+    )
+
+
 def wake_federation(
     request: Request, *, sync: bool = False, events: bool = False
 ) -> None:

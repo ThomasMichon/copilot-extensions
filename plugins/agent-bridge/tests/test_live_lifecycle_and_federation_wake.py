@@ -518,6 +518,41 @@ def test_event_log_terminal_cutoff_arrival_order_and_producer_permission_invaria
     finally:
         bf_db.close()
 
+    # 4) Legacy live cross-POST & replay: delayed terminal control @101 after tool.execution_start@110 keeps running.
+    for ctrl in ("abort", "session.error", "session.autopilot_stopped"):
+        sid = f"delayed-leg-{ctrl}"
+        assert client.post("/api/v1/live-sessions", json={"session_id": sid}).is_success
+        assert client.post(
+            f"/api/v1/live-sessions/{sid}/events",
+            json={"events": [{"type": "tool.execution_start", "id": f"{sid}-1", "timestamp": 110, "data": {"toolCallId": "tc-new", "toolName": "run"}}]},
+        ).is_success
+        assert client.post(
+            f"/api/v1/live-sessions/{sid}/events",
+            json={"events": [{"type": ctrl, "id": f"{sid}-2", "timestamp": 101, "data": {}}]},
+        ).is_success
+        assert client.get(f"/api/v1/live-sessions/{sid}").json()["turn_state"] == "running"
+
+    rep_db = Database(str(tmp_path / "delayed_replay.db"))
+    try:
+        rep_app = FastAPI()
+        rep_app.state.db = rep_db
+        rep_app.state.live_event_store = LiveEventStore()
+        rep_app.state.history_backfill = HistoryBackfill(started_at=now + 10)
+        rep_app.include_router(live_sessions.router)
+        with TestClient(rep_app) as rep_client:
+            assert rep_client.post("/api/v1/live-sessions", json={"session_id": "delayed-rep"}).is_success
+            resp = rep_client.post(
+                "/api/v1/live-sessions/delayed-rep/events?replay=true",
+                json={"events": [
+                    {"type": "tool.execution_start", "id": "dr1", "timestamp": 110, "data": {"toolCallId": "tc-new", "toolName": "run"}},
+                    {"type": "abort", "id": "dr2", "timestamp": 101, "data": {}},
+                ]},
+            )
+            assert resp.is_success and resp.json().get("replay_accepted") is True
+            assert rep_client.get("/api/v1/live-sessions/delayed-rep").json()["turn_state"] == "running"
+    finally:
+        rep_db.close()
+
 
 @pytest.mark.asyncio
 async def test_bridge_inventory_loop_honors_retry_backoff_and_coalesces_wakes() -> None:
