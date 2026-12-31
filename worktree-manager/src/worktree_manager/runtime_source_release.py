@@ -253,7 +253,10 @@ def _with_registry_wheel_cache(child_env: dict[str, str], *, environment: dict[s
     from worktree_manager.source_config import default_root
 
     eff = os.environ if environment is None else environment
-    if child_env.get("COPILOT_EXTENSIONS_REGISTRY_WHEEL_CACHE") or eff.get("COPILOT_EXTENSIONS_CONTEXT", "").strip() or os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+    if eff.get("COPILOT_EXTENSIONS_CONTEXT", "").strip() or os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        child_env.pop("COPILOT_EXTENSIONS_REGISTRY_WHEEL_CACHE", None)
+        return child_env
+    if child_env.get("COPILOT_EXTENSIONS_REGISTRY_WHEEL_CACHE"):
         return child_env
     try:
         apps = default_root().resolve() / "runtime-sources" / "applications"

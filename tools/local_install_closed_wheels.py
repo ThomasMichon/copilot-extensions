@@ -304,6 +304,8 @@ def resolve_registry_wheel_cache_dir(raw: str | Path | None = None, *, create: b
     import local_install_wheel_cache as wc
     import source_preparation_process as proc
 
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return None
     val = (os.environ.get(REGISTRY_WHEEL_CACHE_ENV, "") if raw is None else str(raw)).strip()
     dst = Path(val) if val else None
     if dst is None or not dst.is_absolute() or ".." in dst.parts or wc.resolve_private_cache_root(dst.parent) is None:
@@ -461,7 +463,11 @@ def prune_registry_wheel_cache(
         if not wc._is_ordinary_nonlink(shard) or not shard.is_dir() or len(shard.name) != 2:
             _unlink_quiet(shard)
             continue
-        for slot in (list(shard.iterdir())[:4096] if shard.is_dir() else ()):
+        try:
+            slots = list(shard.iterdir())[:4096]
+        except OSError:
+            continue
+        for slot in slots:
             if not wc._is_ordinary_nonlink(slot) or not slot.is_dir() or not _HEX64.fullmatch(slot.name):
                 continue
             try:
@@ -510,40 +516,45 @@ def _transport_key_sha256(tk: tuple[Any, ...]) -> str:
     return hashlib.sha256(json.dumps(tk, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _retain_verified_hits(
+    owner: ExitStack, rows: list[dict[str, Any]],
+    hits: Mapping[tuple[str, str], tuple[Path, dict[str, Any]]], *, deadline: float,
+) -> tuple[list[tuple[list[dict[str, Any]], dict[str, Path]]], list[dict[str, Any]]]:
+    from installer_wheel_inputs import WheelError
+
+    try:
+        ret = owner.enter_context(profiles._retain_wheels(
+            {r["filename"]: hits[(r["filename"], r["sha256"])][0] for r in rows},
+            {r["filename"]: r["sha256"] for r in rows}, deadline=deadline, read_only=False,
+        ))
+        return [(rows, dict(ret.paths))], []
+    except (WheelError, OSError):
+        if len(rows) == 1:
+            fn, sh = rows[0]["filename"], rows[0]["sha256"]
+            p = hits[(fn, sh)][0]
+            _unlink_quiet(p); _unlink_quiet(p.with_name(f"{fn}.meta.json"))
+            return [], rows
+        m = len(rows) // 2
+        lg, lb = _retain_verified_hits(owner, rows[:m], hits, deadline=deadline)
+        rg, rb = _retain_verified_hits(owner, rows[m:], hits, deadline=deadline)
+        return lg + rg, lb + rb
+
+
 def acquire_with_registry_cache(
     owner: ExitStack, chunk_files: list[dict[str, Any]], chunk_cutoffs: Mapping[str, datetime], *,
     acquire_fn: Callable[..., Any], kwargs: dict[str, Any], transport_key_sha256: str, cache_dir: Path | None,
 ) -> list[tuple[list[dict[str, Any]], dict[str, Path], dict[str, Any]]]:
-    from installer_wheel_inputs import WheelError
-
     results: list[tuple[list[dict[str, Any]], dict[str, Path], dict[str, Any]]] = []
     misses = list(chunk_files)
     if cache_dir is not None:
-        hits, misses = lookup_registry_wheel_cache(
-            cache_dir, chunk_files, policy_id=kwargs["policy_id"],
-            transport_key_sha256=transport_key_sha256, cutoffs=chunk_cutoffs,
-        )
+        hits, misses = lookup_registry_wheel_cache(cache_dir, chunk_files, policy_id=kwargs["policy_id"], transport_key_sha256=transport_key_sha256, cutoffs=chunk_cutoffs)
         if hits:
-            hit_rows = [r for r in chunk_files if (r["filename"], r["sha256"]) in hits]
-            try:
-                ret = owner.enter_context(profiles._retain_wheels(
-                    {fn: hits[(fn, sh)][0] for fn, sh in hits}, {fn: sh for fn, sh in hits},
-                    deadline=kwargs["deadline"], read_only=True,
-                ))
-            except (WheelError, OSError):
-                for fn, sh in hits:
-                    _unlink_quiet(hits[(fn, sh)][0])
-                    _unlink_quiet(hits[(fn, sh)][0].with_name(f"{fn}.meta.json"))
-                misses = list(chunk_files)
-            else:
-                frows = [hits[(r["filename"], r["sha256"])][1] for r in hit_rows]
+            good, bad = _retain_verified_hits(owner, [r for r in chunk_files if (r["filename"], r["sha256"]) in hits], hits, deadline=kwargs["deadline"])
+            misses.extend(bad)
+            for grows, gpaths in good:
+                frows = [hits[(r["filename"], r["sha256"])][1] for r in grows]
                 wb = sum(int(r["size"]) for r in frows)
-                results.append((hit_rows, dict(ret.paths), {
-                    "schema": "copilot-extensions.wheel-acquisition", "version": 1, "policy_id": kwargs["policy_id"],
-                    "files": frows, "metadata_bytes": 0, "wheel_bytes": wb,
-                    "request_count": sum(len(r["source_origins"]) for r in frows),
-                    "redirect_count": 0, "control_bytes": 0, "temporary_highwater_bytes": 2 * wb,
-                }))
+                results.append((grows, gpaths, {"schema": "copilot-extensions.wheel-acquisition", "version": 1, "policy_id": kwargs["policy_id"], "files": frows, "metadata_bytes": 0, "wheel_bytes": wb, "request_count": sum(len(r["source_origins"]) for r in frows), "redirect_count": 0, "control_bytes": 0, "temporary_highwater_bytes": 2 * wb}))
     if misses:
         mcuts = {str(canonicalize_name(r["name"])): chunk_cutoffs[canonicalize_name(r["name"])] for r in misses}
         to_store: list[tuple[str, str, Path, Mapping[str, Any]]] = []

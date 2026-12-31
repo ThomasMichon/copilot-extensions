@@ -280,47 +280,38 @@ def _application_export_paths(
 
 @contextmanager
 def _build_workspace(
-    source: Path, output: Path, selected: tuple[str, ...], builder: _Builder, *,
-    retain_toolchain: bool = False,
+    source: Path, output: Path, selected: tuple[str, ...], builder: _Builder, *, retain_toolchain: bool = False,
 ) -> Iterator[tuple[Path, Path, Callable[[], None]]]:
-    """Keep Windows backend and interpreter paths short while binding their inputs."""
-    declaration = source / "pyproject.toml"
-    original_declaration = declaration.read_bytes() if declaration.exists() else None
+    decl = source / "pyproject.toml"
+    orig_decl = decl.read_bytes() if decl.exists() else None
     if os.name != "nt":
         yield source, output / "build-tools", lambda: None
-        if (declaration.read_bytes() if declaration.exists() else None) != original_declaration:
+        if (decl.read_bytes() if decl.exists() else None) != orig_decl:
             raise ValueError("repository project declaration changed during artifact construction")
         return
-
-    with tempfile.TemporaryDirectory(
-        prefix="ce-source-", dir=native_retained_path(tempfile.gettempdir()),
-    ) as directory:
-        workspace = Path(directory) / "w"
-        staged = workspace / "source"
+    with tempfile.TemporaryDirectory(prefix="ce-source-", dir=native_retained_path(tempfile.gettempdir())) as directory:
+        ws = Path(directory) / "w"
+        staged = ws / "source"
         roots = _build_input_roots(source, selected, builder)
-        original_hash = _build_input_fingerprint(roots)
+        orig_h = _build_input_fingerprint(roots)
         for root in roots:
-            destination = staged / root.relative_to(source)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(root, destination, symlinks=True)
-        if original_declaration is not None:
-            (staged / "pyproject.toml").write_bytes(original_declaration)
-        staged_roots = tuple(staged / root.relative_to(source) for root in roots)
-        if _build_input_fingerprint(staged_roots) != original_hash:
+            dst = staged / root.relative_to(source)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(root, dst, symlinks=True)
+        if orig_decl is not None:
+            (staged / "pyproject.toml").write_bytes(orig_decl)
+        sroots = tuple(staged / r.relative_to(source) for r in roots)
+        if _build_input_fingerprint(sroots) != orig_h:
             raise ValueError("compact build source differs from the retained installation source")
         def verify() -> None:
-            if _build_input_fingerprint(staged_roots) != original_hash:
+            if _build_input_fingerprint(sroots) != orig_h:
                 raise ValueError("compact build source changed during artifact construction")
-            if _build_input_fingerprint(roots) != original_hash:
+            if _build_input_fingerprint(roots) != orig_h:
                 raise ValueError("retained installation source changed during artifact construction")
-            staged_declaration = staged / "pyproject.toml"
-            if (
-                (staged_declaration.read_bytes() if staged_declaration.exists() else None) != original_declaration
-                or (declaration.read_bytes() if declaration.exists() else None) != original_declaration
-            ):
+            sdecl = staged / "pyproject.toml"
+            if (sdecl.read_bytes() if sdecl.exists() else None) != orig_decl or (decl.read_bytes() if decl.exists() else None) != orig_decl:
                 raise ValueError("repository project declaration changed during artifact construction")
-
-        yield staged, output / "build-tools" if retain_toolchain else workspace / "build-tools", verify
+        yield staged, output / "build-tools" if retain_toolchain else ws / "build-tools", verify
         verify()
 
 
@@ -606,34 +597,27 @@ def _reused_applications(
         permissions.check_ancestors(output.parent)
     except (ImportError, OSError):
         return None
+    bind = ("schema", "version", "kind", "source_commit", "source_tree", "main_head", "composition", "source_descriptor", "project_inventory")
     candidates = []
     with os.scandir(output.parent) as entries:
-        for index, entry in enumerate(entries):
+        for idx, e in enumerate(entries):
             preparation._remaining(deadline)
-            if index >= 4096:
+            if idx >= 4096:
                 break
-            if not entry.is_dir(follow_symlinks=False):
+            if not e.is_dir(follow_symlinks=False):
                 continue
-            previous = Path(entry.path)
+            prev = Path(e.path)
             try:
-                permissions.check(previous, private=True)
-                if previous.is_symlink() or getattr(previous.lstat(), "st_file_attributes", 0) & 0x400:
+                permissions.check(prev, private=True)
+                if prev.is_symlink() or getattr(prev.lstat(), "st_file_attributes", 0) & 0x400:
                     continue
-                completion = _read(_member(previous, "applications.json"))
-                if (
-                    completion.get("schema") != "copilot-extensions.prepared-applications"
-                    or type(completion.get("version")) is not int or completion["version"] != 1
-                    or not isinstance(completion.get("snapshots"), dict)
-                    or set(completion["snapshots"]) != set(components)
-                ):
+                comp = _read(_member(prev, "applications.json"))
+                if comp.get("schema") != "copilot-extensions.prepared-applications" or type(comp.get("version")) is not int or comp["version"] != 1 or not isinstance(comp.get("snapshots"), dict) or set(comp["snapshots"]) != set(components):
                     continue
-                old = _read(_member(previous, "inputs/" + MANIFEST))
-                if any(old.get(key) != record.get(key) for key in (
-                    "schema", "version", "kind", "source_commit", "source_tree",
-                    "main_head", "composition", "source_descriptor", "project_inventory",
-                )):
+                old = _read(_member(prev, "inputs/" + MANIFEST))
+                if any(old.get(k) != record.get(k) for k in bind):
                     continue
-                candidates.append((entry.stat(follow_symlinks=False).st_mtime_ns, previous, old))
+                candidates.append((e.stat(follow_symlinks=False).st_mtime_ns, prev, old))
             except (OSError, ValueError):
                 continue
     for _mod, prev, old in sorted(candidates, reverse=True)[:32]:

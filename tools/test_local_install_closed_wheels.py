@@ -910,17 +910,44 @@ def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_
             )._acquisition()
             assert validated["wheel_bytes"] == len(body_a)
 
-    # 3. Tampered cached wheel fails SHA-256 verification and falls back cleanly to download.
-    hex_a = sh_a.removeprefix("sha256:")
-    cached_a = cache_dir / hex_a[:2] / hex_a / fn_a
-    cached_a.write_bytes(b"corrupted" + body_a[9:])
+    # 3. One corrupt wheel in a multi-wheel chunk isolates and downloads ONLY the corrupt wheel
+    #    while preserving valid hits in invocation-owned copies immune to subsequent cache pruning.
+    hex_b = sh_b.removeprefix("sha256:")
+    cached_b = cache_dir / hex_b[:2] / hex_b / fn_b
+    cached_b.write_bytes(b"corrupted" + body_b[9:])
     downloaded_batches.clear()
     with ExitStack() as owner:
-        closed.acquire_with_registry_cache(
-            owner, [rows_v1[0]], cutoffs, acquire_fn=_fake_acquire, kwargs=kw,
+        res3 = closed.acquire_with_registry_cache(
+            owner, rows_v1, cutoffs, acquire_fn=_fake_acquire, kwargs=kw,
             transport_key_sha256=tk_hash, cache_dir=cache_dir,
         )
-    assert downloaded_batches == [[fn_a]]
+        assert downloaded_batches == [[fn_b]]
+        # Pruning the shared cache immediately must NOT invalidate the retained invocation-owned copy.
+        hit_path_a = next(paths[fn_a] for sfiles, paths, _ev in res3 if fn_a in paths)
+        assert not hit_path_a.resolve().is_relative_to(cache_dir.resolve())
+        closed.prune_registry_wheel_cache(cache_dir, now=time.time() + closed.REGISTRY_WHEEL_CACHE_TTL_S + 60.0)
+        assert hit_path_a.read_bytes() == body_a
+    # Re-populate alpha+beta+beta2 for remaining lookup/prune checks.
+    with ExitStack() as owner:
+        closed.acquire_with_registry_cache(
+            owner, rows_v1, cutoffs, acquire_fn=_fake_acquire, kwargs=kw,
+            transport_key_sha256=tk_hash, cache_dir=cache_dir,
+        )
+        closed.acquire_with_registry_cache(
+            owner, [rows_v2[1]], cutoffs, acquire_fn=_fake_acquire, kwargs=kw,
+            transport_key_sha256=tk_hash, cache_dir=cache_dir,
+        )
+
+    # 3b. COPILOT_EXTENSIONS_CONTEXT disables wheel cache resolution even for explicit paths.
+    prev_ctx = os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+    try:
+        os.environ["COPILOT_EXTENSIONS_CONTEXT"] = "isolated-cell"
+        assert closed.resolve_registry_wheel_cache_dir(cache_dir) is None
+    finally:
+        if prev_ctx is None:
+            os.environ.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+        else:
+            os.environ["COPILOT_EXTENSIONS_CONTEXT"] = prev_ctx
 
     # 4. Different policy_id or stricter cutoff misses cache.
     hits_diff_pol, misses_diff_pol = closed.lookup_registry_wheel_cache(
