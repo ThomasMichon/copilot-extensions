@@ -292,6 +292,7 @@ class ExternalDriver(RuntimeDriver):
             return run_installation_owned(
                 argv, timeout=limit, input_text=request,
                 max_stdout_bytes=_MAX_STDOUT, max_stderr_bytes=_MAX_STDERR,
+                errors="strict",
             )
         return run_caller_owned(
             argv, timeout=limit, input_text=request,
