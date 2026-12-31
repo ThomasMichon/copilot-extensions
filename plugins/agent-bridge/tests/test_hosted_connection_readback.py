@@ -970,8 +970,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
                     attach_forward = RetainedAttach("127.0.0.1", port)
                     reconciler._retain_tunnel(sid, attach_forward)
-                    with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+                    with pytest.raises(RuntimeError, match="native_end_unconfirmed") as refused:
                         await facade._retire_ended_session(sid, stopped, native=True)
+                    assert str(refused.value.__cause__) == "hosted-forward-cleanup-pending"
                     assert not deletes and not attach_forward.closed
                     attach_forward.still_open = False
                     with pytest.raises(RuntimeError, match="native_end_unconfirmed"):

@@ -167,7 +167,9 @@ class _FacadeNativeCompatMixin:
                     )
                 )
 
-            await facade._retire_ended_session(sid, snap, native=True)
+            await facade._retire_ended_session(
+                sid, snap, native=True, remaining=lambda: _remaining(RuntimeError, "native_end_unconfirmed"),
+            )
         finally:
             if acquired:
                 lock.release()

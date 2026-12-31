@@ -399,9 +399,10 @@ class _FacadeResumeMixin:
     async def _retire_ended_session(
         self, sid: str, snap: SessionSnapshot, *, native: bool = False,
         check_busy: Callable[[], None] | None = None, verify_absence: bool = False,
+        remaining: Callable[[], float] | None = None,
     ) -> CoreV2SessionView:
         """Only remove the exact stopped session after its owned probe cleanup."""
-        from zdd.private_protocol import Deadline
+        from zdd.private_protocol import Deadline, PrivateIPCError
         from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
         from .driver_transport import DriverRemoteVenueTransport
         from .mesh_profile import drain_venue_readbacks, start_readback_retirement
@@ -426,28 +427,36 @@ class _FacadeResumeMixin:
             facade._sync_record(snap, background_recovery_enabled=False, preserve_ownership=True)
         if verify_absence or native or type(transport) is DriverRemoteVenueTransport:
             deadline = Deadline(CLOSE_TIMEOUT)
+
+            def cleanup_budget() -> float:
+                available = deadline.remaining()
+                return available if remaining is None else min(available, remaining())
+
             with self._stopping_scope(sid):
                 try:
                     draining = (
-                        drain_venue_readbacks(transport, sid, timeout=deadline.remaining())
+                        drain_venue_readbacks(transport, sid, timeout=cleanup_budget())
                         if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
                     )
                     async with draining as commit:
-                        if not await facade._engine._reconciler.settle_retained_tunnels(sid, timeout=deadline.remaining()):
+                        if not await facade._engine._reconciler.settle_retained_tunnels(sid, timeout=cleanup_budget()):
                             raise TransportUnavailableError("hosted-forward-cleanup-pending")
                         if verify_absence:
                             if actor is None:
                                 raise TransportUnavailableError("session-end-target-unconfirmed")
                             await actor._verify_unbound_end_absence(remember=False)
                         require_stopped_launch()
+                        cleanup_budget()
                         result = facade._remove_ended_session(sid, snap, native=native)
                         if commit is not None:
                             commit()
                         return result
-                except BaseException:
+                except BaseException as exc:
                     if type(transport) is DriverRemoteVenueTransport and facade._transports.get(sid) is not transport:
                         start_readback_retirement(transport)
                     self._cancel_queued_resume(sid)
+                    if native and isinstance(exc, (TransportUnavailableError, PrivateIPCError, TimeoutError)):
+                        raise RuntimeError("native_end_unconfirmed") from exc
                     raise
         return facade._remove_ended_session(sid, snap, native=native)
 

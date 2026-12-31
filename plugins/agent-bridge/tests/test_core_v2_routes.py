@@ -6,6 +6,7 @@ import asyncio
 import json
 import socket
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -24,7 +25,7 @@ from agent_bridge.core_v2.engine import SessionEngine
 from agent_bridge.core_v2.facade import CoreV2SessionFacade
 from agent_bridge.core_v2.reconciler import ConnectedHost, RegistrationReconciler
 from agent_bridge.core_v2.session_view import SessionRegistryStore
-from agent_bridge.core_v2.transports import HostRegistration, TunnelHandle, VenueCapabilities
+from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TunnelHandle, VenueCapabilities
 from agent_bridge.models import ServiceConfig
 
 
@@ -513,6 +514,29 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
 
         db = _facade._legacy.db
         assert db.reserve_worktree_ownership("exact-end-worktree", sid, now=time.time())
+        from agent_bridge import managed_exact_end
+
+        release_close = threading.Event()
+
+        class HeldAttachForward(DirectTunnel):
+            async def close(self) -> None:
+                await asyncio.to_thread(release_close.wait, 2)
+                await super().close()
+
+        retained = HeldAttachForward("127.0.0.1", 1)
+        _facade._engine._reconciler._retain_tunnel(sid, retained)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(managed_exact_end, "_END_TIMEOUT_SECONDS", .25)
+                timed_out = client.post(
+                    f"/api/v1/sessions/{sid}/end/exact",
+                    json={"native_session_id": native_id, "if_idle": True},
+                )
+            assert timed_out.status_code == 502 and timed_out.json()["detail"]["code"] == "native_end_unconfirmed"
+            assert db.get_session(sid) is not None and not retained.closed
+            assert db.get_worktree_ownership("exact-end-worktree") is not None
+        finally:
+            release_close.set()
         db.execute_write(
             "CREATE TRIGGER refuse_session_deletion BEFORE DELETE ON sessions "
             "BEGIN SELECT RAISE(ABORT, 'fixture: session deletion rolled back'); END"
@@ -522,6 +546,7 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
             json={"native_session_id": native_id, "if_idle": True},
         )
         assert refused.status_code == 502 and refused.json()["detail"]["code"] == "native_end_unconfirmed"
+        assert retained.closed
         row = db.get_session(sid)
         assert row is not None and row["status"] == "stopped"
         stopped_actor = _facade._engine.get_actor(sid)
