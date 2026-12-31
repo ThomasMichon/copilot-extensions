@@ -76,6 +76,8 @@ class ConfigCacheSession:
         self._ttl = ttl
         self._lock = threading.Lock()
         self._entries: dict[Any, tuple[float, Any]] = {}
+        self._inflight: dict[Any, tuple[threading.Event, int]] = {}
+        self._generation = 0
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[ConfigCacheSession]:
@@ -87,22 +89,55 @@ class ConfigCacheSession:
             _current_session.reset(token)
 
     def get_or_compute(self, key: Any, compute: Callable[[], _T]) -> _T:
-        now = time.monotonic()
-        with self._lock:
-            hit = self._entries.get(key)
-            if hit is not None:
-                stamp, value = hit
-                if self._ttl is None or (now - stamp) < self._ttl:
-                    return cast(_T, value)
-        value = compute()
-        with self._lock:
-            self._entries[key] = (now, value)
-        return value
+        tid = threading.get_ident()
+        while True:
+            now = time.monotonic()
+            wait_event: threading.Event | None = None
+            own_event: threading.Event | None = None
+            gen = 0
+            with self._lock:
+                hit = self._entries.get(key)
+                if hit is not None:
+                    stamp, value = hit
+                    if self._ttl is None or (now - stamp) < self._ttl:
+                        return cast(_T, value)
+                inflight = self._inflight.get(key)
+                if inflight is not None:
+                    if inflight[1] != tid:
+                        wait_event = inflight[0]
+                    else:
+                        # Same-thread re-entrant call: bypass coalescing to avoid self-deadlock.
+                        gen = self._generation
+                else:
+                    own_event = threading.Event()
+                    self._inflight[key] = (own_event, tid)
+                    gen = self._generation
+            if wait_event is not None:
+                wait_event.wait()
+                continue
+            try:
+                computed = compute()
+            except BaseException:
+                if own_event is not None:
+                    with self._lock:
+                        if self._inflight.get(key) == (own_event, tid):
+                            self._inflight.pop(key, None)
+                    own_event.set()
+                raise
+            with self._lock:
+                if self._generation == gen:
+                    self._entries[key] = (now, computed)
+                if own_event is not None and self._inflight.get(key) == (own_event, tid):
+                    self._inflight.pop(key, None)
+            if own_event is not None:
+                own_event.set()
+            return computed
 
     def invalidate(self) -> None:
         """Drop every cached entry (e.g. after a config file write)."""
         with self._lock:
             self._entries.clear()
+            self._generation += 1
 
 
 @contextlib.contextmanager

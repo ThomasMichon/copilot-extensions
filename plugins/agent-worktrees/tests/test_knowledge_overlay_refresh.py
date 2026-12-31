@@ -681,6 +681,40 @@ def test_local_cache_worker_pending_rerun_refreshes_changed_composition_policy(
         assert "active-tool@personal-local" not in data.get("enabledPlugins", {})
 
 
+def test_config_cache_session_coalesces_concurrent_misses() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_worktrees import config_cache
+
+    session = config_cache.ConfigCacheSession(ttl=None)
+    calls = 0
+    calls_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _compute() -> str:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return "marketplace-id"
+
+    def _worker() -> str:
+        with session.scope():
+            return config_cache.memoize_in_scope(_compute)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_worker) for _ in range(8)]
+        assert entered.wait(timeout=5.0)
+        release.set()
+        results = [f.result(timeout=5.0) for f in futs]
+
+    assert results == ["marketplace-id"] * 8
+    assert calls == 1
+
+
 def test_resolve_pair_keeps_cwd_lookup_independent_of_harness_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
