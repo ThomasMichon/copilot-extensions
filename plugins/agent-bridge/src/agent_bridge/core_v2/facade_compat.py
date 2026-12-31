@@ -331,7 +331,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         for rec in facade._registry.list_all():
             sid = rec.session_id
             zero_turn = rec.turn_count <= 0 or not rec.acp_session_id
-            if not _can_reap_v2(sid, zero_turn=zero_turn, rec=rec):
+            recovering = zero_turn and rec.state is SessionState.STOPPED and rec.launch_id is None and not rec.background_recovery_enabled
+            if not _can_reap_v2(sid, zero_turn=zero_turn, rec=rec, after_stop=recovering):
                 continue
             if zero_turn:
                 # Nothing a fresh child could load_session: end the orphan rather
@@ -340,9 +341,20 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 if facade._turn_lock_for(sid).locked():
                     continue
                 try:
+                    key = await facade._idle_retirement_key(rec, recovering=recovering)
+                    if key is None:
+                        continue
+
+                    def cannot_admit_reap() -> bool:
+                        current = facade._registry.get(sid)
+                        return (
+                            current is None or current.created_at != rec.created_at or current.launch_id != rec.launch_id
+                            or not _can_reap_v2(sid, zero_turn=True, rec=current, after_stop=recovering)
+                        )
+
                     await facade.end_session_if_idle(
-                        sid,
-                        extra_busy_check=lambda: not _can_reap_v2(sid, zero_turn=True),
+                        sid, dedup_key=key,
+                        extra_busy_check=cannot_admit_reap,
                         _after_stop_busy_check=lambda: not _can_reap_v2(sid, zero_turn=True, after_stop=True),
                     )
                 except (SessionBusyError, ValueError):

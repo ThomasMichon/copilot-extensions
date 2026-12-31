@@ -29,6 +29,7 @@ from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 
 from .transports import (
+    REMOTE_PID_OBSERVER as _FILTER_LIVE_PIDS_SCRIPT,
     HostRegistration,
     TransportUnavailableError,
     TunnelHandle,
@@ -182,36 +183,6 @@ def _registrations_from_listing(
         registrations.append(reg)
     return registrations
 
-
-_FILTER_LIVE_PIDS_SCRIPT = (
-    "import os,sys\n"
-    "if not os.path.exists('/proc/self'):\n"
-    " for _ in sys.argv[1:]:print('UNKNOWN')\n"
-    " raise SystemExit(0)\n"
-    "for spec in sys.argv[1:]:\n"
-    " pid_s,_,ticks_s=spec.partition(':')\n"
-    " try:\n"
-    "  raw=open(f'/proc/{int(pid_s)}/stat','rb').read()\n"
-    " except (FileNotFoundError,ProcessLookupError):\n"
-    "  print('DEAD');continue\n"
-    " except OSError:\n"
-    "  print('UNKNOWN');continue\n"
-    " if b')' not in raw:\n"
-    "  print('UNKNOWN');continue\n"
-    " fields=raw.rpartition(b')')[2].split()\n"
-    " if len(fields)<20:\n"
-    "  print('UNKNOWN');continue\n"
-    " if fields[0] in (b'Z',b'X',b'x'):\n"
-    "  print('DEAD');continue\n"
-    " try:\n"
-    "  actual=int(fields[19].decode('ascii'))\n"
-    " except (UnicodeDecodeError,ValueError):\n"
-    "  print('UNKNOWN');continue\n"
-    " if ticks_s and actual!=int(ticks_s):\n"
-    "  print('DEAD')\n"
-    " else:\n"
-    "  print('ALIVE')\n"
-)
 
 
 def _default_private_bundle_cache_dir() -> Path:
@@ -775,12 +746,14 @@ class DriverRemoteVenueTransport:
     async def _filter_live_remote_registrations(
         self,
         registrations: list[HostRegistration],
+        *, pin_instance: bool = False,
     ) -> list[HostRegistration]:
         """Exclude conclusively dead/reused same-boot PIDs while preserving UNKNOWN."""
         if not registrations:
             return []
         specs = [
             f"{reg.host_pid}:{'' if reg.host_start_ticks is None else reg.host_start_ticks}"
+            + (f":{reg.boot_id}:{reg.pidns}" if pin_instance else "")
             for reg in registrations
         ]
         cmd = _python_inline_cmd(_FILTER_LIVE_PIDS_SCRIPT, *specs)
@@ -930,9 +903,23 @@ class DriverRemoteVenueTransport:
     async def stop_exact_host(self, reg: HostRegistration) -> bool:
         return await self.stop_host(reg, require_identity=True)
 
+    async def confirm_end_absence(self, session_id: str, reg: HostRegistration | None) -> bool:
+        if not await self._settle_unclosed_tunnels(session_id):
+            return False
+        return reg is None or (
+            reg.boot_id is not None and reg.host_start_ticks is not None and reg.pidns is not None
+            and not await self._filter_live_remote_registrations([reg], pin_instance=True)
+        )
+
     async def stop_host(self, reg: HostRegistration, *, require_identity: bool = False) -> bool:
         if not await self._settle_unclosed_tunnels(reg.session_id):
             raise TransportUnavailableError("pending-tunnel-cleanup")
+        if require_identity:
+            if reg.boot_id is None or reg.host_start_ticks is None:
+                return False
+            if reg.pidns and not await self._filter_live_remote_registrations([reg], pin_instance=True):
+                self._secrets.pop((reg.session_id, reg.launch_id), None)
+                return True
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
             from .mesh_profile import GeneratedForwardUnavailable

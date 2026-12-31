@@ -14,7 +14,7 @@ from .actor_types import SessionSnapshot
 
 if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
-    from .session_view import CoreV2SessionView
+    from .session_view import CoreV2SessionRecord, CoreV2SessionView
 
 log = logging.getLogger("agent-bridge.core-v2.resume")
 
@@ -140,6 +140,23 @@ class _FacadeResumeMixin:
                 scope=f"session:{sid}", dedup_key=dedup_key, existing_kind="end-stop", requested_kind="stop",
             )
 
+    async def _idle_retirement_key(self, record: CoreV2SessionRecord, *, recovering: bool) -> str | None:
+        from .operations import OperationStatus
+        from .session_lineage import last_launch
+
+        facade = cast("CoreV2SessionFacade", self)
+        coordinator = facade._engine._coordinator
+        sid = record.session_id
+        lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+        if not recovering and (record.launch_id is None or lineage != record.launch_id):
+            return None
+        key = f"idle-retire:{record.created_at.hex()}:{lineage or '-'}"
+        if recovering:
+            previous = await coordinator._run_store(coordinator._store.get, scope=f"session:{sid}", dedup_key=key)
+            if previous is None or previous.kind != "end-stop" or previous.status is not OperationStatus.SUCCEEDED:
+                return None
+        return key
+
     async def _require_current_end_replay(
         self, sid: str, dedup_key: str | None, *, claim: bool = True, require_known_target: bool = False,
     ) -> SessionSnapshot | None:
@@ -206,7 +223,11 @@ class _FacadeResumeMixin:
         ):
             raise TransportUnavailableError("session-end-target-unconfirmed")
         if previous is None or previous.status is not OperationStatus.SUCCEEDED:
-            if record.launch_id != target or (current is not None and current.launch_id != target):
+            recovering_attempt = previous is not None and type((previous.result or {}).get("attempted")) is dict
+            already_locally_stopped = (
+                recovering_attempt and current is not None and current.launch_id is None and current.state is SessionState.STOPPED
+            )
+            if record.launch_id != target or (current is not None and current.launch_id != target and not already_locally_stopped):
                 raise TransportUnavailableError("session-end-launch-changed")
             require_known_launch(target, actor)
             if require_known_target and target is None and actor is not None:
@@ -396,9 +417,10 @@ class _FacadeResumeMixin:
                         busy = [*busy, "reattach_pending"]
                     if busy:
                         raise SessionBusyError(sid, busy)
-                self._admit_stop_turn(sid, cancel_turn=True, ending=True)
-
-        return await actor._stop_for_end(dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None)
+        on_stop = None if check_idle is not None else lambda: self._admit_stop_turn(sid, cancel_turn=True, ending=True)
+        return await actor._stop_for_end(
+            dedup_key=dedup_key, launch_id=launch_id, admit=admit, if_idle=check_idle is not None, on_stop=on_stop,
+        )
 
     def _require_end_not_busy(
         self, sid: str, *, check_persisted: bool, extra_busy_check: Callable[[], bool] | None = None,

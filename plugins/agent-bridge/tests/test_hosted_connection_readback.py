@@ -179,10 +179,11 @@ async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending
     def admit() -> None:
         if busy:
             raise SessionBusyError(sid, ["pending_interaction"])
-        effects.append("admitted")
 
     async def exact_end() -> SessionSnapshot:
-        return await actor._stop_for_end(dedup_key=key, launch_id=original.launch_id, admit=admit, if_idle=True)
+        return await actor._stop_for_end(
+            dedup_key=key, launch_id=original.launch_id, admit=admit, if_idle=True, on_stop=lambda: effects.append("admitted"),
+        )
 
     stopping = asyncio.create_task(exact_end())
     try:
@@ -251,6 +252,56 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
         monkeypatch.setattr(transport, "list_registrations", empty)
         snap = await actor._stop_for_end(dedup_key="known-end", launch_id=connected.launch_id, admit=lambda: None)
         assert snap.state is SessionState.STOPPED and transport.stops == 1 and not transport.registrations
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone", [False, True])
+async def test_keyed_end_retry_settles_an_unconfirmed_stop_without_stopping_again(tmp_path: Path, gone: bool) -> None:
+    from agent_bridge.core_v2.engine import SessionEngine
+    from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
+
+    original = HostRegistration("lost-stop-reply", "original-launch", 51000, 2000)
+
+    class LostReply(_FakeVenueTransport):
+        async def stop_exact_host(self, reg: HostRegistration) -> bool:
+            assert reg == original
+            assert self.registrations
+            self.stops += 1
+            if gone:
+                self.registrations.clear()
+            return False
+
+        async def confirm_end_absence(self, session_id: str, reg: HostRegistration | None) -> bool:
+            return reg == original and session_id == original.session_id and not self.registrations
+
+    transport = LostReply(registrations=[original])
+    operations_db = tmp_path / "engine.db"
+    engine = SessionEngine(operations_db, driver_factory=_extract_driver)
+    actor = engine.register_session(
+        session_id=original.session_id, transport=transport, secret_hex=_SECRET_A,
+        launch_id=original.launch_id, initial_state=SessionState.DISCONNECTED,
+    )
+    try:
+        with pytest.raises(TransportUnavailableError, match="stop was not confirmed"):
+            await actor._stop_for_end(dedup_key="lost-reply", launch_id=original.launch_id, admit=lambda: None)
+        receipt = engine._store.get(scope=f"session:{original.session_id}", dedup_key="lost-reply")
+        assert receipt is not None and receipt.status.value == "pending"
+        assert receipt.result is not None and receipt.result["attempted"]["host_pid"] == original.host_pid
+        await engine.shutdown()
+        engine = SessionEngine(operations_db, driver_factory=_extract_driver)
+        actor = engine.register_session(
+            session_id=original.session_id, transport=transport, secret_hex=_SECRET_A,
+            launch_id=original.launch_id, initial_state=SessionState.DISCONNECTED,
+        )
+        if not gone:
+            with pytest.raises(TransportUnavailableError, match="stop-unconfirmed"):
+                await actor._stop_for_end(dedup_key="lost-reply", launch_id=original.launch_id, admit=lambda: None)
+            assert transport.stops == 1
+            transport.registrations.clear()
+        settled = await actor._stop_for_end(dedup_key="lost-reply", launch_id=original.launch_id, admit=lambda: None)
+        assert settled.state is SessionState.STOPPED and settled.launch_id is None and transport.stops == 1
     finally:
         await engine.shutdown()
 
@@ -990,9 +1041,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
                     async def stop_rediscovered(
                         *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
+                        on_stop: Callable[[], None] | None,
                     ) -> SessionSnapshot:
                         nonlocal snapshot
-                        assert if_idle and launch_id == "rediscovered"
+                        assert if_idle and launch_id == "rediscovered" and on_stop is None
                         admit()
                         with OperationStore(tmp_path / "end-operations.db") as reopened:
                             receipt = reopened.get(scope=target_scope, dedup_key=dedup_key)
@@ -1018,6 +1070,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
                     record.state, record.launch_id = SessionState.IDLE, "zero-turn-launch"
                     record.venue_id, record.turn_count, record.updated_at = "local-fixture", 0, 0.0
+                    registry.update_runtime(sid, state=record.state, launch_id=record.launch_id, last_acked=0)
                     snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, record.launch_id, 0, 0, None)
                     actor.driver = object()
                     facade._legacy._idle_reap_ttl_seconds = 1.0
@@ -1026,10 +1079,12 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     monkeypatch.setattr(facade._registry, "get", lambda _: record, raising=False)
 
                     async def stop_for_reaper(
-                        *, dedup_key: str | None, extra_busy_check: Callable[[], bool], preserve_ownership: bool,
+                        *, dedup_key: str, launch_id: str | None, admit: Callable[[], None], if_idle: bool,
+                        on_stop: Callable[[], None] | None,
                     ) -> SessionSnapshot:
                         nonlocal snapshot
-                        assert dedup_key is None and preserve_ownership and not extra_busy_check()
+                        assert dedup_key.startswith("idle-retire:") and launch_id == "zero-turn-launch" and if_idle and on_stop is None
+                        admit()
                         actor.driver, snapshot = None, stopped
                         return stopped
 
@@ -1037,7 +1092,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                         assert record.state is SessionState.STOPPED
                         return object()
 
-                    actor.stop_if_idle = stop_for_reaper
+                    actor._stop_for_end = stop_for_reaper
                     monkeypatch.setattr(facade, "_remove_ended_session", remove_for_reaper)
                     assert await facade.sweep_idle_sessions(now=100.0) == 1
                 else:

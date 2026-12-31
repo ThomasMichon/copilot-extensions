@@ -179,6 +179,43 @@ def _as_non_empty_str(value: object) -> str | None:
     return value
 
 
+REMOTE_PID_OBSERVER = (
+    "import os,sys\n"
+    "if not os.path.exists('/proc/self'):\n"
+    " for _ in sys.argv[1:]:print('UNKNOWN')\n"
+    " raise SystemExit(0)\n"
+    "for spec in sys.argv[1:]:\n"
+    " pid_s,_,identity=spec.partition(':');ticks_s,_,namespace=identity.partition(':')\n"
+    " boot,_,pidns=namespace.partition(':')\n"
+    " if boot:\n"
+    "  try:\n"
+    "   local_boot=open('/proc/sys/kernel/random/boot_id').read().strip();local_ns=os.readlink('/proc/self/ns/pid')\n"
+    "  except OSError:local_boot=local_ns=None\n"
+    "  if local_boot!=boot or local_ns!=pidns:print('UNKNOWN');continue\n"
+    " try:\n"
+    "  raw=open(f'/proc/{int(pid_s)}/stat','rb').read()\n"
+    " except (FileNotFoundError,ProcessLookupError):\n"
+    "  print('DEAD');continue\n"
+    " except OSError:\n"
+    "  print('UNKNOWN');continue\n"
+    " if b')' not in raw:\n"
+    "  print('UNKNOWN');continue\n"
+    " fields=raw.rpartition(b')')[2].split()\n"
+    " if len(fields)<20:\n"
+    "  print('UNKNOWN');continue\n"
+    " if fields[0] in (b'Z',b'X',b'x'):\n"
+    "  print('DEAD');continue\n"
+    " try:\n"
+    "  actual=int(fields[19].decode('ascii'))\n"
+    " except (UnicodeDecodeError,ValueError):\n"
+    "  print('UNKNOWN');continue\n"
+    " if ticks_s and actual!=int(ticks_s):\n"
+    "  print('DEAD')\n"
+    " else:\n"
+    "  print('ALIVE')\n"
+)
+
+
 def registration_from_driver_hint(
     hint: Mapping[str, object],
     *,

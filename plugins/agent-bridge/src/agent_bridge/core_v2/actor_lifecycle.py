@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Callable
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, cast
 
 from .actor_types import (
@@ -23,6 +24,10 @@ if TYPE_CHECKING:
 
 class _EndListingUnavailable(TransportUnavailableError):
     """The original stop was not admitted; its bound key may be retried."""
+
+
+class _EndStopUnconfirmed(TransportUnavailableError):
+    """Only the bound end may resume the unresolved stop."""
 
 
 class _SessionActorLifecycleMixin:
@@ -134,7 +139,7 @@ class _SessionActorLifecycleMixin:
 
     async def _stop_for_end(
         self, *, dedup_key: str, launch_id: str | None,
-        admit: Callable[[], None], if_idle: bool = False,
+        admit: Callable[[], None], if_idle: bool = False, on_stop: Callable[[], None] | None = None,
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
 
@@ -143,11 +148,17 @@ class _SessionActorLifecycleMixin:
         scope = f"session:{actor.session_id}"
         payload = {"launch_id": launch_id}
 
+        def verify_admission() -> None:
+            if if_idle and actor.has_pending_work():
+                raise SessionBusyError(actor.session_id, [])
+            admit()
+
         async def run(*, recover_pending: bool = False) -> dict[str, Any]:
             actor._active_stops += 1
             actor._stop_settled_event.clear()
             try:
                 async with actor._stop_lock:
+                    attempted: HostRegistration | None = None
                     if recover_pending:
                         fresh = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=dedup_key)
                         if fresh is None or fresh.kind != "end-stop" or fresh.payload_hash != payload_hash(payload):
@@ -156,14 +167,36 @@ class _SessionActorLifecycleMixin:
                             return dict(fresh.result or {})
                         if fresh.status is not OperationStatus.PENDING:
                             raise TransportUnavailableError("session-end-target-unconfirmed")
-                    reg = await actor._verify_end_target(launch_id)
-                    if if_idle and actor.has_pending_work():
-                        raise SessionBusyError(actor.session_id, [])
-                    admit()
+                        if fresh.result is not None:
+                            attempted = actor._recorded_end_attempt(fresh.result, launch_id)
+                    if attempted is not None:
+                        await actor._confirm_previous_end(attempted)
+                        reg = None
+                        verify_admission()
+                    else:
+                        reg = await actor._verify_end_target(launch_id)
+                        verify_admission()
+                        if reg is not None:
+                            original = reg
+                            mark = coordinator._store.set_end_stop_attempted
+                            await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=asdict(reg))
+                            try:
+                                reg = await actor._verify_end_target(launch_id)
+                                if reg is not None and reg != original:
+                                    raise TransportUnavailableError("session-end-launch-changed")
+                                verify_admission()
+                            except Exception:
+                                await coordinator._run_store(mark, scope=scope, dedup_key=dedup_key, registration=None)
+                                raise
                     actor._preserve_end_ownership = True
+                    if on_stop is not None and attempted is None:
+                        on_stop()
                     actor._stop_generation += 1
                     actor._state = SessionState.STOPPED
-                    snap = await actor._stop_locked(end_registration=(reg,))
+                    try:
+                        snap = await actor._stop_locked(end_registration=(reg,))
+                    except (TransportUnavailableError, OSError) as exc:
+                        raise _EndStopUnconfirmed(str(exc)) from exc
                     result = {"session_id": snap.session_id, "state": snap.state.value}
                     if recover_pending:
                         await coordinator._run_store(
@@ -177,13 +210,55 @@ class _SessionActorLifecycleMixin:
 
         res = await coordinator.run(
             scope=scope, dedup_key=dedup_key, kind="end-stop", payload=payload, fn=run,
-            defer_on=(SessionBusyError, _EndListingUnavailable),
+            defer_on=(SessionBusyError, _EndListingUnavailable, _EndStopUnconfirmed),
         )
         if res.record.status is OperationStatus.FAILED:
             raise RuntimeError(res.record.error or "stop failed")
         if not res.executed and res.record.status is OperationStatus.PENDING:
             await run(recover_pending=True)
         return actor.snapshot()
+
+    def _recorded_end_attempt(self, result: dict[str, Any], launch_id: str | None) -> HostRegistration:
+        actor = cast("SessionActor", self)
+        raw = result.get("attempted")
+        if type(raw) is not dict:
+            raise TransportUnavailableError("session-end-target-unconfirmed")
+        try:
+            original = HostRegistration(**raw)
+        except TypeError as exc:
+            raise TransportUnavailableError("session-end-target-unconfirmed") from exc
+        if (
+            original.session_id != actor.session_id or original.launch_id != launch_id
+            or type(original.host_pid) is not int or original.host_pid <= 1
+            or (original.host_start_ticks is not None and type(original.host_start_ticks) is not int)
+            or (original.boot_id is not None and type(original.boot_id) is not str)
+            or (original.pidns is not None and type(original.pidns) is not str)
+        ):
+            raise TransportUnavailableError("session-end-target-unconfirmed")
+        return original
+
+    async def _confirm_previous_end(self, original: HostRegistration) -> None:
+        actor = cast("SessionActor", self)
+
+        def verify() -> None:
+            if (
+                actor._closing or actor.is_starting or actor._ensure_lock.locked() or actor._active_detaches
+                or actor._in_flight_launch is not None or actor._launch_id not in (original.launch_id, None)
+                or (actor._launch_id is None and (not actor._confirmed_stopped or actor._driver is not None))
+                or (actor._registration is not None and actor._registration != original)
+            ):
+                raise TransportUnavailableError("session-end-launch-changed")
+
+        verify()
+        if await actor._list_end_registrations():
+            raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
+        confirm = getattr(actor._transport, "confirm_end_absence", None)
+        if callable(confirm):
+            if not await confirm(actor.session_id, original):
+                raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
+        else:
+            raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
+        verify()
 
     async def _verify_end_target(self, launch_id: str | None) -> HostRegistration | None:
         actor = cast("SessionActor", self)
@@ -371,10 +446,16 @@ class _SessionActorLifecycleMixin:
             )
         if reg is not None:
             exact_stop = getattr(actor._transport, "stop_exact_host", None)
-            if end_registration is not None and callable(exact_stop):
-                stopped = await exact_stop(reg)
-            else:
-                stopped = await actor._transport.stop_host(reg)
+            try:
+                if end_registration is not None and callable(exact_stop):
+                    stopped = await exact_stop(reg)
+                else:
+                    stopped = await actor._transport.stop_host(reg)
+            except BaseException:
+                if end_registration is not None:
+                    actor._registration = reg
+                    actor._confirmed_stopped = False
+                raise
             if not stopped:
                 actor._registration = reg
                 actor._launch_id = reg.launch_id

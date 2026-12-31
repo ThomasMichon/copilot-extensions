@@ -356,6 +356,18 @@ class LocalDriverVenueTransport:
     async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
         return await self.list_registrations(session_id, require_complete=True)
 
+    async def confirm_end_absence(self, _session_id: str, reg: HostRegistration | None) -> bool:
+        if reg is None:
+            return True
+        try:
+            pidns = os.readlink("/proc/self/ns/pid")
+        except OSError:
+            return False
+        return (
+            reg.boot_id is not None and reg.boot_id == _read_local_boot_id() and reg.host_start_ticks is not None
+            and reg.pidns == pidns and not _filter_live_local_registrations([reg])
+        )
+
     async def list_registrations(self, session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:
         try:
             far_side_v2.list_command("bundle.pyz", session_id)

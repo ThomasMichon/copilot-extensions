@@ -856,6 +856,29 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
             rec_reaped = reg2.get(sid)
             assert rec_reaped is not None and rec_reaped.state.value == "stopped"
             assert facade2.heartbeat_work_pending() is False
+
+            orphan_home = tmp_path / "orphan"
+            orphan_home.mkdir()
+            orphan = (await facade2.start_session(session_id="watched-during-idle-end", cwd=str(orphan_home))).session_id
+            assert db.reserve_worktree_ownership("idle-retirement-worktree", orphan, now=time.time())
+            stop_host = transport.stop_host
+
+            async def subscribe_during_stop(registration: HostRegistration) -> bool:
+                stopped = await stop_host(registration)
+                facade2.add_subscriber(orphan)
+                return stopped
+
+            monkeypatch.setattr(transport, "stop_host", subscribe_during_stop)
+            calls_before = transport.stop_calls
+            assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 0
+            orphan_record = reg2.get(orphan)
+            assert orphan_record is not None and orphan_record.state.value == "stopped"
+            assert db.get_worktree_ownership("idle-retirement-worktree") is not None
+            assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 0
+            facade2.remove_subscriber(orphan)
+            assert await facade2.sweep_idle_sessions(now=time.time() + 120.0) == 1
+            assert transport.stop_calls == calls_before + 1 and reg2.get(orphan) is None
+            assert db.get_worktree_ownership("idle-retirement-worktree") is None
         finally:
             await facade2.shutdown_core_v2()
     finally:

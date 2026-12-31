@@ -295,6 +295,17 @@ class OperationStore:
             ts=ts,
         )
 
+    def set_end_stop_attempted(self, *, scope: str, dedup_key: str, registration: dict[str, Any] | None) -> None:
+        """Durably distinguish an exact stop that may have acted from pre-admission deferral."""
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE v2_operations SET result_json = ?, updated_at = ? "
+                "WHERE scope = ? AND dedup_key = ? AND kind = 'end-stop' AND status = 'pending'",
+                (json.dumps({"attempted": registration}) if registration is not None else None, time.time(), scope, dedup_key),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("End stop receipt changed before dispatch")
+
     def fail(
         self,
         *,

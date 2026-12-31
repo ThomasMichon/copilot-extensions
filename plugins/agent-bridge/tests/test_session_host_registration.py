@@ -218,17 +218,22 @@ def test_list_skips_what_prepare_reports_as_unreadable(
     assert _files(home) == before
 
 
-@pytest.mark.parametrize("difference", ["missing", "boot_id", "host_pid", "host_start_ticks", "host_sid", "none"])
+@pytest.mark.parametrize("difference", ["missing", "spent", "boot_id", "host_pid", "host_start_ticks", "host_sid", "none"])
 def test_strict_list_requires_a_matching_published_host_identity(home: Path, capsys: Cap, difference: str) -> None:
     _, prepared = _cli(["--prepare-launch", "--session", _SID], capsys)
     instance = prepared["instance"]
-    identity = {"host_pid": 4242, "host_start_ticks": 123456, "host_sid": 4242, "boot_id": instance["boot_id"]}
+    pid = os.getpid()
+    ticks = int(Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()[19])
+    identity = {
+        "host_pid": pid, "host_start_ticks": ticks + int(difference == "spent"), "host_sid": pid,
+        "boot_id": instance["boot_id"],
+    }
     with reg.session_dir(_SID, create=False) as dirfd:
         assert dirfd is not None
         assert reg.create_claim(dirfd, _LAUNCH, {
             "kind": "host", **identity, "pidns": instance["pidns"], "init_start": instance["init_start"],
         })
-        if difference != "missing":
+        if difference not in ("missing", "spent"):
             changed = dict(identity)
             if difference == "boot_id":
                 changed[difference] = _BOOT if instance["boot_id"] != _BOOT else "10000000-0000-4000-8000-000000000001"
@@ -237,9 +242,9 @@ def test_strict_list_requires_a_matching_published_host_identity(home: Path, cap
             reg.write_registration(dirfd, session_id=_SID, launch_id=_LAUNCH, port=40000, **changed)
     argv = ["--list-registrations", "--session", _SID]
     status, permissive = _cli(argv, capsys)
-    assert status == 0 and bool(permissive["hints"]) == (difference != "missing") and permissive["claims"]
+    assert status == 0 and bool(permissive["hints"]) == (difference not in ("missing", "spent")) and permissive["claims"]
     status, strict = _cli([*argv, "--require-complete"], capsys)
-    if difference == "none":
+    if difference in ("none", "spent"):
         assert status == 0 and strict == permissive
     else:
         assert (status, strict["error"]) == (2, "bad-registration")

@@ -740,7 +740,14 @@ not independent far-side frontend placement evidence or production handback.
 Readback never acquires or closes a custom TCP forward. If session deletion is
 refused, readback can resume once the prior probes finish draining and the same
 venue still owns the session. A keyed end must prove complete registration
-discovery before treating an empty listing as Host absence.
+discovery before treating an empty listing as Host absence; a peer without
+that read-only capability cannot qualify the end. The receipt is bound to the
+original launch. Before stop admission a retry can continue only against that
+exact Host. After an unconfirmed stop it checks absence and settles cleanup
+without sending another stop. It cannot inherit a replacement. Regular and native exact
+end release the worktree assignment in the successful deletion transaction.
+If a zero-turn idle sweep has already confirmed its stop, later sweeps can
+retry retirement after observers leave without stopping the Host again.
 
 The shared [two-phase conditional contract](../../libs/zdd/README.md#conditional-owner-operation-partial-lifecycle-support)
 can now separate passive preparation from foreground activation.
