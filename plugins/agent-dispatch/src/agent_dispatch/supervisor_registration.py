@@ -644,15 +644,22 @@ class SelectedEpochLauncher:
                 raise ValueError("lane writer epoch requires a unique REGISTRATION=GENERATION selection")
             self._generations[registration] = int(generation)
 
+    def require_registration(self, reg: dict[str, Any]) -> None:
+        if str(reg.get("id")) in self._generations and (
+            reg.get("kind") != RegistrationKind.SUPERVISED_LANE
+            or reg.get("machine") != self._machine or reg.get("env") != self._env
+        ):
+            raise UnsupportedKind("selected writer epoch requires its exact registered local lane and scope")
+
     def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle:
         generation = self._generations.get(str(reg.get("id")))
         if generation is None:
             return self._launcher.launch(reg, cmd)
-        if (
-            reg.get("kind") != RegistrationKind.SUPERVISED_LANE
-            or reg.get("machine") != self._machine or reg.get("env") != self._env
-            or "--local" not in cmd or "--writer-epoch" in cmd
-        ):
+        try:
+            self.require_registration(reg)
+        except UnsupportedKind as exc:
+            raise OSError(str(exc)) from exc
+        if "--local" not in cmd or "--writer-epoch" in cmd:
             raise OSError("selected writer epoch requires its exact registered local lane and scope")
         return self._launcher.launch(reg, [*cmd, "--writer-epoch", str(generation)])
 
@@ -667,6 +674,7 @@ def selected_epoch_launcher(
     from .bridge_remote import normalize_host
     from .client_authority import client_authority
     from .identity import resolve_machine
+    from .remote_dispatch import configured_service_machine
 
     if (
         sys.platform != "linux" or machine is None
@@ -674,7 +682,10 @@ def selected_epoch_launcher(
         or client_authority(args) != "local"
     ):
         raise SystemExit("supervise serve: --lane-writer-epoch requires an identified local Linux master")
-    current_machine = resolve_machine()
+    try:
+        current_machine = configured_service_machine(strict=True) or resolve_machine()
+    except (OSError, UnicodeError) as exc:
+        raise SystemExit("supervise serve: installed machine binding is unreadable") from exc
     if not current_machine or normalize_host(machine) != normalize_host(current_machine):
         raise SystemExit("supervise serve: --lane-writer-epoch must select this machine's scope")
     try:

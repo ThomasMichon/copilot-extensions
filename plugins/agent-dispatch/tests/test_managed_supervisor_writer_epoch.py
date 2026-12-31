@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -11,7 +12,10 @@ import pytest
 from agent_dispatch import supervise_cli, supervisor_registration
 from agent_dispatch.core_v2.lane_runner import can_run_local_headless_lane_v2
 from agent_dispatch.supervise_registration_cli import register_supervise_commands
-from agent_dispatch.supervisor_registration import ProcHandle, SelectedEpochLauncher, build_command
+from agent_dispatch.supervisor_daemon import SupervisorDaemon
+from agent_dispatch.supervisor_registration import (
+    ManagedUnit, ProcHandle, SelectedEpochLauncher, UnsupportedKind, build_command,
+)
 
 
 class RecordingLauncher:
@@ -74,10 +78,17 @@ def test_invalid_or_duplicate_master_selection_is_refused(selections: list[str])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux local epoch selection")
-def test_packaged_master_supplies_owner_selected_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("binding", ["machine", "supervisor.env"])
+def test_packaged_master_uses_installed_binding_without_worktrees_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str,
+) -> None:
     import contextlib
-    from agent_dispatch import identity, procutil, supervisor_daemon
+    from agent_dispatch import identity, procutil, remote_dispatch, supervisor_daemon
 
+    (tmp_path / binding).write_text(
+        "fixture\n" if binding == "machine" else "AGENT_DISPATCH_SUPERVISE_MACHINE=fixture\n",
+        encoding="utf-8",
+    )
     actual = RecordingLauncher()
     reg = _lane()
     captured: list[list[str]] = []
@@ -95,8 +106,8 @@ def test_packaged_master_supplies_owner_selected_launcher(monkeypatch: pytest.Mo
             return 0
 
     monkeypatch.setattr(procutil, "relocate_off_payload", lambda: None)
-    monkeypatch.setattr(identity, "resolve_machine", lambda: "fixture")
-    monkeypatch.setattr(supervise_cli, "_registration_scope", lambda _: ("fixture", "default"))
+    monkeypatch.setattr(identity, "resolve_machine", lambda: None)
+    monkeypatch.setattr(remote_dispatch, "install_dir", lambda: tmp_path)
     monkeypatch.setattr(supervise_cli, "_client", lambda *_, **__: contextlib.nullcontext(object()))
     monkeypatch.setattr(supervise_cli, "configure_file_logging", lambda _: None)
     monkeypatch.setattr(supervisor_registration, "SubprocessLauncher", lambda: actual)
@@ -107,3 +118,24 @@ def test_packaged_master_supplies_owner_selected_launcher(monkeypatch: pytest.Mo
     )
     assert supervise_cli._cmd_supervise_serve(args) == 0
     assert len(captured) == 1 and captured[0][-2:] == ["--writer-epoch", "17"]
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_daemon_rejects_selected_companion_before_any_provider_or_retirement(
+    monkeypatch: pytest.MonkeyPatch, retained: bool,
+) -> None:
+    companion = _lane(kind="plugin-companion", spec={"managed_runtime": {"fixture": True}})
+    rid = companion["id"]
+    actual = RecordingLauncher()
+    launcher = SelectedEpochLauncher(actual, [f"{rid}=17"], machine="fixture", env="default")
+    daemon = SupervisorDaemon(None, "fixture", "default", launcher=launcher, pool_publication_enabled=False)
+    if retained:
+        daemon._units[rid] = ManagedUnit(rid, "plugin-companion", "original", registration=companion)
+    monkeypatch.setattr(daemon, "_effective_registrations", lambda: {} if retained else {rid: companion})
+    monkeypatch.setattr(daemon, "_companion", lambda: pytest.fail("incompatible selection reached companion effects"))
+    monkeypatch.setattr(daemon, "_stop", lambda _: pytest.fail("incompatible selection retired a live unit"))
+    with pytest.raises(UnsupportedKind, match="exact registered local lane"):
+        daemon.reconcile_once()
+    assert not actual.launched
+    if retained:
+        assert daemon._units[rid].fingerprint == "original"
