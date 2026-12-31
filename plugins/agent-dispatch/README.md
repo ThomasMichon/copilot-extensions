@@ -951,6 +951,10 @@ explicit writer epoch for the existing database inode. Ordinary, pooled, and
 re-entrant handles borrow that epoch until their SQLite operation closes.
 The owner cannot advance it while an operation is admitted, and a stale
 receiver cannot use a cached handle or write through background queue cleanup.
+Task creation holds admission through any post-commit payload spill and its
+final result read. Initialization can resume an owner-validated empty lock
+with missing or exactly matching evidence; an initialized lock with missing
+or conflicting state refuses rather than allowing a reset.
 The same task, reservation and worker lease remain in that database across the
 change. Ordinary coordinator startup does not enable this source path. It
 does not fence separate stores such as `WorktreeSteerStore`, unqualified

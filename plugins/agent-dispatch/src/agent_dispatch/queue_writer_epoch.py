@@ -37,7 +37,7 @@ def _open_lock(path: Path, *, shared: bool, create: bool = False) -> int:
 
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     if create:
-        flags |= os.O_CREAT | os.O_EXCL
+        flags |= os.O_CREAT
     fd = -1
     try:
         fd = os.open(path, flags, 0o600)
@@ -96,7 +96,7 @@ def _publish(path: Path, epoch: int, identity: tuple[int, int]) -> None:
 
 def advance_writer_epoch(database: Path, *, previous: int | None, successor: int) -> None:
     """Publish a new epoch only after every admitted queue operation releases custody."""
-    if (
+    if sys.platform != "linux" or (
         type(successor) is not int or not 1 <= successor < 10**19
         or (previous is not None and (type(previous) is not int or not 1 <= previous < successor))
     ):
@@ -111,11 +111,17 @@ def advance_writer_epoch(database: Path, *, previous: int | None, successor: int
     try:
         if _database_identity(database) != identity:
             raise WriterEpochRefused("queue writer database changed")
-        if previous is not None and _read(state) != (previous, identity):
+        committed = os.pread(fd, 2, 0)
+        if previous is None:
+            if committed != b"" or (os.path.lexists(state) and _read(state) != (successor, identity)):
+                raise WriterEpochRefused("queue writer epoch initialization is unconfirmed or complete")
+        elif committed != b"A" or _read(state) != (previous, identity):
             raise WriterEpochRefused("queue writer epoch changed")
-        if previous is None and os.path.lexists(state):
-            raise WriterEpochRefused("queue writer epoch already exists")
         _publish(state, successor, identity)
+        if previous is None:
+            if os.pwrite(fd, b"A", 0) != 1:
+                raise WriterEpochRefused("queue writer epoch initialization is unconfirmed")
+            os.fsync(fd)
     except OSError:
         raise WriterEpochRefused("queue writer epoch publication is unconfirmed") from None
     finally:
@@ -129,12 +135,14 @@ class QueueWriterEpoch:
     _pid: int = field(default_factory=os.getpid, init=False, repr=False)
 
     def acquire(self) -> int:
-        if os.getpid() != self._pid or type(self.generation) is not int:
+        if sys.platform != "linux" or os.getpid() != self._pid or type(self.generation) is not int:
             raise WriterEpochRefused("queue writer epoch is not bound to this process")
         lock = _lock_file(self.database)
         fd = _open_lock(lock, shared=True)
         try:
-            if _read(lock.with_suffix("")) != (self.generation, _database_identity(self.database)):
+            if os.pread(fd, 2, 0) != b"A" or _read(lock.with_suffix("")) != (
+                self.generation, _database_identity(self.database),
+            ):
                 raise WriterEpochRefused("stale queue writer epoch")
             return fd
         except OSError:

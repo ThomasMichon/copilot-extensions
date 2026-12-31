@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_dispatch import identity, tracking
+from agent_dispatch import identity, queue_writer_epoch, tracking
 from agent_dispatch.coordinator_loops import _reap_orphans
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
 from agent_dispatch.queue import TaskQueue
@@ -110,3 +110,61 @@ def test_epoch_cannot_authorize_a_replacement_database(tmp_path: Path) -> None:
         EpochTaskQueue(QueueWriterEpoch(database, 1))
     with pytest.raises(WriterEpochRefused, match="changed"):
         advance_writer_epoch(database, previous=1, successor=2)
+
+
+def test_unkeyed_create_holds_epoch_through_postcommit_spill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    advance_writer_epoch(database, previous=None, successor=1)
+    queue = EpochTaskQueue(QueueWriterEpoch(database, 1), reuse_connections=True)
+    try:
+        queue.blob_threshold = 8
+        spill = queue._spill_committed_payload
+        blocked: list[bool] = []
+
+        def interleaved_spill(task_id: str, content: str) -> None:
+            try:
+                advance_writer_epoch(database, previous=1, successor=2)
+            except WriterEpochRefused:
+                blocked.append(True)
+            spill(task_id, content)
+
+        monkeypatch.setattr(queue, "_spill_committed_payload", interleaved_spill)
+        task = queue.create("unkeyed", repo="example.invalid/fixture/queue", payload_inline="fixture payload")
+        assert isinstance(task, Task)
+        assert blocked == [True] and task.payload_ref and queue.read_payload(task) == "fixture payload"
+        advance_writer_epoch(database, previous=1, successor=2)
+        successor = EpochTaskQueue(QueueWriterEpoch(database, 2))
+        try:
+            assert successor.get(task.id) == task
+        finally:
+            successor.close()
+    finally:
+        queue.close()
+
+
+def test_initialization_retries_an_interrupted_uncommitted_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "tasks.db"
+    TaskQueue(database).close()
+    with monkeypatch.context() as interrupted:
+        def fail_publish(*_args: object) -> None:
+            raise OSError("fixture stopped after lock creation")
+
+        interrupted.setattr(queue_writer_epoch, "_publish", fail_publish)
+        with pytest.raises(WriterEpochRefused, match="publication"):
+            advance_writer_epoch(database, previous=None, successor=1)
+    lock = queue_writer_epoch._lock_file(database)
+    first_inode = lock.stat().st_ino
+    with pytest.raises(WriterEpochRefused):
+        EpochTaskQueue(QueueWriterEpoch(database, 1))
+    advance_writer_epoch(database, previous=None, successor=1)
+    assert lock.stat().st_ino == first_inode
+    verified = EpochTaskQueue(QueueWriterEpoch(database, 1))
+    verified.close()
+    lock.with_suffix("").unlink()
+    with pytest.raises(WriterEpochRefused, match="initialization"):
+        advance_writer_epoch(database, previous=None, successor=1)

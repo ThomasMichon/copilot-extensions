@@ -9,6 +9,7 @@ from types import TracebackType
 from typing import Any, Literal
 
 from .queue import TaskQueue, _ClosingConnection, _PooledConnection
+from .queue_common import CreationOutcome, Task
 from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
 
 
@@ -76,6 +77,15 @@ class EpochTaskQueue(TaskQueue):
     def __init__(self, epoch: QueueWriterEpoch, *, reuse_connections: bool = False) -> None:
         self._writer_epoch = epoch
         super().__init__(epoch.database, reuse_connections=reuse_connections)
+
+    def create(self, title: str, **kwargs: Any) -> Task | CreationOutcome:
+        # Creation may spill a committed payload and re-read its result
+        # after the first transaction; neither may outlive writer admission.
+        fd = self._writer_epoch.acquire()
+        try:
+            return super().create(title, **kwargs)
+        finally:
+            os.close(fd)
 
     def _open_connection(
         self, *, factory: type[sqlite3.Connection], check_same_thread: bool = True,
