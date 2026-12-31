@@ -121,7 +121,7 @@ async def test_exact_preparation_and_dispatch_have_one_durable_owner(tmp_path: P
         assert first.retain_end_forward(scope=scope, dedup_key="key", owner=owner, forward=None)
         assert not second.transfer_unsent_end_preparation(
             scope=scope, dedup_key="key", owner=owner, replacement=other,
-            expected={"preparing": owner},
+            expected={"preparing": owner, "preparer": None},
         )
         registration = {"launch_id": "same"}
         with pytest.raises(RuntimeError, match="receipt changed"):
@@ -137,6 +137,24 @@ async def test_exact_preparation_and_dispatch_have_one_durable_owner(tmp_path: P
         receipt = first.get(scope=scope, dedup_key="key")
         assert receipt is not None and receipt.result is not None
         assert receipt.result["attempted"] == registration
+
+
+def test_stale_exact_terminal_writer_cannot_erase_a_new_owner(tmp_path: Path) -> None:
+    path = tmp_path / "ops.db"
+    scope, alternate, key = "session:exact", "unkeyed-end:exact", "key"
+    with OperationStore(path) as old, OperationStore(path) as new:
+        old.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": "original"})
+        assert old.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="old")
+        assert old.clear_end_preparation(scope=scope, dedup_key=key, owner="old")
+        assert new.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="new")
+        new.set_end_stop_attempted(scope=scope, dedup_key=key, registration={"host_pid": 1234}, owner="new")
+        with pytest.raises(RuntimeError, match="receipt changed"):
+            old.fail(scope=scope, dedup_key=key, error="late refusal")
+        assert not old.complete_end_stop(scope=scope, dedup_key=key, result={}, owner="old")
+        record = new.get(scope=scope, dedup_key=key)
+        assert record is not None and record.status is OperationStatus.PENDING
+        assert record.result is not None and record.result["attempted"] == {"host_pid": 1234}
+        assert new.complete_end_stop(scope=scope, dedup_key=key, result={"stopped": True}, owner="new")
 
 
 def test_bulk_end_scan_excludes_other_stops_and_nonmatching_keys(tmp_path: Path) -> None:

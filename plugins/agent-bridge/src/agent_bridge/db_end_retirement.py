@@ -72,7 +72,9 @@ def retain_assignment(conn: sqlite3.Connection, session_id: str, *, revision: in
         "THEN json_extract(config_json, '$.placement_replaces') END) WHERE value=?)",
         (session_id,),
     ).fetchone() is not None:
-        raise RuntimeError("Handoff successor already owns a pending placement reservation")
+        from .placement_admission import PlacementAdmissionError
+
+        raise PlacementAdmissionError("handoff_in_progress", "Successor already owns a pending placement reservation")
     _ensure_rollback_guards(conn)
     conn.execute(
         "INSERT OR IGNORE INTO exact_end_legacy_guard (session_id) VALUES (?)", (session_id,),

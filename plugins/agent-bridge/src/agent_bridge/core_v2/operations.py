@@ -337,6 +337,7 @@ class OperationStore:
 
     def reserve_end_preparation(
         self, *, scope: str, alternate: str, dedup_key: str, owner: str,
+        birth: dict[str, object] | None = None,
     ) -> bool:
         """One process and key own exact-stop preparation for a session."""
         return self._write_end_result(
@@ -347,7 +348,10 @@ class OperationStore:
             "AND competing.result_json IS NOT NULL AND "
             "(competing.status='pending' OR "
             "(competing.status='succeeded' AND competing.payload_hash=op.payload_hash)))",
-            (json.dumps({"preparing": owner}), time.time(), scope, dedup_key, scope, alternate),
+            (
+                json.dumps({"preparing": owner, "preparer": birth}), time.time(),
+                scope, dedup_key, scope, alternate,
+            ),
         )
 
     def retain_end_forward(
@@ -363,13 +367,14 @@ class OperationStore:
 
     def transfer_unsent_end_preparation(
         self, *, scope: str, dedup_key: str, owner: str, replacement: str, expected: dict[str, Any],
+        birth: dict[str, object] | None = None,
     ) -> bool:
         return self._write_end_result(
-            "UPDATE v2_operations SET result_json=json_set(result_json,'$.preparing',?), updated_at=? "
+            "UPDATE v2_operations SET result_json=json_set(result_json,'$.preparing',?,'$.preparer',json(?)), updated_at=? "
             "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
             "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
             "AND json(result_json)=json(?)",
-            (replacement, time.time(), scope, dedup_key, owner, json.dumps(expected)),
+            (replacement, json.dumps(birth), time.time(), scope, dedup_key, owner, json.dumps(expected)),
         )
 
     def clear_end_preparation(self, *, scope: str, dedup_key: str, owner: str) -> bool:
@@ -379,6 +384,41 @@ class OperationStore:
             "AND json_type(result_json,'$.attempted') IS NULL",
             (time.time(), scope, dedup_key, owner),
         )
+
+    def pending_end_preparation_scopes(self, scopes: list[str]) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT scope FROM v2_operations WHERE scope IN (SELECT value FROM json_each(?)) "
+                "AND kind='end-stop' AND status='pending' AND result_json IS NOT NULL "
+                "AND CASE WHEN json_valid(result_json) THEN json_type(result_json,'$.preparing')='text' "
+                "AND json_type(result_json,'$.attempted') IS NULL ELSE 0 END",
+                (json.dumps(scopes),),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def read_end_preparations(self, scope: str, alternate: str) -> list[OperationRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM v2_operations WHERE scope IN (?, ?) AND kind='end-stop' "
+                "AND status='pending' AND result_json IS NOT NULL "
+                "AND CASE WHEN json_valid(result_json) THEN json_type(result_json,'$.preparing')='text' "
+                "AND json_type(result_json,'$.attempted') IS NULL ELSE 0 END",
+                (scope, alternate),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def complete_end_stop(
+        self, *, scope: str, dedup_key: str, result: dict[str, Any],
+        owner: str | None = None, expected: dict[str, Any] | None = None,
+    ) -> bool:
+        where = " WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending'"
+        update = "UPDATE v2_operations SET status='succeeded', result_json=?, updated_at=?"
+        args = (json.dumps(result), time.time(), scope, dedup_key)
+        if owner is not None:
+            return self._write_end_result(update + where + " AND json_extract(result_json,'$.preparing')=?", (*args, owner))
+        if expected is not None:
+            return self._write_end_result(update + where + " AND json(result_json)=json(?)", (*args, json.dumps(expected)))
+        return self._write_end_result(update + where + " AND result_json IS NULL", args)
 
     def set_end_stop_attempted(
         self, *, scope: str, dedup_key: str, registration: dict[str, Any] | None,
@@ -473,11 +513,18 @@ class OperationStore:
                     UPDATE v2_operations
                     SET status = ?, result_json = ?, error = ?, updated_at = ?
                     WHERE scope = ? AND dedup_key = ?
+                    AND (kind != 'end-stop' OR (status='pending' AND result_json IS NULL))
                     """,
                     (status.value, result_json, error, ts, scope, dedup_key),
                 )
                 if cur.rowcount == 0:
+                    protected = self._conn.execute(
+                        "SELECT 1 FROM v2_operations WHERE scope=? AND dedup_key=? AND kind='end-stop'",
+                        (scope, dedup_key),
+                    ).fetchone()
                     self._conn.execute("ROLLBACK")
+                    if protected is not None:
+                        raise RuntimeError("End stop receipt changed before terminal write")
                     raise KeyError(f"Unknown operation ({scope!r}, {dedup_key!r})")
                 row = self._conn.execute(
                     "SELECT * FROM v2_operations WHERE scope = ? AND dedup_key = ?",
@@ -642,12 +689,21 @@ class AsyncOperationCoordinator:
                         except defer_on:
                             raise
                         except Exception as exc:
+                            if kind == "end-stop":
+                                raise
                             return await self._run_store(
                                 self._store.fail,
                                 scope=scope,
                                 dedup_key=dedup_key,
                                 error=f"{type(exc).__name__}: {exc}",
                             )
+                        if kind == "end-stop":
+                            completed = await self._run_store(
+                                self._store.get, scope=scope, dedup_key=dedup_key,
+                            )
+                            if completed is None or completed.status is not OperationStatus.SUCCEEDED:
+                                raise RuntimeError("Exact end did not commit its owned receipt")
+                            return completed
                         return await self._run_store(
                             self._store.complete,
                             scope=scope,

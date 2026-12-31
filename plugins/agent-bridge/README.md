@@ -760,6 +760,8 @@ completes the V2 retirement without reattaching or stopping a Host.
 One durable preparation owner can record or withdraw a stop witness. SSH
 forward custody is recorded separately before stop dispatch; an unsent
 receipt does not release placement while the forward may still exist.
+Startup clears abandoned preparation only after proving the preparer process
+is gone and any recorded forward scope has settled; recovery sends no stop.
 Final retirement joins outstanding mesh commands before deletion, and a
 failed deletion leaves the original proof path available to a retry.
 While retirement is unresolved, the current writer refuses cutover, and a

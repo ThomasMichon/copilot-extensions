@@ -553,13 +553,18 @@ class _FacadeOpsMixin:
         budget = max(0.0, float(remote_recovery_timeout))
         deadline = _monotonic() + budget
         records = facade._registry.list_all()
+        from .end_startup import startup_end_candidates, wait_startup_end_record
+        preparations = await startup_end_candidates(facade, records, timeout=deadline - _monotonic())
         eligible_states: dict[str, SessionState] = {}
 
         async def _reattach_one(record: Any) -> bool:
             sid = record.session_id
             try:
-                if record.exact_end_phase is not None and claim_hosts and (recover_cold or recover_exact_ends):
-                    from .end_startup import wait_startup_end_record
+                if preparations is None:
+                    return False
+                if record.exact_end_phase is not None or sid in preparations:
+                    if not claim_hosts or not (recover_cold or recover_exact_ends):
+                        return False
                     record = await wait_startup_end_record(
                         facade, record, timeout=min(1.0, deadline - _monotonic()),
                     )

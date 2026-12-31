@@ -184,6 +184,7 @@ class _SessionActorLifecycleMixin:
                 async with actor._stop_lock:
                     attempted: HostRegistration | None = None
                     retained_forward: object = None
+                    expected_terminal: dict[str, Any] | None = None
                     if recover_pending:
                         assert dedup_key is not None
                         fresh = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=dedup_key)
@@ -198,6 +199,7 @@ class _SessionActorLifecycleMixin:
                                 raise _EndStopUnconfirmed("session-end-preparation-custody-pending")
                             attempted = actor._recorded_end_attempt(fresh.result, launch_id)
                             retained_forward = fresh.result.get("forward")
+                            expected_terminal = fresh.result
                     other_attempt, other_completed = await coordinator._run_store(
                         coordinator._store.competing_end_witnesses, scope=scope, alternate=alternate,
                         dedup_key=dedup_key, target_hash=payload_hash(payload),
@@ -356,10 +358,15 @@ class _SessionActorLifecycleMixin:
 
                         check_target(sends_stop=reg is not None)
                         if owner is not None:
+                            from .stop_forward_custody import capture_stop_preparer
+
+                            birth = capture_stop_preparer()
+                            if birth is None:
+                                raise _EndStopUnconfirmed("session-end-preparer-identity-unavailable")
                             result_reserved, interrupted = await run_held(
                                 lambda: coordinator._run_store(
                                     coordinator._store.reserve_end_preparation, scope=scope,
-                                    alternate=alternate, dedup_key=dedup_key, owner=owner,
+                                    alternate=alternate, dedup_key=dedup_key, owner=owner, birth=birth,
                                 ),
                                 "exact-end-preparation",
                             )
@@ -369,10 +376,18 @@ class _SessionActorLifecycleMixin:
                             if not reserved:
                                 raise _EndStopUnconfirmed("session-end-another-attempt-pending")
                         if retain_assignment is not None:
-                            held, interrupted = await run_held(retain_assignment, "exact-end-assignment")
-                            new_hold = held or 0
+                            async def hold_or_defer() -> int | SessionBusyError:
+                                try:
+                                    return await retain_assignment()
+                                except SessionBusyError as exc:
+                                    return exc
+
+                            held, interrupted = await run_held(hold_or_defer, "exact-end-assignment")
+                            new_hold = held if isinstance(held, int) else 0
                             if interrupted:
                                 raise asyncio.CancelledError
+                            if isinstance(held, SessionBusyError):
+                                raise held
                             if held is None:
                                 raise _EndStopUnconfirmed("session-end-assignment-unconfirmed")
                         check_target(sends_stop=reg is not None)
@@ -433,11 +448,21 @@ class _SessionActorLifecycleMixin:
                             raise _EndStopUnconfirmed(str(exc)) from exc
                         raise
                     result = {"session_id": snap.session_id, "state": snap.state.value}
-                    if recover_pending:
-                        assert dedup_key is not None
-                        await coordinator._run_store(
-                            coordinator._store.complete, scope=scope, dedup_key=dedup_key, result=result,
+                    if dedup_key is not None:
+                        settled = await coordinator._run_store(
+                            coordinator._store.complete_end_stop, scope=scope, dedup_key=dedup_key, result=result,
+                            owner=owner if reserved else None, expected=expected_terminal,
                         )
+                        if not settled:
+                            latest = await coordinator._run_store(
+                                coordinator._store.get, scope=scope, dedup_key=dedup_key,
+                            )
+                            if (
+                                latest is None or latest.kind != "end-stop"
+                                or latest.payload_hash != payload_hash(payload)
+                                or latest.status is not OperationStatus.SUCCEEDED
+                            ):
+                                raise _EndStopUnconfirmed("session-end-receipt-custody-changed")
                     return result
             finally:
                 actor._pending_exact_stops -= 1

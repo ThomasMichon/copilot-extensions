@@ -34,6 +34,39 @@ def _namespace() -> str | None:
         return None
 
 
+def capture_stop_preparer() -> dict[str, object] | None:
+    pid = os.getpid()
+    boot, namespace = _read_local_boot_id(), _namespace()
+    state, ticks = _probe_proc_start_ticks(pid)
+    if pid <= 1 or boot is None or namespace is None or state is not _ProcTicksState.PRESENT or not ticks:
+        return None
+    return {"pid": pid, "ticks": ticks, "boot": boot, "pidns": namespace}
+
+
+def stop_preparer_absent(evidence: object) -> bool:
+    if (
+        not isinstance(evidence, dict) or set(evidence) != {"pid", "ticks", "boot", "pidns"}
+        or type(evidence["pid"]) is not int or evidence["pid"] <= 1
+        or type(evidence["ticks"]) is not int or evidence["ticks"] <= 0
+        or type(evidence["boot"]) is not str or type(evidence["pidns"]) is not str
+    ):
+        return False
+    boot = _read_local_boot_id()
+    if boot is None:
+        return False
+    try:
+        if UUID(boot) != UUID(evidence["boot"]):
+            return True
+    except ValueError:
+        return False
+    if _namespace() != evidence["pidns"]:
+        return False
+    state, ticks = _probe_proc_start_ticks(evidence["pid"])
+    return state is _ProcTicksState.ABSENT or (
+        state is _ProcTicksState.PRESENT and ticks is not None and ticks != evidence["ticks"]
+    )
+
+
 def capture_stop_forward(tunnel: TunnelHandle) -> dict[str, object]:
     ids = tunnel.forward.owned_process_ids() if isinstance(tunnel, UnixForwardTunnel) else None
     boot, namespace = _read_local_boot_id(), _namespace()

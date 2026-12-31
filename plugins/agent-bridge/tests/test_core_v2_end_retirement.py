@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -572,7 +573,7 @@ async def test_legacy_placement_serializes_exact_hold_and_pending_successor(
 
         if handoff_first:
             reserve_successor()
-            with pytest.raises(RuntimeError, match="pending placement reservation"):
+            with pytest.raises(SessionBusyError, match="handoff_in_progress"):
                 await facade._hold_end_assignment(sid, (f"session:{sid}", "key"))
             assert db.get_session(successor) is not None
             assert not db.exact_end_worktree_held(sid)
@@ -599,6 +600,7 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
     sid, key, owner = "remote-preparation", "key", "prior"
     scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
     witness: dict[str, object] = {"scope": "fixture-forward"}
+    preparer: dict[str, object] = {"identity": "fixture-preparer"}
     try:
         await before.start_session(session_id=sid, cwd=str(tmp_path))
         assert db.reserve_worktree_ownership("retained", sid, now=time.time())
@@ -607,7 +609,9 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
             scope=scope, dedup_key=key, kind="end-stop",
             payload={"launch_id": before._require_record(sid).launch_id},
         )
-        assert store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner=owner)
+        assert store.reserve_end_preparation(
+            scope=scope, alternate=alternate, dedup_key=key, owner=owner, birth=preparer,
+        )
         assert store.retain_end_forward(scope=scope, dedup_key=key, owner=owner, forward=None)
         assert before._retain_end_worktree(sid, receipt=(scope, key))
     finally:
@@ -620,6 +624,7 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
         assert db.exact_end_worktree_held(sid)
         store = after.engine._store
         assert store.retain_end_forward(scope=scope, dedup_key=key, owner=owner, forward=witness)
+        monkeypatch.setattr(stop_forward_custody, "stop_preparer_absent", lambda item: item == preparer)
         monkeypatch.setattr(stop_forward_custody, "stop_forward_absent", lambda item: item == witness and gone)
         assert await after.reattach_session_hosts() == 0
         assert db.exact_end_worktree_held(sid)
@@ -632,6 +637,97 @@ async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
     finally:
         await after.shutdown_core_v2()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_stop_refuses_untrackable_preparer_before_retaining_assignment(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, key = "untrackable-preparer", "key"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        monkeypatch.setattr(stop_forward_custody, "capture_stop_preparer", lambda: None)
+        with pytest.raises(TransportUnavailableError, match="preparer-identity-unavailable"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        receipt = facade.engine._store.get(scope=f"session:{sid}", dedup_key=key)
+        assert receipt is not None and receipt.status.value == "pending" and receipt.result is None
+        assert facade._require_record(sid).exact_end_phase is None and transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", ["before-fence", "after-withdrawal"])
+async def test_restart_reclaims_fenceless_preparation_only_after_its_process_exits(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, gap: str,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid, key = "fenceless-preparation", "key"
+    scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+    child: asyncio.subprocess.Process | None = None
+    script = """
+import os
+import sys
+from agent_bridge.core_v2.operations import OperationStore
+from agent_bridge.core_v2.stop_forward_custody import capture_stop_preparer
+
+db_path, scope, alternate, key, launch = sys.argv[1:]
+birth = capture_stop_preparer()
+assert birth is not None
+with OperationStore(db_path) as store:
+    store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": launch})
+    assert store.reserve_end_preparation(
+        scope=scope, alternate=alternate, dedup_key=key, owner="old", birth=birth,
+    )
+print("owned", flush=True)
+sys.stdin.read()
+os._exit(0)
+"""
+    try:
+        try:
+            await before.start_session(session_id=sid, cwd=str(tmp_path))
+            launch = before._require_record(sid).launch_id
+            assert launch is not None
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", script, str(tmp_path / "ops.db"), scope, alternate, key, launch,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            )
+            assert child.stdout is not None and child.stdin is not None
+            assert await asyncio.wait_for(child.stdout.readline(), 3) == b"owned\n"
+            if gap == "after-withdrawal":
+                revision = await before._hold_end_assignment(sid, (scope, key))
+                await before._withdraw_end_assignment(sid, revision)
+        finally:
+            await before.shutdown_core_v2()
+            db.close()
+        after, db = reopen_facade(transport)
+        try:
+            assert after._require_record(sid).exact_end_phase is None
+            assert await after.reattach_session_hosts() == 0
+            receipt = after.engine._store.get(scope=scope, dedup_key=key)
+            assert receipt is not None and receipt.result is not None
+            assert receipt.result["preparing"] == "old"
+            child.stdin.close()
+            assert await asyncio.wait_for(child.wait(), 3) == 0
+            assert await after.reattach_session_hosts() == 1
+            cleared = after.engine._store.get(scope=scope, dedup_key=key)
+            assert cleared is not None and cleared.result is None
+            assert transport.launch_calls == 1 and transport.stop_calls == 0
+        finally:
+            await after.shutdown_core_v2()
+            db.close()
+    finally:
+        if child is not None and child.returncode is None and child.stdin is not None:
+            child.stdin.close()
+            await asyncio.wait_for(child.wait(), 3)
 
 
 @pytest.mark.asyncio
