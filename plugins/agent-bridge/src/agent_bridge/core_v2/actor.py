@@ -809,22 +809,25 @@ class SessionActor(_SessionActorLifecycleMixin):
         if driver is not None and (self._state is SessionState.RUNNING or force):
             await invoke_driver_interrupt(driver, force=force)
 
-    async def on_child_exit(self, exit_code: int) -> None:
-        """Handle a reported Host child exit by closing the dead driver and transitioning STOPPED."""
+    async def on_child_exit(self, exit_code: int, *, source: ConnectedHost | None = None) -> bool:
+        """Close the exited attachment; report whether the stopped state may be published."""
         if self._closing:
-            return
+            return False
         async with self._stop_lock:
+            if source is not None and self._connected is not source:
+                return False
             await self._cancel_reconnect_task()
+            if self._closing or (source is not None and self._connected is not source):
+                return False
             self._last_error = f"child-exited:{exit_code}"
-            self._state = SessionState.STOPPED
-            self._confirmed_stopped = True
-            self._fail_queued(
-                SessionStoppedError(
-                    f"Session {self.session_id!r} child exited (code={exit_code})"
-                )
-            )
+            publish_stopped = not self._end_retirement_held
+            if publish_stopped:
+                self._state = SessionState.STOPPED
+                self._confirmed_stopped = True
+                self._fail_queued(SessionStoppedError(f"Session {self.session_id!r} child exited (code={exit_code})"))
             with contextlib.suppress(Exception):
                 await self._close_local_connection()
+            return publish_stopped
 
     async def on_disconnect(self, reason: str | None = None) -> None:
         """Handle transport/SSH loss without stopping the remote SessionHost.
@@ -939,6 +942,8 @@ class SessionActor(_SessionActorLifecycleMixin):
                     )
                     if getattr(driver, "transport_lost", False) is True:
                         raise TransportUnavailableError("acp-transport-lost-during-reconnect")
+                    if type(getattr(driver, "child_exit_code", None)) is int:
+                        raise TransportUnavailableError("child-exited-during-reconnect")
                 except asyncio.CancelledError:
                     self._reattached_host = False
                     await run_held(lambda: self._close_reconnect_result(connected, driver), "reconnect-adoption")

@@ -65,7 +65,8 @@ def create_core_v2_facade(
                 return
 
             async def _handle_exit() -> None:
-                await actor.on_child_exit(exit_code)
+                if not await actor.on_child_exit(exit_code, source=connected):
+                    return
                 facade._sync_record(
                     actor.snapshot(), background_recovery_enabled=False,
                     preserve_ownership=actor._preserve_end_ownership,

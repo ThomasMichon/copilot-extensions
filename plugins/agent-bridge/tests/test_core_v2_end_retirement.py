@@ -67,6 +67,80 @@ def reopen_facade(
 
 
 @pytest.mark.asyncio
+async def test_child_exit_keeps_pending_exact_end_and_queue_until_receipt_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import facade as facade_module, wiring
+    from agent_bridge.core_v2.actor_types import _QueuedPrompt
+
+    sid, key = "notice-with-lost-stop-reply", "key"
+    db = Database(tmp_path / "bridge.db")
+    handled = asyncio.Event()
+    queued: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    facade: CoreV2SessionFacade
+
+    class ObservedDriver(_FakeDriver):
+        def __init__(
+            self, connected: Any, _config: object, *, on_child_exit: Callable[[int], None], **_kwargs: Any,
+        ) -> None:
+            super().__init__(connected, facade._registry)
+            self.child_exit = on_child_exit
+
+    class LostStopReply(_FakeTransport):
+        async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Any) -> bool:
+            await before_dispatch()
+            actor = facade.engine.get_actor(sid)
+            assert actor is not None and isinstance(actor.driver, ObservedDriver)
+            actor._queue.append(_QueuedPrompt(1, "keep queued", None, queued))
+            await self.stop_host(reg)
+            actor.driver.child_exit(17)
+            raise OSError("fixture: lost stop reply")
+
+    transport = LostStopReply()
+    monkeypatch.setattr(facade_module, "supports_core_v2_target", lambda *_a, **_kw: True)
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wiring, "AcpSessionDriver", ObservedDriver)
+    facade = wiring.create_core_v2_facade(
+        legacy_manager=SessionManager(db, defer_rehydrate=True),
+        db_path=tmp_path / "registry.db", enabled=True, transport_factory=lambda *_: transport,
+    )
+    monkeypatch.setattr(facade.engine._reconciler, "_attach_fn", _fake_attach)
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        on_exit = actor.on_child_exit
+
+        async def track_exit(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await on_exit(*args, **kwargs)
+            finally:
+                handled.set()
+
+        monkeypatch.setattr(actor, "on_child_exit", track_exit)
+        with pytest.raises(TransportUnavailableError, match="lost stop reply"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        await asyncio.wait_for(handled.wait(), 2)
+        assert facade._require_record(sid).state is SessionState.IDLE
+        snap = actor.snapshot()
+        assert snap.state is SessionState.IDLE and snap.last_error == "child-exited:17"
+        assert not queued.done() and snap.queued_prompts == 1
+        receipt = facade.engine._store.get(scope=f"session:{sid}", dedup_key=key)
+        assert receipt is not None and receipt.status.value == "pending" and db.exact_end_worktree_held(sid)
+        assert (await facade.end_session(sid, force=True, dedup_key=key)).status.value == "ended"
+        with pytest.raises(SessionStoppedError):
+            await queued
+        assert transport.stop_calls == 1 and not db.exact_end_worktree_held(sid)
+    finally:
+        await facade.shutdown_core_v2()
+        queued.cancel()
+        await asyncio.gather(queued, return_exceptions=True)
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode", ["regular", "idle", "sweep", "public-delete", "native-exact", "native-idle"],
 )
@@ -1720,8 +1794,9 @@ async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("child_exit", [False, True])
 async def test_reconnect_does_not_publish_candidate_lost_during_birth_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_exit: bool,
 ) -> None:
     from agent_bridge.core_v2 import facade as facade_module
     from agent_bridge.core_v2 import wiring
@@ -1769,7 +1844,10 @@ async def test_reconnect_does_not_publish_candidate_lost_during_birth_write(
         assert reconnect is not None and actor.driver is None
         assert len(candidates) == 2
         lost = candidates[1]
-        lost._handle_transport_lost()
+        if child_exit:
+            lost._handle_child_exit(17)
+        else:
+            lost._handle_transport_lost()
         await asyncio.sleep(0)
         reconnected.assert_not_called()
         release.set()
