@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType
+from zipfile import ZipFile
 
 import pytest
 
@@ -23,6 +24,7 @@ import runtime_application_qualification as qualification  # noqa: E402
 import versioned_runtime_leases as runtime_leases  # noqa: E402
 import versioned_runtime_publication as publication_protocol  # noqa: E402
 from runtime_application_qualification import check_launcher_custody  # noqa: E402
+from runtime_application_project import emit  # noqa: E402
 from versioned_runtime_leases import RetentionTimeout, _publication_lease  # noqa: E402
 from zdd.native_passive_runtime import RuntimeSupport, _signature, probe_runtime, qualify_start_binding  # noqa: E402
 from zdd.native_passive_stage import locked_launcher_publication  # noqa: E402
@@ -76,10 +78,12 @@ def test_rolling_native_launcher_selects_original_handler_only_while_retained(
     (package / "__init__.py").touch()
     (package / "native_passive_start.py").write_text(
         "import json, os, sys\n"
-        "if sys.argv[1:] == ['--contract']:\n"
+        "if sys.argv[1:] in (['--contract'], ['--rolling-contract']):\n"
         f"    report = {{'schema': 'zdd.native-passive-preparation', 'service': {name!r}, "
         f"'version': 1, 'generation': '1.2.3', 'root': {str(root)!r}, 'unit': {name + '.service'!r}}}\n"
-        "    if os.environ.get('FIXTURE_RETAINED_CAPABILITY'):\n"
+        "    if sys.argv[1:] == ['--rolling-contract']:\n"
+        "        if not os.environ.get('FIXTURE_RETAINED_CAPABILITY'):\n"
+        "            raise SystemExit(2)\n"
         "        report.update(version=2, retained_launcher=1)\n"
         "    print(json.dumps(report))\n"
         "else:\n"
@@ -94,6 +98,18 @@ def test_rolling_native_launcher_selects_original_handler_only_while_retained(
     component.parent.mkdir()
     original = (_LIBS / "zdd/src/zdd" / component.name).read_bytes()
     component.write_bytes(original)
+    app_wheel = tmp_path / "app-1.2.3-py3-none-any.whl"
+    zdd_wheel = tmp_path / "agent_zdd-1.2.3-py3-none-any.whl"
+    with ZipFile(app_wheel, "w"):
+        pass
+    with ZipFile(zdd_wheel, "w") as archive:
+        archive.writestr("zdd/native_passive_launcher.py", original)
+    artifact = emit(
+        tmp_path / "artifact", distribution="app", version="1.2.3", requires_python=">=3.11",
+        commands={name: name.replace("-", "_")}, wheels={"app": app_wheel, "agent-zdd": zdd_wheel},
+    )
+    installed_renderer.write_bytes((artifact / installed_renderer.name).read_bytes())
+    installed = runpy.run_path(str(installed_renderer))["global_binstubs"]
     generated = installed(name, environment, f".{name}", root=root, **kwargs)
     for leaf, text in generated.items():
         path = bin_dir / leaf
@@ -102,9 +118,7 @@ def test_rolling_native_launcher_selects_original_handler_only_while_retained(
     assert "native-passive-launcher" not in generated[name + ".ps1"]
     assert "native-passive-launcher" not in generated[name + ".cmd"]
     component.write_text("raise AssertionError('unverified component ran')\n", encoding="ascii")
-    with pytest.raises(ValueError, match="Unverified native passive"):
-        installed(name, environment, f".{name}", root=root, **kwargs)
-    component.write_bytes(original)
+    assert installed(name, environment, f".{name}", root=root, **kwargs) == generated
 
     def invoke(command: str = verb) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -124,6 +138,7 @@ def test_rolling_native_launcher_selects_original_handler_only_while_retained(
     with pytest.raises(NativePreparationError, match="preparation support"):
         probe_runtime(executable, unit.name, "1.2.3", root, 5, require_launcher=True)
     monkeypatch.setenv("FIXTURE_RETAINED_CAPABILITY", "1")
+    assert probe_runtime(executable, unit.name, "1.2.3", root, 5) == expected_runtime
     assert probe_runtime(executable, unit.name, "1.2.3", root, 5, require_launcher=True) == expected_runtime
     assert invoke().stdout == "ordinary-1.2.3\n"
     current.write_text("1.2.2\n", encoding="ascii")

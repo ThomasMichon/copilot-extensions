@@ -826,7 +826,10 @@ and unrelated stage entries remain untouched.
 
 The stable POSIX launcher checks retained evidence before both slot selectors.
 Its `zdd.native-passive-launcher` v1 capability and the selected runtime's
-preparation v2 capability are both needed for a rolling request. That request
+opt-in `--rolling-contract` response are both needed for a rolling request.
+The verified renderer artifact embeds the launcher emitter from the app's
+frozen ZDD wheel; it does not execute a separate post-install emitter. The original
+`--contract` response stays v1 for older direct preparation callers. A rolling request
 uses v3 to bind the exact launcher and physical runtime; direct entry keeps
 request v2 compatibility. The dedicated retained handler can never fall through
 to ordinary startup, even if the request retires between dispatch and entry.

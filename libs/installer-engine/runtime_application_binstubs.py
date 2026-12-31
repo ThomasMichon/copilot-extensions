@@ -810,18 +810,13 @@ def _global_power(root_line: str, environment: str, command: str, *, before: str
     )
 
 
+def _render_native_gate(name: str, environment: str, stage: str) -> str:
+    return ""
+
 def _native_gate(name: str, environment: str, root: Path | None) -> str:
-    if root is None or name not in ("agent-bridge", "agent-dispatch"):
-        return ""
-    paths = list(Path(__file__).parent.glob(".venv/lib/python*/site-packages/zdd/native_passive_launcher.py"))
-    if not paths:
-        return ""
-    source = paths[0].read_bytes()
-    if len(paths) != 1 or hashlib.sha256(source).hexdigest() != "e9096aa608daba44e08ef47f02f938254071fd439602e28078971dd9d63e4ef1":
-        raise ValueError("Unverified native passive launcher component")
-    scope = globals().copy()
-    exec(compile(source, str(paths[0]), "exec"), scope)
-    return str(scope["render"](name, environment, str(root / ".native-passive")))
+    if root is not None and name in ("agent-bridge", "agent-dispatch"):
+        return _render_native_gate(name, environment, str(root / ".native-passive"))
+    return ""
 
 
 def _short_global_binstubs(

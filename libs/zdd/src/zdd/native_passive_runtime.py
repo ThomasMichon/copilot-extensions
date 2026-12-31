@@ -16,12 +16,12 @@ from .native_passive_unit import NativePreparationError, NativeUnit, Preparation
 _SCHEMA = "zdd.native-passive-preparation"
 
 
-def _payload(service: str, generation: str, root: Path, unit: str, *, legacy: bool = False) -> dict[str, object]:
+def _payload(service: str, generation: str, root: Path, unit: str, *, rolling: bool) -> dict[str, object]:
     result: dict[str, object] = {
-        "schema": _SCHEMA, "version": 1 if legacy else 2, "service": service, "generation": generation,
+        "schema": _SCHEMA, "version": 2 if rolling else 1, "service": service, "generation": generation,
         "root": str(root), "unit": unit,
     }
-    if not legacy:
+    if rolling:
         result["retained_launcher"] = 1
     return result
 
@@ -29,14 +29,15 @@ def _payload(service: str, generation: str, root: Path, unit: str, *, legacy: bo
 def emit_contract(
     service: str, generation: str, select: Callable[[], tuple[Path, str]],
 ) -> None:
-    """Single read-only probe; a runtime with no preparation module cannot reply."""
-    if sys.argv[1:] != ["--contract"] or sys.platform != "linux":
+    """Keep the original probe exact; rolling support requires an explicit query."""
+    arguments = sys.argv[1:]
+    if arguments not in (["--contract"], ["--rolling-contract"]) or sys.platform != "linux":
         raise SystemExit(2)
     try:
         root, unit = select()
     except (OSError, ValueError, RuntimeError):
         raise SystemExit(2) from None
-    print(json.dumps(_payload(service, generation, root, unit)), flush=True)
+    print(json.dumps(_payload(service, generation, root, unit, rolling=arguments == ["--rolling-contract"])), flush=True)
 
 
 def _signature(executable: Path) -> tuple[int, ...]:
@@ -173,20 +174,19 @@ def probe_runtime(
     service, module, _ = _service_entrypoint(unit)
     try:
         witness = RuntimeSupport(executable, _signature(executable))
+        option = "--rolling-contract" if require_launcher else "--contract"
         result = subprocess.run(
-            [str(executable), "-I", "-B", "-m", f"{module}.native_passive_start", "--contract"],
+            [str(executable), "-I", "-B", "-m", f"{module}.native_passive_start", option],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=min(timeout, 3), check=False,
         )
         if result.returncode or len(result.stdout) > 1024:
             raise ValueError
         payload = json.loads(result.stdout)
-        expected = [_payload(service, generation, root, unit)]
-        if not require_launcher:
-            expected.append(_payload(service, generation, root, unit, legacy=True))
+        expected = _payload(service, generation, root, unit, rolling=require_launcher)
         if (
             not isinstance(payload, dict) or type(payload.get("version")) is not int
             or ("retained_launcher" in payload and type(payload["retained_launcher"]) is not int)
-            or payload not in expected
+            or payload != expected
         ):
             raise ValueError
         witness.verify_unchanged(executable)
