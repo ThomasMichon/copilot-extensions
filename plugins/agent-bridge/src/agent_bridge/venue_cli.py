@@ -586,7 +586,9 @@ def _cmd_deploy(
             class _LeasedRoutingProxy:
                 """Hold installer publication lease outside routing lock on forward publish only."""
 
-                _wrapped = routing_adapter or routing
+                # ZDD uses the canonical routing identity to capture its native publication witness.
+                _wrapped = routing
+                _publication = routing_adapter or routing
 
                 def __getattr__(self, name: str) -> Any:
                     return getattr(self._wrapped, name)
@@ -607,10 +609,10 @@ def _cmd_deploy(
                                 raise routing.ActivePublicationRefused(
                                     f"auto-adopt forward admission refused ({defer_reason})"
                                 )
-                            return self._wrapped.publish_active_with_previous_guarded(
+                            return self._publication.publish_active_with_previous_guarded(
                                 *p_args, **p_kwargs,
                             )
-                    return self._wrapped.publish_active_with_previous_guarded(
+                    return self._publication.publish_active_with_previous_guarded(
                         *p_args, **p_kwargs,
                     )
 

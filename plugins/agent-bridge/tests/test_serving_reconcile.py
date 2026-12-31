@@ -590,6 +590,53 @@ def test_auto_adopt_checks_retirement_inside_installer_publication_lease(
     assert _table(root) == {"active": row}
 
 
+def test_auto_adopt_retains_native_publication_witness_if_passive_never_publishes(
+    serving: ServingFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zdd import breadcrumb, cutover, publication_history
+    from agent_bridge import config, install_paths, source_start, venue_cli
+
+    root, row, _, _, core, _ = serving
+    core._active_endpoint_is_forward.return_value = False
+    monkeypatch.setattr(venue_cli, "_core", lambda: core)
+    monkeypatch.setattr(config, "config_dir", lambda: root)
+    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1", db_path=root / "bridge.db"))
+    monkeypatch.setattr(install_paths, "install_dir", lambda: root)
+    monkeypatch.setattr(source_start, "_publication_lease_for", Mock(side_effect=AssertionError("unexpected publish")))
+    monkeypatch.setattr(routing, "_listening", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(routing, "_pid_alive", lambda _pid: True)
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(*_args: Any, **_kwargs: Any) -> None:
+        raise Interrupted
+
+    real_orchestrator = cutover.CutoverOrchestrator
+
+    def orchestrator(*args: Any, **kwargs: Any) -> Any:
+        kwargs["spawn_passive"] = lambda _port: Mock(pid=2222)
+        kwargs["pick_free_port"] = lambda: 9030
+        obj = real_orchestrator(*args, **kwargs)
+        monkeypatch.setattr(obj, "_await_health", interrupt)
+        return obj
+
+    monkeypatch.setattr(cutover, "CutoverOrchestrator", orchestrator)
+    args = Namespace(force=False, recover=False, json=True, reconcile_serving=True, health_timeout=1, drain_timeout=1)
+    request = {"target_version": "1.2.3", "config_root": str(root), "attempt_id": "fixture",
+               "incumbent_pid": row["pid"]}
+    with reconcile.observe_serving(root) as observed, pytest.raises(Interrupted):
+        try:
+            venue_cli._cmd_deploy(args, serving=observed, auto_adopt_request=request)
+        except SystemExit as exc:
+            raise AssertionError(core._json_out.call_args.args[0]) from exc
+    record = breadcrumb.read_breadcrumb(root)
+    assert record is not None and record["new_pid"] == 2222 and record["new_process_start_time"] == "123456"
+    table = _table(root)
+    assert table["active"] == row
+    assert publication_history.never_published(table, record["publication_witness"], pid=2222, port=record["new_port"])
+
+
 @pytest.mark.parametrize("case", ["missing", "forward", "unhealthy"])
 def test_required_cutover_refuses_without_verified_local_predecessor(
     serving: ServingFixture, monkeypatch: pytest.MonkeyPatch, case: str,
