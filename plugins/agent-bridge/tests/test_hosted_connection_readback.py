@@ -197,7 +197,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         def export(alias: str, *, timeout: float) -> dict[str, object]:
             assert alias == selected_mesh.host_alias
             if case == "queued-export":
-                pytest.fail("queued export ran after the original deadline")
+                export_started.set()
             if case == "slow-export" or (case == "slow-final-export" and opened):
                 assert 0 < timeout <= .4
                 export_started.set()
@@ -313,8 +313,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         if pool_busy is not None:
             pool_release.set()
             await pool_busy
+            await asyncio.get_running_loop().run_in_executor(None, lambda: None)
             async with venue._readback_export_lock:
-                pass
+                assert not export_started.is_set()
         if case == "cleanup-retry":
             assert len(venue._unclosed_tunnels[registration.session_id]) == 1 and closed == 0
 
