@@ -409,6 +409,9 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-secret\\n')\n"
         "sys.stderr.write('RuntimeError: startup probe failed ([WinError 5] Access is denied)\\n')\n"
         "sys.stderr.write('Request failed: access_token=\"synthetic-access-token\"\\n')\n"
+        "sys.stderr.write('Request failed: access_token: opaquevalue123\\n')\n"
+        "sys.stderr.write('Request failed: client_secret: opaquevalue456\\n')\n"
+        "sys.stderr.write('Request failed: api_key: opaquevalue789\\n')\n"
         "sys.stderr.write('HTTP error: Set-Cookie: session=synthetic-session; HttpOnly\\n')\n"
         "sys.stderr.write('Download failed https://example.com/a?token=synthetic,private-secret#frag\\n')\n"
         "sys.stderr.write('Download bslash https://example.com/artifact,path=C:\\\\Users\\\\Example\\\\private\\\\slot\\n')\n"
@@ -470,7 +473,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     expected_msg = "RuntimeError: startup probe failed ([WinError 5] Access is denied)"
     assert expected_msg in diagnostic
     for forbidden in (
-        "synthetic-secret", "synthetic-access-token", "synthetic-session", "Set-Cookie",
+        "synthetic-secret", "synthetic-access-token", "opaquevalue123", "opaquevalue456",
+        "opaquevalue789", "synthetic-session", "Set-Cookie",
         "private-secret", "artifact", "multiline-secret", "ansi-secret", "ctrl-secret",
         "quoted-bearer-secret", "operator-private", "\u00e1l\u00eece", "server-private",
         "config.json", "Private Project", "Secret File", "Users", "Traceback",

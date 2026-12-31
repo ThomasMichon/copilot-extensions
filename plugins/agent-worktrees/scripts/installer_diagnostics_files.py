@@ -259,8 +259,8 @@ _WHEEL_PHASE = re.compile(
 )
 _INST_PHASE = re.compile(r"^Installer phase: ([a-z][a-z0-9-]{0,63})$")
 _CRED = re.compile(
-    r"\b(?:auth\w*|extraheader|cookie|set-cookie|token|secret|pass\w*|key|cred\w*|session|sig|jwt|"
-    + "bea" + "rer|" + "ba" + r"sic)\b|gh[pousr]_|github_pat_",
+    r"(?<![A-Za-z0-9])(?:auth[a-z]*|extraheader|cookie|set[-_]cookie|token|secret|pass[a-z]*|key|cred[a-z]*|session|sig|jwt|"
+    + "bea" + "rer|" + "ba" + r"sic)(?![A-Za-z0-9])|gh[pousr]_|github_pat_",
     re.I,
 )
 _SKIP_LINE = re.compile(
