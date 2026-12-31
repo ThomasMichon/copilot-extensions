@@ -182,6 +182,10 @@ class EpochTaskQueue(TaskQueue):
             reuse_connections=reuse_connections,
         )
 
+    @property
+    def writer_epoch(self) -> QueueWriterEpoch:
+        return self._writer_epoch
+
     def create(self, title: str, **kwargs: Any) -> Task | CreationOutcome:
         # Creation may spill a committed payload and re-read its result
         # after the first transaction; neither may outlive writer admission.

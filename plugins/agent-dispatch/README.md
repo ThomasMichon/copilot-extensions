@@ -964,8 +964,10 @@ remains possible. Ordinary supervisor startup is unchanged.
 
 Ordinary coordinator and supervisor startup refuse a database with existing
 epoch enrollment, including an incomplete epoch marker. The legacy retained
-work probe also refuses to migrate such a database. This does not fence a
-legacy process that was already running before enrollment.
+work probe also refuses to migrate such a database. Cooperative refresh on
+an explicitly opted-in coordinator uses that coordinator's selected epoch.
+This does not fence a legacy process that was already running before
+enrollment.
 
 An unfinished cursor is finalized before releasing the checkout, including
 an autocommit statement with unconsumed `RETURNING` rows.

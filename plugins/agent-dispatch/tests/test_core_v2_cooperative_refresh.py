@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -600,17 +601,28 @@ def test_supervisor_restart_across_park_sync_resume_is_idempotent(tmp_path: Path
     store.close()
 
 
-def test_coordinator_http_refresh_and_suspend_for_update_routes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("epoch_backed", [False, True])
+def test_coordinator_http_refresh_and_suspend_for_update_routes(tmp_path: Path, epoch_backed: bool) -> None:
     from fastapi.testclient import TestClient
 
     from agent_dispatch.coordinator import create_app
+    from agent_dispatch.epoch_task_queue import EpochTaskQueue
+    from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, advance_writer_epoch
 
     db_path = tmp_path / "coord.db"
     queue = TaskQueue(db_path)
+    epoch = None
+    if epoch_backed:
+        queue.close()
+        if sys.platform != "linux":
+            pytest.skip("Linux queue writer epoch custody")
+        advance_writer_epoch(db_path, previous=None, successor=1)
+        epoch = QueueWriterEpoch(db_path, 1)
+        queue = EpochTaskQueue(epoch)
     app = create_app(queue)
     client = TestClient(app)
 
-    store = TaskStoreV2(db_path)
+    store = TaskStoreV2(db_path, writer_epoch=epoch)
     bridge = _FakeRefreshBridge()
     sup = SupervisorV2(
         store=store, bridge=bridge, workspaces=_FakeRefreshWorkspaces(),
@@ -650,7 +662,16 @@ def test_coordinator_http_refresh_and_suspend_for_update_routes(tmp_path: Path) 
 
     # Unknown task returns 404.
     assert client.post("/tasks/nonexistent/refresh", json={}).status_code == 404
+    if epoch_backed:
+        advance_writer_epoch(db_path, previous=1, successor=2)
+        assert client.get(f"/tasks/{task_id}/refresh").status_code == 409
+        assert client.post(f"/tasks/{task_id}/refresh", json={}).status_code == 409
+        assert client.post(
+            f"/tasks/{task_id}/suspend-for-update", json={"worker_id": "w", "refresh_id": "http-r1"},
+        ).status_code == 409
+    client.close()
     store.close()
+    queue.close()
 
 
 def test_refresh_dry_run_is_side_effect_free(tmp_path: Path) -> None:
