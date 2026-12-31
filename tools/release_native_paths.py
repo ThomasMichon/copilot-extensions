@@ -241,6 +241,11 @@ _REFLECTIVE_MEMBERS = {
 _SHARED_NAMESPACE_MEMBERS = {
     "argparse", "builtins", "functools", "importlib", "io", "_io", "os", "pathlib", "runpy", "stat", "sys",
 }
+_PATH_CLASS_NAMES = {
+    f"{prefix}{suffix}"
+    for prefix in ("", "Pure")
+    for suffix in ("Path", "PosixPath", "WindowsPath")
+}
 _TYPE_CHECKS = {"isinstance": "builtins.isinstance", "issubclass": "builtins.issubclass"}
 
 
@@ -318,7 +323,10 @@ def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], 
             and isinstance(member.value, str) and member.value in PROTECTED_GLOBALS
         ):
             return False
-        if isinstance(member, ast.Constant) and isinstance(member.value, str) and member.value in _SHARED_NAMESPACE_MEMBERS:
+        if (
+            isinstance(member, ast.Constant) and isinstance(member.value, str)
+            and member.value in _SHARED_NAMESPACE_MEMBERS | _PATH_CLASS_NAMES
+        ):
             return False
         if path in {_SOURCE, _PRIMITIVE, _CONSTRUCTION}:
             return isinstance(member, ast.Constant) and isinstance(member.value, str)
@@ -334,11 +342,7 @@ _PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib", "argparse", "func
 _PATH_NAMESPACE_ALIASES = {"pathlib.os": "os", "pathlib.io": "io"}
 _DIRECT_NATIVE_MEMBERS = {"functools.lru_cache", "io.open", "_io.open"}
 _PLATFORM_PATHS = {"posixpath", "ntpath"}
-_PATH_CLASSES = {
-    f"pathlib.{prefix}{suffix}"
-    for prefix in ("", "Pure")
-    for suffix in ("Path", "PosixPath", "WindowsPath")
-}
+_PATH_CLASSES = {f"pathlib.{name}" for name in _PATH_CLASS_NAMES}
 _CLI_PATH_ARGUMENTS = {
     (_PRIMITIVE, "main"): {"p": {"--root"}, "session_parser": {"--footprint"}},
     (RUNTIME + "versioned_runtime_readiness.py", "main"): {
@@ -583,6 +587,8 @@ def native_namespace_allowed(
     ):
         parent = parents.get(node)
         return node.attr == "stat" and isinstance(parent, ast.Call) and parent.func is node
+    if isinstance(node, ast.Attribute) and node.attr in _PATH_CLASS_NAMES and not targets & _PATH_CLASSES:
+        return False
     owned = {target for target in targets if target.partition(".")[0] in _PATH_NAMESPACES}
     if any(member.startswith("__") for target in owned for member in target.split(".")[1:]):
         return False
