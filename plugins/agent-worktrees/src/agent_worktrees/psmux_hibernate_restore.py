@@ -42,6 +42,7 @@ from . import (
     activity,
     bridge_acquisition_launch,
     config as cfg,
+    dead_pane_recovery,
     embody_resume,
     launch_seed_exec,
     launch_seed_state,
@@ -169,6 +170,7 @@ def evaluate_worktree_for_restore(
     has_conversation: Callable[[str], bool] = sessions.session_has_conversation_data,
     find_bound_copilots: Callable[..., list[dict[str, Any]]] = _default_bound_copilots,
     find_bridge_worktrees: Callable[[], set[str]] = _default_live_bridge_worktrees,
+    checkout_blocker: Callable[[str], str | None] = dead_pane_recovery._default_checkout_blocker,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for restoring one worktree's PSMux session."""
     mux_session = sessions.mux_session_name(record.worktree_id)
@@ -241,9 +243,14 @@ def evaluate_worktree_for_restore(
         mux_obs = observe_mux(mux_session)
     except Exception:
         return {**base, "reason": "mux_observation_unverified"}
+    dead_mux_info: dict[str, Any] = {}
     if mux_obs.status == "present":
-        return {**base, "reason": "mux_already_live"}
-    if mux_obs.status != "absent":
+        present_reason, dead_mux_info = dead_pane_recovery.evaluate_restore_present_mux(
+            record, mux_obs, snapshot=snapshot, checkout_blocker=checkout_blocker,
+        )
+        if present_reason is not None:
+            return {**base, "reason": present_reason}
+    elif mux_obs.status != "absent":
         return {**base, "reason": "mux_observation_unverified"}
 
     liveness = check_liveness(head_id)
@@ -279,6 +286,7 @@ def evaluate_worktree_for_restore(
         "eligible": True,
         "reason": "qualified_for_same_head_restore",
         "head_session_id": head_id,
+        **dead_mux_info,
     }
 
 
@@ -431,6 +439,8 @@ def restore_worktree_mux(
     has_conversation: Callable[[str], bool] = sessions.session_has_conversation_data,
     find_bound_copilots: Callable[..., list[dict[str, Any]]] = _default_bound_copilots,
     find_bridge_worktrees: Callable[[], set[str]] = _default_live_bridge_worktrees,
+    checkout_blocker: Callable[[str], str | None] = dead_pane_recovery._default_checkout_blocker,
+    kill_dead_pane: Callable[[str, str], bool] = dead_pane_recovery._default_kill_pane,
     launcher: Callable[[cfg.Config, tracking.WorktreeRecord, str], dict[str, Any]] = _launch_same_head_restore,
     confirm_native_start: Callable[[str, str], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
@@ -461,6 +471,7 @@ def restore_worktree_mux(
             has_conversation=has_conversation,
             find_bound_copilots=find_bound_copilots,
             find_bridge_worktrees=find_bridge_worktrees,
+            checkout_blocker=checkout_blocker,
         )
         head_id = decision.get("head_session_id")
         if not decision["eligible"] or not isinstance(head_id, str):
@@ -505,26 +516,21 @@ def restore_worktree_mux(
         with bridge_acquisition_launch.launch_fence(
             repo, yaml_path, include_launch_admission=False,
         ):
-            fresh = tracking.load_record(yaml_path)
-            recheck = evaluate_worktree_for_restore(
-                fresh,
-                yaml_path=yaml_path,
-                snapshot=effective_snapshot,
-                managed_mux_live=managed_mux_live,
-                observe_mux=observe_mux,
-                check_liveness=check_liveness,
-                has_conversation=has_conversation,
-                find_bound_copilots=find_bound_copilots,
-                find_bridge_worktrees=find_bridge_worktrees,
+            fresh, recheck, early = dead_pane_recovery.prepare_restore_under_admission(
+                worktree_id, yaml_path, head_id, resume_epoch,
+                store=store, receipt_error_cls=ReceiptStoreError,
+                evaluate=lambda rec: evaluate_worktree_for_restore(
+                    rec, yaml_path=yaml_path, snapshot=effective_snapshot,
+                    managed_mux_live=managed_mux_live, observe_mux=observe_mux,
+                    check_liveness=check_liveness, has_conversation=has_conversation,
+                    find_bound_copilots=find_bound_copilots,
+                    find_bridge_worktrees=find_bridge_worktrees,
+                    checkout_blocker=checkout_blocker,
+                ),
+                observe_mux=observe_mux, kill_pane=kill_dead_pane,
             )
-            recheck_head = recheck.get("head_session_id")
-            if not recheck["eligible"] or recheck_head != head_id:
-                return {
-                    **recheck, "ok": False, "restored": False, "dry_run": False,
-                    "resume_epoch": resume_epoch,
-                }
-            # Reserve atomically as uncertain BEFORE spawning so concurrent callers
-            # or interrupted launches never dispatch a duplicate session.
+            if early is not None or fresh is None:
+                return early or {**recheck, "ok": False, "restored": False, "dry_run": False, "resume_epoch": resume_epoch}
             try:
                 reserved, receipt_entry = store.reserve_uncertain(
                     worktree_id, head_id, resume_epoch, detail="launch-dispatched",

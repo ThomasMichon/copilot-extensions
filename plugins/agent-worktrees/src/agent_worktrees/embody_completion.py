@@ -88,6 +88,7 @@ def prepare_startup_seed(
 def prepare_mux_command(
     command: list[str], record_path: Path, *, admission_only: bool,
     environment: dict[str, str],
+    native_resume_session: str | None = None,
 ) -> list[str]:
     """Keep cold seedless admission separate from existing prompt owners."""
     if not admission_only:
@@ -96,6 +97,7 @@ def prepare_mux_command(
     return launch_seed_exec.deferred_command(
         command, record_path, admission_only=True,
         preserve_seed_id=pending.seed_id if pending else None,
+        native_resume_session=native_resume_session,
         environment=environment, mux=True,
     )
 
@@ -107,7 +109,7 @@ def complete_launch(
     launch_seed_state: Any, tracking_write: Any, profile_assignment: Any, clock: Any,
     native_seed_id: str | None = None,
 ) -> int:
-    from . import agent_policy
+    from . import agent_policy, dead_pane_recovery
     from repository_policy import AgentHostingError
 
     try:
@@ -117,6 +119,14 @@ def complete_launch(
     if result.get("created") is False:
         if acquisition:
             return int(output._json_error("a live mux holds the bridge acquisition target", exit_code=3))
+        joined_occupancy = dead_pane_recovery.embody_mux_occupancy(wt_id)
+        if joined_occupancy.status != "live":
+            return int(output._json_error(
+                f"mux creation joined a non-live session for wt-{wt_id} "
+                f"(occupancy={joined_occupancy.status}, reason={joined_occupancy.reason or 'unverified'}); "
+                "refusing false reuse",
+                exit_code=3,
+            ))
         output._json_output({
             "ok": True, **deferred, "worktree_id": wt_id,
             "session": result["session"], "work_dir": work_dir,
