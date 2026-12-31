@@ -14,9 +14,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from .federation_config import FederationHubConfig, extract_federation_token
+from .federation_hub_reflection import FederationHubReflectionBroker
 from .federation_hub_rpc import FederationRpcRouter
 from .federation_store import FederationHubStore
 from .federation_wire import (
+    FleetReflectionResyncFrame,
     HelloFrame,
     LiveSessionEventFrame,
     PingFrame,
@@ -26,6 +28,7 @@ from .federation_wire import (
     SnapshotFrame,
     StateDeltaFrame,
     parse_wire_frame,
+    supports_fleet_bridge_reflection,
 )
 
 log = logging.getLogger("agent-bridge.hub")
@@ -43,6 +46,11 @@ def _hub_store(app: Any) -> FederationHubStore:
 
 def _hub_rpc(app: Any) -> FederationRpcRouter:
     return cast(FederationRpcRouter, app.state.hub_rpc)
+
+
+def _hub_reflection(app: Any) -> FederationHubReflectionBroker | None:
+    broker = getattr(app.state, "hub_reflection", None)
+    return broker if isinstance(broker, FederationHubReflectionBroker) else None
 
 
 def _is_shutting_down(app: Any) -> bool:
@@ -88,14 +96,16 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
     await ws.accept()
     store = _hub_store(ws.app)
     rpc = _hub_rpc(ws.app)
+    reflection = _hub_reflection(ws.app)
     spoke_id: str | None = None
     epoch: str | None = None
     conn = None
     send_lock = asyncio.Lock()
 
-    async def _send_json(payload: dict[str, Any]) -> None:
+    async def _send_json(payload: Any) -> None:
         async with send_lock:
-            await ws.send_text(json.dumps(payload, separators=(",", ":"), default=str))
+            materialized = payload() if callable(payload) else payload
+            await ws.send_text(json.dumps(materialized, separators=(",", ":"), default=str))
 
     try:
         raw_hello = await asyncio.wait_for(ws.receive_text(), timeout=30.0)
@@ -113,7 +123,11 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
 
         spoke_id = hello_frame.spoke_id
         epoch = hello_frame.epoch
-        ack = store.register_spoke(hello_frame)
+        reflection_allowed = (
+            reflection is not None
+            and cfg.authorize_spoke_reflection(spoke_id, provided_token=token)
+        )
+        ack = store.register_spoke(hello_frame, allow_reflection=reflection_allowed)
         bound_spoke_id = spoke_id
         bound_epoch = epoch
         ws_exiting = False
@@ -123,6 +137,8 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
                 await ws.close(code=code, reason=reason)
 
         def _on_close() -> None:
+            if reflection is not None and conn is not None:
+                reflection.unsubscribe(bound_spoke_id, conn=conn)
             if not ws_exiting:
                 with contextlib.suppress(RuntimeError):
                     asyncio.get_running_loop().create_task(
@@ -131,6 +147,8 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
                     )
 
         def _on_drop() -> None:
+            if reflection is not None and conn is not None:
+                reflection.unsubscribe(bound_spoke_id, conn=conn)
             store.mark_disconnected(bound_spoke_id, epoch=bound_epoch)
             if not ws_exiting:
                 with contextlib.suppress(RuntimeError):
@@ -139,10 +157,30 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
                         name=f"close-dropped-spoke-ws-{bound_spoke_id}",
                     )
 
+        def _on_reflection_stalled() -> None:
+            if not ws_exiting:
+                with contextlib.suppress(RuntimeError):
+                    asyncio.get_running_loop().create_task(
+                        _close_ws(1011, "Reflection writer stalled"),
+                        name=f"close-stalled-reflection-ws-{bound_spoke_id}",
+                    )
+
         conn = rpc.register_connection(
             spoke_id, epoch, _send_json, on_drop=_on_drop, on_close=_on_close
         )
         await _send_json(ack.model_dump(mode="json", exclude_none=True))
+        if not rpc.is_current_connection(spoke_id, conn):
+            await ws.close(code=4409, reason="Superseded spoke connection")
+            return
+        if reflection is not None and supports_fleet_bridge_reflection(ack.capabilities):
+            reflection.subscribe(
+                spoke_id,
+                conn=conn,
+                send_json=_send_json,
+                on_stalled=_on_reflection_stalled,
+                is_current=lambda: rpc.is_current_connection(bound_spoke_id, conn),
+                use_deferred_aging=True,
+            )
 
         while True:
             raw = await ws.receive_text()
@@ -197,6 +235,9 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
                         )
             elif isinstance(frame, RpcResponseFrame):
                 rpc.complete_rpc(spoke_id, frame)
+            elif isinstance(frame, FleetReflectionResyncFrame):
+                if reflection is not None and frame.spoke_id == spoke_id:
+                    reflection.request_resync(spoke_id, conn=conn)
     except (WebSocketDisconnect, asyncio.TimeoutError):
         pass
     except Exception:
@@ -204,6 +245,8 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
     finally:
         ws_exiting = True
         if spoke_id is not None and conn is not None:
+            if reflection is not None:
+                reflection.unsubscribe(spoke_id, conn=conn)
             if rpc.unregister_connection(spoke_id, connection=conn):
                 store.mark_disconnected(spoke_id, epoch=epoch)
 

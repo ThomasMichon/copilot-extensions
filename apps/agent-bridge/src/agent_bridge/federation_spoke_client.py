@@ -28,6 +28,11 @@ from .federation_wire import (
     FEDERATION_CAPABILITY,
     FEDERATION_CAPABILITY_VERSION,
     FEDERATION_PROTOCOL_VERSION,
+    FLEET_BRIDGE_REFLECTION,
+    FLEET_BRIDGE_REFLECTION_VERSION,
+    FleetReflectionDeltaFrame,
+    FleetReflectionResyncFrame,
+    FleetReflectionSnapshotFrame,
     HelloAckFrame,
     HelloFrame,
     PingFrame,
@@ -112,6 +117,8 @@ class FederationSpokeClient:
         publish_freshness: bool = False,
         publish_bridge_inventory: bool = False,
         on_bridge_inventory_resync: Callable[[], None] | None = None,
+        reflect_fleet_bridges: bool = False,
+        on_reflection_frame: Callable[[Any], Any] | None = None,
     ) -> None:
         self.config = config
         self.spoke_id = spoke_id
@@ -134,6 +141,8 @@ class FederationSpokeClient:
         self._publish_freshness = publish_freshness
         self._publish_bridge_inventory = publish_bridge_inventory
         self._on_bridge_inventory_resync = on_bridge_inventory_resync
+        self._reflect_fleet_bridges = reflect_fleet_bridges
+        self._on_reflection_frame = on_reflection_frame
 
         self._outbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=self._max_queue_size
@@ -151,6 +160,8 @@ class FederationSpokeClient:
         self._stop_event = asyncio.Event()
         self._reconnect_event = asyncio.Event()
         self._connected_event = asyncio.Event()
+        self._reflection_resync_pending: tuple[str | None, int] | None = None
+        self._tx_wake = asyncio.Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._transport_mode: str = "disconnected"
         self._overflowed: bool = False
@@ -205,7 +216,7 @@ class FederationSpokeClient:
     async def stop(self) -> None:
         self._stop_event.set()
         self._reconnect_event.set()
-        self._connected_event.clear()
+        await self._notify_disconnected()
         task = self._runner_task
         self._runner_task = None
         if task is not None and not task.done():
@@ -238,12 +249,15 @@ class FederationSpokeClient:
                 self._overflowed = True
         try:
             self._outbound.put_nowait(payload)
+            self._tx_wake.set()
             return True
         except asyncio.QueueFull:
             self._overflowed = True
             return False
 
     def _clear_outbound(self) -> None:
+        self._reflection_resync_pending = None
+        self._tx_wake.clear()
         while not self._outbound.empty():
             try:
                 self._outbound.get_nowait()
@@ -280,6 +294,13 @@ class FederationSpokeClient:
             frame["_bridge_inventory_sampled_at"] = sampled_at
         return self.enqueue_frame(frame)
 
+    def request_reflection_resync(self, hub_epoch: str | None, last_seq: int) -> bool:
+        if self._reconnect_event.is_set() or not self.connected:
+            return False
+        self._reflection_resync_pending = (hub_epoch, last_seq)
+        self._tx_wake.set()
+        return True
+
     @staticmethod
     def _prepare_outbound(payload: dict[str, Any]) -> dict[str, Any]:
         sampled_at = payload.pop("_coverage_sampled_at", None)
@@ -311,6 +332,11 @@ class FederationSpokeClient:
                 **(
                     {BRIDGE_INVENTORY_SNAPSHOTS: BRIDGE_INVENTORY_SNAPSHOTS_VERSION}
                     if self._publish_bridge_inventory
+                    else {}
+                ),
+                **(
+                    {FLEET_BRIDGE_REFLECTION: FLEET_BRIDGE_REFLECTION_VERSION}
+                    if self._reflect_fleet_bridges
                     else {}
                 ),
                 **({CAPABILITY: VERSION} if self._publish_freshness else {}),
@@ -499,6 +525,15 @@ class FederationSpokeClient:
                     t.cancel()
             await asyncio.gather(*wait_tasks, return_exceptions=True)
 
+    async def _notify_disconnected(self) -> None:
+        was_active = self._connected_event.is_set() or self._transport_mode != "disconnected"
+        self._connected_event.clear()
+        self._transport_mode = "disconnected"
+        self._clear_active_replies()
+        if was_active and self._on_disconnected is not None:
+            with contextlib.suppress(Exception):
+                await self._on_disconnected()
+
     async def _run_loop(self) -> None:
         backoff = self.config.reconnect_min_s
         while not self._stop_event.is_set():
@@ -541,13 +576,7 @@ class FederationSpokeClient:
                     exc,
                 )
             finally:
-                was_connected = self._connected_event.is_set()
-                self._connected_event.clear()
-                self._transport_mode = "disconnected"
-                self._clear_active_replies()
-                if was_connected and self._on_disconnected is not None:
-                    with contextlib.suppress(Exception):
-                        await self._on_disconnected()
+                await self._notify_disconnected()
 
             if self._stop_event.is_set():
                 break
@@ -699,12 +728,31 @@ class FederationSpokeClient:
                         await _send_json(PongFrame(spoke_id=self.spoke_id).model_dump(mode="json"))
                     elif isinstance(frame, RpcRequestFrame):
                         self._admit_rpc(frame)
+                    elif isinstance(
+                        frame, (FleetReflectionSnapshotFrame, FleetReflectionDeltaFrame)
+                    ):
+                        if self._on_reflection_frame is not None:
+                            self._on_reflection_frame(frame)
 
             async def _tx_loop() -> None:
                 while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                    self._tx_wake.clear()
+                    if self._reflection_resync_pending is not None:
+                        resync_epoch, resync_seq = self._reflection_resync_pending
+                        self._reflection_resync_pending = None
+                        await _send_json(
+                            FleetReflectionResyncFrame(
+                                spoke_id=self.spoke_id,
+                                hub_epoch=resync_epoch,
+                                last_seq=resync_seq,
+                            ).model_dump(mode="json")
+                        )
+                        continue
                     try:
-                        payload = await asyncio.wait_for(self._outbound.get(), timeout=0.5)
-                    except asyncio.TimeoutError:
+                        payload = self._outbound.get_nowait()
+                    except asyncio.QueueEmpty:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(self._tx_wake.wait(), timeout=0.5)
                         continue
                     await _send_json(payload)
 
@@ -736,6 +784,7 @@ class FederationSpokeClient:
                     all_tasks, return_when=asyncio.FIRST_COMPLETED
                 )
             finally:
+                await self._notify_disconnected()
                 for t in all_tasks:
                     if not t.done():
                         t.cancel()
@@ -749,7 +798,7 @@ class FederationSpokeClient:
                 if task_exc is not None:
                     raise task_exc
         finally:
-            self._clear_active_replies()
+            await self._notify_disconnected()
             with contextlib.suppress(Exception):
                 await ctx.__aexit__(None, None, None)
 

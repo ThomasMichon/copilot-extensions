@@ -224,6 +224,40 @@ def apply_source_ages(
     return updated
 
 
+def _age_pushed_source(src: Any, elapsed_s: float) -> bool:
+    """Compare freshness using unclamped ages and saturate only serialized sums."""
+    if not isinstance(src, dict):
+        return False
+    raw_age = _safe_finite_float(src.get("age_seconds"))
+    budget = _safe_finite_float(src.get("budget_s"))
+    if (
+        raw_age is None
+        or budget is None
+        or not (0.0 <= raw_age <= sys.float_info.max)
+        or not (0.0 < budget <= sys.float_info.max)
+    ):
+        return False
+    safe_elapsed = (
+        max(0.0, float(elapsed_s)) if math.isfinite(elapsed_s) else sys.float_info.max
+    )
+    if not math.isfinite(raw_age + safe_elapsed):
+        # Overflow-free exact comparison when raw_age + safe_elapsed overflows float64.
+        exceeded = (
+            raw_age >= budget
+            or safe_elapsed >= budget
+            or raw_age >= budget - safe_elapsed
+        )
+        src["age_seconds"] = sys.float_info.max
+        if exceeded:
+            src["state"] = (
+                "refreshing_exceeded" if src.get("in_flight") is True else "exceeded"
+            )
+            if "freshness" in src:
+                src["freshness"] = "stale"
+        return src.get("state") == "within_budget" and src.get("health") == "healthy"
+    return _age_source(src, safe_elapsed)
+
+
 def _age_pushed_sources(evidence: dict[str, Any], elapsed_s: float) -> tuple[bool, bool | None]:
     """Age pushed source evidence by spoke sample + hub residence elapsed seconds."""
     sources = evidence.get("sources")
@@ -239,7 +273,9 @@ def _age_pushed_sources(evidence: dict[str, Any], elapsed_s: float) -> tuple[boo
         for name, value in sources.items()
     }
     evidence["sources"] = aged_sources
-    checks = [_age_source(aged_sources.get(name), elapsed_s) for name in _REQUIRED_SNAPSHOTS]
+    checks = [
+        _age_pushed_source(aged_sources.get(name), elapsed_s) for name in _REQUIRED_SNAPSHOTS
+    ]
     advisory_current = True
     worktrees = aged_sources.get("worktrees")
     if isinstance(worktrees, dict) and isinstance(children := worktrees.get("sources"), dict):
@@ -253,7 +289,7 @@ def _age_pushed_sources(evidence: dict[str, Any], elapsed_s: float) -> tuple[boo
         }
         worktrees["sources"] = aged_children
         for child in aged_children.values():
-            fresh = _age_source(child, elapsed_s)
+            fresh = _age_pushed_source(child, elapsed_s)
             if not isinstance(child, dict) or child.get("authoritative") is not False:
                 checks.append(fresh)
                 if not fresh:

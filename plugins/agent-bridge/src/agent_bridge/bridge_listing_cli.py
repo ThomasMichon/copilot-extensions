@@ -68,6 +68,8 @@ def command(args: argparse.Namespace) -> None:
         scope["excluded_hosts"] = args.excluded_hosts
     if getattr(args, "archived", False):
         scope["archived"] = True
+    if getattr(args, "transport", None):
+        scope["transport"] = args.transport
     result = core._get_client(ensure=resolve_ensure(args, default=False)).list_bridges(**scope)
     worktree_id = getattr(args, "worktree_id", None)
     if worktree_id:
@@ -313,6 +315,12 @@ def register(sub: argparse._SubParsersAction[Any]) -> None:
         dest="hosts",
         action="append",
         help="Read this configured Bridge host (repeatable)",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("auto", "federation", "ssh"),
+        default=None,
+        help="Fleet/host read transport: auto (default), federation (Hub reflection), or ssh",
     )
     parser.set_defaults(func=command)
     inspection = sub.add_parser(

@@ -515,6 +515,7 @@ class InventoryClientMixin:
         active: bool = False,
         fleet: bool = False, excluded_hosts: list[str] | None = None,
         archived: bool = False, activity_focus: str | None = None,
+        transport: str | None = None,
     ) -> dict[str, Any]:
         if fleet and project is None:
             all_projects = True
@@ -524,6 +525,7 @@ class InventoryClientMixin:
             active=active,
             fleet=fleet, excluded_hosts=excluded_hosts, archived=archived,
             coverage=bool(fleet or hosts), activity_focus=activity_focus,
+            transport=transport,
         )
 
     def _list_bridges(
@@ -536,6 +538,7 @@ class InventoryClientMixin:
         fleet: bool = False, excluded_hosts: list[str] | None = None,
         archived: bool = False,
         coverage: bool = False, activity_focus: str | None = None,
+        transport: str | None = None,
     ) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
         from .client import BridgeClientError
@@ -546,6 +549,10 @@ class InventoryClientMixin:
             raise ValueError("select a project or explicitly select all projects")
         if fleet and (hosts or local_only) or excluded_hosts and not fleet:
             raise ValueError("fleet cannot select explicit hosts or local_only; exclusions require fleet")
+        if transport not in (None, "auto", "federation", "ssh"):
+            raise ValueError("transport must be one of auto, federation, ssh")
+        if transport in ("federation", "ssh") and not (fleet or hosts):
+            raise ValueError("transport requires fleet or explicit hosts")
         if archived and (fleet or hosts):
             raise ValueError("archived lookup is a local coordinator read; it cannot select hosts or fleet")
         params = {
@@ -561,6 +568,7 @@ class InventoryClientMixin:
                 "archived": "true" if archived else None,
                 "coverage": "true" if coverage else None,
                 "activity_focus": activity_focus,
+                "transport": transport if transport in ("federation", "ssh") else None,
             }.items() if value is not None
         }
         capabilities = {
@@ -574,6 +582,8 @@ class InventoryClientMixin:
             capabilities["bridge_activity"] = 1
         if fleet:
             capabilities["bridge_fleet"] = 1
+        if transport in ("federation", "ssh"):
+            capabilities["bridge_fleet_transport"] = 1
         send = protocol_floored_request(
             self, PLUGIN_READINESS_PROTOCOL_VERSION,
             capabilities=capabilities,
