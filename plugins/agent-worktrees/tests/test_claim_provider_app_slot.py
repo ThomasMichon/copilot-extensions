@@ -430,4 +430,95 @@ def test_resolve_claim_status_app_slot_caches_target_and_invalidates_on_version_
     assert seen_cmds[3][0] == str(python2) and str(entry2) in seen_cmds[3]
 
 
+def test_resolve_claim_status_app_slot_does_not_cache_stale_snapshot_on_concurrent_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If current-version changes after verification reads it, the stale snapshot must
+    not be cached under the new selector's fingerprint."""
+    from agent_worktrees import _claim_provider_app_slot as app_slot
+
+    app_slot.clear_app_slot_cache()
+    _suite, worktrees_root, app_root, _python1, _entry1, payload_root = _stage_standalone_app(
+        tmp_path,
+        "agent-dispatch",
+        "agent-dispatch",
+        root_env="AGENT_DISPATCH_INSTALL_DIR",
+    )
+    new_ver = "0.30.11-dev1"
+    slot2 = app_root / "versions" / new_ver
+    venv2 = slot2 / ".venv"
+    py_sub2 = venv2 / ("Scripts" if os.name == "nt" else "bin")
+    py_sub2.mkdir(parents=True)
+    (slot2 / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (venv2 / "pyvenv.cfg").write_text("home = /fake\n", encoding="utf-8")
+    python2 = py_sub2 / ("python.exe" if os.name == "nt" else "python")
+    python2.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        python2.chmod(0o755)
+    entry2 = slot2 / "agent-dispatch.py"
+    entry2.write_text("print('{}')\n", encoding="utf-8")
+    (slot2 / "application.json").write_text(
+        json.dumps(
+            {
+                "name": "agent-dispatch",
+                "commands": ["agent-dispatch"],
+                "root_environment": "AGENT_DISPATCH_INSTALL_DIR",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_PLUGINS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
+    monkeypatch.setattr(app_footprint, "current", lambda: app_footprint.Layout(worktrees_root))
+
+    switched = {"done": False}
+    orig_verify = app_slot._verify_app_slot_target
+
+    def switching_verify(suite: Path, payload: Path, cmd_stem: str) -> Any:
+        result = orig_verify(suite, payload, cmd_stem)
+        if not switched["done"]:
+            switched["done"] = True
+            cv_path = app_root / "current-version"
+            cv_path.write_text(f"{new_ver}\n", encoding="utf-8")
+            st = cv_path.stat()
+            os.utime(cv_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        return result
+
+    monkeypatch.setattr(app_slot, "_verify_app_slot_target", switching_verify)
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"exists": False}), "")
+
+    shim = payload_root / "bin" / ("agent-dispatch.cmd" if os.name == "nt" else "agent-dispatch")
+
+    def fake_discover(
+        _plugins_root: str | os.PathLike[str] | None = None,
+    ) -> tuple[dict[str, cp.ClaimProviderManifest], tuple[Any, ...]]:
+        provider = cp.ClaimProviderManifest(
+            namespace="dispatch-task",
+            plugin="agent-dispatch@copilot-extensions",
+            plugin_root=str(payload_root),
+            status_command=(str(shim),),
+        )
+        return {"dispatch-task": provider}, ()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cp, "discover_claim_providers", fake_discover)
+
+    # First call sees the switch mid-verification -> must not cache stale v1 under v2's sig.
+    assert cp.resolve_claim_status("dispatch-task:task-race-1")["available"] is True
+    # Second call immediately resolves and invokes v2.
+    assert cp.resolve_claim_status("dispatch-task:task-race-2")["available"] is True
+    assert seen_cmds[1][0] == str(python2) and str(entry2) in seen_cmds[1]
+
+
+
 

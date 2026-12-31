@@ -28,6 +28,9 @@ _SLOT_CACHE_TTL_S = 30.0
 _SLOT_CACHE_MAX_ENTRIES = 64
 
 
+_FileSig = tuple[int, int, int] | None
+
+
 @dataclass(frozen=True)
 class _VerifiedAppSlotTarget:
     app_root: Path
@@ -37,9 +40,10 @@ class _VerifiedAppSlotTarget:
     root_env: str | None
     payload_root_env: str | None
     pycache_args: tuple[str, ...]
-
-
-_FileSig = tuple[int, int, int] | None
+    cv_sig: _FileSig
+    app_json_sig: _FileSig
+    python_sig: _FileSig
+    entry_sig: _FileSig
 
 
 @dataclass(frozen=True)
@@ -191,7 +195,8 @@ def _verify_app_slot_target(
         return None
 
     version_file = app_root / "current-version"
-    if not _is_ordinary_path(version_file, directory=False):
+    cv_sig = _ordinary_file_sig(version_file)
+    if cv_sig is None:
         return None
     try:
         version = version_file.read_text(encoding="utf-8-sig").strip()
@@ -214,23 +219,30 @@ def _verify_app_slot_target(
     uv_lock_path = slot_dir / "uv.lock"
     pyvenv_cfg_path = venv_dir / "pyvenv.cfg"
     entry_script = slot_dir / f"{cmd_stem}.py"
-    if not all(
-        _is_ordinary_path(path, directory=False)
-        for path in (app_json_path, uv_lock_path, pyvenv_cfg_path, entry_script)
+    app_json_sig = _ordinary_file_sig(app_json_path)
+    entry_sig = _ordinary_file_sig(entry_script)
+    if (
+        app_json_sig is None
+        or entry_sig is None
+        or not _is_ordinary_path(uv_lock_path, directory=False)
+        or not _is_ordinary_path(pyvenv_cfg_path, directory=False)
     ):
         return None
 
     python: Path | None = None
+    python_sig: _FileSig = None
     for sub in ("Scripts/python.exe", "bin/python") if os.name == "nt" else ("bin/python", "Scripts/python.exe"):
         candidate = venv_dir / sub
+        cand_sig = _ordinary_file_sig(candidate)
         if (
             _is_ordinary_path(candidate.parent, directory=True)
-            and _is_ordinary_path(candidate, directory=False)
+            and cand_sig is not None
             and (os.name == "nt" or os.access(candidate, os.X_OK))
         ):
             python = candidate
+            python_sig = cand_sig
             break
-    if python is None:
+    if python is None or python_sig is None:
         return None
     if os.name == "nt" and len(str(python)) >= 250:
         return None
@@ -278,6 +290,10 @@ def _verify_app_slot_target(
         root_env=root_env,
         payload_root_env=payload_root_env,
         pycache_args=pycache_args,
+        cv_sig=cv_sig,
+        app_json_sig=app_json_sig,
+        python_sig=python_sig,
+        entry_sig=entry_sig,
     )
 
 
@@ -287,8 +303,10 @@ def _cached_app_slot_target(
     cmd_stem: str,
 ) -> _VerifiedAppSlotTarget | None:
     cache_key = (str(suite), str(payload_root), cmd_stem)
-    inv_sig = _ordinary_file_sig(payload_root / "payload-invocation.json")
-    src_sig = _ordinary_file_sig(payload_root / "application-source.json")
+    inv_path = payload_root / "payload-invocation.json"
+    src_path = payload_root / "application-source.json"
+    inv_sig = _ordinary_file_sig(inv_path)
+    src_sig = _ordinary_file_sig(src_path)
     now = time.monotonic()
 
     with _SLOT_CACHE_LOCK:
@@ -311,14 +329,28 @@ def _cached_app_slot_target(
             return target
 
     verified = _verify_app_slot_target(suite, payload_root, cmd_stem)
+    # Refuse to cache an inconsistent snapshot if selector/manifests changed mid-verification,
+    # or a transient negative miss while payload manifests are present (e.g. mid-install).
+    if _ordinary_file_sig(inv_path) != inv_sig or _ordinary_file_sig(src_path) != src_sig:
+        return verified
+    if verified is None and inv_sig is not None and src_sig is not None:
+        return None
+    if verified is not None and (
+        _ordinary_file_sig(verified.app_root / "current-version") != verified.cv_sig
+        or _ordinary_file_sig(verified.slot_dir / "application.json") != verified.app_json_sig
+        or _ordinary_file_sig(verified.python) != verified.python_sig
+        or _ordinary_file_sig(verified.entry_script) != verified.entry_sig
+    ):
+        return verified
+
     entry = _CachedSlotEntry(
         expires_at=time.monotonic() + _SLOT_CACHE_TTL_S,
         inv_sig=inv_sig,
         src_sig=src_sig,
-        cv_sig=_ordinary_file_sig(verified.app_root / "current-version") if verified is not None else None,
-        app_json_sig=_ordinary_file_sig(verified.slot_dir / "application.json") if verified is not None else None,
-        python_sig=_ordinary_file_sig(verified.python) if verified is not None else None,
-        entry_sig=_ordinary_file_sig(verified.entry_script) if verified is not None else None,
+        cv_sig=verified.cv_sig if verified is not None else None,
+        app_json_sig=verified.app_json_sig if verified is not None else None,
+        python_sig=verified.python_sig if verified is not None else None,
+        entry_sig=verified.entry_sig if verified is not None else None,
         target=verified,
     )
     with _SLOT_CACHE_LOCK:
