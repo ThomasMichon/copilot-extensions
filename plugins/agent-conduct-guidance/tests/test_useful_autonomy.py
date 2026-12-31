@@ -85,7 +85,7 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     "system/elevation changes",
     "own worktree's idle temp/reproducible",
     "Capture evidence, then restart/retry",
-    "never read \"no blind replay\" as a ban on recovery",
+    "Never read \"no blind replay\" as a ban on recovery",
 ])
 def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str) -> None:
     assert clause in normalized_rule_body("useful-autonomy")
