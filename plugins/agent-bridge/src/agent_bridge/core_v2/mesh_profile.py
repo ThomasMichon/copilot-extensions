@@ -8,7 +8,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -121,6 +121,7 @@ class ForwardReadback:
     cursor: int
     attachment_epoch: int
     deadline: Deadline = field(repr=False)
+    before_sample: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
 
 
 def _new_private_tunnel(config: SSHConfig, port: int) -> UnixForwardTunnel:
@@ -202,6 +203,8 @@ async def establish_owned_forward(
                 tunnel is readback.incumbent or tunnel_dial(tunnel) == tunnel_dial(readback.incumbent)
             ):
                 raise TransportUnavailableError("hosted-forward-not-independent")
+            if readback is not None and readback.before_sample is not None:
+                await readback.before_sample()
             await verify_forward_peer(
                 tunnel, reg, owner._lookup_secret(reg.session_id, reg.launch_id), readback=readback,
             )

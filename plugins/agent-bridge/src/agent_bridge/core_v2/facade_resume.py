@@ -105,7 +105,7 @@ class _FacadeResumeMixin:
         if store is not None:
             with contextlib.suppress(Exception):
                 existing = store.get(scope=f"session:{session_id}", dedup_key=dedup_key)
-                if existing is not None and getattr(existing, "kind", None) == "stop":
+                if getattr(existing, "kind", None) in ("stop", "end-stop"):
                     return True
         return False
 
@@ -130,12 +130,22 @@ class _FacadeResumeMixin:
             async with facade._turn_lock_for(sid):
                 yield
 
+    async def _require_ordinary_stop_key(self, sid: str, dedup_key: str) -> None:
+        from .operations import OperationConflictError
+
+        facade = cast("CoreV2SessionFacade", self)
+        coordinator = facade._engine._coordinator
+        if await coordinator._run_store(coordinator._store.get, scope=f"session:{sid}:end-target", dedup_key=dedup_key):
+            raise OperationConflictError(
+                scope=f"session:{sid}", dedup_key=dedup_key, existing_kind="end-stop", requested_kind="stop",
+            )
+
     async def _require_current_end_replay(
         self, sid: str, dedup_key: str | None, *, claim: bool = True, require_known_target: bool = False,
     ) -> SessionSnapshot | None:
         if dedup_key is None:
             return None
-        from .operations import OperationStatus
+        from .operations import OperationStatus, payload_hash
         from .session_lineage import last_launch
         from .transports import TransportUnavailableError
 
@@ -191,7 +201,9 @@ class _FacadeResumeMixin:
         if binding is not None and not bound:
             raise TransportUnavailableError("session-end-target-unconfirmed")
         target = target_data["launch_id"] if bound and target_data is not None else None
-        if previous is not None and (previous.kind != "stop" or not bound):
+        if previous is not None and (
+            previous.kind != "end-stop" or not bound or previous.payload_hash != payload_hash({"launch_id": target})
+        ):
             raise TransportUnavailableError("session-end-target-unconfirmed")
         if previous is None or previous.status is not OperationStatus.SUCCEEDED:
             if record.launch_id != target or (current is not None and current.launch_id != target):

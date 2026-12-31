@@ -14,7 +14,7 @@ from .actor_types import (
     cancel_and_drain,
     invoke_driver_interrupt,
 )
-from .operations import OperationStatus
+from .operations import OperationStatus, payload_hash
 from .transports import HostRegistration, TransportUnavailableError, select_registration
 
 if TYPE_CHECKING:
@@ -141,6 +141,7 @@ class _SessionActorLifecycleMixin:
         actor = cast("SessionActor", self)
         coordinator = actor._coordinator
         scope = f"session:{actor.session_id}"
+        payload = {"launch_id": launch_id}
 
         async def run(*, recover_pending: bool = False) -> dict[str, Any]:
             actor._active_stops += 1
@@ -149,9 +150,11 @@ class _SessionActorLifecycleMixin:
                 async with actor._stop_lock:
                     if recover_pending:
                         fresh = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=dedup_key)
-                        if fresh is not None and fresh.status is OperationStatus.SUCCEEDED:
+                        if fresh is None or fresh.kind != "end-stop" or fresh.payload_hash != payload_hash(payload):
+                            raise TransportUnavailableError("session-end-target-unconfirmed")
+                        if fresh.status is OperationStatus.SUCCEEDED:
                             return dict(fresh.result or {})
-                        if fresh is None or fresh.status is not OperationStatus.PENDING:
+                        if fresh.status is not OperationStatus.PENDING:
                             raise TransportUnavailableError("session-end-target-unconfirmed")
                     reg = await actor._verify_end_target(launch_id)
                     if if_idle and actor.has_pending_work():
@@ -173,7 +176,7 @@ class _SessionActorLifecycleMixin:
                     actor._stop_settled_event.set()
 
         res = await coordinator.run(
-            scope=scope, dedup_key=dedup_key, kind="stop", payload={}, fn=run,
+            scope=scope, dedup_key=dedup_key, kind="end-stop", payload=payload, fn=run,
             defer_on=(SessionBusyError, _EndListingUnavailable),
         )
         if res.record.status is OperationStatus.FAILED:

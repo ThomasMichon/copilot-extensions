@@ -513,6 +513,7 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
 async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_end: bool,
 ) -> None:
+    from agent_bridge.core_v2.operations import OperationConflictError
     from agent_bridge.db import Database
     from agent_bridge.session_manager import SessionBusyError, SessionManager
 
@@ -568,6 +569,10 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
                 await asyncio.wait_for(keyed_stop, 2)
             receipt = engine._store.get(scope=f"session:{sid}", dedup_key="keyed-idle-end")
             assert receipt is not None and receipt.status.value == "pending"
+            turn_before = facade._turn_generations.get(sid, 0)
+            with pytest.raises(OperationConflictError):
+                await facade.stop_session(sid, force=True, reap_host=True, dedup_key="keyed-idle-end")
+            assert facade._turn_generations.get(sid, 0) == turn_before
             policy_release.set()
             resumed = await asyncio.wait_for(resuming, 2)
             original = registry.get(sid)

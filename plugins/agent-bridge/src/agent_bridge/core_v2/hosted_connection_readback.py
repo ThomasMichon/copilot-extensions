@@ -29,7 +29,7 @@ from .transports import HostRegistration, TransportUnavailableError, TunnelHandl
 
 @dataclass(frozen=True)
 class HostedConnectionReadback:
-    """Data-route and original local waiter evidence, not far-owner placement authority."""
+    """One authenticated cursor sample and original waiter, not far-owner placement authority."""
 
     occurrence: PendingOccurrence = field(repr=False)
     session_id: str = field(repr=False)
@@ -169,11 +169,6 @@ async def readback_hosted_connection(
         raise TransportUnavailableError("hosted-forward-owner-mismatch")
     if registration.boot_id is None or registration.host_start_ticks is None:
         raise TransportUnavailableError("hosted-forward-unqualified")
-    probe = ForwardReadback(
-        original.tunnel, original.readback.generation, original.child_pid, original.readback.last_acked,
-        original.readback.attachment_epoch, deadline,
-    )
-
     def require_owner() -> None:
         deadline.remaining()
         if transport._closing or transport._transport is not mesh or not owns_generated_forward(
@@ -188,6 +183,16 @@ async def readback_hosted_connection(
             await mesh.verify_generated_resolution(profile, timeout=deadline.remaining())
         except (SshDestinationError, SshTransportError):
             raise TransportUnavailableError("hosted-forward-resolution-changed") from None
+
+        async def recheck_resolution() -> None:
+            if await _export_resolution(transport, mesh, deadline) != profile:
+                raise TransportUnavailableError("hosted-forward-resolution-changed")
+            require_owner()
+
+        probe = ForwardReadback(
+            original.tunnel, original.readback.generation, original.child_pid, original.readback.last_acked,
+            original.readback.attachment_epoch, deadline, before_sample=recheck_resolution,
+        )
         async with transport._readback_probe_lock:
             require_owner()
             if not await retry_readback_forwards(transport, registration.session_id):
@@ -201,8 +206,6 @@ async def readback_hosted_connection(
                 raise asyncio.CancelledError
             if not closed:
                 raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
-        if await _export_resolution(transport, mesh, deadline) != profile:
-            raise TransportUnavailableError("hosted-forward-resolution-changed")
         require_owner()
         return original.readback
 

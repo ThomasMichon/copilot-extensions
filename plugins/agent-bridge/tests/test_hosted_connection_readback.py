@@ -130,7 +130,7 @@ async def test_keyed_idle_absence_guard_refuses_a_later_host(tmp_path: Path, pen
         assert await actor.try_reattach(passive=True) is None and actor.last_reattach_absent
         assert not actor._confirmed_stopped
         if pending:
-            engine._store.acquire(scope=f"session:{sid}", dedup_key=key, kind="stop", payload={})
+            engine._store.acquire(scope=f"session:{sid}", dedup_key=key, kind="end-stop", payload={"launch_id": None})
         replacement = HostRegistration(sid, "new-host-after-absence", 51000, 2000)
         transport.registrations.append(replacement)
         with pytest.raises(RuntimeError, match="session-end-target-unconfirmed"):
@@ -148,7 +148,7 @@ async def test_keyed_idle_absence_guard_refuses_a_later_host(tmp_path: Path, pen
 async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending: bool, change: str) -> None:
     from agent_bridge.core_v2.actor import SessionState
     from agent_bridge.core_v2.engine import SessionEngine
-    from agent_bridge.core_v2.operations import OperationStatus
+    from agent_bridge.core_v2.operations import OperationConflictError, OperationStatus
     from agent_bridge.session_manager import SessionBusyError
     from test_core_v2_actor import _FakeVenueTransport, _SECRET_A, _extract_driver
 
@@ -172,7 +172,7 @@ async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending
     )
     scope = f"session:{sid}"
     if pending:
-        engine._store.acquire(scope=scope, dedup_key=key, kind="stop", payload={})
+        engine._store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": original.launch_id})
     busy = False
     effects: list[str] = []
 
@@ -211,6 +211,9 @@ async def test_keyed_end_admits_only_under_the_stop_lock(tmp_path: Path, pending
         if change != "different-host":
             receipt = engine._store.get(scope=scope, dedup_key=key)
             assert receipt is not None and receipt.status is OperationStatus.PENDING
+            with pytest.raises(OperationConflictError):
+                await actor.stop(dedup_key=key)
+            assert transport.registrations == [original] and not transport.stops
             busy = False
             assert (await exact_end()).state is SessionState.STOPPED
             assert not transport.registrations and effects == ["admitted"]
@@ -257,7 +260,7 @@ async def test_keyed_end_still_stops_the_attached_identity_when_discovery_omits_
     "same", "unknown", "changed-profile", "late-profile", "missing-profile", "foreign-owner",
     "same-endpoint", "changed-host", "changed-cursor", "lost-owner",
     "changed-waiter", "slow-establishment", "slow-cleanup", "slow-export", "cleanup-retry",
-    "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export",
+    "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export", "late-host-cursor",
     "no-attachment-epoch", "detached-frontend", "replaced-frontend", "same-forward-object", "retire-queued-export",
     "retire-slow-tcp-probe", "retire-active-probe", "end-session-residue", "end-session-pending",
     "retire-spawning-probe", "rebound-client",
@@ -315,12 +318,14 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     inspected = 0
     closed = 0
     relay: asyncio.Server | None = None
+    relay_connected = asyncio.Event()
     relay_done = asyncio.Event()
     cleanup_started = asyncio.Event()
     finish_cleanup = asyncio.Event()
     cleanup_done = asyncio.Event()
     export_release = threading.Event()
     export_started = threading.Event()
+    cursor_advanced = threading.Event()
     budget_cancel = threading.Event()
     pool_release = threading.Event()
     pool_busy: asyncio.Future[bool] | None = None
@@ -330,6 +335,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     original_front = None
 
     async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        relay_connected.set()
         peer_reader, peer_writer = await asyncio.open_connection("127.0.0.1", port)
 
         async def pump(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
@@ -415,6 +421,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 assert export_release.wait(3)
             if case == "missing-profile":
                 raise TransportUnavailableError("missing fixture profile")
+            if case == "late-host-cursor" and opened:
+                cursor_advanced.set()
             return (GeneratedHostProfile("mesh-fixture", "b" * 64, _PROFILE)
                     if case == "changed-profile" or (case == "late-profile" and opened) else selected_profile).payload()
 
@@ -454,6 +462,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     server._attachment_epoch += 1
                 if case == "same-endpoint":
                     return port
+                relay_connected.clear()
+                relay_done.clear()
                 relay = await asyncio.start_server(proxy, "127.0.0.1", 0)
                 return int(relay.sockets[0].getsockname()[1])
 
@@ -474,7 +484,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 assert relay is not None
                 relay.close()
                 await relay.wait_closed()
-                await asyncio.wait_for(relay_done.wait(), 2)
+                if relay_connected.is_set():
+                    await asyncio.wait_for(relay_done.wait(), 2)
 
         class FixtureProbe(ForwardTunnel):
             def __init__(self) -> None:
@@ -493,7 +504,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         def inspection() -> dict[str, object]:
             nonlocal inspected
             inspected += 1
-            return original_inspection()
+            snapshot = original_inspection()
+            if cursor_advanced.is_set():
+                snapshot["max_seq"] = server.max_seq + 1
+            return snapshot
 
         monkeypatch.setattr(server, "_inspection_snapshot", inspection)
         if not case.startswith("unix-"):
@@ -593,6 +607,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             export_release.set()
             async with venue._readback_export_lock:
                 pass
+            if case == "slow-final-export":
+                async with venue._readback_probe_lock:
+                    pass
         if pool_busy is not None:
             pool_release.set()
             await pool_busy
@@ -726,7 +743,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 if snapshot.launch_id != registration.launch_id:
                     pytest.fail("stale keyed end reached stop and its turn effects")
                 assert close_calls == 1
-                store.acquire(scope=f"session:{sid}", dedup_key="end-request", kind="stop", payload={})
+                store.acquire(
+                    scope=f"session:{sid}", dedup_key="end-request", kind="end-stop",
+                    payload={"launch_id": registration.launch_id},
+                )
                 store.complete(scope=f"session:{sid}", dedup_key="end-request", result={"state": "stopped"})
                 snapshot = stopped
                 actor._confirmed_stopped = True
@@ -793,7 +813,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     }
                     binding = store.bind_end_target(scope=target_scope, dedup_key="pending-end", target=original_target)
                     assert binding.result == original_target and binding.status.value == "succeeded"
-                    store.acquire(scope=f"session:{sid}", dedup_key="pending-end", kind="stop", payload={})
+                    store.acquire(
+                        scope=f"session:{sid}", dedup_key="pending-end", kind="end-stop",
+                        payload={"launch_id": registration.launch_id},
+                    )
                     with pytest.raises(TransportUnavailableError, match="session-end-launch-changed"):
                         await facade.end_session(sid, force=True, dedup_key="pending-end")
                     assert managed_queue == ["replacement managed prompt"] and legacy_queue == ["replacement legacy prompt"]
@@ -896,7 +919,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                             "launch_id": None, "lineage": "replacement-launch", "created_at": record.created_at,
                         },
                     )
-                    store.acquire(scope=f"session:{sid}", dedup_key="unknown-launch", kind="stop", payload={})
+                    store.acquire(
+                        scope=f"session:{sid}", dedup_key="unknown-launch", kind="end-stop", payload={"launch_id": None},
+                    )
                     with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
                         await facade.end_session(sid, force=True, dedup_key="unknown-launch")
                     assert admitted_queue == ["retained admitted turn"] and facade._transports[sid] is venue
@@ -1057,7 +1082,10 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         assert closed == opened - int(
             case.startswith("unix-"),
         )
-        assert inspected == opened - int(case in ("same-endpoint", "changed-host", "slow-establishment", "retire-spawning-probe"))
+        assert inspected == opened - int(case in (
+            "same-endpoint", "changed-host", "slow-establishment", "retire-spawning-probe",
+            "changed-waiter", "lost-owner", "late-profile", "slow-final-export",
+        ))
         assert driver.acp_client is client and driver._connected is connected
         assert connected.tunnel is incumbent and connected.attachment is attachment
         if case == "detached-frontend":

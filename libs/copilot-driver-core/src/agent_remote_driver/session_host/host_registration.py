@@ -542,13 +542,21 @@ def list_registrations(session_id: str, *, require_complete: bool = False) -> di
         instance = instance_check(dirfd)
         found = scan(dirfd, session_id) if dirfd is not None else Scan([], [], [], True)
     if require_complete:
-        published = {entry["launch_id"] for entry in found.hints}
-        if not found.complete or found.unreadable or any(
-            claim["launch_id"] not in published and isinstance(body := claim["body"], dict)
-            and body["kind"] == "host" and body["boot_id"] == instance["boot_id"]
-            for claim in found.claims
-        ):
+        if instance["boot_id"] is None or instance["pidns"] is None:
+            raise RegistrationError("instance-unreadable")
+        if not found.complete or found.unreadable:
             raise RegistrationError("bad-registration")
+        published = {entry["launch_id"]: entry for entry in found.hints}
+        for claim in found.claims:
+            body = claim["body"]
+            if not isinstance(body, dict) or body["kind"] != "host" or body["boot_id"] != instance["boot_id"]:
+                continue
+            hint = published.get(claim["launch_id"])
+            if (
+                hint is None or any(body[key] != instance[key] for key in ("pidns", "init_start"))
+                or any(hint[key] != body[key] for key in ("boot_id", "host_pid", "host_start_ticks", "host_sid"))
+            ):
+                raise RegistrationError("bad-registration")
     # Rediscovery skips what it cannot read (design section 5.4).
     return {
         "contract": REGISTRATION_LIST, "version": VERSION,

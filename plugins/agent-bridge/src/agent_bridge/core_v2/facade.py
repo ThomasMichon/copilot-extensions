@@ -803,6 +803,8 @@ class CoreV2SessionFacade(
             await self._require_current_end_replay(sid, dedup_key, require_known_target=True)
             if _require_end_stop else None
         )
+        if reap_host and not _require_end_stop and dedup_key is not None:
+            await self._require_ordinary_stop_key(sid, dedup_key)
         can_adopt_for_stop = not reap_host and not _automatic_reap and cancel_turn
         if not force:
             from agent_bridge.session_manager import SessionBusyError
