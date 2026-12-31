@@ -66,6 +66,10 @@
       "type": "dev"
     },
     {
+      "plugin": "libs/ssh-manager",
+      "type": "dev"
+    },
+    {
       "plugin": "libs/update-driver",
       "type": "dev"
     },

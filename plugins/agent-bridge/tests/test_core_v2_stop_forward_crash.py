@@ -103,6 +103,97 @@ ssh.wait()
 print(json.dumps({"witness": witness, "helper": helper}), flush=True)
 """
 
+_GATED_OWNER = """
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+from agent_bridge.core_v2.operations import OperationStore
+from agent_bridge.core_v2.stop_forward_custody import capture_stop_forward_births, capture_stop_preparer
+from ssh_manager import PrivateUnixForward, SSHConfig, local_endpoint, private_forward
+
+root, db_path, scope, alternate, launch = sys.argv[1:]
+local_endpoint._trusted_temporary_root = lambda: Path(root)
+private_forward.build_forward_ssh_args = lambda *_a, **_kw: [
+    sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+    str(Path(root) / "forward-ran"),
+]
+
+async def owner():
+    birth = capture_stop_preparer()
+    assert birth is not None
+    key, label = "stop", "gated-owner"
+    with OperationStore(db_path) as store:
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": launch})
+        assert store.reserve_end_preparation(
+            scope=scope, alternate=alternate, dedup_key=key, owner=label, birth=birth,
+        )
+
+        async def gated(guardian, native):
+            proof = capture_stop_forward_births(guardian, native)
+            assert store.retain_end_forward(scope=scope, dedup_key=key, owner=label, forward=proof)
+            os._exit(0)
+
+        forward = PrivateUnixForward(SSHConfig(host_alias="unused-fixture"), 10000, caller_owned=True)
+        await forward.establish(before_exec=gated)
+
+asyncio.run(owner())
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux gated caller-owned forward custody")
+async def test_same_boot_startup_recovers_a_crash_before_the_gated_forward_executes(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    transport = _FakeTransport("ssh:fixture")
+    before, db = reopen_facade(transport)
+    sid, key = "gated-forward-before-exec", "stop"
+    scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+    with tempfile.TemporaryDirectory(prefix="bridge-gate-fixture-", dir="/tmp") as sockets:
+        try:
+            await before.start_session(session_id=sid, cwd=str(tmp_path))
+            launch = before._require_record(sid).launch_id
+            assert launch is not None
+            assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+            assert before._retain_end_worktree(sid, receipt=(scope, key))
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", _GATED_OWNER, sockets, str(tmp_path / "ops.db"),
+                scope, alternate, launch, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, error = await asyncio.wait_for(child.communicate(), 5)
+                assert child.returncode == 0, error.decode()
+            finally:
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+            pending = before.engine._store.get(scope=scope, dedup_key=key)
+            assert pending is not None and pending.result is not None
+            assert "attempted" not in pending.result
+            witness = pending.result["forward"]
+            deadline = asyncio.get_running_loop().time() + 3
+            while not stop_forward_absent(witness):
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(.025)
+            assert not (Path(sockets) / "forward-ran").exists()
+        finally:
+            await before.shutdown_core_v2()
+            db.close()
+
+        after, db = reopen_facade(transport)
+        try:
+            assert await after.reattach_session_hosts() == 1
+            assert not db.exact_end_worktree_held(sid)
+            receipt = after.engine._store.get(scope=scope, dedup_key=key)
+            assert receipt is not None and receipt.result is None
+            assert transport.stop_calls == 0 and sid in transport.registrations
+        finally:
+            await after.shutdown_core_v2()
+            db.close()
+
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux native process session observation")

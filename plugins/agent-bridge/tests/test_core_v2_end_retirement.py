@@ -673,6 +673,71 @@ async def test_legacy_placement_serializes_exact_hold_and_pending_successor(
 
 
 @pytest.mark.asyncio
+async def test_strict_idle_refusal_uses_offline_error_and_never_opens_a_forward(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    from test_core_v2_round5 import _ControllableTransport
+
+    transport = _ControllableTransport()
+    facade, db = reopen_facade(cast(Any, transport))
+    sid = "strict-idle-offline"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        await actor._close_local_connection()
+        actor._state = SessionState.DISCONNECTED
+        facade._sync_record(actor.snapshot())
+        opened = transport.open_calls
+        transport.unreachable = True
+        with pytest.raises(TransportUnavailableError, match="ssh-offline"):
+            await facade.end_session_if_idle(sid, dedup_key="key")
+        transport.unreachable = False
+        with pytest.raises(SessionBusyError, match="hosted_activity_unavailable"):
+            await facade.end_session_if_idle(sid, dedup_key="key")
+        assert transport.open_calls == opened and transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_pending_stop_receipt_does_not_clear_either_hold(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path,
+) -> None:
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid, key = "malformed-stop-receipt", "key"
+    scope = f"session:{sid}"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        store = before.engine._store
+        store.acquire(
+            scope=scope, dedup_key=key, kind="end-stop",
+            payload={"launch_id": before._require_record(sid).launch_id},
+        )
+        assert before._retain_end_worktree(sid, receipt=(scope, key))
+        store._conn.execute(
+            "UPDATE v2_operations SET result_json='[]' WHERE scope=? AND dedup_key=?", (scope, key),
+        )
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        assert await after.reattach_session_hosts() == 0
+        assert after._require_record(sid).exact_end_phase == "stopping"
+        assert db.exact_end_worktree_held(sid)
+        assert after.engine.get_actor(sid) is None and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("after_reboot", [False, True])
 async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

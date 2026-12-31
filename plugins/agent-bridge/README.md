@@ -757,9 +757,10 @@ end recheck strict registration absence after retained-forward cleanup, then
 fence the V2 record durably before releasing the assignment in the legacy
 deletion transaction. If that commit succeeds but V2 removal does not, restart
 completes the V2 retirement without reattaching or stopping a Host.
-One durable preparation owner can record or withdraw a stop witness. SSH
-forward custody is recorded separately before stop dispatch; an unsent
-receipt does not release placement while the forward may still exist.
+One durable preparation owner can record or withdraw a stop witness. The
+Linux exact-stop SSH guardian waits for its process-scope evidence to commit
+before executing SSH. An unsent receipt does not release placement while the
+forward may still exist.
 Startup clears abandoned preparation only after proving the preparer process
 is gone and any recorded forward scope has settled; recovery sends no stop.
 Final retirement joins outstanding mesh commands before deletion, and a

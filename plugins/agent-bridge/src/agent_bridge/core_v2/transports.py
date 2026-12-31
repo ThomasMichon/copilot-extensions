@@ -9,7 +9,7 @@ raise ``TransportUnavailableError`` so reconciliation keeps the session
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -94,8 +94,11 @@ class UnixForwardTunnel:
             raise TransportUnavailableError("private-tunnel-unavailable")
         return self._endpoint
 
-    async def establish(self) -> None:
-        self._endpoint = await self.forward.establish()
+    async def establish(self, *, before_exec: Callable[[int, int], Awaitable[None]] | None = None) -> None:
+        self._endpoint = (
+            await self.forward.establish(before_exec=before_exec)
+            if before_exec is not None else await self.forward.establish()
+        )
 
     async def close(self) -> None:
         await self.forward.cancel(self._endpoint)

@@ -143,6 +143,7 @@ class _ControllableTransport:
         self.list_gate: asyncio.Event | None = None
         self.list_started: asyncio.Event | None = None
         self.list_calls = 0
+        self.open_calls = 0
         self.launch_calls = 0
         self.stop_calls = 0
 
@@ -159,7 +160,11 @@ class _ControllableTransport:
             raise TransportUnavailableError("ssh-offline")
         return list(self.regs.get(session_id, ()))
 
+    async def list_registrations_for_end(self, session_id: str) -> list[HostRegistration]:
+        return await self.list_registrations(session_id)
+
     async def open_tunnel(self, reg: HostRegistration) -> DirectTunnel:
+        self.open_calls += 1
         if self.unreachable:
             raise TransportUnavailableError("ssh-offline")
         return DirectTunnel("127.0.0.1", reg.remote_port)
@@ -620,7 +625,9 @@ async def test_round5_workspace_conflict_hosting_policy_cold_drain_and_cutover_s
                     await release_second.wait()
                 await super().prepare_launch()
 
-            async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+            async def list_registrations(
+                self, session_id: str, *, require_complete: bool = False,
+            ) -> list[HostRegistration]:
                 return list(self._regs)
 
             async def launch(
@@ -936,15 +943,15 @@ async def test_round5_end_if_idle_passive_inspect_recovery_restore_handoff_links
     try:
         # R5 #6a: Before reattach_session_hosts, end_session_if_idle(force=False) refuses when Host unreachable!
         tr_ok.unreachable = True
-        with pytest.raises(SessionBusyError):
+        with pytest.raises(TransportUnavailableError, match="ssh-offline"):
             await facade.end_session_if_idle("s-restored-run", force=False)
-        assert tr_ok.stop_calls == 0
+        assert tr_ok.stop_calls == tr_ok.open_calls == 0
 
-        # R5 #6b: When reachable and turn_in_flight=True, passively attaches, inspects, and refuses!
+        # R5 #6b: A reachable Host without an incumbent observer still refuses idle end.
         tr_ok.unreachable = False
         with pytest.raises(SessionBusyError):
             await facade.end_session_if_idle("s-restored-run", force=False)
-        assert tr_ok.stop_calls == 0
+        assert tr_ok.stop_calls == tr_ok.open_calls == 0
 
         # R5 #13a: Zero timeout performs NO v2 Host recovery and forwards 0.0 to legacy!
         before_calls = tr_ok.list_calls

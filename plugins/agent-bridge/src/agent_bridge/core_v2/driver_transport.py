@@ -773,7 +773,10 @@ class DriverRemoteVenueTransport:
         # A dead registrar can still have an undrained child; only its own drain removes the claim.
         return regs if require_complete else await self._filter_live_remote_registrations(regs)
 
-    async def _open_forward(self, reg: HostRegistration, *, caller_owned: bool = False) -> TunnelHandle:
+    async def _open_forward(
+        self, reg: HostRegistration, *, caller_owned: bool = False,
+        before_exec: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> TunnelHandle:
         lock = self._borrow_cleanup_lock(reg.session_id)
         try:
             async with lock:
@@ -783,7 +786,7 @@ class DriverRemoteVenueTransport:
                     raise TransportUnavailableError("pending-tunnel-cleanup")
                 from .mesh_profile import establish_owned_forward
 
-                return await establish_owned_forward(self, reg, caller_owned=caller_owned)
+                return await establish_owned_forward(self, reg, caller_owned=caller_owned, before_exec=before_exec)
         finally:
             self._release_cleanup_lock(reg.session_id)
 
@@ -927,7 +930,7 @@ class DriverRemoteVenueTransport:
         secret_hex = self._lookup_secret(reg.session_id, reg.launch_id)
         if secret_hex is not None and reg.host_start_ticks is not None and reg.boot_id is not None:
             from .mesh_profile import GeneratedForwardUnavailable
-            from .stop_forward_custody import capture_stop_forward
+            from .stop_forward_custody import capture_stop_forward, capture_stop_forward_births
 
             caller_owned = require_identity and self._forward_factory is None
             if caller_owned and sys.platform != "linux":
@@ -936,13 +939,19 @@ class DriverRemoteVenueTransport:
             unavailable = False
             complete = False
             try:
-                if forward_custody is not None:
-                    await forward_custody(None)
-                tunnel = await self._open_forward(reg, caller_owned=True) if caller_owned else await self._open_forward(reg)
-                if caller_owned:
-                    witness = self._stop_forward_witnesses[reg.session_id] = capture_stop_forward(tunnel)
-                    if forward_custody is not None:
+                if caller_owned and forward_custody is not None:
+                    async def store_gated_births(guardian: int, native: int) -> None:
+                        witness = capture_stop_forward_births(guardian, native)
                         await forward_custody(witness)
+                        self._stop_forward_witnesses[reg.session_id] = witness
+
+                    tunnel = await self._open_forward(reg, caller_owned=True, before_exec=store_gated_births)
+                else:
+                    if forward_custody is not None:
+                        await forward_custody(None)
+                    tunnel = await self._open_forward(reg, caller_owned=True) if caller_owned else await self._open_forward(reg)
+                    if caller_owned:
+                        self._stop_forward_witnesses[reg.session_id] = capture_stop_forward(tunnel)
                 connect_host, connect_port = tunnel_dial(tunnel)
                 complete = await _terminate_via_protocol(
                     connect_host,

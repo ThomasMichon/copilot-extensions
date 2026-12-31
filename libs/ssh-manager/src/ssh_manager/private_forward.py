@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Awaitable, Callable
 import os
 import time
 from typing import TypeVar, cast
@@ -74,13 +75,19 @@ class PrivateUnixForward:
         return owner.process.pid, owner.native_pid
 
     @redacted_exit("private local forward establish")
-    async def establish(self) -> UnixEndpoint:
+    async def establish(
+        self, *, before_exec: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> UnixEndpoint:
         async with self._lock:
-            return await self._establish()
+            return await self._establish(before_exec)
 
-    async def _establish(self) -> UnixEndpoint:
+    async def _establish(
+        self, before_exec: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> UnixEndpoint:
         if self._lease is not None:
             raise ConnectionError("Previous private SSH forward generation still held")
+        if before_exec is not None and not self._caller_owned:
+            raise ConnectionError("Gated SSH forward custody is unavailable")
         lease = _SocketLease.allocate()
         self._lease = lease
         try:
@@ -89,8 +96,23 @@ class PrivateUnixForward:
             )
             if self._caller_owned:
                 lease.caller_owned = CommandPipe()
+                loop = asyncio.get_running_loop()
+
+                def persist_guardian(guardian: int, native: int, deadline: float) -> None:
+                    assert before_exec is not None
+                    async def publish() -> None:
+                        await before_exec(guardian, native)
+
+                    stored = asyncio.run_coroutine_threadsafe(publish(), loop)
+                    try:
+                        stored.result(timeout=max(0.0, deadline - time.monotonic()))
+                    except BaseException:
+                        stored.cancel()
+                        raise
+
                 startup = asyncio.create_task(asyncio.to_thread(
                     lease.caller_owned.start, args, os.getcwd(), ssh_process_env(self._config) or dict(os.environ),
+                    **({"before_exec": persist_guardian} if before_exec is not None else {}),
                 ))
                 if await _join_owned(startup):
                     if not startup.cancelled():

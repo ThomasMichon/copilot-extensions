@@ -184,6 +184,7 @@ def _new_private_tunnel(config: SSHConfig, port: int, *, caller_owned: bool = Fa
 async def establish_owned_forward(
     owner: DriverRemoteVenueTransport, reg: HostRegistration, *,
     readback: ForwardReadback | None = None, caller_owned: bool = False,
+    before_exec: Callable[[int, int], Awaitable[None]] | None = None,
 ) -> TunnelHandle:
     """Establish and authenticate a route while the caller holds its session lock."""
     from .driver_transport import ForwardTunnel
@@ -227,7 +228,10 @@ async def establish_owned_forward(
             if generated:
                 tunnel.on_close = retain_forward(tunnel)
             try:
-                await tunnel.establish()
+                if before_exec is not None:
+                    await tunnel.establish(before_exec=before_exec)
+                else:
+                    await tunnel.establish()
             except BaseException:
                 if tunnel.forward.cleanup_pending:
                     if readback is None:
@@ -236,6 +240,8 @@ async def establish_owned_forward(
                     tunnel.on_close()
                 raise
         else:
+            if before_exec is not None:
+                raise TransportUnavailableError("gated-forward-custody-unavailable")
             factory = owner._forward_factory
             forward = (
                 factory(config, remote_port) if factory is not None

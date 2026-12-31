@@ -76,13 +76,19 @@ def stop_preparer_boot_changed(evidence: object) -> bool:
 
 def capture_stop_forward(tunnel: TunnelHandle) -> dict[str, object]:
     ids = tunnel.forward.owned_process_ids() if isinstance(tunnel, UnixForwardTunnel) else None
+    if ids is None:
+        raise TransportUnavailableError("stop-forward-custody-unavailable")
+    return capture_stop_forward_births(*ids)
+
+
+def capture_stop_forward_births(guardian: int, native: int) -> dict[str, object]:
     boot, namespace = _read_local_boot_id(), _namespace()
     getsid = getattr(os, "getsid", None)
-    if ids is None or boot is None or namespace is None or getsid is None:
+    if boot is None or namespace is None or getsid is None:
         raise TransportUnavailableError("stop-forward-custody-unavailable")
-    session = ids[0]
+    session = guardian
     processes = []
-    for pid in ids:
+    for pid in (guardian, native):
         state, ticks = _probe_proc_start_ticks(pid)
         if state is not _ProcTicksState.PRESENT or ticks is None:
             raise TransportUnavailableError("stop-forward-identity-unavailable")

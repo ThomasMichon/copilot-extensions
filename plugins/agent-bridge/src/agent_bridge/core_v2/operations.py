@@ -101,6 +101,8 @@ def _row_to_record(row: sqlite3.Row) -> OperationRecord:
         loaded = json.loads(raw_result)
         if isinstance(loaded, dict):
             parsed_result = loaded
+        elif row["kind"] == "end-stop":
+            raise ValueError("Malformed exact-end receipt")
     return OperationRecord(
         scope=str(row["scope"]),
         dedup_key=str(row["dedup_key"]),
@@ -391,7 +393,8 @@ class OperationStore:
                 "SELECT DISTINCT scope FROM v2_operations WHERE scope IN (SELECT value FROM json_each(?)) "
                 "AND kind='end-stop' AND status='pending' AND result_json IS NOT NULL "
                 "AND CASE WHEN json_valid(result_json) THEN json_type(result_json,'$.preparing')='text' "
-                "AND json_type(result_json,'$.attempted') IS NULL ELSE 0 END",
+                "AND json_type(result_json,'$.attempted') IS NULL "
+                "OR json_type(result_json)!='object' ELSE 1 END",
                 (json.dumps(scopes),),
             ).fetchall()
         return {str(row[0]) for row in rows}
@@ -402,7 +405,8 @@ class OperationStore:
                 "SELECT * FROM v2_operations WHERE scope IN (?, ?) AND kind='end-stop' "
                 "AND status='pending' AND result_json IS NOT NULL "
                 "AND CASE WHEN json_valid(result_json) THEN json_type(result_json,'$.preparing')='text' "
-                "AND json_type(result_json,'$.attempted') IS NULL ELSE 0 END",
+                "AND json_type(result_json,'$.attempted') IS NULL "
+                "OR json_type(result_json)!='object' ELSE 1 END",
                 (scope, alternate),
             ).fetchall()
         return [_row_to_record(row) for row in rows]
