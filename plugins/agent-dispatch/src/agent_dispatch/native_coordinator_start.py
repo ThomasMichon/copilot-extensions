@@ -1,0 +1,233 @@
+"""Private admission for an explicitly selected native coordinator invocation."""
+
+from __future__ import annotations
+
+import inspect
+import os
+import socket
+import stat
+import time
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from zdd import breadcrumb, routing
+from zdd.conditional import RuntimeAttestation, RuntimePreparation
+from zdd.cutover_lock import lock_path
+from zdd.diagnostics import process_start_time
+from zdd.native_activation import NativeActivation
+from zdd.native_passive import SelectedService, _holds_cutover_lock
+from zdd.native_passive_unit import NativePreparationError, linux_uid
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
+from zdd.private_unix import UnixListener, connect
+
+from . import __version__, config
+from .native_passive_start import _selected_target
+from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+from .source_start import behavior_identity, config_identity
+
+if TYPE_CHECKING:
+    from .config import Config
+
+_HOST = "127.0.0.1"
+NativeCoordinatorRelease = Callable[[routing.Endpoint], None]
+
+
+def runtime_identity(cfg: Config) -> str:
+    """Bind the effective Dispatch configuration and behavior, not credentials."""
+    return f"{config_identity(cfg)}:{behavior_identity(cfg)}"
+
+
+def _database_identity(path: Path) -> tuple[int, int]:
+    result = path.lstat()
+    if not stat.S_ISREG(result.st_mode):
+        raise NativePreparationError("native coordinator queue must be an existing regular file")
+    return result.st_dev, result.st_ino
+
+
+def _endpoint_from_frame(value: object) -> routing.Endpoint:
+    endpoint = routing.Endpoint.from_dict(value) if isinstance(value, dict) else None
+    if (
+        endpoint is None or not isinstance(value, dict) or endpoint.to_dict() != value
+        or any(type(value.get(k)) is not int for k in ("port", "pid", "generation"))
+    ):
+        raise PrivateIPCError(Refusal.PROTOCOL)
+    return endpoint
+
+
+@dataclass(frozen=True)
+class ActivatedCoordinatorSocket:
+    socket: socket.socket
+    routing_root: Path
+    endpoint: routing.Endpoint
+    writer_epoch: QueueWriterEpoch
+
+    def owns_route(self) -> bool:
+        try:
+            table = routing.read_table(self.routing_root, strict=True) or {}
+            return bool(table.get("active") == self.endpoint.to_dict())
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+
+@dataclass(frozen=True)
+class NativeCoordinatorStart:
+    """Receiver-owned checks for a trusted embedding, not a CLI start option.
+
+    The adopter must confirm continuity of the task queue and independent
+    resources in ``activation.observe``. This entry neither transfers their
+    ownership nor substitutes the task epoch for side-store writer custody.
+    """
+
+    activation: NativeActivation
+    owner: PeerIdentity
+    control_socket: Path
+    writer_epoch: QueueWriterEpoch
+    timeout: float = 60.0
+
+    def _verify_selection(self) -> None:
+        root, unit = _selected_target()
+        routes = config.routing_dir()
+        if routes.resolve(strict=True) != routes or self.activation.selected != SelectedService(
+            root, routes, unit, __version__,
+        ):
+            raise NativePreparationError("native coordinator selection changed")
+
+    def _verify_route(
+        self, endpoint: routing.Endpoint, *, activating: bool, deadline: Deadline,
+    ) -> None:
+        root = self.activation.selected.routing_root
+        old = self.activation.prepared.predecessor
+        with routing.routing_lock(root, deadline=time.monotonic() + deadline.remaining()):
+            table = routing.read_table(root, strict=True) or {}
+            record = breadcrumb.read_breadcrumb(root) or {}
+            if (
+                record.get("state") != ("conditional-flipped" if activating else "conditional-started")
+                or record.get("pid") != self.owner.pid
+                or record.get("owner_process_start_time") != self.owner.start_time
+                or record.get("old") != old.to_dict()
+                or record.get("new_port") != endpoint.port
+                or record.get("new_pid") != endpoint.pid
+                or record.get("new_process_start_time") != endpoint.process_start_time
+                or table.get("active") != (endpoint if activating else old).to_dict()
+                or (activating and table.get("previous") != old.to_dict())
+                or not _holds_cutover_lock(lock_path(root), self.owner.pid)
+                or process_start_time(self.owner.pid) != self.owner.start_time
+                or old.pid is None or old.process_start_time is None
+                or process_start_time(old.pid) != old.process_start_time
+            ):
+                raise NativePreparationError("native coordinator route or cutover custody changed")
+
+    @contextmanager
+    def socket_after_activation(self, cfg: Config) -> Iterator[ActivatedCoordinatorSocket]:
+        """Reserve without listening; yield the *same* socket after owner release."""
+        selected = self.activation.selected
+        old = self.activation.prepared.predecessor
+        epoch = self.writer_epoch
+        database = Path(cfg.db_path).expanduser()
+        if (
+            type(self.timeout) not in (int, float) or not 0 < self.timeout <= 120
+            or cfg.host != _HOST or not database.is_absolute()
+            or database.resolve(strict=True) != database or epoch.database != database
+            or not self.control_socket.is_absolute()
+            or self.control_socket.parent.resolve(strict=True) != self.control_socket.parent
+        ):
+            raise NativePreparationError("invalid native coordinator launch context")
+        identity = runtime_identity(cfg)
+        inode = _database_identity(database)
+        self._verify_selection()
+        deadline = Deadline(self.timeout)
+        birth = process_start_time(os.getpid())
+        if birth is None:
+            raise NativePreparationError("native coordinator process identity unavailable")
+        candidate = routing.Endpoint(
+            _HOST, self.activation.prepared.port, pid=os.getpid(), version=selected.generation,
+            process_start_time=birth,
+        )
+        unit = self.activation.bind(old, candidate)
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as bound:
+            bound.bind((_HOST, candidate.port))
+            with closing(UnixListener(self.control_socket)) as listener:
+                # The same pidfd-authenticated owner must prepare and release the candidate.
+                with closing(listener.accept(deadline, expected=self.owner)) as channel:
+                    request = read_frame(channel, deadline)
+                    if (
+                        request != _request("prepare", candidate)
+                        or _endpoint_from_frame(request.get("endpoint")) != candidate
+                    ):
+                        raise PrivateIPCError(Refusal.PROTOCOL)
+                    self._verify_route(candidate, activating=False, deadline=deadline)
+                    self.activation.verify(old, candidate, unit, writer=old)
+                    write_frame(channel, {"prepared": identity}, deadline)
+                    request = read_frame(channel, deadline)
+                    active = _endpoint_from_frame(request.get("endpoint"))
+                    if (
+                        request != _request("activate", active)
+                        or active.generation <= old.generation
+                        or replace(active, generation=0) != candidate
+                    ):
+                        raise PrivateIPCError(Refusal.PROTOCOL)
+                    self._verify_selection()
+                    self._verify_route(active, activating=True, deadline=deadline)
+                    self.activation.verify(old, active, unit, writer=active)
+                    lease = epoch.acquire()
+                    try:
+                        if _database_identity(database) != inode:
+                            raise WriterEpochRefused("native coordinator queue identity changed")
+                        self._verify_route(active, activating=True, deadline=deadline)
+                        self._verify_selection()
+                        channel.check_peer(deadline)
+                        write_frame(channel, {"activation": "admitted"}, deadline)
+                    finally:
+                        lease.close()
+            yield ActivatedCoordinatorSocket(bound, selected.routing_root, active, epoch)
+
+
+def _request(operation: str, endpoint: routing.Endpoint) -> dict[str, object]:
+    return {"operation": operation, "endpoint": endpoint.to_dict()}
+
+
+@contextmanager
+def prepare_native_coordinator(
+    path: Path, endpoint: routing.Endpoint, *, cfg: Config, timeout: float,
+    attest_ready: Callable[[routing.Endpoint, float], RuntimeAttestation | None],
+) -> Iterator[tuple[RuntimePreparation, NativeCoordinatorRelease]]:
+    """Supply two-phase snapshot callbacks after the owner has transferred writers."""
+    if (
+        endpoint.pid is None or endpoint.process_start_time is None
+        or type(timeout) not in (int, float) or not 0 < timeout <= 120
+    ):
+        raise PrivateIPCError(Refusal.IDENTITY)
+    if not callable(attest_ready) or inspect.iscoroutinefunction(attest_ready):
+        raise PrivateIPCError(Refusal.AUTHORITY)
+    identity = runtime_identity(cfg)
+    peer = PeerIdentity(endpoint.pid, endpoint.process_start_time, str(linux_uid()))
+    deadline = Deadline(timeout)
+    with closing(connect(path, peer, deadline)) as channel:
+        write_frame(channel, _request("prepare", endpoint), deadline)
+        if read_frame(channel, deadline) != {"prepared": identity}:
+            raise PrivateIPCError(Refusal.AUTHORITY)
+
+        def release(active: routing.Endpoint) -> None:
+            write_frame(channel, _request("activate", active), deadline)
+            if read_frame(channel, deadline) != {"activation": "admitted"}:
+                raise PrivateIPCError(Refusal.AUTHORITY)
+            while True:
+                # The private admission reply is not serving readiness.
+                report = attest_ready(active, deadline.remaining())
+                if report is not None:
+                    if (
+                        type(report) is not RuntimeAttestation
+                        or report.config_identity != identity or report.pid != peer.pid
+                        or report.process_start_time != peer.start_time or report.version != endpoint.version
+                        or process_start_time(peer.pid) != peer.start_time
+                    ):
+                        raise PrivateIPCError(Refusal.IDENTITY)
+                    if report.ready is True:
+                        deadline.remaining()
+                        return
+                time.sleep(min(0.05, deadline.remaining()))
+
+        yield RuntimePreparation(endpoint.pid, endpoint.process_start_time, endpoint.version, identity, True), release
