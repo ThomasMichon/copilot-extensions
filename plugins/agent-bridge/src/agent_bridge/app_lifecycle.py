@@ -234,6 +234,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         try:
             async with _lifespan(app):
+                from .auto_adopt import arm_auto_adopt
+
+                auto_adopt_task = arm_auto_adopt(app, getattr(app.state, "loop_governance", None))
                 hygiene_task = asyncio.create_task(
                     _daemon_hygiene_loop(guard.receipt.registry_root),
                     name="bridge-daemon-hygiene",
@@ -258,6 +261,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 try:
                     yield
                 finally:
+                    if auto_adopt_task is not None:
+                        auto_adopt_task.cancel()
+                        try:
+                            await auto_adopt_task
+                        except asyncio.CancelledError:
+                            pass
                     if fed_promote_task is not None:
                         fed_promote_task.cancel()
                         try:
