@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import socket
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -400,8 +401,11 @@ def repair_retirement_safe_route(
 class RetirementPublicationRouting:
     """Keep the assignment admission across ordinary deploy's guarded routing write."""
 
-    def __init__(self, routing: Any, root: Path, database: Path) -> None:
+    def __init__(
+        self, routing: Any, root: Path, database: Path, *, preflight: Callable[[], str | None] | None = None,
+    ) -> None:
         self._wrapped, self._root, self._db = routing, root, database
+        self._preflight = preflight
         self._published = False
 
     def __getattr__(self, name: str) -> Any:
@@ -412,12 +416,16 @@ class RetirementPublicationRouting:
 
         if self._published:
             return self._wrapped.publish_active_with_previous_guarded(*args, **kwargs)
+        if self._preflight is not None and (reason := self._preflight()):
+            raise self._wrapped.ActivePublicationRefused(reason)
         prior_guard = kwargs.pop("refuse_current", None)
         with source_retirement_admission(self._db) as held:
             def refuse(active: dict[str, Any] | None) -> str | None:
                 reason = prior_guard(active) if prior_guard is not None else None
                 return reason or _retirement_publication_refusal(self._root, active, held)
 
+            # The exact-end path takes the routing lock before touching assignment state.
+            kwargs["lock_deadline"] = time.monotonic()
             result = self._wrapped.publish_active_with_previous_guarded(*args, refuse_current=refuse, **kwargs)
             self._published = True
             return result
@@ -470,6 +478,7 @@ def publish_daemon_route_unless_forwarded(
             expected_active=None,
             refuse_current=refuse_forward,
             require_expected_active=False,
+            lock_deadline=time.monotonic() if source_retirement_held is not None else None,
         )
     except routing.ActivePublicationRefused as exc:
         raise ForwardedRouteRefused(str(exc)) from exc

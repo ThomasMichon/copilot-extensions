@@ -527,6 +527,78 @@ def test_serving_reconcile_uses_guarded_deploy_without_legacy_recovery(
     assert orchestrator.run.call_args.kwargs["force"] is False
     core._ensure_retired_daemon_exited.assert_not_called()
 
+def test_serving_publication_verifies_health_outside_writer_and_rechecks_birth(
+    serving: ServingFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from contextlib import closing, contextmanager
+    from collections.abc import Iterator
+
+    from zdd import cutover
+    from agent_bridge import config, db_end_retirement, serving_candidate, venue_cli
+    from agent_bridge.db import Database
+
+    root, row, incumbent_health, _, core, _ = serving
+    path = root / "bridge.db"
+    core._active_endpoint_is_forward.return_value = False
+    monkeypatch.setattr(venue_cli, "_core", lambda: core)
+    monkeypatch.setattr(config, "config_dir", lambda: root)
+    monkeypatch.setattr(config, "load_config", lambda: Namespace(bind="127.0.0.1", db_path=path))
+    process = Mock(pid=203, start_time="candidate-birth")
+    candidate = Mock(port=9030, launch_id="fixture", process=process)
+    monkeypatch.setattr(serving_candidate, "ServingCandidate", lambda *_a, **_kw: candidate)
+    monkeypatch.setattr(serving_candidate, "register_pending_launch", Mock())
+    observed_health = False
+
+    def health(port: int, **_kw: Any) -> dict[str, Any]:
+        nonlocal observed_health
+        if port != candidate.port:
+            return incumbent_health
+        with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+        observed_health = True
+        return {"ready": True}
+
+    core._service_health_on_port.side_effect = health
+    original_admission = db_end_retirement.source_retirement_admission
+
+    @contextmanager
+    def admitted(database: Path) -> Iterator[Any]:
+        with original_admission(database) as held:
+            process.wait.return_value = True
+            yield held
+
+    monkeypatch.setattr(db_end_retirement, "source_retirement_admission", admitted)
+
+    def make_orchestrator(*_args: Any, **kwargs: Any) -> Any:
+        def run(**_options: Any) -> cutover.CutoverResult:
+            kwargs["spawn_passive"](9030)
+            expected = routing.Endpoint.from_dict(row)
+            assert expected is not None
+            with pytest.raises(routing.ActivePublicationRefused, match="successor identity changed"):
+                kwargs["routing_mod"].publish_active_with_previous_guarded(
+                    root, bind="127.0.0.1", port=9030, pid=203,
+                    process_start_time="candidate-birth", expected_active=expected,
+                    refuse_current=kwargs["refuse_old"],
+                )
+            return cutover.CutoverResult(ok=False, error="fixture successor exited")
+
+        return Mock(run=run)
+
+    monkeypatch.setattr(cutover, "CutoverOrchestrator", make_orchestrator)
+    args = Namespace(force=False, recover=False, json=True, reconcile_serving=True, health_timeout=1, drain_timeout=1)
+    db = Database(path)
+    try:
+        with reconcile.observe_serving(root) as observed, pytest.raises(SystemExit) as exc:
+            venue_cli._cmd_deploy(args, serving=observed)
+        assert exc.value.code == 1
+        assert observed_health
+        candidate.verify_health.assert_called_once_with({"ready": True})
+        assert _table(root) == {"active": row}
+    finally:
+        db.close()
+
+
 def test_auto_adopt_checks_retirement_inside_installer_publication_lease(
     serving: ServingFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

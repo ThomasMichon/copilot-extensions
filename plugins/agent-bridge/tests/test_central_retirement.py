@@ -155,6 +155,51 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
         db.close()
 
 
+@pytest.mark.parametrize("operation", ["publish", "source", "retire"])
+def test_busy_routing_lock_does_not_hold_retirement_writer(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_bridge import central_retirement, source_start
+    from agent_bridge.db import Database
+    from agent_bridge.routing_state import RetirementPublicationRouting
+
+    root, old, new, client, calls = generations
+    path = root / "bridge.db"
+    monkeypatch.setattr(source_start, "_publication_lease_for", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(source_start, "_check_selection", lambda *_: None)
+
+    def try_effect() -> None:
+        if operation == "retire":
+            result = central_retirement.retire_predecessor(root, old, new, make_client=client, source_retirement_db=path)
+            assert result == {"exit_confirmed": False, "reason": "RoutingLockTimeout"}
+        else:
+            with pytest.raises(routing.RoutingLockTimeout):
+                if operation == "source":
+                    source_start._publish_selected_route(
+                        root, root, bind="127.0.0.1", port=41003, pid=303, version="fixture",
+                        source_retirement_db=path,
+                    )
+                else:
+                    RetirementPublicationRouting(routing, root, path).publish_active_with_previous_guarded(
+                        root, bind="127.0.0.1", port=41003, pid=303, expected_active=new,
+                    )
+
+    db = Database(path)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with routing.routing_lock(root, deadline=time.monotonic() + 1):
+                pool.submit(try_effect).result(timeout=1)
+                with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+        assert (routing.read_table(root) or {})["active"] == new.to_dict()
+        assert "request-central" not in calls
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize("race", ["steady", "route-changed", "lock-contended", "previous-exited", "previous-reused"])
 def test_stale_route_repair_probes_before_writer_lock_and_compares_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str,

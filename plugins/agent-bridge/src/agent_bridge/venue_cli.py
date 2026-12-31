@@ -186,7 +186,7 @@ def _cmd_deploy(
     held_lock: Any | None = None,
     auto_adopt_request: dict[str, Any] | None = None,
 ) -> None:
-    from zdd import breadcrumb, routing
+    from zdd import breadcrumb, diagnostics, routing
     from zdd.cutover import CutoverOrchestrator, CutoverResult
     from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
@@ -507,6 +507,15 @@ def _cmd_deploy(
             source_retirement_db=Path(cfg.db_path).expanduser(),
         )
 
+    def preflight_serving() -> str | None:
+        if candidate is None:
+            return None
+        try:
+            candidate.verify_health(core._service_health_on_port(candidate.port, host=host))
+        except Exception as exc:
+            return f"successor identity changed before publication ({type(exc).__name__})"
+        return None
+
     def refuse_serving(active: dict[str, Any] | None) -> str | None:
         assert serving is not None
         if successor_published and isinstance(active, dict) and (
@@ -517,10 +526,9 @@ def _cmd_deploy(
         refusal = serving.refuse(active)
         if refusal or candidate is None or successor_published:
             return refusal
-        try:
-            candidate.verify_health(core._service_health_on_port(candidate.port, host=host))
-        except Exception as exc:
-            return f"successor identity changed before publication ({type(exc).__name__})"
+        process = candidate.process
+        if process is None or process.wait(0.0) or diagnostics.process_start_time(process.pid) != process.start_time:
+            return "successor identity changed before publication"
         if auto_adopt_request is not None:
             from .auto_adopt_gates import check_auto_adopt_selection_fast
             from .install_paths import install_dir
@@ -573,6 +581,7 @@ def _cmd_deploy(
 
             routing_adapter = RetirementPublicationRouting(
                 routing, Path(config_dir()), Path(cfg.db_path).expanduser(),
+                preflight=preflight_serving if serving is not None else None,
             )
         if auto_adopt_request is not None:
             from .auto_adopt_gates import revalidate_auto_adopt_request

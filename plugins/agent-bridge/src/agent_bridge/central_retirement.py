@@ -107,7 +107,7 @@ def retire_predecessor(
             if source_retirement_db is not None:
                 verify_successor_health()
                 with source_retirement_admission(source_retirement_db) as held:
-                    with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
+                    with routing.routing_lock(root, deadline=time.monotonic()):
                         if held():
                             raise RuntimeError(_EXACT_RETIREMENT_HELD)
                         verify_route()

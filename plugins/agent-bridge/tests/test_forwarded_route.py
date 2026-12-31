@@ -353,6 +353,7 @@ def test_deploy_rechecks_forward_inside_cutover(tmp_path: Path, monkeypatch: pyt
 
     class _Cfg:
         bind = "127.0.0.1"
+        db_path = tmp_path / "bridge.db"
 
     monkeypatch.setattr(bridge_config, "load_config", lambda: _Cfg())
 
