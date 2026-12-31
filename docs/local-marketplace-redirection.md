@@ -16,7 +16,7 @@ The installer owns `~/.copilot-extensions/local-marketplaces.d/<id>.json`. Put t
 }
 ```
 
-The registry directory and each drop-in must be ordinary filesystem entries, not symbolic links or junctions. The filename stem must equal `id`, which matches `^[a-z0-9][a-z0-9-]{0,63}$`. The `path` must be absolute and resolve to an existing directory with a supported marketplace manifest, such as `.github/plugin/marketplace.json` or `.claude-plugin/marketplace.json`. The shared locator checks the native Copilot location first. The path itself can be a symbolic link or junction to the active generation. Version 1 accepts unknown additive fields without changing the drop-in. Other schema versions are not supported.
+The registry directory and each drop-in must be ordinary filesystem entries, not symbolic links or junctions. The filename stem must equal `id`, which matches `^[a-z0-9][a-z0-9-]{0,63}$`. The `path` must be absolute and resolve to an existing directory with a valid marketplace catalog, such as `.github/plugin/marketplace.json` or `.claude-plugin/marketplace.json`. The shared locator checks the native Copilot location first. If that catalog is malformed, the source is invalid; the resolver does not try a lower-priority manifest. The path itself can be a symbolic link or junction to the active generation. Version 1 accepts unknown additive fields without changing the drop-in. Other schema versions are not supported.
 
 ## Opt in from a project or knowledge repository
 
@@ -38,7 +38,7 @@ redirects:
 
 `rewrite-existing` is the default and only mode. It matches by case-insensitive `owner/repo`, not by the alias in `extraKnownMarketplaces`. It skips any explicit `sha` or `ref` and preserves overrides already in native `settings.local.json`. A policy may contain multiple rules, but rule IDs and matched repositories must be unique.
 
-With the default `compose_to_paired_harness: true`, composition resolves the matching marketplace independently on this machine and projects its directory and enabled plugins into the paired harness's untracked settings. It does not change committed harness settings. Set the option to `false` to exclude the matching marketplace and every plugin entry that refers to its alias. Composition respects a knowledge checkout's operator-owned directory overrides; it looks through only exact tool-owned redirects. Recomposition retires previous personal entries without changing independent harness settings or operator edits.
+With the default `compose_to_paired_harness: true`, composition resolves the matching marketplace independently on this machine and projects its directory and enabled plugins into the paired harness's untracked settings. It does not change committed harness settings or replace a harness operator's local marketplace choice. Set the option to `false` to exclude the matching marketplace and every plugin entry that refers to its alias, even if an operator directory override hides the matching portable declaration. Otherwise, composition respects the knowledge checkout's operator-owned directory overrides. Recomposition retires previous personal entries without changing independent harness settings or operator edits, and refuses to retire directory contributions in a Git-tracked `settings.local.json`.
 
 ## Refresh and fallback
 

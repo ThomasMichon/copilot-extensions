@@ -105,6 +105,8 @@ def _read_repo_settings_strict(
     ignored_native_enabled: set[str] | None = None,
     literal_disables: set[str] | None = None,
     local_disables: set[str] | None = None,
+    portable_marketplaces: dict[str, dict[str, Any]] | None = None,
+    local_marketplaces: set[str] | None = None,
 ) -> RepoPluginSettings:
     """Read all settings tiers without hiding malformed or unreadable sources."""
     enabled: dict[str, bool] = {}
@@ -175,6 +177,10 @@ def _read_repo_settings_strict(
                     path=path,
                 )
                 marketplaces[name] = definition
+                if is_local_tier and local_marketplaces is not None:
+                    local_marketplaces.add(name)
+                elif not is_local_tier and portable_marketplaces is not None:
+                    portable_marketplaces[name] = definition
     return RepoPluginSettings(enabled=enabled, marketplaces=marketplaces)
 
 
@@ -185,6 +191,7 @@ def _read_harness_settings(
     ignored_native_marketplaces: set[str],
     ignored_native_enabled: set[str],
     local_disables: set[str] | None = None,
+    local_marketplaces: set[str] | None = None,
 ) -> RepoPluginSettings:
     """Read every harness tier while excluding generated overlay ownership.
 
@@ -201,6 +208,7 @@ def _read_harness_settings(
         ignored_native_marketplaces=ignored_native_marketplaces,
         ignored_native_enabled=ignored_native_enabled,
         local_disables=local_disables,
+        local_marketplaces=local_marketplaces,
     )
 
 
@@ -365,6 +373,32 @@ def retire_composed_locked(path: Path) -> bool:
         else:
             result.pop(field, None)
     result.pop(_OVERLAY_KEY, None)
+    return _write_composed_overlay(path, existing, result, marker["marketplaces"])
+
+
+def _write_composed_overlay(
+    path: Path,
+    existing: dict[str, Any],
+    result: dict[str, Any],
+    previous_marketplaces: dict[str, Any],
+    *,
+    projecting_directory: bool = False,
+) -> bool:
+    if projecting_directory or previous_marketplaces:
+        next_receipts = result.get(_OVERLAY_KEY, {}).get("marketplaces", {})
+        retiring_directory = any(
+            isinstance(definition, dict)
+            and _is_local_marketplace(definition)
+            and not same_json_value(next_receipts.get(name), definition)
+            for name, definition in previous_marketplaces.items()
+        )
+        if projecting_directory or retiring_directory:
+            if same_json_value(existing, result):
+                return False
+            try:
+                redirect.ensure_composed_settings_safe(path.parents[2], require_ignored=projecting_directory)
+            except redirect.MarketplaceRedirectError as exc:
+                raise KnowledgePluginError(str(exc)) from exc
     return _write_overlay(path, result)
 
 
@@ -502,9 +536,11 @@ def _compose_locked(
         raise KnowledgePluginError(str(exc)) from exc
 
     knowledge_disables: set[str] = set()
+    portable_marketplaces: dict[str, dict[str, Any]] = {}
     knowledge_settings = _read_repo_settings_strict(
         knowledge, source_name="knowledge source", native_local=local_settings,
         ignored_native_marketplaces=redirect_receipts, literal_disables=knowledge_disables,
+        portable_marketplaces=portable_marketplaces,
     )
     matched_redirects = {
         alias: rule
@@ -512,6 +548,12 @@ def _compose_locked(
         if (rule := redirect.matching_redirect(definition, redirect_rules)) is not None
     }
     excluded_marketplaces = {alias for alias, rule in matched_redirects.items() if not rule.compose_to_paired_harness}
+    excluded_marketplaces.update(
+        alias
+        for alias, definition in portable_marketplaces.items()
+        if (rule := redirect.matching_redirect(definition, redirect_rules)) is not None
+        and not rule.compose_to_paired_harness
+    )
     redirected: dict[str, dict[str, Any]] = {}
     redirect_diagnostics: list[dict[str, str]] = []
     resolver = redirect.LocalMarketplaceResolver(promoted_footprint_ledger._effective_default_suite_root())
@@ -613,12 +655,14 @@ def _compose_locked(
         "enabledPlugins": enabled,
     }
     harness_local_disables: set[str] = set()
+    harness_local_marketplaces: set[str] = set()
     harness_settings = _read_harness_settings(
         harness,
         native_local,
         ignored_native_marketplaces=proven_legacy_names,
         ignored_native_enabled=proven_legacy_enabled,
         local_disables=harness_local_disables,
+        local_marketplaces=harness_local_marketplaces,
     )
 
     candidates: dict[str, dict[str, Any]] = {}
@@ -677,11 +721,16 @@ def _compose_locked(
             committed_definition = harness_committed_marketplaces.get(name)
             if (
                 name in redirected
+                and name not in harness_local_marketplaces
                 and name not in marketplaces
                 and name not in tool_marketplaces
-                and redirect.matching_redirect(base_definition, redirect_rules) == matched_redirects[name]
+                and committed_definition is not None
+                and same_json_value(committed_definition, base_definition)
+                and redirect.matching_redirect(committed_definition, redirect_rules) == matched_redirects[name]
             ):
                 candidates[name] = definition
+            elif name in redirected and name in harness_local_marketplaces:
+                conflicting_marketplaces.append(name)
             elif (
                 committed_definition is not None
                 and same_json_value(committed_definition, base_definition)
@@ -833,15 +882,10 @@ def _compose_locked(
     protect_tool_receipts(existing, result, marker, conflicting_marketplaces, conflicting_enabled)
     preserve_guard(result)
 
-    if (
-        not same_json_value(existing, result)
-        and (redirected.keys() & managed_marketplaces.keys() or matched_redirects.keys() & previous_marketplaces.keys())
-    ):
-        try:
-            redirect.ensure_composed_redirect_ignored(harness)
-        except redirect.MarketplaceRedirectError as exc:
-            raise KnowledgePluginError(str(exc)) from exc
-    changed = _write_overlay(output_path, result)
+    changed = _write_composed_overlay(
+        output_path, existing, result, previous_marketplaces,
+        projecting_directory=bool(redirected.keys() & managed_marketplaces.keys()),
+    )
 
     return {
         "action": "composed",

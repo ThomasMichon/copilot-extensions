@@ -14,6 +14,7 @@ from . import config, knowledge_overlay as overlay, knowledge_plugins, permissio
 from . import local_marketplace_redirects as redirect, promoted_footprint_ledger as ledger
 
 _UNSET = object()
+_ACTIVE_ACTIONS = {"stamped", "updated", "unchanged"}
 
 
 def sync_checkout_overlay(
@@ -51,9 +52,11 @@ def sync_checkout_overlay(
     )
     if redirects is None:
         return result
-    if result["action"] == "no-op":
-        if ensure_trust and redirects["action"] in {"stamped", "updated", "unchanged"}:
+    redirect_active = redirects["action"] in _ACTIVE_ACTIONS
+    if result["action"] == "no-op" or (redirect_active and result["action"] not in _ACTIVE_ACTIONS):
+        if ensure_trust and redirect_active:
             redirects["trusted"] = permissions.ensure_trusted_folder(str(checkout))
+        redirects["changed"] = redirects["changed"] or result["changed"]
         return redirects
     result["changed"] = result["changed"] or redirects["changed"]
     result["redirect_diagnostics"] = redirects["redirect_diagnostics"]

@@ -13,7 +13,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeGuard
 
-from plugin_resolve.marketplace import marketplace_manifest_path
+from plugin_resolve.marketplace import load_marketplace, marketplace_manifest_path
+
+from .knowledge_plugin_committed import has_valid_plugins_list
 
 REGISTRY_DIR = "local-marketplaces.d"
 POLICY_REL = Path(".copilot-extensions", "agent-worktrees", "marketplace-redirects.yaml")
@@ -135,6 +137,8 @@ def load_local_marketplace(suite_root: Path, source_id: str) -> LocalMarketplace
         manifest = marketplace_manifest_path(directory)
         if not directory.is_dir() or manifest is None or not manifest.is_file():
             raise ValueError("path must contain a supported marketplace.json manifest")
+        if load_marketplace(directory) is None or not has_valid_plugins_list(directory):
+            raise ValueError("the selected marketplace.json catalog is malformed")
     except (OSError, RuntimeError, ValueError) as exc:
         raise MarketplaceRedirectError("invalid_local_source", f"Invalid local source {source_id!r}: {exc}") from exc
     return LocalMarketplace(directory, data)
@@ -204,8 +208,8 @@ def matching_redirect(definition: dict[str, Any], rules: Mapping[str, Redirect])
     return rules.get(repo.lower()) if isinstance(repo, str) else None
 
 
-def ensure_composed_redirect_ignored(checkout: Path) -> None:
-    """Keep projected machine paths out of Git in standalone composition."""
+def ensure_composed_settings_safe(checkout: Path, *, require_ignored: bool) -> None:
+    """Keep projected paths out of Git and refuse tracked settings on retirement."""
     if not os.path.lexists(checkout / ".git"):
         return
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
@@ -220,6 +224,8 @@ def ensure_composed_redirect_ignored(checkout: Path) -> None:
     try:
         if git("ls-files", "--error-unmatch", "--", _SETTINGS_LOCAL).returncode != 1:
             raise ValueError(f"{_SETTINGS_LOCAL} must be untracked")
+        if not require_ignored:
+            return
         ignored = git("check-ignore", "-q", "--", _SETTINGS_LOCAL).returncode
         if ignored == 0:
             return

@@ -151,7 +151,7 @@ def _retire_invalid_pair_overlay_locked(
         result["enabledPlugins"] = enabled
     else:
         result.pop("enabledPlugins", None)
-    changed = _write_overlay(output_path, result)
+    changed = overlay._write_composed_overlay(output_path, existing, result, previous_marketplaces)
     return {
         "action": "retired",
         "paired": False,
@@ -398,7 +398,7 @@ def _retire_disabled_overlay(
             result["enabledPlugins"] = enabled
         else:
             result.pop("enabledPlugins", None)
-        changed = _write_overlay(output_path, result)
+        changed = overlay._write_composed_overlay(output_path, existing, result, previous_marketplaces)
         return completed(changed)
 
 

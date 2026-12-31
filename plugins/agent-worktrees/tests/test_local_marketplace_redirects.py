@@ -6,7 +6,7 @@ from typing import Any, cast
 
 import pytest
 
-from agent_worktrees import knowledge_plugins
+from agent_worktrees import knowledge_overlay, knowledge_plugins
 from agent_worktrees import local_marketplace_redirects as redirect
 from agent_worktrees import promoted_footprint_overlay as overlay
 from agent_worktrees import promoted_footprint_ledger as ledger
@@ -457,3 +457,134 @@ def test_paired_composition_preserves_harness_when_knowledge_local_settings_is_d
     with pytest.raises(knowledge_plugins.KnowledgePluginError, match="cannot read knowledge source settings"):
         knowledge_plugins.compose(harness, knowledge)
     assert (harness / LOCAL).read_bytes() == before
+
+
+@pytest.mark.parametrize("retirement", ["remove-policy", "pin-declaration", "disable-composition"])
+def test_paired_retirement_refuses_tracked_settings(
+    tmp_path: Path, suite: Path, retirement: str,
+) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(harness)], check=True, timeout=10)
+    _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(knowledge)
+    _drop_in(suite, _directory(tmp_path / "generation"))
+    knowledge_plugins.compose(harness, knowledge)
+    before = (harness / LOCAL).read_bytes()
+    subprocess.run(
+        ["git", "-C", str(harness), "add", "-f", "--", LOCAL.as_posix()],
+        check=True, timeout=10,
+    )
+    if retirement == "remove-policy":
+        (knowledge / redirect.POLICY_REL).unlink()
+    if retirement == "pin-declaration":
+        _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote(ref="stable")}})
+
+    with pytest.raises(knowledge_plugins.KnowledgePluginError, match="must be untracked"):
+        if retirement == "disable-composition":
+            knowledge_overlay.retire_composed_locked(harness / LOCAL)
+        else:
+            knowledge_plugins.compose(harness, knowledge)
+    assert (harness / LOCAL).read_bytes() == before
+
+
+def test_paired_opt_out_excludes_operator_directory_at_portable_alias(tmp_path: Path) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    _write(knowledge / SETTINGS, {
+        "extraKnownMarketplaces": {"suite": _remote()}, "enabledPlugins": {"tool@suite": True},
+    })
+    operator = _directory(knowledge / "operator")
+    _write(knowledge / LOCAL, {"extraKnownMarketplaces": {
+        "suite": {"source": {"source": "directory", "path": str(operator)}},
+    }})
+    _policy(knowledge, compose_to_paired_harness=False, on_missing="fail")
+
+    summary = knowledge_plugins.compose(harness, knowledge)
+    assert summary["excluded_marketplaces"] == ["suite"]
+    assert summary["excluded_enabled_plugins"] == ["tool@suite"]
+    settings = _read(harness / LOCAL)
+    assert "suite" not in settings.get("extraKnownMarketplaces", {})
+    assert "tool@suite" not in settings.get("enabledPlugins", {})
+
+
+@pytest.mark.parametrize("also_committed", [False, True])
+def test_paired_redirect_conflicts_with_harness_local_marketplace(
+    tmp_path: Path, suite: Path, also_committed: bool,
+) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    choices = {"extraKnownMarketplaces": {"suite": _remote()}}
+    local = harness / ".claude" / "settings.local.json"
+    _write(local, choices)
+    if also_committed:
+        _write(harness / SETTINGS, choices)
+    _write(knowledge / SETTINGS, {**choices, "enabledPlugins": {"tool@suite": True}})
+    _policy(knowledge)
+    _drop_in(suite, _directory(tmp_path / "generation"))
+
+    summary = knowledge_plugins.compose(harness, knowledge)
+    assert summary["conflicts"]["marketplaces"] == ["suite"]
+    assert summary["conflicts"]["enabled_plugins"] == ["tool@suite"]
+    composed = _read(harness / LOCAL)
+    assert "suite" not in composed.get("extraKnownMarketplaces", {})
+    assert "tool@suite" not in composed.get("enabledPlugins", {})
+    assert _read(local) == choices
+
+
+@pytest.mark.parametrize("operator_edit", [False, True])
+def test_redirect_stamp_requests_trust_when_promoted_override_retires(
+    tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch, operator_edit: bool,
+) -> None:
+    from agent_worktrees import permissions
+
+    checkout = tmp_path / "repo"
+    promoted = {"source": {"source": "directory", "path": str(tmp_path / "promoted")}}
+    legacy = {"marketplace": "copilot-extensions", "value": promoted}
+    key = ledger._normalize_key(checkout / LOCAL)
+    _write(ledger.ledger_path(suite), {
+        "schema": ledger.LEDGER_SCHEMA, "version": 1, "entries": {key: legacy},
+    })
+    current = {"source": {"source": "directory", "path": str(tmp_path / "operator")}} if operator_edit else promoted
+    _write(checkout / LOCAL, {"extraKnownMarketplaces": {"copilot-extensions": current}})
+    _write(checkout / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(checkout)
+    generation = _directory(tmp_path / "generation")
+    _drop_in(suite, generation)
+    trusted: list[str] = []
+
+    def request_trust(path: str) -> bool:
+        trusted.append(path)
+        return True
+
+    monkeypatch.setattr(permissions, "ensure_trusted_folder", request_trust)
+    result = overlay.sync_checkout_overlay(checkout, override=None, ensure_trust=True)
+
+    assert (result["action"], result["changed"], result["trusted"]) == ("stamped", True, True)
+    assert trusted == [str(checkout.resolve())]
+    marketplaces = _read(checkout / LOCAL)["extraKnownMarketplaces"]
+    assert marketplaces.get("copilot-extensions") == (current if operator_edit else None)
+    assert marketplaces["suite"] == {"source": {"source": "directory", "path": str(generation.resolve())}}
+
+
+@pytest.mark.parametrize("catalog", ["{", '{"name":"example","plugins":{}}'])
+def test_redirect_rejects_malformed_selected_catalog(
+    tmp_path: Path, suite: Path, catalog: str,
+) -> None:
+    harness, knowledge = tmp_path / "harness", tmp_path / "knowledge"
+    harness.mkdir()
+    generation = _directory(tmp_path / "generation")
+    native = generation / ".github" / "plugin" / "marketplace.json"
+    native.parent.mkdir(parents=True)
+    native.write_text(catalog, encoding="utf-8")
+    _drop_in(suite, generation)
+    _write(knowledge / SETTINGS, {"extraKnownMarketplaces": {"suite": _remote()}})
+    _policy(knowledge, on_missing="fail")
+
+    result = _sync(knowledge)
+    assert result["action"] == "error"
+    assert result["redirect_diagnostics"][0]["code"] == "invalid_local_source"
+    assert not (knowledge / LOCAL).exists()
+    with pytest.raises(knowledge_plugins.KnowledgeRedirectError) as failure:
+        knowledge_plugins.compose(harness, knowledge)
+    assert failure.value.redirect_diagnostics[0]["code"] == "invalid_local_source"
+    assert not (harness / LOCAL).exists()
