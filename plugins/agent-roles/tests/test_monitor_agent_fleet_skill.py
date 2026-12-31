@@ -1004,4 +1004,28 @@ def test_alive_vs_busy_core_ownership_and_direct_prompt_read_protocol() -> None:
         assert term in ledger_ref, term
 
 
+def test_per_session_mux_targeting_requires_explicit_session_name() -> None:
+    def flat(path: Path) -> str:
+        return " ".join(_read(path).split())
+
+    rr = flat(SKILL / "references" / "round-robin-throughput.md")
+    readers = flat(SKILL / "references" / "fabric-readers.md")
+
+    for term in (
+        "Safe mux targeting (never pass bare `-t %N` to per-session mux servers such as Windows `psmux`)",
+        "one independent server per session where every session's first pane is `%1`",
+        "Always pass the explicit session target (`-t <mux_session>`, e.g. `-t wt-<worktree-id>`)",
+        "assert `<target_session> != <caller_session>` before any `send-keys` `/exit`",
+        "never pass a bare session-unqualified `-t %N` to `psmux`",
+    ):
+        assert term in rr, term
+
+    for term in (
+        "When targeting a per-session mux such as Windows `psmux`",
+        "always pass the explicit session name (`-t <mux_session>`) rather than a bare pane ID (`-t %N`",
+    ):
+        assert term in readers, term
+
+
+
 

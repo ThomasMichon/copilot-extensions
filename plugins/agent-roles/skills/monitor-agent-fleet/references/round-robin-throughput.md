@@ -188,8 +188,17 @@ changes or their next check is due:
      no dirty or unmerged claimed child worktrees, idle at its prompt — never
      mid-turn — and zero owned background watches, schedules, or helpers),
      issue a graceful `/exit` (graceful session exit) and verify the session
-     exited — whether or not an external gate remains. Record every non-FINAL
-     exit through `fleet_steward_ledger.py worktree cycle-out <id>` so it never
+     exited — whether or not an external gate remains. **Safe mux targeting
+     (never pass bare `-t %N` to per-session mux servers such as Windows
+     `psmux`):** unlike single-server `tmux` where `%N` pane IDs are globally
+     unique, per-session muxes such as `psmux` run one independent server per
+     session where every session's first pane is `%1`. Running `psmux send-keys
+     -t %1` from inside the monitor's own mux session routes `/exit` directly
+     into the monitor's own pane instead of the target. Always pass the
+     explicit session target (`-t <mux_session>`, e.g. `-t wt-<worktree-id>`),
+     assert `<target_session> != <caller_session>` before any `send-keys`
+     `/exit`, and never pass a bare session-unqualified `-t %N` to `psmux`.
+     Record every non-FINAL exit through `fleet_steward_ledger.py worktree cycle-out <id>` so it never
      strands an unblocked agent in a false rest state:
      - **No active dependency:** omit `--dep` -> sets `disposition = dormant`,
        clears `wait_class`/`blocker`, preserves `triage_status`, and places the
