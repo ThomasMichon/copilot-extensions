@@ -254,6 +254,27 @@ class OperationStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
+    def bind_end_target(self, *, scope: str, dedup_key: str, target: dict[str, Any]) -> OperationRecord:
+        """Publish an immutable target and completed binding in one transaction."""
+        kind, digest, ts = "end-target", payload_hash(target), time.time()
+        _require_non_empty("scope", scope)
+        _require_non_empty("dedup_key", dedup_key)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO v2_operations
+                    (scope, dedup_key, kind, payload_hash, status, result_json, error, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'succeeded', ?, NULL, ?, ?)
+                """,
+                (scope, dedup_key, kind, digest, json.dumps(target), ts, ts),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM v2_operations WHERE scope=? AND dedup_key=?", (scope, dedup_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("End target binding vanished")
+        return _row_to_record(row)
+
     def complete(
         self,
         *,

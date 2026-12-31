@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -25,6 +26,7 @@ from agent_bridge.core_v2.actor_types import SessionSnapshot, SessionState
 from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport, ForwardTunnel
 from agent_bridge.core_v2.operations import AsyncOperationCoordinator, OperationStore
 from agent_bridge.core_v2.reconciler import ConnectedHost
+from agent_bridge.core_v2.session_view import SessionRegistryStore
 from agent_bridge.core_v2.transports import DirectTunnel, HostRegistration, TransportUnavailableError, tunnel_dial
 from agent_bridge.session_host import far_side_client
 from agent_bridge.session_host import deferred_cleanup
@@ -124,6 +126,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     driver: AcpSessionDriver | None = None
     rebound: asyncio.subprocess.Process | None = None
     operations: OperationStore | None = None
+    durable_registry: SessionRegistryStore | None = None
     prompt_task: asyncio.Task[object] | None = None
     opened = 0
     verified = 0
@@ -425,9 +428,15 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             operations = OperationStore(tmp_path / "end-operations.db")
             store = operations
             coordinator = AsyncOperationCoordinator(store)
+            durable_registry = SessionRegistryStore(tmp_path / "end-registry.db")
+            registry = durable_registry
+            persisted = registry.upsert(
+                session_id=sid, venue_id=venue.venue_id, secret_hex="fixture", cwd=str(tmp_path),
+                state=SessionState.IDLE, launch_id=registration.launch_id,
+            )
             record = SimpleNamespace(
                 session_id=sid, launch_id=registration.launch_id, state=SessionState.IDLE,
-                background_recovery_enabled=True,
+                background_recovery_enabled=True, created_at=persisted.created_at, acp_session_id="synthetic-session",
             )
             stopped = SessionSnapshot(sid, venue.venue_id, SessionState.STOPPED, None, 0, 0, None)
             snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, registration.launch_id, 0, 0, None)
@@ -449,6 +458,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             monkeypatch.setattr(facade, "_view_from_record", lambda _, **_options: SimpleNamespace(), raising=False)
             monkeypatch.setattr(facade, "_turn_lock_for", lambda _: asyncio.Lock(), raising=False)
             monkeypatch.setattr(facade, "_registry", SimpleNamespace(
+                _conn=registry._conn, _lock=registry._lock,
                 clear_pending_prompts=lambda _: clear(managed_queue),
                 count_pending_prompts=lambda _: len(managed_queue),
                 peek_next_admitted_turn=lambda _: next(iter(admitted_queue), None),
@@ -468,9 +478,14 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
 
             monkeypatch.setattr(facade, "_execute_resume_v2", no_resume, raising=False)
 
-            def persist_stopped(snap: SessionSnapshot, *, background_recovery_enabled: bool) -> None:
+            def persist_stopped(snap: SessionSnapshot, *, background_recovery_enabled: bool | None = None) -> None:
                 record.state, record.launch_id = snap.state, snap.launch_id
-                record.background_recovery_enabled = background_recovery_enabled
+                if background_recovery_enabled is not None:
+                    record.background_recovery_enabled = background_recovery_enabled
+                registry.update_runtime(
+                    sid, state=snap.state, launch_id=snap.launch_id, last_acked=snap.last_acked,
+                    background_recovery_enabled=background_recovery_enabled,
+                )
 
             monkeypatch.setattr(facade, "_sync_record", persist_stopped, raising=False)
 
@@ -540,9 +555,12 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     assert managed_queue == ["replacement managed prompt"] and legacy_queue == ["replacement legacy prompt"]
                     assert facade._turn_generations[sid] == 7 and not turn.interrupted
                     target_scope = f"session:{sid}:end-target"
-                    original_target = {"launch_id": registration.launch_id}
-                    store.acquire(scope=target_scope, dedup_key="pending-end", kind="end-target", payload=original_target)
-                    store.complete(scope=target_scope, dedup_key="pending-end", result=original_target)
+                    original_target = {
+                        "launch_id": registration.launch_id, "lineage": registration.launch_id,
+                        "created_at": record.created_at,
+                    }
+                    binding = store.bind_end_target(scope=target_scope, dedup_key="pending-end", target=original_target)
+                    assert binding.result == original_target and binding.status.value == "succeeded"
                     store.acquire(scope=f"session:{sid}", dedup_key="pending-end", kind="stop", payload={})
                     with pytest.raises(TransportUnavailableError, match="session-end-launch-changed"):
                         await facade.end_session(sid, force=True, dedup_key="pending-end")
@@ -587,6 +605,52 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
                         await facade._retire_ended_session(sid, stopped, native=True)
                     assert deletes == [(sid, True)] and facade._transports[sid] is venue
+                    registry.update_runtime(sid, state=SessionState.IDLE, launch_id="replacement-launch", last_acked=0)
+                    registry.update_runtime(sid, state=SessionState.STOPPED, launch_id=None, last_acked=0)
+                    with pytest.raises(TransportUnavailableError, match="session-end-target-unconfirmed"):
+                        await facade.end_session(sid, force=True, dedup_key="end-request")
+                    assert facade._transports[sid] is venue and deletes == [(sid, True)]
+
+                    admitted_queue.clear()
+                    legacy_queue.clear()
+                    record.state = SessionState.DISCONNECTED
+                    facade._adopted_hosts = set()
+                    facade._reattach_pending = set()
+
+                    async def rediscover(*, passive: bool) -> object:
+                        nonlocal snapshot
+                        assert passive
+                        snapshot = SessionSnapshot(sid, venue.venue_id, SessionState.IDLE, "rediscovered", 0, 0, None)
+                        return object()
+
+                    async def adopt(*_args: object, **_kwargs: object) -> None:
+                        facade._adopted_hosts.discard(sid)
+
+                    async def no_inflight(*_args: object) -> bool:
+                        return False
+
+                    async def stop_rediscovered(*, dedup_key: str, extra_busy_check: Callable[[], bool]) -> SessionSnapshot:
+                        nonlocal snapshot
+                        assert not extra_busy_check()
+                        with OperationStore(tmp_path / "end-operations.db") as reopened:
+                            receipt = reopened.get(scope=target_scope, dedup_key=dedup_key)
+                            assert receipt is not None and receipt.status.value == "succeeded"
+                            assert receipt.result == {
+                                "launch_id": "rediscovered", "lineage": "rediscovered", "created_at": record.created_at,
+                            }
+                        snapshot = stopped
+                        return stopped
+
+                    actor.try_reattach, actor.stop_if_idle = rediscover, stop_rediscovered
+                    monkeypatch.setattr(facade, "_adopt_if_reattached", adopt, raising=False)
+                    monkeypatch.setattr(facade, "_is_adopted_turn_live", no_inflight, raising=False)
+
+                    def observe_removal() -> None:
+                        raise RemovalReached
+
+                    monkeypatch.setattr(facade, "_flush_meta_patches_sync", observe_removal, raising=False)
+                    with pytest.raises(RemovalReached):
+                        await facade.end_session_if_idle(sid, dedup_key="rediscovered-end")
                 else:
                     finish_cleanup.set()
                     with pytest.raises(RemovalReached):
@@ -663,6 +727,8 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             cleanup.push_async_callback(reap, child)
             if operations is not None:
                 cleanup.callback(operations.close)
+            if durable_registry is not None:
+                cleanup.callback(durable_registry.close)
             if rebound is not None:
                 cleanup.push_async_callback(reap, rebound)
             cleanup.push_async_callback(server.close)

@@ -292,11 +292,11 @@ class SessionRegistryStore:
             )
             """
         )
+        from .session_lineage import init_launch_lineage
+        init_launch_lineage(self._conn)
         cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(v2_sessions)")}
         if "turn_count" not in cols:
-            self._conn.execute(
-                "ALTER TABLE v2_sessions ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0"
-            )
+            self._conn.execute("ALTER TABLE v2_sessions ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0")
         if "background_recovery_enabled" not in cols:
             self._conn.execute(
                 "ALTER TABLE v2_sessions ADD COLUMN background_recovery_enabled INTEGER NOT NULL DEFAULT 1"

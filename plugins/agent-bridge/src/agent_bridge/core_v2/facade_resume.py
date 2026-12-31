@@ -109,49 +109,50 @@ class _FacadeResumeMixin:
                     return True
         return False
 
-    async def _require_current_end_replay(self, sid: str, dedup_key: str | None) -> SessionSnapshot | None:
+    async def _require_current_end_replay(
+        self, sid: str, dedup_key: str | None, *, claim: bool = True,
+    ) -> SessionSnapshot | None:
         if dedup_key is None:
             return None
-        from .operations import OperationConflictError, OperationStatus
+        from .operations import OperationStatus
+        from .session_lineage import last_launch
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
         coordinator = facade._engine._coordinator
         store = coordinator._store
+        stop_sequence = self._stop_seqs().get(sid, 0)
         scope, binding_scope = f"session:{sid}", f"session:{sid}:end-target"
         previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
         binding = await coordinator._run_store(store.get, scope=binding_scope, dedup_key=dedup_key)
         if binding is None and previous is None:
-            target = facade._require_record(sid).launch_id
-
-            async def select_target() -> dict[str, object]:
-                return {"launch_id": target}
-
-            try:
-                claimed = await coordinator.run(
-                    scope=binding_scope, dedup_key=dedup_key, kind="end-target",
-                    payload={"launch_id": target}, fn=select_target,
-                )
-            except OperationConflictError:
-                raise TransportUnavailableError("session-end-launch-changed") from None
-            binding = claimed.record
+            if not claim:
+                return None
+            record = facade._require_record(sid)
+            lineage = await coordinator._run_store(last_launch, facade._registry, sid)
+            binding = await coordinator._run_store(
+                store.bind_end_target, scope=binding_scope, dedup_key=dedup_key,
+                target={"launch_id": record.launch_id, "lineage": lineage, "created_at": record.created_at},
+            )
             previous = await coordinator._run_store(store.get, scope=scope, dedup_key=dedup_key)
 
+        lineage = await coordinator._run_store(last_launch, facade._registry, sid)
         record = facade._require_record(sid)
         actor = facade._engine.get_actor(sid)
         current = actor.snapshot() if actor is not None else None
-        if self._is_starting(sid, actor=actor):
+        if self._is_starting(sid, actor=actor) or self._stop_seqs().get(sid, 0) != stop_sequence:
             raise TransportUnavailableError("session-end-launch-changed")
         target_data = binding.result if binding is not None else None
         bound = (
             binding is not None and binding.kind == "end-target" and binding.status is OperationStatus.SUCCEEDED
-            and type(target_data) is dict and set(target_data) == {"launch_id"}
+            and type(target_data) is dict and set(target_data) == {"launch_id", "lineage", "created_at"}
             and (target_data["launch_id"] is None or type(target_data["launch_id"]) is str)
+            and target_data["created_at"] == record.created_at and target_data["lineage"] == lineage
         )
         if binding is not None and not bound:
             raise TransportUnavailableError("session-end-target-unconfirmed")
         target = target_data["launch_id"] if bound and target_data is not None else None
-        if previous is not None and (previous.kind != "stop" or (not bound and previous.status is not OperationStatus.SUCCEEDED)):
+        if previous is not None and (previous.kind != "stop" or not bound):
             raise TransportUnavailableError("session-end-target-unconfirmed")
         if previous is None or previous.status is not OperationStatus.SUCCEEDED:
             if record.launch_id != target or (current is not None and current.launch_id != target):
