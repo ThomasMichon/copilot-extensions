@@ -159,7 +159,20 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
                     store.apply_snapshot(frame)
             elif isinstance(frame, StateDeltaFrame):
                 if frame.spoke_id == spoke_id and frame.epoch == epoch:
-                    store.apply_delta(frame)
+                    applied = store.apply_delta(frame)
+                    if (
+                        not applied
+                        and frame.kind == "bridge_inventory"
+                        and frame.action == "upsert"
+                        and isinstance(frame.item, dict)
+                        and frame.item.get("lease_renew") is True
+                        and store.needs_bridge_inventory_baseline(spoke_id, epoch=epoch)
+                    ):
+                        await _send_json(
+                            PongFrame(
+                                spoke_id=spoke_id, resync_bridge_inventory=True
+                            ).model_dump(mode="json")
+                        )
             elif isinstance(frame, SessionEventFrame):
                 if frame.spoke_id == spoke_id:
                     store.ingest_session_event(frame)
@@ -168,9 +181,20 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
                     store.ingest_live_event(frame)
             elif isinstance(frame, PingFrame):
                 if store.record_heartbeat(spoke_id, epoch=epoch):
-                    await _send_json(PongFrame(spoke_id=spoke_id).model_dump(mode="json"))
+                    needs_resync = store.needs_bridge_inventory_baseline(spoke_id, epoch=epoch)
+                    await _send_json(
+                        PongFrame(
+                            spoke_id=spoke_id, resync_bridge_inventory=needs_resync
+                        ).model_dump(mode="json")
+                    )
             elif isinstance(frame, PongFrame):
-                store.record_heartbeat(spoke_id, epoch=epoch)
+                if store.record_heartbeat(spoke_id, epoch=epoch):
+                    if store.needs_bridge_inventory_baseline(spoke_id, epoch=epoch):
+                        await _send_json(
+                            PongFrame(
+                                spoke_id=spoke_id, resync_bridge_inventory=True
+                            ).model_dump(mode="json")
+                        )
             elif isinstance(frame, RpcResponseFrame):
                 rpc.complete_rpc(spoke_id, frame)
     except (WebSocketDisconnect, asyncio.TimeoutError):

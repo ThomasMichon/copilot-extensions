@@ -732,4 +732,192 @@ def test_review_regressions_validation_partial_lease_exclusion_and_production_ap
     assert "box-bad" in excl["excluded_hosts"]
     assert "box-bad" not in excl["unreachable_hosts"]
 
+    # 5. Explicitly present null list fields (sources: null, observed_session_ids: null) are rejected.
+    null_sources_row = _bridge_row(handle="wt-null-src", machine="box-bad")
+    null_sources_row["sources"] = None
+    null_sources_report = _fresh_local_report(
+        host="box-bad", machine="box-bad", bridges=[null_sources_row]
+    )
+    assert not _push_inventory(
+        store, spoke_id="spoke-bad", epoch="ep-1", revision=2, report=null_sources_report
+    )
+    null_obs_row = _bridge_row(handle="wt-null-obs", machine="box-bad")
+    null_obs_row["observed_session_ids"] = None
+    null_obs_report = _fresh_local_report(
+        host="box-bad", machine="box-bad", bridges=[null_obs_row]
+    )
+    assert not _push_inventory(
+        store, spoke_id="spoke-bad", epoch="ep-1", revision=3, report=null_obs_report
+    )
+
+
+def test_remaining_validity_renewal_and_source_timestamps_preserved() -> None:
+    from agent_bridge.federation_bridge_publisher import (
+        effective_renew_interval,
+        min_remaining_validity,
+    )
+
+    # A source uploaded at age 10s with a 15s budget has 5s remaining -> renews at 2.5s, not 7.5s.
+    near_expiry = _fresh_local_report(
+        host="box-rem",
+        machine="box-rem",
+        bridges=[_bridge_row(handle="wt-rem", machine="box-rem")],
+        age_s=10.0,
+        budget_s=15.0,
+    )
+    rem = min_remaining_validity(near_expiry, sample_elapsed_s=0.0)
+    assert rem == pytest.approx(5.0)
+    assert effective_renew_interval(rem, default_s=15.0) == pytest.approx(2.5)
+
+    # Compact lease_renew preserves and updates last_attempt_at / last_success_at timestamps.
+    store = FederationHubStore(hub_id="hub-ts")
+    _register_capable_spoke(store, spoke_id="spoke-ts", machine="box-ts", route_host="box-ts")
+    initial = _fresh_local_report(
+        host="box-ts",
+        machine="box-ts",
+        bridges=[_bridge_row(handle="wt-ts", machine="box-ts")],
+        age_s=1.0,
+        budget_s=30.0,
+    )
+    initial["sources"]["managed"]["last_attempt_at"] = "2026-12-31T08:00:00Z"
+    initial["sources"]["managed"]["last_success_at"] = "2026-12-31T08:00:00Z"
+    assert _push_inventory(store, spoke_id="spoke-ts", epoch="ep-1", revision=1, report=initial)
+
+    pub = BridgeInventoryPublication(
+        revision=2,
+        lease_renew=True,
+        sample_elapsed_s=0.05,
+        source_ages={
+            "managed": 0.2,
+            "session_host": 0.2,
+            "standalone_session_host": 0.2,
+            "extension": 0.2,
+            "worktrees.box-ts-proj": 0.2,
+        },
+        source_timestamps={
+            "managed": {
+                "last_attempt_at": "2026-12-31T08:00:15Z",
+                "last_success_at": "2026-12-31T08:00:15Z",
+            }
+        },
+    )
+    assert store.apply_delta(
+        StateDeltaFrame(
+            spoke_id="spoke-ts",
+            epoch="ep-1",
+            kind="bridge_inventory",
+            action="upsert",
+            key="spoke-ts",
+            item=pub.model_dump(mode="json", exclude_none=True),
+        )
+    )
+    projected = store.project_bridges_fleet()
+    managed_src = projected["sources"]["hosts"]["box-ts"]["sources"]["managed"]
+    assert managed_src["last_attempt_at"] == "2026-12-31T08:00:15Z"
+    assert managed_src["last_success_at"] == "2026-12-31T08:00:15Z"
+
+
+@pytest.mark.asyncio
+async def test_same_epoch_stale_recovery_triggers_immediate_full_republish() -> None:
+    from agent_bridge.federation_wire import PongFrame
+
+    app = FastAPI()
+    app.state.auth_token = "local-tok"  # noqa: S105
+    app.state.topology_ready = True
+    app.state.resolver = None
+    app.state.session_manager = None
+    app.state.live_event_store = None
+
+    report = _fresh_local_report(
+        host="box-rec",
+        machine="box-rec",
+        bridges=[_bridge_row(handle="wt-rec", machine="box-rec")],
+        age_s=0.1,
+        budget_s=30.0,
+    )
+
+    @app.get("/api/v1/sessions")
+    async def _sessions() -> dict[str, Any]:
+        return {"sessions": []}
+
+    @app.get("/api/v1/live-sessions")
+    async def _live_sessions() -> dict[str, Any]:
+        return {"live_sessions": []}
+
+    @app.get("/api/v1/bridges")
+    async def _bridges(local_only: bool = False) -> dict[str, Any]:
+        assert local_only is True
+        return dict(report)
+
+    ws = _InMemoryWs()
+
+    @asynccontextmanager
+    async def _connector(_url: str, _headers: dict[str, str]) -> Any:
+        yield ws
+
+    cfg = FederationSpokeConfig(
+        endpoint="https://hub.example/agent-bridge-hub",
+        token="spoke-secret",  # noqa: S106
+        spoke_id="spoke-rec",
+        machine="box-rec",
+        route_host="box-rec",
+        snapshot_interval_s=0.0,
+    )
+    runtime = FederationSpokeRuntime(
+        app,
+        cfg,
+        epoch="ep-rec-1",
+        ws_connector=_connector,
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=60.0,
+    )
+    runtime._bridge_inventory.full_refresh_interval_s = 600.0
+    store = FederationHubStore(hub_id="hub-rec", heartbeat_timeout_s=5.0)
+
+    runtime.start()
+    try:
+        raw_hello = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        hello = parse_wire_frame(json.loads(raw_hello))
+        assert isinstance(hello, HelloFrame)
+        ack = store.register_spoke(hello, now=100.0)
+        await ws.to_spoke.put(ack.model_dump_json())
+        assert await runtime.client.wait_connected(timeout=3.0)
+
+        async def drain_bi() -> StateDeltaFrame:
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while True:
+                raw = await asyncio.wait_for(
+                    ws.to_hub.get(), deadline - asyncio.get_running_loop().time()
+                )
+                frame = parse_wire_frame(json.loads(raw))
+                if isinstance(frame, SnapshotFrame):
+                    assert store.apply_snapshot(frame, now=100.0)
+                    continue
+                if isinstance(frame, StateDeltaFrame):
+                    assert store.apply_delta(frame, now=100.0)
+                    if frame.kind == "bridge_inventory":
+                        return frame
+
+        f1 = await drain_bi()
+        assert f1.item["revision"] == 1
+        assert store.project_bridges_fleet()["complete"] is True
+
+        # Hub reaps spoke as stale -> clears retained report; heartbeat heals spoke on same WS.
+        assert store.reap_liveness(now=110.0)["staled"] == 1
+        assert store.record_heartbeat("spoke-rec", epoch="ep-rec-1", now=111.0)
+        assert store.needs_bridge_inventory_baseline("spoke-rec", epoch="ep-rec-1") is True
+
+        # Hub signals resync_bridge_inventory via PongFrame -> publisher immediately republishes full report.
+        await ws.to_spoke.put(
+            PongFrame(spoke_id="spoke-rec", resync_bridge_inventory=True).model_dump_json()
+        )
+        f2 = await drain_bi()
+        assert f2.action == "upsert"
+        assert f2.item["revision"] == 2
+        assert "report" in f2.item
+        assert store.project_bridges_fleet()["complete"] is True
+    finally:
+        await runtime.stop()
+
+
 

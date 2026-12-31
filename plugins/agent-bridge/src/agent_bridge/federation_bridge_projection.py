@@ -43,6 +43,7 @@ class BridgeInventoryPublication(BaseModel):
     report: dict[str, Any] | None = None
     lease_renew: bool = False
     source_ages: dict[str, float] | None = None
+    source_timestamps: dict[str, dict[str, str | float | int | None]] | None = None
     reason: str | None = None
 
     @model_validator(mode="after")
@@ -59,6 +60,16 @@ class BridgeInventoryPublication(BaseModel):
                     or not (0.0 <= float(age) <= sys.float_info.max)
                 ):
                     raise ValueError("source_ages values must be finite non-negative numbers")
+        if self.source_timestamps is not None:
+            allowed_ts = {"last_attempt_at", "last_success_at"}
+            for name, fields in self.source_timestamps.items():
+                if not isinstance(name, str) or not name or not isinstance(fields, dict):
+                    raise ValueError("source_timestamps entries must map source name to dict")
+                for field_name, field_val in fields.items():
+                    if field_name not in allowed_ts:
+                        raise ValueError(f"unsupported source_timestamps field: {field_name}")
+                    if isinstance(field_val, bool):
+                        raise ValueError("source_timestamps value cannot be bool")
         return self
 
 
@@ -127,13 +138,51 @@ def extract_source_ages(report: dict[str, Any]) -> dict[str, float]:
     return ages
 
 
-def apply_source_ages(report: dict[str, Any], source_ages: dict[str, float]) -> dict[str, Any]:
-    """Return a shallow-copied report with updated base source ages from a fresh spoke sample."""
+def extract_source_timestamps(
+    report: dict[str, Any],
+) -> dict[str, dict[str, str | float | int | None]]:
+    """Extract per-source last_attempt_at / last_success_at values for compact renewals."""
+    ts_fields = ("last_attempt_at", "last_success_at")
+    extracted: dict[str, dict[str, str | float | int | None]] = {}
+    sources = report.get("sources")
+    if not isinstance(sources, dict):
+        return extracted
+
+    def _capture(key: str, src: dict[str, Any]) -> None:
+        fields: dict[str, str | float | int | None] = {}
+        for field_name in ts_fields:
+            if field_name in src:
+                val = src[field_name]
+                if val is None or (
+                    isinstance(val, (str, int, float)) and not isinstance(val, bool)
+                ):
+                    fields[field_name] = val
+        if fields:
+            extracted[key] = fields
+
+    for name, src in sources.items():
+        if not isinstance(src, dict):
+            continue
+        _capture(name, src)
+        if name == "worktrees" and isinstance(children := src.get("sources"), dict):
+            for child_name, child_src in children.items():
+                if isinstance(child_src, dict):
+                    _capture(f"worktrees.{child_name}", child_src)
+    return extracted
+
+
+def apply_source_ages(
+    report: dict[str, Any],
+    source_ages: dict[str, float],
+    source_timestamps: dict[str, dict[str, str | float | int | None]] | None = None,
+) -> dict[str, Any]:
+    """Return a copied report with updated base source ages and timestamps from a fresh sample."""
     updated = copy.deepcopy(report)
     sources = updated.get("sources")
     if not isinstance(sources, dict):
         return updated
-    for key, age in source_ages.items():
+
+    def _lookup(key: str) -> dict[str, Any] | None:
         if key.startswith("worktrees."):
             child_name = key.partition(".")[2]
             worktrees = sources.get("worktrees")
@@ -141,12 +190,22 @@ def apply_source_ages(report: dict[str, Any], source_ages: dict[str, float]) -> 
                 children := worktrees.get("sources"), dict
             ):
                 child_src = children.get(child_name)
-                if isinstance(child_src, dict):
-                    child_src["age_seconds"] = float(age)
-        else:
-            src = sources.get(key)
-            if isinstance(src, dict):
-                src["age_seconds"] = float(age)
+                return child_src if isinstance(child_src, dict) else None
+            return None
+        src = sources.get(key)
+        return src if isinstance(src, dict) else None
+
+    for key, age in source_ages.items():
+        target = _lookup(key)
+        if target is not None:
+            target["age_seconds"] = float(age)
+    if source_timestamps:
+        for key, fields in source_timestamps.items():
+            target = _lookup(key)
+            if target is not None:
+                for field_name, field_val in fields.items():
+                    if field_name in ("last_attempt_at", "last_success_at"):
+                        target[field_name] = field_val
     return updated
 
 
@@ -204,11 +263,10 @@ def validate_bridge_inventory_report(report: Any) -> dict[str, Any]:
     validated = validate_report(report)
     for row in validated["bridges"]:
         for list_field in ("sources", "observed_session_ids", "identity_aliases"):
-            val = row.get(list_field)
-            if val is not None and not (
-                isinstance(val, list) and all(isinstance(item, str) for item in val)
-            ):
-                raise ValueError(f"invalid_{list_field}_field")
+            if list_field in row:
+                val = row[list_field]
+                if not (isinstance(val, list) and all(isinstance(item, str) for item in val)):
+                    raise ValueError(f"invalid_{list_field}_field")
         disp = row.get("disposition")
         if disp is not None and not isinstance(disp, dict):
             raise ValueError("invalid_disposition_field")
@@ -465,6 +523,7 @@ __all__ = [
     "BridgeInventoryState",
     "apply_source_ages",
     "extract_source_ages",
+    "extract_source_timestamps",
     "normalize_semantic_report",
     "project_hub_bridges_report",
     "spoke_route_host",

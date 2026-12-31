@@ -10,6 +10,7 @@ import httpx
 from .federation_bridge_projection import (
     BridgeInventoryPublication,
     extract_source_ages,
+    extract_source_timestamps,
     normalize_semantic_report,
 )
 from .federation_local_snapshot import local_bridge_inventory
@@ -19,34 +20,52 @@ _DEFAULT_RENEW_INTERVAL_S = 15.0
 _DEFAULT_FULL_REFRESH_INTERVAL_S = 60.0
 
 
-def effective_renew_interval(report: dict[str, Any], default_s: float) -> float:
-    """Renew observation leases before the shortest reported source budget expires."""
-    min_budget: float | None = None
+def _source_remaining_validity(src: dict[str, Any], sample_elapsed_s: float) -> float | None:
+    budget = src.get("budget_s")
+    if not (isinstance(budget, (int, float)) and not isinstance(budget, bool)):
+        return None
+    budget_f = float(budget)
+    if budget_f <= 0.0:
+        return None
+    age = src.get("age_seconds")
+    age_f = float(age) if isinstance(age, (int, float)) and not isinstance(age, bool) else 0.0
+    return max(0.0, budget_f - max(0.0, age_f) - max(0.0, sample_elapsed_s))
+
+
+def min_remaining_validity(report: dict[str, Any], sample_elapsed_s: float) -> float | None:
+    """Return shortest remaining source freshness validity at publication time."""
+    min_rem: float | None = None
     sources = report.get("sources")
     if isinstance(sources, dict):
         for name, src in sources.items():
             if not isinstance(src, dict):
                 continue
-            budget = src.get("budget_s")
-            if isinstance(budget, (int, float)) and not isinstance(budget, bool):
-                val = float(budget)
-                if val > 0:
-                    min_budget = val if min_budget is None else min(min_budget, val)
+            rem = _source_remaining_validity(src, sample_elapsed_s)
+            if rem is not None:
+                min_rem = rem if min_rem is None else min(min_rem, rem)
             if name == "worktrees" and isinstance(children := src.get("sources"), dict):
                 for child in children.values():
                     if isinstance(child, dict):
-                        cb = child.get("budget_s")
-                        if isinstance(cb, (int, float)) and not isinstance(cb, bool):
-                            val = float(cb)
-                            if val > 0:
-                                min_budget = val if min_budget is None else min(min_budget, val)
-    if min_budget is None:
+                        child_rem = _source_remaining_validity(child, sample_elapsed_s)
+                        if child_rem is not None:
+                            min_rem = child_rem if min_rem is None else min(min_rem, child_rem)
+    return min_rem
+
+
+def effective_renew_interval(
+    last_remaining_s: float | None,
+    default_s: float,
+) -> float:
+    """Renew before the last published observation's shortest remaining validity expires."""
+    if last_remaining_s is None:
         return default_s
-    return min(default_s, max(0.5, min_budget * 0.5))
+    if last_remaining_s <= 0.0:
+        return 0.0
+    return min(default_s, last_remaining_s * 0.5)
 
 
 class BridgeInventoryPublisher:
-    """Track semantic changes, budget-aware lease renewals, and failure invalidation."""
+    """Track semantic changes, remaining-validity lease renewals, and failure invalidation."""
 
     def __init__(
         self,
@@ -63,6 +82,7 @@ class BridgeInventoryPublisher:
         self._prev_semantic: dict[str, Any] | None = None
         self._last_push_mono: float = 0.0
         self._last_full_push_mono: float = 0.0
+        self._last_remaining_s: float | None = None
         self._last_error: str | None = None
 
     def attach(self, *, enabled: bool) -> None:
@@ -70,13 +90,21 @@ class BridgeInventoryPublisher:
         self._prev_semantic = None
         self._last_push_mono = 0.0
         self._last_full_push_mono = 0.0
+        self._last_remaining_s = None
         self._last_error = None
+
+    def invalidate_baseline(self) -> None:
+        """Force the next sync pass to send a full report (e.g. after Hub stale reap)."""
+        self._prev_semantic = None
+        self._last_full_push_mono = 0.0
+        self._last_remaining_s = None
 
     def reset_epoch(self) -> None:
         self._rev = 0
         self._prev_semantic = None
         self._last_push_mono = 0.0
         self._last_full_push_mono = 0.0
+        self._last_remaining_s = None
         self._last_error = None
 
     async def sync(
@@ -101,11 +129,13 @@ class BridgeInventoryPublisher:
                 if self._client.enqueue_bridge_inventory(pub, action="remove"):
                     self._rev = next_rev
                     self._prev_semantic = None
+                    self._last_remaining_s = None
                     self._last_error = reason
             return
         if generation != current_generation():
             return
         semantic = normalize_semantic_report(report)
+        remaining_s = min_remaining_validity(report, elapsed_s)
         full_refresh_due = (
             self.full_refresh_interval_s > 0.0
             and sampled_at - self._last_full_push_mono >= self.full_refresh_interval_s
@@ -127,9 +157,10 @@ class BridgeInventoryPublisher:
                 self._prev_semantic = semantic
                 self._last_push_mono = sampled_at
                 self._last_full_push_mono = sampled_at
+                self._last_remaining_s = remaining_s
                 self._last_error = None
             return
-        renew_interval = effective_renew_interval(report, self.renew_interval_s)
+        renew_interval = effective_renew_interval(self._last_remaining_s, self.renew_interval_s)
         if sampled_at - self._last_push_mono >= renew_interval:
             next_rev = self._rev + 1
             pub = BridgeInventoryPublication(
@@ -137,8 +168,10 @@ class BridgeInventoryPublisher:
                 lease_renew=True,
                 sample_elapsed_s=elapsed_s,
                 source_ages=extract_source_ages(report),
+                source_timestamps=extract_source_timestamps(report) or None,
             )
             if self._client.enqueue_bridge_inventory(pub, action="upsert", sampled_at=sampled_at):
                 self._rev = next_rev
                 self._last_push_mono = sampled_at
+                self._last_remaining_s = remaining_s
                 self._last_error = None

@@ -170,6 +170,7 @@ class PingFrame(BaseModel):
 class PongFrame(BaseModel):
     type: Literal["pong"] = "pong"
     spoke_id: str | None = None
+    resync_bridge_inventory: bool = False
     ts: float = Field(default_factory=time.time)
 
 

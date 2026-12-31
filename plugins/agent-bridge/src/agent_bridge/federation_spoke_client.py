@@ -111,6 +111,7 @@ class FederationSpokeClient:
         command_read_timeout_s: float | None = None,
         publish_freshness: bool = False,
         publish_bridge_inventory: bool = False,
+        on_bridge_inventory_resync: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.spoke_id = spoke_id
@@ -132,6 +133,7 @@ class FederationSpokeClient:
         self._command_read_timeout_s = command_read_timeout_s
         self._publish_freshness = publish_freshness
         self._publish_bridge_inventory = publish_bridge_inventory
+        self._on_bridge_inventory_resync = on_bridge_inventory_resync
 
         self._outbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=self._max_queue_size
@@ -687,6 +689,11 @@ class FederationSpokeClient:
                         continue
                     if isinstance(frame, PongFrame):
                         last_pong_at = time.monotonic()
+                        if (
+                            frame.resync_bridge_inventory
+                            and self._on_bridge_inventory_resync is not None
+                        ):
+                            self._on_bridge_inventory_resync()
                     elif isinstance(frame, PingFrame):
                         last_pong_at = time.monotonic()
                         await _send_json(PongFrame(spoke_id=self.spoke_id).model_dump(mode="json"))

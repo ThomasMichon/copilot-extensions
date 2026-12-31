@@ -710,8 +710,12 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     if required_ages and not required_ages.issubset(provided_ages):
                         return False
                     state.revision = pub.revision
-                    if provided_ages:
-                        state.report = apply_source_ages(state.report, provided_ages)
+                    if provided_ages or pub.source_timestamps:
+                        state.report = apply_source_ages(
+                            state.report,
+                            provided_ages,
+                            pub.source_timestamps,
+                        )
                     state.sample_elapsed_s = pub.sample_elapsed_s
                     state.received_mono = received_mono
                     state.received_at = ts
@@ -747,6 +751,23 @@ class FederationHubStore(_FederationHubQueriesMixin):
                     },
                 )
                 return True
+
+    def needs_bridge_inventory_baseline(
+        self, spoke_id: str, *, epoch: str | None = None,
+    ) -> bool:
+        """True when a connected capable spoke lacks a retained base bridge inventory report."""
+        with self._lock:
+            spoke = self._spokes.get(spoke_id)
+            if spoke is None or spoke.status != "connected":
+                return False
+            if epoch is not None and spoke.epoch != epoch:
+                return False
+            if not supports_bridge_inventory_snapshots(spoke.capabilities):
+                return False
+            return (
+                spoke.bridge_inventory.report is None
+                and spoke.bridge_inventory.error_reason is None
+            )
 
     def record_heartbeat(
         self, spoke_id: str, *, epoch: str | None = None, now: float | None = None

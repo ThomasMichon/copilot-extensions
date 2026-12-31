@@ -196,9 +196,14 @@ class FederationSpokeRuntime:
             rpc_admission_cap=rpc_admission_cap,
             publish_freshness=True,
             publish_bridge_inventory=has_bridges_route,
+            on_bridge_inventory_resync=self._handle_bridge_inventory_resync,
         )
         self._freshness = CoveragePublisher(app, self.client)
         self._bridge_inventory = BridgeInventoryPublisher(self.client)
+
+    def _handle_bridge_inventory_resync(self) -> None:
+        self._bridge_inventory.invalidate_baseline()
+        self._sync_wake.set()
 
     async def _should_reconnect(self) -> bool:
         """Yield spoke ownership once this daemon is draining, shutting down, or superseded."""
