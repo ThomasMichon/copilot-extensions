@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypedDict
 
 from .config_sources import SSHConfig
 from .platform import PlatformInfo
+
+
+class InputAdmission(TypedDict, total=False):
+    before_input: Callable[[], Awaitable[None]]
 
 
 @dataclass
@@ -29,10 +35,47 @@ class ConnectionInfo:
     # ConfigSource's environment rather than a different ambient account.
     env: dict[str, str] | None = None
     session_forwards_confirmed: bool = False
+    pending_spawns: int = 0
 
     @property
     def multiplexed(self) -> bool:
         return self.platform.supports_control_master
+
+    async def spawn_owned(self, launch: Awaitable[asyncio.subprocess.Process]) -> asyncio.subprocess.Process:
+        self.pending_spawns += 1
+        try:
+            process = await launch
+            self.child_processes.append(process)
+            return process
+        finally:
+            self.pending_spawns -= 1
+
+
+async def hangup_stdio(
+    proc: asyncio.subprocess.Process, grace: float,
+    terminate: Callable[[asyncio.subprocess.Process], Awaitable[None]],
+) -> None:
+    if proc.stdin is not None and not proc.stdin.is_closing():
+        proc.stdin.close()
+        try:
+            await proc.stdin.wait_closed()
+        except (AttributeError, ConnectionError, OSError):
+            pass
+    if proc.returncode is None:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace)
+        except TimeoutError:
+            await terminate(proc)
+
+
+def write_guarded_input(proc: asyncio.subprocess.Process, data: bytes | None) -> None:
+    if data is None:
+        return
+    if proc.stdin is None:
+        raise RuntimeError("SSH command input stream is unavailable")
+    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+        proc.stdin.write(data)
+    proc.stdin.close()
 
 
 def carrier_transport_identity(info: ConnectionInfo) -> str:
@@ -70,6 +113,8 @@ class DirectConnectionRetirement:
             if info.multiplexed or info.master_process is not None or carrier_transport_identity(info) in carriers:
                 raise RuntimeError("Confirmed SSH disconnect requires an owned direct connection")
             self.pending[host] = active.pop(host)
+        if info.pending_spawns:
+            raise TimeoutError("SSH child spawn is pending")
         for child in tuple(info.child_processes):
             if child.returncode is None:
                 await terminate(child)

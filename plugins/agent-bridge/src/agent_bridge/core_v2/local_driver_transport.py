@@ -312,8 +312,6 @@ class LocalDriverVenueTransport:
             if input_bytes is not None
             else asyncio.subprocess.DEVNULL
         )
-        if before_dispatch is not None:
-            await before_dispatch()
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -333,6 +331,15 @@ class LocalDriverVenueTransport:
                 raise LaunchNotStarted(message) from exc
             raise TransportUnavailableError(message) from exc
         try:
+            if before_dispatch is not None:
+                await before_dispatch()
+                if input_bytes is not None:
+                    if proc.stdin is None:
+                        raise TransportUnavailableError("local driver launch input stream unavailable")
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                        proc.stdin.write(input_bytes)
+                    proc.stdin.close()
+                    input_bytes = None
             out_b, err_b = await asyncio.wait_for(
                 proc.communicate(input_bytes) if input_bytes is not None else proc.communicate(),
                 timeout=timeout,

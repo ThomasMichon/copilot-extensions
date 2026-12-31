@@ -531,6 +531,84 @@ class TestConnectionManagerDirect:
         await manager.disconnect("no-such-host")
 
     @pytest.mark.asyncio
+    async def test_guarded_exec_writes_input_once_after_admission(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        await manager.ensure_connected("test-host", source)
+        steps: list[str | bytes] = []
+        pipe = SimpleNamespace(write=steps.append, close=lambda: steps.append("close"))
+        process = SimpleNamespace(stdin=pipe, returncode=None)
+
+        async def communicate(input: bytes | None) -> tuple[bytes, bytes]:
+            assert input is None
+            process.returncode = 0
+            steps.append("read")
+            return b"fixture", b""
+
+        async def admit() -> None:
+            steps.append("admitted")
+
+        process.communicate = communicate
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        result = await manager.exec_command("test-host", "fixture", input_bytes=b"data", before_input=admit)
+        assert result.ok and result.stdout == "fixture"
+        assert steps == ["admitted", b"data", "close", "read"]
+        await manager.disconnect("test-host")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stdio", [False, True])
+    async def test_confirmed_disconnect_waits_for_admitted_spawn(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch, stdio: bool,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        info = await manager.ensure_connected("test-host", source)
+        entering, release = asyncio.Event(), asyncio.Event()
+        process = SimpleNamespace(returncode=None, communicate=AsyncMock())
+        child = cast(asyncio.subprocess.Process, process)
+        terminate_attempts: list[asyncio.subprocess.Process] = []
+
+        async def spawn(*_args: object, **_kwargs: object) -> asyncio.subprocess.Process:
+            entering.set()
+            await release.wait()
+            return child
+
+        async def terminate(proc: asyncio.subprocess.Process, **_kwargs: object) -> None:
+            terminate_attempts.append(proc)
+
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", spawn)
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        pending = asyncio.create_task(
+            manager.open_stdio_channel("test-host", "fixture") if stdio
+            else manager.exec_command("test-host", "fixture", input_bytes=b"fixture")
+        )
+        try:
+            await asyncio.wait_for(entering.wait(), 2)
+            with pytest.raises(TimeoutError):
+                await manager.disconnect("test-host", require_exit=True)
+            assert not manager.list_connections() and not info.child_processes
+            release.set()
+            with pytest.raises(RuntimeError, match="retired"):
+                await pending
+            assert info.child_processes == [child]
+            process.communicate.assert_not_awaited()
+            with pytest.raises(TimeoutError):
+                await manager.disconnect("test-host", require_exit=True)
+            assert child in info.child_processes and terminate_attempts == [child, child]
+            process.returncode = 0
+            await manager.disconnect("test-host", require_exit=True)
+            assert not info.child_processes
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+            process.returncode = 0
+            await manager.disconnect("test-host", require_exit=True)
+
+    @pytest.mark.asyncio
     async def test_confirmed_disconnect_retries_cancelled_stdio_cleanup(
         self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

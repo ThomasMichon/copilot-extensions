@@ -79,6 +79,7 @@ from ssh_manager import (
     get_default_manager,
     is_transient_ssh_failure,
 )
+from ssh_manager.connection_info import InputAdmission
 from ssh_manager.generated_profile import GeneratedHostProfile, RetainedGeneratedProfile
 
 from .deferred_cleanup import CLOSE_TIMEOUT, DeferredCleanup
@@ -164,6 +165,7 @@ class MeshSshTransport:
     """
 
     boundary = "ssh"
+    guards_launch_input = True
 
     def __init__(
         self,
@@ -236,6 +238,7 @@ class MeshSshTransport:
         *,
         timeout: float = 60.0,
         input_bytes: bytes | None = None,
+        before_input: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[int, str, str]:
         """Run ``command`` on the far side within ``timeout`` seconds overall.
 
@@ -252,14 +255,15 @@ class MeshSshTransport:
         """
         return await self._bounded(
             "command", timeout,
-            lambda deadline: self._run_until(command, deadline, input_bytes=input_bytes),
+            lambda deadline: self._run_until(command, deadline, input_bytes=input_bytes, before_input=before_input),
         )
 
     async def _run_until(
         self, command: str, deadline: float, *, input_bytes: bytes | None = None,
+        before_input: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[int, str, str]:
         await self._establish(deadline)
-        return await self._exec(command, deadline, input_bytes=input_bytes, guarded=True)
+        return await self._exec(command, deadline, input_bytes=input_bytes, guarded=True, before_input=before_input)
 
     async def _establish(self, deadline: float) -> tuple[str, str]:
         """Pin the destination and verify the far side, once per transport.
@@ -289,6 +293,7 @@ class MeshSshTransport:
         *,
         input_bytes: bytes | None = None,
         guarded: bool = False,
+        before_input: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[int, str, str]:
         """Run one far-side command; ``guarded`` prefixes :func:`~.ssh_remote_scripts.identity_guard`.
 
@@ -311,9 +316,10 @@ class MeshSshTransport:
         await self._manager.ensure_connected(
             self._key, self._source, [], redact_diagnostics=True, **cleanup,
         )
+        admission: InputAdmission = {"before_input": before_input} if before_input is not None else {}
         result = await self._manager.exec_command(
             self._key, command, timeout=_remaining(deadline), input_bytes=input_bytes,
-            redact_diagnostics=True,
+            redact_diagnostics=True, **admission,
         )
         if getattr(result, "timed_out", False):
             raise TimeoutError

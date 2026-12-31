@@ -37,6 +37,7 @@ from urllib.parse import quote
 
 from agent_procutil import no_window_flags
 from ssh_manager import CodespaceConfigSource, ConnectionManager, SSHConfig
+from ssh_manager.connection_info import InputAdmission
 
 from .runtime_state import (
     RuntimeState,
@@ -243,13 +244,17 @@ class CodeSpaceTransport:
             await self._manager.ensure_connected(self._name, self._source, [])
             self._connected = True
 
+    guards_launch_input = True
+
     async def run(
         self, command: str, *, timeout: float = 60.0, input_bytes: bytes | None = None,
+        before_input: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[int, str, str]:
         await self._ensure()
         if input_bytes is not None:
+            admission: InputAdmission = {"before_input": before_input} if before_input is not None else {}
             res = await self._manager.exec_command(
-                self._name, command, timeout=timeout, input_bytes=input_bytes,
+                self._name, command, timeout=timeout, input_bytes=input_bytes, **admission,
             )
         else:
             res = await self._manager.exec_command(self._name, command, timeout=timeout)

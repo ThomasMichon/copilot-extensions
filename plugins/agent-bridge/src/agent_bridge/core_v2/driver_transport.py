@@ -29,6 +29,7 @@ from agent_bridge.session_host import far_side_client, far_side_v2
 from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 
 from .end_observer import ObserverBundle, ensure_bundle
+from .launch_input import dispatch_remote_launch
 from .transports import (
     REMOTE_PID_OBSERVER,
     HostRegistration,
@@ -184,7 +185,6 @@ def _registrations_from_listing(
             continue
         registrations.append(reg)
     return registrations
-
 
 
 def _default_private_bundle_cache_dir() -> Path:
@@ -698,13 +698,11 @@ class DriverRemoteVenueTransport:
         *,
         timeout: float,
         input_bytes: bytes | None = None,
+        before_input: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[int, str, str]:
+        admission = {"before_input": before_input} if before_input is not None else {}
         try:
-            rc, out, err = await self._transport.run(
-                command,
-                timeout=timeout,
-                input_bytes=input_bytes,
-            )
+            rc, out, err = await self._transport.run(command, timeout=timeout, input_bytes=input_bytes, **admission)
         except Exception as exc:
             raise TransportUnavailableError(
                 f"remote exec failed ({type(exc).__name__})"
@@ -855,10 +853,15 @@ class DriverRemoteVenueTransport:
         launch_cmd = _prefix_posix_env(raw_launch_cmd, merged_env)
         if self._login_shell is not None:
             launch_cmd = wrap_login_shell(launch_cmd, shell=self._login_shell)
-        if before_dispatch is not None:
-            await before_dispatch()
-        self._secrets[(session_id, launch_id)] = secret_hex
-        rc, out, _err = await self._run_remote(launch_cmd, timeout=self._launch_timeout_s, input_bytes=stdin)
+        async def admit_launch() -> None:
+            if before_dispatch is not None:
+                await before_dispatch()
+            self._secrets[(session_id, launch_id)] = secret_hex
+
+        rc, out, _err = await dispatch_remote_launch(
+            self._run_remote, launch_cmd, self._launch_timeout_s, stdin, admit_launch,
+            guarded=getattr(self._transport, "guards_launch_input", False) is True,
+        )
         boot_id = str(prepared.instance["boot_id"])
         outcome = far_side_v2.parse_launch(rc, out, launch_id=launch_id, boot_id=boot_id)
         if isinstance(outcome, far_side_v2.LaunchFailure):
@@ -869,7 +872,6 @@ class DriverRemoteVenueTransport:
             raise TransportUnavailableError(f"driver launch unsettled: {outcome.code}")
 
         raw_pidns = prepared.instance.get("pidns")
-        pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns.strip() else None
         return HostRegistration(
             session_id=session_id,
             launch_id=outcome.launch_id,
@@ -877,7 +879,7 @@ class DriverRemoteVenueTransport:
             host_pid=outcome.host_pid,
             host_start_ticks=outcome.host_start_ticks,
             boot_id=outcome.boot_id,
-            pidns=pidns,
+            pidns=raw_pidns if isinstance(raw_pidns, str) and raw_pidns.strip() else None,
             host="127.0.0.1",
             protocol_version=2,
         )

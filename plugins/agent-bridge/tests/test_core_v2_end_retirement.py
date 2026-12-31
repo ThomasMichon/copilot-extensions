@@ -1777,10 +1777,105 @@ async def test_known_unsent_launch_leaves_no_origin_after_reopen(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("local", [False, True])
+async def test_detach_before_launcher_input_never_starts_host(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: bool,
+) -> None:
+    from ssh_manager import manager as ssh_manager_module
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+    from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+    from test_core_v2_driver_transport import _prepare_json, _ready_line
+
+    original = _FakeTransport()
+    sid = "detach-before-launch-input"
+    spawning, release = asyncio.Event(), asyncio.Event()
+    venue: LocalDriverVenueTransport | DriverRemoteVenueTransport
+    if local:
+        venue = LocalDriverVenueTransport(venue_id="fixture", child_argv=["copilot"])
+    else:
+        profile = GeneratedHostProfile(
+            "fixture", "a" * 64, b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+        )
+        mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
+        mesh._identity = ("/fixture", "a" * 32)
+        venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    monkeypatch.setattr(venue, "_ensure_bundle", AsyncMock(return_value=str(tmp_path / "driver.pyz")))
+    monkeypatch.setattr(venue, "list_registrations", original.list_registrations)
+    monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
+    facade, db = reopen_facade(cast(Any, venue))
+    running: asyncio.Task[Any] | None = None
+
+    async def accept_input(input: bytes) -> tuple[bytes, bytes]:
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and input
+        pending = actor._launch_id
+        assert pending is not None
+        reg = await original.launch(session_id=sid, launch_id=pending, secret_hex="")
+        return _ready_line(launch_id=pending, port=reg.remote_port).encode(), b""
+
+    helper = SimpleNamespace(
+        communicate=AsyncMock(side_effect=accept_input), returncode=None, wait=AsyncMock(),
+        stdin=SimpleNamespace(write=Mock(), close=Mock()),
+    )
+
+    def kill_helper() -> None:
+        helper.returncode = -9
+
+    helper.kill = kill_helper
+
+    async def spawn(*args: str, **_kwargs: Any) -> Any:
+        if "--prepare-launch" in " ".join(args):
+            return SimpleNamespace(communicate=AsyncMock(return_value=(_prepare_json().encode(), b"")), returncode=0)
+        assert "--launch-v2" in " ".join(args)
+        spawning.set()
+        await release.wait()
+        return helper
+
+    if local:
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    else:
+        async def kill_ssh_helper(proc: Any, **_kwargs: Any) -> None:
+            assert proc is helper
+            kill_helper()
+
+        monkeypatch.setattr(ssh_manager_module, "create_ssh_subprocess", spawn)
+        monkeypatch.setattr(ssh_manager_module, "_terminate_process_tree", kill_ssh_helper)
+
+    try:
+        record = facade._registry.upsert(
+            session_id=sid, venue_id=venue.venue_id, cwd=str(tmp_path), secret_hex="00" * 32,
+        )
+        actor = await facade._ensure_actor_for_record(record)
+        running = asyncio.create_task(actor.ensure())
+        await asyncio.wait_for(spawning.wait(), 2)
+        await asyncio.wait_for(facade.stop_session(sid, force=True, cancel_turn=False), 2)
+        release.set()
+        with pytest.raises(SessionStoppedError):
+            await running
+        helper.stdin.write.assert_not_called()
+        helper.communicate.assert_not_awaited()
+        assert helper.returncode is not None and not original.registrations
+        assert facade._registry._conn.execute(
+            "SELECT launch_id FROM v2_owned_launch_origins WHERE session_id=?", (sid,),
+        ).fetchone() is None
+    finally:
+        release.set()
+        if running is not None:
+            await asyncio.gather(running, return_exceptions=True)
+        helper.returncode = 0
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode", ["ambiguous", "unsent", "denied", "discard-failed", "detach-before-delete", "detach-after-delete"],
 )
-async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
+async def test_local_launch_withdraws_only_proven_unsent_origin(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
@@ -1789,6 +1884,7 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
 
     from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
     from agent_bridge.core_v2.session_lineage import last_launch
+    from agent_bridge.session_host import far_side_v2
     from test_core_v2_driver_transport import _prepare_json, _ready_line
 
     original = _FakeTransport()
@@ -1814,17 +1910,32 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
     async def spawn(*argv: str, **_kwargs: Any) -> Any:
         if "--prepare-launch" in argv:
             return response(_prepare_json())
-        launch_id = origin()
-        assert "--launch-v2" in argv and launch_id is not None
-        assert f"--launch-id={launch_id}" in argv
+        assert "--launch-v2" in argv and origin() is None
+        launch_id = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--launch-id="))
         attempts.append(launch_id)
-        if len(attempts) == 1:
-            target = str(tmp_path / "pipe") if mode == "ambiguous" else argv[0]
+        first = len(attempts) == 1
+        if first and mode in {"unsent", "denied"}:
             if mode == "denied":
-                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), target)
-        reg = await original.launch(session_id=sid, launch_id=launch_id, secret_hex="")
-        return response(_ready_line(launch_id=launch_id, port=reg.remote_port))
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), argv[0])
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
+
+        stdin = SimpleNamespace(write=Mock(), close=Mock())
+
+        async def communicate(input: bytes | None = None) -> tuple[bytes, bytes]:
+            stdin.write.assert_called_once()
+            stdin.close.assert_called_once()
+            assert input is None and origin() == launch_id
+            if first:
+                if mode == "ambiguous":
+                    return b"fixture: unknown launch outcome", b""
+                error = {"contract": far_side_v2.LAUNCH_ERROR, "version": far_side_v2.VERSION, "error": "instance-mismatch"}
+                return json.dumps(error).encode() + b"\n", b""
+            reg = await original.launch(session_id=sid, launch_id=launch_id, secret_hex="")
+            return _ready_line(launch_id=launch_id, port=reg.remote_port).encode(), b""
+
+        return SimpleNamespace(
+            stdin=stdin, communicate=communicate, returncode=(1 if mode == "ambiguous" else 2) if first else 0,
+        )
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(venue, "_ensure_bundle", AsyncMock(return_value=tmp_path / "driver.pyz"))
@@ -1857,7 +1968,10 @@ async def test_local_spawn_refusal_clears_only_proven_unsent_origin(
             assert current._require_record(sid).launch_id is None
             assert last_launch(current._registry, sid) is None
             release_discard.set()
-        match = "launch-origin-unconfirmed" if mode == "discard-failed" else "local driver spawn failed"
+        match = {
+            "ambiguous": "launch unsettled", "discard-failed": "launch-origin-unconfirmed",
+            "detach-before-delete": "instance-mismatch", "detach-after-delete": "instance-mismatch",
+        }.get(mode, "local driver spawn failed")
         with pytest.raises(TransportUnavailableError, match=match):
             await (actor.ensure() if launching is None else launching)
         assert len(attempts) == 1

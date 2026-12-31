@@ -33,6 +33,7 @@ from .confirmed_forwards import (
 )
 from .connection_info import ConnectionInfo as ConnectionInfo
 from .connection_info import DirectConnectionRetirement, carrier_transport_identity as _carrier_transport_identity
+from .connection_info import hangup_stdio, write_guarded_input
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .manager_redaction import (
     HostPolicy,
@@ -498,6 +499,7 @@ class ConnectionManager:
         command: str,
         timeout: float | None = 60.0,
         input_bytes: bytes | None = None,
+        before_input: Callable[[], Awaitable[None]] | None = None,
         *,
         on_output: Callable[[str, bytes], None] | None = None,
         redact_diagnostics: Policy = False,
@@ -532,7 +534,7 @@ class ConnectionManager:
 
         started = time.monotonic()
         try:
-            proc = await create_ssh_subprocess(
+            proc = await info.spawn_owned(create_ssh_subprocess(
                 *args,
                 config=info.config,
                 stdin=(
@@ -544,11 +546,17 @@ class ConnectionManager:
                 stderr=asyncio.subprocess.PIPE,
                 env=info.env,
                 **redaction_kwargs(redact),
-            )
+            ))
 
             timed_out = False
             try:
-                info.child_processes.append(proc)
+                if before_input is not None:
+                    await before_input()
+                if self._connections.get(host) is not info:
+                    raise RuntimeError("SSH connection retired before command input")
+                if before_input is not None:
+                    write_guarded_input(proc, input_bytes)
+                    input_bytes = None
                 if on_output is None:
                     capture = proc.communicate(input=input_bytes)
                 else:
@@ -640,7 +648,7 @@ class ConnectionManager:
         # (its spawn; the long-lived channel's later life is the caller's).
         dial = Dial(host, "stdio_channel", account=account_of(info.env)) if not info.multiplexed else None
         with dial or contextlib.nullcontext():
-            proc = await create_ssh_subprocess(
+            proc = await info.spawn_owned(create_ssh_subprocess(
                 *args,
                 config=info.config,
                 stdin=asyncio.subprocess.PIPE,
@@ -655,13 +663,15 @@ class ConnectionManager:
                 # teardown signals only the ssh process tree -- never the parent's
                 # group. Windows uses taskkill /T against the root pid.
                 limit=_STDIO_CHANNEL_LIMIT_BYTES,
-            )
+            ))
             if dial is not None:
                 # Only the spawn is known here: ssh hasn't connected yet, so not "ok"
                 # (an auth/tunnel failure can still end the child moments later).
                 dial.outcome = "spawned"
 
-        info.child_processes.append(proc)
+        if self._connections.get(host) is not info:
+            await _terminate_process_tree(proc)
+            raise RuntimeError("SSH connection retired before channel opened")
         return proc
 
     async def direct_stdio_command(
@@ -761,17 +771,7 @@ class ConnectionManager:
         grace: float = 2.0,
     ) -> None:
         """Close a stdio channel by EOF, then reap its isolated SSH tree."""
-        if proc.stdin is not None and not proc.stdin.is_closing():
-            proc.stdin.close()
-            try:
-                await proc.stdin.wait_closed()
-            except (AttributeError, ConnectionError, OSError):
-                pass
-        if proc.returncode is None:
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=grace)
-            except (TimeoutError, asyncio.TimeoutError):
-                await terminate_ssh_process_tree(proc)
+        await hangup_stdio(proc, grace, terminate_ssh_process_tree)
         info = self._connections.get(host)
         if proc.returncode is not None and info is not None and proc in info.child_processes:
             info.child_processes.remove(proc)
