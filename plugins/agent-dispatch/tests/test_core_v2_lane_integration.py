@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+import sys
+from contextlib import closing
 from pathlib import Path
+from threading import Event
 from typing import Any
 
+import pytest
+
+from agent_dispatch import supervisor_lane_status
 from agent_dispatch.core_v2 import (
     BridgeSessionRef,
     BridgeSessionStatus,
@@ -17,10 +24,15 @@ from agent_dispatch.core_v2 import (
     format_lane_launch_prompt,
     run_local_headless_lane_v2,
 )
+from agent_dispatch.core_v2 import lane_runner, runtime
+from agent_dispatch.epoch_task_queue import EpochTaskQueue
 from agent_dispatch.overrides import set_override
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_relevance import RelevanceScope
+from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
+from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, advance_writer_epoch
+from agent_dispatch.worktree_status_relay import WorktreeStatusRelayStore
 
 
 class _SharedDbFakeBridge:
@@ -132,6 +144,79 @@ class _FakeWorkspaces:
     def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
         _ = (dedup_key, task_id)
         return True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux queue writer epoch custody")
+@pytest.mark.parametrize("classic", [False, True])
+@pytest.mark.parametrize("changed_store", [0, 1, 2])
+def test_selected_supervisor_dispatches_only_while_all_epochs_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, classic: bool, changed_store: int,
+) -> None:
+    repo = "forge.example/org/app"
+    database, steering, relay = (tmp_path / name for name in (
+        "tasks.db", "worktree-steers.sqlite3", "worktree-status-relay.sqlite3",
+    ))
+    paths = (database, steering, relay)
+    with closing(TaskQueue(database)) as queue:
+        first = queue.create("first", repo=repo, prompt="first")
+        assert isinstance(first, Task)
+    WorktreeSteerStore(steering).post_worktree_steer("fixture", repo=repo, machine="fixture", card={"title": "first"})
+    WorktreeStatusRelayStore(relay).put(repo, "fixture", {"status": "first"}, fetched_at=1, poll_interval_seconds=10)
+    for path in paths:
+        advance_writer_epoch(path, previous=None, successor=1)
+
+    class CheckedBridge(_SharedDbFakeBridge):
+        def ensure_session(self, **kwargs: Any) -> BridgeSessionRef:
+            for path in paths:
+                with pytest.raises(WriterEpochRefused, match="custody"):
+                    advance_writer_epoch(path, previous=1, successor=2)
+            return super().ensure_session(**kwargs)
+
+    bridge, workspaces = CheckedBridge(), _FakeWorkspaces()
+    monkeypatch.setattr(
+        lane_runner, "create_supervisor_v2",
+        lambda **kw: runtime.create_supervisor_v2(**kw, bridge=bridge, workspaces=workspaces),
+    )
+    second_ids: list[str] = []
+    ticks: list[int] = []
+
+    def bounded_cycles(stop: Event) -> list[tuple[int, Any]]:
+        def after_cycle(_interval: float) -> bool:
+            ticks.append(len(bridge.ensure_calls))
+            if len(ticks) == 1:
+                assert ticks == [1]
+                with closing(EpochTaskQueue(QueueWriterEpoch(database, 1))) as queue:
+                    second = queue.create("second", repo=repo, prompt="must stay queued")
+                    assert isinstance(second, Task)
+                    second_ids.append(second.id)
+                advance_writer_epoch(paths[changed_store], previous=1, successor=2)
+                return False
+            stop.set()
+            return True
+
+        monkeypatch.setattr(stop, "wait", after_cycle)
+        return []
+
+    monkeypatch.setattr(lane_runner, "_install_stop_handlers", bounded_cycles)
+    if classic:
+        monkeypatch.setenv(supervisor_lane_status.PROFILE_ENV, str(tmp_path / "profile.env"))
+        monkeypatch.setattr(
+            supervisor_lane_status, "serve_classic",
+            lambda adapter, interval, _profile, _generation, on_cycle: adapter.serve(
+                interval=interval, on_cycle=on_cycle,
+            ),
+        )
+    assert run_local_headless_lane_v2(
+        argparse.Namespace(local=True, writer_epoch=1, once=False, max_concurrent=2, interval=0.5),
+        repo=repo, emit=lambda _: 0, db_path=database, machine="fixture", override_file=tmp_path / "overrides.json",
+    ) == 0
+    assert ticks == [1, 1] and len(workspaces.allocated) == 1
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as observed:
+        assert observed.execute("SELECT status FROM tasks WHERE id=?", (first.id,)).fetchone() == ("started",)
+        assert observed.execute("SELECT status FROM tasks WHERE id=?", (second_ids[0],)).fetchone() == ("queued",)
+    for index, path in enumerate(paths):
+        if index != changed_store:
+            advance_writer_epoch(path, previous=1, successor=2)
 
 
 def test_shared_db_full_multi_round_pr_lifecycle_with_coordinator_and_supervisor_v2(

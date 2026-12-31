@@ -103,16 +103,18 @@ def no_governed_relationship_sql(conn: sqlite3.Connection, table_alias: str = "t
     return "".join(parts)
 
 
-def _ensure_pre_marker_v2_migrated(path: Path) -> None:
+def _ensure_pre_marker_v2_migrated(path: Path, writer_epoch: QueueWriterAccess | None = None) -> None:
     """Upgrade a pre-marker V2 DB so ``core_v2_managed`` is backfilled before engine selection."""
     from ..queue_writer_epoch import require_unenrolled_queue
 
-    require_unenrolled_queue(path)
+    if writer_epoch is None:
+        require_unenrolled_queue(path)
     if not path.exists():
         return
-    conn = open_legacy_connection(path)
-    conn.row_factory = sqlite3.Row
+    stack = ExitStack()
     try:
+        conn = _admission_connection(path, writer_epoch, stack)
+        conn.row_factory = sqlite3.Row
         if not has_table(conn, "tasks"):
             return
         task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
@@ -121,9 +123,11 @@ def _ensure_pre_marker_v2_migrated(path: Path) -> None:
 
             migrate_core_v2_schema(conn)
     except sqlite3.Error:
+        if writer_epoch is not None:
+            raise WriterEpochRefused("supervisor V2 ownership backfill is unconfirmed") from None
         return
     finally:
-        conn.close()
+        stack.close()
 
 
 def _admission_connection(
@@ -651,8 +655,7 @@ def has_retained_legacy_work(
     path = Path(db_path)
     if not path.exists():
         return False
-    if writer_epoch is None:
-        _ensure_pre_marker_v2_migrated(path)
+    _ensure_pre_marker_v2_migrated(path, writer_epoch)
     stack = ExitStack()
     try:
         conn = _admission_connection(path, writer_epoch, stack)

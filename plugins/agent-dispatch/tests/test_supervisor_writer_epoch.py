@@ -13,6 +13,7 @@ from typing import Any, cast
 import pytest
 
 from agent_dispatch.core_v2 import lane_runner
+from agent_dispatch.core_v2.admission import has_retained_legacy_work
 from agent_dispatch.core_v2.runtime import create_supervisor_v2
 from agent_dispatch.core_v2.store import TaskStoreV2
 from agent_dispatch.core_v2.supervisor import CycleReport, KeyedBridgeClient, SupervisorV2
@@ -200,3 +201,36 @@ def test_packaged_lane_refuses_unqualified_writer_selection(
             args, repo=None, emit=lambda _: pytest.fail("unqualified lane ran"), db_path=paths[0],
             machine="fixture", override_file=tmp_path / "overrides.json",
         )
+
+
+def test_selected_epoch_migrates_pre_marker_v2_ownership_before_classification(tmp_path: Path) -> None:
+    database, *sides = _seed_lane_stores(tmp_path)
+    repo = "example.invalid/fixture/queue"
+    with closing(TaskQueue(database)) as queue:
+        v2 = queue.create("older V2", repo=repo, labels=["v2"])
+        legacy = queue.create("legacy", repo=repo, labels=["legacy"])
+        assert isinstance(v2, Task) and isinstance(legacy, Task)
+        with queue._connect() as conn:
+            conn.execute("ALTER TABLE tasks ADD COLUMN lease_until REAL")
+            conn.execute("ALTER TABLE tasks ADD COLUMN execution_key TEXT")
+            conn.execute("ALTER TABLE task_attachments ADD COLUMN bridge_session_id TEXT")
+            conn.execute(
+                "UPDATE tasks SET status='started', owner='fixture-v2', execution_key='exec', lease_until=999 "
+                "WHERE id=?",
+                (v2.id,),
+            )
+            conn.execute(
+                "INSERT INTO task_attachments (task_id, session_id, bridge_session_id, attached_at) "
+                "VALUES (?, 'session-v2', 'session-v2', 12.0)",
+                (v2.id,),
+            )
+            conn.execute("UPDATE tasks SET status='started', owner='fixture-legacy' WHERE id=?", (legacy.id,))
+    for path in (database, *sides):
+        advance_writer_epoch(path, previous=None, successor=1)
+    epoch = QueueWriterEpoch(database, 1)
+    assert not has_retained_legacy_work(database, repo=repo, labels=["v2"], writer_epoch=epoch)
+    assert has_retained_legacy_work(database, repo=repo, labels=["legacy"], writer_epoch=epoch)
+    with closing(_supervisor_store(database, epoch)) as store:
+        task = store.get_task(v2.id)
+        assert task is not None and task.owner == "fixture-v2" and task.lease_until == 999
+        assert [attachment.bridge_session_id for attachment in store.list_active_attachments(repo=repo)] == ["session-v2"]
