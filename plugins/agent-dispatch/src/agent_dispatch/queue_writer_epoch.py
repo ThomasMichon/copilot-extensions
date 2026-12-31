@@ -34,6 +34,16 @@ def _namespace_lock(database: Path) -> Path:
     return database.with_name(f"{database.name}.writer-namespace.lock")
 
 
+def _cohort_seal(database: Path, attempt: str) -> Path:
+    return database.with_name(f".dispatch-writer-cohort-{attempt}")
+
+
+def enrollment_attempt_bytes(attempt: str) -> bytes:
+    if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", attempt) is None:
+        raise WriterEpochRefused("writer enrollment attempt is invalid")
+    return attempt.encode("ascii") + b"\n"
+
+
 def require_unenrolled_queue(database: Path) -> None:
     """Prevent ordinary startup from opening a queue with explicit epoch custody."""
     if sys.platform != "linux":
@@ -103,6 +113,27 @@ def _read(path: Path) -> tuple[int, tuple[int, int]]:
     return epoch, (device, inode)
 
 
+def _committed(fd: int, lock: Path, *, attempt: str | None = None) -> bool:
+    if sys.platform != "linux":
+        raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
+    marker = os.pread(fd, 68, 0)
+    cohort = re.fullmatch(rb"C ([a-zA-Z0-9_-]{1,64})\n", marker)
+    if cohort is None:
+        return marker == b"A" and attempt is None
+    binding = cohort[1].decode("ascii")
+    if attempt is not None and binding != attempt:
+        return False
+    seal = _cohort_seal(lock, binding)
+    seal_fd = _open_lock(seal, shared=True)
+    try:
+        if os.pread(seal_fd, 68, 0) != marker:
+            return False
+        os.fsync(seal_fd)
+        return True
+    finally:
+        os.close(seal_fd)
+
+
 def _sync_parent(path: Path) -> None:
     if sys.platform != "linux":
         raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
@@ -127,6 +158,26 @@ def _publish(path: Path, epoch: int, identity: tuple[int, int]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _reserve_cohort_member(lock: Path, contents: bytes, stack: ExitStack) -> int:
+    if sys.platform != "linux":
+        raise WriterEpochRefused("queue writer epochs are unavailable on this platform")
+    import fcntl
+
+    fd, filename = tempfile.mkstemp(prefix=".writer-cohort-member-", dir=lock.parent)
+    stack.callback(os.close, fd)
+    temporary = Path(filename)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.write(fd, contents) != len(contents):
+            raise WriterEpochRefused("writer enrollment marker is incomplete")
+        os.fsync(fd)
+        # A visible lock must never look like interrupted singleton initialization.
+        os.link(temporary, lock, follow_symlinks=False)
+    finally:
+        temporary.unlink()
+    return fd
+
+
 def advance_writer_epoch(database: Path, *, previous: int | None, successor: int) -> None:
     """Publish a new epoch only after every admitted queue operation releases custody."""
     if sys.platform != "linux" or (
@@ -148,7 +199,7 @@ def advance_writer_epoch(database: Path, *, previous: int | None, successor: int
         if previous is None:
             if committed != b"" or (os.path.lexists(state) and _read(state) != (successor, identity)):
                 raise WriterEpochRefused("queue writer epoch initialization is unconfirmed or complete")
-        elif committed != b"A" or _read(state) != (previous, identity):
+        elif not _committed(fd, lock) or _read(state) != (previous, identity):
             raise WriterEpochRefused("queue writer epoch changed")
         _publish(state, successor, identity)
         if previous is None:
@@ -181,7 +232,7 @@ def advance_enrolled_writer_epochs(
                 fd = _open_lock(lock, shared=False)
                 stack.callback(os.close, fd)
                 if (
-                    _database_identity(path) != identity or os.pread(fd, 2, 0) != b"A"
+                    _database_identity(path) != identity or not _committed(fd, lock)
                     or _read(state) != (previous, identity)
                 ):
                     raise WriterEpochRefused("writer transfer predecessor custody changed")
@@ -196,6 +247,63 @@ def advance_enrolled_writer_epochs(
             raise WriterEpochTransferUnconfirmed("writer transfer publication is unconfirmed") from None
 
 
+def enroll_writer_epochs(
+    databases: tuple[tuple[Path, tuple[int, int]], ...], *, generation: int,
+    attempt: str, authorize_enrollment: Callable[[], None],
+) -> None:
+    """Create the first markers only after the owner proves complete writer exclusion."""
+    if sys.platform != "linux" or (
+        type(generation) is not int or not 1 <= generation < 10**19
+        or not databases or len({identity for _, identity in databases}) != len(databases)
+        or len({path for path, _ in databases}) != len(databases)
+        or len({path.parent for path, _ in databases}) != 1
+    ):
+        raise WriterEpochRefused("writer enrollment requires a distinct canonical database set")
+    contents = b"C " + enrollment_attempt_bytes(attempt)
+    seal = _cohort_seal(databases[0][0], attempt)
+    plans: list[tuple[Path, Path, tuple[int, int]]] = []
+    try:
+        if os.path.lexists(seal):
+            raise WriterEpochRefused("writer cohort attempt is already reserved")
+        for database, identity in sorted(databases):
+            lock = _lock_file(database)
+            require_unenrolled_queue(database)
+            if _database_identity(database) != identity:
+                raise WriterEpochRefused("writer enrollment database identity changed")
+            plans.append((database, lock, identity))
+    except OSError:
+        raise WriterEpochRefused("writer enrollment database set is unavailable") from None
+    authorize_enrollment()
+    with ExitStack() as stack:
+        try:
+            import fcntl
+
+            # Reserve the attempt before any member is bound to it; a different
+            # set cannot complete this seal even after interrupted publication.
+            seal_fd = os.open(seal, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            stack.callback(os.close, seal_fd)
+            fcntl.flock(seal_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            opened = []
+            for database, lock, identity in plans:
+                fd = _reserve_cohort_member(lock, contents, stack)
+                state = lock.with_suffix("")
+                if (
+                    not os.path.samestat(os.fstat(fd), lock.lstat())
+                    or os.path.lexists(state) or _database_identity(database) != identity
+                ):
+                    raise WriterEpochRefused("writer enrollment custody changed")
+                opened.append((state, identity))
+            for state, identity in opened:
+                _publish(state, generation, identity)
+            # No individual marker admits checkout until every member is durable.
+            if os.write(seal_fd, contents) != len(contents):
+                raise WriterEpochRefused("writer cohort seal is incomplete")
+            os.fsync(seal_fd)
+            _sync_parent(seal)
+        except (OSError, WriterEpochRefused):
+            raise WriterEpochTransferUnconfirmed("writer enrollment publication is unconfirmed") from None
+
+
 @contextmanager
 def hold_queue_replacement(database: Path, *, expected_epoch: int) -> Iterator[None]:
     """Serialize a separately authorized namespace change against queue checkout."""
@@ -205,7 +313,7 @@ def hold_queue_replacement(database: Path, *, expected_epoch: int) -> Iterator[N
     fd = _open_lock(lock, shared=False)
     try:
         try:
-            if os.pread(fd, 2, 0) != b"A" or _read(lock.with_suffix("")) != (
+            if not _committed(fd, lock) or _read(lock.with_suffix("")) != (
                 expected_epoch, _database_identity(database),
             ):
                 raise WriterEpochRefused("queue replacement writer epoch changed")
@@ -237,6 +345,14 @@ class QueueWriterLease:
             same = False
         if not same:
             raise WriterEpochRefused("queue writer database changed")
+
+    def confirm_first_enrollment(self, attempt: str, identity: tuple[int, int]) -> None:
+        info = os.fstat(self.database_fd)
+        if (info.st_dev, info.st_ino) != identity or not _committed(
+            self.lock_fd, _lock_file(self.database), attempt=attempt,
+        ):
+            raise WriterEpochRefused("queue writer first-enrollment custody does not match")
+        self.verify_database()
 
     def close(self) -> None:
         try:
@@ -273,7 +389,7 @@ class QueueWriterEpoch:
             # Closing a normal fd on this inode can drop SQLite's process locks.
             database_fd = os.open(self.database, path_flag | os.O_NOFOLLOW)
             info = os.fstat(database_fd)
-            if os.pread(fd, 2, 0) != b"A" or _read(lock.with_suffix("")) != (
+            if not _committed(fd, lock) or _read(lock.with_suffix("")) != (
                 self.generation, (info.st_dev, info.st_ino),
             ) or not stat.S_ISREG(info.st_mode):
                 raise WriterEpochRefused("stale queue writer epoch")
