@@ -345,16 +345,34 @@ def ordinary_type_query(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool
 
 
 def _ordinary_path_result(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
-    parent = parents.get(call)
-    if isinstance(parent, ast.Attribute):
-        if parent.attr.startswith("__"):
-            return False
-        use = parents.get(parent)
-        return not isinstance(use, ast.Call) or use.func is not parent or _ordinary_path_result(use, parents)
+    child: ast.AST = call
+    parent = parents.get(child)
+    while (
+        isinstance(parent, (ast.Attribute, ast.Subscript)) and parent.value is child
+        or isinstance(parent, ast.Call) and parent.func is child
+    ):
+        if isinstance(parent, (ast.Attribute, ast.Subscript)):
+            if not isinstance(parent.ctx, ast.Load):
+                return False
+            if isinstance(parent, ast.Attribute) and parent.attr.startswith("__"):
+                return False
+        child, parent = parent, parents.get(parent)
     return not (
         isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
         and parent.func.id in {"type", "vars", "getattr", "setattr", "delattr"}
     )
+
+
+def _argparse_member_use(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST]) -> bool:
+    child: ast.AST = node
+    parent = parents.get(child)
+    if isinstance(parent, ast.Call) and parent.func is child:
+        return _ordinary_path_result(parent, parents)
+    while isinstance(parent, (ast.Tuple, ast.Subscript, ast.BinOp)):
+        child, parent = parent, parents.get(parent)
+    if isinstance(parent, (ast.arg, ast.AnnAssign)):
+        return parent.annotation is child
+    return isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent.returns is child
 
 
 def _path_type_use(
@@ -429,6 +447,8 @@ def native_namespace_allowed(
         return isinstance(node, ast.Name) or not owned
     if targets & _PATH_CLASSES:
         return _path_type_use(node, parents, path, aliases)
+    if any(target.startswith("argparse.") and target != "argparse.SUPPRESS" for target in owned):
+        return _argparse_member_use(node, parents)
     parent = parents.get(node)
     if "sys.modules" in targets:
         return (
@@ -464,7 +484,7 @@ def native_namespace_allowed(
         and isinstance(parent.args[1].value, str) and not parent.args[1].value.startswith("__")
         and all(
             f"{target}.{parent.args[1].value}" not in _PATH_NAMESPACES | _PATH_CLASSES | {"sys.modules"}
-            and target != "os.path"
+            and target not in {"argparse", "os.path"}
             for target in targets & _PATH_NAMESPACES
         )
     )

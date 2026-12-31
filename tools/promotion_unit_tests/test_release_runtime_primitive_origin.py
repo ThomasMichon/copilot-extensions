@@ -187,6 +187,10 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     "import pathlib\npath_class = pathlib.PureWindowsPath",
     "import pathlib\nnative_os = pathlib.os",
     "from pathlib import os as native_os\nnative_os.path.abspath = replacement",
+    "method_metadata = Path().with_name.__globals__",
+    "method_metadata = Path().with_name.__func__.__code__",
+    "import argparse\nParser = argparse.ArgumentParser",
+    "from argparse import ArgumentParser as RegisteredParser\nParser = RegisteredParser",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
