@@ -310,7 +310,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
     def _occ(seed_val: object, extra_val: object) -> tuple[dead_pane_recovery.PaneOccupancy, str | None]:
         return dead_pane_recovery.check_embody_occupancy_gate(
             wt_id, make_new=make_new, anchor_mode=anchor_mode, fresh=bool(getattr(args, "fresh", False)),
-            seed=seed_val, acquisition=acquisition, extra=extra_val,
+            seed=seed_val, acquisition=acquisition, extra=extra_val, yaml_path=cfg.tracking_dir() / f"{wt_id}.yaml",
         )
 
     initial_occupancy, occ_err = _occ(getattr(args, "seed", None), getattr(args, "bridge_seed_operation", None))
@@ -327,6 +327,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
 
     record = None
     profile_resume = None
+    dead_pane_preflight_at: float | None = None
     selection = profile_assignment.LaunchProfileSelection(profile=None)
     explicit_seed = bool(seed)
     if not already:
@@ -342,6 +343,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 return output._json_error(backend_error, exit_code=3)
             try:
                 profile_resume = embody_resume.resume_target(args, record, seed, make_new=make_new)
+                dead_pane_preflight_at = time.monotonic() if dead_pane_present else None
                 if dead_pane_present and (refusal_reason := dead_pane_recovery.check_dead_pane_recovery_safety(
                     record, yaml_path=cfg.tracking_dir() / f"{wt_id}.yaml",
                     resume_target=profile_resume, occupancy=initial_occupancy,
@@ -533,9 +535,9 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
                 native_seed_id=native_seed_id,
             )
         retiring_dead_pane = admitted_occupancy.status == "all-dead"
-        if retiring_dead_pane and not dead_pane_recovery.embody_dead_pane_target_matches(
+        if retiring_dead_pane and (dead_pane_preflight_at is None or (time.monotonic() - dead_pane_preflight_at) > 1.0 or not dead_pane_recovery.embody_dead_pane_target_matches(
             dead_pane_present=dead_pane_present, record=record, admitted_record=admitted_record, profile_resume=profile_resume, admitted_resume=admitted_resume, initial_occupancy=initial_occupancy, admitted_occupancy=admitted_occupancy,
-        ): return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: dead-pane-target-changed-retry-preflight", exit_code=3)
+        )): return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: dead-pane-target-changed-retry-preflight", exit_code=3)
         if retiring_dead_pane and (refusal_reason := dead_pane_recovery.check_dead_pane_recovery_safety(admitted_record, yaml_path=record_path, resume_target=admitted_resume, occupancy=admitted_occupancy, fast_fenced=True)):
             return output._json_error(f"cannot recover dead PSMux pane for wt-{wt_id}: {refusal_reason}", exit_code=3)
         if head_refusal := embody_resume.live_head_refusal(admitted_resume, wt_id):
@@ -562,11 +564,9 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         except (OSError, ValueError) as exc:
             return output._json_error(f"Could not prepare launch-owned setup: {exc}", exit_code=3)
         if retiring_dead_pane:
-            retired, retire_reason = dead_pane_recovery.retire_dead_psmux_session(
-                wt_id, expected_incarnation=admitted_occupancy.incarnation, expected_pane_ids=frozenset(admitted_occupancy.pane_ids), namespace_verified=True,
-            )
-            if not retired:
-                return output._json_error(f"could not safely retire dead PSMux pane for wt-{wt_id}: {retire_reason}", exit_code=3)
+            with dead_pane_recovery.retirement_marker(record_path):
+                retired, retire_reason = dead_pane_recovery.retire_dead_psmux_session(wt_id, expected_incarnation=admitted_occupancy.incarnation, expected_pane_ids=frozenset(admitted_occupancy.pane_ids), namespace_verified=True)
+            if not retired: return output._json_error(f"could not safely retire dead PSMux pane for wt-{wt_id}: {retire_reason}", exit_code=3)
             target.update(dead_pane_recovered=True)
         target.update(launch_attempted=True, resume_session=resume_target)
         result = sessions.mux_new_session(wt_id, work_dir, mux_command, embody_receipt.launch_environment(target, env))

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 import json
-from pathlib import PureWindowsPath
+import os
+from pathlib import Path, PureWindowsPath
 import re
+import time
 from typing import Any
 
 from agent_remote_driver import mux_inventory as mux_inventory
@@ -203,6 +206,60 @@ def check_other_namespace_conflict(
     return None
 
 
+def retirement_marker_path(yaml_path: Path) -> Path:
+    return yaml_path.parent / f".{yaml_path.stem}.dead-pane-retire.json"
+
+
+def retirement_in_progress(yaml_path: Path | None, *, pid_running: Any = None) -> bool:
+    """True while another live process is actively retiring a dead pane for ``yaml_path``."""
+    if yaml_path is None:
+        return False
+    marker = retirement_marker_path(yaml_path)
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    pid = data.get("pid")
+    started = data.get("started_at")
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(started, (int, float)):
+        return False
+    if time.time() - float(started) > 60.0:
+        return False
+    if pid == os.getpid():
+        return False
+    if pid_running is None:
+        from . import dead_pane_recovery
+
+        pid_running = dead_pane_recovery._pane_pid_running
+    return bool(pid_running(pid))
+
+
+@contextmanager
+def retirement_marker(yaml_path: Path | None) -> Iterator[None]:
+    """Advertise in-progress dead-pane retirement so concurrent ``embody`` never reuses the exit helper."""
+    if yaml_path is None:
+        yield
+        return
+    marker = retirement_marker_path(yaml_path)
+    wrote = False
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"pid": os.getpid(), "started_at": time.time()}), encoding="utf-8")
+        wrote = True
+    except OSError:
+        wrote = False
+    try:
+        yield
+    finally:
+        if wrote:
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+
+
 def supports_automatic_restore(
     command: list[str],
     record_path: Any,
@@ -280,6 +337,8 @@ def prepare_restore_under_admission(
     expected_record: Any | None = None,
     expected_dead_incarnation: str | None = None,
     expected_dead_panes: list[str] | None = None,
+    preflight_monotonic: float | None = None,
+    max_preflight_age_s: float = 1.0,
     prepared: Any | None = None,
 ) -> tuple[Any | None, dict[str, Any], Any | None, dict[str, Any] | None]:
     """Hold ``launch_admission.guard`` across bounded revalidation, durable receipt reservation, and retirement."""
@@ -295,6 +354,15 @@ def prepare_restore_under_admission(
             "resume_epoch": resume_epoch, "reason": "launch_admission_busy",
         }
     try:
+        if (
+            preflight_monotonic is not None
+            and (time.monotonic() - preflight_monotonic) > max_preflight_age_s
+        ):
+            return None, {}, None, {
+                "worktree_id": worktree_id, "head_session_id": head_id, "eligible": False,
+                "ok": False, "restored": False, "dry_run": False,
+                "resume_epoch": resume_epoch, "reason": "owner_evidence_stale_retry_preflight",
+            }
         try:
             fresh = tracking.load_record(yaml_path)
         except FileNotFoundError:
@@ -375,16 +443,17 @@ def prepare_restore_under_admission(
             def _on_confirmed_refused() -> None:
                 dispatch_state["confirmed_refused"] = True
 
-            retired, retire_reason = retire_fn(
-                worktree_id,
-                expected_incarnation=dead_incarnation,
-                expected_pane_ids=frozenset(str(p) for p in dead_panes),
-                observe_mux=observe_mux,
-                kill_pane=kill_pane,
-                namespace_verified=True,
-                on_before_dispatch=_on_before_dispatch,
-                on_confirmed_refused=_on_confirmed_refused,
-            )
+            with retirement_marker(yaml_path if isinstance(yaml_path, Path) else Path(yaml_path)):
+                retired, retire_reason = retire_fn(
+                    worktree_id,
+                    expected_incarnation=dead_incarnation,
+                    expected_pane_ids=frozenset(str(p) for p in dead_panes),
+                    observe_mux=observe_mux,
+                    kill_pane=kill_pane,
+                    namespace_verified=True,
+                    on_before_dispatch=_on_before_dispatch,
+                    on_confirmed_refused=_on_confirmed_refused,
+                )
             if not retired:
                 if dispatch_state["receipt_error"]:
                     store.release_if_detail(

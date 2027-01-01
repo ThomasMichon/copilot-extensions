@@ -1391,4 +1391,50 @@ def test_round6_bash_c_refusal_3phase_receipt_target_pinning_and_dry_run_native_
     assert dry_unsup["ok"] is False and dry_unsup["reason"] == "automatic_restore_native_setup_unsupported"
 
 
+def test_round7_concurrent_retirement_marker_blocks_false_reuse_and_fenced_owner_revalidation(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import dead_pane_args
+
+    # 1. In-progress dead-pane retirement marker makes a concurrent embody refuse instead of reusing the transient exit helper!
+    rec, yaml_path = _setup_embody_fixture(monkeypatch, tmp_path)
+    marker = dead_pane_args.retirement_marker_path(yaml_path)
+    marker.write_text(json.dumps({"pid": 999998, "started_at": 9999999999.0}), encoding="utf-8")
+    monkeypatch.setattr(dpr, "_pane_pid_running", lambda pid: pid == 999998)
+    # Even if the mux observer reports a transiently "live" exit helper, concurrent embody MUST refuse!
+    monkeypatch.setattr(
+        dpr, "embody_mux_occupancy",
+        lambda _w: dpr.PaneOccupancy(status="live", incarnation="$1:100", clients=0, panes=(Pane("%0", False, True, ""),)),
+    )
+    rc = handoff_cli.cmd_embody(_embody_args())
+    assert rc == 3
+    out = json.loads(capfd.readouterr().out)
+    assert out["ok"] is False and "dead-pane-retirement-in-progress" in out["error"]
+    marker.unlink()
+
+    # 2. Fenced restore-mux revalidates Bridge/Copilot ownership at admission even when preflight saw none!
+    repo = SimpleNamespace(worktree_root=str(tmp_path / "worktrees"), anchor=str(tmp_path / "anchor"), name="demo")
+    fake_cfg = SimpleNamespace(repos={"demo": repo}, default_repo=repo, copilot_profiles=[], profile_assignment=None)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a, **_k: yaml_path.parent)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: fake_cfg)
+    monkeypatch.setattr(tracking, "_repo_for_record", lambda *_a, **_k: repo)
+    bridge_calls = [set(), {rec.worktree_id}]
+    rstore = restore.RestoreReceiptStore(tmp_path / "receipts-r7")
+    res = restore.restore_worktree_mux(
+        rec.worktree_id,
+        resume_epoch=110,
+        receipts=rstore,
+        observe_mux=lambda _s: Observation("absent"),
+        check_liveness=lambda _sid: "dead",
+        has_conversation=lambda _sid: True,
+        find_bound_copilots=lambda _w, _p: [],
+        find_bridge_worktrees=lambda: bridge_calls.pop(0) if bridge_calls else {rec.worktree_id},
+        launcher=lambda *_a: pytest.fail("must not launch when Bridge took ownership before admission"),
+    )
+    assert res["ok"] is False and res["reason"] == "active_bridge_owner_present"
+
+
+
 

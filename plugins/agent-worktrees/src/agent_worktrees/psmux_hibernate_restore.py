@@ -252,24 +252,23 @@ def evaluate_worktree_for_restore(
         return {**base, "reason": "live_orphaned_cli_head"}
     if liveness != "dead":
         return {**base, "reason": "head_liveness_unverified"}
-    if not fast_fenced:
-        registered_sids = [item.session_id for item in (record.sessions or ()) if item.session_id]
-        try:
-            bound = (
-                _default_bound_copilots(record.worktree_id, record.worktree_path, session_ids=registered_sids or None)
-                if find_bound_copilots is _default_bound_copilots
-                else find_bound_copilots(record.worktree_id, record.worktree_path)
-            )
-        except Exception:
-            return {**base, "reason": "process_owner_unverified"}
-        if bound:
-            return {**base, "reason": "active_owner_present"}
-        try:
-            bridge_live = find_bridge_worktrees()
-        except Exception:
-            return {**base, "reason": "bridge_owner_unverified"}
-        if record.worktree_id in bridge_live:
-            return {**base, "reason": "active_bridge_owner_present"}
+    registered_sids = [item.session_id for item in (record.sessions or ()) if item.session_id]
+    try:
+        bound = (
+            _default_bound_copilots(record.worktree_id, record.worktree_path, session_ids=registered_sids or None)
+            if find_bound_copilots is _default_bound_copilots
+            else find_bound_copilots(record.worktree_id, record.worktree_path)
+        )
+    except Exception:
+        return {**base, "reason": "process_owner_unverified"}
+    if bound:
+        return {**base, "reason": "active_owner_present"}
+    try:
+        bridge_live = find_bridge_worktrees()
+    except Exception:
+        return {**base, "reason": "bridge_owner_unverified"}
+    if record.worktree_id in bridge_live:
+        return {**base, "reason": "active_bridge_owner_present"}
     return {**base, "eligible": True, "reason": "qualified_for_same_head_restore", "head_session_id": head_id, **dead_mux_info}
 
 
@@ -457,6 +456,7 @@ def restore_worktree_mux(
             effective_snapshot = _load_durable_snapshot(
                 worktree_id, project=effective_project or record.repo,
             )
+        preflight_at = time.monotonic()
         decision = evaluate_worktree_for_restore(
             record, yaml_path=yaml_path, snapshot=effective_snapshot,
             managed_mux_live=managed_mux_live, observe_mux=observe_mux,
@@ -528,6 +528,7 @@ def restore_worktree_mux(
                     expected_record=record if use_default_launcher else None,
                     expected_dead_incarnation=decision.get("dead_mux_incarnation"),
                     expected_dead_panes=decision.get("dead_mux_panes"),
+                    preflight_monotonic=preflight_at,
                     prepared=prepared,
                 )
                 if early is not None or fresh is None:

@@ -60,6 +60,8 @@ from .dead_pane_args import (
     check_other_namespace_conflict as check_other_namespace_conflict,
     check_prepared_native_arguments as check_prepared_native_arguments,
     embody_dead_pane_target_matches as embody_dead_pane_target_matches,
+    retirement_in_progress as retirement_in_progress,
+    retirement_marker as retirement_marker,
     supports_automatic_restore as supports_automatic_restore,
 )
 from .session_end_helpers import parse_psmux_major_minor
@@ -578,8 +580,6 @@ def check_dead_pane_recovery_safety(
         namespace=namespace,
     ):
         return pid_reason
-    if fast_fenced:
-        return None
     registered_sids = [
         item.session_id for item in (getattr(record, "sessions", None) or ()) if item.session_id
     ]
@@ -600,6 +600,8 @@ def check_dead_pane_recovery_safety(
         return "bridge-owner-unverified"
     if record.worktree_id in bridge_live:
         return "active-bridge-owner"
+    if fast_fenced:
+        return None
     worktree_path = getattr(record, "worktree_path", "")
     if not worktree_path or not Path(worktree_path).is_dir():
         return "missing-worktree-path"
@@ -948,8 +950,11 @@ def evaluate_restore_present_mux(
 
 
 def check_embody_occupancy_gate(
-    wt_id: str, *, make_new: bool, anchor_mode: bool, fresh: bool, seed: object, acquisition: object, extra: object = None,
+    wt_id: str, *, make_new: bool, anchor_mode: bool, fresh: bool, seed: object, acquisition: object, extra: object = None, yaml_path: Path | None = None,
 ) -> tuple[PaneOccupancy, str | None]:
+    if retirement_in_progress(yaml_path):
+        occ = PaneOccupancy(status="unknown", reason="dead-pane-retirement-in-progress")
+        return occ, embody_unknown_occupancy_error(wt_id, occ)
     occ = embody_mux_occupancy(wt_id)
     if occ.status == "unknown":
         return occ, embody_unknown_occupancy_error(wt_id, occ)
@@ -963,7 +968,8 @@ def prepare_restore_under_admission(
     receipt_error_cls: type[Exception], evaluate: Callable[[tracking.WorktreeRecord], dict[str, Any]],
     observe_mux: Callable[..., Observation], kill_pane: Callable[..., bool] | None,
     expected_record: tracking.WorktreeRecord | None = None, expected_dead_incarnation: str | None = None,
-    expected_dead_panes: list[str] | None = None, prepared: Any | None = None,
+    expected_dead_panes: list[str] | None = None, preflight_monotonic: float | None = None,
+    prepared: Any | None = None,
 ) -> tuple[tracking.WorktreeRecord | None, dict[str, Any], Any | None, dict[str, Any] | None]:
     from . import dead_pane_args
 
@@ -971,7 +977,7 @@ def prepare_restore_under_admission(
         worktree_id, yaml_path, head_id, resume_epoch, store=store, receipt_error_cls=receipt_error_cls,
         evaluate=evaluate, observe_mux=observe_mux, kill_pane=kill_pane, retire_fn=retire_dead_psmux_session,
         expected_record=expected_record, expected_dead_incarnation=expected_dead_incarnation,
-        expected_dead_panes=expected_dead_panes, prepared=prepared,
+        expected_dead_panes=expected_dead_panes, preflight_monotonic=preflight_monotonic, prepared=prepared,
     )
 
 
