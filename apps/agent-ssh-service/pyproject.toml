@@ -12,8 +12,7 @@ exclude-newer = "7 days"
 "fleet-manager" = { "path" = "libs/fleet-manager" }
 
 [tool.copilot-extensions.application-sources]
-fleet-manager = "standalone:fleet-manager"
-agent-ssh = "agent-ssh"
+"agent-ssh" = "agent-ssh"
 
 [project]
 name = "agent-ssh-service"
