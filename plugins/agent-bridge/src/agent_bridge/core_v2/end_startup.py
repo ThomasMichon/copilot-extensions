@@ -567,11 +567,12 @@ async def retry_transferred_end(
         if fence is not None and (fence.phase != "stopping" or fence.receipt != receipt):
             return "session-end-preparation-custody-pending"
         current = facade._registry.get(sid)
-        owner = _claim_dead_preparation(store, op, current.venue_id if current is not None else None)
-        if owner is None:
-            return None
+        guard = facade._exact_end_recovery_guard
         try:
-            if _finish_transferred(facade, sid, op, owner):
+            owner = _claim_dead_preparation(store, op, current.venue_id if current is not None else None, guard)
+            if owner is None:
+                return None
+            if _finish_transferred(facade, sid, op, owner, guard):
                 return "session-end-unsent-cleanup-complete; retry the same end"
         except Exception:
             log.warning("Transferred exact-end cleanup deferred for %s", sid, exc_info=True)

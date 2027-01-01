@@ -259,6 +259,31 @@ async def test_overlapping_drain_refuses_success_after_gate_owner_rolls_back(
 
 
 @pytest.mark.asyncio
+async def test_ordinary_drain_cannot_interrupt_turns_during_private_drain(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    facade, db = reopen_facade(_FakeTransport())
+    legacy = facade.legacy_manager
+    interrupts = AsyncMock()
+    monkeypatch.setattr(legacy, "_cancel_turns_on_redeploy", True)
+    monkeypatch.setattr(facade, "_v2_running_session_ids_async", AsyncMock(return_value=["active"]))
+    monkeypatch.setattr(facade.engine, "get_actor", lambda _: SimpleNamespace(
+        driver=None, reattached_host=False, interrupt=interrupts,
+    ))
+    legacy.set_private_draining(True)
+    revision = legacy.drain_gate_revision
+    try:
+        assert (await facade.drain(timeout=0))["reason"] == "drain_gate_changed"
+        assert legacy.is_draining and legacy.drain_gate_revision == revision
+        interrupts.assert_not_awaited()
+    finally:
+        legacy.set_private_draining(False)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_child_exit_keeps_pending_exact_end_and_queue_until_receipt_settles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1512,6 +1537,81 @@ async def test_transferred_startup_preparation_retries_cleanup_in_the_same_proce
         assert not db.exact_end_worktree_held(sid) and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_same_key_retry_cannot_reclaim_an_orphan_after_writer_demotion(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    from agent_bridge.core_v2 import stop_forward_custody
+    from agent_bridge.core_v2.end_startup import retry_transferred_end
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, key = "demoted-keyed-retry", "old-end"
+    scope = f"session:{sid}"
+    prior_birth: dict[str, object] = {"fixture": "exited-preparer"}
+    refused = False
+
+    @contextmanager
+    def writer_guard() -> Any:
+        nonlocal refused
+        refused = True
+        raise TransportUnavailableError("writer-demoted")
+        yield
+
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        store = facade.engine._store
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop")
+        assert store.reserve_end_preparation(
+            scope=scope, alternate=f"unkeyed-end:{sid}", dedup_key=key, owner="old", birth=prior_birth,
+        )
+        assert facade._retain_end_worktree(sid, receipt=(scope, key))
+        before = store.get(scope=scope, dedup_key=key)
+        facade._exact_end_recovery_guard = writer_guard
+        monkeypatch.setattr(stop_forward_custody, "stop_preparer_absent", lambda item: item == prior_birth)
+        assert await retry_transferred_end(facade, sid, (scope, key)) == "session-end-preparation-custody-pending"
+        assert refused and store.get(scope=scope, dedup_key=key) == before
+        assert db.exact_end_worktree_held(sid) and transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_end_refuses_when_legacy_managed_queue_read_is_unavailable(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    try:
+        sid = (await facade.start_session(session_id="unreadable-idle-queue", cwd=str(tmp_path))).session_id
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None and actor.driver is not None
+        execute_read = db.execute_read
+
+        def fail_queue(query: str, *args: Any, **kwargs: Any) -> Any:
+            if "SELECT created_at FROM pending_prompts" in query:
+                raise sqlite3.OperationalError("fixture: managed queue unavailable")
+            return execute_read(query, *args, **kwargs)
+
+        async with _running_incumbent() as incumbent:
+            cast(Any, actor.driver).acp_client = incumbent
+            with monkeypatch.context() as failing:
+                failing.setattr(db, "execute_read", fail_queue)
+                with pytest.raises(TransportUnavailableError, match="session-end-managed-queue-unconfirmed"):
+                    await facade.end_session_if_idle(sid, dedup_key="same-end")
+            assert transport.stop_calls == 0 and not db.exact_end_worktree_held(sid)
+            assert (await facade.end_session_if_idle(sid, dedup_key="same-end")).status.value == "ended"
+            assert transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
         db.close()
 
 

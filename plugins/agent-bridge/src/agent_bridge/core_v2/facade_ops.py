@@ -663,15 +663,15 @@ class _FacadeOpsMixin:
         cancel_mode = bool(getattr(facade._legacy, "_cancel_turns_on_redeploy", False))
         deadline = time.monotonic() + max(0.0, float(timeout))
 
-        set_draining = getattr(facade._legacy, "set_draining", None)
-        owned_gate = expected_gate = None
-        if callable(set_draining):
-            with contextlib.suppress(Exception):
-                prior = getattr(facade._legacy, "drain_gate_revision", None)
-                set_draining(True, reason=reason, source=source)
-                expected_gate = getattr(facade._legacy, "drain_gate_revision", None)
-                if expected_gate != prior:
-                    owned_gate = expected_gate
+        prior = facade._legacy.drain_gate_revision
+        try:
+            facade._legacy.set_draining(True, reason=reason, source=source)
+        except RuntimeError:
+            return drain_gate_changed()
+        expected_gate = facade._legacy.drain_gate_revision
+        if not facade._legacy.ordinary_drain_gate_matches(expected_gate):
+            return drain_gate_changed()
+        owned_gate = expected_gate if expected_gate != prior else None
 
         v2_preserved: list[str] = []
         if cancel_mode:
@@ -687,7 +687,7 @@ class _FacadeOpsMixin:
                         or bool(getattr(client, "adopted_hosted_turn", False))
                         or actor.reattached_host
                     )
-                    if expected_gate is not None and not facade._legacy.ordinary_drain_gate_matches(expected_gate):
+                    if not facade._legacy.ordinary_drain_gate_matches(expected_gate):
                         return drain_gate_changed()
                     try:
                         await actor.interrupt(force=force_adopted)
@@ -746,7 +746,7 @@ class _FacadeOpsMixin:
             if owned_gate is not None and facade._legacy.ordinary_drain_gate_matches(owned_gate):
                 facade.set_draining(False, source="exact-end-retirement-refusal")
             return refusal
-        if expected_gate is not None and not facade._legacy.ordinary_drain_gate_matches(expected_gate):
+        if not facade._legacy.ordinary_drain_gate_matches(expected_gate):
             return drain_gate_changed()
         return legacy_result
 

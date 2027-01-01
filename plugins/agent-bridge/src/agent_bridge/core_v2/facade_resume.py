@@ -739,7 +739,7 @@ class _FacadeResumeMixin:
         if busy or (check_persisted and (
             facade._has_active_turn_task(sid)
             or facade._registry.count_pending_prompts(sid) > 0
-            or facade._oldest_legacy_managed_created_at(sid) is not None
+            or facade._oldest_legacy_managed_created_at(sid, strict=True) is not None
             or facade._registry.peek_next_admitted_turn(sid) is not None
             or bool(facade._registry.list_pending_receipt_turns(sid))
             or sid in facade._adopted_hosts

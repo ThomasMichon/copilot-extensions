@@ -362,7 +362,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             reaped += 1
         return reaped
 
-    def _oldest_legacy_managed_created_at(self, session_id: str) -> float | None:
+    def _oldest_legacy_managed_created_at(self, session_id: str, *, strict: bool = False) -> float | None:
         """Return the ``created_at`` of the oldest queued managed message for ``session_id``."""
         facade = cast("CoreV2SessionFacade", self)
         db = facade._legacy_db()
@@ -375,7 +375,11 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 (session_id,),
             )
             return float(rows[0]["created_at"]) if rows else None
-        except Exception:
+        except Exception as exc:
+            if strict:
+                from .transports import TransportUnavailableError
+
+                raise TransportUnavailableError("session-end-managed-queue-unconfirmed") from exc
             return None
 
     def _list_legacy_managed_queue(self, session_id: str) -> list[dict[str, Any]]:
