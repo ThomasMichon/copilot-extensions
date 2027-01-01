@@ -47,7 +47,15 @@ from agent_bridge.federation_wire import (
 )
 
 
-def _write_conduit(path: Path, *, origin: str, host: str, port: int, now: float) -> None:
+def _write_conduit(
+    path: Path,
+    *,
+    origin: str,
+    host: str,
+    port: int,
+    now: float,
+    generation: str = "gen-1",
+) -> None:
     path.write_text(
         json.dumps({
             "schema": CONDUIT_SCHEMA,
@@ -55,12 +63,50 @@ def _write_conduit(path: Path, *, origin: str, host: str, port: int, now: float)
             "gateway_origin": origin,
             "connect_host": host,
             "connect_port": port,
-            "generation": "gen-1",
+            "generation": generation,
             "state": "ready",
             "expires_at": now + 8.0,
         }),
         encoding="utf-8",
     )
+
+
+async def _start_tcp_forwarder(
+    target_host: str, target_port: int,
+) -> tuple[asyncio.AbstractServer, int, list[asyncio.StreamWriter]]:
+    """Minimal loopback TCP forwarder simulating a distinct conduit endpoint."""
+    writers: list[asyncio.StreamWriter] = []
+
+    async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        except (OSError, asyncio.CancelledError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except OSError:
+                pass
+
+    async def _handle(
+        client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            up_r, up_w = await asyncio.open_connection(target_host, target_port)
+        except OSError:
+            client_w.close()
+            return
+        writers.extend([client_w, up_w])
+        t1 = asyncio.create_task(_pipe(client_r, up_w))
+        t2 = asyncio.create_task(_pipe(up_r, client_w))
+        await asyncio.gather(t1, t2, return_exceptions=True)
+
+    srv = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    sock = srv.sockets[0]
+    port = int(sock.getsockname()[1])
+    return srv, port, writers
 
 
 class _SharedGatewayBridgeRig:
@@ -544,47 +590,106 @@ def test_hub_gateway_adapter_retries_transient_conduit_and_recovers(tmp_path: Pa
                 assert not task.done()
                 assert adapter.connected is None or not adapter.connected.is_set()
 
-                # Now publish a fresh ready conduit and verify the Hub connects automatically.
+                # Publish forwarder A (distinct loopback port) and verify Hub connects.
                 parsed = urlsplit(rig.origin)
                 assert parsed.hostname is not None and parsed.port is not None
-                _write_conduit(
-                    delayed_conduit,
-                    origin=rig.origin,
-                    host=parsed.hostname,
-                    port=parsed.port,
-                    now=time.time(),
+                srv_a, port_a, writers_a = await _start_tcp_forwarder(
+                    parsed.hostname, parsed.port,
                 )
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline:
-                    ev = adapter.connected
-                    if ev is not None and ev.is_set():
-                        break
-                    await asyncio.sleep(0.05)
-                assert adapter.connected is not None and adapter.connected.is_set()
-                caller = GatewayHubCallerClient(rig.client_cfg("bridge-caller", use_conduit=False))
-                health = await caller.health()
-                assert health.status == 200
-                assert health.json()["hub_id"] == "hub-conduit-retry"
+                srv_b: asyncio.AbstractServer | None = None
+                writers_b: list[asyncio.StreamWriter] = []
+                try:
+                    _write_conduit(
+                        delayed_conduit,
+                        origin=rig.origin,
+                        host="127.0.0.1",
+                        port=port_a,
+                        now=time.time(),
+                        generation="gen-a",
+                    )
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        ev = adapter.connected
+                        if ev is not None and ev.is_set():
+                            break
+                        await asyncio.sleep(0.05)
+                    assert adapter.connected is not None and adapter.connected.is_set()
+                    caller = GatewayHubCallerClient(
+                        rig.client_cfg("bridge-caller", use_conduit=False),
+                    )
+                    health = await caller.health()
+                    assert health.status == 200
+                    assert health.json()["hub_id"] == "hub-conduit-retry"
 
-                # 2. Conduit rollover from an already-connected Hub switches immediately on reconnect.
-                # Point conduit at a closed port, drop the active channel, then publish the live port
-                # and verify the Hub reconnects cleanly on its next attempt.
-                first_channel = rig.state.channels["bridge"]
-                _write_conduit(
-                    delayed_conduit,
-                    origin=rig.origin,
-                    host=parsed.hostname,
-                    port=parsed.port,
-                    now=time.time() + 1.0,
-                )
-                await first_channel.close("conduit-rollover-test")
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline:
-                    cur = rig.state.channels.get("bridge")
-                    if cur is not None and cur is not first_channel:
-                        break
-                    await asyncio.sleep(0.05)
-                assert rig.state.channels.get("bridge") is not first_channel
+                    # 2. Conduit rollover to a distinct forwarder B while retiring forwarder A.
+                    first_channel = rig.state.channels["bridge"]
+                    srv_b, port_b, writers_b = await _start_tcp_forwarder(
+                        parsed.hostname, parsed.port,
+                    )
+                    assert port_b != port_a
+                    _write_conduit(
+                        delayed_conduit,
+                        origin=rig.origin,
+                        host="127.0.0.1",
+                        port=port_b,
+                        now=time.time(),
+                        generation="gen-b",
+                    )
+                    srv_a.close()
+                    for w in writers_a:
+                        w.close()
+                    await first_channel.close("conduit-rollover-test")
+                    deadline = time.monotonic() + 5.0
+                    replacement = None
+                    while time.monotonic() < deadline:
+                        cur = rig.state.channels.get("bridge")
+                        if cur is not None and cur is not first_channel:
+                            replacement = cur
+                            break
+                        await asyncio.sleep(0.05)
+                    assert replacement is not None and replacement is not first_channel
+                    after_health = await caller.health()
+                    assert after_health.status == 200
+                    assert after_health.json()["hub_id"] == "hub-conduit-retry"
+
+                    # 3. Overlapping successor Hub displaces first Hub cleanly without ping-pong.
+                    successor = BridgeGatewayAdapter(
+                        BridgeHubGatewayConfig(
+                            fleet="demo-fleet",
+                            gateway="ctrl-gw",
+                            slot="bridge",
+                            gateway_origin=rig.origin,
+                            gateway_ca=str(rig.ca_path),
+                            proof_key_file=str(rig.keys_dir / "fleet-bridge.pem"),
+                            service_principal="fleet-bridge",
+                            caller_principals=("bridge-caller",),
+                            spoke_principals={"spoke-alpha-key": "spoke-alpha"},
+                            reflection_spokes=("spoke-alpha",),
+                            hub_id="hub-successor",
+                        )
+                    )
+                    stop2 = asyncio.Event()
+                    task2 = asyncio.create_task(successor.run(stop2, retry_delay_s=0.05))
+                    try:
+                        # First Hub must exit cleanly after being superseded.
+                        await asyncio.wait_for(task, timeout=5.0)
+                        assert adapter.superseded is True
+                        assert not task2.done()
+                        succ_health = await caller.health()
+                        assert succ_health.status == 200
+                        assert succ_health.json()["hub_id"] == "hub-successor"
+                    finally:
+                        stop2.set()
+                        task2.cancel()
+                        await asyncio.gather(task2, return_exceptions=True)
+                finally:
+                    srv_a.close()
+                    for w in writers_a:
+                        w.close()
+                    if srv_b is not None:
+                        srv_b.close()
+                    for w in writers_b:
+                        w.close()
             finally:
                 stop.set()
                 task.cancel()
@@ -654,3 +759,36 @@ def test_hub_gateway_adapter_retries_transient_conduit_and_recovers(tmp_path: Pa
                 monkeypatch.undo()
 
     asyncio.run(scenario())
+
+
+def test_private_file_reader_enforces_owner_only_acl(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    from agent_bridge.federation_hub_gateway import _read_private_file
+
+    priv_file = tmp_path / "owner-private.pem"
+    if os.name == "nt":
+        ps_mod = importlib.import_module("fleet_manager.private_state")
+        fd = ps_mod.create_private_file(priv_file)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(b"private-key-material")
+    else:
+        priv_file.write_bytes(b"private-key-material")
+        os.chmod(priv_file, 0o600)
+
+    assert _read_private_file(priv_file, limit=1024) == b"private-key-material"
+
+    shared_file = tmp_path / "shared-acl.pem"
+    shared_file.write_bytes(b"shared-key-material")
+    if os.name == "nt":
+        subprocess.run(
+            ["icacls", str(shared_file), "/grant:r", "*S-1-5-32-545:(R)"],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.chmod(shared_file, 0o644)
+
+    with pytest.raises(ValueError, match="owner-private"):
+        _read_private_file(shared_file, limit=1024)

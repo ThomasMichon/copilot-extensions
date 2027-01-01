@@ -190,6 +190,22 @@ def _read_private_file(path: Path | str, *, limit: int) -> bytes:
             info.st_ino,
         ):
             raise ValueError("configured file changed during read")
+        if hasattr(os, "getuid"):
+            if opened.st_uid != os.getuid() or (stat.S_IMODE(opened.st_mode) & 0o077):
+                raise ValueError("configured file must be owner-private")
+        elif os.name == "nt":
+            try:
+                windows_private = importlib.import_module(
+                    "fleet_manager.private_state"
+                ).windows_private
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Windows private-file ACL verification requires the 'agent-bridge[fleet]' extra"
+                ) from exc
+            try:
+                windows_private(target, descriptor=stream.fileno())
+            except Exception as exc:
+                raise ValueError("configured file must be owner-private") from exc
         raw = stream.read(limit + 1)
     if not raw or len(raw) > limit:
         raise ValueError("configured file size is invalid")
@@ -423,6 +439,38 @@ def _load_ec_proof_key(proof_key_file: str) -> Any:
     return ec_key_cls.import_key(key)
 
 
+class _AttachHookEvent(asyncio.Event):
+    """Event subclass that runs an instance-scoped hook synchronously on set()."""
+
+    def __init__(self, on_set: Callable[[], None]) -> None:
+        super().__init__()
+        self._on_set = on_set
+
+    def set(self) -> None:
+        self._on_set()
+        super().set()
+
+
+def _install_replacement_observer(connector: Any, on_replaced: Callable[[], None]) -> None:
+    """Wrap the attached service WebSocket's receive() to detect ``channel-replaced``."""
+    writer = getattr(connector, "_channel_writer", None)
+    ws = getattr(writer, "_ws", None) if writer is not None else None
+    if ws is None or getattr(ws, "_ab_replacement_hooked", False):
+        return
+    aiohttp_mod = importlib.import_module("aiohttp")
+    ws_close_type = aiohttp_mod.WSMsgType.CLOSE
+    orig_receive = ws.receive
+
+    async def _observed_receive(*args: Any, **kwargs: Any) -> Any:
+        msg = await orig_receive(*args, **kwargs)
+        if msg.type == ws_close_type and msg.extra in ("channel-replaced", b"channel-replaced"):
+            on_replaced()
+        return msg
+
+    ws.receive = _observed_receive
+    ws._ab_replacement_hooked = True
+
+
 class BridgeGatewayAdapter:
     """In-process ASGI bridge connecting a zero-agent Bridge Hub to ServiceConnector."""
 
@@ -455,6 +503,7 @@ class BridgeGatewayAdapter:
             )
             self.app = create_hub_app(hub_cfg)
         self._connector: Any = None
+        self.superseded: bool = False
 
     @property
     def connected(self) -> asyncio.Event | None:
@@ -719,12 +768,23 @@ class BridgeGatewayAdapter:
         base_delay = max(0.01, retry_delay_s)
         max_delay = max(base_delay, 4.0)
         failures = 0
+        self.superseded = False
         async with self.app.router.lifespan_context(self.app):
             try:
-                while not stop.is_set():
+                while not stop.is_set() and not self.superseded:
                     attempt_started = time.monotonic()
+                    replaced = False
                     try:
                         connector = self.build_connector(proof_key=proof_key)
+
+                        def _mark_replaced() -> None:
+                            nonlocal replaced
+                            replaced = True
+
+                        def _on_attached() -> None:
+                            _install_replacement_observer(connector, _mark_replaced)
+
+                        connector.connected = _AttachHookEvent(_on_attached)
                         self._connector = connector
                         connect_task = asyncio.create_task(connector.connect_once())
                         stop_task = asyncio.create_task(stop.wait())
@@ -746,12 +806,22 @@ class BridgeGatewayAdapter:
                     except Exception:
                         if stop.is_set():
                             break
+                        if replaced:
+                            self.superseded = True
+                            log.info(
+                                "Hub Gateway channel superseded by replacement Hub; yielding",
+                            )
+                            break
                         log.warning(
                             "Hub Gateway connector attempt ended; retrying after backoff",
                             exc_info=True,
                         )
                     finally:
                         self._connector = None
+                    if replaced:
+                        self.superseded = True
+                        log.info("Hub Gateway channel superseded by replacement Hub; yielding")
+                        break
                     if stop.is_set():
                         break
                     if time.monotonic() - attempt_started >= 60.0:
