@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import socket
 import sqlite3
+import subprocess
 import sys
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -20,11 +21,14 @@ import pytest
 from zdd import routing
 from zdd.cutover_lock import CutoverLock
 from zdd.diagnostics import process_start_time
-from zdd.native_passive_unit import linux_uid
+from zdd.native_activation import NativeActivation
+from zdd.native_passive import Preparation, SelectedService
+from zdd.native_passive_unit import NativePreparationError, linux_uid
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 from zdd.private_unix import UnixChannel, UnixListener, connect
 
-from agent_dispatch import queue_writer_epoch
+from agent_dispatch import native_serving_launch, queue_writer_epoch
+from agent_dispatch.config import Config
 from agent_dispatch.coordinator_writer_stores import CoordinatorWriterStores
 from agent_dispatch.core_v2.admission import has_configured_pool_cohort
 from agent_dispatch.core_v2.runtime import create_supervisor_v2
@@ -32,6 +36,9 @@ from agent_dispatch.core_v2.store import TaskStoreV2
 from agent_dispatch.core_v2.supervisor import KeyedBridgeClient
 from agent_dispatch.legacy_writer_admission import FirstEnrollmentAdmission
 from agent_dispatch.legacy_sqlite_connection import open_legacy_connection
+from agent_dispatch.native_coordinator_transfer import NativeCoordinatorWriterTransfer
+from agent_dispatch.native_passive_start import NATIVE_SERVE_STAGE
+from agent_dispatch.native_serving_launch import NativeFirstWriterEnrollment, NativeServingLaunch
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_worktree_steering import WorktreeSteerStore
 from agent_dispatch.queue_writer_epoch import (
@@ -39,7 +46,7 @@ from agent_dispatch.queue_writer_epoch import (
 )
 from agent_dispatch.worktree_status_relay import WorktreeStatusRelayStore
 from agent_dispatch.writer_cohort_enrollment import (
-    ClosedWriterCohort, CohortWriterFence, enroll_dispatch_cohort, request_cohort_fence, serve_cohort_fence,
+    ClosedWriterCohort, CohortWriterFence, request_cohort_fence, serve_cohort_fence,
 )
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux native writer cohort")
@@ -95,7 +102,10 @@ def _child_writer(root: Path, address: Path, owner: PeerIdentity, task_id: str) 
             assert read_frame(channel, deadline) == {"verified": True}
 
 
-def test_exact_cohort_reopens_same_store_without_replacing_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("stage_sync_failed", [False, True])
+def test_native_owner_enrolls_and_stages_without_replacing_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage_sync_failed: bool,
+) -> None:
     monkeypatch.chdir(tmp_path)
     Path("ipc").mkdir(mode=0o700)
     address = Path("ipc/c")
@@ -103,6 +113,10 @@ def test_exact_cohort_reopens_same_store_without_replacing_work(tmp_path: Path, 
     writers = _prepare(tmp_path)
     identities = writers.identities()
     admission = FirstEnrollmentAdmission()
+    with subprocess.Popen([sys.executable, "-B", "-c", "input()"], stdin=subprocess.PIPE, text=True) as standby:
+        prepared_peer = _peer(standby.pid)
+        standby.communicate("\n", timeout=3)
+        assert standby.returncode == 0
     with closing(_store(writers.queue, admission)) as store, closing(UnixListener(address)) as listener:
         task = store.create_task(repo=_REPO, prompt="retained", now=100).task
         claimed = store.claim_next("fixture/worker", now=101)
@@ -123,6 +137,16 @@ def test_exact_cohort_reopens_same_store_without_replacing_work(tmp_path: Path, 
                 process_start_time=owner.start_time,
             )
             assert route.generation == writers.queue.generation
+            selected = SelectedService(tmp_path, tmp_path, "agent-dispatch.service", "fixture-successor")
+            prepared = Preparation("b" * 32, route, 9101, prepared_peer, selected.unit, "a" * 32, 1, selected)
+            activation = NativeActivation(
+                selected, prepared, lambda *_: pytest.fail("staging must not read live service state"),
+                lambda *_: pytest.fail("staging must not transfer serving custody"),
+            )
+            transfer = NativeCoordinatorWriterTransfer(activation, route.generation, route.generation + 1)
+            cfg = Config(db_path=str(writers.queue.database))
+            stage = tmp_path / NATIVE_SERVE_STAGE
+            witness = tmp_path / f".dispatch-writer-enrollment-{_ATTEMPT}.json"
             deadline = Deadline(8)
             left, right = socket.socketpair()
             with (
@@ -153,14 +177,15 @@ def test_exact_cohort_reopens_same_store_without_replacing_work(tmp_path: Path, 
                 child_fence = request_cohort_fence(child_channel, participant, _ATTEMPT, identities, deadline)
                 report = ClosedWriterCohort(identities, expected, (), True, True)
 
-                def enroll(fences: tuple[CohortWriterFence, ...], evidence: ClosedWriterCohort) -> None:
-                    enroll_dispatch_cohort(
-                        tmp_path, route, writers, attempt=_ATTEMPT, expected=expected, fences=fences,
-                        guard=guard, observe=lambda _: evidence, deadline=deadline,
+                def arm(fences: tuple[CohortWriterFence, ...], evidence: ClosedWriterCohort) -> NativeServingLaunch:
+                    return native_serving_launch.arm_native_serving_after_enrollment(
+                        transfer, cfg,
+                        enrollment=NativeFirstWriterEnrollment(guard, _ATTEMPT, expected, fences, lambda _: evidence),
+                        timeout=deadline.remaining(),
                     )
 
                 with pytest.raises(WriterEpochRefused, match="exact writer cohort"):
-                    enroll((own_fence,), report)
+                    arm((own_fence,), report)
                 fences = (own_fence, child_fence)
                 for unconfirmed in (
                     replace(report, inventory_complete=False),
@@ -168,10 +193,31 @@ def test_exact_cohort_reopens_same_store_without_replacing_work(tmp_path: Path, 
                     replace(report, replacement_admission_closed=False),
                 ):
                     with pytest.raises(WriterEpochRefused, match="writer exclusion"):
-                        enroll(fences, unconfirmed)
+                        arm(fences, unconfirmed)
                     assert not queue_writer_epoch._lock_file(writers.queue.database).exists()
-                    assert not (tmp_path / f".dispatch-writer-enrollment-{_ATTEMPT}.json").exists()
-                enroll(fences, report)
+                    assert not witness.exists() and not stage.exists()
+                stage.mkdir(mode=0o700)
+                try:
+                    with pytest.raises(NativePreparationError, match="already retained"):
+                        arm(fences, report)
+                    assert not witness.exists() and not (stage / "intent.json").exists()
+                finally:
+                    stage.rmdir()
+                with pytest.raises(WriterEpochRefused):
+                    native_serving_launch.arm_native_serving(transfer, cfg, timeout=deadline.remaining())
+                assert not witness.exists() and not stage.exists()
+
+                if stage_sync_failed:
+                    def interrupt_stage_sync(_root: Path) -> None:
+                        raise OSError("fixture: serving intent directory sync unconfirmed")
+
+                    monkeypatch.setattr(native_serving_launch, "sync_directory", interrupt_stage_sync)
+                    with pytest.raises(WriterEpochTransferUnconfirmed, match="stage needs reconciliation"):
+                        arm(fences, report)
+                else:
+                    assert arm(fences, report) == NativeServingLaunch.read(selected)
+                assert witness.is_file() and (stage / "intent.json").is_file()
+                assert (routing.read_table(tmp_path) or {})["active"] == route.to_dict()
                 with writers.checkout(identities):
                     pass
                 with pytest.raises(WriterEpochRefused, match="closure has not settled"):
