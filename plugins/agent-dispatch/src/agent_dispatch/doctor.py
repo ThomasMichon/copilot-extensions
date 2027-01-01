@@ -51,9 +51,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .client import DispatchError
+from .ordinary_native_bindings import RESERVATION_NATIVE_IDENTITY_PROTOCOL
 from .procutil import agent_worktrees_launch_prefix, no_window_kwargs
 from .queue_records import SpawnState, Status
 from .spawn_factories import _parse_fleet_body_handle, _parse_local_body_handle
+from .spawn_releasing_recovery import STRANDED_RELEASING_TIMEOUT_SECONDS
 
 log = logging.getLogger("agent-dispatch.doctor")
 
@@ -123,6 +125,12 @@ REPAIRABLE_VERDICT = "orphaned_worktree_gone"
 #: retry on the scheduler's own next pass, so this is never auto-repaired --
 #: see :func:`repair`'s verdict check.
 QUEUED_STUCK_RESERVATION_VERDICT = "queued_with_reservation_detail"
+
+#: Verdict for an aged handle-less ``RELEASING`` reservation whose worktree
+#: absence could not be positively confirmed via :func:`resolve_worktree`
+#: (for example, CLI lookup returned ``None`` or no worktree was recorded),
+#: preventing ``diagnose`` from falsely reporting ``healthy``.
+STRANDED_RELEASING_VERDICT = "stranded_releasing_reservation"
 
 
 @dataclass(frozen=True)
@@ -263,21 +271,56 @@ def _reservation_session_liveness(
     return None
 
 
-def resolve_worktree(worktree_id: str, *, timeout: float = 15.0) -> dict | None:
+def _default_local_machine() -> str | None:
+    from .remote_dispatch import local_machine
+
+    return local_machine()
+
+
+def _reservation_is_remote(
+    reservation: dict[str, Any], local_host: str | None,
+) -> bool:
+    """Return True when recorded creating/execution hosts disagree with ``local_host``."""
+    recorded = [
+        host.strip().casefold()
+        for field in ("execution_machine", "creating_host")
+        if isinstance((host := reservation.get(field)), str) and host.strip()
+    ]
+    if not recorded:
+        return False
+    if not isinstance(local_host, str) or not local_host.strip():
+        return True
+    normalized_local = local_host.strip().casefold()
+    return any(host != normalized_local for host in recorded)
+
+
+def resolve_worktree(
+    worktree_id: str, *, project: str | None = None, timeout: float = 15.0,
+) -> dict[str, Any] | None:
     """Best-effort resolve one worktree's agent-worktrees tracking record.
 
     Returns ``None`` when the CLI is unavailable or the call fails outright
     -- an *indeterminate* result :func:`diagnose` must never treat as gone.
     An empty/absent record (agent-worktrees no longer tracks this worktree at
     all) reports back as ``{"status": "absent"}``, itself a confirmed-gone
-    signal (see :data:`GONE_STATUSES`).
+    signal (see :data:`GONE_STATUSES`). Passing ``project`` scopes the lookup
+    so ``agent-dispatch doctor`` works accurately outside a repository CWD,
+    and ``--include-other-platforms`` prevents a live worktree on another
+    local platform from being misclassified as absent.
     """
     prefix = agent_worktrees_launch_prefix()
     if prefix is None:
         return None
+    argv = [*prefix]
+    if isinstance(project, str) and project:
+        argv.extend(["--project", project])
+    argv.extend([
+        "list", "--json", "--all", "--include-other-platforms",
+        "--worktree-id", worktree_id,
+    ])
     try:
         result = subprocess.run(  # noqa: S603 -- fixed argv, launcher resolved locally
-            [*prefix, "list", "--json", "--all", "--worktree-id", worktree_id],
+            argv,
             check=False,
             capture_output=True,
             text=True,
@@ -289,10 +332,21 @@ def resolve_worktree(worktree_id: str, *, timeout: float = 15.0) -> dict | None:
         return None
     if result.returncode != 0 or not isinstance(payload, dict):
         return None
+    availability = payload.get("availability")
+    if isinstance(availability, dict):
+        avail_status = availability.get("status")
+        if isinstance(avail_status, str) and avail_status.strip().casefold() in {
+            "advisory",
+            "stale",
+        }:
+            return None
     worktrees = payload.get("worktrees")
+    if not isinstance(worktrees, list):
+        return None
     if not worktrees:
         return {"status": "absent"}
-    return worktrees[0]
+    first = worktrees[0]
+    return first if isinstance(first, dict) else None
 
 
 def diagnose(
@@ -300,10 +354,11 @@ def diagnose(
     *,
     now: float | None = None,
     stale_lease_grace_seconds: float = DEFAULT_STALE_LEASE_GRACE_SECONDS,
-    resolve: Callable[[str], dict | None] = resolve_worktree,
+    resolve: Callable[[str], dict[str, Any] | None] = resolve_worktree,
     reservations: list[dict[str, Any]] | None = None,
     local_session_verdict: Callable[[str], str] = _default_local_session_verdict,
     fleet_session_verdict: Callable[[str, str], str] = _default_fleet_session_verdict,
+    local_machine: str | None = None,
 ) -> Diagnosis:
     """Diagnose one held/suspended task dict (as returned by ``list``/``show``).
 
@@ -376,15 +431,39 @@ def diagnose(
         )
 
     if worktree_id:
-        wt = resolve(worktree_id)
-        if wt is not None:
-            wt_status = wt.get("status")
-            if wt_status in GONE_STATUSES:
-                return result(
-                    REPAIRABLE_VERDICT,
-                    f"worktree {worktree_id!r} is {wt_status} -- this task can never "
-                    "resume there; safe to unbind and re-queue",
-                )
+        resolved_host = (
+            local_machine if local_machine is not None else _default_local_machine()
+        )
+        if not _reservation_is_remote(reservation, resolved_host):
+            project = reservation.get("allocation_project")
+            if resolve is resolve_worktree and isinstance(project, str) and project:
+                wt = resolve_worktree(worktree_id, project=project)
+            else:
+                wt = resolve(worktree_id)
+            if wt is not None:
+                wt_status = wt.get("status")
+                if wt_status in GONE_STATUSES:
+                    return result(
+                        REPAIRABLE_VERDICT,
+                        f"worktree {worktree_id!r} is {wt_status} -- this task can never "
+                        "resume there; safe to unbind and re-queue",
+                    )
+
+    if reservation.get("state") == SpawnState.RELEASING and not reservation.get("session_handle"):
+        updated_at = reservation.get("updated_at")
+        reserved_at = reservation.get("reserved_at")
+        anchor = updated_at if isinstance(updated_at, (int, float)) else reserved_at
+        if isinstance(anchor, (int, float)) and (now - anchor) >= STRANDED_RELEASING_TIMEOUT_SECONDS:
+            age = now - anchor
+            detail = reservation.get("detail") or "no detail recorded"
+            return result(
+                STRANDED_RELEASING_VERDICT,
+                f"spawn reservation {reservation_key} has remained handle-less in "
+                f"RELEASING for {age:.0f}s ({detail}) -- verify worktree/session "
+                "absence and clear with `agent-dispatch reservations fail "
+                f"{reservation_key} --force"
+                f"{' --confirmed-absent' if worktree_id else ''}`",
+            )
 
     if status == "started":
         lease_expires_at = task.get("lease_expires_at")
@@ -404,6 +483,110 @@ def diagnose(
         return result("unknown", "no spawn reservation/worktree on record to check")
 
     return result("healthy", "no orphan signal found")
+
+
+def _default_worktree_directory_present(
+    worktree: str, *, project: str | None = None,
+) -> bool | None:
+    from .tracking import worktree_directory_present
+
+    return worktree_directory_present(worktree, project=project)
+
+
+def _retire_queued_releasing_reservation(
+    diagnosis: Diagnosis, client: DispatchClient, *, reason: str,
+) -> dict[str, Any] | None:
+    """Atomically close startup and retire a qualified handle-less RELEASING row.
+
+    Returns ``None`` when the caller is a minimal test stub without
+    ``get_reservation``/``retire_spawn`` or when the reservation is not in
+    ``RELEASING``, letting ``repair()`` fall back to ``fail_spawn``.
+    """
+    get_res = getattr(client, "get_reservation", None)
+    retire = getattr(client, "retire_spawn", None)
+    if not callable(get_res) or not callable(retire) or not diagnosis.reservation_key:
+        return None
+    current = get_res(diagnosis.reservation_key)
+    if not isinstance(current, dict) or current.get("state") != SpawnState.RELEASING:
+        state = current.get("state") if isinstance(current, dict) else None
+        return {
+            "error": (
+                f"reservation {diagnosis.reservation_key} is {state!r}, not "
+                "'releasing'; refusing queued retirement"
+            )
+        }
+    if (
+        current.get("session_handle")
+        or current.get("cooling_token")
+        or current.get("reservation_native_identity_protocol") != RESERVATION_NATIVE_IDENTITY_PROTOCOL
+        or "reservation_native_session_id" not in current
+        or "reservation_native_identity_error" not in current
+        or current.get("reservation_native_identity_error")
+        or current.get("reservation_native_session_id") is not None
+        or not isinstance(current.get("startup_revision"), int)
+    ):
+        return {
+            "error": (
+                f"reservation {diagnosis.reservation_key} lacks qualified handle-less "
+                "identity or has a live/cooling native; refusing queued retirement"
+            )
+        }
+    if current.get("reservation_pool_bound") is not False:
+        local_host = _default_local_machine()
+        worktree = diagnosis.worktree_id
+        creating_host = current.get("creating_host")
+        probe_project = current.get("allocation_project")
+        if (
+            not isinstance(worktree, str)
+            or not worktree
+            or current.get("worktree_ownership") != "created"
+            or not isinstance(creating_host, str)
+            or not isinstance(local_host, str)
+            or not local_host.strip()
+            or creating_host.strip().casefold() != local_host.strip().casefold()
+            or _reservation_is_remote(current, local_host)
+            or not isinstance(probe_project, str)
+            or not probe_project
+        ):
+            return {
+                "error": (
+                    f"reservation {diagnosis.reservation_key} lacks same-host "
+                    "created-worktree provenance; refusing queued pool retirement"
+                )
+            }
+        try:
+            present = _default_worktree_directory_present(worktree, project=probe_project)
+        except Exception:
+            present = None
+        if present is not False:
+            return {
+                "error": (
+                    f"worktree {worktree!r} directory is still present or "
+                    "indeterminate on disk; refusing queued pool retirement"
+                )
+            }
+    snapshot_fn = getattr(client, "pool_startup_snapshot", None)
+    if callable(snapshot_fn):
+        snapshot = snapshot_fn(diagnosis.task_id)
+        if isinstance(snapshot, dict):
+            budget = snapshot.get("budget")
+            if isinstance(budget, dict) and budget.get("retry_invocation") is not None:
+                return {
+                    "error": (
+                        f"reservation {diagnosis.reservation_key} has an unresolved "
+                        "retry invocation; refusing queued retirement"
+                    )
+                }
+    retired = retire(
+        diagnosis.reservation_key,
+        exact_absence=True,
+        detail=reason,
+        conclusion_state="skipped",
+        expected_worktree=diagnosis.worktree_id,
+        expected_startup_revision=current["startup_revision"],
+        require_no_native=True,
+    )
+    return {"state": retired.get("state") if isinstance(retired, dict) else None}
 
 
 def repair(diagnosis: Diagnosis, client: DispatchClient, *, reason: str) -> dict[str, Any]:
@@ -434,22 +617,36 @@ def repair(diagnosis: Diagnosis, client: DispatchClient, *, reason: str) -> dict
         }
     actions: dict[str, Any] = {"task_id": diagnosis.task_id}
     task_is_terminal = diagnosis.status in Status.CONCLUDED
+    reservation_only = task_is_terminal or diagnosis.status == Status.QUEUED
     if diagnosis.reservation_key:
         try:
-            fail_result = client.fail_spawn(
-                diagnosis.reservation_key,
-                detail=reason,
-                force=task_is_terminal,
-                confirmed_absent=task_is_terminal,
-                release_requested=True,
+            retired = (
+                _retire_queued_releasing_reservation(diagnosis, client, reason=reason)
+                if diagnosis.status == Status.QUEUED
+                else None
             )
-            actions["reservation"] = {"state": fail_result.get("state")}
+            if retired is not None:
+                actions["reservation"] = retired
+            else:
+                fail_result = client.fail_spawn(
+                    diagnosis.reservation_key,
+                    detail=reason,
+                    force=reservation_only,
+                    confirmed_absent=reservation_only,
+                    release_requested=True,
+                )
+                actions["reservation"] = {"state": fail_result.get("state")}
         except Exception as exc:
             actions["reservation"] = {"error": str(exc)}
-    if task_is_terminal:
+    if reservation_only:
         actions["task"] = {
-            "skipped": f"status {diagnosis.status!r} is already terminal -- only "
-            "the stale reservation was cleared, no task transition attempted"
+            "skipped": (
+                f"status {diagnosis.status!r} is already terminal -- only "
+                "the stale reservation was cleared, no task transition attempted"
+                if task_is_terminal
+                else "status 'queued' is already queued -- only the stale "
+                "reservation was cleared, no task transition attempted"
+            )
         }
         return actions
     owner = diagnosis.owner or ""
@@ -544,12 +741,16 @@ def diagnose_many(
             # that concluded-status case, clears only the stale reservation
             # (never attempting the invalid `yield_task`/`release` task
             # transition; see `repair()`'s own concluded-status branch,
-            # copilot-extensions#3025). Any other non-examined,
-            # non-concluded status (e.g. `queued`/`proposed`, which have no
-            # owner/reservation to repair in the first place) is still
-            # excluded.
+            # copilot-extensions#3025) or a `queued` task whose confirmed-absent
+            # worktree is still held by a stale `releasing` reservation. Any
+            # other non-examined, non-concluded status (e.g. `proposed`, which
+            # has no owner/reservation to repair) stays excluded.
             if d.verdict == REPAIRABLE_VERDICT
-            and (d.status in EXAMINED_STATUSES or d.status in Status.CONCLUDED)
+            and (
+                d.status in EXAMINED_STATUSES
+                or d.status in Status.CONCLUDED
+                or d.status == Status.QUEUED
+            )
         ]
     return payload
 
@@ -630,3 +831,92 @@ def find_stuck_queued_reservations(
             continue
         diagnoses.append(diagnose(task))
     return diagnoses
+
+
+def find_stranded_releasing_reservations(
+    client: DispatchClient,
+    *,
+    repo: str | None = None,
+    label: str | None = None,
+    limit: int = 200,
+    check_live_sessions: bool = False,
+    stale_lease_seconds: float = DEFAULT_STALE_LEASE_GRACE_SECONDS,
+    repair_orphaned: bool = False,
+) -> dict[str, Any]:
+    """Find ``queued`` tasks whose latest spawn reservation is ``RELEASING``
+    and run them through :func:`diagnose_many` (with optional repair) as an
+    independently bounded sweep that never competes with ``EXAMINED_STATUSES``."""
+    matched: list[dict[str, Any]] = []
+    reservations = client.list_reservations(
+        state=SpawnState.RELEASING,
+        repo=repo,
+        label=label,
+        task_status="queued",
+        latest_only=True,
+        limit=limit,
+    )
+    for res in reservations:
+        task_id = res.get("task_id")
+        if not task_id:
+            continue
+        try:
+            task = client.get(task_id)
+        except DispatchError as exc:
+            if exc.status_code != 404:
+                raise
+            log.debug(
+                "find_stranded_releasing_reservations: task %s no longer exists; skipping",
+                task_id,
+            )
+            continue
+        if task.get("status") != "queued":
+            continue
+        current = task.get("spawn_reservation") or {}
+        if current.get("key") != res.get("key"):
+            continue
+        if current.get("state") != SpawnState.RELEASING:
+            continue
+        matched.append(task)
+    if not matched:
+        return {"examined": 0, "diagnoses": [], **({"repaired": []} if repair_orphaned else {})}
+    return diagnose_many(
+        client,
+        matched,
+        check_live_sessions=check_live_sessions,
+        stale_lease_seconds=stale_lease_seconds,
+        repair_orphaned=repair_orphaned,
+    )
+
+
+def merge_queued_reservation_sweeps(
+    client: DispatchClient,
+    payload: dict[str, Any],
+    *,
+    repo: str,
+    label: str | None = None,
+    limit: int = 200,
+    check_live_sessions: bool = False,
+    stale_lease_seconds: float = DEFAULT_STALE_LEASE_GRACE_SECONDS,
+    repair_orphaned: bool = False,
+) -> None:
+    """Append stuck FAILED and stranded RELEASING queued-task sweeps into ``payload``."""
+    stuck_queued = find_stuck_queued_reservations(
+        client, repo=repo, label=label, limit=limit
+    )
+    if stuck_queued:
+        payload["examined"] += len(stuck_queued)
+        payload["diagnoses"].extend(d.as_dict() for d in stuck_queued)
+    releasing_queued = find_stranded_releasing_reservations(
+        client,
+        repo=repo,
+        label=label,
+        limit=limit,
+        check_live_sessions=check_live_sessions,
+        stale_lease_seconds=stale_lease_seconds,
+        repair_orphaned=repair_orphaned,
+    )
+    if releasing_queued["examined"]:
+        payload["examined"] += releasing_queued["examined"]
+        payload["diagnoses"].extend(releasing_queued["diagnoses"])
+        if repair_orphaned and releasing_queued.get("repaired"):
+            payload.setdefault("repaired", []).extend(releasing_queued["repaired"])
