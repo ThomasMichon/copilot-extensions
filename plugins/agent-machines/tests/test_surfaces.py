@@ -425,4 +425,3 @@ def test_plugin_tombstone_group_preserves_operator_extras(tmp_path):
         "legacy@m": False,
         "operator-extra@m": True,
     }
-
