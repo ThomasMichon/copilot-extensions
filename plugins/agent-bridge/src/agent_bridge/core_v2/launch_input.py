@@ -6,6 +6,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, cast
 
+from ssh_manager.connection_info import GuardedInputPermit
+
 from agent_bridge.committed_cleanup import run_held
 
 from .actor_types import SessionStoppedError
@@ -15,7 +17,6 @@ from .transports import (
     LaunchAdmission,
     LaunchNotStarted,
     LaunchOriginUnconfirmed,
-    LaunchWithdrawal,
     TransportUnavailableError,
 )
 
@@ -42,7 +43,7 @@ async def launch_with_origin(actor: SessionActor, launch_id: str, stop_gen: int,
         if interrupted:
             raise asyncio.CancelledError
 
-    async def before_dispatch() -> LaunchWithdrawal:
+    async def before_dispatch() -> GuardedInputPermit:
         if stale():
             raise SessionStoppedError(f"Session {actor.session_id!r} stopped before launch")
         if (record := actor._record_launch_origin) is not None:
@@ -57,7 +58,7 @@ async def launch_with_origin(actor: SessionActor, launch_id: str, stop_gen: int,
             if not retained:
                 raise LaunchOriginUnconfirmed("launch-origin-unconfirmed")
         actor._launch_id, actor._registration, actor._last_acked = launch_id, None, 0
-        return withdraw_unsent
+        return GuardedInputPermit(lambda: not stale() and actor._launch_id == launch_id, withdraw_unsent)
 
     transport = actor._transport
     if isinstance(transport, DispatchGuardedLaunch) and transport.launch_dispatch_guard:
@@ -74,16 +75,16 @@ def remember_admission(
     before_dispatch: LaunchAdmission | None, secrets: dict[tuple[str, str], str],
     key: tuple[str, str], secret: str,
 ) -> LaunchAdmission:
-    async def admit() -> LaunchWithdrawal:
-        withdrawal = await before_dispatch() if before_dispatch is not None else None
+    async def admit() -> GuardedInputPermit:
+        permit = await before_dispatch() if before_dispatch is not None else None
         secrets[key] = secret
 
         async def withdraw() -> None:
             secrets.pop(key, None)
-            if withdrawal is not None:
-                await withdrawal()
+            if permit is not None:
+                await permit.withdraw()
 
-        return withdraw
+        return GuardedInputPermit(permit.is_current if permit is not None else lambda: True, withdraw)
 
     return admit
 
@@ -106,7 +107,7 @@ async def dispatch_remote_launch(
 
     refusal: Exception | None = None
 
-    async def before_input() -> LaunchWithdrawal | None:
+    async def before_input() -> GuardedInputPermit | None:
         nonlocal refusal
         try:
             return await admit()

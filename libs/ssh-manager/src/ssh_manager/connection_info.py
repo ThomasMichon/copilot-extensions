@@ -20,8 +20,15 @@ from .process import process_cleanup_pending, run_process_cleanup
 _CONFIRM_CLEANUP_TIMEOUT = .25
 
 
-InputWithdrawal = Callable[[], Awaitable[None]]
-BeforeInput = Callable[[], Awaitable[InputWithdrawal | None]]
+@dataclass(frozen=True)
+class GuardedInputPermit:
+    """Revalidate admission at the write and withdraw it only if no write was attempted."""
+
+    is_current: Callable[[], bool]
+    withdraw: Callable[[], Awaitable[None]]
+
+
+BeforeInput = Callable[[], Awaitable[GuardedInputPermit | None]]
 
 
 class InputAdmission(TypedDict, total=False):
@@ -110,8 +117,8 @@ async def write_guarded_input(
             await asyncio.wait_for(lock.acquire(), timeout=remaining_timeout(deadline))
         except TimeoutError:
             raise GuardedInputUnavailable("SSH input admission deadline expired") from None
-    gate: asyncio.Future[InputWithdrawal | None] | None = None
-    withdrawal: InputWithdrawal | None = None
+    gate: asyncio.Future[GuardedInputPermit | None] | None = None
+    permit: GuardedInputPermit | None = None
     try:
         try:
             if not is_current():
@@ -119,7 +126,7 @@ async def write_guarded_input(
             if data is not None:
                 require_input_pipe()
             if deadline is None:
-                withdrawal = await admit()
+                permit = await admit()
             else:
                 if remaining_timeout(deadline) == 0:
                     raise GuardedInputUnavailable("SSH input admission deadline expired")
@@ -127,21 +134,23 @@ async def write_guarded_input(
                 done, _ = await asyncio.wait({gate}, timeout=remaining_timeout(deadline))
                 if not done or remaining_timeout(deadline) == 0:
                     raise GuardedInputUnavailable("SSH input admission deadline expired")
-                withdrawal = gate.result()
+                permit = gate.result()
             if data is not None:
                 pipe = require_input_pipe()
-                gate, withdrawal = None, None
+                if permit is not None and not permit.is_current():
+                    raise GuardedInputUnavailable("SSH command input admission is no longer current")
+                gate, permit = None, None
                 with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                     pipe.write(data)
                 pipe.close()
         except (asyncio.CancelledError, GuardedInputUnavailable):
-            if gate is not None or withdrawal is not None:
+            if gate is not None or permit is not None:
                 info.pending_input_cleanup += 1
             raise
         finally:
             lock.release()
     except (asyncio.CancelledError, GuardedInputUnavailable) as exc:
-        if gate is None and withdrawal is None:
+        if gate is None and permit is None:
             raise
 
         async def settle_no_write() -> None:
@@ -150,12 +159,12 @@ async def write_guarded_input(
             try:
                 await abort()
             finally:
-                completed = withdrawal
+                completed = permit
                 if gate is not None:
                     result, = await asyncio.gather(gate, return_exceptions=True)
-                    completed = result if callable(result) else None
+                    completed = result if isinstance(result, GuardedInputPermit) else None
                 if completed is not None:
-                    await completed()
+                    await completed.withdraw()
 
         try:
             # The input decision is irrevocable; no host lock is needed to settle its cleanup.

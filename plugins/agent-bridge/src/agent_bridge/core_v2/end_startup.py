@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from agent_bridge.committed_cleanup import run_held
@@ -371,18 +371,42 @@ async def drain_startup_end_workers(facade: CoreV2SessionFacade) -> None:
         await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
 
+async def _finish_split_end(
+    facade: CoreV2SessionFacade, record: CoreV2SessionRecord, still_owner: Callable[[], Awaitable[bool]],
+) -> None:
+    sid = record.session_id
+    async with facade._end_turn_scope(sid):
+        if not await still_owner() or facade._closed:
+            return
+        db, current = facade._legacy_db(), facade._registry.get(sid)
+        if (
+            db is not None and current is not None and current.created_at == record.created_at
+            and current.exact_end_phase == "deleting" and db.get_session(sid) is None
+        ):
+            facade._complete_end_retirement(sid)
+
+
 async def recover_startup_end_fences(
     facade: CoreV2SessionFacade, *, timeout: float = 1.0, split_only: bool = False,
+    still_owner: Callable[[], Awaitable[bool]] | None = None,
 ) -> bool:
     """Revisit exact-end custody without attaching Hosts."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     if split_only:
+        if still_owner is None:
+            return False
         try:
             candidates = await asyncio.wait_for(
                 facade._engine._coordinator._run_store(deleting_records, facade._registry),
                 max(0.0, deadline - loop.time()),
             )
+            if candidates:
+                results = await asyncio.wait_for(asyncio.gather(*(
+                    _finish_split_end(facade, rec, still_owner) for rec in candidates
+                ), return_exceptions=True), max(0.0, deadline - loop.time()))
+                if any(isinstance(result, BaseException) for result in results):
+                    return False
         except Exception:
             return False
     else:
@@ -391,12 +415,11 @@ async def recover_startup_end_fences(
         if preparations is None:
             return False
         candidates = [rec for rec in records if rec.exact_end_phase is not None or rec.session_id in preparations]
-    results = await asyncio.gather(*(
-        wait_startup_end_record(facade, rec, timeout=deadline - loop.time()) for rec in candidates
-    ), return_exceptions=True)
-    if any(isinstance(result, BaseException) for result in results):
-        return False
-    if not split_only:
+        outcomes = await asyncio.gather(*(
+            wait_startup_end_record(facade, rec, timeout=deadline - loop.time()) for rec in candidates
+        ), return_exceptions=True)
+        if any(isinstance(outcome, BaseException) for outcome in outcomes):
+            return False
         preparations = await startup_end_candidates(facade, candidates, timeout=deadline - loop.time())
         if preparations is None or preparations:
             return False

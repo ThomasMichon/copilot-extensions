@@ -257,16 +257,14 @@ async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, 
     from .core_v2.facade import CoreV2SessionFacade
 
     full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
+    independent_source = bool(getattr(app.state, "independent_runtime_start", False))
     expected = getattr(app.state, "cold_predecessor", None)
-    if (
-        not full_pass or getattr(app.state, "independent_runtime_start", False)
-        or not isinstance(manager, CoreV2SessionFacade)
-    ):
+    if not full_pass or not isinstance(manager, CoreV2SessionFacade):
         return full_pass
     recovered_for = getattr(app.state, "exact_end_exit_recovery", None)
     if expected is not None and (
         not isinstance(expected, Endpoint) or expected.pid is None or not expected.process_start_time
-        or recovered_for == expected
+        or (not independent_source and recovered_for == expected)
     ):
         return full_pass
     try:
@@ -277,9 +275,12 @@ async def recover_owned_exact_after_exit(app: FastAPI, manager: SessionManager, 
         table = await cold_owner_routes(app, manager, owner)
         if table is None:
             return None
-        if expected is None:
-            if table.get("previous") is None:
-                await recover_startup_end_fences(manager, split_only=True)
+        if independent_source or expected is None:
+            previous = table.get("previous")
+            if previous is None or (expected is not None and previous == expected.to_dict()):
+                await recover_startup_end_fences(
+                    manager, split_only=True, still_owner=cold_resume_owner_check(app, manager, owner),
+                )
             return full_pass
         if getattr(app.state, "exact_end_exit_recovery", None) == expected:
             return full_pass

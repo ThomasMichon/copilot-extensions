@@ -211,6 +211,7 @@ class RuntimeControls:
             manager.set_private_draining(True)
             if callable(blocked) and blocked():
                 raise PrivateIPCError(Refusal.CAPACITY)
+            self._receiver.execution_deadline()
         except BaseException:
             if not already_draining and manager.is_draining:
                 manager.set_private_draining(False)

@@ -1951,6 +1951,7 @@ async def test_known_unsent_launch_leaves_no_origin_after_reopen(
 @pytest.mark.parametrize("mode", [
     "local-detach", "ssh-detach", "ssh-retire", "local-exited", "ssh-exited", "local-exits-during-admit",
     "ssh-exits-during-admit", "local-write-ambiguous", "ssh-write-ambiguous", "ssh-cancel-after-admit",
+    "ssh-detach-after-admit",
 ])
 async def test_lost_admission_before_launcher_input_never_starts_host(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -1983,6 +1984,7 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
     monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
     facade, db = reopen_facade(cast(Any, venue))
     running: asyncio.Task[Any] | None = None
+    detached: asyncio.Task[Any] | None = None
 
     async def accept_input(input: bytes | None = None) -> tuple[bytes, bytes]:
         if helper.returncode is not None:
@@ -1996,6 +1998,8 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
 
     helper = SimpleNamespace(communicate=AsyncMock(side_effect=accept_input), returncode=None, wait=AsyncMock())
     def write_input(_data: bytes) -> None:
+        if mode == "ssh-detach-after-admit":
+            assert detached is not None and detached.done()
         if mode.endswith("ambiguous"):
             helper.returncode = 1
             raise BrokenPipeError
@@ -2028,7 +2032,7 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
 
         monkeypatch.setattr(ssh_manager_module, "create_ssh_subprocess", spawn)
         monkeypatch.setattr(ssh_manager_module, "_terminate_process_tree", kill_ssh_helper)
-        if mode == "ssh-cancel-after-admit":
+        if mode in {"ssh-cancel-after-admit", "ssh-detach-after-admit"}:
             execute = mesh._manager.exec_command
 
             async def cancel_after_admit(
@@ -2040,11 +2044,18 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
                     return await execute(host, command, **kwargs)
 
                 async def admit() -> Any:
-                    withdrawal = await before_input()
-                    gate = asyncio.current_task()
-                    assert gate is not None
-                    gate.add_done_callback(lambda _: running_exec.cancel())
-                    return withdrawal
+                    result = await before_input()
+                    if mode == "ssh-cancel-after-admit":
+                        gate = asyncio.current_task()
+                        assert gate is not None
+                        gate.add_done_callback(lambda _: running_exec.cancel())
+                    else:
+                        def schedule_detach() -> None:
+                            nonlocal detached
+                            detached = asyncio.create_task(actor.detach())
+
+                        asyncio.get_running_loop().call_soon(schedule_detach)
+                    return result
 
                 kwargs["before_input"] = admit
                 return await execute(host, command, **kwargs)
@@ -2087,6 +2098,9 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
         }.get(mode, TransportUnavailableError)
         with pytest.raises(error):
             await running
+        if mode == "ssh-detach-after-admit":
+            assert detached is not None and detached.done()
+            assert (await detached).state is SessionState.STOPPED
         if mode.endswith("exited"):
             record_attempts.assert_not_awaited()
         assert helper.returncode is not None and not original.registrations
@@ -2105,6 +2119,8 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
         release.set()
         if running is not None:
             await asyncio.gather(running, return_exceptions=True)
+        if detached is not None:
+            await asyncio.gather(detached, return_exceptions=True)
         helper.returncode = 0
         await facade.shutdown_core_v2()
         db.close()
@@ -2999,9 +3015,11 @@ async def test_absence_only_preparation_without_an_assignment_is_reclaimable(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("defer_first", [False, True])
 @pytest.mark.parametrize("has_predecessor", [False, True])
+@pytest.mark.parametrize("independent_source", [False, True])
 async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_first: bool, has_predecessor: bool,
+    independent_source: bool,
 ) -> None:
     import sqlite3
 
@@ -3011,12 +3029,19 @@ async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
 
     transport = _FakeTransport()
     sid = "legacy-delete-committed"
+    uncommitted = "legacy-delete-not-committed"
     before, db = reopen_facade(transport)
     try:
         await before.start_session(session_id=sid, cwd=str(tmp_path))
         transport.registrations.pop(sid)
         persist_fence(before._registry, sid, "deleting")
         db.delete_session(sid, release_ownership=True)
+        if independent_source:
+            other_cwd = tmp_path / uncommitted
+            other_cwd.mkdir()
+            await before.start_session(session_id=uncommitted, cwd=str(other_cwd))
+            persist_fence(before._registry, uncommitted, "deleting")
+            assert db.get_session(uncommitted) is not None
     finally:
         await before.shutdown_core_v2()
         db.close()
@@ -3057,13 +3082,14 @@ async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
         monkeypatch.setattr(cold_outages, "recover", AsyncMock(return_value=0))
         app = FastAPI()
         app.state.ready = True
+        app.state.independent_runtime_start = independent_source
         app.state.session_manager = after
         app.state.cold_predecessor = previous
         app.state.cold_recovery_ready = not has_predecessor
         if has_predecessor:
             await bridge_app._recover_owned_cold(app, successor)
-            assert after.exact_end_cutover_blocked()
-        else:
+            assert after._require_record(sid).exact_end_phase == "deleting"
+        if independent_source or not has_predecessor:
             monkeypatch.setattr(
                 after._registry, "list_all", Mock(side_effect=AssertionError("split cleanup scanned all records")),
             )
@@ -3073,7 +3099,10 @@ async def test_ordinary_active_owner_revisits_split_deletion_without_attaching(
             assert after._require_record(sid).exact_end_phase == "deleting"
             await bridge_app._recover_owned_cold(app, successor)
         assert after._registry.is_ended(sid)
-        assert transport.launch_calls == 1 and transport.stop_calls == 0
+        if independent_source:
+            assert after._require_record(uncommitted).exact_end_phase == "deleting"
+            assert db.get_session(uncommitted) is not None and uncommitted in transport.registrations
+        assert transport.launch_calls == 1 + independent_source and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()
         db.close()

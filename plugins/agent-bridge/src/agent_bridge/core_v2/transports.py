@@ -13,8 +13,12 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from ssh_manager.connection_info import BeforeInput
+
 if TYPE_CHECKING:
     from ssh_manager import LocalForward, PrivateUnixForward, SSHConfig, UnixEndpoint
+
+LaunchAdmission = BeforeInput
 
 
 class TransportUnavailableError(RuntimeError):
@@ -188,10 +192,6 @@ class DispatchGuardedLaunch(Protocol):
         self, *, session_id: str, launch_id: str, secret_hex: str,
         before_dispatch: LaunchAdmission,
     ) -> HostRegistration: ...
-
-
-LaunchWithdrawal = Callable[[], Awaitable[None]]
-LaunchAdmission = Callable[[], Awaitable[LaunchWithdrawal | None]]
 
 
 def _as_int(value: object) -> int | None:

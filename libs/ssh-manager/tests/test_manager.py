@@ -580,7 +580,9 @@ class TestConnectionManagerDirect:
         monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
         try:
             result = await asyncio.wait_for(
-                manager.exec_command("test-host", "fixture", timeout=.1, input_bytes=b"data", before_input=AsyncMock()),
+                manager.exec_command(
+                    "test-host", "fixture", timeout=.1, input_bytes=b"data", before_input=AsyncMock(return_value=None),
+                ),
                 2,
             )
             assert result.timed_out and result.exit_code == -1
