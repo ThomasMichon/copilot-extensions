@@ -252,11 +252,12 @@ def _revert_restamp_for_incompatible_cache(
     pending_ent = {**rec["entry"], "pending": True, "pending_stamped_value": rec["stamped_value"]}
     with (contextlib.nullcontext() if already_locked else rb._settings_mutation_lock(sp, timeout=lock_timeout)):
         ledger = rb.user_ledger_path(suite_root)
-        if os.path.lexists(ledger):
-            with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=lock_timeout):
-                live_ent = rb._read_ledger_entries_unlocked(suite_root).get(norm_key)
-                if live_ent is not None and not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
-                    return False
+        if not os.path.lexists(ledger):
+            return False
+        with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=lock_timeout):
+            live_ent = rb._read_ledger_entries_unlocked(suite_root).get(norm_key)
+            if live_ent is None or not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
+                return False
         prefix, existing, existed = rb._read_settings_bounded(sp)
         if not existed:
             _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=lock_timeout, already_locked=True)
@@ -272,16 +273,16 @@ def _revert_restamp_for_incompatible_cache(
             if new_mps or had_mps_key_before: reverted["extraKnownMarketplaces"] = new_mps
             else: reverted.pop("extraKnownMarketplaces", None)
         if not bool(rec["written_had_prior"]) and bool(rec.get("removed_file")) and not reverted and not prefix:
-            if os.path.lexists(ledger):
-                with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=lock_timeout):
-                    entries = rb._read_ledger_entries_unlocked(suite_root)
-                    live_ent = entries.get(norm_key)
-                    if live_ent is not None:
-                        if not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
-                            return False
-                        if not bool(live_ent.get("pending_delete")):
-                            entries[norm_key] = {**live_ent, "pending_delete": True}
-                            rb._write_ledger_entries_unlocked(suite_root, entries)
+            if not os.path.lexists(ledger):
+                return False
+            with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=lock_timeout):
+                entries = rb._read_ledger_entries_unlocked(suite_root)
+                live_ent = entries.get(norm_key)
+                if live_ent is None or not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
+                    return False
+                if not bool(live_ent.get("pending_delete")):
+                    entries[norm_key] = {**live_ent, "pending_delete": True}
+                    rb._write_ledger_entries_unlocked(suite_root, entries)
             sp.unlink(missing_ok=True); rb._fsync_directory(sp.parent)
         else:
             rb._write_settings_atomic(sp, prefix, reverted)
@@ -419,13 +420,14 @@ def reapply_user_marketplace_after_failed_rollback(
                 mirror_err: str | None, cache_err: str | None, *, already_locked: bool,
             ) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
                 pending_ent = {**rec["entry"], "pending": True, "pending_stamped_value": rec["stamped_value"]}
-                preserved_newer = False
+                live_ent: dict[str, Any] | None = None
                 if os.path.lexists(ledger):
                     with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=rb._remaining_timeout(dl, timeout)):
                         live_ent = rb._read_ledger_entries_unlocked(suite_root).get(norm_key)
-                        if live_ent is not None and not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
-                            preserved_newer = True
-                if preserved_newer:
+                if live_ent is None:
+                    remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
+                    return {"action": "preserved_operator_edit", "settings_path": raw_sp, "changed": False}, None
+                if not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
                     remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
                     return {"action": "unchanged", "settings_path": raw_sp, "changed": False}, None
                 # Stamp is still owned by this undo record: revert it on validation failure and retain undo.
@@ -438,22 +440,33 @@ def reapply_user_marketplace_after_failed_rollback(
                         already_locked=already_locked,
                     )
                     if not reverted:
+                        missing_now = not os.path.lexists(ledger)
+                        if not missing_now:
+                            with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=rb._remaining_timeout(dl, timeout)):
+                                missing_now = rb._read_ledger_entries_unlocked(suite_root).get(norm_key) is None
                         remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
-                        return {"action": "unchanged", "settings_path": raw_sp, "changed": False}, None
+                        return {"action": "preserved_operator_edit" if missing_now else "unchanged", "settings_path": raw_sp, "changed": False}, None
                     return None, {"settings_path": raw_sp, "error": val_err}
-                ledger.parent.mkdir(parents=True, exist_ok=True)
+                if not os.path.lexists(ledger):
+                    remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
+                    return {"action": "preserved_operator_edit", "settings_path": raw_sp, "changed": False}, None
+                missing_now = False
+                preserved_newer = False
                 with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=rb._remaining_timeout(dl, timeout)):
                     entries = rb._read_ledger_entries_unlocked(suite_root) if os.path.lexists(ledger) else {}
                     live_ent = entries.get(norm_key)
-                    if live_ent is not None and not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
+                    if live_ent is None:
+                        missing_now = True
+                    elif not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
                         preserved_newer = True
-                    elif live_ent is None or not rb._same_json_value(live_ent, rec["entry"]):
+                    elif not rb._same_json_value(live_ent, rec["entry"]):
                         entries[norm_key] = rec["entry"]
                         rb._write_ledger_entries_unlocked(suite_root, entries)
-                if preserved_newer:
-                    remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
-                    return {"action": "unchanged", "settings_path": raw_sp, "changed": False}, None
                 remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
+                if missing_now:
+                    return {"action": "preserved_operator_edit", "settings_path": raw_sp, "changed": False}, None
+                if preserved_newer:
+                    return {"action": "unchanged", "settings_path": raw_sp, "changed": False}, None
                 return {"action": "restamped", "settings_path": raw_sp, "changed": False}, None
 
             # Scan cached plugin readers BEFORE acquiring settings.json.lock (honoring dl).
@@ -820,7 +833,10 @@ def preview_user_marketplace_reapply(home: Path) -> dict[str, Any]:
                 ledger = rb.user_ledger_path(suite_root)
                 live_ent = rb._read_ledger_entries_unlocked(suite_root).get(_norm_key) if os.path.lexists(ledger) else None
                 pending_ent = {**rec["entry"], "pending": True, "pending_stamped_value": rec["stamped_value"]}
-                if live_ent is not None and not rb._same_json_value(live_ent, pending_ent) and not rb._same_json_value(live_ent, rec["entry"]):
+                if live_ent is None:
+                    results.append({"action": "would_preserve_operator_edit", "settings_path": raw_sp, "changed": False})
+                    continue
+                if not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
                     results.append({"action": "unchanged", "settings_path": raw_sp, "changed": False})
                     continue
                 mirror_issue = mm_guards.mirror_ready_for_restamp(suite_root, rec["stamped_value"], rec["entry"], sp.parent)

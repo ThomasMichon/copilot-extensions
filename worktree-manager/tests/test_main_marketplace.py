@@ -4795,6 +4795,135 @@ def test_read_settings_bounded_uses_nonblocking_shared_open(
     assert seen == [("rb", True), ("pus", True)]
 
 
+def test_reapply_preserves_operator_selected_main_marketplace_without_live_ledger(
+    tmp_path: Path,
+) -> None:
+    """If an operator manually selects main-marketplace after rollback removed the ledger entry,
+    both dry-run preview and live reapply treat it as a preserved operator edit (never claiming
+    or reverting it even if validation fails)."""
+    from typing import Any
+    from worktree_manager import _promoted_user_settings_rollback as rb
+    from worktree_manager import _promoted_user_settings_rollback_undo as rbu
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    copilot = home / ".copilot"
+    copilot.mkdir(parents=True)
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    mp = suite / "main-marketplace"
+    # Intentionally omit valid mirror contents so validation would fail if reapply claimed ownership.
+    stamped = {"source": {"source": "directory", "path": mp.as_posix()}}
+    sp = copilot / "settings.json"
+    sp.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": stamped}}) + "\n", encoding="utf-8")
+
+    norm_key = rb._normalize_settings_key(sp)
+    rec: dict[str, Any] = {
+        "key": norm_key,
+        "settings_path": str(sp),
+        "entry": {
+            "settings_path": str(sp), "had_prior": True,
+            "prior_value": {"source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}},
+            "stamped_value": stamped, "pending": False, "existed_before": True, "had_mps_key_before": True,
+        },
+        "written_had_prior": True,
+        "written_value": {"source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}},
+        "stamped_value": stamped,
+        "removed_file": False,
+        "migration_id": "mig-op-choice",
+    }
+    rbu.persist_rollback_undo_record(suite, norm_key, rec)
+    assert not rb.user_ledger_path(suite).exists()
+
+    prev = rbu.preview_user_marketplace_reapply(home)
+    assert prev["errors"] == []
+    assert prev["results"] == [{"action": "would_preserve_operator_edit", "settings_path": str(sp), "changed": False}]
+
+    res = rbu.reapply_user_marketplace_after_failed_rollback(home, migration_id="mig-op-choice")
+    assert res["status"] == "ok", res
+    assert res["errors"] == []
+    assert res["results"] == [{"action": "preserved_operator_edit", "settings_path": str(sp), "changed": False}]
+    assert json.loads(sp.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["copilot-extensions"] == stamped
+    assert not rb.user_ledger_path(suite).exists()
+
+
+def test_incremental_mirror_sync_rejects_deletion_of_json_query_awk_for_stamped_profile(
+    tmp_path: Path,
+) -> None:
+    """A deletion-only incremental update that removes json-query.awk while keeping
+    installation-context.sh must trigger full-archive validation and defer for stamped profiles."""
+    from worktree_manager import _promoted_user_settings_rollback as user_rb
+
+    repo, _, (c2, _) = _make_promoted_repo(tmp_path)
+
+    def _bump_pipeline_state(main_before: str, dev_head: str) -> None:
+        st_path = repo / promoted_footprint.PIPELINE_STATE_PATH
+        doc = json.loads(st_path.read_text(encoding="utf-8"))
+        doc["last_promotion"]["main_before"] = main_before
+        doc["last_promotion"]["dev_head"] = dev_head
+        doc["last_promotion"]["release_id"] = dev_head
+        doc["last_promotion"]["tag"] = f"promote-dev-{dev_head}"
+        st_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    ic_dir = repo / "plugins" / "agent-worktrees" / "scripts" / "installation-context"
+    ic_dir.mkdir(parents=True, exist_ok=True)
+    (ic_dir / "_installation_context_deployment.py").write_text("# _logical_standing_main_source\n", encoding="utf-8")
+    (ic_dir / "installation-context.sh").write_text("# resolve_standing_main_logical_source\n", encoding="utf-8")
+    awk_rel = Path("plugins/agent-worktrees/scripts/installation-context/json-query.awk")
+    (repo / awk_rel).write_text('# mode=="ledger" INSTALLATION_CONTEXT_LEDGER_TARGET\n', encoding="utf-8")
+    _bump_pipeline_state(c2, "3" * 40)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "seed compatible installation-context")
+    c_ok = _git(repo, "rev-parse", "HEAD")
+    t_ok = _git(repo, "rev-parse", "HEAD^{tree}")
+
+    profile = tmp_path / "profile"
+    suite = profile / ".copilot-extensions"
+    copilot = profile / ".copilot"
+    suite.mkdir(parents=True)
+    copilot.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    main_mp = suite / "main-marketplace"
+
+    sel = RuntimeSource("main", repo="https://github.com/ThomasMichon/copilot-extensions.git")
+    main_marketplace.sync_main_marketplace(ResolvedSource(sel, repo, c_ok, t_ok, c_ok, c_ok), suite_root=suite)
+
+    # Stamp a profile so the mirror is Copilot-bound.
+    sp = copilot / "settings.json"
+    stamped = {"source": {"source": "directory", "path": main_mp.as_posix()}}
+    sp.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": stamped}}) + "\n", encoding="utf-8")
+    ledger_p = user_rb.user_ledger_path(suite)
+    ledger_p.parent.mkdir(parents=True, exist_ok=True)
+    ledger_p.write_text(
+        json.dumps({
+            "schema": user_rb.USER_LEDGER_SCHEMA, "version": 1,
+            "entries": {
+                user_rb._normalize_settings_key(sp): {
+                    "settings_path": str(sp), "had_prior": False, "prior_value": None,
+                    "stamped_value": stamped, "pending": False,
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # Commit a deletion-only change removing json-query.awk while leaving installation-context.sh.
+    (repo / awk_rel).unlink()
+    _bump_pipeline_state(c_ok, "4" * 40)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "promote deletion of json-query.awk")
+    c_del = _git(repo, "rev-parse", "HEAD")
+    t_del = _git(repo, "rev-parse", "HEAD^{tree}")
+
+    with pytest.raises(main_marketplace.MirrorSyncDeferredError, match="agent-worktrees"):
+        main_marketplace.sync_main_marketplace(
+            ResolvedSource(sel, repo, c_del, t_del, c_del, c_del), suite_root=suite,
+        )
+    # Existing mirror must remain intact with json-query.awk still present.
+    assert (main_mp / awk_rel).is_file()
+
+
+
 
 
 

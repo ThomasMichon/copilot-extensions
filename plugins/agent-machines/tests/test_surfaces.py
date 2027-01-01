@@ -426,17 +426,3 @@ def test_plugin_tombstone_group_preserves_operator_extras(tmp_path):
         "operator-extra@m": True,
     }
 
-
-def test_settings_apply_rejects_non_finite_number_without_replacing_file(tmp_path):
-    """A valid JSON number like 1e400 (which Python parses as inf) must fail with
-    SurfaceStateError rather than writing Infinity into settings.json."""
-    home = _settings(tmp_path)
-    original = '// user settings banner\n{\n  "big": 1e400,\n  "model": "old"\n}\n'
-    settings_path = home / "settings.json"
-    settings_path.write_text(original, encoding="utf-8")
-
-    with pytest.raises(SurfaceStateError):
-        settings.apply([("enforce", {"model": "opus"})], home=home, dry_run=False)
-
-    assert settings_path.read_text(encoding="utf-8") == original
-

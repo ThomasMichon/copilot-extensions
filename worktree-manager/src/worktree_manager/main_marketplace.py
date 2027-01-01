@@ -817,7 +817,7 @@ def _sync_main_marketplace_commit(
         and inc_plan is not None
         and any(
             len(p.parts) >= 4 and p.parts[0] == "plugins" and p.parts[2:4] == ("scripts", "installation-context")
-            for p in inc_plan[3]
+            for p in (*inc_plan[3], *inc_plan[4])
         )
     ):
         inc_plan = None
@@ -926,7 +926,7 @@ def _sync_main_marketplace_commit(
                     and inc_plan is not None
                     and any(
                         len(p.parts) >= 4 and p.parts[0] == "plugins" and p.parts[2:4] == ("scripts", "installation-context")
-                        for p in inc_plan[3]
+                        for p in (*inc_plan[3], *inc_plan[4])
                     )
                 ):
                     inc_plan = None
