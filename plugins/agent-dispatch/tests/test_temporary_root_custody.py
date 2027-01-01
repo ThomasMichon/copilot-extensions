@@ -62,9 +62,10 @@ def _pin_recorded_process(
     """Open a process handle only when observed PID birth matches the custody record."""
     expected_pid = int(record["pid"])
     expected_birth = record["birth"]
-    candidate = int(api.OpenProcess(0x00100000 | 0x1000 | 0x0001, False, expected_pid))
-    if not candidate:
+    raw_handle = api.OpenProcess(0x00100000 | 0x1000 | 0x0001, False, expected_pid)
+    if not raw_handle:
         return None
+    candidate = int(raw_handle)
     try:
         observed_birth = str(birth_reader(api, candidate))
     except BaseException:
@@ -153,6 +154,13 @@ def test_pin_recorded_process_refuses_mismatched_birth_without_terminating() -> 
     assert fake_api.opened == [(0x00100000 | 0x1000 | 0x0001, False, 4321)]
     assert fake_api.closed == [77]
     assert fake_api.terminated == []
+
+    # Failed OpenProcess (returns None under wintypes.HANDLE) returns None cleanly.
+    class _FailedOpenKernel:
+        def OpenProcess(self, _access: int, _inherit: bool, _pid: int) -> None:
+            return None
+
+    assert _pin_recorded_process(_FailedOpenKernel(), {"pid": "4321", "birth": "windows:111111"}) is None
 
 
 def test_cmd_doctor_repo_unresolved_never_opens_client_even_with_autostart_enabled(
