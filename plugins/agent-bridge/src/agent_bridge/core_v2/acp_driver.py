@@ -316,18 +316,19 @@ class AcpSessionDriver:
                     if callable(set_rec):
                         set_rec(self._config.on_untracked_turn)
                 hello = getattr(self._connected.attachment, "hello", None)
-                if adopt and self._acp_session_id is not None:
+                if self._acp_session_id is not None:
                     from agent_bridge.acp_turn_continuity import (
                         allocate_reattach_request_id,
                         probe_host_next_request_id,
                     )
 
-                    adopt_fn = getattr(client, "adopt_session", None)
-                    if callable(adopt_fn):
-                        adopt_fn(self._acp_session_id)
-                    if self._config.on_before_adopt_streams is not None:
-                        self._config.on_before_adopt_streams(client)
-                        setattr(client, "_activity_restored_pre_stream", True)
+                    if adopt:
+                        adopt_fn = getattr(client, "adopt_session", None)
+                        if callable(adopt_fn):
+                            adopt_fn(self._acp_session_id)
+                        if self._config.on_before_adopt_streams is not None:
+                            self._config.on_before_adopt_streams(client)
+                            setattr(client, "_activity_restored_pre_stream", True)
                     seed_fn = getattr(client, "seed_reattach_request_id", None)
                     if callable(seed_fn):
                         att_client = getattr(

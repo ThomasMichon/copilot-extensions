@@ -68,8 +68,12 @@ class _FacadePromptsMixin:
             {"status": SessionStatus.RUNNING.value, "turn_index": turn_index},
         )
 
+        dispatch_cursor = start_evt.id
+
         def _on_dispatch() -> None:
+            nonlocal dispatch_cursor
             handle.dispatched = True
+            dispatch_cursor = event_log.latest_id
             facade._registry.update_turn_status(session_id, turn_index, "dispatched")
 
         try:
@@ -83,7 +87,7 @@ class _FacadePromptsMixin:
             facade._registry.update_turn_status(session_id, turn_index, "failed")
             facade._sync_record(actor.snapshot())
             event_log.append("turn_error", {"turn_index": turn_index, "error": str(exc)})
-            emitted = event_log.get_events(start_evt.id)
+            emitted = event_log.get_events(dispatch_cursor) if handle.dispatched else []
             if not any(evt.event in ("error", "turn_complete") for evt in emitted):
                 event_log.append(
                     "error",
@@ -119,7 +123,7 @@ class _FacadePromptsMixin:
         )
         # Real AcpClient.send_prompt() already emits canonical turn_complete via
         # _on_acp_event; emit one here only when the driver did not emit one.
-        emitted_during_turn = event_log.get_events(start_evt.id)
+        emitted_during_turn = event_log.get_events(dispatch_cursor)
         stop_reason = (
             str(result.get("stop_reason"))
             if isinstance(result, dict) and result.get("stop_reason")

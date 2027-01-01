@@ -1178,3 +1178,145 @@ async def test_terminal_tool_call_start_is_immediately_settled_and_does_not_bloc
     assert len(persisted) == 1
     assert persisted[0].tool_call_count == 2
     assert any(et == "turn_complete" and d.get("untracked") is True for et, d in events)
+
+
+@pytest.mark.asyncio
+async def test_core_v2_acp_driver_seeds_request_id_on_adopt_false_resync_load() -> None:
+    """AcpSessionDriver seeds request IDs before initialize on adopt=False load_session resyncs too."""
+    from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
+
+    seeded_ids: list[int] = []
+    loaded_sids: list[str] = []
+
+    class _FakeClient:
+        auto_approve = True
+
+        def seed_reattach_request_id(self, value: int) -> None:
+            seeded_ids.append(value)
+
+        async def start_streams(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def load_session(self, *, cwd: str, session_id: str, **_kw: Any) -> None:
+            loaded_sids.append(session_id)
+
+        async def shutdown(self) -> None:
+            return None
+
+    class _FakeHostClient:
+        child_alive = True
+        child_exit_code = 0
+
+        async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+            return {"state": "responsive", "snapshot": {"next_client_request_id": 77}}
+
+    class _FakeStreams:
+        reader = object()
+        writer = object()
+        on_transport_lost: Any = None
+        on_child_exit: Any = None
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _open_streams(*_a: Any, **_kw: Any) -> Any:
+        return _FakeStreams()
+
+    connected: Any = SimpleNamespace(
+        registration=SimpleNamespace(session_id="s-resync"),
+        attachment=SimpleNamespace(
+            client=_FakeHostClient(),
+            hello=SimpleNamespace(child_pid=1234, max_seq=12),
+        ),
+    )
+    cfg = AcpDriverConfig(cwd="/workspaces/app", acp_session_id="native-existing", default_adopt=False)
+    driver = AcpSessionDriver(
+        connected,
+        cfg,
+        streams_opener=_open_streams,
+        acp_client_factory=lambda **_kw: _FakeClient(),
+    )
+    resumed_id = await driver.connect(adopt=False)
+    assert resumed_id == "native-existing"
+    assert seeded_ids == [77]
+    assert loaded_sids == ["native-existing"]
+
+
+@pytest.mark.asyncio
+async def test_core_v2_run_turn_background_excludes_pre_dispatch_connect_replay_output(
+    tmp_path: Path,
+) -> None:
+    """_run_turn_background scopes collected output to _on_dispatch so pre-dispatch replay never leaks into turn result."""
+    from agent_bridge.core_v2.facade import CoreV2SessionFacade
+    from agent_bridge.core_v2.facade_prompts import _TurnHandle
+
+    db = Database(tmp_path / "v2_bg.db")
+    reg = SessionRegistryStore(tmp_path / "v2_bg_reg.db")
+    try:
+        sid = "sess-v2-bg"
+        db.create_session(sid, "w", "container:w", "/workspaces/app", "local", "idle", time.time())
+        reg.upsert(
+            session_id=sid,
+            venue_id="local",
+            secret_hex="ab" * 32,
+            cwd="/workspaces/app",
+            state=SessionState.IDLE,
+            metadata={"name": "w"},
+        )
+        legacy_stub: Any = SimpleNamespace(_db=db, db=db)
+        engine_stub: Any = SimpleNamespace(get_actor=lambda _s: None)
+        facade = CoreV2SessionFacade(
+            legacy_manager=legacy_stub,
+            engine=engine_stub,
+            registry=reg,
+            transport_factory=lambda _s, _m: SimpleNamespace(),
+            enabled=True,
+        )
+        event_log = facade._event_log_for(sid)
+
+        class _FakeActor:
+            def snapshot(self) -> Any:
+                return SimpleNamespace(
+                    session_id=sid,
+                    state=SessionState.IDLE,
+                    launch_id=None,
+                    last_acked=0,
+                    error=None,
+                )
+
+            async def submit(
+                self,
+                prompt: str,
+                *,
+                dedup_key: str | None = None,
+                cancelled_check: Any = None,
+                on_dispatch: Any = None,
+            ) -> dict[str, Any]:
+                # Simulate retained old output replaying during connect() BEFORE _on_dispatch!
+                event_log.append("agent_message", {"text": "STALE_PRE_DISPATCH_TEXT"})
+                event_log.append("agent_thought", {"text": "STALE_THOUGHT"})
+                if callable(on_dispatch):
+                    on_dispatch()
+                event_log.append("agent_message", {"text": "FRESH_ANSWER"})
+                event_log.append("agent_thought", {"text": "FRESH_THOUGHT"})
+                event_log.append("turn_complete", {"stop_reason": "end_turn"})
+                return {"stop_reason": "end_turn", "acp_session_id": "native-bg"}
+
+        turn_idx, _ = reg.allocate_turn_index(sid, prompt="new prompt")
+        handle = _TurnHandle(turn_index=turn_idx, generation=0)
+        await facade._run_turn_background(
+            sid,
+            _FakeActor(),  # type: ignore[arg-type]
+            "new prompt",
+            turn_index=turn_idx,
+            dedup_key=None,
+            handle=handle,
+        )
+        row = db.get_turn(sid, turn_idx)
+        assert row is not None
+        assert row["response_text"] == "FRESH_ANSWER"
+        assert row["thought_text"] == "FRESH_THOUGHT"
+        assert "STALE_PRE_DISPATCH_TEXT" not in row["response_text"]
+    finally:
+        reg.close()
+        db.close()
