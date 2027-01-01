@@ -643,6 +643,7 @@ def endpoint_serving_probe_factory(
                     if rc == SSH_TRANSPORT_FAILURE_EXIT:
                         container_cache.clear()
                         if used_warm_cache:
+                            used_warm_cache = False
                             probe_config = await enrich_endpoint_ssh_config(base_config, endpoint)
                             container_cache[:] = [(time.monotonic(), probe_config)]
                             rc, out = await _exec_probe(probe_config)

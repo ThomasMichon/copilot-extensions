@@ -767,3 +767,19 @@ async def test_healthy_15s_polling_reuses_ssh_activity_and_invalidates_on_transp
     # once via session-host-ssh, and succeeds on the single idempotent retry.
     assert await probe() is True
     assert len(provider_calls) == 2
+
+    # If the warm-cache exit-255 retry itself raises, do NOT trigger a third attempt.
+    ssh_attempts = 0
+
+    async def exit255_then_raise(*argv: str, config: SSHConfig, **kwargs: Any) -> _FakeProbeProc:
+        nonlocal ssh_attempts
+        ssh_attempts += 1
+        if ssh_attempts == 1:
+            return _FakeProbeProc(255)
+        raise OSError("retry transport failure")
+
+    monkeypatch.setattr(endpoints, "create_ssh_subprocess", exit255_then_raise)
+    with pytest.raises(OSError, match="retry transport failure"):
+        await probe()
+    assert ssh_attempts == 2
+    assert len(provider_calls) == 3
