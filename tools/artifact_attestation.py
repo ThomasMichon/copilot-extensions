@@ -4,8 +4,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -57,6 +60,51 @@ def _run_win_serialized(
         lock.release()
 
 
+def _seed_win_tuf_cache(env: dict[str, str], dst_xdg: Path) -> None:
+    xdg = next((v for k, v in env.items() if k.upper() == "XDG_CACHE_HOME" and v), "")
+    loc = next((v for k, v in env.items() if k.upper() == "LOCALAPPDATA" and v), "")
+    src = Path(xdg, "gh", ".sigstore") if xdg else (Path(loc, "GitHub CLI", ".sigstore") if loc else None)
+    if src is None:
+        return
+    nf, nb, stack = 0, 0, [(src, dst_xdg / "gh" / ".sigstore", 0)]
+    while stack and nf < 64 and nb < 2 << 20:
+        sd, dd, dp = stack.pop()
+        try:
+            st0 = sd.lstat()
+            if dp > 4 or stat.S_ISLNK(st0.st_mode) or (getattr(st0, "st_file_attributes", 0) & 0x400) or not stat.S_ISDIR(st0.st_mode):
+                continue
+            ents = list(os.scandir(sd))
+        except OSError:
+            continue
+        for e in ents:
+            if nf >= 64 or nb >= 2 << 20 or e.name.startswith("tuf_tmp"):
+                continue
+            sp = Path(e.path)
+            try:
+                st = sp.lstat()
+                if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append((sp, dd / e.name, dp + 1))
+                elif stat.S_ISREG(st.st_mode) and 0 <= st.st_size <= 512 << 10 and nb + st.st_size <= 2 << 20:
+                    dd.mkdir(parents=True, exist_ok=True); shutil.copyfile(sp, dd / e.name); nf += 1; nb += st.st_size
+            except OSError:
+                continue
+
+
+def _run_win_attestation(
+    lock: threading.Lock, cmd: list[str], argv: list[str], *, binary: bool,
+    env: dict[str, str], timeout: float, flags: int,
+) -> subprocess.CompletedProcess[Any]:
+    if argv[:2] == ["attestation", "verify"]:
+        with tempfile.TemporaryDirectory(prefix="gh-tuf-", ignore_cleanup_errors=True) as tmp:
+            _seed_win_tuf_cache(env, Path(tmp))
+            ce = {k: v for k, v in env.items() if k.upper() != "XDG_CACHE_HOME"}
+            ce["XDG_CACHE_HOME"] = tmp
+            return subprocess.run(cmd, capture_output=True, text=not binary, env=ce, timeout=timeout, creationflags=flags)
+    return _run_win_serialized(lock, cmd, binary=binary, env=env, timeout=timeout, flags=flags)
+
+
 def _gh(
     argv: list[str], *, verification: bool = False, binary: bool = False,
     timeout: float = _ATTESTATION_TIMEOUT,
@@ -68,7 +116,7 @@ def _gh(
     env.pop("ARTIFACT_VERIFY_TOKEN", None)
     cmd, flags = ["gh", *argv], getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if os.name == "nt" and argv[:1] == ["attestation"]:
-        return _run_win_serialized(_WINDOWS_ATTESTATION_LOCK, cmd, binary=binary, env=env, timeout=timeout, flags=flags)
+        return _run_win_attestation(_WINDOWS_ATTESTATION_LOCK, cmd, argv, binary=binary, env=env, timeout=timeout, flags=flags)
     return subprocess.run(cmd, capture_output=True, text=not binary, env=env, timeout=timeout, creationflags=flags)
 
 

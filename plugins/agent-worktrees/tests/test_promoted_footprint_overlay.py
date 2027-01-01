@@ -1687,6 +1687,85 @@ def test_refresh_managed_overlays_keeps_settings_and_ledger_consistent_on_concur
     assert gen1_market != gen2_market
 
 
+def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_falls_back_on_stale_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    import time as _time
+    from agent_worktrees import app_footprint, installer, repos, tracking
 
+    suite_root = tmp_path / "suite"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "promoted"
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
 
+    anchor = _init_git_repo(tmp_path / "demo-anchor")
+    live_wt = _init_git_repo(tmp_path / "live-wt")
+    dormant_wt = _init_git_repo(tmp_path / "dormant-wt")
 
+    db_path = tmp_path / "worktrees-current.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE worktrees_projection_head "
+        "(project TEXT, schema_version INTEGER, generation TEXT, revision INTEGER, observed_at REAL, row_count INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE worktrees_projection_row (project TEXT, worktree_id TEXT, payload TEXT)"
+    )
+    now = _time.time()
+    conn.execute("INSERT INTO worktrees_projection_head VALUES (?, 1, 'g', 1, ?, 3)", ("demo", now))
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-live", json.dumps({"status": "active", "session_lock_live": True, "path": str(live_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-dormant", json.dumps({"status": "active", "session_lock_live": False, "mux_session": False, "live_rest": "idle", "path": str(dormant_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-archived", json.dumps({"status": "archived", "session_lock_live": True, "path": str(dormant_wt)})),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(app_footprint, "projection_path", lambda _root: db_path)
+    monkeypatch.setattr(
+        installer, "read_projects_registry",
+        lambda strict=False: {"projects": {"demo": {"anchor": str(anchor)}}},
+    )
+    monkeypatch.setattr(repos, "list_repos", lambda strict=False: [])
+    monkeypatch.setattr(
+        tracking, "list_records",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("active_only must not scan all YAMLs for covered repo")),
+    )
+    list_wt_calls: list[Path] = []
+    monkeypatch.setattr(
+        pfo, "_list_live_git_worktrees",
+        lambda a: (list_wt_calls.append(a) or [anchor, live_wt, dormant_wt]),
+    )
+
+    report = pfo.refresh_managed_overlays(
+        suite_root=suite_root, env={}, ensure_trust=False, active_only=True,
+    )
+    assert report["errors"] == []
+    assert list_wt_calls == []
+    checked = {Path(item["checkout"]).resolve() for item in report["results"]}
+    assert checked == {anchor.resolve(), live_wt.resolve()}
+    assert not (dormant_wt / pfo._SETTINGS_REL).exists()
+
+    # Stale projection (>24h) falls back to normal discovery including dormant worktrees.
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE worktrees_projection_head SET observed_at = ?", (now - 90000.0,))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(tracking, "list_records", lambda *_a, **_kw: [])
+    fallback = pfo.refresh_managed_overlays(
+        suite_root=suite_root, env={}, ensure_trust=False, active_only=True,
+    )
+    assert fallback["errors"] == []
+    assert list_wt_calls == [anchor.resolve()]
+    assert dormant_wt.resolve() in {Path(item["checkout"]).resolve() for item in fallback["results"]}

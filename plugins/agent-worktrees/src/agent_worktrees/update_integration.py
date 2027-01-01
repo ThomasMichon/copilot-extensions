@@ -15,17 +15,7 @@ PROJECT_INTEGRATION_CAPABILITY = "project-controller-integration/v1"
 
 
 def prune_stale_pivots() -> None:
-    """Auto-remove Picker pivot manifests that just went stale from *this*
-    update (a plugin's manifest changed shape/columns and left an old
-    materialized copy shadowing it -- see #3509's investigation).
-
-    Deliberately reuses :func:`prunable_findings`'s existing safe subset
-    (``duplicate``/``identity-mismatch``/``missing-target``/``invalid-entry``,
-    each only once a live correct manifest for the same plugin is already
-    resolvable elsewhere in the registry). A ``legacy-unattributed`` or
-    ``not-enabled`` finding is never touched here either -- both still need a
-    human to reinstall/re-enable the owning plugin. Best-effort: any failure
-    here is a warning, never a reason to fail the update itself."""
+    """Best-effort auto-removal of stale Picker pivot manifests after an update."""
     try:
         from .picker_support import pivots as pivot_registry
     except Exception as exc:
@@ -33,10 +23,8 @@ def prune_stale_pivots() -> None:
         update_events.record("prune", "pivots", f"pivot prune failed: {exc}", required=False)
         return
     try:
-        scan = cast(Any, pivot_registry.scan_pivot_registry)
-        prune = cast(Any, pivot_registry.prune_stale_entries)
-        report = scan(materialize=False)
-        pruned = prune(report, apply=True)
+        report = cast(Any, pivot_registry.scan_pivot_registry)(materialize=False)
+        pruned = cast(Any, pivot_registry.prune_stale_entries)(report, apply=True)
     except Exception as exc:
         output.warn(f"Pivot prune skipped: {exc}")
         update_events.record("prune", "pivots", f"pivot prune failed: {exc}", required=False)
@@ -45,8 +33,7 @@ def prune_stale_pivots() -> None:
     if removed:
         output.ok(
             f"Pruned {len(removed)} stale Picker pivot manifest(s) "
-            "(reopen the Picker to re-materialize from the current "
-            "plugin manifest): "
+            "(reopen the Picker to re-materialize from the current plugin manifest): "
             + ", ".join(str(item.get("entry")) for item in removed)
         )
 
@@ -193,14 +180,20 @@ def _finish_binstubs(
     else:
         status = "OK"
     update_events.record("binstubs", "project-commands", status, started=started)
-    if manager_owned_by_controller:
+    def _check_manager() -> bool:
+        if not manager_owned_by_controller:
+            return True
         try:
             with _selected_payload(payload, environment):
                 verify_selection(selection)
+            return True
         except (OSError, ValueError, RuntimeError) as error:
             output.err(f"Adopted Manager changed during integration: {error}")
             update_events.record("binstubs", "manager-adoption", f"failed: {error}")
             return False
+
+    if not _check_manager():
+        return False
     if platform_name == "windows" and recovery["status"] != "not-adopted":
         started = time.monotonic()
         with _selected_payload(payload, environment):
@@ -218,69 +211,30 @@ def _finish_binstubs(
             started=started,
         )
         current = current and profiles_current
-    if manager_owned_by_controller:
+    if not _check_manager():
+        return False
+    import inspect
+    from . import _promoted_overlay_discovery, knowledge_overlay_refresh, promoted_footprint_overlay
+
+    def _run_overlay(key: str, label: str, fn: Any, active_key: str) -> None:
+        t0 = time.monotonic()
         try:
             with _selected_payload(payload, environment):
-                verify_selection(selection)
-        except (OSError, ValueError, RuntimeError) as error:
-            output.err(f"Adopted Manager changed during integration: {error}")
-            update_events.record("binstubs", "manager-adoption", f"failed: {error}")
-            return False
-    from . import _promoted_overlay_discovery
+                rep = fn(active_only=True) if "active_only" in inspect.signature(fn).parameters else fn()
+            if rep["errors"]:
+                detail = "; ".join(f"{i['checkout']}: {i['error']}" for i in rep["errors"][:3])
+                output.warn(f"{label} had errors: {detail}")
+                update_events.record("binstubs", key, f"partial: {detail}", started=t0, required=False)
+            elif rep[active_key] or rep["changed"]:
+                update_events.record(
+                    "binstubs", key, f"OK ({rep['processed']} checked, {rep['changed']} updated)",
+                    started=t0, required=False,
+                )
+        except Exception as error:
+            output.warn(f"{label} skipped: {error}")
+            update_events.record("binstubs", key, f"failed: {error}", started=t0, required=False)
 
     with _promoted_overlay_discovery.snapshot_reuse():
-        overlay_started = time.monotonic()
-        try:
-            from . import promoted_footprint_overlay
-
-            with _selected_payload(payload, environment):
-                overlay_report = promoted_footprint_overlay.refresh_managed_overlays()
-            if overlay_report["errors"]:
-                detail = "; ".join(
-                    f"{item['checkout']}: {item['error']}" for item in overlay_report["errors"][:3]
-                )
-                output.warn(f"Promoted-footprint overlay refresh had errors: {detail}")
-                update_events.record(
-                    "binstubs", "promoted-overlays", f"partial: {detail}",
-                    started=overlay_started, required=False,
-                )
-            elif overlay_report["override_active"] or overlay_report["changed"]:
-                update_events.record(
-                    "binstubs", "promoted-overlays",
-                    f"OK ({overlay_report['processed']} checked, {overlay_report['changed']} updated)",
-                    started=overlay_started, required=False,
-                )
-        except Exception as error:
-            output.warn(f"Promoted-footprint overlay refresh skipped: {error}")
-            update_events.record(
-                "binstubs", "promoted-overlays", f"failed: {error}",
-                started=overlay_started, required=False,
-            )
-        knowledge_overlay_started = time.monotonic()
-        try:
-            from . import knowledge_overlay_refresh
-
-            with _selected_payload(payload, environment):
-                knowledge_report = knowledge_overlay_refresh.refresh_paired_overlays()
-            if knowledge_report["errors"]:
-                detail = "; ".join(
-                    f"{item['checkout']}: {item['error']}" for item in knowledge_report["errors"][:3]
-                )
-                output.warn(f"Knowledge plugin overlay refresh had errors: {detail}")
-                update_events.record(
-                    "binstubs", "knowledge-overlays", f"partial: {detail}",
-                    started=knowledge_overlay_started, required=False,
-                )
-            elif knowledge_report["processed"] or knowledge_report["changed"]:
-                update_events.record(
-                    "binstubs", "knowledge-overlays",
-                    f"OK ({knowledge_report['processed']} checked, {knowledge_report['changed']} updated)",
-                    started=knowledge_overlay_started, required=False,
-                )
-        except Exception as error:
-            output.warn(f"Knowledge plugin overlay refresh skipped: {error}")
-            update_events.record(
-                "binstubs", "knowledge-overlays", f"failed: {error}",
-                started=knowledge_overlay_started, required=False,
-            )
+        _run_overlay("promoted-overlays", "Promoted-footprint overlay refresh", promoted_footprint_overlay.refresh_managed_overlays, "override_active")
+        _run_overlay("knowledge-overlays", "Knowledge plugin overlay refresh", knowledge_overlay_refresh.refresh_paired_overlays, "processed")
     return current

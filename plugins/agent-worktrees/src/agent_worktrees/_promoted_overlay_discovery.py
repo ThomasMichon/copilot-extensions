@@ -6,16 +6,18 @@ import contextlib
 import contextvars
 import hashlib
 import inspect
+import json
 import os
+import sqlite3
 import stat
 import struct
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from plugin_resolve import PromotedMarketplaceOverride
 from plugin_resolve.promoted_override import MAIN_MARKETPLACE_DIR_NAME
@@ -86,13 +88,7 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
 
 
 def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
-    """Return True only when a validated DIRC v2/v3 index proves ``rel_posix`` is untracked.
-
-    Fail-closed: returns False (forcing callers to run authoritative ``git ls-files``) on
-    truncated/corrupt indexes (bad trailing checksum or entry bounds), DIRC v4 indexes,
-    split indexes (``sharedindex.*`` or ``link`` extension), sparse directory entries/``sdir``,
-    symlinks, missing/oversized/unreadable indexes, or any case-folded path match.
-    """
+    """Return True only when a validated DIRC v2/v3 index proves ``rel_posix`` is untracked (fail-closed)."""
     git_dir = resolve_git_dir(checkout)
     if git_dir is None:
         return False
@@ -181,12 +177,7 @@ def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
 
 
 def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
-    """Fast pure-Python check whether ``rule`` is effective in ``<common_dir>/info/exclude``.
-
-    Matches only the exact literal canonical line and returns False if the
-    exclude file carries any ``!`` negation line so callers fall back to
-    ``git check-ignore`` for authoritative evaluation.
-    """
+    """Fast pure-Python check whether ``rule`` is effective in ``<common_dir>/info/exclude``."""
     if not os.path.lexists(checkout / ".git"):
         return True
     common_dir = resolve_git_common_dir(checkout)
@@ -208,7 +199,7 @@ def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
 
 
 def gitignore_has_negation(checkout: Path) -> bool:
-    """Return True if any ``.gitignore`` along ``.github/copilot/`` contains a ``!`` negation rule."""
+    """Return True if any ``.gitignore`` along ``.github/copilot/`` has a ``!`` negation."""
     for rel in _GITIGNORE_PROBE_RELPATHS:
         candidate = checkout / rel
         if not os.path.lexists(candidate):
@@ -217,8 +208,7 @@ def gitignore_has_negation(checkout: Path) -> bool:
             return True
         try:
             for line in candidate.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-                stripped = line.lstrip()
-                if stripped.startswith("!"):
+                if line.lstrip().startswith("!"):
                     return True
         except OSError:
             return True
@@ -231,14 +221,7 @@ _CONFIG_INFLIGHT: dict[tuple[int, str], threading.Event] = {}
 
 @contextlib.contextmanager
 def snapshot_reuse() -> Iterator[None]:
-    """Reuse committed-config snapshots and memoized configs across per-project probes.
-
-    Unlike ``inrepo_config_source.resolution_budget``, this scope sets only the
-    snapshot cache (leaving ``_shared_deadline`` unset so each uncached probe
-    keeps its own fresh probe deadline) and enters ``config_cache.cached_load_config_scope()``
-    so nested ``load_config()``, ``load_project_config()``, and ``detect_platform()``
-    calls reuse cached results within the discovery/refresh pass.
-    """
+    """Reuse committed-config snapshots and memoized configs across per-project probes."""
     with config_cache.cached_load_config_scope():
         if inrepo_config_source._shared_snapshots.get() is not None:
             yield
@@ -250,16 +233,8 @@ def snapshot_reuse() -> Iterator[None]:
             inrepo_config_source._shared_snapshots.reset(token)
 
 
-def load_config_cached(
-    repo_name: str,
-    cache: dict[str, cfg.Config | None],
-) -> cfg.Config | None:
-    """Load one project's ``config.yaml`` at most once per discovery pass.
-
-    Coalesces concurrent misses for the same ``(cache, repo_name)`` without
-    holding the global lock across I/O, and skips control-plane PR map and
-    knowledge-preference reads when supported by ``cfg.load_config``.
-    """
+def load_config_cached(repo_name: str, cache: dict[str, cfg.Config | None]) -> cfg.Config | None:
+    """Load one project's ``config.yaml`` at most once per discovery pass."""
     inflight_key = (id(cache), repo_name)
     while True:
         with _CONFIG_CACHE_LOCK:
@@ -312,17 +287,7 @@ def is_healable_footprint_marketplace_entry(
     had_prior_ledger: bool = False,
     suite_root: Path | None = None,
 ) -> bool:
-    """True when ``current`` is a default/footprint entry safe to reconcile to ``override``.
-
-    Heals:
-    1. Stale or constant-target local-promotion paths under ``override.footprint_root``.
-    2. The Manager-owned ``<suite_root>/main-marketplace`` directory when switching
-       between direct ``main`` sourcing and an explicit local-promotion override/lease.
-    3. The default upstream GitHub ``ThomasMichon/copilot-extensions`` declaration
-       left behind in an existing worktree's ``settings.local.json``.
-
-    Preserves custom operator directory forks and unowned generation-pinned entries.
-    """
+    """True when ``current`` is a default/footprint entry safe to reconcile to ``override``."""
     if not isinstance(current, dict) or set(current) != {"source"}:
         return False
     source = current.get("source")
@@ -495,6 +460,77 @@ def _pair_worktree_key_if_present(
         return True, None
 
 
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def run_parallel_ordered(
+    items: list[_T], fn: Callable[[_T], _R], *, max_workers: int = 4,
+    on_heartbeat: Callable[[int], Any] | None = None, heartbeat_interval: float = 15.0,
+) -> list[_R]:
+    if not items:
+        return []
+    last_hb = time.monotonic()
+
+    def _hb(done: int) -> None:
+        nonlocal last_hb
+        if on_heartbeat is not None and time.monotonic() - last_hb >= heartbeat_interval:
+            on_heartbeat(done); last_hb = time.monotonic()
+
+    if len(items) == 1 or max_workers <= 1:
+        out: list[_R] = []
+        for idx, item in enumerate(items, 1):
+            _hb(idx - 1); out.append(fn(item)); _hb(idx)
+        return out
+    ordered: list[Any] = [None] * len(items)
+    workers, completed, nxt = min(max_workers, len(items)), 0, 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        flight: dict[Future[_R], int] = {}
+        while nxt < len(items) or flight:
+            while nxt < len(items) and len(flight) < workers * 2:
+                flight[pool.submit(contextvars.copy_context().run, fn, items[nxt])] = nxt; nxt += 1
+            done, _ = wait(flight, timeout=max(0.05, heartbeat_interval - (time.monotonic() - last_hb)), return_when=FIRST_COMPLETED)
+            for fut in done:
+                ordered[flight.pop(fut)] = fut.result(); completed += 1
+            _hb(completed)
+    return ordered
+
+
+def read_live_projection_worktrees(
+    repo_names: Iterable[str], *, max_age_s: float = 86400.0,
+) -> tuple[set[str], list[tuple[str, str, Path]]] | None:
+    wanted = {n for n in repo_names if n}
+    if not wanted:
+        return None
+    try:
+        from . import app_footprint
+        db_path = app_footprint.projection_path(installer.install_dir())
+        if _is_link_or_reparse(db_path) or not db_path.is_file():
+            return None
+        now, covered, live = time.time(), set(), []
+        with contextlib.closing(sqlite3.connect(app_footprint.sqlite_file_uri(db_path, "mode=ro"), uri=True, timeout=0.5)) as conn:
+            for proj, obs in conn.execute("SELECT project, observed_at FROM worktrees_projection_head WHERE schema_version = 1"):
+                if proj in wanted and isinstance(obs, (int, float)) and not isinstance(obs, bool) and now - obs <= max_age_s:
+                    covered.add(proj)
+            if not covered:
+                return None
+            for proj, wid, raw in conn.execute("SELECT project, worktree_id, payload FROM worktrees_projection_row"):
+                if proj not in covered or not isinstance(wid, str) or not isinstance(raw, str):
+                    continue
+                row = json.loads(raw)
+                if not isinstance(row, dict) or row.get("status") in _TERMINAL_STATUSES:
+                    continue
+                lr = row.get("live_rest")
+                if not (row.get("session_lock_live") or row.get("mux_session") or (isinstance(lr, str) and lr and lr != "idle")):
+                    continue
+                rp = row.get("path") or row.get("worktree_path")
+                if isinstance(rp, str) and rp and (p := Path(rp).expanduser()).is_dir():
+                    live.append((proj, wid, p))
+        return covered, live
+    except Exception:
+        return None
+
+
 def collect_managed_checkouts(
     *,
     anchors: bool,
@@ -504,18 +540,9 @@ def collect_managed_checkouts(
     load_ledger: Callable[[Path], dict[str, dict[str, Any]]],
     normalize_key: Callable[[Path], str],
     list_worktrees: Callable[[Path], list[Path]] = list_live_git_worktrees,
+    active_only: bool = False,
 ) -> tuple[list[Path], list[str]]:
-    """Collect deduplicated admitted anchor/worktree paths plus stale ledger keys to prune.
-
-    Discovers:
-    - Registered projects in ``projects.yaml`` and their paired companion knowledge anchors.
-    - Worktree-capable (``class: worktree`` and ``class: knowledge``) repositories in
-      ``repos.yaml`` — strictly excluding ``reference`` and ``singleton`` checkouts.
-    - Every live non-bare checkout reported by ``git worktree list`` on those anchors.
-    - Locally admitted active tracking records and their paired companion worktrees.
-    - Ledger-derived checkouts only during full retirement (``retiring=True`` with both
-      ``anchors`` and ``worktrees`` enabled).
-    """
+    """Collect deduplicated admitted anchor/worktree paths plus stale ledger keys to prune."""
     candidates: dict[str, Path] = {}
 
     def _add(raw: str | Path | None) -> None:
@@ -534,6 +561,7 @@ def collect_managed_checkouts(
         project_entries = {}
 
     project_anchors: dict[str, Path] = {}
+    anchor_repos: dict[str, set[str]] = {}
     tracked_repo_names: list[str] = []
     seen_repo_names: set[str] = set()
 
@@ -542,14 +570,17 @@ def collect_managed_checkouts(
             seen_repo_names.add(name)
             tracked_repo_names.append(name)
 
-    def _record_anchor(raw: str | Path | None) -> None:
+    def _record_anchor(raw: str | Path | None, repo_name: str = "") -> None:
         if not raw:
             return
         try:
             resolved = Path(raw).expanduser().resolve()
         except OSError:
             return
-        project_anchors.setdefault(normalize_key(resolved), resolved)
+        key = normalize_key(resolved)
+        project_anchors.setdefault(key, resolved)
+        if repo_name:
+            anchor_repos.setdefault(key, set()).add(repo_name)
 
     loaded_configs: dict[str, cfg.Config | None] = {}
     with snapshot_reuse():
@@ -557,11 +588,11 @@ def collect_managed_checkouts(
             _record_repo_name(project_name)
             anchor = meta.get("anchor") if isinstance(meta, dict) else None
             if isinstance(anchor, str) and anchor:
-                _record_anchor(anchor)
+                _record_anchor(anchor, project_name)
             else:
                 try:
                     _entry, root = repos.resolve_registered_repo(project_name)
-                    _record_anchor(root)
+                    _record_anchor(root, project_name)
                 except Exception:
                     pass
             project_config = load_config_cached(project_name, loaded_configs)
@@ -570,7 +601,7 @@ def collect_managed_checkouts(
                 _record_repo_name(knowledge_name)
                 try:
                     _k_entry, k_root = repos.resolve_registered_repo(knowledge_name)
-                    _record_anchor(k_root)
+                    _record_anchor(k_root, knowledge_name)
                 except Exception:
                     pass
 
@@ -584,23 +615,36 @@ def collect_managed_checkouts(
             _record_repo_name(entry.name)
             local_root = entry.local_path()
             if local_root:
-                _record_anchor(local_root)
+                _record_anchor(local_root, entry.name)
 
         if anchors:
             for anchor_path in project_anchors.values():
                 _add(anchor_path)
 
         if worktrees:
-            live_anchors = [(k, p) for k, p in project_anchors.items() if p.is_dir()]
-            if len(live_anchors) > 1:
-                with ThreadPoolExecutor(max_workers=min(4, len(live_anchors))) as pool:
-                    futures = [
-                        pool.submit(contextvars.copy_context().run, list_worktrees, p)
-                        for _k, p in live_anchors
-                    ]
-                    listed_groups = [fut.result() for fut in futures]
-            else:
-                listed_groups = [list_worktrees(p) for _k, p in live_anchors]
+            covered_repos: set[str] = set()
+            if active_only and not retiring:
+                proj_live = read_live_projection_worktrees(tracked_repo_names)
+                if proj_live is not None:
+                    covered_repos, live_rows = proj_live
+                    for proj_name, wid, wt_path in live_rows:
+                        _add(wt_path)
+                        rec_file = cfg.tracking_dir(proj_name) / f"{wid}.yaml"
+                        if rec_file.is_file():
+                            try:
+                                pair_path = resolve_local_pair_worktree(
+                                    tracking.load_record(rec_file), config_cache=loaded_configs,
+                                )
+                                if pair_path is not None:
+                                    _add(pair_path)
+                            except Exception:
+                                pass
+
+            live_anchors = [
+                (k, p) for k, p in project_anchors.items()
+                if p.is_dir() and not (covered_repos and anchor_repos.get(k) and anchor_repos[k] <= covered_repos)
+            ]
+            listed_groups = run_parallel_ordered([p for _k, p in live_anchors], list_worktrees, max_workers=4)
             for (anchor_key, _anchor_path), group in zip(live_anchors, listed_groups):
                 for wt_path in group:
                     if not anchors and normalize_key(wt_path) == anchor_key:
@@ -646,16 +690,8 @@ def collect_managed_checkouts(
                         found.append(pair_path)
                 return found
 
-            if len(tracked_repo_names) > 1:
-                with ThreadPoolExecutor(max_workers=min(4, len(tracked_repo_names))) as pool:
-                    repo_futures = [
-                        pool.submit(contextvars.copy_context().run, _scan_repo_records, rn)
-                        for rn in tracked_repo_names
-                    ]
-                    scanned_groups = [fut.result() for fut in repo_futures]
-            else:
-                scanned_groups = [_scan_repo_records(rn) for rn in tracked_repo_names]
-            for scanned_group in scanned_groups:
+            uncovered_repos = [rn for rn in tracked_repo_names if rn not in covered_repos]
+            for scanned_group in run_parallel_ordered(uncovered_repos, _scan_repo_records, max_workers=4):
                 for raw_path in scanned_group:
                     _add(raw_path)
 
@@ -706,53 +742,20 @@ def run_overlay_sync_batch(
     errors: list[dict[str, str]] = []
     trust_indices: list[tuple[int, str]] = []
     total_targets = len(targets)
-    last_heartbeat = time.monotonic()
-
-    def _maybe_heartbeat(done_count: int) -> None:
-        nonlocal last_heartbeat
-        now = time.monotonic()
-        if now - last_heartbeat >= heartbeat_interval:
-            on_heartbeat(done_count, total_targets)
-            last_heartbeat = now
-
-    if len(targets) <= 1 or not use_parallel:
-        for index, target in enumerate(targets, start=1):
-            _maybe_heartbeat(index)
-            try:
-                item = sync_one(target, pending_ledger_writes)
-                results.append(item)
-                if batch_trust and item.get("action") in {"stamped", "updated", "unchanged"}:
-                    trust_indices.append((len(results) - 1, str(item["checkout"])))
-            except error_types as exc:
-                errors.append({"checkout": str(target), "error": str(exc)})
-        return results, errors, trust_indices, pending_ledger_writes
 
     def _worker(target: Path) -> _SyncOneResult:
-        local_pending: _PendingLedgerWrites | None = {} if capture_ledger else None
+        lp: _PendingLedgerWrites | None = {} if capture_ledger else None
         try:
-            item = sync_one(target, local_pending)
-            return item, None, local_pending
+            return sync_one(target, lp), None, lp
         except error_types as exc:
-            return None, {"checkout": str(target), "error": str(exc)}, local_pending
+            return None, {"checkout": str(target), "error": str(exc)}, lp
 
-    ordered: list[_SyncOneResult] = [(None, None, None)] * total_targets
-    workers = min(max_workers, total_targets)
-    completed = 0
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        in_flight: dict[Future[_SyncOneResult], int] = {}
-        next_idx = 0
-        while next_idx < total_targets or in_flight:
-            while next_idx < total_targets and len(in_flight) < workers * 2:
-                ctx = contextvars.copy_context()
-                in_flight[pool.submit(ctx.run, _worker, targets[next_idx])] = next_idx
-                next_idx += 1
-            remaining = max(0.05, heartbeat_interval - (time.monotonic() - last_heartbeat))
-            done, _ = wait(in_flight, timeout=remaining, return_when=FIRST_COMPLETED)
-            for fut in done:
-                idx = in_flight.pop(fut)
-                ordered[idx] = fut.result()
-                completed += 1
-            _maybe_heartbeat(completed)
+    ordered = run_parallel_ordered(
+        targets, _worker,
+        max_workers=max_workers if use_parallel else 1,
+        on_heartbeat=lambda done: on_heartbeat(done, total_targets),
+        heartbeat_interval=heartbeat_interval,
+    )
     for sync_item, sync_err, local_pending in ordered:
         if pending_ledger_writes is not None and local_pending:
             pending_ledger_writes.update(local_pending)

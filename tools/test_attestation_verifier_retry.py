@@ -337,6 +337,60 @@ def test_run_win_serialized_prevents_overlapping_calls_and_enforces_timeout(
             )
 
 
+def test_run_win_attestation_parallelizes_verify_with_isolated_seeded_xdg_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ambient_local = tmp_path / "local"
+    sigstore = ambient_local / "GitHub CLI" / ".sigstore" / "root" / "tuf-repo.github.com"
+    sigstore.mkdir(parents=True)
+    (sigstore / "root.json").write_text('{"root": 1}', encoding="utf-8")
+    (sigstore / "tuf_tmp12345").write_text("stale partial", encoding="utf-8")
+
+    lock = threading.Lock()
+    barrier = threading.Barrier(3, timeout=5.0)
+    seen_caches: list[str] = []
+    seen_roots: list[str] = []
+    seen_tmp_files: list[bool] = []
+    guard = threading.Lock()
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        env = kwargs["env"]
+        assert isinstance(env, dict)
+        xdg = env["XDG_CACHE_HOME"]
+        root_file = Path(xdg) / "gh" / ".sigstore" / "root" / "tuf-repo.github.com" / "root.json"
+        tmp_file = Path(xdg) / "gh" / ".sigstore" / "root" / "tuf-repo.github.com" / "tuf_tmp12345"
+        with guard:
+            seen_caches.append(xdg)
+            seen_roots.append(root_file.read_text(encoding="utf-8"))
+            seen_tmp_files.append(tmp_file.exists())
+        barrier.wait()
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    env = {"LOCALAPPDATA": str(ambient_local)}
+    argv = ["attestation", "verify", "subject.zip"]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(
+                attestation._run_win_attestation,
+                lock, ["gh", *argv], argv, binary=False, env=env, timeout=5.0, flags=0,
+            )
+            for _ in range(3)
+        ]
+        assert all(f.result(timeout=5.0).returncode == 0 for f in futs)
+    assert len(set(seen_caches)) == 3
+    assert seen_roots == ['{"root": 1}'] * 3
+    assert seen_tmp_files == [False, False, False]
+    assert all(not Path(c).exists() for c in seen_caches)
+
+    # trusted-root refreshes stay serialized behind lock without overriding XDG_CACHE_HOME.
+    with lock:
+        with pytest.raises(subprocess.TimeoutExpired):
+            attestation._run_win_attestation(
+                lock, ["gh", *TRUST_COMMAND], TRUST_COMMAND, binary=False, env=env, timeout=0.02, flags=0,
+            )
+
+
 def test_inventory_tree_closes_iterator_and_rejects_type_flips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

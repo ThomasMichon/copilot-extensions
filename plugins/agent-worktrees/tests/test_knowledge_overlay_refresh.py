@@ -1229,4 +1229,75 @@ def test_collect_managed_checkouts_runs_multi_anchor_discovery_in_parallel(
     assert {p.resolve() for p in targets} == {a1.resolve(), a2.resolve()}
 
 
+def test_refresh_paired_overlays_active_only_loads_only_live_projection_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    import time as _time
+    from agent_worktrees import app_footprint, config as cfg, installer, knowledge_plugins, repos, state_root, tracking
+
+    live_wt = _init_git_repo(tmp_path / "live-harness")
+    dormant_wt = _init_git_repo(tmp_path / "dormant-harness")
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+    live_rec = tracking.WorktreeRecord(
+        worktree_id="wt-live", branch="worktree/wt-live", worktree_path=str(live_wt),
+        repo="harness", machine="test-host", platform="windows", status="active",
+        started_at="2026-12-31T00:00:00", last_resumed_at="2026-12-31T00:00:00",
+        resume_count=1, title=None, completed_at=None,
+        pair_id="pair-live", pair_role="harness", pair_kind="worktree", pair_ref="test-host/knowledge/k-live",
+    )
+    dormant_rec = tracking.WorktreeRecord(
+        worktree_id="wt-dormant", branch="worktree/wt-dormant", worktree_path=str(dormant_wt),
+        repo="harness", machine="test-host", platform="windows", status="active",
+        started_at="2026-12-31T00:00:00", last_resumed_at="2026-12-31T00:00:00",
+        resume_count=0, title=None, completed_at=None,
+        pair_id="pair-dormant", pair_role="harness", pair_kind="worktree", pair_ref="test-host/knowledge/k-dormant",
+    )
+    (tdir / "wt-live.yaml").write_text("worktree_id: wt-live\n", encoding="utf-8")
+    (tdir / "wt-dormant.yaml").write_text("worktree_id: wt-dormant\n", encoding="utf-8")
+
+    db_path = tmp_path / "worktrees-current.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE worktrees_projection_head "
+        "(project TEXT, schema_version INTEGER, generation TEXT, revision INTEGER, observed_at REAL, row_count INTEGER)"
+    )
+    conn.execute("CREATE TABLE worktrees_projection_row (project TEXT, worktree_id TEXT, payload TEXT)")
+    conn.execute("INSERT INTO worktrees_projection_head VALUES ('harness', 1, 'g', 1, ?, 2)", (_time.time(),))
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES ('harness', 'wt-live', ?)",
+        (json.dumps({"status": "active", "session_lock_live": True, "path": str(live_wt)}),),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES ('harness', 'wt-dormant', ?)",
+        (json.dumps({"status": "active", "session_lock_live": False, "live_rest": "idle", "path": str(dormant_wt)}),),
+    )
+    conn.commit()
+    conn.close()
+
+    by_name = {"wt-live.yaml": live_rec, "wt-dormant.yaml": dormant_rec}
+    monkeypatch.setattr(app_footprint, "projection_path", lambda _root: db_path)
+    monkeypatch.setattr(installer, "read_projects_registry", lambda strict=False: {"projects": {"harness": {}}})
+    monkeypatch.setattr(repos, "list_repos", lambda strict=False: [])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda _repo=None: tdir)
+    monkeypatch.setattr(
+        tracking, "list_records",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("active_only must not scan all YAMLs")),
+    )
+    monkeypatch.setattr(tracking, "load_record", lambda path, **_kw: by_name[Path(path).name])
+    monkeypatch.setattr(kor, "load_config_cached", lambda _r, _c: object())
+    monkeypatch.setattr(kor, "is_local_admitted_record", lambda _rec, _cfg: True)
+    monkeypatch.setattr(state_root, "resolve_pair", lambda _cfg, record=None: type("R", (), {"paired": True})())
+    composed: list[str] = []
+    monkeypatch.setattr(
+        knowledge_plugins, "compose_from_pair",
+        lambda **kw: (composed.append(str(kw["cwd"])) or {"action": "updated", "changed": True}),
+    )
+
+    report = kor.refresh_paired_overlays(active_only=True)
+    assert report["errors"] == []
+    assert composed == [str(live_wt)]
+
+
 
