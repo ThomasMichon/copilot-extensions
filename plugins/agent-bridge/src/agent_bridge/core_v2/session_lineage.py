@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -131,7 +132,7 @@ def configure_end_launch_birth(
                 (sid, launch_id, created, venue),
             ).fetchone() is not None
 
-    def remember(reg: HostRegistration) -> HostRegistration | None:
+    def remember(reg: HostRegistration, *, retired: bool = False) -> HostRegistration | None:
         if (
             reg.session_id != sid or reg.host_pid <= 1 or not reg.host_start_ticks
             or not reg.boot_id or not reg.pidns
@@ -144,26 +145,28 @@ def configure_end_launch_birth(
             with closing(_open_custody_db(uri)) as conn:
                 recorded = _read_launch_birth(conn, record, reg.launch_id)
                 if recorded is not None:
-                    return recorded
+                    return recorded if not retired or recorded == proof else None
                 owned = conn.execute(
                     "SELECT 1 FROM v2_owned_launch_origins WHERE session_id=? AND launch_id=? "
                     "AND created_at=? AND venue_id=?", (sid, reg.launch_id, created, venue),
                 ).fetchone()
-                if owned is None:
+                if owned is None and not retired:
                     return None
                 conn.execute("PRAGMA synchronous=FULL")
                 inserted = conn.execute(
                     "INSERT OR IGNORE INTO v2_verified_launch_births "
                     "SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM v2_sessions s "
-                    "JOIN v2_owned_launch_origins o USING (session_id, created_at, venue_id) "
-                    "WHERE s.session_id=? AND s.created_at=? AND s.venue_id=? AND o.launch_id=?)",
+                    "WHERE s.session_id=? AND s.created_at=? AND s.venue_id=? "
+                    "AND ((? AND s.launch_id=?) OR (NOT ? AND EXISTS (SELECT 1 FROM v2_owned_launch_origins o "
+                    "WHERE o.session_id=s.session_id AND o.created_at=s.created_at AND o.venue_id=s.venue_id "
+                    "AND o.launch_id=?))))",
                     (
                         sid, reg.launch_id, created, venue, reg.host_pid, reg.host_start_ticks,
-                        reg.boot_id, reg.pidns, sid, created, venue, reg.launch_id,
+                        reg.boot_id, reg.pidns, sid, created, venue, retired, reg.launch_id, retired, reg.launch_id,
                     ),
                 ).rowcount
                 recorded = proof if inserted == 1 else _read_launch_birth(conn, record, reg.launch_id)
-                if recorded is None:
+                if recorded is None or (retired and recorded != proof):
                     raise TransportUnavailableError("launch-birth-unconfirmed")
                 return recorded
         except sqlite3.Error as exc:
@@ -185,11 +188,21 @@ def configure_end_launch_birth(
     async def record_birth(reg: HostRegistration) -> HostRegistration | None:
         return await coordinator._run_store(remember, reg)
 
+    async def record_retired_birth(reg: HostRegistration) -> HostRegistration | None:
+        from agent_bridge.db_end_retirement import exact_end_writer_admission
+
+        def record() -> HostRegistration | None:
+            with exact_end_writer_admission(coordinator._store.end_writer_route):
+                return remember(reg, retired=True)
+
+        return await coordinator._run_store(record)
+
     actor._record_launch_origin = record_origin
     actor._discard_launch_origin = discard_origin
     actor._discard_retired_launch_origin = discard_retired_origin
     actor._has_unpublished_launch_origin = has_unpublished_origin
     actor._remember_launch_birth = record_birth
+    actor._remember_retired_birth = record_retired_birth
     if record.launch_id is not None:
         actor._verified_launch_birth = retained_launch_birth(registry, record, record.launch_id)
 
@@ -213,6 +226,53 @@ async def settle_after_ordinary_stop(actor: SessionActor, reg: HostRegistration)
         await settle_retired_launch_origin(actor, reg)
 
 
+def require_reap_identity(actor: SessionActor, reg: HostRegistration | None) -> bool:
+    known = actor._verified_launch_birth
+    if (
+        actor._remember_retired_birth is None or actor._launch_id is None
+        or (known is not None and known.launch_id == actor._launch_id)
+    ):
+        return False
+    if (
+        reg is None or reg.session_id != actor.session_id or reg.launch_id != actor._launch_id
+        or reg.host_pid <= 1 or not reg.host_start_ticks or not reg.boot_id or not reg.pidns
+    ):
+        from agent_bridge.session_manager import SessionBusyError
+
+        actor._confirmed_stopped = False
+        raise SessionBusyError(actor.session_id, ["retirement_proof_unconfirmed"])
+    return True
+
+
+async def ordinary_reap(actor: SessionActor, reg: HostRegistration, *, prove_published_birth: bool) -> bool:
+    persist = actor._remember_retired_birth
+    if not prove_published_birth or persist is None:
+        stopped = await actor._transport.stop_host(reg)
+        if stopped:
+            await settle_after_ordinary_stop(actor, reg)
+        return stopped
+
+    from agent_bridge.session_manager import SessionBusyError
+
+    try:
+        registrations = await actor._list_end_registrations()
+        if registrations:
+            if registrations != [reg]:
+                raise TransportUnavailableError("session-end-launch-changed")
+            if not await actor._transport.stop_host(reg):
+                return False
+        await actor._confirm_previous_end(reg)
+        proof, interrupted = await run_held(lambda: persist(reg), "ordinary-reap-proof")
+        if interrupted:
+            raise asyncio.CancelledError
+        if proof is None:
+            raise TransportUnavailableError("session-end-retained-process-unconfirmed")
+    except (TransportUnavailableError, OSError, sqlite3.Error) as exc:
+        raise SessionBusyError(actor.session_id, ["retirement_proof_unconfirmed"]) from exc
+    actor._verified_launch_birth = proof
+    return True
+
+
 @asynccontextmanager
 async def ensure_launch_custody(actor: SessionActor) -> AsyncIterator[None]:
     async with actor._ensure_lock:
@@ -234,8 +294,6 @@ async def ensure_launch_custody(actor: SessionActor) -> AsyncIterator[None]:
 
 
 async def settle_retired_launch_origin(actor: SessionActor, reg: HostRegistration) -> None:
-    import asyncio
-
     transport = actor._transport
     discard = actor._discard_retired_launch_origin
     unpublished = actor._has_unpublished_launch_origin

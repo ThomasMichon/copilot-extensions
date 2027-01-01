@@ -4566,6 +4566,73 @@ async def test_transport_confirmed_absence_rechecks_idle_before_local_teardown(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["confirmed", "absence-unavailable", "identity-unavailable"])
+async def test_preupgrade_launch_can_be_ended_only_after_an_exact_ordinary_reap(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, evidence: str,
+) -> None:
+    from agent_bridge.core_v2.session_lineage import retained_launch_birth
+
+    confirmed = evidence != "absence-unavailable"
+
+    class BirthEvidence(_FakeTransport):
+        async def confirm_end_absence(self, sid: str, reg: HostRegistration) -> bool:
+            assert (reg.launch_id, reg.host_pid, reg.boot_id, reg.pidns) == (
+                original.launch_id, original.host_pid, original.boot_id, original.pidns,
+            )
+            return confirmed and await super().confirm_end_absence(sid, reg)
+
+    sid = "preupgrade-ordinary-reap"
+    transport = BirthEvidence()
+    facade, db = reopen_facade(transport)
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        original = transport.registrations[sid]
+        facade._registry._conn.execute("DELETE FROM v2_verified_launch_births WHERE session_id=?", (sid,))
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+    facade, db = reopen_facade(transport)
+    try:
+        assert await facade.reattach_session_hosts() == 1
+        record = facade._require_record(sid)
+        assert retained_launch_birth(facade._registry, record, original.launch_id) is None
+        assert db.reserve_worktree_ownership("preupgrade-held", sid, now=time.time())
+        if evidence == "identity-unavailable":
+            actor = facade.engine.get_actor(sid)
+            assert actor is not None
+            original = replace(original, host_start_ticks=None, pidns=None)
+            actor._registration = transport.registrations[sid] = original
+            with pytest.raises(SessionBusyError, match="retirement_proof_unconfirmed"):
+                await facade.stop_session(sid, reap_host=True, dedup_key="ordinary-reap")
+            assert transport.stop_calls == 0 and facade._require_record(sid).launch_id == original.launch_id
+            assert db.get_worktree_ownership("preupgrade-held") is not None
+            return
+        if not confirmed:
+            with pytest.raises(SessionBusyError, match="retirement_proof_unconfirmed"):
+                await facade.stop_session(sid, reap_host=True, dedup_key="ordinary-reap")
+            assert facade._require_record(sid).launch_id == original.launch_id
+            assert retained_launch_birth(facade._registry, record, original.launch_id) is None
+            assert db.get_worktree_ownership("preupgrade-held") is not None
+            confirmed = True
+        assert (await facade.stop_session(sid, reap_host=True, dedup_key="ordinary-reap")).status.value == "stopped"
+        assert retained_launch_birth(facade._registry, record, original.launch_id) == replace(original, remote_port=0)
+        assert transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+    facade, db = reopen_facade(transport)
+    try:
+        assert (await facade.end_session(sid, force=True, dedup_key="delete")).status.value == "ended"
+        assert transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("confirmed", [False, True])
 @pytest.mark.parametrize("idle", [False, True])
 async def test_idle_end_uses_cached_registration_for_read_only_absence(

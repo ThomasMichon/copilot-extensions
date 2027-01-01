@@ -127,6 +127,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._end_retirement_held = False
         self._verified_launch_birth: HostRegistration | None = None
         self._remember_launch_birth: Callable[[HostRegistration], Awaitable[HostRegistration | None]] | None = None
+        self._remember_retired_birth: Callable[[HostRegistration], Awaitable[HostRegistration | None]] | None = None
         self._record_launch_origin: Callable[[str], Awaitable[bool]] | None = None
         self._discard_launch_origin: Callable[[str], Awaitable[bool]] | None = None
         self._discard_retired_launch_origin: Callable[[str], Awaitable[bool]] | None = None

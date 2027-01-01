@@ -17,7 +17,7 @@ from .actor_types import (
     invoke_driver_interrupt,
 )
 from .operations import OperationStatus, payload_hash
-from .session_lineage import require_resolved_reap_origin, settle_after_ordinary_stop
+from .session_lineage import ordinary_reap, require_reap_identity, require_resolved_reap_origin
 from .transports import HostRegistration, TransportUnavailableError
 from .transports import select_registration
 
@@ -921,6 +921,7 @@ class _SessionActorLifecycleMixin:
                 session_id=actor.session_id,
                 preferred_launch_id=actor._launch_id,
             )
+        prove_reap = reap_origin is not None and origin is None and require_reap_identity(actor, reg)
         if reg is not None:
             generation = actor._stop_generation
             try:
@@ -940,9 +941,7 @@ class _SessionActorLifecycleMixin:
                     else:
                         stopped = await exact_stop(reg, before_dispatch=before_dispatch)
                 else:
-                    stopped = await actor._transport.stop_host(reg)
-                    if stopped:
-                        await settle_after_ordinary_stop(actor, reg)
+                    stopped = await ordinary_reap(actor, reg, prove_published_birth=prove_reap)
             except BaseException:
                 if end_registration is not None and actor._stop_generation != generation:
                     actor._registration = reg
