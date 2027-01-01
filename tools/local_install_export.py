@@ -286,8 +286,8 @@ def extract_application(
             except (*compat, RuntimeError):
                 pass
         preparation._remaining(deadline)
+        unchanged()
         if exported is None:
-            unchanged()
             if not allow_full_fallback:
                 raise _ScopedArchiveIncomplete()
             preparation._extract_archive(archive, destination, deadline=deadline)

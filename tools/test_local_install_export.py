@@ -281,7 +281,7 @@ def test_scoped_archive_excludes_unrelated_paths_and_falls_back_when_incomplete(
 
     # Fallback: if scoped extraction signals _ScopedArchiveIncomplete, compose retries full archive.
     archive_calls.clear()
-    real_extract = source.extract_application
+    real_extract = export.extract_application
     tripped = {"done": False}
 
     def flaky_extract(*args: object, **kwargs: object) -> None:
