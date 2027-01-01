@@ -431,8 +431,8 @@ class LaunchFailure:
 
     ``code`` is the far side's value-free reason when its error line agrees
     with the exit code, else ``"unknown"``: the launch may then have started
-    a Host, so its record stays ``launching``. A lone ``instance-mismatch``
-    reply sets ``before_fork``; ``fenced`` and ``busy`` prove no claim, not no fork.
+    a Host, so its record stays ``launching``. A lone ``instance-mismatch`` or
+    ``bad-secret`` reply sets ``before_fork``; ``fenced`` and ``busy`` do not.
     """
 
     code: str
@@ -497,7 +497,7 @@ def parse_launch(
     code = _launch_error(line) if line is not None else None
     if code is None or returncode != _LAUNCH_EXIT.get(code, _ERROR_EXIT):
         return LaunchFailure(code="unknown", returncode=returncode)
-    before_fork = code == "instance-mismatch" and line is not None and (
+    before_fork = code in {"instance-mismatch", "bad-secret"} and line is not None and (
         stdout.strip() == (line.encode("utf-8") if isinstance(stdout, bytes) else line)
     )
     return LaunchFailure(code=code, returncode=returncode, before_fork=before_fork)

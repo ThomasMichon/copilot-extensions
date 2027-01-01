@@ -2249,7 +2249,7 @@ async def test_lost_admission_before_launcher_input_never_starts_host(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["ambiguous", "unsent", "denied", "discard-failed", "detach-before-delete", "detach-after-delete"],
+    "mode", ["ambiguous", "unsent", "denied", "discard-failed", "detach-before-delete", "detach-after-delete", "bad-secret"],
 )
 async def test_local_launch_withdraws_only_proven_unsent_origin(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -2270,7 +2270,7 @@ async def test_local_launch_withdraws_only_proven_unsent_origin(
     attempts: list[str] = []
     current: CoreV2SessionFacade
     racing_detach = mode.startswith("detach-")
-    release_origin = mode in {"unsent", "denied"} or racing_detach
+    release_origin = mode in {"unsent", "denied", "bad-secret"} or racing_detach
     discard_entered, release_discard = asyncio.Event(), asyncio.Event()
     launching: asyncio.Task[Any] | None = None
 
@@ -2306,6 +2306,8 @@ async def test_local_launch_withdraws_only_proven_unsent_origin(
                 if mode == "ambiguous":
                     return b"fixture: unknown launch outcome", b""
                 error = {"contract": far_side_v2.LAUNCH_ERROR, "version": far_side_v2.VERSION, "error": "instance-mismatch"}
+                if mode == "bad-secret":
+                    error["error"] = mode
                 return json.dumps(error).encode() + b"\n", b""
             reg = await original.launch(session_id=sid, launch_id=launch_id, secret_hex="")
             return _ready_line(launch_id=launch_id, port=reg.remote_port).encode(), b""
@@ -2347,6 +2349,7 @@ async def test_local_launch_withdraws_only_proven_unsent_origin(
         match = {
             "ambiguous": "launch unsettled", "discard-failed": "launch-origin-unconfirmed",
             "detach-before-delete": "instance-mismatch", "detach-after-delete": "instance-mismatch",
+            "bad-secret": "bad-secret",
         }.get(mode, "local driver spawn failed")
         with pytest.raises(TransportUnavailableError, match=match):
             await (actor.ensure() if launching is None else launching)

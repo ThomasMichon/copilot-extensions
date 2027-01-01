@@ -48,6 +48,17 @@ class GuardedChannel(Channel, Protocol):
 
 
 @dataclass(frozen=True)
+class ReversibleResult:
+    """Keep an owner callback reversible until the receiver accepts its result."""
+
+    reply: dict[str, object]
+    rollback: Callable[[], None]
+
+
+ReceiverCallback = Callable[[], dict[str, object] | ReversibleResult]
+
+
+@dataclass(frozen=True)
 class _Grant:
     peer: PeerIdentity
     operation: Operation
@@ -69,7 +80,7 @@ class PrivateReceiver:
     def __init__(
         self, root: Path, *, config_identity: Callable[[], str],
         endpoint: Callable[[], Endpoint],
-        callbacks: dict[Operation, Callable[[], dict[str, object]]],
+        callbacks: dict[Operation, ReceiverCallback],
         capacity: int = 64,
     ) -> None:
         if type(capacity) is not int or capacity <= 0 or capacity > 64:
@@ -200,6 +211,15 @@ class PrivateReceiver:
 
     def _call_result(self, grant: _Grant) -> dict[str, object]:
         result = self._callbacks[grant.operation]()
+        if isinstance(result, ReversibleResult):
+            try:
+                return self._validate_result(grant, result.reply)
+            except BaseException:
+                result.rollback()
+                raise
+        return self._validate_result(grant, result)
+
+    def _validate_result(self, grant: _Grant, result: object) -> dict[str, object]:
         if inspect.isawaitable(result):
             if inspect.iscoroutine(result):
                 result.close()
@@ -248,13 +268,16 @@ class PrivateReceiver:
             self._check(grant, channel)
             if grant.operation in (Operation.ATTEST, Operation.ATTEST_PREPARED):
                 return self._call(grant)
+            active = grant.active
+            if active is None or active.pid is None:
+                raise PrivateIPCError(Refusal.AUTHORITY)
             lock_deadline = time.monotonic() + grant.deadline.remaining()
             with routing.routing_lock(self._root, deadline=lock_deadline):
                 self._check(grant, channel)
                 table = routing.read_table(self._root, strict=True)
                 if (
                     type(table) is not dict
-                    or not self._matches_publication(table.get("active"), grant.active.to_dict())
+                    or not self._matches_publication(table.get("active"), active.to_dict())
                 ):
                     raise PrivateIPCError(Refusal.AUTHORITY)
                 receiver = grant.receiver.to_dict()
@@ -274,8 +297,7 @@ class PrivateReceiver:
                 if grant.operation in (Operation.DRAIN, Operation.RETIRE):
                     if (
                         active_receiver
-                        or diagnostics.process_start_time(grant.active.pid)
-                        != grant.active.process_start_time
+                        or diagnostics.process_start_time(active.pid) != active.process_start_time
                     ):
                         raise PrivateIPCError(Refusal.AUTHORITY)
                 return self._call(grant)
