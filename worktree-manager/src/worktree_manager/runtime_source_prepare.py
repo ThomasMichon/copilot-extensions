@@ -366,6 +366,8 @@ def _run_footprint_json(
                 )
         except subprocess.CalledProcessError as error:
             raise RuntimeError(_format_preparer_failure(label, error, environment=child_env)) from error
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{label} timed out: {error}") from error
         if not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536 or time.monotonic() >= deadline:
             raise ValueError(f"{label} returned an over-budget receipt")
         expected = output / "footprint"

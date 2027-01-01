@@ -921,6 +921,37 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     ]
     assert exported_snaps == []
 
+    # 4b. Manager timeout that exhausts the initial batch deadline still gives the managed-only
+    #     retry a fresh live finite deadline rather than failing immediately on expiry.
+    prepared_calls.clear()
+    retry_deadlines: list[tuple[float, float]] = []
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    def _timeout_manager_batch(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
+        deadline: float, **_kw: Any,
+    ) -> dict[str, Path]:
+        prepared_calls.append(names)
+        if "worktree-manager" in names:
+            clock[0] = deadline + 30.0
+            raise subprocess.TimeoutExpired(["prepare"], 60.0)
+        retry_deadlines.append((clock[0], deadline))
+        assert deadline > clock[0]
+        return {name: output / name / "snapshot" for name in names}
+
+    monkeypatch.setattr(runtime_source_update, "prepare_applications", _timeout_manager_batch)
+    suite_timeout_fallback = runtime_source_update.prepare_suite(
+        None, ["--auto"], runtime_source=resolved_c3, include_manager=True,
+    )
+    assert suite_timeout_fallback.manager_already_current is False
+    assert suite_timeout_fallback.manager_prepared_footprint is None
+    assert prepared_calls == [
+        ("agent-bridge", "agent-worktrees", "worktree-manager"),
+        ("agent-bridge", "agent-worktrees"),
+    ]
+    assert len(retry_deadlines) == 1 and retry_deadlines[0][1] > retry_deadlines[0][0]
+
 
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -763,19 +763,26 @@ def prepare_suite(
                     environment=environment,
                     extras=prepare_extras,
                 )
-            except ValueError as error:
+            except (ValueError, RuntimeError, subprocess.SubprocessError, TimeoutError) as error:
                 if "worktree-manager" in batch_names and "worktree-manager" not in to_prepare:
                     retry_output = output.parent / uuid.uuid4().hex
+                    retry_deadline = max(
+                        deadline,
+                        time.monotonic() + _preparation_budget_seconds(len(to_prepare)),
+                    )
                     try:
                         snapshots = prepare_applications(
-                            tool, resolved, tuple(to_prepare), retry_output, deadline=deadline,
+                            tool, resolved, tuple(to_prepare), retry_output,
+                            deadline=retry_deadline,
                             environment=environment,
                             extras=prepare_extras,
                         )
                     except ValueError as retry_error:
                         raise SuitePreparationError(str(retry_error)) from retry_error
-                else:
+                elif isinstance(error, ValueError):
                     raise SuitePreparationError(str(error)) from error
+                else:
+                    raise
             manager_snapshot = snapshots.pop("worktree-manager", None)
             if manager_snapshot is not None:
                 try:
