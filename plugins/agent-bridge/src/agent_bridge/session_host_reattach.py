@@ -150,6 +150,13 @@ class _SessionHostReattachMixin:
                 retained_check()
                 if hello.child_pid != rec.child_pid:
                     raise _refuse("Retained Host acknowledged another child")
+            from .acp_turn_continuity import (
+                allocate_reattach_request_id,
+                persist_untracked_turn_legacy,
+                probe_host_next_request_id,
+            )
+
+            host_next_id = await probe_host_next_request_id(sock)
             streams = await open_acp_streams(sock)
 
             async def _closer(_streams: Any = streams, _sock: Any = sock) -> None:
@@ -182,6 +189,14 @@ class _SessionHostReattachMixin:
             # The Host may carry a turn with no local prompt task; it stays
             # non-reapable until the Host confirms no turn is in flight.
             setattr(client, "adopted_hosted_turn", True)
+            seed_req = getattr(client, "seed_reattach_request_id", None)
+            if callable(seed_req):
+                raw_max_seq = getattr(hello, "max_seq", 0)
+                floor = (int(raw_max_seq) + 1) if type(raw_max_seq) is int and raw_max_seq >= 0 else 0
+                seed_req(allocate_reattach_request_id(host_next_id, floor=floor))
+            set_recorder = getattr(client, "set_untracked_turn_recorder", None)
+            if callable(set_recorder):
+                set_recorder(lambda record: persist_untracked_turn_legacy(self._db, session, record))
             # Bind the conversation and restore durable activity before any stream
             # processing, so buffered completions arriving during initialization
             # match the retained native id and clear restored obligations.

@@ -1,0 +1,25 @@
+{
+  "comment": "Prevent post-restart Session Host JSON-RPC request-ID collisions from falsely cancelling resumed prompts and persist settled out-of-turn native activity with explicit untracked_activity and turn_complete outcomes",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
