@@ -574,3 +574,37 @@ def test_concluded_releasing_cursor_reaches_row_behind_200_retained_rows(
     assert supervisor.recover_stranded_releasing_reservations(now=1000.0) == 1
     recovered = q.get_reservation(older_res.key)
     assert recovered is not None and recovered.state == SpawnState.FAILED
+
+
+def test_doctor_repair_terminal_task_with_dead_handle_clears_releasing_with_full_client(
+    q: TaskQueue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concluded task whose RELEASING reservation carries a dead session_handle
+    and confirmed-gone worktree must still clear via fail_spawn(force=True,
+    confirmed_absent=True) even when the client exposes get_reservation/retire_spawn."""
+    created = q.create("done task", repo="example", exclusive_key="done-key")
+    assert isinstance(created, Task)
+    reserved, _ = q.reserve_spawn(created.id, reserved_by="cli:done")
+    q.record_spawn(
+        reserved.key,
+        session_handle="dead-native-handle",
+        worktree="wt-dead",
+        startup_complete=True,
+        startup_revision=1,
+    )
+    q.request_spawn_release(reserved.key, detail="worker exited")
+    q.abandon(created.id, permitted=True, reason="finished")
+
+    atomic_client = _AtomicQueueClient(q)
+    terminal_task = atomic_client.get(created.id)
+    assert terminal_task["status"] == Status.ABANDONED
+    monkeypatch.setattr(doctor, "_default_local_machine", lambda: "host-a")
+    monkeypatch.setattr(doctor, "resolve_worktree", lambda _wt, **_k: {"status": "absent"})
+
+    payload = doctor.diagnose_many(
+        cast(DispatchClient, atomic_client), [terminal_task], repair_orphaned=True,
+    )
+    assert payload["diagnoses"][0]["verdict"] == doctor.REPAIRABLE_VERDICT
+    assert payload["repaired"][0]["reservation"] == {"state": "failed"}
+    after = q.get_reservation(reserved.key)
+    assert after is not None and after.state == SpawnState.FAILED

@@ -564,8 +564,10 @@ def repair(diagnosis: Diagnosis, client: DispatchClient, *, reason: str) -> dict
     reservation_only = task_is_terminal or diagnosis.status == Status.QUEUED
     if diagnosis.reservation_key:
         try:
-            retired = _retire_queued_releasing_reservation(
-                diagnosis, client, reason=reason,
+            retired = (
+                _retire_queued_releasing_reservation(diagnosis, client, reason=reason)
+                if diagnosis.status == Status.QUEUED
+                else None
             )
             if retired is not None:
                 actions["reservation"] = retired
