@@ -705,8 +705,8 @@ class BridgeAgent(Agent):
                 if acp_update and conn:
                     await conn.session_update(session_id, acp_update)
 
-                # Terminal events
-                if event.event == "turn_complete":
+                # Terminal events (ignore synthetic out-of-turn completions)
+                if event.event == "turn_complete" and not event.data.get("untracked"):
                     return event.data.get("stop_reason")
                 if event.event == "error":
                     return "end_turn"

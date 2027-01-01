@@ -16,8 +16,8 @@ from .queued_resume import maybe_queue_resume_after_stop as _maybe_queue_resume_
 from .retained_metadata_import import MetadataImport
 from .cold_outages import admitted_recovery, guarded_resume, recovery_admission
 from .launch_activity import tracked as _launch_tracked
-from .native_session_import import NATIVE_OWNER_CALLER_PREFIX as _NATIVE_OWNER_CALLER_PREFIX
-from .native_session_import import persist as _persist_native_session
+from .acp_turn_continuity import bind_legacy_untracked_recorder
+from .native_session_import import NATIVE_OWNER_CALLER_PREFIX as _NATIVE_OWNER_CALLER_PREFIX, persist as _persist_native_session
 from .session_state import publish
 from .session_status import SessionStatus
 from .acquisition_worktree_writer import session_writer
@@ -549,7 +549,7 @@ class _SessionResumeMixin:
 
                     if requested_prefs:
                         persist_session_overrides(self._db, session, model=model, effort=effort)
-                    publish(session, client=client)
+                    publish(session, client=bind_legacy_untracked_recorder(self._db, session, client))
                     await register_retained_native()
                     publish(session, status=SessionStatus.IDLE)
                     self._db.update_session_status(
@@ -756,7 +756,7 @@ class _SessionResumeMixin:
                             timeout=self._timeouts.session_new,
                         )
                     old_acp = session.acp_session_id
-                    publish(session, client=recreate_client)
+                    publish(session, client=bind_legacy_untracked_recorder(self._db, session, recreate_client))
                     session.acp_session_id = new_acp
                     publish(session, status=SessionStatus.IDLE)
                     if session.event_log:
@@ -972,7 +972,7 @@ class _SessionResumeMixin:
                             "acp_session_id": session.acp_session_id,
                         })
 
-                    publish(session, client=client, status=SessionStatus.IDLE)
+                    publish(session, client=bind_legacy_untracked_recorder(self._db, session, client), status=SessionStatus.IDLE)
                     self._db.update_session_status(
                         session_id, SessionStatus.IDLE.value, time.time(),
                         pid=session.pid,

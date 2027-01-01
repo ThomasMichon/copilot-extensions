@@ -50,7 +50,7 @@ _THINK_MARKER = "\u25b8"  # ▸
 
 
 def _is_terminal_status(status: str | None) -> bool:
-    return bool(status) and status.lower() in _TERMINAL_TOOL_STATUS
+    return status is not None and status.lower() in _TERMINAL_TOOL_STATUS
 
 
 def _format_duration(seconds: float) -> str:
@@ -123,9 +123,16 @@ class StreamRenderer:
         if event_type == "turn_complete":
             out = self._close_open() + self._reset_thinking()
             stop = data.get("stop_reason", "")
+            prefix = "Untracked turn complete" if data.get("untracked") else "Turn complete"
             if stop:
-                return out + f"\n[<] Turn complete ({stop})\n"
-            return out + "\n[<] Turn complete\n"
+                return out + f"\n[<] {prefix} ({stop})\n"
+            return out + f"\n[<] {prefix}\n"
+        if event_type == "untracked_activity":
+            out = self._close_open() + self._reset_thinking()
+            status = data.get("status", "observed")
+            stop = data.get("stop_reason", "")
+            detail = f"{status}: {stop}" if stop else str(status)
+            return out + f"\n[~] Untracked native activity ({detail})\n"
         if event_type == "error":
             out = self._close_open() + self._reset_thinking()
             msg = data.get("message", "Unknown error")
@@ -186,7 +193,7 @@ class StreamRenderer:
         return ""
 
     def _render_message(self, data: dict[str, Any]) -> str:
-        text = data.get("text", "")
+        text = str(data.get("text") or "")
         prefix = self._close_open()
         self._thinking = False
         if not text:

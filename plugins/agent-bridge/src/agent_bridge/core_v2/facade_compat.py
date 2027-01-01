@@ -763,6 +763,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                     if not still_queued:
                         continue
 
+                    from agent_bridge.acp_turn_continuity import flush_superseded_out_of_turn
+                    flush_superseded_out_of_turn(actor)
                     dedup_key = f"managed-msg:{queue_id}"
                     turn_index, is_new = facade._registry.allocate_turn_index(
                         sid,

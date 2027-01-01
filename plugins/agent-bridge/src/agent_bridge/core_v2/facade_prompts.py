@@ -68,8 +68,12 @@ class _FacadePromptsMixin:
             {"status": SessionStatus.RUNNING.value, "turn_index": turn_index},
         )
 
+        dispatch_cursor = start_evt.id
+
         def _on_dispatch() -> None:
+            nonlocal dispatch_cursor
             handle.dispatched = True
+            dispatch_cursor = event_log.latest_id
             facade._registry.update_turn_status(session_id, turn_index, "dispatched")
 
         try:
@@ -83,7 +87,7 @@ class _FacadePromptsMixin:
             facade._registry.update_turn_status(session_id, turn_index, "failed")
             facade._sync_record(actor.snapshot())
             event_log.append("turn_error", {"turn_index": turn_index, "error": str(exc)})
-            emitted = event_log.get_events(start_evt.id)
+            emitted = event_log.get_events(dispatch_cursor) if handle.dispatched else []
             if not any(evt.event in ("error", "turn_complete") for evt in emitted):
                 event_log.append(
                     "error",
@@ -105,10 +109,11 @@ class _FacadePromptsMixin:
                 {"status": STATE_TO_STATUS[actor.snapshot().state].value, "turn_index": turn_index},
             )
             raise
-        if isinstance(result, dict) and (
+        interrupted_turn = isinstance(result, dict) and (
             result.get("stop_reason") == "interrupted"
             or (result.get("stop_reason") == "cancelled" and _is_interrupted())
-        ):
+        )
+        if interrupted_turn:
             facade._registry.update_turn_status(session_id, turn_index, "interrupted")
         else:
             facade._registry.update_turn_status(session_id, turn_index, "completed")
@@ -119,13 +124,19 @@ class _FacadePromptsMixin:
         )
         # Real AcpClient.send_prompt() already emits canonical turn_complete via
         # _on_acp_event; emit one here only when the driver did not emit one.
-        emitted_during_turn = event_log.get_events(start_evt.id)
+        emitted_during_turn = (
+            [] if (interrupted_turn and not handle.dispatched)
+            else event_log.get_events(dispatch_cursor)
+        )
         stop_reason = (
             str(result.get("stop_reason"))
             if isinstance(result, dict) and result.get("stop_reason")
             else "end_turn"
         )
-        if not any(evt.event == "turn_complete" for evt in emitted_during_turn):
+        if not any(
+            evt.event == "turn_complete" and not evt.data.get("untracked")
+            for evt in emitted_during_turn
+        ):
             event_log.append(
                 "turn_complete",
                 {"turn_index": turn_index, "stop_reason": stop_reason},
@@ -260,6 +271,9 @@ class _FacadePromptsMixin:
                         assert nxt is not None
                         prompt_text = str(nxt["prompt"])
                         q_key = nxt.get("dedup_key")
+                        from agent_bridge.acp_turn_continuity import flush_superseded_out_of_turn
+
+                        flush_superseded_out_of_turn(actor)
                         committed = facade._registry.commit_pending_prompt_as_turn(
                             session_id,
                             int(nxt["id"]),
@@ -349,6 +363,9 @@ class _FacadePromptsMixin:
             from agent_bridge.session_manager import DaemonDrainingError
 
             raise DaemonDrainingError("turn")
+        from agent_bridge.acp_turn_continuity import flush_superseded_out_of_turn
+
+        flush_superseded_out_of_turn(actor)
         p_hash = canonical_payload_hash({"prompt": prompt})
         turn_index, is_new = facade._registry.allocate_turn_index(
             session_id,
