@@ -1,0 +1,9 @@
+{
+  "comment": "Validate doctor repo scope before opening/autostarting a local coordinator, default AGENT_DISPATCH_NO_AUTOSTART=1 in test isolation, and add Windows temporary-root custody and teardown regressions",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

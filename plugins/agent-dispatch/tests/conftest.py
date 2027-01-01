@@ -83,6 +83,14 @@ def _isolate_discovery(
     # 127.0.0.1` pin instead of the test's own monkeypatched host, clobbered
     # by the overlay immediately before `_config.load_config()` ran. Point it
     # at an empty tmp dir so the overlay always finds no file and no-ops.
+    # Isolate every test from accidental local coordinator autostart into
+    # pytest's temporary install/run directories. Without this default, any
+    # unit test that reaches `_client(args)` without stubbing `_client` or
+    # `_ensure_local_coordinator` during a direct (uncontained) pytest run
+    # launches a detached resident `agent_dispatch serve` under `tmp_path`
+    # that outlives pytest. Tests exercising autostart explicitly clear
+    # `AGENT_DISPATCH_NO_AUTOSTART` (e.g. `test_lazy_start.py`).
+    monkeypatch.setenv("AGENT_DISPATCH_NO_AUTOSTART", "1")
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "install"))
     # Isolate daemon-instance pruning from the OS user's real registry and reset
     # the module debounce timer between tests (an explicit test override still wins).
