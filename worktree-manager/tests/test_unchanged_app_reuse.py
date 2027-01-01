@@ -834,7 +834,7 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
         },
     }
     prepared_calls: list[tuple[tuple[str, ...], float]] = []
-    manager_fp_calls: list[tuple[str, float]] = []
+    manager_fp_calls: list[tuple[str, float, Path | None]] = []
 
     def _fake_prepare_apps(
         _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
@@ -845,9 +845,9 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
 
     def _fake_prepare_fp(
         _tool: Path, resolved: ResolvedSource, output: Path, *,
-        deadline: float, **_kw: Any,
+        deadline: float, reuse_root: Path | None = None, **_kw: Any,
     ) -> Path:
-        manager_fp_calls.append((resolved.commit, deadline))
+        manager_fp_calls.append((resolved.commit, deadline, reuse_root))
         return output / "footprint"
 
     @contextmanager
@@ -890,7 +890,9 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     assert manager_fp_calls == []
 
     # 2. Manager changed (c1 -> c3): managed runtimes keep their FULL deadline while Manager prepares
-    #    on the same resolved checkout under its separate MANAGER_SELF_UPDATE_BUDGET_S.
+    #    on the same resolved checkout under its separate MANAGER_SELF_UPDATE_BUDGET_S and receives reuse_root.
+    apps_reuse_dir = wm_root / "runtime-sources" / "applications"
+    apps_reuse_dir.mkdir(parents=True, exist_ok=True)
     prepared_calls.clear()
     resolved_c3 = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c3, t3, c3, main_head=c3)
     suite_changed = runtime_source_update.prepare_suite(
@@ -903,7 +905,7 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     assert commit == c3 and tree == t3 and fp.name == "footprint"
     assert mgr_dl == clock[0] + runtime_application_update.MANAGER_SELF_UPDATE_BUDGET_S
     assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
-    assert manager_fp_calls == [(c3, mgr_dl)]
+    assert manager_fp_calls == [(c3, mgr_dl, apps_reuse_dir.resolve())]
 
     # 3. Pinned exact/stable suite selection must NOT hijack a Manager tracking floating main.
     for pinned_sel in (
@@ -939,6 +941,36 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
         assert suite_fail.manager_prepared_footprint is None
         assert suite_fail.manager_preparation_error is not None
         assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
+
+    # 5. Manager-only provenance check runs AFTER managed preparation and under Manager's separate
+    #    budget, so a slow/timed-out provenance check cannot expire the managed-runtime deadline.
+    order: list[str] = []
+    prepared_calls.clear()
+
+    def _ordered_prepare_apps(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
+        deadline: float, **_kw: Any,
+    ) -> dict[str, Path]:
+        order.append("managed")
+        assert clock[0] < deadline
+        prepared_calls.append((names, deadline))
+        return {name: output / name / "snapshot" for name in names}
+
+    def _slow_provenance(_checkout: Path, _commit: str, *, deadline: float) -> None:
+        order.append("manager-provenance")
+        clock[0] = deadline + 5.0
+        raise ValueError("provenance check timed out")
+
+    monkeypatch.setattr(runtime_source_update, "prepare_applications", _ordered_prepare_apps)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", _slow_provenance)
+    suite_prov_timeout = runtime_source_update.prepare_suite(
+        None, ["--auto"], runtime_source=resolved_c3, include_manager=True,
+    )
+    assert order == ["managed", "manager-provenance"]
+    assert suite_prov_timeout.manager_prepared_footprint is None
+    assert suite_prov_timeout.manager_preparation_error is not None
+    assert "provenance check timed out" in suite_prov_timeout.manager_preparation_error
+    assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
 
 
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(

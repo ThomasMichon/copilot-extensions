@@ -20,6 +20,7 @@ from .runtime_application_update import MANAGER_SELF_UPDATE_BUDGET_S
 from .runtime_source import ResolvedSource, SourceAcquisitionError, _git, acquire
 from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import (
+    _prepare_applications,
     _preparation_heartbeat,
     prepare_applications,
     prepare_footprint,
@@ -28,6 +29,9 @@ from .runtime_source_prepare import (
     resolve_leased_promoted_override,
 )
 from .self_install import default_root
+
+_DEFAULT_PREPARE_APPLICATIONS = prepare_applications
+_DEFAULT_PREPARE_FOOTPRINT = prepare_footprint
 
 SCHEMA = "copilot-extensions.prepared-runtime-sources"
 CONTRACT = 2
@@ -716,32 +720,13 @@ def prepare_suite(
             and "--dry-run" not in arguments
             and _manager_matches_suite(wm_root.resolve(), effective)
         )
-        if prepare_manager_in_suite:
-            from . import self_install as _self_install
-
-            wm_resolved_root = wm_root.resolve()
-            wm_previous = _self_install.current_version(wm_resolved_root)
-            if wm_previous is not None and "--force" not in arguments:
-                wm_reusable = installed_slot_if_reusable(
-                    wm_resolved_root, "worktree-manager",
-                    resolved=resolved, deadline=deadline, environment=environment,
-                )
-                if (
-                    wm_reusable is not None
-                    and wm_reusable == wm_previous
-                    and not _self_install._binstubs_are_stale(
-                        application_slot=wm_resolved_root / "versions" / wm_reusable,
-                        root=wm_resolved_root,
-                    )
-                ):
-                    manager_already_current = True
-            if not manager_already_current and effective.channel == "main":
-                try:
-                    _pf.validate_promoted_commit(
-                        resolved.checkout, resolved.commit, deadline=deadline,
-                    )
-                except (OSError, ValueError):
-                    prepare_manager_in_suite = False
+        using_shared_toolkit = (
+            not all_runtimes_current
+            and prepare_manager_in_suite
+            and prepare_applications is _DEFAULT_PREPARE_APPLICATIONS
+            and prepare_footprint is _DEFAULT_PREPARE_FOOTPRINT
+        )
+        shared_toolkit_cm: Any = nullcontext(tool)
         if not all_runtimes_current:
             skip_unchanged = [
                 name for name in prepared_names
@@ -753,27 +738,67 @@ def prepare_suite(
                 for name in to_prepare
                 if name in prepared_extras
             }
-            try:
-                snapshots = prepare_applications(
-                    tool, resolved, tuple(to_prepare), output, deadline=deadline,
-                    environment=environment,
-                    extras=prepare_extras,
+            if using_shared_toolkit:
+                from .runtime_build_toolkit import application_builders, release_preparer
+
+                shared_toolkit_cm = release_preparer(
+                    tool, resolved, output.parent, deadline=deadline,
+                    owners=application_builders(tuple(to_prepare)),
                 )
-            except ValueError as error:
-                raise SuitePreparationError(str(error)) from error
-        if prepare_manager_in_suite and not manager_already_current:
-            # Prepare Manager on the already-acquired suite checkout under Manager's own
-            # MANAGER_SELF_UPDATE_BUDGET_S so managed-runtime budgets and SUITE_RUNNER_TIMEOUT_S
-            # remain isolated and exact.
-            manager_deadline = time.monotonic() + MANAGER_SELF_UPDATE_BUDGET_S
-            try:
-                fp = prepare_footprint(
-                    tool, resolved, output / "manager-footprint",
-                    deadline=manager_deadline, environment=environment,
-                )
-                manager_prepared_footprint = (fp, resolved.commit, resolved.tree, manager_deadline)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, TimeoutError) as error:
-                manager_preparation_error = f"Manager application update failed: {error}"
+        with shared_toolkit_cm as selected_tool:
+            if not all_runtimes_current:
+                try:
+                    prep_fn = _prepare_applications if using_shared_toolkit else prepare_applications
+                    snapshots = prep_fn(
+                        selected_tool, resolved, tuple(to_prepare), output, deadline=deadline,
+                        environment=environment,
+                        extras=prepare_extras,
+                    )
+                except ValueError as error:
+                    raise SuitePreparationError(str(error)) from error
+            if prepare_manager_in_suite:
+                from . import self_install as _self_install
+
+                # Run all Manager-only qualification and preparation AFTER managed runtimes under
+                # Manager's own MANAGER_SELF_UPDATE_BUDGET_S so managed runtimes remain isolated.
+                manager_deadline = time.monotonic() + MANAGER_SELF_UPDATE_BUDGET_S
+                wm_resolved_root = wm_root.resolve()
+                wm_previous = _self_install.current_version(wm_resolved_root)
+                try:
+                    if wm_previous is not None and "--force" not in arguments:
+                        wm_reusable = installed_slot_if_reusable(
+                            wm_resolved_root, "worktree-manager",
+                            resolved=resolved, deadline=manager_deadline, environment=environment,
+                        )
+                        if (
+                            wm_reusable is not None
+                            and wm_reusable == wm_previous
+                            and not _self_install._binstubs_are_stale(
+                                application_slot=wm_resolved_root / "versions" / wm_reusable,
+                                root=wm_resolved_root,
+                            )
+                        ):
+                            manager_already_current = True
+                    if not manager_already_current:
+                        if effective.channel == "main":
+                            _pf.validate_promoted_commit(
+                                resolved.checkout, resolved.commit, deadline=manager_deadline,
+                            )
+                        apps_reuse = wm_resolved_root / "runtime-sources" / "applications"
+                        reuse_root = apps_reuse if apps_reuse.is_dir() else None
+                        fp_kwargs: dict[str, Any] = {
+                            "deadline": manager_deadline,
+                            "environment": environment,
+                        }
+                        if reuse_root is not None:
+                            fp_kwargs["reuse_root"] = reuse_root
+                        fp = prepare_footprint(
+                            selected_tool, resolved, output / "manager-footprint",
+                            **fp_kwargs,
+                        )
+                        manager_prepared_footprint = (fp, resolved.commit, resolved.tree, manager_deadline)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, TimeoutError) as error:
+                    manager_preparation_error = f"Manager application update failed: {error}"
     if all_runtimes_current:
         return PreparedSuite(
             list(arguments),
