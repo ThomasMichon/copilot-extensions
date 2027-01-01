@@ -38,9 +38,14 @@ from .gateway_service_handler import (
 from .gateway_controller_services import (
     PROFILE as CONTROLLER_PROFILE, ControllerService, service_values, services as parse_services,
 )
+from .gateway_service_ws import (
+    WS_HANDLER_PROFILE, ChannelWriter, ReassemblyBudget,
+    WebSocketSession, is_orderly_ws_close_code, run_ws_handler,
+    sanitize_ws_reason, valid_ws_close_code,
+)
 
 LOG = logging.getLogger(__name__)
-canonical = cast(CanonicalJSON, legacy_canonical)
+canonical: CanonicalJSON = legacy_canonical
 RequestSpec = tuple[str, str, dict[str, str], bytes, float, ServiceRequest | None]
 
 def verified_tls(ca: str | None) -> ssl.SSLContext:
@@ -115,9 +120,13 @@ class ServiceConnector:
             "invalid-gateway-connect-route")
         self._gateway_route = gateway_route
         check(services is None or handler is not None, "controller-handler-required")
+        self._websocket = handler is not None and handler.websocket_handle is not None
+        check(not (self._websocket and services is not None), "unsupported-profile")
         self.services = (parse_services(service_values(services))
                          if services is not None else None)
         self._service_socket: aiohttp.ClientWebSocketResponse | None = None
+        self._channel_writer: ChannelWriter | None = None
+        self._ws_budget: ReassemblyBudget | None = None
         self._services_revision = 0
         self._services_ack: asyncio.Future[bool] | None = None
         self._services_lock = asyncio.Lock()
@@ -131,6 +140,8 @@ class ServiceConnector:
         self.connected = asyncio.Event()
         self.active: dict[str, Exchange] = {}
         self.retired: deque[str] = deque(maxlen=64)
+        self.active_ws: dict[str, tuple[WebSocketSession, asyncio.Task[None]]] = {}
+        self.retired_ws: deque[str] = deque(maxlen=128)
         self._connecting = False
         self._attached_lifetime = 0.0
 
@@ -165,9 +176,14 @@ class ServiceConnector:
             check(not self._machine or challenge["profile"] == MACHINE_PROFILE,
                   "unsupported-profile")
         uri = self.gateway + "/_fleet/service-admit"
+        selected_profile = (
+            WS_HANDLER_PROFILE if self._websocket else (PROFILE if self.handler else None)
+        )
         payload: dict[str, object] = {"slot": self.slot, **(
             {"profile": CONTROLLER_PROFILE, "services": service_values(self.services)}
-            if self.services is not None else ({"profile": PROFILE} if self.handler else {}))}
+            if self.services is not None else (
+                {"profile": selected_profile} if selected_profile is not None else {}
+            ))}
         authenticated = {}
         if self._machine:
             assert self._principal is not None and self._audience is not None
@@ -264,6 +280,14 @@ class ServiceConnector:
             del self.active[exchange.id]
             self.retired.append(exchange.id)
 
+    async def _send_ctrl(
+        self, ws: aiohttp.ClientWebSocketResponse, frame: dict[str, Any],
+    ) -> None:
+        if self._channel_writer is not None:
+            await self._channel_writer.send(frame, high_priority=True)
+        else:
+            await send(ws, frame)
+
     async def _exchange(self, ws: aiohttp.ClientWebSocketResponse,
                         session: aiohttp.ClientSession,
                         exchange: Exchange, request: RequestSpec) -> None:
@@ -274,7 +298,9 @@ class ServiceConnector:
                 check(self.services is None or any(
                     item.service == admitted.service for item in self.services),
                     "request-disconnected", 503)
-                response = respond(ws, exchange, self.handler, admitted)
+                response = respond(
+                    ws, exchange, self.handler, admitted, writer=self._channel_writer,
+                )
             else:
                 response = self._response(ws, session, exchange, method, path, selected, body)
             response_task = asyncio.create_task(response)
@@ -290,16 +316,16 @@ class ServiceConnector:
                 await asyncio.gather(response_task, return_exceptions=True)
         except asyncio.TimeoutError:
             exchange.disconnect()
-            await send(ws, {"type": "error", "id": exchange.id, "code": "backend-timeout"})
+            await self._send_ctrl(ws, {"type": "error", "id": exchange.id, "code": "backend-timeout"})
         except (aiohttp.ClientError, OSError):
             exchange.disconnect()
-            await send(ws, {"type": "error", "id": exchange.id, "code": "backend-unavailable"})
+            await self._send_ctrl(ws, {"type": "error", "id": exchange.id, "code": "backend-unavailable"})
         except TransportError as exc:
             exchange.disconnect()
             code = (exc.code if exc.code in {
                 "response-limit", "caller-context-expired", "request-disconnected"}
                     else "invalid-backend-response")
-            await send(ws, {"type": "error", "id": exchange.id, "code": code})
+            await self._send_ctrl(ws, {"type": "error", "id": exchange.id, "code": code})
     async def _response(
         self, ws: aiohttp.ClientWebSocketResponse, session: aiohttp.ClientSession,
         exchange: Exchange, method: str, path: str, selected: dict[str, str], body: bytes,
@@ -333,6 +359,105 @@ class ServiceConnector:
                 await exchange.ack
             exchange.lifetime.check()
             await send(ws, {"type": "end", "id": exchange.id})
+
+    def _retire_ws(self, tunnel_id: str, session: WebSocketSession) -> None:
+        current = self.active_ws.get(tunnel_id)
+        if current is not None and current[0] is session:
+            del self.active_ws[tunnel_id]
+            self.retired_ws.append(tunnel_id)
+
+    def _schedule_ws_drain_cancel(
+        self, ws_session: WebSocketSession, task: asyncio.Task[None], code: int, reason: str,
+    ) -> None:
+        from . import gateway_service_ws as _ws_mod
+
+        async def _watchdog() -> None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), _ws_mod.WS_CLOSE_DRAIN_TIMEOUT)
+            except (asyncio.TimeoutError, TimeoutError):
+                ws_session.disconnect(code, reason)
+                if not task.done():
+                    task.cancel()
+            except BaseException:
+                return
+
+        watchdog = asyncio.create_task(_watchdog())
+        watchdog.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+
+    def _dispatch_ws_frame(self, kind: str, correlation: str, value: dict[str, Any]) -> None:
+        check(self._websocket and self._channel_writer is not None
+              and self._ws_budget is not None and self.handler is not None
+              and self.handler.websocket_handle is not None, "unsupported-ws-frame")
+        assert self._channel_writer is not None and self._ws_budget is not None
+        assert self.handler is not None and self.handler.websocket_handle is not None
+        if kind == "ws_open":
+            shape(value, {"type", "id", "target", "headers", "context"})
+            check(correlation not in self.active_ws and correlation not in self.retired_ws,
+                  "ws-limit")
+            from . import gateway_service_ws as _ws_mod
+            if len(self.active_ws) >= _ws_mod.CHANNEL_WEBSOCKETS:
+                self.retired_ws.append(correlation)
+                self._channel_writer.send_nowait(
+                    {
+                        "type": "ws_reject",
+                        "id": correlation,
+                        "status": 429,
+                        "code": "request-limit",
+                    },
+                    high_priority=True,
+                )
+                return
+            path, query = target(value["target"])
+            selected = wire_headers(value["headers"], REQUEST_HEADERS)
+            context = self.handler.context(value["context"], self.slot)
+            ws_session = WebSocketSession(
+                tunnel_id=correlation,
+                context=context,
+                target_path=path + query,
+                request_headers=tuple(selected.items()),
+                writer=self._channel_writer,
+                budget=self._ws_budget,
+            )
+            ws_handler = self.handler.websocket_handle
+
+            async def _runner() -> None:
+                try:
+                    await run_ws_handler(ws_session, ws_handler)
+                finally:
+                    self._retire_ws(correlation, ws_session)
+
+            task = asyncio.create_task(_runner())
+            self.active_ws[correlation] = (ws_session, task)
+
+            def _retire_on_done(_task: asyncio.Task[None]) -> None:
+                self._retire_ws(correlation, ws_session)
+
+            task.add_done_callback(_retire_on_done)
+            return
+        entry = self.active_ws.get(correlation)
+        if entry is None:
+            check(correlation in self.retired_ws, "unknown-ws-correlation")
+            return
+        ws_session, task = entry
+        if kind == "ws_data":
+            if not ws_session.enqueue_frame(value) and not task.done():
+                task.cancel()
+        elif kind == "ws_ack":
+            shape(value, {"type", "id", "seq"})
+            if not ws_session.on_ack(value["seq"]) and not task.done():
+                task.cancel()
+        elif kind == "ws_close":
+            shape(value, {"type", "id", "code", "reason"})
+            code = valid_ws_close_code(value["code"])
+            reason = sanitize_ws_reason(value["reason"])
+            if is_orderly_ws_close_code(code):
+                ws_session.enqueue_orderly_close(code, reason)
+                if not task.done():
+                    self._schedule_ws_drain_cancel(ws_session, task, code, reason)
+            else:
+                ws_session.disconnect(code, reason)
+                if not task.done():
+                    task.cancel()
 
     async def connect_once(self) -> None:
         """Serve one actual authenticated channel; close every owned request on exit."""
@@ -374,11 +499,18 @@ class ServiceConnector:
                 attached = await asyncio.wait_for(ws.receive(), 5)
                 check(attached.type == aiohttp.WSMsgType.TEXT, "channel-refused")
                 confirmation = unpack(attached.data)
+                expected_profile = (
+                    CONTROLLER_PROFILE if self.services is not None else (
+                        WS_HANDLER_PROFILE if self._websocket else (PROFILE if self.handler else None)
+                    )
+                )
                 check(confirmation == {"type": "attached", **(
-                    {"profile": CONTROLLER_PROFILE if self.services is not None else PROFILE}
-                    if self.handler else {})}, "channel-refused")
+                    {"profile": expected_profile} if expected_profile is not None else {}
+                )}, "channel-refused")
                 attached_at = asyncio.get_running_loop().time()
                 self._service_socket = ws if self.services is not None else None
+                self._channel_writer = ChannelWriter(ws) if self._websocket else None
+                self._ws_budget = ReassemblyBudget() if self._websocket else None
                 self._services_revision = 0
                 self.connected.set()
                 try:
@@ -397,6 +529,9 @@ class ServiceConnector:
                             continue
                         check(isinstance(correlation, str) and len(correlation) == 48)
                         assert isinstance(correlation, str)
+                        if kind in ("ws_open", "ws_data", "ws_ack", "ws_close"):
+                            self._dispatch_ws_frame(kind, correlation, value)
+                            continue
                         exchange: Exchange | None
                         if kind == "request":
                             request = self._request(value)
@@ -436,11 +571,20 @@ class ServiceConnector:
                         self._services_ack.set_result(False)
                     for exchange in self.active.values():
                         exchange.disconnect()
+                    ws_entries = list(self.active_ws.values())
+                    for ws_session, _ in ws_entries:
+                        ws_session.disconnect(1001, "channel-disconnected")
                     tasks = [e.task for e in self.active.values() if e.task is not None]
-                    for task in tasks:
+                    ws_tasks = [t for _, t in ws_entries]
+                    for task in (*tasks, *ws_tasks):
                         task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await asyncio.gather(*tasks, *ws_tasks, return_exceptions=True)
                     self.active.clear()
+                    self.active_ws.clear()
+                    if self._channel_writer is not None:
+                        await self._channel_writer.close()
+                        self._channel_writer = None
+                    self._ws_budget = None
 
     async def run(self, stop: asyncio.Event) -> None:
         """Reconnect at most five consecutive failures, with 0.5..4 second backoff.

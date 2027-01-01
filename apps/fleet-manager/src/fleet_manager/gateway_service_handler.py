@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from threading import Event
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientWebSocketResponse
 
@@ -29,6 +29,7 @@ PROFILE = "caller-context-v1"
 
 if TYPE_CHECKING:
     from .gateway_service_connector import Exchange
+    from .gateway_service_ws import ChannelWriter, WebSocketSession
 
 
 class RequestDisconnected(TransportError):
@@ -70,12 +71,16 @@ class CallerContext:
         assert isinstance(value, dict)
         shape(value, {"fleet", "gateway", "slot", "principal", "expires_at"})
         try:
-            names = [identifier(value[name]) for name in ("fleet", "gateway", "slot", "principal")]
+            fleet = identifier(value["fleet"])
+            gateway = identifier(value["gateway"])
+            slot = identifier(value["slot"])
+            principal = identifier(value["principal"])
         except ServicePolicyError:
             raise TransportError("invalid-caller-context") from None
         expires = value["expires_at"]
         check(type(expires) is int and 0 < expires < 2**53, "invalid-caller-context")
-        return cls(*names, expires)
+        assert isinstance(expires, int)
+        return cls(fleet, gateway, slot, principal, expires)
 
 
 @dataclass(frozen=True)
@@ -91,19 +96,23 @@ class RelayOrigin:
         if value is None:
             return None
         check(type(value) is dict, "invalid-relay-origin")
+        assert isinstance(value, dict)
         shape(value, {"slot", "method", "target_uri"})
         try:
-            identifier(value["slot"])
-            check(value["method"] in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
-                  and type(value["target_uri"]) is str
-                  and len(value["target_uri"]) <= 4096, "invalid-relay-origin")
-            parsed = urlsplit(value["target_uri"])
+            slot = identifier(value["slot"])
+            method = value["method"]
+            target_uri = value["target_uri"]
+            check(method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+                  and type(target_uri) is str
+                  and len(target_uri) <= 4096, "invalid-relay-origin")
+            assert isinstance(method, str) and isinstance(target_uri, str)
+            parsed = urlsplit(target_uri)
             origin(parsed.scheme + "://" + parsed.netloc)
             target(parsed.path + ("?" + parsed.query if parsed.query else ""))
             check(not parsed.fragment, "invalid-relay-origin")
         except (ServicePolicyError, ValueError):
             raise TransportError("invalid-relay-origin") from None
-        return cls(**value)
+        return cls(slot=slot, method=method, target_uri=target_uri)
 
 
 @dataclass(frozen=True)
@@ -169,11 +178,15 @@ class HandlerBinding:
     gateway: str
     handle: Callable[[ServiceRequest], Awaitable[ServiceResponse | BoundedServiceResponse]]
     response_limit: int = field(default=BODY_BYTES, kw_only=True)
+    websocket_handle: Callable[[WebSocketSession], Awaitable[None]] | None = field(
+        default=None, kw_only=True,
+    )
 
     def __post_init__(self) -> None:
         identifier(self.fleet)
         identifier(self.gateway)
         check(callable(self.handle), "invalid-handler")
+        check(self.websocket_handle is None or callable(self.websocket_handle), "invalid-handler")
         check(type(self.response_limit) is int
               and BODY_BYTES <= self.response_limit <= RESPONSE_BYTES, "invalid-response-limit")
 
@@ -187,8 +200,15 @@ class HandlerBinding:
 async def respond(
     ws: ClientWebSocketResponse, exchange: Exchange,
     binding: HandlerBinding, request: ServiceRequest,
+    *, writer: ChannelWriter | None = None,
 ) -> None:
     """One bounded response, using the same channel ACK/backpressure contract."""
+    async def emit(frame: dict[str, Any]) -> None:
+        if writer is not None:
+            await writer.send(frame, high_priority=True)
+        else:
+            await send(ws, frame)
+
     request.lifetime.check()
     check(request.context.expires_at > time.time(), "caller-context-expired")
     check(type(request.response_limit) is int
@@ -208,14 +228,14 @@ async def respond(
     limit = BODY_BYTES if type(response) is ServiceResponse else binding.response_limit
     _validate_response(response.status, response.headers, response.body, limit)
     selected = headers(response.headers, RESPONSE_HEADERS, strict=True)
-    await send(ws, {"type": "headers", "id": exchange.id,
-                    "status": response.status, "headers": selected})
+    await emit({"type": "headers", "id": exchange.id,
+                "status": response.status, "headers": selected})
     for offset in range(0, len(response.body), CHUNK_BYTES):
         request.lifetime.check()
         check(request.context.expires_at > time.time(), "caller-context-expired")
         exchange.sequence += 1
         exchange.ack = asyncio.get_running_loop().create_future()
-        await send(ws, {
+        await emit({
             "type": "chunk", "id": exchange.id, "seq": exchange.sequence,
             "data": base64.b64encode(response.body[offset:offset + CHUNK_BYTES]).decode("ascii"),
         })
@@ -223,4 +243,4 @@ async def respond(
         await exchange.ack
     request.lifetime.check()
     check(request.context.expires_at > time.time(), "caller-context-expired")
-    await send(ws, {"type": "end", "id": exchange.id})
+    await emit({"type": "end", "id": exchange.id})

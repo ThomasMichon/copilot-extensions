@@ -49,7 +49,8 @@ def document() -> dict[str, Any]:
 
 
 def route(document: dict[str, Any]) -> dict[str, Any]:
-    return document["slots"][0]["routes"][0]
+    selected: dict[str, Any] = document["slots"][0]["routes"][0]
+    return selected
 
 
 def test_roundtrip_normalization_and_revision_identity(document: dict[str, Any]) -> None:
@@ -69,7 +70,8 @@ def test_roundtrip_normalization_and_revision_identity(document: dict[str, Any])
     assert manifest.slots[0].routes[1].methods == ("GET", "POST")
     assert manifest.slots[0].routes[1].capabilities == ("http", "response-stream")
     assert manifest.slots[0].configuration_ref is None
-    assert "configuration_ref" not in manifest.to_dict()["slots"][0]
+    manifest_dict: dict[str, Any] = manifest.to_dict()
+    assert "configuration_ref" not in manifest_dict["slots"][0]
     assert manifest.slots[1].configuration_ref == "config/assets@v1"
     for field in ("roles", "key_sources", "slots"):
         document[field].reverse()
@@ -105,7 +107,7 @@ def test_loaded_state_is_frozen_and_detached(document: dict[str, Any]) -> None:
     document["roles"].append("new-role")
     document["key_sources"][0]["reference"] = "new/reference"
     route(document)["methods"].append("DELETE")
-    fresh = manifest.to_dict()
+    fresh: dict[str, Any] = manifest.to_dict()
     fresh["roles"].append("other-role")
     fresh["key_sources"][0]["reference"] = "other/reference"
     fresh["slots"][0]["routes"][0]["methods"].append("DELETE")
@@ -294,7 +296,7 @@ def test_method_denials(document: dict[str, Any], methods: object) -> None:
 
 
 @pytest.mark.parametrize("capabilities", [
-    [], ["response-stream"], ["websocket"], ["http", "websocket"],
+    [], ["response-stream"], ["websocket"], ["http", "grpc"],
     ["http", "http"], "http", None, [True], [["http"]],
 ])
 def test_capability_denials(document: dict[str, Any], capabilities: object) -> None:
@@ -303,12 +305,23 @@ def test_capability_denials(document: dict[str, Any], capabilities: object) -> N
         GatewayManifest.load(document)
 
 
+def test_websocket_capability_requires_get_method(document: dict[str, Any]) -> None:
+    route(document)["capabilities"] = ["http", "websocket"]
+    route(document)["methods"] = ["POST"]
+    with pytest.raises(ManifestError, match="^invalid-capabilities$"):
+        GatewayManifest.load(document)
+    route(document)["methods"] = ["GET", "POST"]
+    manifest = GatewayManifest.load(document)
+    assert manifest.slots[1].routes[0].capabilities == ("http", "websocket")
+
+
 def test_all_methods_and_capabilities(document: dict[str, Any]) -> None:
     methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     route(document)["methods"] = methods
-    route(document)["capabilities"] = ["response-stream", "http"]
+    route(document)["capabilities"] = ["response-stream", "http", "websocket"]
     manifest = GatewayManifest.load(document)
     assert manifest.slots[1].routes[0].methods == tuple(sorted(methods))
+    assert manifest.slots[1].routes[0].capabilities == ("http", "response-stream", "websocket")
 
 
 @pytest.mark.parametrize(("field", "value"), [

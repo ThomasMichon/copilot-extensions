@@ -33,6 +33,7 @@ from .repository_native import (
 )
 from .repository_projection import commit_ancestry, normalized
 from .watch_contract import PRSnapshot
+from .watch_lock_contention import Stage
 from .watch_replay import ObservationTarget
 from .watch_replay_store import json_object
 
@@ -448,6 +449,7 @@ def drain_pending_reconciliations(
 
     def _current_pending() -> list[TargetKey]:
         pending = owner._disk_call(
+            Stage.REPO_RECONCILE,
             lambda: cast("frozenset[TargetKey]", reconcile_pending_fn(**authority)),
             **authority,
         )
@@ -497,6 +499,7 @@ def drain_pending_reconciliations(
             snaps = {k: batch_prepared[k] for k in chunk_keys}
             anc = {k: batch_ancestry[k] for k in chunk_keys if k in batch_ancestry}
             owner._disk_call(
+                Stage.REPO_PUBLISH,
                 lambda: repositories.apply_facts(
                     {}, snaps, observed_at=observed_at,
                     **({"commit_ancestry": anc} if anc else {}),
@@ -611,6 +614,7 @@ def publish_or_drain_inventory(
                 key: prepared_ancestry[key] for key in chunk if key in prepared_ancestry
             }
             owner._disk_call(
+                Stage.INVENTORY_PUBLISH,
                 lambda: repositories.apply_facts(
                     inventories, batch, observed_at=observed_at,
                     **({"commit_ancestry": batch_ancestry} if batch_ancestry else {}),
@@ -622,6 +626,7 @@ def publish_or_drain_inventory(
                 prepared.pop(key, None)
                 prepared_ancestry.pop(key, None)
         owner._disk_call(
+            Stage.INVENTORY_PUBLISH,
             lambda: repositories.apply_facts(
                 inventories, prepared, observed_at=observed_at,
                 **({"commit_ancestry": prepared_ancestry} if prepared_ancestry else {}),

@@ -19,6 +19,7 @@ from fleet_manager.local_service_handler import LocalServiceRequest
 from single_instance_lease import OperationLock, OperationLockedError, SingleInstance
 
 from .watch_gateway import WatchGateway, WatchScopeBinding
+from .watch_lock_contention import ObservationLocked, Stage, stage_label
 from .watch_notification import positive_seconds
 from .watch_observer import NativeObservationBinding, ReplayObserver
 from .watch_replay_store import ReplayCallerExpired, ReplayStore
@@ -269,10 +270,12 @@ class WatchService:
                 )
             )
             outcome = "observed"
+            lock_stage = ""
             try:
                 self._last_cycle = await asyncio.shield(self._disk)
-            except OperationLockedError:
+            except OperationLockedError as exc:
                 outcome = "lock-contention"
+                lock_stage = f" lock_stage={stage_label(exc)}"
                 self._last_cycle = None
             except (RepositoryBackpressure, ReplayCallerExpired) as exc:
                 if self.observer.repositories is None:
@@ -298,10 +301,10 @@ class WatchService:
                 self._next_cycle_warning = finished_at + 60
                 logging.getLogger(__name__).warning(
                     "PR observation degraded: outcome=%s observed=%d unavailable=%d "
-                    "unbound=%d sponsor_conflicts=%d duration_ms=%d",
+                    "unbound=%d sponsor_conflicts=%d duration_ms=%d%s",
                     outcome, cycle.get("observed", 0), cycle.get("unavailable", 0),
                     cycle.get("unbound", 0), cycle.get("sponsor_conflicts", 0),
-                    int((finished_at - cycle_started) * 1000),
+                    int((finished_at - cycle_started) * 1000), lock_stage,
                 )
             if (
                 not self._stop.is_set()
@@ -391,6 +394,8 @@ class WatchService:
                         }, **authority)
                 except (FilterError, RepositoryRequestConflict, RepositoryBackpressure):
                     conflicts += 1
+                except OperationLockedError:
+                    raise ObservationLocked(Stage.FILTER_SPONSORS) from None
         result = self.observer.cycle(**authority)
         if self.store.repository_filtered:
             result["sponsor_conflicts"] = conflicts

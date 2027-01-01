@@ -701,3 +701,35 @@ def init_gateway_bundle(
             for principal in principal_names
         },
     }
+
+
+BRIDGE_SLOT_TEMPLATE = GatewaySlotTemplate(
+    name="bridge",
+    role="bridge",
+    principal="fleet-bridge",
+    prefix="/api/v1/bridge",
+    methods=("DELETE", "GET", "PATCH", "POST", "PUT"),
+    capabilities=("http", "websocket"),
+)
+
+
+def add_slot_to_policy(
+    *,
+    policy_path: Path,
+    keys_dir: Path,
+    slot: GatewaySlotTemplate,
+    callers: Sequence[tuple[str, tuple[str, ...]]] = (),
+    dry_run: bool = False,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Additively publish one new slot and dedicated caller keys on an existing v4 policy."""
+    from .gateway_policy_update import add_slot_to_policy as _impl
+
+    return _impl(
+        policy_path=policy_path,
+        keys_dir=keys_dir,
+        slot=slot,
+        callers=callers,
+        dry_run=dry_run,
+        now_epoch=now_epoch,
+    )
