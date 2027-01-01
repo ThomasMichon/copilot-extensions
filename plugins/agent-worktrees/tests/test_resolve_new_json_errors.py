@@ -131,6 +131,37 @@ def test_resolve_new_json_preserves_trailing_fatal_after_long_git_warnings(
     assert len(message) < 400
 
 
+def test_resolve_new_json_redacts_unterminated_quotes_and_multiline_env_assignments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("EXAMPLE_MULTILINE_TOKEN", "alpha-line\nbeta-line")
+
+    unterminated = GitError(
+        ["git", "worktree", "add", str(tmp_path / "wt")],
+        128,
+        'TOKEN="unclosed-first\nunclosed-second\nfatal: trailing',
+    )
+    args = _stub_new_resolve(monkeypatch, tmp_path, unterminated)
+    assert resolve_cli.cmd_resolve(args) == 1
+    msg1 = json.loads(capfd.readouterr().out)["error"]
+    assert "unclosed-first" not in msg1
+    assert "unclosed-second" not in msg1
+    assert "[REDACTED]" in msg1
+
+    assigned = GitError(
+        ["git", "worktree", "add", str(tmp_path / "wt")],
+        128,
+        "EXAMPLE_MULTILINE_TOKEN=alpha-line\nbeta-line\nfatal: failed",
+    )
+    args2 = _stub_new_resolve(monkeypatch, tmp_path, assigned)
+    assert resolve_cli.cmd_resolve(args2) == 1
+    msg2 = json.loads(capfd.readouterr().out)["error"]
+    assert "alpha-line" not in msg2
+    assert "beta-line" not in msg2
+    assert "[REDACTED]" in msg2
+    assert "fatal: failed" in msg2
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [

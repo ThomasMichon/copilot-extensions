@@ -88,6 +88,26 @@ def test_multiline_quoted_and_env_credentials_are_redacted_while_preserving_erro
     assert "fatal: worktree creation aborted" in detail
 
 
+@pytest.mark.contract("agent_bridge.transport.resolver_diagnostics")
+def test_unterminated_quoted_credential_and_multiline_env_assignment_are_redacted() -> None:
+    unterminated = 'TOKEN="unclosed-first\nunclosed-second\nfatal: leaked'
+    unterminated_detail = resolver_failure_detail("", unterminated)
+    assert "unclosed-first" not in unterminated_detail
+    assert "unclosed-second" not in unterminated_detail
+    assert "[REDACTED]" in unterminated_detail
+
+    assigned = "EXAMPLE_MULTILINE_TOKEN=alpha-line\nbeta-line\nfatal: failed"
+    assigned_detail = resolver_failure_detail(
+        "",
+        assigned,
+        environment={"EXAMPLE_MULTILINE_TOKEN": "alpha-line\nbeta-line"},
+    )
+    assert "alpha-line" not in assigned_detail
+    assert "beta-line" not in assigned_detail
+    assert "[REDACTED]" in assigned_detail
+    assert "fatal: failed" in assigned_detail
+
+
 @pytest.mark.asyncio
 @pytest.mark.contract("agent_bridge.transport.resolver_diagnostics")
 async def test_local_launch_preparation_maps_stage6_tail_cause_to_typed_422() -> None:

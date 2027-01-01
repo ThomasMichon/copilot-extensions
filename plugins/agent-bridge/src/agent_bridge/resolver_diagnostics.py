@@ -9,8 +9,8 @@ from collections.abc import Mapping
 from agent_procutil.diagnostics import (
     _ANSI,
     _INPUT_LIMIT,
-    _SECRET_ASSIGNMENT,
     _SECRET_ENV,
+    _SECRET_KEY,
     _normalized_text as _normalized_text,
     _safe_text as _safe_text,
     structured_resolver_error as structured_resolver_error,
@@ -19,6 +19,12 @@ from agent_procutil.diagnostics import (
 _UNKNOWN_OPTION = re.compile(
     r"(?:unrecognized arguments|no such option):[^\r\n]*--bridge\b",
     re.IGNORECASE,
+)
+_BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+([^\s,;\"']+)")
+_URL_CREDENTIALS = re.compile(r"://([^/\s@]+)@")
+_GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b")
+_MULTILINE_SECRET_ASSIGNMENT = re.compile(
+    rf"""(?i)\b{_SECRET_KEY}["']?\s*[:=]\s*("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\r\n]+)"""
 )
 _STDERR_WITH_STRUCTURED_ERROR_LIMIT = 400
 _STDERR_ONLY_LIMIT = 800
@@ -36,43 +42,58 @@ def _normalize_multiline(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def _redact_env_values(text: str, values: set[str]) -> str:
-    if not values:
+def _apply_redaction_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
         return text
-    pattern = "|".join(re.escape(value) for value in sorted(values, key=len, reverse=True))
-    return re.sub(pattern, "[REDACTED]", text)
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    out: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        out.append(text[cursor:start])
+        out.append("[REDACTED]")
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _sanitize_multiline(
     text: str, environment: Mapping[str, str] | None = None,
 ) -> str:
-    """Redact multiline credentials and env secrets before flattening newlines."""
+    """Collect structural and env-secret spans before redacting and flattening."""
     multiline = _normalize_multiline(text)
     if not multiline:
         return ""
-    multiline = re.sub(r"(?i)\bBearer\s+[^\s,;\"']+", "Bearer [REDACTED]", multiline)
-    multiline = re.sub(r"://[^/\s@]+@", "://[REDACTED]@", multiline)
-    multiline = re.sub(
-        r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b",
-        "[REDACTED]",
-        multiline,
-    )
-    multiline = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", multiline)
-    multiline_values = {
-        _normalize_multiline(value)
+    spans: list[tuple[int, int]] = []
+    for pattern, group in (
+        (_BEARER_TOKEN, 1),
+        (_URL_CREDENTIALS, 1),
+        (_GITHUB_TOKEN, 0),
+        (_MULTILINE_SECRET_ASSIGNMENT, 1),
+    ):
+        spans.extend(match.span(group) for match in pattern.finditer(multiline))
+    env_values = {
+        form
         for source in (os.environ, environment or {})
         for name, value in source.items()
         if value and _SECRET_ENV.fullmatch(name)
-    } - {""}
-    multiline = _redact_env_values(multiline, multiline_values)
-    flattened = " ".join(multiline.split())
-    flat_values = {
-        _normalized_text(value)
-        for source in (os.environ, environment or {})
-        for name, value in source.items()
-        if value and _SECRET_ENV.fullmatch(name)
-    } - {""}
-    return _redact_env_values(flattened, flat_values)
+        for form in (_normalize_multiline(value), _normalized_text(value))
+        if form
+    }
+    if env_values:
+        env_pattern = re.compile(
+            "|".join(re.escape(value) for value in sorted(env_values, key=len, reverse=True))
+        )
+        spans.extend(match.span(0) for match in env_pattern.finditer(multiline))
+    redacted = _apply_redaction_spans(multiline, spans)
+    return " ".join(redacted.split())
 
 
 def _clip_head_tail(text: str, limit: int) -> str:

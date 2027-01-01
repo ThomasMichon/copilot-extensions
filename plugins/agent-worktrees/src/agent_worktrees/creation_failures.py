@@ -10,8 +10,8 @@ from typing import Any
 from agent_procutil.diagnostics import (
     _ANSI,
     _INPUT_LIMIT,
-    _SECRET_ASSIGNMENT,
     _SECRET_ENV,
+    _SECRET_KEY,
     _normalized_text,
 )
 from agent_procutil.owned_process import OwnedCleanupError
@@ -22,6 +22,12 @@ _GIT_SUBCOMMAND = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _GIT_OPTS_WITH_VALUE = frozenset({
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
 })
+_BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+([^\s,;\"']+)")
+_URL_CREDENTIALS = re.compile(r"://([^/\s@]+)@")
+_GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b")
+_MULTILINE_SECRET_ASSIGNMENT = re.compile(
+    rf"""(?i)\b{_SECRET_KEY}["']?\s*[:=]\s*("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\r\n]+)"""
+)
 _CAUSE_LIMIT = 300
 _VALUE_ERROR_LIMIT = 400
 _ELLIPSIS = " ... "
@@ -65,38 +71,54 @@ def _normalize_multiline(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def _redact_env_values(text: str, values: set[str]) -> str:
-    if not values:
+def _apply_redaction_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
         return text
-    pattern = "|".join(re.escape(value) for value in sorted(values, key=len, reverse=True))
-    return re.sub(pattern, "[REDACTED]", text)
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    out: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        out.append(text[cursor:start])
+        out.append("[REDACTED]")
+        cursor = end
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _sanitize_multiline(raw: str) -> str:
     multiline = _normalize_multiline(raw)
     if not multiline:
         return ""
-    multiline = re.sub(r"(?i)\bBearer\s+[^\s,;\"']+", "Bearer [REDACTED]", multiline)
-    multiline = re.sub(r"://[^/\s@]+@", "://[REDACTED]@", multiline)
-    multiline = re.sub(
-        r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b",
-        "[REDACTED]",
-        multiline,
-    )
-    multiline = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", multiline)
-    multiline_values = {
-        _normalize_multiline(value)
+    spans: list[tuple[int, int]] = []
+    for pattern, group in (
+        (_BEARER_TOKEN, 1),
+        (_URL_CREDENTIALS, 1),
+        (_GITHUB_TOKEN, 0),
+        (_MULTILINE_SECRET_ASSIGNMENT, 1),
+    ):
+        spans.extend(match.span(group) for match in pattern.finditer(multiline))
+    env_values = {
+        form
         for name, value in os.environ.items()
         if value and _SECRET_ENV.fullmatch(name)
-    } - {""}
-    multiline = _redact_env_values(multiline, multiline_values)
-    flattened = " ".join(multiline.split())
-    flat_values = {
-        _normalized_text(value)
-        for name, value in os.environ.items()
-        if value and _SECRET_ENV.fullmatch(name)
-    } - {""}
-    return _redact_env_values(flattened, flat_values)
+        for form in (_normalize_multiline(value), _normalized_text(value))
+        if form
+    }
+    if env_values:
+        env_pattern = re.compile(
+            "|".join(re.escape(value) for value in sorted(env_values, key=len, reverse=True))
+        )
+        spans.extend(match.span(0) for match in env_pattern.finditer(multiline))
+    redacted = _apply_redaction_spans(multiline, spans)
+    return " ".join(redacted.split())
 
 
 def _bounded_diagnostic(raw: str, limit: int) -> str:
