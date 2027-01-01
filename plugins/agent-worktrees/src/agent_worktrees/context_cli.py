@@ -53,10 +53,6 @@ def _core_helper(name: str, local: Callable[_P, _R]) -> Callable[_P, _R]:
     return local
 
 
-
-
-
-
 def _resolve_active_project(
     *args: object, **kwargs: object,
 ) -> tuple[str | None, Path | None]:
@@ -70,7 +66,9 @@ def _cwd_is_inside_project(*args: object, **kwargs: object) -> bool:
 
 
 def _in_ssh_session(*args: object, **kwargs: object) -> bool:
-    in_ssh: Callable[..., bool] = _core()._in_ssh_session
+    from . import resolve_machine_cli
+
+    in_ssh = _core_helper("_in_ssh_session", resolve_machine_cli._in_ssh_session)
     return in_ssh(*args, **kwargs)
 
 
