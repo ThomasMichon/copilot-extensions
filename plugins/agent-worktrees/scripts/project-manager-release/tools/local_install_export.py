@@ -8,6 +8,7 @@ import hashlib
 import os
 import sys
 import tarfile
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -18,22 +19,17 @@ from local_install_hash import Digest, sha256
 
 
 def _archive_digest(archive: Path, deadline: float) -> bytes:
-    with sha256(lambda: preparation._remaining(deadline)) as digest:
-        with archive.open("rb") as stream:
-            while block := stream.read(1 << 20):
-                preparation._remaining(deadline)
-                digest.update(block)
-        preparation._remaining(deadline)
-        result = digest.digest()
+    with sha256(lambda: preparation._remaining(deadline)) as d, archive.open("rb") as s:
+        while block := s.read(1 << 20):
+            preparation._remaining(deadline); d.update(block)
+        preparation._remaining(deadline); res = d.digest()
     preparation._remaining(deadline)
-    return result
+    return res
 
 
 class _DigestReader:
     def __init__(self, source: BinaryIO, deadline: float, digest: Digest) -> None:
-        self.source = source
-        self.deadline = deadline
-        self.hash = digest
+        self.source, self.deadline, self.hash = source, deadline, digest
 
     def read(self, size: int = -1) -> bytes:
         preparation._remaining(self.deadline)
@@ -53,16 +49,11 @@ def _archive_pass(
 
         with archive.open("rb") as source:
             reader = _DigestReader(source, deadline, hasher)
-            # tarfile slices the unread buffer tail for each small member.
-            with tarfile.open(
-                name=str(archive), fileobj=cast(BinaryIO, reader), mode="r|", bufsize=1 << 16,
-            ) as stream:
+            with tarfile.open(name=str(archive), fileobj=cast(BinaryIO, reader), mode="r|", bufsize=1 << 16) as stream:
                 yield stream, digest
-                # Tar iteration ends before padding or trailing data; bind those bytes too.
                 while reader.read(1 << 20):
                     pass
-        preparation._remaining(deadline)
-        final = hasher.digest()
+        preparation._remaining(deadline); final = hasher.digest()
     preparation._remaining(deadline)
 
 
@@ -97,64 +88,59 @@ def _prefetch_paths(
     from standalone_consumers import standalone_build_resources
     from standalone_python_artifacts import COMPONENTS
 
-    root = catalog.resolve()
-    roots = set(metadata)
-    pending = list(project_paths)
+    root, roots, pending = catalog.resolve(), set(metadata), list(project_paths)
     seen: set[str] = set()
     while pending:
         preparation._remaining(deadline)
-        relative = pending.pop()
-        if relative in seen:
+        rel = pending.pop()
+        if rel in seen:
             continue
-        seen.add(relative)
-        project = Path(os.path.abspath(root / relative))
-        if project == root or not project.is_relative_to(root):
+        seen.add(rel)
+        proj = Path(os.path.abspath(root / rel))
+        if proj == root or not proj.is_relative_to(root):
             raise ValueError("prefetch input is outside the source")
-        roots.add(project.relative_to(root).as_posix())
-        resources = build_owner_roots(project, root=root)
-        if relative in COMPONENTS.values():
-            resources.update(standalone_build_resources(relative, source_root=root))
-        pending.extend(path.relative_to(root).as_posix() for path in resources)
-        if not (project / "pyproject.toml").is_file():
+        roots.add(proj.relative_to(root).as_posix())
+        res = build_owner_roots(proj, root=root)
+        if rel in COMPONENTS.values():
+            res.update(standalone_build_resources(rel, source_root=root))
+        pending.extend(p.relative_to(root).as_posix() for p in res)
+        if not (proj / "pyproject.toml").is_file():
             continue
         for reader in (
-            lambda: uer.find_uv_editable_refs(project, resolve_symlinks=False),
-            lambda: builder.find_in_tree_lib_sources(project),
+            lambda: uer.find_uv_editable_refs(proj, resolve_symlinks=False),
+            lambda: builder.find_in_tree_lib_sources(proj),
         ):
             for entry in reader():
-                target = Path(os.path.abspath(project / entry[1]))
-                if target == root or not target.is_relative_to(root):
+                tgt = Path(os.path.abspath(proj / entry[1]))
+                if tgt == root or not tgt.is_relative_to(root):
                     raise ValueError("prefetch dependency is outside the source")
-                pending.append(target.relative_to(root).as_posix())
+                pending.append(tgt.relative_to(root).as_posix())
     return tuple(sorted(roots))
+
+
+_ORDINARY = frozenset({"100644", "100755"})
 
 
 def verify_project_declaration(
     repository: Path, commit: str, source: Path, deadline: float,
 ) -> None:
-    entry = preparation._git(
-        repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline,
-    )
-    declaration = source / "pyproject.toml"
+    err = "repository project declaration differs from the source commit"
+    entry = preparation._git(repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline)
+    decl = source / "pyproject.toml"
     if not entry:
-        if declaration.exists() or declaration.is_symlink():
-            raise ValueError("repository project declaration differs from the source commit")
+        if decl.exists() or decl.is_symlink():
+            raise ValueError(err)
         return
     fields = entry.split()
-    if (
-        fields[0] not in {"100644", "100755"}
-        or declaration.is_symlink() or not declaration.is_file()
-    ):
-        raise ValueError("repository project declaration differs from the source commit")
-    content = declaration.read_bytes()
-    digest = hashlib.new("sha1" if len(fields[2]) == 40 else "sha256")
-    digest.update(f"blob {len(content)}\0".encode("ascii"))
-    digest.update(content)
-    if digest.hexdigest() != fields[2]:
-        raise ValueError("repository project declaration differs from the source commit")
+    if fields[0] not in _ORDINARY or decl.is_symlink() or not decl.is_file():
+        raise ValueError(err)
+    content = decl.read_bytes()
+    h = hashlib.new("sha1" if len(fields[2]) == 40 else "sha256")
+    h.update(f"blob {len(content)}\0".encode("ascii")); h.update(content)
+    if h.hexdigest() != fields[2]:
+        raise ValueError(err)
     preparation._remaining(deadline)
     from application_sources import declared_projects
-
     declared_projects(source)
 
 
@@ -174,37 +160,39 @@ def selected_project_paths(
     else:
         from application_sources import tomllib
 
-    if (
-        not isinstance(projects, tuple) or not projects
-        or any(not isinstance(key, str) for key in projects)
-        or len(set(projects)) != len(projects)
-    ):
+    if not isinstance(projects, tuple) or not projects or any(not isinstance(k, str) for k in projects) or len(set(projects)) != len(projects):
         raise ValueError("source selection requires unique declared Python project keys")
-    root_manifest = preparation._git(
-        repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline,
-    )
-    locations = {}
-    if root_manifest:
-        if root_manifest.split()[0] not in {"100644", "100755"}:
+    rm = preparation._git(repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline)
+    locs: dict[str, str] = {}
+    if rm:
+        if rm.split()[0] not in _ORDINARY:
             raise ValueError("repository project declaration is not ordinary at the source commit")
-        locations = project_locations(tomllib.loads(preparation._git(
-            repository, "show", f"{commit}:pyproject.toml", deadline=deadline,
-        )))
-    paths = []
-    for key in projects:
-        if key.startswith("standalone:") and key[11:] in COMPONENTS:
-            relative = COMPONENTS[key[11:]]
-        elif _PLUGIN.fullmatch(key):
-            relative = locations.get(key, "plugins/" + key)
+        locs = project_locations(tomllib.loads(preparation._git(repository, "show", f"{commit}:pyproject.toml", deadline=deadline)))
+    paths: list[str] = []
+    for k in projects:
+        if k.startswith("standalone:") and k[11:] in COMPONENTS:
+            rel = COMPONENTS[k[11:]]
+        elif _PLUGIN.fullmatch(k):
+            rel = locs.get(k, "plugins/" + k)
         else:
             raise ValueError("unsupported selected source project")
-        entry = preparation._git(
-            repository, "ls-tree", commit, "--", relative + "/pyproject.toml", deadline=deadline,
-        )
-        if not entry or entry.split()[0] not in {"100644", "100755"}:
-            raise ValueError(f"selected Python project is absent or not ordinary at the source commit: {key}")
-        paths.append(relative)
+        e = preparation._git(repository, "ls-tree", commit, "--", rel + "/pyproject.toml", deadline=deadline)
+        if not e or e.split()[0] not in _ORDINARY:
+            raise ValueError(f"selected Python project is absent or not ordinary at the source commit: {k}")
+        paths.append(rel)
     return tuple(paths)
+
+
+def _rename_with_retry(src: Path, dst: Path, *, deadline: float) -> None:
+    until, delay = min(deadline, time.monotonic() + 5.0), 0.05
+    while True:
+        try:
+            src.rename(dst); return
+        except PermissionError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32} or time.monotonic() >= until:
+                raise
+            time.sleep(min(delay, max(0.0, until - time.monotonic())))
+            delay = min(delay * 2.0, 0.5)
 
 
 def extract_application(
@@ -216,29 +204,24 @@ def extract_application(
     from build_toolchain_lock import ArtifactBuildError
     from uv_editable_ref import ManifestUnreadable
 
-    identity = archive.stat()
+    id0 = archive.stat()
     metadata, initial = _metadata_paths(archive, deadline)
 
     def unchanged(observed: bytes | None = None) -> None:
-        current = archive.stat()
-        if (
-            (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
-            != (identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns)
-            or (observed if observed is not None else _archive_digest(archive, deadline)) != initial
-        ):
+        c = archive.stat()
+        if (c.st_dev, c.st_ino, c.st_size, c.st_mtime_ns) != (id0.st_dev, id0.st_ino, id0.st_size, id0.st_mtime_ns) or (
+            observed if observed is not None else _archive_digest(archive, deadline)
+        ) != initial:
             raise preparation.SourcePreparationError("Source archive changed during export")
 
     with preparation._private_work_directory(destination.parent, "export-") as work:
-        catalog = work / "catalog"
-        catalog.mkdir()
+        catalog = work / "catalog"; catalog.mkdir()
         unchanged(_extract_pass(archive, catalog, deadline=deadline, include_paths=metadata))
         hints: tuple[str, ...] | None = None
-        compatibility_errors = (
-            OSError, ValueError, ArtifactBuildError, PromotionArtifactError, ManifestUnreadable,
-        )
+        compat = (OSError, ValueError, ArtifactBuildError, PromotionArtifactError, ManifestUnreadable)
         try:
             hints = _prefetch_paths(catalog, project_paths, metadata, deadline)
-        except compatibility_errors:
+        except compat:
             pass
         preparation._remaining(deadline)
         exported: tuple[str, ...] | None = None
@@ -250,20 +233,18 @@ def extract_application(
                 exported = select(candidate, projects)
             except preparation.SourcePreparationError:
                 raise
-            except (*compatibility_errors, RuntimeError):
+            except (*compat, RuntimeError):
                 pass
         preparation._remaining(deadline)
         unchanged()
         if exported is None:
-            # Closed-wheel Source retains legacy development metadata without building it.
             preparation._extract_archive(archive, destination, deadline=deadline)
             unchanged()
             return
-        for relative in exported:
+        for rel in exported:
             preparation._remaining(deadline)
-            target = destination / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            (candidate / relative).rename(target)
+            tgt = destination / rel; tgt.parent.mkdir(parents=True, exist_ok=True)
+            _rename_with_retry(candidate / rel, tgt, deadline=deadline)
         preparation._remaining(deadline)
         if select(destination, projects) != exported:
             raise preparation.SourcePreparationError("Source export closure changed during export")
