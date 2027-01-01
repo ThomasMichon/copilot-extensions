@@ -2,11 +2,14 @@
 
 import asyncio
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import pytest
 from single_instance_lease import OperationLock, OperationLockedError
 from test_native_read_concurrency import service, store as store
 
+from agent_pull_requests import watch_lock_contention
+from agent_pull_requests.watch_lock_contention import ObservationLocked, Stage, retry_attributed, stage_label
 from agent_pull_requests.watch_replay_store import ReplayStore
 
 
@@ -36,6 +39,40 @@ def test_real_contention_reports_replay_sweep_and_recovers(
             await owner.close(timeout=3)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("already_attributed", [False, True])
+def test_exhausted_retry_attributes_only_unlabelled_contention(
+    monkeypatch: pytest.MonkeyPatch, already_attributed: bool,
+) -> None:
+    now = 0.0
+    attempts = 0
+    error = (
+        ObservationLocked(Stage.REPLAY_PUBLISH)
+        if already_attributed
+        else OperationLockedError("other execution holds /example/opaque.lock")
+    )
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def blocked() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise error
+
+    monkeypatch.setattr(watch_lock_contention, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    with pytest.raises(ObservationLocked) as caught:
+        retry_attributed(Stage.INVENTORY_PUBLISH, blocked, lambda: None, deadline=.02)
+
+    expected = Stage.REPLAY_PUBLISH if already_attributed else Stage.INVENTORY_PUBLISH
+    assert attempts > 1 and now == .02
+    assert stage_label(caught.value) == str(caught.value) == expected.value
+    if already_attributed:
+        assert caught.value is error
+    else:
+        assert caught.value.__suppress_context__
 
 
 @pytest.mark.parametrize("stage", ["replay-targets", "unknown"])
