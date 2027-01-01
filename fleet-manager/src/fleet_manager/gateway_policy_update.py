@@ -100,6 +100,30 @@ def add_slot_to_policy(
         )
 
 
+def _write_owner_private_file(path: Path, data: bytes) -> None:
+    """Atomically write an owner-private file created directly with mode 0600."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if hasattr(os, "chmod") and os.name != "nt":
+        os.chmod(path.parent, 0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            raise
+        if hasattr(os, "chmod") and os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise PlanError(f"failed to write file {path.name}") from None
+
+
 def _add_slot_to_policy_locked(
     *,
     policy_path: Path,
@@ -114,7 +138,6 @@ def _add_slot_to_policy_locked(
         METHODS,
         POLICY_SCHEMA,
         _generate_p256_principal_key,
-        _write_private_file,
     )
 
     try:
@@ -311,13 +334,15 @@ def _add_slot_to_policy_locked(
 
     if not dry_run:
         keys_dir.mkdir(parents=True, exist_ok=True)
+        if hasattr(os, "chmod") and os.name != "nt":
+            os.chmod(keys_dir, 0o700)
         written_keys: list[Path] = []
         try:
             for principal, pem in key_pems.items():
                 key_path = keys_dir / f"{principal}.pem"
-                _write_private_file(key_path, pem, mode=0o600)
+                _write_owner_private_file(key_path, pem)
                 written_keys.append(key_path)
-            _write_private_file(policy_path, policy_bytes, mode=0o600)
+            _write_owner_private_file(policy_path, policy_bytes)
         except BaseException:
             for key_path in written_keys:
                 key_path.unlink(missing_ok=True)

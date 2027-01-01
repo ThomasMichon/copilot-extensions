@@ -376,11 +376,13 @@ async def public_websocket(state: ServiceRuntime, request: web.Request) -> web.S
     finally:
         close_code = valid_ws_close_code(tunnel.close_code)
         close_reason = sanitize_ws_reason(tunnel.close_reason)
-        channel.retire_ws(tunnel, send_close=True, code=close_code, reason=close_reason)
-        if not ws.closed:
-            await close_socket(ws, code=close_code, message=close_reason.encode("ascii"))
-        state.authority.release_caller(grant)
-        state.active_ws -= 1
+        try:
+            channel.retire_ws(tunnel, send_close=True, code=close_code, reason=close_reason)
+            if not ws.closed:
+                await close_socket(ws, code=close_code, message=close_reason.encode("ascii"))
+        finally:
+            state.authority.release_caller(grant)
+            state.active_ws -= 1
     return ws
 
 

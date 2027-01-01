@@ -778,24 +778,25 @@ def test_global_reassembly_budget_is_shared_across_multiple_slots(tmp_path: Path
             ch2 = rig.state.channels["bridge-two"]
             assert ch1.ws_budget is rig.state.ws_budget
             assert ch2.ws_budget is rig.state.ws_budget
-            # Simultaneous partial messages on two different slots share the single global budget.
+            # Simultaneous partial messages on two real attached slots share rig.state.ws_budget.
             import base64
 
+            rig.state.ws_budget.limit = 24576
             chunk_16k = base64.b64encode(b"z" * 16384).decode("ascii")
-            small_budget = ReassemblyBudget(limit=24576)
-            buf_slot1 = ReassemblyBuffer(small_budget)
-            buf_slot2 = ReassemblyBuffer(small_budget)
+            buf_slot1 = ReassemblyBuffer(ch1.ws_budget)
+            buf_slot2 = ReassemblyBuffer(ch2.ws_budget)
             assert buf_slot1.feed({
                 "type": "ws_data", "id": "a" * 48, "seq": 1,
                 "opcode": "binary", "data": chunk_16k, "fin": False,
             }) is None
+            assert rig.state.ws_budget.used == 16384
             with pytest.raises(TransportError, match="ws-reassembly-limit"):
                 buf_slot2.feed({
                     "type": "ws_data", "id": "b" * 48, "seq": 1,
                     "opcode": "binary", "data": chunk_16k, "fin": False,
                 })
             buf_slot1.clear()
-            assert small_budget.used == 0
+            assert rig.state.ws_budget.used == 0
 
     asyncio.run(scenario())
 
@@ -1274,5 +1275,98 @@ def test_import_orders_buffered_prestart_close_single_chunk_abort_and_fairness()
         assert emitted.index("ws_data") <= 9
         await rw.close()
         del CallerContext
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_close_releases_grant_and_writer_failure_recovers_connector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        async def http_handler(req: ServiceRequest) -> ServiceResponse:
+            return ServiceResponse(200, (("content-type", "application/json"),), b'{"ok":true}')
+
+        async def ws_handler(session: WebSocketSession) -> None:
+            await session.accept()
+            msg = await session.receive()
+            if msg is not None:
+                await session.send_text("reconnected:" + msg[1].decode("utf-8"))
+
+        binding = HandlerBinding("test-fleet", "test-gw", http_handler, websocket_handle=ws_handler)
+        async with _MachineGatewayRig(tmp_path) as rig:
+            connector = await rig.attach("bridge", "fleet-bridge", binding)
+            tls = verified_tls(str(rig.ca_path))
+
+            # 1. Transient ChannelWriter send failure closes service socket and connector reconnects.
+            assert connector._channel_writer is not None
+            first_channel = rig.state.channels["bridge"]
+            orig_send = connector._channel_writer._ws.send_str
+            failed_once = False
+
+            async def fail_once(raw: str) -> None:
+                nonlocal failed_once
+                if not failed_once:
+                    failed_once = True
+                    raise OSError("transient write failure")
+                await orig_send(raw)
+
+            monkeypatch.setattr(connector._channel_writer._ws, "send_str", fail_once)
+            connector._channel_writer.send_nowait({"type": "ws_ack", "id": "0" * 48, "seq": 1})
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                cur = rig.state.channels.get("bridge")
+                if cur is not None and cur is not first_channel and connector.connected.is_set():
+                    break
+                await asyncio.sleep(0.05)
+            assert rig.state.channels.get("bridge") is not first_channel
+            assert connector.connected.is_set()
+
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                hdr = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/after-recover",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/after-recover",
+                    headers=hdr,
+                    ssl=tls,
+                    compress=0,
+                ) as ws:
+                    await ws.send_str("ok")
+                    assert await asyncio.wait_for(ws.receive_str(), 3.0) == "reconnected:ok"
+
+            # 2. Cancellation during close_socket still releases CallerGrant and active_ws.
+            orig_close = getattr(ws_mod, "close_socket")
+
+            async def cancel_on_close(*args: Any, **kwargs: Any) -> None:
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(ws_mod, "close_socket", cancel_on_close)
+            try:
+                async with aiohttp.ClientSession(trust_env=False) as client:
+                    hdr2 = await rig.auth_headers(
+                        client,
+                        principal="spoke-b",
+                        slot="bridge",
+                        method="GET",
+                        path_and_query="/api/v1/bridge/cancel-close",
+                    )
+                    async with client.ws_connect(
+                        rig.origin + "/api/v1/bridge/cancel-close",
+                        headers=hdr2,
+                        ssl=tls,
+                        compress=0,
+                    ) as ws2:
+                        await ws2.close()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and rig.state.active_ws != 0:
+                    await asyncio.sleep(0.02)
+                assert rig.state.active_ws == 0
+                assert not rig.state.authority._callers
+            finally:
+                monkeypatch.setattr(ws_mod, "close_socket", orig_close)
 
     asyncio.run(scenario())
