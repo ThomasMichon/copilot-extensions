@@ -60,6 +60,52 @@ def git_branch_invocation_is_readonly(args: list[str]) -> bool:
     )
 
 
+_GIT_STASH_LIST_SAFE_FLAG = re.compile(
+    r"^(?:--oneline|--stat|--shortstat|--numstat|--summary|--name-only|--name-status|"
+    r"--abbrev-commit|--no-abbrev-commit|--decorate|--no-decorate|--no-color|--color(?:=\S+)?|"
+    r"--reverse|--no-patch|-s|-p|--patch|--no-ext-diff|--no-textconv|-\d+|-n\d+|"
+    r"--max-count=\d+|--skip=\d+|--abbrev=\d+|--(?:date|format|pretty|grep|since|until|after|before)=.+)$",
+    re.IGNORECASE,
+)
+_GIT_STASH_SHOW_SAFE_FLAG = re.compile(
+    r"^(?:-p|--patch|--stat|--shortstat|--numstat|--summary|--name-only|--name-status|"
+    r"--no-color|--color(?:=\S+)?|-u|--include-untracked|--only-untracked|--no-patch|-s|"
+    r"-w|--ignore-all-space|-b|--ignore-space-change|--no-ext-diff|--no-textconv|--abbrev(?:=\d+)?)$",
+    re.IGNORECASE,
+)
+_GIT_STASH_REF = re.compile(r"^(?:stash@\{\d+\}|\d+)$")
+
+
+def git_stash_invocation_is_readonly(args: list[str]) -> bool:
+    """Whether a ``git stash`` invocation is an allowlisted read-only form."""
+    if not args:
+        return False
+    action, rest = args[0], [t for t in args[1:] if t]
+    if action == "list":
+        i = 0
+        while i < len(rest):
+            if rest[i] == "-n":
+                if i + 1 >= len(rest) or not rest[i + 1].isdigit():
+                    return False
+                i += 2
+            elif _GIT_STASH_LIST_SAFE_FLAG.match(rest[i]):
+                i += 1
+            else:
+                return False
+        return True
+    if action == "show":
+        seen_ref = False
+        for token in rest:
+            if _GIT_STASH_SHOW_SAFE_FLAG.match(token):
+                continue
+            if not seen_ref and _GIT_STASH_REF.match(token):
+                seen_ref = True
+                continue
+            return False
+        return True
+    return False
+
+
 def _charge_budget(scan_budget: list[int] | None, amount: int = 1) -> None:
     if scan_budget is not None:
         scan_budget[0] -= amount
@@ -373,14 +419,20 @@ def normalize_post_command(
 
 
 def git_tokens(
-    seg: str, tool: str, *, split_redirects: bool = False, syntax: set[str] | None = None,
+    seg: str, tool: str, *, split_redirects: bool = False,
+    strip_redirects: bool = False, syntax: set[str] | None = None,
+    redirect_positions: set[int] | None = None,
 ) -> list[str]:
     """Tokenize literal arguments with the selected shell's quoting rules."""
     posix_escapes = tool.lower() in {"bash", "sh"}
     powershell_escapes = tool.lower() in {"powershell", "pwsh"}
+    split_ops = split_redirects or strip_redirects
     tokens: list[str] = []
+    redirect_indices: set[int] = redirect_positions if redirect_positions is not None else set()
+    attached_fd_indices: set[int] = set()
     current: list[str] = []
     token_started = False
+    token_quoted = False
     quote = None
     index = 0
     while index < len(seg):
@@ -425,18 +477,21 @@ def git_tokens(
                     body_text = re.sub(r"`(.)", r"\1", body_text)
                 current.append(body_text)
                 token_started = True
+                token_quoted = True
                 index = end_pos
                 continue
             current.append(char)
             token_started = True
         elif char in {"'", '"'}:
             token_started = True
+            token_quoted = True
             quote = char
         elif char.isspace():
             if token_started:
                 tokens.append("".join(current))
                 current = []
                 token_started = False
+                token_quoted = False
         elif (posix_escapes or powershell_escapes) and seg.startswith("${", index):
             end = _braced_variable_end(seg, index, tool)
             if end is None:
@@ -449,23 +504,26 @@ def git_tokens(
             token_started = True
             index = end
             continue
-        elif split_redirects and char == ">":
+        elif split_ops and (char == ">" or (char == "&" and seg.startswith("&>", index))):
             if token_started:
-                tokens.append("".join(current))
-                current = []
-                token_started = False
-            if index + 1 < len(seg) and seg[index + 1] == ">":
-                tokens.append(">>")
-                index += 1
-            else:
-                tokens.append(">")
+                prefix_tok = "".join(current)
+                if strip_redirects and not token_quoted and (prefix_tok.isdigit() or prefix_tok == "&"):
+                    attached_fd_indices.add(len(tokens))
+                tokens.append(prefix_tok)
+                current, token_started, token_quoted = [], False, False
+            redirect_indices.add(len(tokens))
+            op = ("&>>" if seg.startswith("&>>", index) else "&>") if char == "&" else (
+                ">" + seg[index + 1] if index + 1 < len(seg) and seg[index + 1] in {">", "|", "&"} else ">"
+            )
+            tokens.append(op)
+            index += len(op) - 1
         elif (
             posix_escapes
             and char == "\\"
             and index + 1 < len(seg)
             and (
                 seg[index + 1].isspace() or seg[index + 1] in {"'", '"', "\\"}
-                or split_redirects and seg[index + 1] in {">", "<", "|", "&"}
+                or split_ops and seg[index + 1] in {">", "<", "|", "&"}
             )
         ):
             current.append(seg[index + 1])
@@ -485,7 +543,10 @@ def git_tokens(
         index += 1
     if token_started:
         tokens.append("".join(current))
-    return tokens
+    if not strip_redirects or not redirect_indices:
+        return tokens
+    skip = redirect_indices | attached_fd_indices | {i + 1 for i in redirect_indices}
+    return [tok for idx, tok in enumerate(tokens) if idx not in skip]
 
 
 def _sed_in_place(args: list[str]) -> bool:
@@ -514,15 +575,19 @@ def _sed_in_place(args: list[str]) -> bool:
 
 def literal_write_targets(seg: str, tool: str, *, syntax: set[str] | None = None) -> list[str]:
     """Extract literal redirect operands and target-bearing shell arguments."""
-    tokens = git_tokens(seg, tool, split_redirects=True, syntax=syntax)
+    redir_pos: set[int] = set()
+    tokens = git_tokens(seg, tool, split_redirects=True, syntax=syntax, redirect_positions=redir_pos)
     targets = []
     arguments = []
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token in {">", ">>"}:
-            if index + 1 < len(tokens) and not tokens[index + 1].startswith("&"):
-                targets.append(tokens[index + 1])
+        if index in redir_pos:
+            if index + 1 < len(tokens):
+                nxt = tokens[index + 1]
+                is_fd_dup = (token == ">&" and (nxt.isdigit() or nxt == "-")) or nxt.startswith("&")
+                if not is_fd_dup:
+                    targets.append(nxt)
             index += 2
         else:
             arguments.append(token)
@@ -782,6 +847,8 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
             not substitution_depth
             and not backtick_substitution
             and char in {";", "|", "&", "\n", "\r"}
+            and not (char in {"|", "&"} and current and current[-1] == ">")
+            and not (char == "&" and index + 1 < len(cmd) and cmd[index + 1] == ">")
         ):
             segment = "".join(current)
             if segment.strip():

@@ -270,3 +270,54 @@ def test_shell_reads_and_value_arguments_are_not_write_targets(tmp_path, command
         "toolArgs": {"command": command.format(root=root, outside=tmp_path / "outside")},
     }, env={}, home=tmp_path, guarded_roots=[row])
     assert bool(result) is denied
+
+
+@pytest.mark.parametrize(("command", "denied"), [
+    ("git stash list", False),
+    ("git stash list --oneline -n 5", False),
+    ("git stash show --stat", False),
+    ("git stash show -p stash@{{0}}", False),
+    ("git stash list 2>&1", False),
+    ("git grep '>' README.md", False),
+    ("git stash", True),
+    ("git stash pop", True),
+    ("git stash list --output=out.txt", True),
+    ("git stash list -- --output=out.txt", True),
+    ("git stash list --ext-diff", True),
+    ("git stash list > out.txt", True),
+    ("git stash list >| out.txt", True),
+    ("git stash list >& out.txt", True),
+    ("git stash list &> out.txt", True),
+    ('git stash list > "{root}/out.txt"', True),
+    ('git stash list > "{outside}/out.txt"', False),
+])
+@pytest.mark.parametrize("posture", ["reference", "worktree", "delegated"])
+def test_shell_git_stash_readonly_and_redirect_policy(
+    tmp_path: Path, command: str, denied: bool, posture: str,
+) -> None:
+    root = tmp_path / "target"
+    (root / ".git").mkdir(parents=True)
+    row = {
+        "name": "target", "path": str(root),
+        "delegate": "agent-bridge" if posture == "delegated" else "none",
+    }
+    if posture != "delegated":
+        row["posture"] = posture
+    result = guard.decide({
+        "toolName": "bash", "cwd": str(root),
+        "toolArgs": {"command": command.format(root=root, outside=tmp_path / "outside")},
+    }, env={}, home=tmp_path, guarded_roots=[row])
+    assert bool(result) is denied
+
+
+def test_worktree_posture_denial_names_operator_base_repo_remediation(
+    tmp_path: Path, guarded: list[dict[str, object]],
+) -> None:
+    root = Path(str(guarded[0]["path"]))
+    (root / ".git").mkdir(parents=True, exist_ok=True)
+    rows = [{**guarded[0], "delegate": "none", "posture": "worktree"}]
+    decision = guard.decide({
+        "toolName": "bash", "cwd": str(root), "toolArgs": {"command": "git switch main"},
+    }, env={}, home=tmp_path, guarded_roots=rows)
+    assert decision and decision["permissionDecision"] == "deny"
+    assert f"agent-worktrees register 'target' --repo-dir '{root}' --base-repo" in decision["permissionDecisionReason"]

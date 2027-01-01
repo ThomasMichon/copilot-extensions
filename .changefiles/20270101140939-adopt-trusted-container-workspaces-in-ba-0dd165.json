@@ -1,0 +1,13 @@
+{
+  "comment": "Adopt trusted container workspaces in base-repo mode, reconcile warm non-base worktree registrations on ACP/attached launches, honor explicit --worktree-id over base_repo in resolve, and allow allowlisted read-only git stash invocations while guarding relative redirects",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

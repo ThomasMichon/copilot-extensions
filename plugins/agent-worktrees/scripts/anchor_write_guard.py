@@ -224,7 +224,7 @@ def _git_invocation(
     """
     import anchor_shell_parser as parser
 
-    tokens = parser.git_tokens(seg, tool)
+    tokens = parser.git_tokens(seg, tool, strip_redirects=True)
     if not tokens:
         return None, [], [], False
     first = tokens[0].lstrip("\"'")
@@ -435,6 +435,8 @@ def shell_may_mutate(command: str, tool: str, *, legacy_writes: re.Pattern[str] 
             subcommand, args, _targets, _overridden = _git_invocation(effective, "", tool)
             if subcommand == "branch" and parser.git_branch_invocation_is_readonly(args):
                 continue
+            if subcommand == "stash" and parser.git_stash_invocation_is_readonly(args):
+                continue
             if (subcommand is None and legacy_writes is not None and legacy_writes.search(segment)) or (subcommand and (
                 subcommand not in parser.GIT_INTRINSIC_NONWRITE_COMMANDS or subcommand == "fetch"
                 or any(arg == "--output" or arg.startswith("--output=") for arg in (args[:args.index("--")] if "--" in args else args))
@@ -624,10 +626,14 @@ def _deny_reason(name: str, path: str) -> str:
         f"the anchor up with its remote (no new commits, no edits)? "
         f"`agent-worktrees repos sync {name}` does a safe fetch + "
         f"`merge --ff-only` (skips a dirty/diverged/detached anchor rather than "
-        f"forcing it) and is exempt from this guard. If a direct anchor "
-        f"edit is genuinely unavoidable (a recovery/bootstrap action), break "
-        f"glass: `agent-worktrees repos allow-edits {name} --reason \"<why>\"` "
-        f"(logged, time-boxed), then retry. (Disable: ANCHOR_WRITE_GUARD=off.)"
+        f"forcing it) and is exempt from this guard. If an operator intentionally "
+        f"provisioned '{path}' as a single-checkout writable workspace (for "
+        f"example, a fleet container or CodeSpace), re-adopt it in base-repo "
+        f"mode: `agent-worktrees register '{name}' --repo-dir '{path}' "
+        f"--base-repo`. If a direct anchor edit is genuinely unavoidable (a "
+        f"recovery/bootstrap action), break glass: `agent-worktrees repos "
+        f"allow-edits {name} --reason \"<why>\"` (logged, time-boxed), then "
+        f"retry. (Disable: ANCHOR_WRITE_GUARD=off.)"
     )
 
 
@@ -763,24 +769,29 @@ def _shell_hit(
             and parser.git_branch_invocation_is_readonly(git_args)
         ):
             git_write = False
-        literal_targets = None
-        for a in anchors:
-            gp = a.get("path")
-            if not gp:
-                continue
-            root_str = _canon(gp)
-            tok = _anchor_token(root_str)
-            # 1. A file redirect whose target is the anchor. ``>>?(?!\s*&)``
-            #    excludes fd-dup redirects (``2>&1``, ``1>&2``) -- not writes.
-            redirect = re.search(r">>?(?!\s*&)\s*[\"']?" + tok, seg_hay)
-            # 2. A write cmdlet/verb at COMMAND POSITION with the anchor as an
-            #    argument (e.g. ``Set-Content "<anchor>\x"``, ``rm <anchor>``).
-            if redirect or at_write_cmd and re.search(tok, seg_hay):
-                if literal_targets is None:
-                    literal_targets = [
-                        token.replace("\\", os.sep)
-                        for token in parser.literal_write_targets(eff, tool)
-                    ]
+        if (
+            git_write
+            and subcmd == "stash"
+            and parser.git_stash_invocation_is_readonly(git_args)
+        ):
+            git_write = False
+        # 1. File redirects (``>>?(?!\s*&)`` excludes fd-dup ``2>&1``) and
+        # 2. Write cmdlets/verbs at command position. Resolve literal targets
+        #    against ``eff_cwd`` so relative redirects (e.g. ``git stash list > f``)
+        #    are caught independently of whether the command's verb is read-only.
+        literal_targets: list[str] | None = None
+        if at_write_cmd or ">" in seg_hay:
+            literal_targets = [
+                token.replace("\\", os.sep)
+                for token in parser.literal_write_targets(eff, tool)
+                if token and not token.startswith(("$", "%", "~"))
+            ]
+        if literal_targets:
+            for a in anchors:
+                gp = a.get("path")
+                if not gp:
+                    continue
+                root_str = _canon(gp)
                 for target in literal_targets:
                     resolved = _resolve(target, eff_cwd)
                     canonical = _canon(resolved)

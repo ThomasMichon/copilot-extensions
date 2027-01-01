@@ -535,7 +535,7 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
                 is_base_repo = base_config.default_repo.base_repo
             except Exception:
                 base_config, is_base_repo = None, False
-        if is_base_repo and base_config is not None and not state.requested_machine:
+        if is_base_repo and base_config is not None and not state.requested_machine and not state.worktree_id:
             base_profile = _resolve_profile(base_config, args)
             return _resolve_base_repo(base_config, args, profile=base_profile)
 

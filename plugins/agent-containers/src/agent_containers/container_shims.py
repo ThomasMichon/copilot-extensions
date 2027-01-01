@@ -18,6 +18,7 @@ import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 import sys
 
@@ -489,7 +490,8 @@ def ensure_agent_worktrees_workspace_registered(
     workspace_folder: str,
     project_name: str | None = None,
 ) -> None:
-    """Adopt the container workspace repo so detached ``embody`` can run there."""
+    """Adopt the container workspace repo in base-repo mode so detached ``embody``
+    and direct workspace edits can run there without tripping ``anchor-write-guard``."""
     folder = PurePosixPath(workspace_folder)
     project = project_name or folder.name
     if not project:
@@ -501,7 +503,7 @@ def ensure_agent_worktrees_workspace_registered(
         (
             "set -euo pipefail; "
             f"cd {str(folder)!r}; "
-            f"{AGENT_WORKTREES_PATH!r} register {project!r} --repo-dir {str(folder)!r}"
+            f"{AGENT_WORKTREES_PATH!r} register {project!r} --repo-dir {str(folder)!r} --base-repo </dev/null"
         ),
         user=user,
         timeout=300.0,
@@ -512,6 +514,93 @@ def ensure_agent_worktrees_workspace_registered(
             f"could not register workspace repo {workspace_folder!r} as project {project!r}: "
             f"{detail}"
         )
+
+
+_BASE_REPO_DETECT_SCRIPT = (
+    "import os,re,sys\n"
+    "root=sys.argv[1]\n"
+    "ws=os.path.realpath(os.path.abspath(os.path.expanduser(sys.argv[2])))\n"
+    "def unq(v):\n"
+    " v=v.strip()\n"
+    " return v[1:-1] if len(v)>=2 and v[0]==v[-1] and v[0] in '\"\\'' else v\n"
+    "def load_base(p):\n"
+    " try: txt=open(p,encoding='utf-8').read()\n"
+    " except OSError: return set()\n"
+    " try:\n"
+    "  import yaml\n"
+    "  d=(yaml.safe_load(txt) or {}).get('projects') or {}\n"
+    "  return {str(k) for k,m in d.items() if isinstance(m,dict) and m.get('base_repo') is True} if isinstance(d,dict) else set()\n"
+    " except Exception: pass\n"
+    " out,in_p,cur=set(),False,None\n"
+    " for r in txt.splitlines():\n"
+    "  if not r.strip() or r.lstrip().startswith('#'): continue\n"
+    "  ind,s=len(r)-len(r.lstrip()),r.strip()\n"
+    "  if ind==0: in_p,cur=(s=='projects:'),None\n"
+    "  elif in_p and ind==2 and s.endswith(':'): cur=unq(s[:-1])\n"
+    "  elif in_p and ind>=4 and cur:\n"
+    "   k,sep,v=s.partition(':')\n"
+    "   if sep and k.strip()=='base_repo' and unq(v).lower()=='true': out.add(cur)\n"
+    " return out\n"
+    "def load_wt(p):\n"
+    " try: txt=open(p,encoding='utf-8').read()\n"
+    " except OSError: return []\n"
+    " try:\n"
+    "  import yaml\n"
+    "  d=(yaml.safe_load(txt) or {}).get('repos') or {}\n"
+    "  rows=[]\n"
+    "  if isinstance(d,dict):\n"
+    "   for k,m in d.items():\n"
+    "    if isinstance(m,dict) and m.get('class')=='worktree':\n"
+    "     for pl in ('linux','wsl','windows'):\n"
+    "      if isinstance(m.get(pl),str) and m[pl].strip(): rows.append((str(k),m[pl].strip()))\n"
+    "  return rows\n"
+    " except Exception: pass\n"
+    " rows,in_r,cur,cls,ps=[],False,None,None,[]\n"
+    " for r in txt.splitlines():\n"
+    "  if not r.strip() or r.lstrip().startswith('#'): continue\n"
+    "  ind,s=len(r)-len(r.lstrip()),r.strip()\n"
+    "  if ind==0:\n"
+    "   if cur and cls=='worktree': rows.extend((cur,x) for x in ps)\n"
+    "   in_r,cur,cls,ps=(s=='repos:'),None,None,[]\n"
+    "  elif in_r and ind==2 and s.endswith(':'):\n"
+    "   if cur and cls=='worktree': rows.extend((cur,x) for x in ps)\n"
+    "   cur,cls,ps=unq(s[:-1]),None,[]\n"
+    "  elif in_r and ind>=4 and cur:\n"
+    "   k,sep,v=s.partition(':')\n"
+    "   if not sep: continue\n"
+    "   k=k.strip()\n"
+    "   if k=='class': cls=unq(v)\n"
+    "   elif k in ('linux','wsl','windows') and unq(v): ps.append(unq(v))\n"
+    " if cur and cls=='worktree': rows.extend((cur,x) for x in ps)\n"
+    " return rows\n"
+    "base=load_base(os.path.join(root,'projects.yaml'))\n"
+    "for name,path in load_wt(os.path.join(root,'repos.yaml')):\n"
+    " resolved=os.path.realpath(os.path.abspath(os.path.expanduser(path)))\n"
+    " if name not in base and resolved==ws and re.fullmatch(r'[A-Za-z0-9._-]+',name):\n"
+    "  print(name); break\n"
+)
+
+
+def workspace_base_repo_reconcile_prefix(workspace_folder: str) -> str:
+    """Single POSIX ``sh`` command group that reconciles a warm container
+    workspace whose ``repos.yaml`` still registers ``workspace_folder`` as a
+    worktree-class anchor without ``base_repo: true``. Zero subprocess overhead
+    when ``repos.yaml`` is absent; stdin-disconnected and stdout-silent so ACP
+    streams stay untouched; non-interactive only (never invokes interactive
+    ``register`` prompts)."""
+    if not isinstance(workspace_folder, str) or not workspace_folder.startswith("/") or "\0" in workspace_folder:
+        return ""
+    quoted_ws = shlex.quote(workspace_folder)
+    quoted_py = shlex.quote(_BASE_REPO_DETECT_SCRIPT)
+    return (
+        '{ _aw_root="${AGENT_HOME:-$HOME}/.agent-worktrees"; '
+        'if [ -f "$_aw_root/repos.yaml" ] && command -v agent-worktrees >/dev/null 2>&1 '
+        '&& command -v python3 >/dev/null 2>&1; then '
+        f'_aw_proj=$(python3 -c {quoted_py} "$_aw_root" {quoted_ws} </dev/null 2>/dev/null || true); '
+        'if [ -n "$_aw_proj" ]; then '
+        f'agent-worktrees register-project-entry "$_aw_proj" --repo-dir {quoted_ws} --base-repo </dev/null >/dev/null 2>&1 || :; '
+        'fi; fi; }'
+    )
 
 
 def _docker_write(container: str, path: str, content: str, mode: str = "755") -> None:

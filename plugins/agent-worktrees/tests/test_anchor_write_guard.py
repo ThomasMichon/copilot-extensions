@@ -1679,3 +1679,120 @@ def test_anchor_inventory_falsey_shapes_remain_unavailable(tmp_path: Path, secti
                     if item["source"] == str(tmp_path / (section + ".yaml")))
     assert selected["parser"] == "pyyaml"
     assert selected["reason"] == "invalid-" + section + "-shape"
+
+
+# --- git stash read-only allowlist & relative redirect protection -------------
+
+@pytest.mark.parametrize("command", [
+    "git stash list",
+    "git stash list --oneline",
+    "git stash list --oneline -n 5",
+    "git stash list -n5 --stat",
+    'git stash list --format="%gd %gs" --date=short',
+    "git stash show",
+    "git stash show --stat",
+    "git stash show -p stash@{0}",
+    "git stash show --include-untracked 0",
+    'git stash "list"',
+    "git --no-pager stash list",
+    "git stash list 2>&1",
+    "git stash list 2>&-",
+    "git grep '>' README.md",
+])
+def test_shell_git_stash_readonly_from_anchor_cwd_allows(
+    tmp_path: Path, anchor: list[dict[str, str]], command: str,
+) -> None:
+    gp = anchor[0]["path"]
+    assert guard.decide(_shell(command, gp), env={}, home=tmp_path, anchors=anchor) is None
+    if "{" not in command:
+        assert guard.shell_may_mutate(command, "bash") is False
+
+
+def test_shell_git_stash_list_with_dashC_into_anchor_allows(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    assert guard.decide(
+        _shell(f'git --no-pager -C "{gp}" stash list --oneline', tmp_path),
+        env={}, home=tmp_path, anchors=anchor,
+    ) is None
+
+
+@pytest.mark.parametrize("command", [
+    "git stash",
+    "git stash push",
+    "git stash push -m wip",
+    "git stash save wip",
+    "git stash pop",
+    "git stash apply",
+    "git stash drop",
+    "git stash clear",
+    "git stash branch feature",
+    "git stash create",
+    "git stash store deadbeef",
+    "git stash -q list",
+    "git stash -- list",
+    "git stash list --output=out.txt",
+    "git stash list --output out.txt",
+    "git stash list -- --output=out.txt",
+    "git stash list --ext-diff",
+    "git stash show --output=out.txt",
+    "git stash show --ext-diff",
+    "git stash show -- --output=out.txt",
+])
+def test_shell_git_stash_mutating_or_unallowlisted_from_anchor_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], command: str,
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(_shell(command, gp), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+    assert guard.shell_may_mutate(command, "bash") is True
+
+
+@pytest.mark.parametrize("command", [
+    "git stash list > notes.txt",
+    "git stash show >> notes.txt",
+    "git stash list >| notes.txt",
+    "git stash list >& notes.txt",
+    "git stash list &> notes.txt",
+    "git stash list &>> notes.txt",
+    "git branch --show-current > branch.txt",
+])
+def test_shell_readonly_git_with_relative_redirect_into_anchor_denies(
+    tmp_path: Path, anchor: list[dict[str, str]], command: str,
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(_shell(command, gp), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+
+
+def test_shell_cd_into_anchor_then_stash_list_redirect_denies(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(
+        _shell(f'cd "{gp}" && git stash list > notes.txt', tmp_path),
+        env={}, home=tmp_path, anchors=anchor,
+    )
+    assert d and d["permissionDecision"] == "deny"
+
+
+def test_shell_git_stash_list_redirect_outside_anchor_allows(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    outside = tmp_path / "outside.txt"
+    assert guard.decide(
+        _shell(f'git stash list > "{outside}"', gp),
+        env={}, home=tmp_path, anchors=anchor,
+    ) is None
+
+
+def test_deny_reason_names_operator_base_repo_remediation(
+    tmp_path: Path, anchor: list[dict[str, str]],
+) -> None:
+    gp = anchor[0]["path"]
+    d = guard.decide(_shell("git switch main", gp), env={}, home=tmp_path, anchors=anchor)
+    assert d and d["permissionDecision"] == "deny"
+    reason = d["permissionDecisionReason"]
+    assert f"agent-worktrees register 'myrepo' --repo-dir '{gp}' --base-repo" in reason

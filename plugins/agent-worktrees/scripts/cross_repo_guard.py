@@ -77,16 +77,21 @@ class _ShellHelpers(NamedTuple):
     git_subcommand_writes_worktree: Callable[[str], bool]
     anchor_evaluate: Callable[[str, dict[str, Any], str, list[dict[str, str]]], dict[str, str] | None]
     literal_write_targets: Callable[[str, str], list[str]]
+    git_stash_invocation_is_readonly: Callable[[list[str]], bool]
+    shell_segments: Callable[[str, str], list[str]]
 
 
 @cache
 def _shell_helpers() -> _ShellHelpers | None:
     try:
         from anchor_write_guard import _git_invocation, _git_subcommand_writes_worktree, evaluate
-        from anchor_shell_parser import literal_write_targets
+        from anchor_shell_parser import git_stash_invocation_is_readonly, literal_write_targets, shell_segments
     except (ImportError, OSError, SyntaxError):
         return None
-    return _ShellHelpers(_git_invocation, _git_subcommand_writes_worktree, evaluate, literal_write_targets)
+    return _ShellHelpers(
+        _git_invocation, _git_subcommand_writes_worktree, evaluate,
+        literal_write_targets, git_stash_invocation_is_readonly, shell_segments,
+    )
 
 # --- Tool classification (mirrors statelessness_guard) ------------------------
 WRITE_TOOLS = frozenset({
@@ -181,8 +186,10 @@ def _git_targets(eff_seg: str, base: str, tool: str) -> list[str]:
     shell = _shell_helpers()
     if shell is None:
         return []
-    subcommand, _args, targets, overridden = shell.git_invocation(eff_seg, base, tool)
+    subcommand, args, targets, overridden = shell.git_invocation(eff_seg, base, tool)
     if not subcommand or subcommand == "merge-base" or (
+        subcommand == "stash" and shell.git_stash_invocation_is_readonly(args)
+    ) or (
         subcommand not in _GIT_WRITE_SUBCOMMANDS
         and subcommand.partition("-")[0] not in _GIT_WRITE_SUBCOMMANDS
     ):
@@ -193,9 +200,14 @@ def _git_targets(eff_seg: str, base: str, tool: str) -> list[str]:
     ] + ([] if overridden else [base])
 
 
+def _shell_segments(cmd: str, tool: str) -> list[str]:
+    shell = _shell_helpers()
+    return shell.shell_segments(cmd, tool) if shell is not None else _SHELL_SEP.split(cmd)
+
+
 def _shell_may_write(cmd: str, tool: str) -> bool:
     return bool(_WRITE_VERBS.search(cmd)) or any(
-        _git_targets(_effective_seg(seg), "", tool) for seg in _SHELL_SEP.split(cmd)
+        _git_targets(_effective_seg(seg), "", tool) for seg in _shell_segments(cmd, tool)
     )
 
 
@@ -314,7 +326,14 @@ def _deny_reason(g: dict[str, Any], detail: str) -> str:
     if posture:
         guidance = {
             "reference": "is registered read-only; inspect it without editing",
-            "worktree": f"is a shared anchor; create a linked worktree with `agent-worktrees -p {name} create --json` and edit there",
+            "worktree": (
+                f"is a shared anchor; create a linked worktree with "
+                f"`agent-worktrees -p {name} create --json` and edit there "
+                f"(if an operator intentionally provisioned '{path}' as a "
+                f"single-checkout writable workspace such as a container or "
+                f"CodeSpace, re-adopt it with `agent-worktrees register "
+                f"'{name}' --repo-dir '{path}' --base-repo`)"
+            ),
             "elevated": f"requires an elevated execution venue; resolve its owner with `agent-worktrees related resolve {name}`",
         }[posture]
         return (
@@ -395,7 +414,7 @@ def _shell_hit(cmd: str, cwd: str, guarded: list[dict[str, Any]], *, tool: str =
     shell = _shell_helpers()
     eff_cwd = cwd
     identity_cache = identity_cache if identity_cache is not None else {}
-    for seg in _SHELL_SEP.split(cmd):
+    for seg in _shell_segments(cmd, tool):
         seg_hay = os.path.normcase(seg.replace("/", os.sep)) if _IS_WIN else seg
         eff = _effective_seg(seg)
         at_write_cmd = bool(_WRITE_CMD_START.match(eff))

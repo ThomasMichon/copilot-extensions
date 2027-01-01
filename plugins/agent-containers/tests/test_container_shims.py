@@ -283,10 +283,14 @@ def test_ensure_agent_worktrees_repairs_old_ready_install_without_reinstall(monk
     assert not any("bash scripts/install.sh install" in command for command in exec_calls)
 
 
-def test_ensure_agent_worktrees_workspace_registered_runs_idempotent_register(monkeypatch):
+def test_ensure_agent_worktrees_workspace_registered_runs_idempotent_register(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: list[tuple[str, str, str]] = []
 
-    def fake_exec(container, command, *, user, env=None, timeout=30.0):
+    def fake_exec(
+        container: str, command: str, *, user: str, env: dict[str, str] | None = None, timeout: float = 30.0,
+    ) -> types.SimpleNamespace:
         calls.append((container, user, command))
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
@@ -303,6 +307,146 @@ def test_ensure_agent_worktrees_workspace_registered_runs_idempotent_register(mo
             "repo-1",
             "vscode",
             "set -euo pipefail; cd '/workspaces/example-web'; "
-            "'/usr/local/bin/agent-worktrees' register 'example-web' --repo-dir '/workspaces/example-web'",
+            "'/usr/local/bin/agent-worktrees' register 'example-web' --repo-dir '/workspaces/example-web' --base-repo </dev/null",
         )
     ]
+
+
+def test_workspace_base_repo_reconcile_prefix_rejects_invalid_paths() -> None:
+    assert container_shims.workspace_base_repo_reconcile_prefix("") == ""
+    assert container_shims.workspace_base_repo_reconcile_prefix("relative/path") == ""
+    assert container_shims.workspace_base_repo_reconcile_prefix("/bad\x00path") == ""
+
+
+def test_workspace_base_repo_reconcile_prefix_is_posix_and_stdout_silent() -> None:
+    prefix = container_shims.workspace_base_repo_reconcile_prefix("/workspaces/example-repo")
+    assert prefix.startswith("{ ") and prefix.endswith("; }")
+    assert 'if [ -f "$_aw_root/repos.yaml" ]' in prefix
+    assert "register-project-entry" in prefix
+    assert "</dev/null >/dev/null 2>&1" in prefix
+    assert "agent-worktrees register " not in prefix
+
+
+@pytest.mark.parametrize("disable_yaml", [False, True])
+def test_base_repo_detect_script_identifies_only_non_base_worktree_anchor(
+    tmp_path: Path, disable_yaml: bool,
+) -> None:
+    import subprocess
+    import sys
+
+    workspace = tmp_path / "workspaces" / "example-repo"
+    workspace.mkdir(parents=True)
+    other = tmp_path / "workspaces" / "other-repo"
+    other.mkdir(parents=True)
+    reg = tmp_path / "registry"
+    reg.mkdir()
+
+    def run_detect(*, home: Path | None = None) -> str:
+        script = container_shims._BASE_REPO_DETECT_SCRIPT
+        if disable_yaml:
+            script = "import sys; sys.modules['yaml'] = None\n" + script
+        env = dict(os.environ)
+        if home is not None:
+            env["HOME"] = str(home)
+            env["USERPROFILE"] = str(home)
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(reg), str(workspace)],
+            capture_output=True, text=True, check=True, env=env,
+        )
+        return result.stdout.strip()
+
+    # 1. Missing repos.yaml -> empty
+    assert run_detect() == ""
+
+    # 2. Registered worktree-class anchor without base_repo: true -> detected
+    (reg / "repos.yaml").write_text(
+        f"repos:\n  example-repo:\n    class: worktree\n    linux: '{workspace}'\n"
+        f"  other-repo:\n    class: worktree\n    linux: '{other}'\n",
+        encoding="utf-8",
+    )
+    (reg / "projects.yaml").write_text(
+        "schema_version: 2\nprojects:\n  example-repo:\n    expose_agent: true\n",
+        encoding="utf-8",
+    )
+    assert run_detect() == "example-repo"
+
+    # 2b. Home-relative path (~/workspaces/example-repo) -> detected
+    (reg / "repos.yaml").write_text(
+        "repos:\n  example-repo:\n    class: worktree\n    linux: ~/workspaces/example-repo\n",
+        encoding="utf-8",
+    )
+    assert run_detect(home=tmp_path) == "example-repo"
+
+    # 3. Once base_repo: true is set -> no-op
+    (reg / "projects.yaml").write_text(
+        "schema_version: 2\nprojects:\n  example-repo:\n    base_repo: true\n",
+        encoding="utf-8",
+    )
+    assert run_detect() == ""
+
+    # 4. Non-worktree class (reference / singleton) -> no-op
+    (reg / "repos.yaml").write_text(
+        f"repos:\n  example-repo:\n    class: reference\n    linux: '{workspace}'\n",
+        encoding="utf-8",
+    )
+    (reg / "projects.yaml").write_text("schema_version: 2\nprojects: {}\n", encoding="utf-8")
+    assert run_detect() == ""
+
+    # 5. Unsafe project name with shell metacharacters -> refused
+    (reg / "repos.yaml").write_text(
+        f"repos:\n  'bad;name':\n    class: worktree\n    linux: '{workspace}'\n",
+        encoding="utf-8",
+    )
+    assert run_detect() == ""
+
+
+def test_acp_launch_includes_workspace_base_repo_reconcile_without_detach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    import subprocess as sp
+    from agent_containers import __main__ as cli
+    from agent_containers import copilot_process_auth as process_auth
+    from agent_containers.config import ContainersConfig, FleetConfig
+
+    captured: list[str] = []
+    config = ContainersConfig(
+        fleets={"demo": FleetConfig(image="demo:latest", workspace_folder="/workspaces/example-repo")},
+    )
+    fleet = config.fleets["demo"]
+    args = argparse.Namespace(name="demo-1", stdio=False)
+
+    def _capture_remote(cmd: str, env: str | None) -> str:
+        captured.append(cmd)
+        return cmd
+
+    monkeypatch.setattr(cli, "host_gh_token", lambda: None)
+    monkeypatch.setattr(cli, "container_environment", lambda *a, **k: {})
+    monkeypatch.setattr(process_auth, "stage_env", lambda *a, **k: "/tmp/env")
+    monkeypatch.setattr(process_auth, "prepare_launch", lambda *a, **k: None)
+    monkeypatch.setattr(process_auth, "wrap_command", lambda cmd, _auth: cmd)
+    monkeypatch.setattr(cli, "prepare_ssh_config", lambda *a, **k: types.SimpleNamespace(alias="demo-1"))
+    monkeypatch.setattr(cli, "cleanup_remote_env", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "build_remote_command", _capture_remote)
+    monkeypatch.setattr(cli, "build_ssh_command", lambda *a, **k: ["ssh", "demo-1"])
+    monkeypatch.setattr(
+        sp,
+        "run",
+        lambda *a, **k: types.SimpleNamespace(returncode=0),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_runtime_drivers",
+        lambda: types.SimpleNamespace(
+            launch_plan=lambda _f, _n, _r: types.SimpleNamespace(driver=None, agent_relay=False, ssh=True),
+        ),
+    )
+
+    rc = cli._launch_container_agent(
+        args, config, fleet, "trusted", "vscode", "copilot --acp",
+    )
+    assert rc == 0
+    assert len(captured) == 1
+    assert "register-project-entry" in captured[0]
+    assert "--base-repo </dev/null >/dev/null 2>&1" in captured[0]
+    assert captured[0].endswith("repository_policy_launch")

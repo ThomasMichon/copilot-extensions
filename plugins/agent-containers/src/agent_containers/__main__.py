@@ -32,7 +32,7 @@ from typing import Any, cast
 
 from agent_procutil import no_window_flags as _creation_flags
 
-from . import claim_provider_cli, consumer_telemetry, hosting_policy, plugin_config, rescue_capture_cli
+from . import claim_provider_cli, consumer_telemetry, container_shims, hosting_policy, plugin_config, rescue_capture_cli
 from . import copilot_process_auth as process_auth
 from .application_provider import add_install_parsers
 from .config import RESTRICTED_PROFILE, ContainersConfig, FleetConfig, load_config
@@ -1057,7 +1057,7 @@ def _launch_container_agent(
             retarget_exec_subdir(process_auth.wrap_command(acp_command, copilot_auth_env), workspace_folder, exec_subdir),
             workspace_folder, portable=portable_policy and not plan.ssh, subdir=exec_subdir,
         )
-        remote_command = build_remote_command(acp_command, remote_env)
+        remote_command = build_remote_command(f"{container_shims.workspace_base_repo_reconcile_prefix(workspace_folder)}\n{acp_command}" if workspace_folder.startswith("/") else acp_command, remote_env)
         spawn_cmd = build_ssh_command(
             ssh_config,
             remote_command,

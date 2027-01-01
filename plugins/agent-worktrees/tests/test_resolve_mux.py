@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -169,3 +170,32 @@ def test_remote_plan_rejects_unknown_explicit_environment(tmp_path):
 
     assert result is None
     emit.assert_not_called()
+
+
+def test_base_repo_honors_explicit_worktree_id_then_returns_to_base() -> None:
+    """On a base_repo project, anchor mode uses _resolve_base_repo while an
+    explicit --worktree-id takes precedence over the base-repo short-circuit."""
+    config = SimpleNamespace(
+        default_repo=SimpleNamespace(base_repo=True, anchor="/workspaces/demo"),
+        machine="demo-host",
+    )
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_base(cfg_arg: object, a: argparse.Namespace, profile: object = None) -> int:
+        calls.append(("base", a.worktree_id))
+        return 0
+
+    def fake_json(state: Any) -> int:
+        calls.append(("json", state.worktree_id))
+        return 0
+
+    with patch.object(cli.cfg, "load_config", return_value=config), \
+         patch.object(cli.cfg, "peek_base_repo", return_value=True), \
+         patch.object(cli, "_resolve_profile", return_value=None), \
+         patch.object(cli, "_resolve_base_repo", side_effect=fake_base), \
+         patch("agent_worktrees.resolve_cli._resolve_json_mode", side_effect=fake_json):
+        assert cli.cmd_resolve(_args(json=True, dry_run=True, base=True)) == 0
+        assert cli.cmd_resolve(_args(json=True, dry_run=True, worktree_id="wt-explicit")) == 0
+        assert cli.cmd_resolve(_args(json=True, dry_run=True, base=True)) == 0
+
+    assert calls == [("base", None), ("json", "wt-explicit"), ("base", None)]

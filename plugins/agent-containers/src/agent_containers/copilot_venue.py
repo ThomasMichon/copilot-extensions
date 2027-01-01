@@ -344,7 +344,16 @@ def cmd_copilot(
                 elif remote_env:
                     from .ssh_transport import build_remote_command
                     remote_command = build_remote_command(remote_command, remote_env)
-                remote_command = preparation + remote_command
+                reconcile_prefix = ""
+                if anchor_mode and isinstance(prepared_context.get("workspace"), str):
+                    from .container_shims import workspace_base_repo_reconcile_prefix
+
+                    reconcile_cmd = workspace_base_repo_reconcile_prefix(
+                        cast(str, prepared_context["workspace"])
+                    )
+                    if reconcile_cmd:
+                        reconcile_prefix = f"{reconcile_cmd} && "
+                remote_command = preparation + reconcile_prefix + remote_command
                 spawn_cmd = build_ssh_command(
                     ssh_config, remote_command,
                     reverse_forwards=reverse_forwards, pty=True,
