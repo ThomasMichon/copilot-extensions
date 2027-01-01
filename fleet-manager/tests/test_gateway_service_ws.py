@@ -830,11 +830,39 @@ def test_review_fixes_client_close_handler_cancel_partial_abort_and_writer_recov
                 cancel_ready.set()
                 await asyncio.Event().wait()
             if session.target == "/partial-abort":
-                send_task = asyncio.create_task(session.send_text("Q" * (16384 * 20)))
-                await asyncio.sleep(0.01)
-                send_task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await send_task
+                chunk_two_blocked = asyncio.Event()
+                orig_send = session._writer.send
+                ws_data_seen = 0
+
+                async def _block_second_chunk(
+                    value: dict[str, Any],
+                    *,
+                    high_priority: bool = True,
+                    timeout: float | None = None,
+                    on_dequeue: Any = None,
+                ) -> None:
+                    nonlocal ws_data_seen
+                    if value.get("type") == "ws_data" and value.get("id") == session.id:
+                        ws_data_seen += 1
+                        if ws_data_seen == 2:
+                            chunk_two_blocked.set()
+                            await asyncio.Event().wait()
+                    await orig_send(
+                        value,
+                        high_priority=high_priority,
+                        timeout=timeout,
+                        on_dequeue=on_dequeue,
+                    )
+
+                session._writer.send = _block_second_chunk  # type: ignore[method-assign]
+                try:
+                    send_task = asyncio.create_task(session.send_text("Q" * (16384 * 4)))
+                    await asyncio.wait_for(chunk_two_blocked.wait(), 3.0)
+                    send_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await send_task
+                finally:
+                    session._writer.send = orig_send  # type: ignore[method-assign]
                 try:
                     await session.send_text("after-cancel")
                 except TransportError as exc:
