@@ -783,6 +783,29 @@ def test_incremental_sync_rejects_case_collisions_symlink_deletions_and_handles_
     with pytest.raises(ValueError, match="traverses linked path"):
         main_marketplace._sync_tree_in_place((set(), {}, [Path("sub/stale.txt")]), dst)
 
+    # 4. Delete-before-write preserves case-only renames on case-insensitive filesystems.
+    monkeypatch.undo()
+    ci_dst = tmp_path / "case-rename"
+    ci_dst.mkdir()
+    (ci_dst / "readme.md").write_bytes(b"old\n")
+    main_marketplace._sync_tree_in_place((set(), {Path("README.md"): (b"new\n", False)}, [Path("readme.md")]), ci_dst)
+    assert (ci_dst / "README.md").read_bytes() == b"new\n"
+
+    # 5. Missing unchanged plugin.json in target triggers full-sync fallback to restore it.
+    (suite_root / main_marketplace.MAIN_MARKETPLACE_DIR_NAME / "plugins" / "efforts" / "plugin.json").unlink()
+    missing_fallback: list[str] = []
+
+    def traced_archive_3(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
+        missing_fallback.append(cm)
+        return real_archive(co, cm, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive_3)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+    assert missing_fallback == [c1]
+    assert (suite_root / main_marketplace.MAIN_MARKETPLACE_DIR_NAME / "plugins" / "efforts" / "plugin.json").is_file()
+
 
 
 

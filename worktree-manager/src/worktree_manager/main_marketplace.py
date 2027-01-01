@@ -569,25 +569,7 @@ def _sync_tree_in_place(
         deleted = src[2] if len(src) == 3 else None
         _ensure_directory(dst, deadline=deadline)
         resolved_dst = dst.resolve()
-        for rel_dir in sorted(src_dirs, key=lambda p: len(p.parts)):
-            out_dir = resolved_dst / rel_dir
-            if not Path(os.path.normpath(out_dir)).is_relative_to(resolved_dst):
-                raise ValueError(f"Tar member escapes main-marketplace target: {rel_dir!r}")
-            _ensure_directory(out_dir, deadline=deadline)
-        items: list[tuple[bytes, bool, Path]] = []
-        for rel_file, (data, executable) in files.items():
-            out_file = resolved_dst / rel_file
-            if not Path(os.path.normpath(out_file)).is_relative_to(resolved_dst):
-                raise ValueError(f"Tar member escapes main-marketplace target: {rel_file!r}")
-            items.append((data, executable, out_file))
-        _run_bounded_sync(
-            items,
-            lambda item, cancel: _sync_one_bytes(item[0], item[1], item[2], deadline=deadline, cancel=cancel),
-            deadline=deadline,
-        )
-        if deleted is None:
-            _prune_stale_target(dst, src_dirs, set(files), deadline=deadline)
-        else:
+        if deleted is not None:
             for rel_del in deleted:
                 if rel_del in files or rel_del in src_dirs:
                     continue
@@ -622,6 +604,24 @@ def _sync_tree_in_place(
                     except OSError:
                         break
                     parent = parent.parent
+        for rel_dir in sorted(src_dirs, key=lambda p: len(p.parts)):
+            out_dir = resolved_dst / rel_dir
+            if not Path(os.path.normpath(out_dir)).is_relative_to(resolved_dst):
+                raise ValueError(f"Tar member escapes main-marketplace target: {rel_dir!r}")
+            _ensure_directory(out_dir, deadline=deadline)
+        items: list[tuple[bytes, bool, Path]] = []
+        for rel_file, (data, executable) in files.items():
+            out_file = resolved_dst / rel_file
+            if not Path(os.path.normpath(out_file)).is_relative_to(resolved_dst):
+                raise ValueError(f"Tar member escapes main-marketplace target: {rel_file!r}")
+            items.append((data, executable, out_file))
+        _run_bounded_sync(
+            items,
+            lambda item, cancel: _sync_one_bytes(item[0], item[1], item[2], deadline=deadline, cancel=cancel),
+            deadline=deadline,
+        )
+        if deleted is None:
+            _prune_stale_target(dst, src_dirs, set(files), deadline=deadline)
         return
     src_files: set[Path] = set()
     src_dirs = set()
@@ -681,6 +681,10 @@ def _try_incremental_diff(
             return None
     except (RuntimeError, ValueError):
         return None
+    attr_diff = _run_git(checkout, ["diff", "--name-only", "-z", pc, commit, "--", ":(glob)**/.gitattributes"], cap=30.0, deadline=deadline)
+    attr_grep = _run_git(checkout, ["grep", "-q", "-E", "export-(ignore|subst)", commit, "--", ":(glob)**/.gitattributes"], cap=30.0, deadline=deadline)
+    if attr_diff.returncode or bytes(attr_diff.stdout) or attr_grep.returncode != 1:
+        return None
     dr = _run_git(checkout, ["diff", "--name-status", "--no-renames", "-z", pc, commit, "--", *_ARCHIVE_PATHS], cap=60.0, deadline=deadline)
     if dr.returncode:
         return None
@@ -724,6 +728,16 @@ def _try_incremental_diff(
         if p.name == "plugin.json":
             tf[p] = (b"{}", False)
     _validate_marketplace_entries(td, tf)
+    upd_set = set(upd)
+    for mp in tf:
+        if mp.as_posix() in upd_set:
+            continue
+        try:
+            mi = (target / mp).lstat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(mi.st_mode) or (getattr(mi, "st_file_attributes", 0) or 0) & 0x400:
+            return None
     if not upd:
         return pc, pt, set(), {}, dels
     try:
