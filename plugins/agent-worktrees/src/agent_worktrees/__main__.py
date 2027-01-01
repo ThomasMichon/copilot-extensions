@@ -65,20 +65,11 @@ if __name__ == "__main__":
         if _resident_picker_result is not None:
             raise SystemExit(_resident_picker_result)
 
-from . import pr_author_commands, terminal_launch as _terminal_launch
+from . import _main_lazy_exports, output, pr_author_commands
 
 import argparse
-import contextlib
-import dataclasses
-import hashlib  # noqa: F401 -- compatibility re-export (tests patch/access m.hashlib)
 import json
 import os as os
-import platform as platform
-import secrets
-import shutil
-import signal
-import socket as _socket
-import subprocess as subprocess
 import threading as threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -91,44 +82,73 @@ from typing import TYPE_CHECKING, Any, ParamSpec, Protocol, TypeVar, TypedDict, 
 # pr_cli imports the qualified module as core, otherwise a second execution
 # encounters the partially initialized pr_cli module and fails (#2650).
 sys.modules.setdefault(f"{__package__}.__main__", sys.modules[__name__])
-from agent_procutil import (
-    detached_kwargs,
-    no_window_kwargs,
-    windowless_daemon_kwargs as _windowless_daemon_kwargs_impl,
-    windowless_python_env,
-)
-from .resident_recovery import dispatch_lazy as _shared_dispatch_lazy
 from lazy_cli_dispatch import self_override as _shared_self_override
-from . import (
-    activity,
-    claim_kinds_registry as claim_kinds_registry,
-    claims_rank as claims_rank,
-    codename_tracking,
-    disposition_history,
-    effort_focus,
-    front_door_cli,
-    git_ops,
-    handoff_trace,
-    launch_registry,
-    list_cache,  # noqa: F401 -- compatibility re-export for extracted status-monitor CLI
-    locks,
-    output,
-    pane_lifecycle,
-    permissions as permissions,
-    pr_config as pr_config,
-    pr_ops,
-    procs as _procs_module,
-    profile_assignment,
-    prune,
-    reciprocal_presentation,
-    reclaim,
-    sessions,
-    sessions_pane_retire,  # noqa: F401 -- compatibility re-export (handoff_cutover.py tests patch m.sessions_pane_retire)
-    charter_metadata, startup_policy, terminal_identity, tracking, tracking_lifecycle,
-)
-procs = _procs_module
+
+
+def _need(*names: str) -> None:
+    """Resolve one or more lazy exports into this module's namespace on demand."""
+    ns = globals()
+    pkg = __package__ or "agent_worktrees"
+    for name in names:
+        if name not in ns:
+            _main_lazy_exports.resolve(name, ns, pkg)
+
 
 if TYPE_CHECKING:
+    import contextlib as contextlib, dataclasses as dataclasses, hashlib as hashlib, platform as platform, secrets as secrets, shutil as shutil, signal as signal, socket as _socket, subprocess as subprocess
+    from agent_procutil import detached_kwargs as detached_kwargs, no_window_kwargs as no_window_kwargs, windowless_daemon_kwargs as _windowless_daemon_kwargs_impl, windowless_python_env as windowless_python_env
+    from .resident_recovery import dispatch_lazy as _shared_dispatch_lazy
+    from . import (
+        activity as activity, charter_metadata as charter_metadata, checkout_hydration_catalog as hydration_catalog, claim_kinds_registry as claim_kinds_registry, claimant as claimant_mod, claims_rank as claims_rank,
+        codename_tracking as codename_tracking, config as cfg, disposition_history as disposition_history, effort_focus as effort_focus, finalize as fin, front_door_cli as front_door_cli, git_ops as git_ops,
+        handoff_trace as handoff_trace, installer as inst, launch_registry as launch_registry, list_cache as list_cache, locks as locks, loop_governance as loop_governance_mod, pane_lifecycle as pane_lifecycle,
+        permissions as permissions, pr_config as pr_config, pr_ops as pr_ops, procs as procs, profile_assignment as profile_assignment, prune as prune, reciprocal_presentation as reciprocal_presentation,
+        reclaim as reclaim, services as _svc, sessions as sessions, sessions_pane_retire as sessions_pane_retire, startup_policy as startup_policy,
+        terminal_identity as terminal_identity, terminal_launch as _terminal_launch, tracking as tracking, tracking_lifecycle as tracking_lifecycle, worktree_identity as worktree_identity,
+        worktree_status_audit as worktree_status_audit,
+    )
+    from .copilot_launch_prefs import normalize_bash_forwarding as _normalize_bash_forwarding, resolve_launch_pref_flags as resolve_launch_pref_flags
+    from .front_door_cli import (
+        _CONTROL_PLANE_PROVIDER_ENV as _CONTROL_PLANE_PROVIDER_ENV, _CONTROL_PLANE_PROVIDERS_DIR_ENV as _CONTROL_PLANE_PROVIDERS_DIR_ENV, _CORE_SLUGS as _CORE_SLUGS, _NO_PROJECT_COMMANDS as _NO_PROJECT_COMMANDS,
+        _PROJECT_ARG_SLUGS as _PROJECT_ARG_SLUGS, _PROJECT_CHDIR_VERBS as _PROJECT_CHDIR_VERBS, _WORKTREE_MANAGER_ENGINE_ARGV_ENV as _WORKTREE_MANAGER_ENGINE_ARGV_ENV, _WORKTREE_MANAGER_INSTALL_PS1 as _WORKTREE_MANAGER_INSTALL_PS1,
+        _WORKTREE_MANAGER_INSTALL_SH as _WORKTREE_MANAGER_INSTALL_SH, _WORKTREE_MANAGER_REPO_URL as _WORKTREE_MANAGER_REPO_URL, _agent_worktrees_launch_command as _agent_worktrees_launch_command, _anchor_for_project as _anchor_for_project,
+        _bundled_picker_available as _bundled_picker_available, _caller_project_worktree as _caller_project_worktree, _canonical_slug as _canonical_slug, _chdir_verb_for as _chdir_verb_for, _current_version_slot as _current_version_slot,
+        _cwd_is_inside_project as _cwd_is_inside_project, _exec_worktree_manager as _exec_worktree_manager, _extract_project_flag as _extract_project_flag, _git_toplevel as _git_toplevel, _guard_project_scope as _guard_project_scope,
+        _installed_sibling_slugs as _installed_sibling_slugs, _is_headless_project as _is_headless_project, _is_no_project_invocation as _is_no_project_invocation, _is_noninteractive_invocation as _is_noninteractive_invocation,
+        _is_registered_project as _is_registered_project, _launch_probe_env as _launch_probe_env, _probe_worktree_manager_version as _probe_worktree_manager_version, _resolve_active_project as _resolve_active_project,
+        _resolve_direct_launch_plan as _resolve_direct_launch_plan, _resolve_project_checkout as _resolve_project_checkout, _reverse_lookup_project as _reverse_lookup_project, _route_to_sibling_plugin as _route_to_sibling_plugin,
+        _run_direct_launch_fallback as _run_direct_launch_fallback, _run_post_exit_for_direct_launch as _run_post_exit_for_direct_launch, _safe_cwd as _safe_cwd, _sibling_binstub as _sibling_binstub,
+        _usable_worktree_manager as _usable_worktree_manager, _usable_worktree_manager_launcher_dir as _usable_worktree_manager_launcher_dir, _wait_for_launch_child as _wait_for_launch_child, _worktree_manager_health as _worktree_manager_health,
+        _worktree_manager_path as _worktree_manager_path, _worktree_manager_root as _worktree_manager_root, _worktrees_verbs as _worktrees_verbs, cmd_headless_bare as cmd_headless_bare, cmd_help_unrouted as cmd_help_unrouted,
+        cmd_manager_install_trigger as cmd_manager_install_trigger, cmd_noninteractive_bare as cmd_noninteractive_bare, dispatch_bare_invocation as dispatch_bare_invocation,
+    )
+    from .handoff_cutover import (
+        _STAGE13_CLAIM_RETRIES as _STAGE13_CLAIM_RETRIES, _STAGE13_CLAIM_RETRY_DELAY_S as _STAGE13_CLAIM_RETRY_DELAY_S, _conclude_retired_predecessor as _conclude_retired_predecessor, _dispatch_handoff_repair as _dispatch_handoff_repair,
+        _handoff_cutover_retire_result as _handoff_cutover_retire_result, _handoff_cutover_retry_result as _handoff_cutover_retry_result, _handoff_cutover_spawn_result as _handoff_cutover_spawn_result,
+        _latest_handoff_cutover_retry_handoff as _latest_handoff_cutover_retry_handoff, _maybe_emit_stage_13 as _maybe_emit_stage_13, _resolve_handoff_cutover_target as _resolve_handoff_cutover_target,
+        _resolve_retire_pane_mux_session as _resolve_retire_pane_mux_session, _settle_predecessor_session_claim as _settle_predecessor_session_claim, _wait_for_handoff_candidate as _wait_for_handoff_candidate,
+    )
+    from .launch_environment import _build_env as _build_env
+    from .launch_preflight import LaunchPreflight as LaunchPreflight, LaunchPreflightError as LaunchPreflightError
+    from .manager_launch_cli import cmd_launch as cmd_launch
+    from .output import _emit_register_session_result as _emit_register_session_result
+    apply_process_launcher: Callable[[list[str], argparse.Namespace, type[Exception]], list[str]] = cast(Any, None)
+    quote_powershell_command: Callable[[list[str], type[Exception]], list[str]] = cast(Any, None)
+    bind_execution_directory: _BindExecutionDirectory = cast(Any, None)
+    native_option_tokens: _NativeOptionTokens = cast(Any, None)
+    from .status_segment_cache import _StatusSegmentCache as _StatusSegmentCache
+    from .tracking import _controller_findings as _controller_findings, _controller_metadata as _controller_metadata
+    from .update_stage import cmd_stage_update as cmd_stage_update, discover_plugin_dir as _discover_plugin_dir
+    from .worktree_creation import (
+        _carve_paired_knowledge as _carve_paired_knowledge, _create_worktree_core as _create_worktree_core, _creation_parent_session as _creation_parent_session, _journal_owner_reciprocal_claim as _journal_owner_reciprocal_claim,
+        _paired_knowledge_allocation_preflight as _paired_knowledge_allocation_preflight, _prepare_worktree_source as _prepare_worktree_source, _stamp_and_compose_paired_knowledge as _stamp_and_compose_paired_knowledge,
+    )
+    from .worktree_identity import (
+        _adopt_linked_worktree as _adopt_linked_worktree, _infer_worktree_id_from_cwd as _infer_worktree_id_from_cwd, _infer_worktree_id_from_worktree_root as _infer_worktree_id_from_worktree_root,
+        _worktree_id_from_git as _worktree_id_from_git, _worktree_path_for_id as _worktree_path_for_id, resolve_worktree_id_by_codename as resolve_worktree_id_by_codename,
+    )
+    from .worktree_status_audit import cmd_worktree_status_audit as cmd_worktree_status_audit
+    from .worktree_status_compute import _worktree_status_fact as _worktree_status_fact
     from .pr_merge_cli import _pr_merge_usage as _pr_merge_usage
     from .pr_merge_cli import _pr_merge_print_human as _pr_merge_print_human
     from .pr_merge_cli import _pr_merge_now as _pr_merge_now
@@ -151,7 +171,7 @@ if TYPE_CHECKING:
     from .worktrees_producer import ObservationOwner
     from . import (
         claims_cli, repository_setup, cleanup_gc_cli, context_cli, copilot_cli, copilot_identity_cli,
-        finalize_cli, follow_ups_cli, front_door_cli, git_cli, handoff_cancel_cli as handoff_cancel_cli,
+        finalize_cli, follow_ups_cli, git_cli, handoff_cancel_cli as handoff_cancel_cli,
         handoff_cli, handoff_diagnostics as handoff_diagnostics, handoff_successor_repair_cli as
         handoff_successor_repair_cli, installation_cli, list_cli, maintenance_cli, doctor_render as
         doctor_render, picker_profiles_cli, pr_cli as pr_cli, pr_state_cli, reap_cli, reclaim_cli,
@@ -422,84 +442,8 @@ if TYPE_CHECKING:
         ) -> ClosureDescriptor: ...
 
 
-from . import checkout_hydration_catalog as hydration_catalog
-from . import claimant as claimant_mod
-from . import config as cfg
-_cfg = cfg
-from . import finalize as fin
-from . import installer as inst
-from . import loop_governance as loop_governance_mod  # noqa: F401 -- compatibility re-export
-from . import services as _svc
-from . import session_context as session_context_mod  # noqa: F401 -- compatibility re-export
-from . import state_root as state_root_mod  # noqa: F401 -- compatibility re-export
-from .copilot_launch_prefs import normalize_bash_forwarding as _normalize_bash_forwarding, resolve_launch_pref_flags
-from .manager_launch_cli import cmd_launch as cmd_launch
-from .process_launcher import (
-    apply_process_launcher as _apply_process_launcher, bind_execution_directory as _bind_execution_directory,
-    native_option_tokens as _native_option_tokens, quote_powershell_command as _quote_powershell_command,
-)
-apply_process_launcher: Callable[[list[str], argparse.Namespace, type[Exception]], list[str]] = _apply_process_launcher
-quote_powershell_command: Callable[[list[str], type[Exception]], list[str]] = _quote_powershell_command
-bind_execution_directory: _BindExecutionDirectory = _bind_execution_directory
-native_option_tokens: _NativeOptionTokens = _native_option_tokens
-from .update_stage import cmd_stage_update as cmd_stage_update, discover_plugin_dir as _discover_plugin_dir
-# front_door_cli's own names are re-exported eagerly (not deferred to
-# _load_full_command_surface() below) because main() calls several of them
-# -- _extract_project_flag, _guard_project_scope, _resolve_active_project,
-# etc. -- unconditionally for EVERY invocation, regardless of which
-# subcommand (or none) was requested, before any lazy dispatch decision can
-# be made. This is the "small always-on core" the lazy-dispatch design
-# deliberately keeps eager.
-_extract_project_flag: Callable[[list[str]], tuple[list[str], str | None]] = front_door_cli._extract_project_flag
-_installed_sibling_slugs = front_door_cli._installed_sibling_slugs
-_CORE_SLUGS = front_door_cli._CORE_SLUGS
-_PROJECT_ARG_SLUGS = front_door_cli._PROJECT_ARG_SLUGS
-_PROJECT_CHDIR_VERBS = front_door_cli._PROJECT_CHDIR_VERBS
-_chdir_verb_for = front_door_cli._chdir_verb_for
-_resolve_project_checkout = front_door_cli._resolve_project_checkout
-_caller_project_worktree = front_door_cli._caller_project_worktree
-_worktrees_verbs = front_door_cli._worktrees_verbs
-_canonical_slug = front_door_cli._canonical_slug
-_sibling_binstub = front_door_cli._sibling_binstub
-_route_to_sibling_plugin = front_door_cli._route_to_sibling_plugin
-_safe_cwd = front_door_cli._safe_cwd
-_git_toplevel = front_door_cli._git_toplevel
-_NO_PROJECT_COMMANDS = front_door_cli._NO_PROJECT_COMMANDS
-_is_no_project_invocation = front_door_cli._is_no_project_invocation
-_is_registered_project = front_door_cli._is_registered_project
-_guard_project_scope = front_door_cli._guard_project_scope
-_anchor_for_project = front_door_cli._anchor_for_project
-_reverse_lookup_project = front_door_cli._reverse_lookup_project
-_cwd_is_inside_project = front_door_cli._cwd_is_inside_project
-_resolve_active_project = front_door_cli._resolve_active_project
-cmd_help_unrouted = front_door_cli.cmd_help_unrouted
-_worktree_manager_path = front_door_cli._worktree_manager_path
-_launch_probe_env = front_door_cli._launch_probe_env
-_probe_worktree_manager_version = front_door_cli._probe_worktree_manager_version
-_usable_worktree_manager = front_door_cli._usable_worktree_manager
-_worktree_manager_health = front_door_cli._worktree_manager_health
-_CONTROL_PLANE_PROVIDERS_DIR_ENV = front_door_cli._CONTROL_PLANE_PROVIDERS_DIR_ENV
-_CONTROL_PLANE_PROVIDER_ENV = front_door_cli._CONTROL_PLANE_PROVIDER_ENV
-_WORKTREE_MANAGER_ENGINE_ARGV_ENV = front_door_cli._WORKTREE_MANAGER_ENGINE_ARGV_ENV
-_WORKTREE_MANAGER_REPO_URL = front_door_cli._WORKTREE_MANAGER_REPO_URL
-_WORKTREE_MANAGER_INSTALL_SH = front_door_cli._WORKTREE_MANAGER_INSTALL_SH
-_WORKTREE_MANAGER_INSTALL_PS1 = front_door_cli._WORKTREE_MANAGER_INSTALL_PS1
-_worktree_manager_root = front_door_cli._worktree_manager_root
-_current_version_slot = front_door_cli._current_version_slot
-_usable_worktree_manager_launcher_dir = front_door_cli._usable_worktree_manager_launcher_dir
-_agent_worktrees_launch_command = front_door_cli._agent_worktrees_launch_command
-_resolve_direct_launch_plan = front_door_cli._resolve_direct_launch_plan
-_wait_for_launch_child = front_door_cli._wait_for_launch_child
-_run_post_exit_for_direct_launch = front_door_cli._run_post_exit_for_direct_launch
-_run_direct_launch_fallback = front_door_cli._run_direct_launch_fallback
-_exec_worktree_manager = front_door_cli._exec_worktree_manager
-_bundled_picker_available = front_door_cli._bundled_picker_available
-cmd_manager_install_trigger = front_door_cli.cmd_manager_install_trigger
-_is_headless_project = front_door_cli._is_headless_project
-_is_noninteractive_invocation = front_door_cli._is_noninteractive_invocation
-cmd_noninteractive_bare = front_door_cli.cmd_noninteractive_bare
-cmd_headless_bare = front_door_cli.cmd_headless_bare
-dispatch_bare_invocation = front_door_cli.dispatch_bare_invocation
+# Subsystem modules and front_door_cli/process_launcher/update_stage/manager_launch_cli
+# compatibility re-exports are served lazily via _main_lazy_exports + __getattr__/_need().
 
 # ── Env var helpers ─────────────────────────────────────────────────────
 # Operational flags are read from their WORKTREE_* names. The legacy APERTURE_*
@@ -519,6 +463,7 @@ _T = TypeVar("_T")
 _P = ParamSpec("_P")
 
 def windowless_daemon_kwargs(**kwargs: bool) -> dict[str, bool | int]:
+    _need("_windowless_daemon_kwargs_impl")
     return _windowless_daemon_kwargs_impl(**kwargs)
 
 def _env_get(new_name: str) -> str | None:
@@ -538,6 +483,7 @@ def _env_set(new_name: str, value: str) -> None:
 
 def _fire_launch_resolution_watchdog() -> None:
     """Retain the legacy patch seam while the front-door owner enforces it."""
+    _need("front_door_cli")
     front_door_cli.fire_launch_resolution_watchdog(_LAUNCH_RESOLUTION_TIMEOUT_SECS)
 
 
@@ -613,6 +559,7 @@ def _activity_age_str(iso: str) -> str | None:
 
 def _hosted_session_blocks_cleanup(record: tracking.WorktreeRecord) -> bool:
     """Whether an external session may still depend on this checkout."""
+    _need("tracking")
     if (
         getattr(record, "session_backend_opaque", False)
         or getattr(record, "execution_leg_opaque", False)
@@ -628,6 +575,7 @@ def _build_active_paths(
     *, copilot_only: bool = True,
 ) -> set[str]:
     """Build Copilot-active paths; cleanup can request the broader in-use set."""
+    _need("reclaim", "sessions")
     from . import local_cache_worker
     if session_ctx is None:
         session_ctx = sessions.scan_sessions_fast(records)
@@ -795,6 +743,7 @@ def _classify_records(
     advisory only: any lease-layer failure (not contention) degrades to
     classifying live, exactly as before this guard existed.
     """
+    _need("cfg", "git_ops")
     dl_kw: dict[str, Any] = {"deadline": deadline} if deadline is not None else {}
     if deadline is not None and deadline.expired():
         return {rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN) for rec in records}
@@ -859,6 +808,7 @@ def _serialize_classify_map(
     state_map: dict[str, git_ops.WorktreeStateInfo],
 ) -> dict[str, dict[str, Any]]:
     """Wire-serialize a classify result for the coalescing daemon's protocol."""
+    _need("dataclasses")
     return {wt_id: dataclasses.asdict(info) for wt_id, info in state_map.items()}
 
 
@@ -873,6 +823,7 @@ def _deserialize_classify_map(
     must treat *any* shape problem as a daemon miss (triggering its own
     lease-guarded re-run) rather than silently rendering a partial result.
     """
+    _need("git_ops")
     out: dict[str, git_ops.WorktreeStateInfo] = {}
     if not isinstance(raw, dict):
         if strict:
@@ -915,6 +866,7 @@ def _classify_records_lease_guarded(
     """The pre-#2323 lease-guarded classify path, factored out so
     :func:`_classify_records`'s daemon fast path can fall back to it
     directly."""
+    _need("cfg", "git_ops")
     if deadline is not None and deadline.expired():
         return {rec.worktree_id: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN) for rec in records}
     dl_kw: dict[str, Any] = {"deadline": deadline} if deadline is not None else {}
@@ -959,6 +911,7 @@ def _classify_daemon_compute(kind: str, payload: dict[str, Any], *, cleanup_owne
     "no daemon" and runs its own fallback, so a daemon-side bug degrades to
     correctness, never a wrong answer.
     """
+    _need("cfg", "git_ops", "sessions", "tracking")
     project = str(payload.get("project") or "")
     if not project:
         raise ValueError("classify request missing project")
@@ -1004,12 +957,7 @@ def _classify_daemon_compute(kind: str, payload: dict[str, Any], *, cleanup_owne
     return _serialize_classify_map(state_map)
 
 
-from . import worktree_status_audit  # noqa: E402 -- re-export position matches original definition site
-from . import worktree_status_compute as _worktree_status_compute_mod  # noqa: E402 -- same
-
-_worktree_status_fact = _worktree_status_compute_mod._worktree_status_fact
-_worktree_status_compute = _worktree_status_compute_mod.compute
-cmd_worktree_status_audit = worktree_status_audit.cmd_worktree_status_audit
+# worktree_status_audit / worktree_status_compute re-exports are served lazily via _main_lazy_exports.
 
 
 def _classify_records_live(
@@ -1025,6 +973,7 @@ def _classify_records_live(
     Factored out of :func:`_classify_records` so the lease wrapper can call it
     only when it actually won the race; a losing caller never reaches this.
     """
+    _need("cfg", "git_ops")
     if cleanup_owner is not None and git_ops._windows_observation():
         from .push_timeout import ObservationCleanupPending
         project = cfg.project_name()
@@ -1094,6 +1043,7 @@ def _classify_from_cache(
     visible. Degrades to ``UNKNOWN`` only when a record has genuinely never
     been classified before -- never invents ``WIP`` or another guessed state.
     """
+    _need("cfg", "git_ops", "tracking")
     out: dict[str, git_ops.WorktreeStateInfo] = {}
     for rec in records:
         try:
@@ -1129,6 +1079,7 @@ def _classify_one_record(
     worktree at a time, instead of computing the whole batch before any row is
     sent. ``repo`` / ``active_paths`` are hoisted out of the per-record loop by
     the caller (they are the same for every record)."""
+    _need("sessions")
     from . import worktree_git_facts
 
     turns = 0
@@ -1180,6 +1131,7 @@ def _emit_plan(plan: dict[str, Any]) -> None:
     to the project dir so machine+repo-specific instructions are loaded
     without polluting other repos on the same machine.
     """
+    _need("cfg")
     project = cfg.active_project()
     if project:
         plan.setdefault("project", project)
@@ -1215,6 +1167,7 @@ def _sync_status_tag(info: git_ops.WorktreeStateInfo) -> str:
     there so a merged-but-not-yet-cleaned worktree no longer renders as
     diverged (#1106).
     """
+    _need("git_ops")
     show_ahead = bool(info.ahead) and info.state != git_ops.WorktreeState.COMPLETED
     if show_ahead and info.behind:
         return f" ↑{info.ahead}↓{info.behind}"
@@ -1225,10 +1178,7 @@ def _sync_status_tag(info: git_ops.WorktreeStateInfo) -> str:
     return ""
 
 
-# Moved to tracking.py (module-size split); re-exported here for existing
-# unqualified call sites in this module and for back-compat test access.
-_controller_metadata = tracking._controller_metadata
-_controller_findings = tracking._controller_findings
+# _controller_metadata / _controller_findings moved to tracking.py; served lazily via _main_lazy_exports.
 
 
 def _worktree_to_dict(
@@ -1262,6 +1212,7 @@ def _worktree_to_dict(
     a matching record is flagged ``session_bare_orphan`` so the picker can mark
     the row -- a Copilot invisible to the mux fleet view (#93).
     """
+    _need("_controller_findings", "_controller_metadata", "charter_metadata", "effort_focus", "git_ops", "pr_ops", "profile_assignment", "prune", "reciprocal_presentation", "sessions", "startup_policy", "tracking", "tracking_lifecycle")
     d: dict[str, Any] = {
         "id": rec.worktree_id,
         "branch": rec.branch,
@@ -1640,6 +1591,7 @@ def _reservation_expired(
 def _reservation_owner_liveness(
     reservation: dict[str, Any],
 ) -> bool | None:
+    _need("locks")
     pid = reservation.get("owner_pid")
     if not isinstance(pid, int) or pid <= 0:
         return None
@@ -1658,6 +1610,7 @@ def _write_execution_leg_reservation(
     path: Path,
     value: dict[str, Any],
 ) -> None:
+    _need("secrets")
     temp_path = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
     try:
         temp_path.write_text(json.dumps(value, separators=(",", ":")), encoding="utf-8",)
@@ -1670,6 +1623,7 @@ def _write_execution_leg_reservation(
 
 
 def _binding_from_payload(value: object) -> tracking.ExecutionLegBinding | None:
+    _need("tracking")
     if value is None:
         return None
     if not isinstance(value, dict):
@@ -1691,6 +1645,7 @@ def _binding_from_payload(value: object) -> tracking.ExecutionLegBinding | None:
 
 def cmd_execution_leg(args: argparse.Namespace) -> int:
     """Inspect or mutate a provider-neutral execution-leg binding."""
+    _need("cfg", "fin", "secrets", "tracking", "worktree_identity")
     config = cfg.load_config()
     worktree_id = worktree_identity._resolve_worktree_id(args.worktree_id)
     yaml_path = cfg.tracking_dir() / f"{worktree_id}.yaml"
@@ -2081,18 +2036,7 @@ def _unsupported_hosted_launch(
 # existing caller (resolve_launch_cli.py's/worktree_ops_cli.py's own
 # _core()-proxied _create_worktree_core, cmd_execution_leg) and every test's
 # monkeypatch.setattr(m, "<name>", ...) keep working exactly as before.
-from .worktree_creation import (  # noqa: E402 -- re-export position matches original definition site
-    _carve_paired_knowledge,  # noqa: F401 -- re-exported for tests
-    _create_worktree_core,  # noqa: F401 -- re-exported for sibling _cli modules' _core() proxies
-    _creation_parent_session,  # noqa: F401 -- re-exported for tests
-    _journal_owner_reciprocal_claim,  # noqa: F401 -- re-exported for tests
-    _paired_knowledge_allocation_preflight,  # noqa: F401 -- re-exported for tests
-    _prepare_worktree_source,  # noqa: F401 -- re-exported for tests
-    _stamp_and_compose_paired_knowledge,  # noqa: F401 -- re-exported for tests
-)
-
-
-from .launch_environment import _build_env as _build_env  # noqa: E402 -- compatibility export
+# worktree_creation and launch_environment compatibility re-exports are served lazily via _main_lazy_exports.
 
 
 def _repo_session_env(config: cfg.Config, work_dir: str = "") -> dict[str, str]:
@@ -2126,7 +2070,7 @@ def _repo_session_env(config: cfg.Config, work_dir: str = "") -> dict[str, str]:
     return out
 
 
-from .launch_preflight import LaunchPreflight, LaunchPreflightError as LaunchPreflightError
+# LaunchPreflight / LaunchPreflightError compatibility re-exports are served lazily via _main_lazy_exports.
 
 
 def _preflight_launch(
@@ -2177,6 +2121,7 @@ def _build_launch_cmd(
     handoff launches only; explicit launch templates, configured
     ``copilot_path``, and legacy setup scripts remain authoritative.
     """
+    _need("LaunchPreflightError", "_normalize_bash_forwarding", "apply_process_launcher", "bind_execution_directory", "inst", "native_option_tokens", "platform", "quote_powershell_command", "resolve_launch_pref_flags")
     recovery = getattr(args, "recovery", False)
     repo = config.default_repo
     plat = config.platform  # "windows", "wsl", or "linux"
@@ -2407,6 +2352,7 @@ def _emit_parent_context_hint(record: tracking.WorktreeRecord, *, to_stderr: boo
     ``to_stderr`` routes the hint to stderr for the JSON-emitting launch path
     (a stdout write there would corrupt the JSON contract).
     """
+    _need("sessions")
     parent = sessions.validate_session_id(record.parent_session)
     if not parent:
         return
@@ -2427,21 +2373,7 @@ def _emit_parent_context_hint(record: tracking.WorktreeRecord, *, to_stderr: boo
 # monitor's _monitor_retire_handoff_predecessor/_monitor_trigger_handoff_cutover)
 # and every test's monkeypatch.setattr(m, "<name>", ...) keep working exactly
 # as before.
-from .handoff_cutover import (  # noqa: E402 -- re-export position matches original definition site
-    _STAGE13_CLAIM_RETRIES,  # noqa: F401 -- re-exported for tests
-    _STAGE13_CLAIM_RETRY_DELAY_S,  # noqa: F401 -- re-exported for tests
-    _conclude_retired_predecessor,  # noqa: F401 -- re-exported for tests
-    _dispatch_handoff_repair,  # noqa: F401 -- re-exported for tests
-    _handoff_cutover_retire_result,
-    _handoff_cutover_retry_result,  # noqa: F401 -- re-exported for tests
-    _handoff_cutover_spawn_result,
-    _latest_handoff_cutover_retry_handoff,  # noqa: F401 -- re-exported for tests
-    _maybe_emit_stage_13,  # noqa: F401 -- re-exported for tests
-    _resolve_handoff_cutover_target,  # noqa: F401 -- re-exported for tests
-    _resolve_retire_pane_mux_session,  # noqa: F401 -- re-exported for tests
-    _settle_predecessor_session_claim,  # noqa: F401 -- re-exported for tests
-    _wait_for_handoff_candidate,  # noqa: F401 -- re-exported for tests
-)
+# handoff_cutover compatibility re-exports are served lazily via _main_lazy_exports.
 
 
 def cmd_resolve(args: argparse.Namespace) -> int:
@@ -2451,19 +2383,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
 # resolve launch helpers are componentized into resolve_cli.py,
 # resolve_launch_cli.py, resolve_machine_cli.py, resolve_picker_cli.py, and resolve_system_cli.py.
 
-# Worktree-identity resolution (git-dir-based ID inference, short-suffix
-# resolution, external-worktree adoption) moved to worktree_identity.py --
-# no dependency on this entry-point module, so sibling CLI modules (pr_cli.py
-# etc.) can import it directly instead of reverse-importing __main__.
-from . import worktree_identity  # noqa: E402 -- re-export position matches original definition site
-from .worktree_identity import (  # noqa: E402 -- re-export position matches original definition site
-    _adopt_linked_worktree,  # noqa: F401 -- session_binding_cli accesses via __main__
-    _infer_worktree_id_from_cwd,  # noqa: F401 -- re-exported for unit tests
-    _infer_worktree_id_from_worktree_root,  # noqa: F401 -- re-exported for unit tests
-    _worktree_id_from_git,  # noqa: F401 -- compatibility export for launch_environment
-    _worktree_path_for_id,  # noqa: F401 -- re-exported for context_cli
-    resolve_worktree_id_by_codename,  # noqa: F401 -- re-exported for session_metadata_cli
-)
+# worktree_identity compatibility re-exports are served lazily via _main_lazy_exports.
 
 # ═══════════════════════════════════════════════════════════════════════════
 # post-exit -- finalization after Copilot exits
@@ -2634,6 +2554,7 @@ def _cmd_status_write(
     state; see the worktree-status-core effort and the agent-fabric vision
     (disposition-is-asserted-pulse-is-derived).
     """
+    _need("cfg", "codename_tracking", "tracking", "worktree_identity")
     try:
         tracking.normalize_asserted_title(title)
     except ValueError as error:
@@ -2750,6 +2671,7 @@ def _cmd_status_history(args: argparse.Namespace) -> int:
     """Read mode of `status --history`: print THIS worktree's durable disposition
     trajectory (summary / title / follow-up over time), newest last. Resolves the
     worktree from CWD (or --worktree-id). Honors --json / --limit."""
+    _need("cfg", "disposition_history", "worktree_identity")
     config = cfg.load_config()
     worktree_id = worktree_identity._infer_worktree_id(getattr(args, "worktree_id", None), config)
     if not worktree_id:
@@ -2837,6 +2759,7 @@ def _pending_handoff_retire_requests(
     every sweep forever, confirmed in production as thousands of no-op
     retries spanning days across several worktrees.
     """
+    _need("activity", "cfg", "handoff_trace", "sessions")
     worktree_id = getattr(record, "worktree_id", None)
     if not worktree_id:
         return []
@@ -3023,6 +2946,7 @@ def _monitor_retire_handoff_predecessor(
     request: dict[str, Any],
 ) -> tuple[int, dict[str, Any]]:
     """Invoke the existing handoff-cutover retire choreography in-process."""
+    _need("_handoff_cutover_retire_result", "activity", "sessions")
     binding = None
     predecessor_session = str(request.get("predecessor_session_id") or "").strip() or None
     if predecessor_session:
@@ -3098,6 +3022,7 @@ def _monitor_trigger_handoff_cutover(
     request: dict[str, Any],
 ) -> tuple[int, dict[str, Any]]:
     """Invoke the existing handoff-cutover spawn choreography in-process."""
+    _need("_handoff_cutover_spawn_result", "sessions")
     predecessor_session = str(request.get("predecessor_session_id") or "").strip() or None
     predecessor_pid = request.get("predecessor_pid")
     predecessor_start = request.get("predecessor_start_time")
@@ -3181,6 +3106,7 @@ def _monitor_maybe_process_handoff_record(
     governance: loop_governance_mod.LoopGovernance | None = None,
 ) -> None:
     """Run the monitor's handoff retire/spawn checks for one tracking record."""
+    _need("loop_governance_mod")
     # Stage D: status_monitor_runtime is cluster-free.
     from . import status_monitor_runtime as _smr
 
@@ -3217,6 +3143,7 @@ def _monitor_sweep(
     roster_failure: Callable[[Exception], object] | None = None,
 ) -> int:
     """One coalescing pass over the Step 4 served-session union."""
+    _need("cfg", "contextlib", "git_ops", "loop_governance_mod", "sessions", "tracking")
     from . import config_cache as _config_cache, list_cli as _list_cli, mux_status_link as _mux_status_link, psmux_observation as _psmux_obs, resident_push as _resident_push, status_bar_cli as _status_bar_cli, status_monitor_runtime as _smr, status_updater_cli as _status_updater_cli
     from .worktrees_producer import publish_project_rosters
 
@@ -3495,7 +3422,7 @@ def _monitor_sweep(
     return len(served)
 
 
-from .status_segment_cache import _StatusSegmentCache  # noqa: E402
+# _StatusSegmentCache compatibility re-export is served lazily via _main_lazy_exports.
 
 
 _HOOK_WRITE_TOOLS = frozenset(
@@ -3553,6 +3480,7 @@ def _session_lifecycle_metadata(payload: dict[str, Any]) -> tuple[str, dict[str,
 
 
 def _session_lifecycle_launch_key(payload: dict[str, Any], version: str) -> str:
+    _need("hashlib")
     import math
     import struct
 
@@ -3629,6 +3557,7 @@ def _write_session_lifecycle_snapshot(
 
 
 def _registration_nudge_context(cwd: str) -> str:
+    _need("git_ops", "inst", "no_window_kwargs", "subprocess")
     try:
         result = subprocess.run(
             ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
@@ -3686,6 +3615,7 @@ def _start_project_session_hook(
     environment: dict[str, str],
 ) -> subprocess.Popen[str] | None:
     # Stage D: status_updater_cli is cluster-free.
+    _need("cfg", "shutil", "subprocess")
     from . import status_updater_cli as _status_updater_cli
 
     try:
@@ -3738,6 +3668,7 @@ def _finish_project_session_hook(
     process: subprocess.Popen[str] | None,
     deadline: float | None,
 ) -> tuple[dict[str, Any], str]:
+    _need("signal", "subprocess")
     if process is None:
         return {}, ""
     remaining = max(0.1, deadline - time.time() - 0.25) if deadline is not None else 10.0
@@ -3892,6 +3823,7 @@ def _start_provisioning_if_needed(
     skip_preview: bool = False,
 ) -> str:
     # Stage D: status_monitor_runtime is cluster-free.
+    _need("detached_kwargs", "subprocess", "windowless_python_env")
     from . import status_monitor_runtime as _smr
 
     session_environment = session_environment or {}
@@ -4027,6 +3959,7 @@ def _run_session_lifecycle(
     provisioning_start_event: threading.Event | None = None,
     plugin_related_anchors: list[str] | None = None,
 ) -> dict[str, Any]:
+    _need("cfg", "profile_assignment", "terminal_identity")
     cwd = _hook_payload_cwd(payload)
     _version, session_environment = _session_lifecycle_metadata(payload)
     prior_project = cfg.active_project()
@@ -4126,6 +4059,7 @@ def _run_session_lifecycle(
 
 
 def _load_hook_client_module() -> ModuleType | None:
+    _need("cfg")
     import importlib.util
 
     candidates = [
@@ -4325,6 +4259,7 @@ def _resident_hook_decision(
     deadline: float | None = None,
     provisioning_start_event: threading.Event | None = None,
 ) -> dict[str, Any]:
+    _need("cfg", "git_ops")
     if kind == "preToolUse":
         from .native_tool_policy import dispatch_pre
 
@@ -4493,6 +4428,7 @@ def _local_claimant_alive(owner_ref: str) -> bool | None:
     The reap *decision* uses the remote-capable
     :func:`claimant.resolve_claimant_alive` instead.
     """
+    _need("claimant_mod")
     return claimant_mod.local_claimant_alive(owner_ref)
 
 
@@ -4524,6 +4460,7 @@ def reap_one(
     result-returning core shared by the ``cleanup --worktree-id`` CLI and the
     picker's in-process local Cleanup executor.
     """
+    _need("cfg", "claimant_mod", "fin", "git_ops", "hydration_catalog", "prune", "sessions", "tracking", "worktree_identity")
     # Import the owner directly so cleanup stays cluster-free.
     from . import cleanup_gc_cli as _cleanup_gc_cli
     from . import cleanup_reap as _cleanup_reap
@@ -4745,6 +4682,7 @@ def reap_orphan_mux_sessions(
 
     Returns a JSON-ready dict:: {"available": bool, "reaped": ["<id>", ...], "skipped": [{"id": "<id>", "reason": "attached|system|active|busy|activity-unknown|manager-owned"}, ...], "errors": [{"id": "<id>", "reason": "..."}, ...]}
     """
+    _need("activity", "cfg", "sessions", "tracking")
     all_sessions = sessions._list_mux_sessions()
     if all_sessions is None:
         return {"available": False, "reaped": [], "skipped": [], "errors": []}
@@ -5056,6 +4994,7 @@ def _enumerate_launcher_shells() -> list[dict[str, Any]] | None:
     node) are included so :func:`select_orphan_launcher_shells` can see a live
     child; they are never reap candidates themselves.
     """
+    _need("platform")
     if platform.system() == "Windows":
         return _enumerate_launcher_shells_windows()
     # Stage D: the real POSIX implementation lives in reap_cli.
@@ -5072,6 +5011,7 @@ def _enumerate_launcher_shells_windows() -> list[dict[str, Any]] | None:
     # only ever contains launcher/witness images can't see past them, so a
     # stacked chain's true root (a dead terminal) would look unverifiable
     # rather than confirmed-dead. See _ancestor_chain_intact.
+    _need("no_window_kwargs", "subprocess")
     ps = (
         "Get-CimInstance Win32_Process | "
         "Select-Object ProcessId,ParentProcessId,Name,CommandLine,SessionId,"
@@ -5151,6 +5091,7 @@ def _write_global_config(
     ever rewrite it is a deliberate schema migration. Always skips an existing
     file so user-added profiles are never clobbered.
     """
+    _need("cfg")
     path = cfg.global_config_path()
     if path.exists():
         output.skipped(f"Global config exists at {path} (user-owned, left as-is)")
@@ -5244,6 +5185,7 @@ repos:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    _need("activity", "launch_registry", "pane_lifecycle", "worktree_status_audit")
     _load_full_command_surface()
     parser = argparse.ArgumentParser(
         prog="agent-worktrees",
@@ -5446,7 +5388,7 @@ def _hook_event_timestamp(payload: dict[str, Any] | None) -> str | None:
     return None
 
 
-from .output import _emit_register_session_result as _emit_register_session_result  # noqa: E402 -- early-bound compatibility seam
+# _emit_register_session_result compatibility re-export is served lazily via _main_lazy_exports.
 
 
 # maintenance / doctor surfaces are componentized into maintenance_cli.py.
@@ -5636,6 +5578,21 @@ _ALL_KNOWN_VERBS: frozenset[str] = frozenset(_LAZY_DISPATCH_TABLE.keys()) | froz
     "killswitch", "job", "space",
 })
 
+# Complete cold-dispatch recognition set (kept separate from _ALL_KNOWN_VERBS so
+# sibling-router fold-back for manual-only verbs like "worktree" is preserved).
+_MANUAL_DISPATCH_VERBS: frozenset[str] = frozenset({
+    "services", "repos", "identifiers", "accounts", "forks", "copilot-identity",
+    "refresh-guards", "related", "state-root", "coordination-readiness",
+    "config-root", "knowledge", "git", "pr-watch", "pr-merge", "pr-research",
+    "pr", "worktree", "lease", "fleet", "reconcile", "delegates",
+    "startup-reconcile", "terminal", "hook",
+})
+_RECOGNIZED_VERBS: frozenset[str] = (
+    _ALL_KNOWN_VERBS
+    | _MANUAL_DISPATCH_VERBS
+    | frozenset({"dehydrate", "hydration", "rehydrate", "restore-mux"})
+)
+
 
 # A module is "cluster-free" when every `_core()`-reached name (direct, via
 # a var, or via `_core_helper()`) is bound at module level BEFORE the
@@ -5657,6 +5614,7 @@ def _dispatch_lazy(command: str, args_list: list[str], *, commands: dict[str, Ca
     surface. An explicit handler map lets an optional source embedding
     retain the same parser, dispatch table and cluster-loading behavior.
     """
+    _need("_shared_dispatch_lazy")
     return _shared_dispatch_lazy(
         command, args_list,
         dispatch_table=_LAZY_DISPATCH_TABLE,
@@ -5714,6 +5672,7 @@ def _load_full_command_surface() -> None:
     global _FULL_SURFACE_LOADED
     if _FULL_SURFACE_LOADED:
         return
+    _need(*_main_lazy_exports.LAZY_NAMES)
     global COMMAND_MAP, CoordinationReadinessFailure, RevalidationResult, _CONCLUDED_STATES, _DESCRIPTOR_STYLE_BG, _ENV_BG, _GET_KEYS, _INSTRUCTION_MARKER, discover_plugin_dir
     global _PR_NAMESPACE, _PluginActivation, _RegisteredPluginTarget, _SEGMENT_STYLE, _WORKTREE_VERBS, _activate_project_for_path, _activate_project_for_worktree_id, _activate_session_binding
     global _all_tracking_dirs, _append_update_if_stale, _apply_assignment_env, _auto_clean_grace_secs, _aw_runtime_home, _background_environment, _bind_nudge_decision, _bind_nudge_should_fire
@@ -5758,7 +5717,7 @@ def _load_full_command_surface() -> None:
     global cmd_session_tail
     global cmd_session_transcript, cmd_set_pr, cmd_state_root_dispatch, cmd_status, cmd_status_context, cmd_status_monitor, cmd_status_monitor_restart, cmd_status_monitor_reap_stale, cmd_status_segment, cmd_sweep_finished_sessions, cmd_sweep_managed
     global cmd_status_updater, cmd_sync, cmd_uninstall, cmd_uninstall_plugins, cmd_update, cmd_validate, cmd_worktree_dispatch
-    global cmd_worktree_lineage, cmd_worktree_status_bundle, context_cli, copilot_cli, copilot_identity_cli, finalize_cli, finalize_one, follow_ups_cli, front_door_cli, git_cli
+    global cmd_worktree_lineage, cmd_worktree_status_bundle, context_cli, copilot_cli, copilot_identity_cli, finalize_cli, finalize_one, follow_ups_cli, git_cli
     global handoff_cli, handoff_diagnostics, handoff_successor_repair_cli, installation_cli, list_cli, maintenance_cli, doctor_render, picker_profiles_cli, plan_pre_launch, pr_cli
     global pr_state_cli, reap_cli, reap_orphan_launcher_shells, reclaim_cli, reclaim_one, related_cli, repos_cli, resolve_cli
     global identifier_blocklist_cli, repository_setup
@@ -5777,7 +5736,6 @@ def _load_full_command_surface() -> None:
         copilot_identity_cli,
         finalize_cli,
         follow_ups_cli,
-        front_door_cli,
         git_cli,
         handoff_cancel_cli,
         handoff_cli,
@@ -6163,6 +6121,7 @@ def _load_full_command_surface() -> None:
 
 def _print_boot_provenance() -> None:
     """Print extended boot provenance checks for migration verification."""
+    _need("cfg", "platform")
     home = Path.home()
     install = cfg.install_dir()
     checks: list[tuple[str, bool, str]] = []
@@ -6304,6 +6263,16 @@ def _print_boot_provenance() -> None:
 
 # git collaboration surfaces are componentized into git_cli.py.
 
+def _is_expected_cli_error(exc: BaseException) -> bool:
+    if isinstance(exc, (FileNotFoundError, ValueError)):
+        return True
+    _need("inst", "codename_tracking")
+    return isinstance(
+        exc,
+        (inst.BinstubOwnershipError, codename_tracking.CodenameAttributionPolicyError),
+    )
+
+
 def main(argv: list[str] | None = None, *, publication: Publication | None = None) -> int:
     global _INVOCATION_CWD
     try:
@@ -6321,12 +6290,14 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
         parser = argparse.ArgumentParser(allow_abbrev=False)
         parser.parse_args(args_list[1:])
         if args_list[0] == "__source-setup":
+            _need("inst")
             return inst.setup_application()
         from .runtime_deployment import start_published_application
 
         return start_published_application()
 
     # Policy inspection must not resolve/adopt a project or prepare runtime state.
+    _need("front_door_cli")
     policy_args = front_door_cli.policy_invocation(args_list)
     if policy_args is not None:
         from . import agent_policy
@@ -6349,6 +6320,11 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     # --project (which means "assume CWD is that project's anchor repo").
     # Ambient $WORKTREE_PROJECT / $WORKTREE_ID are NOT trusted for identity --
     # resolution is a pure function of where you are, not inherited session env.
+    _need(
+        "_extract_project_flag", "_worktrees_verbs", "_canonical_slug",
+        "_guard_project_scope", "_resolve_active_project",
+        "_cwd_is_inside_project", "_is_no_project_invocation",
+    )
     args_list, _proj = _extract_project_flag(args_list)
 
     # ── `<repo> <slug>` command-surface router ───────────────────────────
@@ -6371,6 +6347,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
         if _canon == "worktrees":
             args_list = args_list[1:]
         elif _canon is not None:
+            _need("_PROJECT_ARG_SLUGS", "_PROJECT_CHDIR_VERBS", "_route_to_sibling_plugin")
             _sib_project = (
                 _proj if _canon in _PROJECT_ARG_SLUGS or _canon in _PROJECT_CHDIR_VERBS
                 else None
@@ -6402,6 +6379,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     # No args -> human-facing Picker/Manager front door (guarded against
     # headless/agent-session TUI hangs per #2670 and #16260).
     if not args_list:
+        _need("dispatch_bare_invocation", "_is_noninteractive_invocation", "_is_headless_project")
         return cli_relearn.run_bare_front_door(
             has_project,
             dispatch_bare_invocation,
@@ -6421,6 +6399,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             return unavailable
         if args_list[0] == "record":
             return _dispatch_lazy("record", args_list)
+        _need("cmd_help_unrouted")
         return cmd_help_unrouted(requested=args_list[0])
 
     from . import pr_deprecation
@@ -6455,15 +6434,26 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     if args_list[0] in _LAZY_DISPATCH_TABLE:
         try:
             return _dispatch_lazy(args_list[0], args_list)
-        except (
-            FileNotFoundError, ValueError, inst.BinstubOwnershipError,
-            codename_tracking.CodenameAttributionPolicyError,
-        ) as e:
-            output.err(str(e))
-            return 1
         except KeyboardInterrupt:
             print("\nCancelled.")
             return 130
+        except Exception as e:
+            if not _is_expected_cli_error(e):
+                raise
+            output.err(str(e))
+            return 1
+
+    # Fast-reject unrecognized bare-word subcommands before loading the full
+    # CLI cluster (~290 modules), while preserving monkeypatched COMMAND_MAP entries.
+    loaded_command_map = globals().get("COMMAND_MAP")
+    if (
+        not args_list[0].startswith("-")
+        and args_list[0] not in _RECOGNIZED_VERBS
+        and (loaded_command_map is None or args_list[0] not in loaded_command_map)
+    ):
+        return cli_relearn.render_unknown_subcommand(
+            args_list[0], args_list[1:], list(_ALL_KNOWN_VERBS)
+        )
 
     # Metadata readers use their modules' own helpers. Other manual verbs
     # and the COMMAND_MAP fallback still need the cross-referencing cluster.
@@ -6702,15 +6692,14 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             return 1
         try:
             return handler(args)
-        except (
-            FileNotFoundError, ValueError, inst.BinstubOwnershipError,
-            codename_tracking.CodenameAttributionPolicyError,
-        ) as e:
-            output.err(str(e))
-            return 1
         except KeyboardInterrupt:
             print("\nCancelled.")
             return 130
+        except Exception as e:
+            if not _is_expected_cli_error(e):
+                raise
+            output.err(str(e))
+            return 1
 
     # Reject unrecognized bare-word subcommands -- only --flags pass
     # through to the launch flow.  Without this guard, typos and
@@ -6726,6 +6715,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
     )
     if guarded_launch is not None:
         return guarded_launch
+    _need("cmd_launch")
     return cmd_launch(args_list)
 
 
@@ -6737,7 +6727,12 @@ def console_entry() -> None:
 
 
 def __getattr__(name: str) -> Any:
-    """Load legacy external attributes on first lookup, preserving AttributeError for unknown names."""
+    """Load lazy exports on first lookup before falling back to the full legacy surface."""
+    if name.startswith("__") and name.endswith("__"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    found, value = _main_lazy_exports.resolve(name, globals(), __package__ or "agent_worktrees")
+    if found:
+        return value
     if not _FULL_SURFACE_LOADED:
         _load_full_command_surface()
         try:
@@ -6745,6 +6740,10 @@ def __getattr__(name: str) -> Any:
         except KeyError:
             pass
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _main_lazy_exports.LAZY_NAMES)
 
 
 if __name__ == "__main__":
