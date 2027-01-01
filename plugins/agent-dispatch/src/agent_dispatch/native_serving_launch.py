@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from zdd import routing
 from zdd.conditional import RuntimeAttestation, RuntimePreparation
-from zdd.cutover_lock import lock_path
+from zdd.cutover_lock import CutoverLock, lock_path
 from zdd.diagnostics import process_start_time
 from zdd.native_activation import NativeActivation, NativeContinuity
 from zdd.native_passive import (
@@ -24,7 +24,7 @@ from zdd.native_passive import (
 )
 from zdd.native_passive_stage import sync_directory
 from zdd.native_passive_unit import REFUSED_EXIT, NativePreparationError, linux_uid, read_native_unit
-from zdd.private_protocol import PeerIdentity, PrivateIPCError
+from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError
 
 from . import __version__, config
 from .coordinator_writer_stores import CoordinatorWriterStores
@@ -33,10 +33,12 @@ from .native_coordinator_start import (
 )
 from .native_coordinator_transfer import NativeCoordinatorWriterTransfer
 from .native_passive_start import NATIVE_SERVE_STAGE, _selected_target
-from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
+from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused, WriterEpochTransferUnconfirmed
+from .writer_cohort_enrollment import ClosedWriterCohort, CohortWriterFence, enroll_dispatch_cohort
 
 if TYPE_CHECKING:
     from .config import Config
+
 
 def _boot_id() -> str:
     boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
@@ -211,10 +213,18 @@ class NativeServingLaunch:
         return launch
 
 
-def arm_native_serving(
+@dataclass(frozen=True)
+class NativeFirstWriterEnrollment:
+    guard: CutoverLock
+    attempt: str
+    expected: frozenset[PeerIdentity]
+    fences: tuple[CohortWriterFence, ...]
+    observe: Callable[[float], ClosedWriterCohort]
+
+
+def _capture_native_serving(
     transfer: NativeCoordinatorWriterTransfer, cfg: Config, *, timeout: float,
 ) -> NativeServingLaunch:
-    """Stage an opt-in launch for the normal owner; do not start a unit or enroll legacy writers."""
     selected, prepared = transfer.activation.selected, transfer.activation.prepared
     before, after = transfer.predecessor_generation, transfer.successor_generation
     if (
@@ -228,15 +238,26 @@ def arm_native_serving(
         raise NativePreparationError("native serving launch owner identity is unavailable")
     owner = PeerIdentity(os.getpid(), birth, str(linux_uid()))
     transfer.activation.verify_prepared(prepared.predecessor, prepared.port, selected.generation)
-    launch = NativeServingLaunch(
+    return NativeServingLaunch(
         selected, prepared, owner, before, after, runtime_identity(cfg), _boot_id(), time.monotonic() + timeout,
     )
-    _private_directory(selected.root, private=False)
-    deadline = time.monotonic() + launch.remaining()
-    with routing.routing_lock(selected.routing_root, deadline=deadline):
-        launch.require_owner()
-        writers = CoordinatorWriterStores(QueueWriterEpoch(Path(cfg.db_path).expanduser(), before))
-        with writers.checkout(writers.identities()):
+
+
+def _require_armable(launch: NativeServingLaunch) -> None:
+    root = launch.selected.root
+    _private_directory(root, private=False)
+    launch.require_owner()
+    if serving_launch_pending(root) or preparation_pending(root):
+        raise NativePreparationError("native serving launch stage is unavailable or already retained")
+
+
+def _publish_native_serving(
+    launch: NativeServingLaunch, writers: CoordinatorWriterStores, identities: tuple[tuple[int, int], ...],
+) -> None:
+    selected = launch.selected
+    with routing.routing_lock(selected.routing_root, deadline=time.monotonic() + launch.remaining()):
+        _require_armable(launch)
+        with writers.checkout(identities):
             launch.require_owner()
             try:
                 launch.stage.mkdir(mode=0o700)
@@ -244,6 +265,43 @@ def arm_native_serving(
                 sync_directory(selected.root)
             except OSError:
                 raise NativePreparationError("native serving launch stage is unavailable or already retained") from None
+
+
+def arm_native_serving(
+    transfer: NativeCoordinatorWriterTransfer, cfg: Config, *, timeout: float,
+) -> NativeServingLaunch:
+    """Stage a launch with existing writer custody; never enroll as a fallback."""
+    launch = _capture_native_serving(transfer, cfg, timeout=timeout)
+    writers = CoordinatorWriterStores(QueueWriterEpoch(Path(cfg.db_path).expanduser(), launch.predecessor_generation))
+    _publish_native_serving(launch, writers, writers.identities())
+    return launch
+
+
+def arm_native_serving_after_enrollment(
+    transfer: NativeCoordinatorWriterTransfer, cfg: Config, *, enrollment: NativeFirstWriterEnrollment, timeout: float,
+) -> NativeServingLaunch:
+    """Compose the owner's positive first enrollment and the existing packaged activation."""
+    launch = _capture_native_serving(transfer, cfg, timeout=timeout)
+    root, old = launch.selected.routing_root, launch.preparation.predecessor
+    writers = CoordinatorWriterStores(QueueWriterEpoch(Path(cfg.db_path).expanduser(), launch.predecessor_generation))
+    identities = writers.identities()
+
+    def observe(remaining: float) -> ClosedWriterCohort:
+        _require_armable(launch)
+        observation = enrollment.observe(min(remaining, launch.remaining()))
+        _require_armable(launch)
+        if type(observation) is ClosedWriterCohort and observation.identities != identities:
+            raise WriterEpochRefused("native serving launch database set changed before enrollment")
+        return observation
+
+    enroll_dispatch_cohort(
+        root, old, writers, attempt=enrollment.attempt, expected=enrollment.expected, fences=enrollment.fences,
+        guard=enrollment.guard, observe=observe, deadline=Deadline(launch.remaining()),
+    )
+    try:
+        _publish_native_serving(launch, writers, identities)
+    except (OSError, PrivateIPCError, RuntimeError, ValueError, WriterEpochRefused):
+        raise WriterEpochTransferUnconfirmed("writer enrollment committed; native launch stage needs reconciliation") from None
     return launch
 
 

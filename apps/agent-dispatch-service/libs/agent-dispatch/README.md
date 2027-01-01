@@ -990,6 +990,15 @@ work. Cooperative refresh on an explicitly opted-in coordinator uses that
 coordinator's selected epoch. These checks do not fence a legacy process that
 was already running before enrollment.
 
+For a trusted Linux lifecycle owner, `arm_native_serving_after_enrollment`
+can stage a settled native preparation immediately after first enrollment.
+The owner supplies the exact cutover lock, authenticated fences from the
+complete writer cohort, and a positive closure and replacement-admission
+observation for all three existing databases. Staging neither starts the
+service nor flips the route. If enrollment commits but staging is
+unconfirmed, the owner must reconcile the retained records; ordinary startup
+does not enroll, recover, or fall back.
+
 An unfinished cursor is finalized before releasing the checkout, including
 an autocommit statement with unconsumed `RETURNING` rows.
 The owner cannot advance it while an operation is admitted, and a stale

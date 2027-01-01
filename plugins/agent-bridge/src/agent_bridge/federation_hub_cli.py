@@ -37,6 +37,11 @@ def register_hub_command(sub: argparse._SubParsersAction[Any]) -> None:
         help="Spoke auth token (or AGENT_BRIDGE_HUB_SPOKE_TOKEN)",
     )
     hub_p.add_argument(
+        "--gateway-config",
+        default=None,
+        help="Path to private agent-bridge.hub-gateway/v1 JSON config (outbound Gateway mode)",
+    )
+    hub_p.add_argument(
         "--credentials-stdin",
         action="store_true",
         help="Read one credential record from private piped stdin; disallow legacy auth inputs",

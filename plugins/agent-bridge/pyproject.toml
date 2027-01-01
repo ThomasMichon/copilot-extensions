@@ -18,7 +18,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-bridge"
-version = "0.25.41-dev1"
+version = "0.25.42-dev1"
 description = "Persistent inter-agent communication service for Copilot CLI"
 readme = "README.md"
 license = "MIT"
@@ -144,6 +144,9 @@ agent-machine-transport = { path = "libs/machine-transport" }
 [project.scripts]
 agent-bridge = "agent_bridge.__main__:main"
 
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
+
 [tool.copilot-extensions.application]
 setup = []
 start = ["__source-start"]
@@ -174,7 +177,9 @@ target-version = "py310"
 line-length = 99
 
 [project.optional-dependencies]
+fleet = ["fleet-manager[service-gateway]>=0.1.0.dev1"]
 dev = [
+    "agent-bridge[fleet]",
     "setuptools>=83.0.0",
     "pytest>=9.1.1",
     "pytest-xdist>=3.8,<4",
