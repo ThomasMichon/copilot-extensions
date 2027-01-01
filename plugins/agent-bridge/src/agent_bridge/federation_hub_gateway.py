@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 from urllib.parse import urlsplit
 
-from agent_procutil.daemon_instances import daemon_entrypoint  # type: ignore[import-untyped]
+from agent_procutil.daemon_instances import daemon_entrypoint
 
 _CallableT = TypeVar("_CallableT", bound=Callable[..., Any])
 
@@ -34,12 +34,12 @@ class _DaemonDecorator(Protocol):
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
-    from fleet_manager.gateway_service_handler import (  # type: ignore[import-untyped]
+    from fleet_manager.gateway_service_handler import (
         BoundedServiceResponse,
         CallerContext,
         ServiceRequest,
     )
-    from fleet_manager.gateway_service_ws import WebSocketSession  # type: ignore[import-untyped]
+    from fleet_manager.gateway_service_ws import WebSocketSession
 
     daemon_entrypoint = cast(Callable[..., _DaemonDecorator], daemon_entrypoint)
 
@@ -459,7 +459,7 @@ class BridgeGatewayAdapter:
         return self._connector.connected if self._connector is not None else None
 
     async def handle_http(self, request: ServiceRequest) -> BoundedServiceResponse:
-        from fleet_manager.gateway_service_channel import (  # type: ignore[import-untyped]
+        from fleet_manager.gateway_service_channel import (
             RESPONSE_BYTES,
             RESPONSE_HEADERS,
         )
@@ -468,11 +468,17 @@ class BridgeGatewayAdapter:
         path, query_string = _split_target(request.target)
         # Reject SSE streams explicitly on the buffered HTTP handler path; callers
         # use /api/v1/federation/stream WebSocket over the shared Gateway.
-        if path == "/api/v1/federation/events" or (
-            path.startswith("/api/v1/federation/spokes/") and path.endswith("/commands")
-        ) or (
-            path.startswith("/api/v1/sessions/") and path.endswith("/events")
-            and b"before=" not in query_string
+        if (
+            path == "/api/v1/federation/events"
+            or (path.startswith("/api/v1/federation/spokes/") and path.endswith("/commands"))
+            or (
+                (
+                    path.startswith("/api/v1/sessions/")
+                    or path.startswith("/api/v1/live-sessions/")
+                )
+                and path.endswith("/events")
+                and b"before=" not in query_string
+            )
         ):
             payload = json.dumps({
                 "detail": "SSE streaming is unsupported in Gateway handler mode; use WebSocket.",
@@ -650,11 +656,11 @@ class BridgeGatewayAdapter:
 
     def build_connector(self) -> Any:
         try:
-            from fleet_manager.gateway_connect_route import (  # type: ignore[import-untyped]
+            from fleet_manager.gateway_connect_route import (
                 LoopbackRoute,
             )
             from fleet_manager.gateway_service_channel import RESPONSE_BYTES
-            from fleet_manager.gateway_service_connector import (  # type: ignore[import-untyped]
+            from fleet_manager.gateway_service_connector import (
                 ServiceConnector,
             )
             from fleet_manager.gateway_service_handler import HandlerBinding
@@ -689,14 +695,14 @@ class BridgeGatewayAdapter:
             gateway_route=route,
         )
 
-    async def run(self, stop: asyncio.Event) -> None:
+    async def run(self, stop: asyncio.Event, *, retry_delay_s: float = 2.0) -> None:
         """Run Hub lifespan and outbound ServiceConnector until *stop* is set."""
         async with self.app.router.lifespan_context(self.app):
             try:
                 while not stop.is_set():
-                    connector = self.build_connector()
-                    self._connector = connector
                     try:
+                        connector = self.build_connector()
+                        self._connector = connector
                         await connector.run(stop)
                     except Exception:
                         if stop.is_set():
@@ -706,7 +712,7 @@ class BridgeGatewayAdapter:
                             exc_info=True,
                         )
                         with contextlib.suppress(asyncio.TimeoutError):
-                            await asyncio.wait_for(stop.wait(), timeout=2.0)
+                            await asyncio.wait_for(stop.wait(), timeout=retry_delay_s)
                     finally:
                         self._connector = None
             finally:

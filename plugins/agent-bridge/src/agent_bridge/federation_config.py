@@ -9,7 +9,7 @@ import subprocess
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
-from agent_procutil import no_window_kwargs  # type: ignore[import-untyped]
+from agent_procutil import no_window_kwargs
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .federation_gateway_client import FederationGatewayConfig

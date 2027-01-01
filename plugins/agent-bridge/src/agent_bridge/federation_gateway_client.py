@@ -214,7 +214,7 @@ class FederationGatewayConfig(BaseModel):
     @classmethod
     def from_service_federation_file(cls, path: Path | str) -> FederationGatewayConfig:
         """Load from a canonical ``copilot-extensions.service-federation`` v1 file."""
-        from configuration_layers.service_federation import (  # type: ignore[import-untyped]
+        from configuration_layers.service_federation import (
             read_service_federation,
         )
 
@@ -245,7 +245,7 @@ def _aiohttp_connector(cfg: FederationGatewayConfig, tls: ssl.SSLContext) -> Any
     import aiohttp
 
     if cfg.conduit_file is not None:
-        from fleet_manager.gateway_connect_route import (  # type: ignore[import-untyped]
+        from fleet_manager.gateway_connect_route import (
             GatewayTCPConnector,
             LoopbackRoute,
         )
@@ -299,7 +299,7 @@ def sign_machine_headers(
 ) -> dict[str, str]:
     """Construct signed ``Authorization: Fleet-Machine ...`` and ``Fleet-Machine-Proof``."""
     try:
-        from fleet_manager.machine_identity import (  # type: ignore[import-untyped]
+        from fleet_manager.machine_identity import (
             machine_headers,
             make_machine_proof,
         )

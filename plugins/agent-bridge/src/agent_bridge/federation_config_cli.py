@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import yaml  # type: ignore[import-untyped]
+import yaml
 
 
-def _read_stanza(source: Path) -> dict[str, Any]:
+def _read_stanza(source: Path, *, remove: bool = False) -> dict[str, Any]:
     from .federation_config import FederationSpokeConfig
 
     data = yaml.safe_load(source.read_bytes())
@@ -23,7 +23,8 @@ def _read_stanza(source: Path) -> dict[str, Any]:
     if not cfg.spoke_id or cfg.spoke_id != cfg.spoke_id.strip():
         raise ValueError("a spoke ID must be nonempty and have no surrounding whitespace")
     if cfg.uses_gateway:
-        cfg.resolve_gateway_config()
+        if not remove:
+            cfg.resolve_gateway_config()
         return cfg.model_dump(exclude_none=True)
     if not cfg.endpoint:
         raise ValueError("a live spoke needs an explicit endpoint or shared Gateway config")
@@ -41,7 +42,7 @@ def update_federation(source: Path, *, remove: bool, apply: bool) -> str:
     from .config_write import atomic_write_config, config_file_lock
     from .federation_config import FederationSpokeConfig
 
-    requested = _read_stanza(source)
+    requested = _read_stanza(source, remove=remove)
     path = config_dir() / CONFIG_FILENAME
     with config_file_lock(path):
         before = path.read_bytes() if path.exists() else None

@@ -179,6 +179,7 @@ line-length = 99
 [project.optional-dependencies]
 fleet = ["fleet-manager[service-gateway]>=0.1.0.dev1"]
 dev = [
+    "agent-bridge[fleet]",
     "setuptools>=83.0.0",
     "pytest>=9.1.1",
     "pytest-xdist>=3.8,<4",

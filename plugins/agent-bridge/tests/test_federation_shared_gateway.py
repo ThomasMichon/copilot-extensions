@@ -10,14 +10,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import pytest
-import yaml  # type: ignore[import-untyped]
-from fleet_manager import gateway_service_server as gw_server  # type: ignore[import-untyped]
-from fleet_manager.gateway_bootstrap import (  # type: ignore[import-untyped]
+import yaml
+from fleet_manager import gateway_service_server as gw_server
+from fleet_manager.gateway_bootstrap import (
     BRIDGE_SLOT_TEMPLATE,
     add_slot_to_policy,
     init_gateway_bundle,
 )
-from fleet_manager.gateway_service_listener import Listener  # type: ignore[import-untyped]
+from fleet_manager.gateway_service_listener import Listener
 
 from agent_bridge.federation_bridge_projection import BridgeInventoryPublication
 from agent_bridge.federation_config import FederationHubConfig, FederationSpokeConfig
@@ -333,9 +333,11 @@ def test_e2e_two_spoke_reflection_rpc_caller_reads_and_stream_over_shared_gatewa
                     parsed_evt = json.loads(raw_evt)
                     assert "event" in parsed_evt and "hub_epoch" in parsed_evt
 
-                # Explicit 501 for SSE endpoints on buffered Gateway handler.
+                # Explicit 501 for SSE endpoints (including live-sessions with empty log).
                 sse_resp = await caller.request("GET", "/api/v1/federation/events")
                 assert sse_resp.status == 501
+                live_sse_resp = await caller.request("GET", "/api/v1/live-sessions/live-1/events")
+                assert live_sse_resp.status == 501
 
                 # Live revocation of spoke-alpha severs spoke-alpha without impacting others.
                 await rig.revoke_caller("spoke-alpha-key")
@@ -483,4 +485,68 @@ def test_gateway_config_validation_service_federation_envelope_and_cli(
     assert update_federation(stanza_file, remove=False, apply=False) == "would-enroll"
     assert update_federation(stanza_file, remove=False, apply=True) == "enrolled"
     assert update_federation(stanza_file, remove=False, apply=True) == "unchanged"
+    # Removal must still succeed even if the external envelope was deleted during teardown.
+    env_file.unlink()
     assert update_federation(stanza_file, remove=True, apply=True) == "removed"
+
+
+def test_hub_gateway_adapter_retries_transient_conduit_and_recovers(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with _SharedGatewayBridgeRig(tmp_path) as rig:
+            # Stop the rig's default adapter so a conduit-backed adapter owns the bridge slot.
+            rig._stop.set()
+            if rig._adapter_task is not None:
+                rig._adapter_task.cancel()
+                await asyncio.gather(rig._adapter_task, return_exceptions=True)
+
+            delayed_conduit = tmp_path / "delayed-conduit.json"
+            gw_cfg = BridgeHubGatewayConfig(
+                fleet="demo-fleet",
+                gateway="ctrl-gw",
+                slot="bridge",
+                gateway_origin=rig.origin,
+                gateway_ca=str(rig.ca_path),
+                proof_key_file=str(rig.keys_dir / "fleet-bridge.pem"),
+                service_principal="fleet-bridge",
+                conduit_file=str(delayed_conduit),
+                caller_principals=("bridge-caller",),
+                spoke_principals={"spoke-alpha-key": "spoke-alpha"},
+                reflection_spokes=("spoke-alpha",),
+                hub_id="hub-conduit-retry",
+            )
+            adapter = BridgeGatewayAdapter(gw_cfg)
+            stop = asyncio.Event()
+            task = asyncio.create_task(adapter.run(stop, retry_delay_s=0.05))
+            try:
+                # Let at least one retry cycle run while conduit_file does not exist yet.
+                await asyncio.sleep(0.15)
+                assert not task.done()
+                assert adapter.connected is None or not adapter.connected.is_set()
+
+                # Now publish a fresh ready conduit and verify the Hub connects automatically.
+                parsed = urlsplit(rig.origin)
+                assert parsed.hostname is not None and parsed.port is not None
+                _write_conduit(
+                    delayed_conduit,
+                    origin=rig.origin,
+                    host=parsed.hostname,
+                    port=parsed.port,
+                    now=time.time(),
+                )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    ev = adapter.connected
+                    if ev is not None and ev.is_set():
+                        break
+                    await asyncio.sleep(0.05)
+                assert adapter.connected is not None and adapter.connected.is_set()
+                caller = GatewayHubCallerClient(rig.client_cfg("bridge-caller", use_conduit=False))
+                health = await caller.health()
+                assert health.status == 200
+                assert health.json()["hub_id"] == "hub-conduit-retry"
+            finally:
+                stop.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
