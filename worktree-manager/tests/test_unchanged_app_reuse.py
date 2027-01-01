@@ -972,6 +972,44 @@ def test_prepare_suite_include_manager_deduplicates_unchanged_and_changed_manage
     assert "provenance check timed out" in suite_prov_timeout.manager_preparation_error
     assert prepared_calls == [(("agent-bridge", "agent-worktrees"), expected_suite_deadline)]
 
+    # 6. Acquisition-context exit validation covers both managed and Manager phases: advancing the
+    #    clock past suite_prep_deadline during Manager preparation does not trigger exit-time expiry.
+    from worktree_manager.runtime_source import SourceAcquisitionError
+
+    clock[0] = 2000.0
+    suite_dl_6 = clock[0] + runtime_source_update._preparation_budget_seconds(3)
+    acq_exit_checked = {"ok": False}
+
+    @contextmanager
+    def _strict_acquire(_sel: Any, *, deadline: float, **_kw: Any) -> Iterator[ResolvedSource]:
+        yield resolved_c3
+        if time.monotonic() >= deadline:
+            raise SourceAcquisitionError("Runtime source deadline expired on exit")
+        acq_exit_checked["ok"] = True
+
+    def _slow_prepare_apps(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
+        deadline: float, **_kw: Any,
+    ) -> dict[str, Path]:
+        clock[0] = deadline - 10.0
+        return {name: output / name / "snapshot" for name in names}
+
+    def _slow_manager_fp(
+        _tool: Path, _resolved: ResolvedSource, output: Path, *, deadline: float, **_kw: Any,
+    ) -> Path:
+        clock[0] = suite_dl_6 + 300.0
+        assert clock[0] < deadline
+        return output / "footprint"
+
+    monkeypatch.setattr(runtime_source_update, "_acquire_with_heartbeat", _strict_acquire)
+    monkeypatch.setattr(runtime_source_update, "prepare_applications", _slow_prepare_apps)
+    monkeypatch.setattr(promoted_footprint, "validate_promoted_commit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runtime_source_update, "prepare_footprint", _slow_manager_fp)
+    suite_exit_ok = runtime_source_update.prepare_suite(None, ["--auto"], include_manager=True)
+    assert acq_exit_checked["ok"] is True
+    assert suite_exit_ok.manager_prepared_footprint is not None
+    assert suite_exit_ok.manager_preparation_error is None
+
 
 def test_reconcile_reused_bridge_invokes_slot_source_start_with_install_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

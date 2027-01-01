@@ -636,6 +636,7 @@ def prepare_suite(
         tool = _preparer()
         output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
         deadline = time.monotonic() + _preparation_budget_seconds(len(names))
+        lifecycle_deadline = deadline + (MANAGER_SELF_UPDATE_BUDGET_S if include_manager else 0.0)
         if runtime_source is None and recovered_source is None:
             custody = ExitStack()
             try:
@@ -708,7 +709,7 @@ def prepare_suite(
         manager_preparation_error: str | None = None
         pinned_source = runtime_source if runtime_source is not None else recovered_source
         with (nullcontext(pinned_source) if pinned_source is not None else _acquire_with_heartbeat(
-            effective, environment=environment, deadline=deadline,
+            effective, environment=environment, deadline=lifecycle_deadline,
         )) as resolved:
             prepared_names = _active_source_targets(
                 names, resolved, deadline=deadline, environment=environment,
@@ -812,7 +813,7 @@ def prepare_suite(
                     from .runtime_build_toolkit import application_builders, release_preparer
 
                     shared_toolkit_cm = release_preparer(
-                        tool, resolved, output.parent, deadline=deadline,
+                        tool, resolved, output.parent, deadline=lifecycle_deadline,
                         owners=application_builders(tuple(to_prepare)),
                     )
             with shared_toolkit_cm as selected_tool:
@@ -829,7 +830,10 @@ def prepare_suite(
                 if prepare_manager_in_suite:
                     from . import self_install as _self_install
 
-                    manager_deadline = time.monotonic() + MANAGER_SELF_UPDATE_BUDGET_S
+                    manager_deadline = min(
+                        lifecycle_deadline - 30.0,
+                        time.monotonic() + MANAGER_SELF_UPDATE_BUDGET_S,
+                    )
                     wm_resolved_root = wm_root.resolve()
                     wm_previous = _self_install.current_version(wm_resolved_root)
                     try:
