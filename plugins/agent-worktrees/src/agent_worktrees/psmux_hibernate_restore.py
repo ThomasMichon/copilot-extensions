@@ -538,6 +538,7 @@ def restore_worktree_mux(
         # Release parent launch_fence BEFORE confirming native startup so the
         # deferred setup/admission child inside the new pane can acquire
         # launch_admission.guard() without colliding with this caller.
+        assert isinstance(head_id, str)
         if launch_result.get("ok") is True and launch_result.get("created") is not False:
             if confirm_native_start is not None:
                 confirmed, confirm_reason = confirm_native_start(recheck["mux_session"], head_id)
