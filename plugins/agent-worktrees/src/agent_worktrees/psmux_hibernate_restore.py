@@ -177,8 +177,8 @@ def evaluate_worktree_for_restore(
     checkout_blocker: Callable[[str], str | None] = dead_pane_recovery._default_checkout_blocker,
     allow_dead_pane_recovery: bool = False,
     fast_fenced: bool = False,
-    preflight_pids: frozenset[int] | None = None,
     preflight_session_dir_mtime_ns: int | None = None,
+    preflight_bridge_revision: int | None = None,
 ) -> dict[str, Any]:
     """Fail-closed eligibility decision for restoring one worktree's PSMux session."""
     mux_session = sessions.mux_session_name(record.worktree_id)
@@ -238,41 +238,31 @@ def evaluate_worktree_for_restore(
         mux_obs = observe_mux(mux_session)
     except Exception:
         return {**base, "reason": "mux_observation_unverified"}
+    retire_active, _retire_gen, retire_u_inc, retire_u_panes = dead_pane_recovery.retirement_state(seed_yaml)
+    if retire_active: return {**base, "reason": "dead_pane_retirement_in_progress"}
+    if retire_u_inc and mux_obs.status == "present" and mux_obs.incarnation == retire_u_inc and (not retire_u_panes or bool({p.pane_id for p in mux_obs.panes} & set(retire_u_panes))):
+        return {**base, "reason": "dead_pane_retirement_uncertain"}
     dead_mux_info: dict[str, Any] = {}
     if mux_obs.status == "present":
         present_reason, dead_mux_info = dead_pane_recovery.evaluate_restore_present_mux(
             record, mux_obs, snapshot=snapshot, checkout_blocker=checkout_blocker,
-            observe_with_pid=observe_with_pid, allow_dead_pane_recovery=allow_dead_pane_recovery,
-            fast_fenced=fast_fenced, preflight_pids=preflight_pids,
+            observe_with_pid=observe_with_pid, allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=fast_fenced,
         )
-        if present_reason is not None:
-            return {**base, "reason": present_reason}
-    elif mux_obs.status != "absent":
-        return {**base, "reason": "mux_observation_unverified"}
+        if present_reason is not None: return {**base, "reason": present_reason}
+    elif mux_obs.status != "absent": return {**base, "reason": "mux_observation_unverified"}
     liveness = check_liveness(head_id)
-    if liveness == "live":
-        return {**base, "reason": "live_orphaned_cli_head"}
-    if liveness != "dead":
-        return {**base, "reason": "head_liveness_unverified"}
+    if liveness == "live": return {**base, "reason": "live_orphaned_cli_head"}
+    if liveness != "dead": return {**base, "reason": "head_liveness_unverified"}
     if fast_fenced and find_bound_copilots is _default_bound_copilots and find_bridge_worktrees is _default_live_bridge_worktrees:
         scoped_reason = dead_pane_recovery.check_target_session_owners(
             record, head_id, check_liveness=check_liveness,
-            preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns,
+            preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns, preflight_bridge_revision=preflight_bridge_revision,
         )
         if scoped_reason is not None:
-            reason_map = {
-                "active-copilot-owner": "active_owner_present",
-                "active-bridge-owner": "active_bridge_owner_present",
-                "process-owner-unverified": "process_owner_unverified",
-                "bridge-owner-unverified": "bridge_owner_unverified",
-                "owner-evidence-stale-retry-preflight": "owner_evidence_stale_retry_preflight",
-            }
+            reason_map = {"active-copilot-owner": "active_owner_present", "active-bridge-owner": "active_bridge_owner_present", "process-owner-unverified": "process_owner_unverified", "bridge-owner-unverified": "bridge_owner_unverified", "owner-evidence-stale-retry-preflight": "owner_evidence_stale_retry_preflight"}
             return {**base, "reason": reason_map.get(scoped_reason, "process_owner_unverified")}
-        if mux_obs.status == "absent":
-            if new_err := dead_pane_recovery.check_new_checkout_processes(
-                record.worktree_path, worktree_id=record.worktree_id, preflight_pids=preflight_pids,
-            ):
-                return {**base, "reason": "process_owner_unverified" if "unverified" in new_err else "active_owner_present"}
+        if mux_obs.status == "absent" and (occ_err := dead_pane_recovery.check_checkout_occupancy_at_admission(record.worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker)):
+            return {**base, "reason": "process_owner_unverified" if "unverified" in occ_err else "active_owner_present"}
         return {**base, "eligible": True, "reason": "qualified_for_same_head_restore", "head_session_id": head_id, **dead_mux_info}
     registered_sids = [item.session_id for item in (record.sessions or ()) if item.session_id]
     try:
@@ -472,8 +462,8 @@ def restore_worktree_mux(
             except FileNotFoundError:
                 return {"contract": CONTRACT, "ok": False, "restored": False, "dry_run": dry_run, "worktree_id": worktree_id, "reason": "missing_worktree_record"}
             effective_snapshot = snapshot if snapshot is not None else _load_durable_snapshot(worktree_id, project=effective_project or record.repo)
-            preflight_pids = dead_pane_recovery.snapshot_host_pids()
             preflight_mtime = dead_pane_recovery.snapshot_session_state_mtime_ns()
+            preflight_bridge_rev = dead_pane_recovery.snapshot_worktree_bridge_revision(record.worktree_id)
             decision = evaluate_worktree_for_restore(
                 record, yaml_path=yaml_path, snapshot=effective_snapshot,
                 managed_mux_live=managed_mux_live, observe_mux=observe_mux,
@@ -522,7 +512,7 @@ def restore_worktree_mux(
                             has_conversation=has_conversation, find_bound_copilots=find_bound_copilots,
                             find_bridge_worktrees=find_bridge_worktrees, checkout_blocker=checkout_blocker,
                             allow_dead_pane_recovery=allow_dead_pane_recovery, fast_fenced=True,
-                            preflight_pids=preflight_pids, preflight_session_dir_mtime_ns=preflight_mtime,
+                            preflight_session_dir_mtime_ns=preflight_mtime, preflight_bridge_revision=preflight_bridge_rev,
                         ),
                         observe_mux=observe_mux, kill_pane=kill_dead_pane,
                         expected_record=record if use_default_launcher else None,

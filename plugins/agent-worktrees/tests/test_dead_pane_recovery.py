@@ -1328,18 +1328,24 @@ def test_round6_bash_c_refusal_3phase_receipt_target_pinning_and_dry_run_native_
     retained = rstore.get(rec.worktree_id, HEAD_UUID, 101)
     assert retained is not None and retained["state"] == "uncertain" and retained["detail"] == "retire-uncertain"
 
-    # 4. Preflight saw absent, fenced probe sees dead pane -> refuses dead_pane_target_changed_retry_preflight without retiring!
-    seq = iter([Observation("absent"), _dead_obs()])
+    # 4. Preflight saw absent, fenced probe sees a NEW dead pane ($2:200) -> refuses dead_pane_target_changed_retry_preflight without retiring!
+    snap2 = restore.LiveMuxSnapshot(
+        worktree_id=rec.worktree_id, project="demo", worktree_path=rec.worktree_path,
+        mux_session=f"wt-{rec.worktree_id}", session_incarnation="$2:200",
+        head_session_id=HEAD_UUID, head_revision=3, creation_nonce="0123456789abcdef",
+        observed_at=100.0,
+    )
+    seq = iter([Observation("absent"), _dead_obs(incarnation="$2:200")])
     changed = restore.restore_worktree_mux(
         rec.worktree_id,
         resume_epoch=102,
-        snapshot=snap,
+        snapshot=snap2,
         receipts=rstore,
         observe_mux=lambda _s: next(seq),
         kill_dead_pane=lambda *_a: pytest.fail("must not retire unqualified dead pane"),
         launcher=lambda *_a: pytest.fail("must not launch"),
         allow_dead_pane_recovery=True,
-        **common,
+        **{**common, "observe_with_pid": lambda _s: _dead_pid_obs(incarnation="$2:200")},
     )
     assert changed["ok"] is False and changed["reason"] == "dead_pane_target_changed_retry_preflight"
 
@@ -1353,11 +1359,11 @@ def test_round6_bash_c_refusal_3phase_receipt_target_pinning_and_dry_run_native_
         rec.worktree_id,
         resume_epoch=103,
         dry_run=True,
-        snapshot=snap,
+        snapshot=snap2,
         receipts=rstore,
-        observe_mux=lambda _s: _dead_obs(),
+        observe_mux=lambda _s: _dead_obs(incarnation="$2:200"),
         allow_dead_pane_recovery=True,
-        **common,
+        **{**common, "observe_with_pid": lambda _s: _dead_pid_obs(incarnation="$2:200")},
     )
     assert dry_unsup["ok"] is False and dry_unsup["reason"] == "automatic_restore_native_setup_unsupported"
 
@@ -1463,19 +1469,16 @@ def test_round8_atomic_marker_generation_overlap_absent_cutoff_and_scoped_fenced
     assert early is None
 
     # 5. fast_fenced=True uses scoped target-only owner check (ZERO host-wide scans inside .finalize.lock)!
-    from agent_worktrees import procs
-
     monkeypatch.setattr(dpr, "_default_bound_copilots", lambda *_a, **_k: pytest.fail("must not run host-wide bound_copilots under lock"))
     monkeypatch.setattr(dpr, "_default_bridge_worktrees", lambda: pytest.fail("must not run host-wide bridge scan under lock"))
     monkeypatch.setattr(dpr, "_pane_pid_running", lambda _pid: False)
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "empty-session-state")
-    monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
-    monkeypatch.setattr(procs, "_win_enum_pids", lambda strict=True: [100, 200])
     assert dpr.check_dead_pane_recovery_safety(
         rec2, yaml_path=yaml2, resume_target=HEAD_UUID, occupancy=dpr.classify_observation(_dead_obs()),
         check_liveness=lambda _sid: "dead", has_conversation=lambda _sid: True,
+        checkout_blocker=lambda _p: None,
         observe_with_pid=lambda _s: _dead_pid_obs(), check_provenance=lambda _r, _o: None,
-        check_creation_binary=lambda: None, fast_fenced=True, preflight_pids=frozenset({100, 200}),
+        check_creation_binary=lambda: None, fast_fenced=True,
     ) is None
 
 
@@ -1483,7 +1486,7 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    from agent_worktrees import dead_pane_args, locks, procs
+    from agent_worktrees import dead_pane_args, locks
 
     rec, yaml_path = _make_record(tmp_path, wt_id="wt-r9-1234")
     marker = dead_pane_args.retirement_marker_path(yaml_path)
@@ -1546,16 +1549,18 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
         rec, HEAD_UUID, check_liveness=lambda sid: "dead" if sid == HEAD_UUID else "unknown",
     ) is None
 
-    # 5. Missing Windows PID baseline fails closed; late non-Copilot Windows process is caught by delta-PID check!
-    monkeypatch.setattr("platform.system", lambda: "Windows")
-    assert dead_pane_args.check_new_checkout_processes(
-        rec.worktree_path, worktree_id=rec.worktree_id, preflight_pids=None,
-    ) == "checkout-process-unverified"
-    monkeypatch.setattr(procs, "_win_kernel32", lambda: object())
-    monkeypatch.setattr(procs, "_win_enum_pids", lambda strict=True: [100, 200, 77777])
-    monkeypatch.setattr(procs, "_win_read_cwd", lambda _k, pid: (rec.worktree_path, "pwsh.exe") if pid == 77777 else ("", ""))
-    assert dead_pane_args.check_new_checkout_processes(
-        rec.worktree_path, worktree_id=rec.worktree_id, preflight_pids=frozenset({100, 200}),
+    # 5. Existing PID changing its CWD into the checkout between preflight and admission is caught!
+    cwd_state = {"in_checkout": False}
+
+    def _dynamic_blocker(path: str) -> str | None:
+        return "pid 100 (pwsh.exe) cwd inside checkout" if cwd_state["in_checkout"] else None
+
+    assert dead_pane_args.check_checkout_occupancy_at_admission(
+        rec.worktree_path, worktree_id=rec.worktree_id, checkout_blocker=_dynamic_blocker,
+    ) is None
+    cwd_state["in_checkout"] = True
+    assert dead_pane_args.check_checkout_occupancy_at_admission(
+        rec.worktree_path, worktree_id=rec.worktree_id, checkout_blocker=_dynamic_blocker,
     ) == "active-checkout-process"
 
     # 6. Pre-send TCP failure (0 bytes sent) invokes on_confirmed_refused so no false uncertain receipt/marker is left!
@@ -1581,6 +1586,59 @@ def test_round9_invalid_utf8_uncertain_marker_late_unregistered_bridge_detached_
         "wt-presend", "%1", expected_incarnation="$0:100", on_confirmed_refused=_mark_refused,
     ) is False
     assert refused_called == [True]
+
+    # 7. Grouped short flags (-xi, -sp, -vp) are rejected before pane retirement!
+    for grouped in ("-xi", "-sp", "-vp"):
+        assert (
+            dpr.check_prepared_native_arguments(["copilot", f"--resume={HEAD_UUID}", grouped], expected_head=HEAD_UUID)
+            == "unverified-native-arguments-during-dead-pane-recovery"
+        )
+
+    # 8. Bridge writing bridge.lock inside an EXISTING unregistered session dir via session-lock write bumps worktree revision!
+    from agent_worktrees import session_metadata_cli
+
+    existing_unreg = state_dir / "88888888-8888-4888-8888-888888888888"
+    existing_unreg.mkdir(parents=True, exist_ok=True)
+    rev_before = dead_pane_args.snapshot_worktree_bridge_revision(rec.worktree_id)
+    assert rev_before == 0
+    assert session_metadata_cli.cmd_session_lock(argparse.Namespace(
+        action="write", kind="bridge", session=existing_unreg.name,
+        worktree=rec.worktree_id, pid=os.getpid(), json=False,
+    )) == 0
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _s: "dead",
+        preflight_bridge_revision=rev_before,
+    ) == "owner-evidence-stale-retry-preflight"
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _s: "dead",
+    ) == "active-bridge-owner"
+
+    # 9. Uncertain retirement marker left by embody blocks restore-mux preflight AND live restore until pane is absent!
+    with dead_pane_args.retirement_marker(yaml_path, incarnation="$1:100", panes=["%0"]) as r_out:
+        r_out.resolved = False
+    snap = restore.LiveMuxSnapshot(
+        worktree_id=rec.worktree_id, project="demo", worktree_path=rec.worktree_path,
+        mux_session=f"wt-{rec.worktree_id}", session_incarnation="$1:100",
+        head_session_id=HEAD_UUID, head_revision=3, creation_nonce="0123456789abcdef",
+        observed_at=100.0,
+    )
+    blocked = restore.evaluate_worktree_for_restore(
+        rec, yaml_path=yaml_path, snapshot=snap,
+        observe_mux=lambda _s: _dead_obs(), observe_with_pid=lambda _s: _dead_pid_obs(),
+        check_liveness=lambda _s: "dead", has_conversation=lambda _s: True,
+        find_bound_copilots=lambda _w, _p: [], find_bridge_worktrees=lambda: set(),
+        checkout_blocker=lambda _p: None, allow_dead_pane_recovery=True,
+    )
+    assert blocked["eligible"] is False and blocked["reason"] == "dead_pane_retirement_uncertain"
+    # Once the pane is conclusively gone (absent), restore-mux is eligible again!
+    unblocked = restore.evaluate_worktree_for_restore(
+        rec, yaml_path=yaml_path, snapshot=snap,
+        observe_mux=lambda _s: Observation("absent"),
+        check_liveness=lambda _s: "dead", has_conversation=lambda _s: True,
+        find_bound_copilots=lambda _w, _p: [], find_bridge_worktrees=lambda: set(),
+        checkout_blocker=lambda _p: None, allow_dead_pane_recovery=True,
+    )
+    assert unblocked["eligible"] is True
 
 
 

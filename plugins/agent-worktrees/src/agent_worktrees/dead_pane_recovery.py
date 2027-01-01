@@ -59,7 +59,7 @@ from . import (
 from .dead_pane_args import (
     RetirementMarkerError as RetirementMarkerError,
     already_attempted_result as already_attempted_result,
-    check_new_checkout_processes as check_new_checkout_processes,
+    check_checkout_occupancy_at_admission as check_checkout_occupancy_at_admission,
     check_other_namespace_conflict as check_other_namespace_conflict,
     check_prepared_native_arguments as check_prepared_native_arguments,
     check_target_session_owners as check_target_session_owners,
@@ -69,8 +69,8 @@ from .dead_pane_args import (
     retirement_marker as retirement_marker,
     retirement_state as retirement_state,
     retire_for_embody as _retire_for_embody_impl,
-    snapshot_host_pids as snapshot_host_pids,
     snapshot_session_state_mtime_ns as snapshot_session_state_mtime_ns,
+    snapshot_worktree_bridge_revision as snapshot_worktree_bridge_revision,
     supports_automatic_restore as supports_automatic_restore,
 )
 from .session_end_helpers import parse_psmux_major_minor
@@ -504,8 +504,8 @@ def check_dead_pane_recovery_safety(
     check_server_version: Callable[[str, str], str | None] | None = None,
     namespace: str | None = None,
     fast_fenced: bool = False,
-    preflight_pids: frozenset[int] | None = None,
     preflight_session_dir_mtime_ns: int | None = None,
+    preflight_bridge_revision: int | None = None,
 ) -> str | None:
     """Return ``None`` only when retiring a dead occupying PSMux pane is strictly safe."""
     liveness_fn = check_liveness if check_liveness is not None else session_liveness
@@ -592,17 +592,14 @@ def check_dead_pane_recovery_safety(
         if owner_err := check_target_session_owners(
             record, resume_target, check_liveness=liveness_fn,
             preflight_session_dir_mtime_ns=preflight_session_dir_mtime_ns,
+            preflight_bridge_revision=preflight_bridge_revision,
         ):
             return owner_err
         worktree_path = getattr(record, "worktree_path", "")
-        if checkout_blocker is not None:
-            try:
-                if checkout_blocker(worktree_path):
-                    return "active-checkout-process"
-            except Exception:
-                return "checkout-process-unverified"
-        elif new_proc_err := check_new_checkout_processes(worktree_path, worktree_id=record.worktree_id, preflight_pids=preflight_pids):
-            return new_proc_err
+        if occ_err := check_checkout_occupancy_at_admission(
+            worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker,
+        ):
+            return occ_err
         return None
     registered_sids = [
         item.session_id for item in (getattr(record, "sessions", None) or ()) if item.session_id
@@ -855,7 +852,6 @@ def evaluate_restore_present_mux(
     observe_with_pid: Callable[[str], Observation] | None = None,
     check_creation_binary: Callable[[], str | None] | None = None,
     namespace: str | None = None, allow_dead_pane_recovery: bool = False, fast_fenced: bool = False,
-    preflight_pids: frozenset[int] | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     """Classify a ``present`` PSMux observation for ``restore-mux`` (fail-closed)."""
     occupancy = classify_observation(mux_obs)
@@ -916,32 +912,10 @@ def evaluate_restore_present_mux(
         return "mux_already_live", {}
     if pid_reason is not None:
         return "mux_observation_unverified", {}
-    if fast_fenced:
-        if checkout_blocker is not _default_checkout_blocker:
-            try:
-                if checkout_blocker(record.worktree_path):
-                    return "active_owner_present", {}
-            except Exception:
-                return "process_owner_unverified", {}
-        elif new_err := check_new_checkout_processes(record.worktree_path, worktree_id=record.worktree_id, preflight_pids=preflight_pids):
-            return ("process_owner_unverified" if "unverified" in new_err else "active_owner_present"), {}
-    else:
-        try:
-            blocker = checkout_blocker(record.worktree_path)
-        except Exception:
-            return "process_owner_unverified", {}
-        if blocker:
-            return "active_owner_present", {}
-        if checkout_blocker is _default_checkout_blocker:
-            assoc_blocker = _associated_unreadable_process_blocker(
-                record.worktree_path, worktree_id=record.worktree_id,
-            )
-            if assoc_blocker:
-                return (
-                    "process_owner_unverified"
-                    if "unreadable" in assoc_blocker or "unverified" in assoc_blocker
-                    else "active_owner_present"
-                ), {}
+    if occ_err := check_checkout_occupancy_at_admission(
+        record.worktree_path, worktree_id=record.worktree_id, checkout_blocker=checkout_blocker,
+    ):
+        return ("process_owner_unverified" if "unverified" in occ_err else "active_owner_present"), {}
     return None, {
         "dead_mux_incarnation": occupancy.incarnation,
         "dead_mux_panes": list(occupancy.pane_ids),

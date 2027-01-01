@@ -175,6 +175,8 @@ def check_prepared_native_arguments(
             if index + 1 >= len(native_args):
                 return "unverified-native-arguments-during-dead-pane-recovery"
             index += 1
+        elif token.startswith("-") and not token.startswith("--") and len(token) > 2 and not sep:
+            return "unverified-native-arguments-during-dead-pane-recovery"
         elif not token.startswith("-"):
             return "startup-prompt-disallowed-during-dead-pane-recovery"
         index += 1
@@ -352,6 +354,50 @@ def retirement_marker(
             pass
 
 
+def _bridge_owner_rev_path(worktree_id: str) -> Path:
+    from . import sessions
+
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", worktree_id)
+    return sessions._session_state_dir() / ".worktree-bridge-owners" / f"{safe}.json"
+
+
+def record_worktree_bridge_owner_revision(worktree_id: str, session_id: str, pid: int) -> None:
+    """Bump the O(1) worktree-scoped Bridge ownership revision whenever ``session-lock write`` claims a worktree."""
+    if not worktree_id or not session_id or pid <= 0:
+        return
+    path = _bridge_owner_rev_path(worktree_id)
+    prev = 0
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict) and type(existing.get("revision")) is int and existing["revision"] >= 0:
+            prev = int(existing["revision"])
+    except (FileNotFoundError, OSError, UnicodeError, ValueError):
+        prev = 0
+    try:
+        _atomic_write_json(
+            path,
+            {"revision": prev + 1, "worktree_id": worktree_id, "session_id": session_id, "pid": pid, "updated_at": time.time()},
+        )
+    except RetirementMarkerError:
+        pass
+
+
+def snapshot_worktree_bridge_revision(worktree_id: str) -> int | None:
+    """Read the O(1) worktree-scoped Bridge ownership revision (0 if absent, None if unreadable)."""
+    if not worktree_id:
+        return 0
+    path = _bridge_owner_rev_path(worktree_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or type(data.get("revision")) is not int or data["revision"] < 0:
+        return None
+    return int(data["revision"])
+
+
 def snapshot_session_state_mtime_ns() -> int | None:
     """Single O(1) ``stat()`` of ``session-state`` dir to detect any new unregistered session/Bridge dir."""
     from . import sessions
@@ -365,17 +411,61 @@ def snapshot_session_state_mtime_ns() -> int | None:
         return None
 
 
+def _check_single_bridge_lock(lock_path: Path) -> str | None:
+    from . import locks
+
+    try:
+        raw = lock_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return "bridge-owner-unverified"
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return "bridge-owner-unverified"
+    if (
+        not isinstance(data, dict)
+        or type(data.get("pid")) is not int
+        or data["pid"] <= 0
+        or not isinstance(data.get("worktree_id"), str)
+        or not data["worktree_id"]
+    ):
+        return "bridge-owner-unverified"
+    if locks.lock_is_running(data):
+        return "active-bridge-owner"
+    return None
+
+
 def check_target_session_owners(
     record: Any,
     head_id: str | None,
     *,
     check_liveness: Any,
     preflight_session_dir_mtime_ns: int | None = None,
+    preflight_bridge_revision: int | None = None,
 ) -> str | None:
-    """O(1) target-session ownership + session-dir mtime change check safe inside ``.finalize.lock``."""
-    from . import locks, sessions
+    """O(1) target-session ownership + worktree-scoped Bridge revision check safe inside ``.finalize.lock``."""
+    from . import sessions
 
     state_dir = sessions._session_state_dir()
+    if preflight_bridge_revision is not None:
+        current_rev = snapshot_worktree_bridge_revision(record.worktree_id)
+        if current_rev is None or current_rev != preflight_bridge_revision:
+            return "owner-evidence-stale-retry-preflight"
+    # Also check the latest worktree-scoped Bridge claim's lock directly if present!
+    rev_path = _bridge_owner_rev_path(record.worktree_id)
+    try:
+        rev_data = json.loads(rev_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        rev_data = None
+    except (OSError, UnicodeError, ValueError):
+        return "bridge-owner-unverified"
+    if isinstance(rev_data, dict):
+        claimed_sid = rev_data.get("session_id")
+        if isinstance(claimed_sid, str) and claimed_sid:
+            if err := _check_single_bridge_lock(state_dir / claimed_sid / "bridge.lock"):
+                return err
     if preflight_session_dir_mtime_ns is not None:
         current_mtime = snapshot_session_state_mtime_ns()
         if current_mtime is None or current_mtime != preflight_session_dir_mtime_ns:
@@ -391,78 +481,30 @@ def check_target_session_owners(
                 return "active-copilot-owner"
             if state != "dead":
                 return "process-owner-unverified"
-        lock_path = state_dir / candidate / "bridge.lock"
-        try:
-            raw = lock_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            continue
-        except (OSError, UnicodeError):
-            return "bridge-owner-unverified"
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return "bridge-owner-unverified"
-        if (
-            not isinstance(data, dict)
-            or type(data.get("pid")) is not int
-            or data["pid"] <= 0
-            or not isinstance(data.get("worktree_id"), str)
-            or not data["worktree_id"]
-        ):
-            return "bridge-owner-unverified"
-        if locks.lock_is_running(data):
-            return "active-bridge-owner"
+        if err := _check_single_bridge_lock(state_dir / candidate / "bridge.lock"):
+            return err
     return None
 
 
-def snapshot_host_pids() -> frozenset[int] | None:
-    """Cheap ~0.2ms Windows PID set snapshot for delta checkout-process revalidation at admission."""
-    import platform
-
-    if platform.system() != "Windows":
-        return None
-    from . import procs
-
-    try:
-        return frozenset(procs._win_enum_pids(strict=True))
-    except OSError:
-        return None
-
-
-def check_new_checkout_processes(
+def check_checkout_occupancy_at_admission(
     worktree_path: str,
     *,
     worktree_id: str,
-    preflight_pids: frozenset[int] | None,
+    checkout_blocker: Any = None,
 ) -> str | None:
-    """Check ONLY Windows PIDs spawned since preflight; fail closed if no Windows PID baseline exists."""
-    import platform
+    """Revalidate actual checkout occupancy at admission (catches existing PIDs that ``cd`` into checkout)."""
+    from . import dead_pane_recovery, procs
 
-    if platform.system() != "Windows":
-        return None
-    if preflight_pids is None:
-        return "checkout-process-unverified"
-    from . import dead_pane_recovery, procs, windows_process_census
-
-    norm_path = os.path.normcase(os.path.abspath(worktree_path))
-    wt_token = worktree_id.casefold()
-    self_pid = os.getpid()
+    blocker_fn = checkout_blocker if checkout_blocker is not None else procs.checkout_retirement_blocker
     try:
-        k32 = procs._win_kernel32()
-        current_pids = procs._win_enum_pids(strict=True)
-    except OSError:
-        return "checkout-process-unverified"
-    for pid in current_pids:
-        if pid == self_pid or pid in preflight_pids:
-            continue
-        cwd, _exe = procs._win_read_cwd(k32, pid)
-        if cwd and procs._is_under(cwd, norm_path):
+        if blocker_fn(worktree_path):
             return "active-checkout-process"
-        if not cwd:
-            cmd = (windows_process_census.command_line(pid) or "").casefold()
-            if cmd and (wt_token in cmd or norm_path.casefold() in cmd):
-                if dead_pane_recovery._pane_pid_running(pid):
-                    return "checkout-process-unverified"
+    except Exception:
+        return "checkout-process-unverified"
+    if checkout_blocker is None or checkout_blocker is procs.checkout_retirement_blocker or checkout_blocker is dead_pane_recovery._default_checkout_blocker:
+        assoc = dead_pane_recovery._associated_unreadable_process_blocker(worktree_path, worktree_id=worktree_id)
+        if assoc:
+            return "checkout-process-unverified" if "unreadable" in assoc or "unverified" in assoc else "active-checkout-process"
     return None
 
 
