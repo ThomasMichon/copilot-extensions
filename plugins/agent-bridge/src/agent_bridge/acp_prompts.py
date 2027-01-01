@@ -40,7 +40,7 @@ class AcpPromptMixin:
 
         async with client._prompt_lock:
             client._reset_buffers()
-            client._cancel_out_of_turn(persist=False)
+            client._cancel_out_of_turn()
             client._prompt_in_flight = True
             try:
                 result = await (

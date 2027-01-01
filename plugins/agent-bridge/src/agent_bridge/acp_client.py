@@ -849,12 +849,15 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                 raw_input=raw_input,
             )
             self._tool_calls[update.tool_call_id] = tc
-            self._activity.pending_tool_starts[tc.tool_call_id] = (tc.title, raw_input)
-            sub_fields = self._subagent_attr.tool_call_fields(update)
+            terminal_start = tc.status.lower() in _TERMINAL_TOOL_STATUSES
+            if not terminal_start:
+                self._activity.pending_tool_starts[tc.tool_call_id] = (tc.title, raw_input)
+            sub_fields = self._subagent_attr.tool_call_fields(update, settled=terminal_start)
             if not self._prompt_in_flight and not self._loading_session and not sub_fields:
                 self._out_of_turn.note_tool_start(
                     tc.tool_call_id, title=tc.title, kind=tc.kind, status=tc.status,
-                    raw_input=raw_input, emit=self._emit, on_fire=self._on_out_of_turn_timer,
+                    raw_input=raw_input, terminal=terminal_start,
+                    emit=self._emit, on_fire=self._on_out_of_turn_timer,
                 )
             self._emit("tool_call_start", {
                 "tool_call_id": tc.tool_call_id,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,6 +40,7 @@ from agent_bridge.events import EventLog
 from agent_bridge.models import AttentionReason
 from agent_bridge.render import StreamRenderer
 from agent_bridge.result_snapshot import _latest_result, _TextBudget
+from agent_bridge.session_activity import evaluate_session_quiescence
 from agent_bridge.session_host.acp_adapter import open_acp_streams
 from agent_bridge.session_observations import _KINDS as OBSERVATION_KINDS
 from agent_remote_driver.session_host.client import SessionHostClient
@@ -684,8 +686,9 @@ async def test_superseded_out_of_turn_flushes_at_lower_index_than_next_explicit_
         assert explicit_idx == 1
 
         # Explicit turn completes with end_turn -> result_snapshot MUST show explicit turn 1, not 0!
-        db.create_turn(sid, explicit_idx, "new explicit prompt", 105.0)
-        db.update_turn(sid, explicit_idx, response_text="fresh explicit answer", stop_reason="end_turn", completed_at=106.0)
+        now = time.time()
+        db.create_turn(sid, explicit_idx, "new explicit prompt", now + 1.0)
+        db.update_turn(sid, explicit_idx, response_text="fresh explicit answer", stop_reason="end_turn", completed_at=now + 2.0)
         field, _ = _latest_result(db, sid, _TextBudget(limit=8000))
         assert field.availability == "available"
         assert field.value is not None
@@ -962,3 +965,171 @@ def test_persist_untracked_turn_v2_returns_none_when_shared_db_absent_or_readonl
         assert idx == 0
     finally:
         reg.close()
+
+
+@pytest.mark.asyncio
+async def test_late_chunk_in_admission_to_send_gap_is_preserved_without_shadowing_explicit_turn(
+    tmp_path: Path,
+) -> None:
+    """Late out-of-turn output arriving after turn reservation but before send_prompt is persisted and does not shadow."""
+    db = Database(tmp_path / "gap.db")
+    try:
+        sid = "sess-gap"
+        db.create_session(sid, "w", "container:w", "/workspaces/app", "local", "running", 100.0)
+        # Explicit turn 0 is reserved (started_at=100.0, completed_at=NULL).
+        db.create_turn(sid, 0, "new explicit prompt", 100.0)
+        fake_session = SimpleNamespace(session_id=sid, turn_count=1)
+        events: list[tuple[str, dict[str, Any]]] = []
+        client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+        client._out_of_turn_settle_delay = 5.0
+        client.set_untracked_turn_recorder(
+            lambda rec: persist_untracked_turn_legacy(db, fake_session, rec)
+        )
+
+        # Late out-of-turn chunk arrives in the admission-to-send gap before send_prompt().
+        client._handle_session_update(_msg("late chunk before send_prompt"))
+        # send_prompt() flushes with default persist=True; output is preserved at index 1
+        # with completed_at strictly before open explicit turn 0's started_at.
+        client._cancel_out_of_turn()
+        saved_late = db.get_turn(sid, 1)
+        assert saved_late is not None
+        assert saved_late["response_text"] == "late chunk before send_prompt"
+        assert saved_late["completed_at"] < 100.0
+        assert any(et == "untracked_activity" and d.get("persisted") is True for et, d in events)
+
+        # Explicit turn 0 then completes at 105.0 -> result_snapshot returns turn 0, NOT turn 1!
+        db.update_turn(sid, 0, response_text="explicit answer", stop_reason="end_turn", completed_at=105.0)
+        field, _ = _latest_result(db, sid, _TextBudget(limit=8000))
+        assert field.availability == "available"
+        assert field.value is not None
+        assert field.value["turn_index"] == 0
+        assert field.value["text"] == "explicit answer"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_v2_replay_during_connect_after_explicit_reservation_does_not_shadow_explicit_turn(
+    tmp_path: Path,
+) -> None:
+    """Retained root output replayed during v2 connect() persists before open explicit turn in result_snapshot."""
+    db = Database(tmp_path / "v2_connect_replay.db")
+    reg = SessionRegistryStore(tmp_path / "v2_connect_reg.db")
+    try:
+        sid = "sess-v2-connect"
+        db.create_session(sid, "w", "container:w", "/workspaces/app", "local", "running", 200.0)
+        reg.upsert(
+            session_id=sid,
+            venue_id="local",
+            secret_hex="ef" * 32,
+            cwd="/workspaces/app",
+            state=SessionState.RUNNING,
+            metadata={"name": "v2-connect"},
+        )
+        # Explicit turn 0 is reserved and written to shared turns (started_at=200.0, completed_at=NULL).
+        explicit_idx, _ = reg.allocate_turn_index(sid, prompt="explicit turn")
+        assert explicit_idx == 0
+        db.create_turn(sid, 0, "explicit turn", 200.0)
+
+        # During connect(), retained root output + session.idle replays and persists at v2 index 1.
+        client = AcpClient()
+        client._acp_session_id = "native-v2-connect"
+        client._out_of_turn_settle_delay = 5.0
+        client.set_untracked_turn_recorder(lambda rec: persist_untracked_turn_v2(reg, db, sid, rec))
+        client._handle_session_update(_msg("retained old output"))
+        client._subagent_attr.handle_raw_event({
+            "sessionId": "native-v2-connect",
+            "type": "session.idle",
+            "data": {},
+        })
+
+        replayed = db.get_turn(sid, 1)
+        assert replayed is not None
+        assert replayed["response_text"] == "retained old output"
+        assert replayed["completed_at"] < 200.0
+
+        # Explicit turn 0 finishes at 205.0 -> latest result MUST be turn 0!
+        db.update_turn(sid, 0, response_text="fresh v2 answer", stop_reason="end_turn", completed_at=205.0)
+        field, _ = _latest_result(db, sid, _TextBudget(limit=8000))
+        assert field.availability == "available"
+        assert field.value is not None
+        assert field.value["turn_index"] == 0
+        assert field.value["text"] == "fresh v2 answer"
+    finally:
+        reg.close()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_open_tool_only_bracket_stays_non_quiescent_between_terminal_tool_and_finalization() -> None:
+    """Between terminal root tool progress and finalization, open out-of-turn bracket stays non-quiescent."""
+    client = AcpClient()
+    client._out_of_turn_settle_delay = 0.08
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call",
+        tool_call_id="tc-gap",
+        title="bash",
+        kind="execute",
+        status="pending",
+        raw_input={"command": "echo step1"},
+    ))
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id="tc-gap",
+        status="completed",
+        content=[ContentToolCallContent(type="content", content=TextContentBlock(type="text", text="step1"))],
+    ))
+    session_stub = SimpleNamespace(
+        session_id="sess-gap-quiescence",
+        status=SimpleNamespace(value="idle"),
+        client=client,
+        event_log=None,
+        public_state=lambda: ("idle", True, "idle"),
+    )
+    # Before settle timer fires, bracket is still open (awaiting possible follow-up text) -> NOT quiescent!
+    q_mid = evaluate_session_quiescence(session_stub, None)
+    assert q_mid.quiescent is False
+    assert "out_of_turn_continuation" in q_mid.busy_reasons
+
+    # Once settle timer finalizes the bracket, quiescence restores cleanly.
+    await asyncio.sleep(0.15)
+    assert client._out_of_turn_open is False
+    q_done = evaluate_session_quiescence(session_stub, None)
+    assert q_done.quiescent is True
+
+
+@pytest.mark.asyncio
+async def test_terminal_tool_call_start_is_immediately_settled_and_does_not_block_completion() -> None:
+    """A ToolCallStart already carrying terminal status ('completed'/'failed') settles cleanly on session.idle."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    persisted: list[UntrackedTurnRecord] = []
+
+    def _rec(r: UntrackedTurnRecord) -> int:
+        persisted.append(r)
+        return 0
+
+    client = AcpClient(on_event=lambda et, d: events.append((et, dict(d))))
+    client._acp_session_id = "native-term-start"
+    client._out_of_turn_settle_delay = 5.0
+    client.set_untracked_turn_recorder(_rec)
+
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call",
+        tool_call_id="tc-done-at-start",
+        title="bash",
+        kind="execute",
+        status="completed",
+        raw_input={"command": "true"},
+    ))
+    assert "tc-done-at-start" not in client._activity.pending_tool_starts
+    assert client._out_of_turn.has_active_tools is False
+
+    client._subagent_attr.handle_raw_event({
+        "sessionId": "native-term-start",
+        "type": "session.idle",
+        "data": {},
+    })
+    assert client._out_of_turn_open is False
+    assert len(persisted) == 1
+    assert persisted[0].tool_call_count == 1
+    assert any(et == "turn_complete" and d.get("untracked") is True for et, d in events)

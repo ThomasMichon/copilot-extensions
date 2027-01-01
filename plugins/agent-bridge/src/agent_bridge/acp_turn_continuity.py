@@ -212,18 +212,6 @@ class OutOfTurnTracker:
         return bool(self._active_tool_ids)
 
     @property
-    def is_live_continuation(self) -> bool:
-        """True while active out-of-turn root work is still running or text streamed."""
-        if not self.open:
-            return False
-        return bool(
-            self._message_chunks > 0
-            or self._thought_chunks_count > 0
-            or self._active_tool_ids
-            or not self._tool_calls
-        )
-
-    @property
     def has_output(self) -> bool:
         return (
             self._message_chunks > 0
@@ -351,6 +339,7 @@ class OutOfTurnTracker:
         kind: str,
         status: str,
         raw_input: Any,
+        terminal: bool = False,
         emit: Callable[[str, dict[str, Any]], None],
         on_fire: Callable[[int], None],
     ) -> None:
@@ -358,7 +347,10 @@ class OutOfTurnTracker:
         if loop is None:
             return
         if tool_call_id:
-            self._active_tool_ids.add(tool_call_id)
+            if terminal:
+                self._active_tool_ids.discard(tool_call_id)
+            else:
+                self._active_tool_ids.add(tool_call_id)
             if tool_call_id in self._tool_calls or len(self._tool_calls) < _MAX_UNTRACKED_TOOL_CALLS:
                 self._tool_calls[tool_call_id] = {
                     "tool_call_id": tool_call_id,
@@ -724,6 +716,23 @@ def bind_legacy_untracked_recorder(db: Any, session: Any, client: _T) -> _T:
     return client
 
 
+def _effective_untracked_completed_at(db: Any, session_id: str, record: UntrackedTurnRecord) -> float:
+    """Order pre-explicit untracked output strictly before any open explicit turn."""
+    completed_at = record.completed_at
+    try:
+        rows = db.execute_read(
+            "SELECT MIN(started_at) AS min_started FROM turns "
+            "WHERE session_id=? AND completed_at IS NULL",
+            (session_id,),
+        )
+        raw_min = rows[0]["min_started"] if rows else None
+        if isinstance(raw_min, (int, float)) and completed_at >= float(raw_min):
+            return float(raw_min) - 1e-6
+    except Exception:
+        pass
+    return completed_at
+
+
 def persist_untracked_turn_legacy(
     db: Any,
     session: Any,
@@ -745,6 +754,7 @@ def persist_untracked_turn_legacy(
         mem_next = int(getattr(session, "turn_count", 0))
         turn_index = max(db_next, mem_next)
         tc_json = json.dumps(record.tool_calls) if record.tool_calls else None
+        completed_at = _effective_untracked_completed_at(db, session_id, record)
         db.execute_write(
             "INSERT INTO turns "
             "(session_id, turn_index, prompt, response_text, thought_text, "
@@ -759,7 +769,7 @@ def persist_untracked_turn_legacy(
                 record.stop_reason,
                 tc_json,
                 record.started_at,
-                record.completed_at,
+                completed_at,
             ),
         )
         session.turn_count = turn_index + 1
@@ -828,6 +838,7 @@ def persist_untracked_turn_v2(
         if ensure_session_row is not None:
             ensure_session_row(legacy_db)
         tc_json = json.dumps(record.tool_calls) if record.tool_calls else None
+        completed_at = _effective_untracked_completed_at(legacy_db, session_id, record)
         legacy_db.execute_write(
             "INSERT OR IGNORE INTO turns "
             "(session_id, turn_index, prompt, response_text, thought_text, "
@@ -842,7 +853,7 @@ def persist_untracked_turn_v2(
                 record.stop_reason,
                 tc_json,
                 record.started_at,
-                record.completed_at,
+                completed_at,
             ),
         )
         return int(turn_index)
