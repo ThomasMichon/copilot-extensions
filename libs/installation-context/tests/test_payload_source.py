@@ -3130,3 +3130,67 @@ def test_bash_single_capped_ledger_read_fallback_reuse_and_launch_comparison(
     assert w_big <= max(w_st * 2.0, w_st + 5.0)
     assert w_co <= max(w_st * 2.0, w_st + 5.0)
 
+
+def test_nested_ledger_verifies_embedded_settings_path_in_python_and_bash(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    """Nested ledger entries whose embedded settings_path differs from the map key or is relative
+    must be rejected in BOTH Python and Bash, while matching absolute paths resolve."""
+    copilot, payload, _project, durable, main_mp, env = _seed_standing_main_fixture(tmp_path)
+    inplace_payload = main_mp / "plugins" / "agent-worktrees"
+    stamped = {"source": {"source": "directory", "path": main_mp.as_posix()}}
+    sp = copilot / "settings.json"
+    _write_json(sp, {"extraKnownMarketplaces": {"copilot-extensions": stamped}})
+    sp_key = os.path.normcase(os.path.normpath(os.path.abspath(str(sp))))
+    other_sp = tmp_path / "other-profile" / ".copilot" / "settings.json"
+    fork_prior = {"source": {"source": "github", "repo": "ExampleOrg/copilot-extensions"}}
+    ledger = durable / "agent-worktrees" / "promoted-user-marketplace.json"
+
+    for bad_path in (str(other_sp), "relative/settings.json", str(copilot / ".." / ".copilot" / "settings.json")):
+        _write_json(
+            ledger,
+            {
+                "schema": "copilot-extensions.promoted-user-marketplace",
+                "version": 1,
+                "entries": {
+                    sp_key: {
+                        "settings_path": bad_path,
+                        "had_prior": True,
+                        "prior_value": fork_prior,
+                        "stamped_value": stamped,
+                        "pending": False,
+                    },
+                },
+            },
+        )
+        for tgt in (payload, inplace_payload):
+            for runner, rc, out, err in _run_resolve_entrypoints(
+                payload=tgt, copilot=copilot, durable=durable, project=None, env=env,
+            ):
+                assert rc == 0, f"{runner} failed on mismatched settings_path {bad_path!r}: {err}"
+                assert json.loads(out)["source"]["kind"] == "directory", (runner, bad_path, out)
+
+    _write_json(
+        ledger,
+        {
+            "schema": "copilot-extensions.promoted-user-marketplace",
+            "version": 1,
+            "entries": {
+                sp_key: {
+                    "settings_path": str(sp),
+                    "had_prior": True,
+                    "prior_value": fork_prior,
+                    "stamped_value": stamped,
+                    "pending": False,
+                },
+            },
+        },
+    )
+    for tgt in (payload, inplace_payload):
+        for runner, rc, out, err in _run_resolve_entrypoints(
+            payload=tgt, copilot=copilot, durable=durable, project=None, env=env,
+        ):
+            assert rc == 0, f"{runner} failed on matching settings_path: {err}"
+            assert json.loads(out)["source"]["canonical"] == "github:exampleorg/copilot-extensions", runner
+
+

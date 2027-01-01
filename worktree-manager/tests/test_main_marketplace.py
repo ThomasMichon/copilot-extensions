@@ -1815,12 +1815,18 @@ def test_mirror_repo_guard_and_recovery_source_lease_reuse(
     saved_ledger = ledger_p.read_bytes()
     ledger_p.unlink()
     real_archive = main_marketplace._git_archive
+    real_inc = main_marketplace._try_incremental_diff
+
+    def stamp_during_inc(co: Path, tgt: Path, stp: Path, cm: str, *, deadline: float | None = None) -> Any:
+        ledger_p.write_bytes(saved_ledger)
+        return real_inc(co, tgt, stp, cm, deadline=deadline)
 
     def stamp_during_archive(co: Path, cm: str, *, deadline: float | None = None) -> bytes:
         ledger_p.write_bytes(saved_ledger)
         return real_archive(co, cm, deadline=deadline)
 
     with monkeypatch.context() as scoped:
+        scoped.setattr(main_marketplace, "_try_incremental_diff", stamp_during_inc)
         scoped.setattr(main_marketplace, "_git_archive", stamp_during_archive)
         with pytest.raises(promoted_footprint.PromotedFootprintError, match="mismatched repository"):
             main_marketplace.sync_main_marketplace(
@@ -4567,6 +4573,227 @@ def test_deferred_mirror_publication_disables_promoted_footprint_on_engine_hando
     assert len(captured_envs) == 1 and captured_envs[0] is not None
     assert captured_envs[0].get(pf_mod.OVERRIDE_DISABLE_ENV) == "1"
     assert "COPILOT_EXTENSIONS_STANDING_MAIN_HANDOFF" not in captured_envs[0]
+
+
+def test_rollback_reloads_cached_map_together_and_cas_removes_only_settled_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reloading the ledger during profile A must refresh cached_entries alongside ledger_tok
+    so profile B uses its updated entry, and final removal must preserve newer records via CAS."""
+    import contextlib
+    from typing import Any
+    from worktree_manager import _promoted_user_settings_rollback as rb
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("legacy\n", encoding="utf-8")
+
+    prof_a = home / "prof-a" / ".copilot"
+    prof_b = home / "prof-b" / ".copilot"
+    prof_a.mkdir(parents=True)
+    prof_b.mkdir(parents=True)
+    sp_a, sp_b = prof_a / "settings.json", prof_b / "settings.json"
+    stamp_old = {"source": {"source": "directory", "path": (suite / "main-marketplace").as_posix()}}
+    stamp_new = {"source": {"source": "directory", "path": (suite / "main-marketplace-v2").as_posix()}}
+    prior_a = {"source": {"source": "github", "repo": "OrgA/copilot-extensions"}}
+    prior_b_old = {"source": {"source": "github", "repo": "OrgBOld/copilot-extensions"}}
+    prior_b_new = {"source": {"source": "github", "repo": "OrgBNew/copilot-extensions"}}
+    sp_a.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": stamp_old}}) + "\n", encoding="utf-8")
+    sp_b.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": stamp_new}}) + "\n", encoding="utf-8")
+
+    key_a = rb._normalize_settings_key(sp_a)
+    key_b = rb._normalize_settings_key(sp_b)
+    ledger = rb.user_ledger_path(suite)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    entry_a = {"settings_path": str(sp_a), "had_prior": True, "prior_value": prior_a, "stamped_value": stamp_old, "pending": False}
+    entry_b_old = {"settings_path": str(sp_b), "had_prior": True, "prior_value": prior_b_old, "stamped_value": stamp_old, "pending": False}
+    entry_b_new = {"settings_path": str(sp_b), "had_prior": True, "prior_value": prior_b_new, "stamped_value": stamp_new, "pending": False}
+    entry_a_newer = {**entry_a, "stamped_value": stamp_new}
+    ledger.write_text(
+        json.dumps({"schema": rb.USER_LEDGER_SCHEMA, "version": 1, "entries": {key_a: entry_a, key_b: entry_b_old}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    real_lock = rb._settings_mutation_lock
+    mutated = {"b": False, "a_after": False}
+
+    @contextlib.contextmanager
+    def _racing_lock(path: Path, *, timeout: float = 5.0) -> Any:
+        if path == sp_a and not mutated["b"]:
+            # Update ledger before profile A checks cur_tok -> forces reload on profile A.
+            mutated["b"] = True
+            ledger.write_text(
+                json.dumps({"schema": rb.USER_LEDGER_SCHEMA, "version": 1, "entries": {key_a: entry_a, key_b: entry_b_new}}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        with real_lock(path, timeout=timeout):
+            yield
+        if path == sp_a and not mutated["a_after"]:
+            # After profile A releases its settings lock, a newer stamp writes a newer record for A.
+            mutated["a_after"] = True
+            cur = json.loads(ledger.read_text(encoding="utf-8"))
+            cur["entries"][key_a] = entry_a_newer
+            ledger.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(rb, "_settings_mutation_lock", _racing_lock)
+    out = rb.rollback_user_global_marketplace_from_ledger(home)
+    assert out["status"] == "ok", out
+    # Profile B MUST restore prior_b_new (from the reloaded map), NOT stale prior_b_old.
+    assert json.loads(sp_b.read_text(encoding="utf-8"))["extraKnownMarketplaces"]["copilot-extensions"] == prior_b_new
+    # CAS removal MUST preserve entry_a_newer while removing settled key_b.
+    remaining = json.loads(ledger.read_text(encoding="utf-8"))["entries"]
+    assert key_b not in remaining
+    assert remaining[key_a]["stamped_value"] == stamp_new
+
+
+def test_engine_origin_rejects_duplicate_keys_in_user_settings(tmp_path: Path) -> None:
+    """engine_origin must reject duplicate keys in settings.json/settings.local.json before
+    using ledger provenance."""
+    from worktree_manager import engine_origin as eo
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    copilot = home / ".copilot"
+    copilot.mkdir(parents=True)
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    mp = suite / "main-marketplace"
+    mp.mkdir(parents=True)
+    (mp / ".local-promotion-in-progress.json").write_text("{}", encoding="utf-8")
+    desc = {"source": "directory", "path": mp.as_posix()}
+
+    dup_json = (
+        '{"extraKnownMarketplaces": {"copilot-extensions": '
+        f'{json.dumps({"source": desc})}, "copilot-extensions": {json.dumps({"source": desc})}}}}}\n'
+    ).replace("}}}}", "}}}")
+    (copilot / "settings.json").write_text(dup_json, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        eo._registrations(copilot)
+
+    assert (
+        eo._interrupted_main_marketplace_logical_source(
+            object(), copilot, "copilot-extensions", desc, environment={"HOME": str(home), "USERPROFILE": str(home)},
+        )
+        is None
+    )
+
+
+def test_incompatible_cache_cleanup_persists_pending_delete_before_unlink_and_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both _revert_incompatible_stamp and _revert_restamp_for_incompatible_cache must persist
+    pending_delete before unlinking a newly created settings.json, and retries/rollback must
+    settle that marker without losing any prior record."""
+    from typing import Any
+    from agent_worktrees import _promoted_user_settings as pus
+    from agent_worktrees import checkout_durability
+    from worktree_manager import _promoted_user_settings_rollback as rb
+    from worktree_manager import _promoted_user_settings_rollback_undo as rbu
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    copilot = home / ".copilot"
+    copilot.mkdir(parents=True)
+    suite.mkdir(parents=True)
+    sp = copilot / "settings.json"
+    mp = suite / "main-marketplace"
+    desired = {"source": {"source": "directory", "path": mp.as_posix()}}
+
+    # Part A: _revert_incompatible_stamp crashes after unlink, with a prior_entry present.
+    sp.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": desired}}) + "\n", encoding="utf-8")
+    prior_rec = pus._ledger_rec(
+        sp, True, {"source": {"source": "github", "repo": "ExampleOrg/copilot-extensions"}}, desired,
+        existed_before=True, had_mps_key_before=True,
+    )
+    stamped_rec = pus._ledger_rec(sp, False, None, desired, existed_before=False, had_mps_key_before=False)
+    pus._update_user_ledger_entry(suite, sp, stamped_rec, lock_timeout=5.0)
+
+    def _boom_dir(_p: Path) -> None:
+        raise RuntimeError("crash after unlink")
+
+    monkeypatch.setattr(checkout_durability, "directory", _boom_dir)
+    with pytest.raises(RuntimeError, match="crash after unlink"):
+        pus._revert_incompatible_stamp(
+            suite, sp, desired=desired, had_prior=False, prior_value=None,
+            had_mps_key_before=False, existed_before=False, prior_entry=prior_rec, lock_timeout=5.0,
+        )
+    assert not sp.exists()
+    mid_entry = pus._read_user_ledger_entry(suite, sp, lock_timeout=5.0)
+    assert mid_entry is not None
+    assert mid_entry.get("pending_delete") is True
+    assert mid_entry.get("restore_entry") == prior_rec
+
+    # Legacy rollback settles pending_delete by restoring prior_rec (never losing it).
+    monkeypatch.undo()
+    (suite / "install-footprint").write_text("legacy\n", encoding="utf-8")
+    rb_res = rb.rollback_user_global_marketplace_from_ledger(home)
+    assert rb_res["results"][0]["action"] == "pending_unavailable_settings"
+    after_entry = rb._read_ledger_entries_unlocked(suite)[rb._normalize_settings_key(sp)]
+    assert after_entry == prior_rec
+
+    # Without prior_entry, legacy rollback retires pending_delete cleanly as "retired".
+    pus._update_user_ledger_entry(suite, sp, {**stamped_rec, "pending_delete": True}, lock_timeout=5.0)
+    rb_clean = rb.rollback_user_global_marketplace_from_ledger(home)
+    assert rb_clean["status"] == "ok"
+    assert rb_clean["results"][0]["action"] == "retired"
+    assert not rb.user_ledger_path(suite).exists()
+
+    # Part B: _revert_restamp_for_incompatible_cache persists pending_delete before unlink,
+    # and restamp retry recognizes pending_delete both when sp exists and when sp is absent.
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    norm_key = rb._normalize_settings_key(sp)
+    rec: dict[str, Any] = {
+        "key": norm_key, "settings_path": str(sp), "entry": stamped_rec,
+        "written_had_prior": False, "written_value": None, "stamped_value": desired, "removed_file": True,
+    }
+    sp.write_text(json.dumps({"extraKnownMarketplaces": {"copilot-extensions": desired}}) + "\n", encoding="utf-8")
+    pus._update_user_ledger_entry(suite, sp, stamped_rec, lock_timeout=5.0)
+    monkeypatch.setattr(rb, "_fsync_directory", _boom_dir)
+    with pytest.raises(RuntimeError, match="crash after unlink"):
+        rbu._revert_restamp_for_incompatible_cache(
+            suite, sp, norm_key, rec, had_mps_key_before=False, lock_timeout=5.0,
+        )
+    assert not sp.exists()
+    live_after_crash = rb._read_ledger_entries_unlocked(suite).get(norm_key)
+    assert live_after_crash is not None and live_after_crash.get("pending_delete") is True
+    monkeypatch.undo()
+
+    # Restamp retry recognizes pending_delete as still owned (NOT a newer stamp) and clears it when sp is absent.
+    rbu._settle_absent_restamp_pending_delete(suite, sp, norm_key, rec, lock_timeout=5.0)
+    assert not rb.user_ledger_path(suite).exists()
+    pending_ent = {**stamped_rec, "pending": True, "pending_stamped_value": desired}
+    assert rbu._is_owned_restamp_ledger({**stamped_rec, "pending_delete": True}, rec, pending_ent)
+    assert rbu._is_owned_restamp_ledger({**pending_ent, "pending_delete": True}, rec, pending_ent)
+
+
+def test_read_settings_bounded_uses_nonblocking_shared_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both _promoted_user_settings and _promoted_user_settings_rollback must pass
+    nonblocking=True to open_binary_shared when reading settings.json."""
+    from typing import Any
+    from agent_worktrees import _promoted_user_settings as pus
+    from plugin_activation.state import open_binary_shared as real_open
+    from worktree_manager import _promoted_user_settings_rollback as rb
+
+    sp = tmp_path / "settings.json"
+    sp.write_text('{"theme": "dark"}\n', encoding="utf-8")
+    seen: list[tuple[str, bool]] = []
+
+    def _spy(tag: str) -> Any:
+        def _wrapped(path: Path, *, nonblocking: bool = False) -> Any:
+            seen.append((tag, nonblocking))
+            return real_open(path, nonblocking=nonblocking)
+        return _wrapped
+
+    monkeypatch.setattr(rb, "open_binary_shared", _spy("rb"))
+    monkeypatch.setattr(pus, "open_binary_shared", _spy("pus"))
+    assert rb._read_settings_bounded(sp)[1] == {"theme": "dark"}
+    assert pus._read_settings_bounded(sp)[1] == {"theme": "dark"}
+    assert seen == [("rb", True), ("pus", True)]
+
 
 
 

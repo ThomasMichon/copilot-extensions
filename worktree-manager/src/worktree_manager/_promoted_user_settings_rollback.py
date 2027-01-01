@@ -298,7 +298,7 @@ def _read_settings_bounded(path: Path) -> tuple[str, dict[str, Any], bool]:
         raise UserSettingsRollbackError(f"Settings target is not a regular file: {path}")
     if lstat_info.st_size > MAX_SETTINGS_BYTES:
         raise UserSettingsRollbackError(f"Settings file exceeds {MAX_SETTINGS_BYTES} byte limit: {path}")
-    with open_binary_shared(path) as stream:
+    with open_binary_shared(path, nonblocking=True) as stream:
         fstat_info = os.fstat(stream.fileno())
         if (
             not stat.S_ISREG(fstat_info.st_mode)
@@ -374,62 +374,46 @@ def _is_valid_settings_target(raw: str) -> bool:
 
 
 def _validate_ledger_entry(
-    entry: dict[str, Any], *, path: Path, expected_key: str | None = None,
+    entry: dict[str, Any], *, path: Path, expected_key: str | None = None, _allow_restore: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     raw_sp = entry.get("settings_path")
     if not isinstance(raw_sp, str) or not raw_sp.strip():
         raise UserSettingsRollbackError(f"Missing settings_path in user ledger entry: {path}")
     if not _is_valid_settings_target(raw_sp):
-        raise UserSettingsRollbackError(
-            f"Refusing non-settings.json or traversal target in user ledger: {raw_sp!r} ({path})"
-        )
+        raise UserSettingsRollbackError(f"Refusing non-settings.json or traversal target in user ledger: {raw_sp!r} ({path})")
     norm_key = _normalize_settings_key(Path(raw_sp))
     if expected_key is not None and norm_key != expected_key:
         raise UserSettingsRollbackError(f"Mismatched user ledger key for {raw_sp!r} in {path}")
     had_prior = entry.get("had_prior")
-    if type(had_prior) is not bool:
-        raise UserSettingsRollbackError(f"Invalid had_prior field in user ledger entry: {path}")
-    if "prior_value" not in entry:
-        raise UserSettingsRollbackError(f"Missing prior_value field in user ledger entry: {path}")
+    if type(had_prior) is not bool or "prior_value" not in entry:
+        raise UserSettingsRollbackError(f"Invalid had_prior/prior_value field in user ledger entry: {path}")
     prior_value = entry["prior_value"]
-    if had_prior and prior_value is None:
-        raise UserSettingsRollbackError(f"had_prior=True requires non-null prior_value in {path}")
-    if not had_prior and prior_value is not None:
-        raise UserSettingsRollbackError(f"had_prior=False requires null prior_value in {path}")
-    if "stamped_value" not in entry or entry["stamped_value"] is None:
-        raise UserSettingsRollbackError(f"Missing stamped_value field in user ledger entry: {path}")
-    pending = entry.get("pending", False)
-    if type(pending) is not bool:
-        raise UserSettingsRollbackError(f"Invalid pending field in user ledger entry: {path}")
-    if pending and ("pending_stamped_value" not in entry or entry["pending_stamped_value"] is None):
-        raise UserSettingsRollbackError(
-            f"Pending user ledger entry requires pending_stamped_value in {path}"
-        )
-    existed_before, had_mps_before, pdel = entry.get("existed_before", True), entry.get("had_mps_key_before", True), entry.get("pending_delete", False)
-    if type(existed_before) is not bool or type(had_mps_before) is not bool or type(pdel) is not bool:
-        raise UserSettingsRollbackError(f"Invalid existed_before/had_mps_key_before/pending_delete field in user ledger entry: {path}")
+    if bool(had_prior) != (prior_value is not None) or entry.get("stamped_value") is None:
+        raise UserSettingsRollbackError(f"Inconsistent had_prior/prior_value/stamped_value in {path}")
+    pending, existed_before, had_mps_before, pdel = entry.get("pending", False), entry.get("existed_before", True), entry.get("had_mps_key_before", True), entry.get("pending_delete", False)
+    if type(pending) is not bool or type(existed_before) is not bool or type(had_mps_before) is not bool or type(pdel) is not bool or (pending and entry.get("pending_stamped_value") is None):
+        raise UserSettingsRollbackError(f"Invalid pending/existed_before/had_mps_key_before/pending_delete field in {path}")
     validated: dict[str, Any] = {
         "settings_path": raw_sp, "had_prior": had_prior, "prior_value": prior_value,
         "stamped_value": entry["stamped_value"], "pending": pending,
         "existed_before": existed_before, "had_mps_key_before": had_mps_before,
     }
-    if pdel:
-        validated["pending_delete"] = True
-    if pending:
-        validated["pending_stamped_value"] = entry["pending_stamped_value"]
-    if "upstream_source" in entry and entry["upstream_source"] is not None:
-        if not isinstance(entry["upstream_source"], dict):
-            raise UserSettingsRollbackError(f"Invalid upstream_source field in user ledger entry: {path}")
-        validated["upstream_source"] = entry["upstream_source"]
-    if "upstream_repo" in entry and entry["upstream_repo"] is not None:
-        if not isinstance(entry["upstream_repo"], str) or not entry["upstream_repo"].strip():
-            raise UserSettingsRollbackError(f"Invalid upstream_repo field in user ledger entry: {path}")
-        validated["upstream_repo"] = entry["upstream_repo"]
-    if "profile_dir_id" in entry and entry["profile_dir_id"] is not None:
-        pdid = entry["profile_dir_id"]
+    if pdel: validated["pending_delete"] = True
+    if pending: validated["pending_stamped_value"] = entry["pending_stamped_value"]
+    if (us := entry.get("upstream_source")) is not None:
+        if not isinstance(us, dict): raise UserSettingsRollbackError(f"Invalid upstream_source in {path}")
+        validated["upstream_source"] = us
+    if (ur := entry.get("upstream_repo")) is not None:
+        if not isinstance(ur, str) or not ur.strip(): raise UserSettingsRollbackError(f"Invalid upstream_repo in {path}")
+        validated["upstream_repo"] = ur
+    if (pdid := entry.get("profile_dir_id")) is not None:
         if not (isinstance(pdid, list) and len(pdid) == 2 and all(type(x) is int and x >= 0 for x in pdid) and pdid[1] != 0):
-            raise UserSettingsRollbackError(f"Invalid profile_dir_id field in user ledger entry: {path}")
+            raise UserSettingsRollbackError(f"Invalid profile_dir_id in {path}")
         validated["profile_dir_id"] = list(pdid)
+    if (re_raw := entry.get("restore_entry")) is not None:
+        if not pdel or not _allow_restore or not isinstance(re_raw, dict):
+            raise UserSettingsRollbackError(f"Invalid restore_entry in {path}")
+        validated["restore_entry"] = _validate_ledger_entry(re_raw, path=path, expected_key=norm_key, _allow_restore=False)[1]
     return norm_key, validated
 
 
@@ -692,22 +676,33 @@ def _entry_matches_live_stamp(current: Any, entry: dict[str, Any]) -> bool:
     return False
 
 
-def _remove_ledger_entry(suite_root: Path, key: str | set[str], *, lock_timeout: float) -> None:
+def _remove_ledger_entry(
+    suite_root: Path, expected: Mapping[str, tuple[Mapping[str, Any], dict[str, Any] | None]], *, lock_timeout: float,
+) -> None:
     ledger = user_ledger_path(suite_root)
-    keys = {key} if isinstance(key, str) else key
-    if not keys or not os.path.lexists(ledger):
+    if not expected or not os.path.lexists(ledger):
         return
     with _file_mutation_lock(ledger, _LEDGER_THREAD_LOCK, timeout=lock_timeout):
         entries = _read_ledger_entries_unlocked(suite_root)
-        before = len(entries)
-        for k in keys:
-            entries.pop(k, None)
-        if len(entries) != before:
+        changed = False
+        for k, (exp, repl) in expected.items():
+            if k in entries and _same_json_value(entries[k], exp):
+                if repl is None: entries.pop(k, None)
+                else: entries[k] = repl
+                changed = True
+        if changed:
             _write_ledger_entries_unlocked(suite_root, entries)
 
 
 def _can_retire_pending_delete(entry: Mapping[str, Any]) -> bool:
     return bool(entry.get("pending_delete")) and not bool(entry.get("had_prior")) and not bool(entry.get("existed_before", True))
+
+
+def _pending_delete_outcome(entry: Mapping[str, Any], copilot_home: Path) -> tuple[str, dict[str, Any] | None]:
+    restore = entry.get("restore_entry")
+    if not isinstance(restore, dict): return "retired", None
+    if _can_settle_pending_uncreated(restore, copilot_home): return "unchanged", None
+    return "pending_unavailable_settings", restore
 
 
 def _can_settle_pending_uncreated(entry: Mapping[str, Any], copilot_home: Path) -> bool:
@@ -731,9 +726,11 @@ def _retire_absent_pending_delete(suite_root: Path, ledger: Path, key: str, sett
         if le is None: return "unchanged"
         if not os.path.lexists(settings_path) and _can_retire_pending_delete(le):
             _fsync_directory(settings_path.parent)
-            live_entries.pop(key, None)
+            act, repl = _pending_delete_outcome(le, settings_path.parent)
+            if repl is None: live_entries.pop(key, None)
+            else: live_entries[key] = repl
             _write_ledger_entries_unlocked(suite_root, live_entries)
-            return "retired"
+            return act
         return "pending_unavailable_settings"
 
 
@@ -768,15 +765,25 @@ def rollback_user_global_marketplace_from_ledger(
     if deadline is not None and rem0 <= 0:
         return {"status": "partial", "results": [], "errors": [{"error": "rollback user-marketplace lock deadline reached"}]}
     with _file_mutation_lock(ledger, _LEDGER_THREAD_LOCK, timeout=rem0):
-        snapshot = _read_ledger_entries_unlocked(suite_root)
+        cached_entries = _read_ledger_entries_unlocked(suite_root)
         st0 = ledger.lstat()
-        ledger_tok = (st0.st_dev, st0.st_ino, st0.st_mtime_ns, st0.st_size)
+        ledger_tok: tuple[int, int, int, int] | None = (st0.st_dev, st0.st_ino, st0.st_mtime_ns, st0.st_size)
+
+    def _ledger_stat_tok() -> tuple[int, int, int, int] | None:
+        try:
+            st = ledger.lstat()
+            return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return None
 
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    retired_keys: set[str] = set()
+    retired_entries: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
     try:
-        for key, initial_entry in snapshot.items():
+        for key in list(cached_entries):
+            initial_entry = cached_entries.get(key)
+            if initial_entry is None:
+                continue
             raw_sp = str(initial_entry["settings_path"])
             if not _is_valid_settings_target(raw_sp):
                 errors.append({"settings_path": raw_sp, "error": f"Refusing non-settings.json or traversal target: {raw_sp}"})
@@ -796,28 +803,30 @@ def rollback_user_global_marketplace_from_ledger(
                 _require_plain_ancestors_and_leaf(copilot_home, allow_missing=False)
                 if not copilot_home.is_dir():
                     raise UserSettingsRollbackError(f"Copilot home is not a directory: {copilot_home}")
-                if not os.path.lexists(settings_path) and not bool(initial_entry.get("pending")):
+                pre_fresh = _ledger_stat_tok() == ledger_tok
+                if pre_fresh and not os.path.lexists(settings_path) and not bool(initial_entry.get("pending")):
                     act = _retire_absent_pending_delete(suite_root, ledger, key, settings_path, _remaining_timeout(deadline, lock_timeout)) if _can_retire_pending_delete(initial_entry) else "pending_unavailable_settings"
                     results.append({"action": act, "settings_path": raw_sp, "changed": False})
                     continue
                 pre_existing: dict[str, Any] | None = None
                 pre_existed = True
-                try:
-                    _pre_p, pre_existing, pre_existed = _read_settings_bounded(settings_path)
-                except UserSettingsRollbackError as pre_exc:
-                    if "identity changed during read" not in str(pre_exc):
-                        raise
-                if not pre_existed and not bool(initial_entry.get("pending")):
+                if pre_fresh:
+                    try:
+                        _pre_p, pre_existing, pre_existed = _read_settings_bounded(settings_path)
+                    except UserSettingsRollbackError as pre_exc:
+                        if "identity changed during read" not in str(pre_exc):
+                            raise
+                if pre_fresh and not pre_existed and not bool(initial_entry.get("pending")):
                     act = _retire_absent_pending_delete(suite_root, ledger, key, settings_path, _remaining_timeout(deadline, lock_timeout)) if _can_retire_pending_delete(initial_entry) else "pending_unavailable_settings"
                     results.append({"action": act, "settings_path": raw_sp, "changed": False})
                     continue
-                if pre_existed and pre_existing is not None and not bool(initial_entry.get("pending")):
+                if pre_fresh and pre_existed and pre_existing is not None and not bool(initial_entry.get("pending")):
                     pre_noop = _rollback_noop_action(pre_existing, initial_entry, settings_path)
                     if pre_noop is not None:
                         if not _is_standing_legacy_footprint(suite_root):
                             results.append({"action": "skipped_standing_new_footprint", "settings_path": raw_sp, "changed": False})
                             continue
-                        retired_keys.add(key)
+                        retired_entries[key] = (initial_entry, None)
                         results.append({"action": pre_noop, "settings_path": raw_sp, "changed": False})
                         continue
                     if bool(initial_entry.get("had_prior")) and (pre_missing := _missing_prior_directory(True, initial_entry.get("prior_value"))) is not None:
@@ -827,20 +836,16 @@ def rollback_user_global_marketplace_from_ledger(
                     if not _is_standing_legacy_footprint(suite_root):
                         results.append({"action": "skipped_standing_new_footprint", "settings_path": raw_sp, "changed": False})
                         continue
-                    try:
-                        stc = ledger.lstat()
-                        cur_tok: tuple[int, int, int, int] | None = (stc.st_dev, stc.st_ino, stc.st_mtime_ns, stc.st_size)
-                    except FileNotFoundError:
-                        cur_tok = None
-                    if cur_tok == ledger_tok:
-                        entry: dict[str, Any] | None = initial_entry
+                    if _ledger_stat_tok() == ledger_tok:
+                        entry: dict[str, Any] | None = cached_entries.get(key)
                     else:
                         with _file_mutation_lock(ledger, _LEDGER_THREAD_LOCK, timeout=_remaining_timeout(deadline, lock_timeout)):
-                            live_map = _read_ledger_entries_unlocked(suite_root)
-                            entry = live_map.get(key)
                             if os.path.lexists(ledger):
-                                stn = ledger.lstat()
-                                ledger_tok = (stn.st_dev, stn.st_ino, stn.st_mtime_ns, stn.st_size)
+                                cached_entries = _read_ledger_entries_unlocked(suite_root)
+                                ledger_tok = _ledger_stat_tok()
+                            else:
+                                cached_entries, ledger_tok = {}, None
+                            entry = cached_entries.get(key)
                     if entry is None:
                         results.append({"action": "unchanged", "settings_path": raw_sp, "changed": False})
                         continue
@@ -849,18 +854,19 @@ def rollback_user_global_marketplace_from_ledger(
                     if not existed:
                         if _can_retire_pending_delete(entry):
                             _fsync_directory(settings_path.parent)
-                            retired_keys.add(key)
-                            results.append({"action": "retired", "settings_path": raw_sp, "changed": False})
+                            act, repl = _pending_delete_outcome(entry, settings_path.parent)
+                            retired_entries[key] = (entry, repl)
+                            results.append({"action": act, "settings_path": raw_sp, "changed": False})
                             continue
                         if _can_settle_pending_uncreated(entry, settings_path.parent):
-                            retired_keys.add(key)
+                            retired_entries[key] = (entry, None)
                             results.append({"action": "unchanged", "settings_path": raw_sp, "changed": False})
                             continue
                         results.append({"action": "pending_unavailable_settings", "settings_path": raw_sp, "changed": False})
                         continue
                     noop = _rollback_noop_action(existing, entry, settings_path)
                     if noop is not None:
-                        retired_keys.add(key)
+                        retired_entries[key] = (entry, None)
                         results.append({"action": noop, "settings_path": raw_sp, "changed": False})
                         continue
                     raw_mps = existing["extraKnownMarketplaces"]
@@ -888,19 +894,22 @@ def rollback_user_global_marketplace_from_ledger(
                     if persist_undo:
                         from ._promoted_user_settings_rollback_undo import persist_rollback_undo_record
                         persist_rollback_undo_record(suite_root, key, undo_rec, lock_timeout=_remaining_timeout(deadline, lock_timeout))
+                    settled_entry = entry
                     if will_remove:
+                        settled_entry = {**entry, "pending_delete": True}
                         with _file_mutation_lock(ledger, _LEDGER_THREAD_LOCK, timeout=_remaining_timeout(deadline, lock_timeout)):
                             live_entries = _read_ledger_entries_unlocked(suite_root)
-                            if key in live_entries:
-                                live_entries[key] = {**live_entries[key], "pending_delete": True}
+                            if key in live_entries and _same_json_value(live_entries[key], entry):
+                                live_entries[key] = settled_entry
                                 _write_ledger_entries_unlocked(suite_root, live_entries)
+                            cached_entries, ledger_tok = live_entries, _ledger_stat_tok()
                         settings_path.unlink(missing_ok=True)
                         _fsync_directory(settings_path.parent)
                     else:
                         _write_settings_atomic(settings_path, prefix, updated)
                     if undo_records is not None:
                         undo_records.append(undo_rec)
-                    retired_keys.add(key)
+                    retired_entries[key] = (settled_entry, None)
                     results.append({"action": "restored_prior" if had_prior else "retired", "settings_path": raw_sp, "changed": True})
             except (UserSettingsRollbackError, OSError, RecursionError) as exc:
                 if deadline is not None and "Timed out waiting for" in str(exc):
@@ -908,9 +917,9 @@ def rollback_user_global_marketplace_from_ledger(
                 else:
                     errors.append({"settings_path": raw_sp, "error": str(exc)})
     finally:
-        if retired_keys:
+        if retired_entries:
             try:
-                _remove_ledger_entry(suite_root, retired_keys, lock_timeout=_remaining_timeout(deadline, lock_timeout))
+                _remove_ledger_entry(suite_root, retired_entries, lock_timeout=_remaining_timeout(deadline, lock_timeout))
             except (UserSettingsRollbackError, OSError, RecursionError) as exc:
                 errors.append({"settings_path": str(ledger), "error": str(exc)})
 

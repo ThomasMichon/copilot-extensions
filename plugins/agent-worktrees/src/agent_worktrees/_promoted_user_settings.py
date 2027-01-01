@@ -118,7 +118,7 @@ def _read_settings_bounded(path: Path) -> tuple[str, dict[str, Any], bool]:
     except FileNotFoundError as exc: raise _ConcurrentSettingsReplacement(f"Settings disappeared: {path}") from exc
     if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SETTINGS_BYTES: raise PromotedFootprintOverlayError(f"Invalid or oversized settings: {path}")
     try:
-        with open_binary_shared(path) as stream:
+        with open_binary_shared(path, nonblocking=True) as stream:
             fst = os.fstat(stream.fileno())
             if not stat.S_ISREG(fst.st_mode): raise PromotedFootprintOverlayError(f"Not a regular file: {path}")
             if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino): raise _ConcurrentSettingsReplacement(f"Settings identity changed: {path}")
@@ -234,7 +234,9 @@ def _read_regular_json_bounded(path: Path, *, max_bytes: int, label: str) -> dic
     return data
 
 
-def _validate_ledger_entry(entry: dict[str, Any], *, path: Path, expected_key: str | None = None) -> tuple[str, dict[str, Any]]:
+def _validate_ledger_entry(
+    entry: dict[str, Any], *, path: Path, expected_key: str | None = None, _allow_restore: bool = True,
+) -> tuple[str, dict[str, Any]]:
     raw_sp = entry.get("settings_path")
     if not isinstance(raw_sp, str) or not raw_sp.strip():
         raise PromotedFootprintOverlayError(f"Missing settings_path in user ledger: {path}")
@@ -253,7 +255,12 @@ def _validate_ledger_entry(entry: dict[str, Any], *, path: Path, expected_key: s
     us, ur, pdid = entry.get("upstream_source"), entry.get("upstream_repo"), entry.get("profile_dir_id")
     if (us is not None and not isinstance(us, dict)) or (ur is not None and (not isinstance(ur, str) or not ur.strip())) or (pdid is not None and not _guards.is_valid_profile_dir_id(pdid)):
         raise PromotedFootprintOverlayError(f"Invalid upstream_source/upstream_repo/profile_dir_id in {path}")
-    return norm_key, _ledger_rec(Path(raw_sp), had_prior, pv, entry["stamped_value"], pending=pending, pending_stamped=entry.get("pending_stamped_value"), existed_before=existed, had_mps_key_before=had_mps, pending_delete=pdel, upstream_source=us, upstream_repo=ur, profile_dir_id=pdid)
+    rest_raw, rest = entry.get("restore_entry"), None
+    if rest_raw is not None:
+        if not pdel or not _allow_restore or not isinstance(rest_raw, dict):
+            raise PromotedFootprintOverlayError(f"Invalid restore_entry in {path}")
+        rest = _validate_ledger_entry(rest_raw, path=path, expected_key=norm_key, _allow_restore=False)[1]
+    return norm_key, _ledger_rec(Path(raw_sp), had_prior, pv, entry["stamped_value"], pending=pending, pending_stamped=entry.get("pending_stamped_value"), existed_before=existed, had_mps_key_before=had_mps, pending_delete=pdel, upstream_source=us, upstream_repo=ur, profile_dir_id=pdid, restore_entry=rest)
 
 
 def _read_user_ledger_entries_unlocked(suite_root: Path) -> dict[str, dict[str, Any]]:
@@ -354,7 +361,7 @@ def _is_verified_main_marketplace(override: PromotedMarketplaceOverride, suite_r
         st = selector.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SELECTOR_BYTES:
             return None
-        with open_binary_shared(selector) as stream:
+        with open_binary_shared(selector, nonblocking=True) as stream:
             fst = os.fstat(stream.fileno())
             if not stat.S_ISREG(fst.st_mode) or (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
                 return None
@@ -577,7 +584,7 @@ def _ledger_rec(
     *, pending: bool = False, pending_stamped: Any = None, existed_before: bool = True,
     had_mps_key_before: bool = True, pending_delete: bool = False,
     upstream_source: dict[str, Any] | None = None, upstream_repo: str | None = None,
-    profile_dir_id: list[int] | None = None,
+    profile_dir_id: list[int] | None = None, restore_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     rec: dict[str, Any] = {
         "settings_path": str(sp), "had_prior": had_prior, "prior_value": prior_value,
@@ -589,11 +596,27 @@ def _ledger_rec(
     if upstream_source is not None: rec["upstream_source"] = upstream_source
     if upstream_repo is not None: rec["upstream_repo"] = upstream_repo
     if profile_dir_id is not None: rec["profile_dir_id"] = list(profile_dir_id)
+    if restore_entry is not None: rec["restore_entry"] = restore_entry
     return rec
 
 
 def _can_retire_pending_delete(entry: Mapping[str, Any]) -> bool:
     return bool(entry.get("pending_delete")) and not bool(entry.get("had_prior")) and not bool(entry.get("existed_before", True))
+
+
+def _settle_pending_delete_entry(
+    suite_root: Path, settings_path: Path, entry: Mapping[str, Any], *, lock_timeout: float,
+) -> str:
+    checkout_durability.directory(settings_path.parent)
+    restore = entry.get("restore_entry")
+    if isinstance(restore, dict):
+        if _guards.can_settle_pending_uncreated(restore, settings_path.parent):
+            _update_user_ledger_entry(suite_root, settings_path, None, lock_timeout=lock_timeout)
+            return "unchanged"
+        _update_user_ledger_entry(suite_root, settings_path, restore, lock_timeout=lock_timeout)
+        return "pending_unavailable_settings"
+    _update_user_ledger_entry(suite_root, settings_path, None, lock_timeout=lock_timeout)
+    return "retired"
 
 
 def _rollback_noop_action(existing: Mapping[str, Any], prior_entry: Mapping[str, Any], settings_path: Path) -> str | None:
@@ -701,9 +724,7 @@ def sync_user_global_marketplace(
                 pre_ex, pre_ok = None, True
             if not pre_ok and not bool(prior_entry.get("pending")):
                 if _can_retire_pending_delete(prior_entry):
-                    checkout_durability.directory(settings_path.parent)
-                    _update_user_ledger_entry(suite_root, settings_path, None, lock_timeout=lock_timeout)
-                    return _res("retired", settings_path)
+                    return _res(_settle_pending_delete_entry(suite_root, settings_path, prior_entry, lock_timeout=lock_timeout), settings_path)
                 return _res("pending_unavailable_settings", settings_path)
             if pre_ok and pre_ex is not None and not bool(prior_entry.get("pending")):
                 if (noop := _rollback_noop_action(pre_ex, prior_entry, settings_path)) is not None:
@@ -721,9 +742,7 @@ def sync_user_global_marketplace(
                 prefix, existing, existed = _read_settings_bounded(settings_path)
                 if not existed:
                     if _can_retire_pending_delete(prior_entry):
-                        checkout_durability.directory(settings_path.parent)
-                        _update_user_ledger_entry(suite_root, settings_path, None, lock_timeout=lock_timeout)
-                        return _res("retired", settings_path)
+                        return _res(_settle_pending_delete_entry(suite_root, settings_path, prior_entry, lock_timeout=lock_timeout), settings_path)
                     if _guards.can_settle_pending_uncreated(prior_entry, copilot_home):
                         _update_user_ledger_entry(suite_root, settings_path, None, lock_timeout=lock_timeout)
                         return _res("unchanged", settings_path)
@@ -802,6 +821,14 @@ def sync_user_global_marketplace(
     plugins_fp = _installed_plugins_dir_fingerprint(copilot_home)
     incompatible = _incompatible_installed_plugins(copilot_home)
     if incompatible:
+        if not os.path.lexists(settings_path):
+            snap_pd_ok, snap_pd = _read_user_ledger_entry_snapshot(suite_root, settings_path)
+            if (snap_pd_ok and snap_pd is not None and _can_retire_pending_delete(snap_pd)) or not snap_pd_ok:
+                with _settings_mutation_lock(settings_path, timeout=lock_timeout):
+                    if not os.path.lexists(settings_path):
+                        live_pd = _read_user_ledger_entry(suite_root, settings_path, lock_timeout=lock_timeout)
+                        if live_pd is not None and _can_retire_pending_delete(live_pd):
+                            _settle_pending_delete_entry(suite_root, settings_path, live_pd, lock_timeout=lock_timeout)
         return _incompatible_plugins_result(settings_path, main_market, incompatible)
 
     with _hold_main_marketplace_read_lease(main_market, timeout=lock_timeout):
@@ -834,6 +861,9 @@ def sync_user_global_marketplace(
                     key_present = PROMOTED_MARKETPLACE_NAME in marketplaces
                     current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
                     prior_entry = _read_user_ledger_entry(suite_root, settings_path, lock_timeout=lock_timeout)
+                    if not existed and prior_entry is not None and _can_retire_pending_delete(prior_entry):
+                        _settle_pending_delete_entry(suite_root, settings_path, prior_entry, lock_timeout=lock_timeout)
+                        prior_entry = _read_user_ledger_entry(suite_root, settings_path, lock_timeout=lock_timeout)
 
                     if current is not None and (overlay.same_json_value(current, desired) or _matches_main_marketplace_directory(current, main_market)):
                         if prior_entry is not None and bool(prior_entry.get("pending")):
@@ -939,6 +969,12 @@ def _revert_incompatible_stamp(
             else:
                 reverted.pop("extraKnownMarketplaces", None)
         if not existed_before and not reverted and not prefix:
+            live_entry = _read_user_ledger_entry(suite_root, settings_path, lock_timeout=lock_timeout)
+            if live_entry is not None:
+                pending_del = {**live_entry, "pending_delete": True}
+                if prior_entry is not None:
+                    pending_del["restore_entry"] = prior_entry
+                _update_user_ledger_entry(suite_root, settings_path, pending_del, lock_timeout=lock_timeout)
             settings_path.unlink(missing_ok=True)
             checkout_durability.directory(settings_path.parent)
         else:

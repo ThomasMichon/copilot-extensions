@@ -56,6 +56,7 @@ from ._promoted_overlay_discovery import (
     git_exclude_has_rule as _git_exclude_has_rule,
     git_index_confirms_untracked as _git_index_confirms_untracked,
     gitignore_has_negation as _gitignore_has_negation,
+    is_default_upstream_marketplace_entry as _is_default_upstream_marketplace_entry,
     is_healable_footprint_marketplace_entry as _is_healable_footprint_marketplace_entry,
     list_live_git_worktrees as _list_live_git_worktrees_impl,
     resolve_git_common_dir as _resolve_git_common_dir,
@@ -425,11 +426,16 @@ def _sync_promoted_overlay(
             # Run Git tracking check outside the shared ledger lock before mutating/deleting.
             _assert_untracked(checkout)
             result = dict(existing)
-            marketplaces.pop(PROMOTED_MARKETPLACE_NAME, None)
-            if marketplaces:
+            original_value = prior.get("original_value") if isinstance(prior, dict) else None
+            if current is not None and isinstance(original_value, dict):
+                marketplaces[PROMOTED_MARKETPLACE_NAME] = original_value
                 result["extraKnownMarketplaces"] = marketplaces
             else:
-                result.pop("extraKnownMarketplaces", None)
+                marketplaces.pop(PROMOTED_MARKETPLACE_NAME, None)
+                if marketplaces:
+                    result["extraKnownMarketplaces"] = marketplaces
+                else:
+                    result.pop("extraKnownMarketplaces", None)
             changed = overlay._write_overlay(settings_path, result)
             _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
             return {
@@ -458,15 +464,27 @@ def _sync_promoted_overlay(
         existing = overlay._load_json_object(settings_path)
         marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
         current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
-        ledger_record = {
-            "checkout": str(checkout),
-            "settings_local": str(settings_path),
-            "marketplace": PROMOTED_MARKETPLACE_NAME,
-            "value": desired,
-            "footprint_root": str(resolved_override.footprint_root),
-            "generation_dir": resolved_override.generation_dir,
-            "source_commit": resolved_override.source_commit,
-        }
+
+        def _build_ledger_record(orig: dict[str, Any] | None) -> dict[str, Any]:
+            rec: dict[str, Any] = {
+                "checkout": str(checkout),
+                "settings_local": str(settings_path),
+                "marketplace": PROMOTED_MARKETPLACE_NAME,
+                "value": desired,
+                "footprint_root": str(resolved_override.footprint_root),
+                "generation_dir": resolved_override.generation_dir,
+                "source_commit": resolved_override.source_commit,
+            }
+            if orig is not None:
+                rec["original_value"] = orig
+            return rec
+
+        prior_original = (
+            prior["original_value"]
+            if isinstance(prior, dict) and isinstance(prior.get("original_value"), dict)
+            else None
+        )
+        ledger_record = _build_ledger_record(prior_original)
         settings_ready = (
             overlay.same_json_value(current, desired)
             and _git_exclude_already_present(checkout)
@@ -480,6 +498,12 @@ def _sync_promoted_overlay(
         ):
             prior = _read_ledger_entry(ledger_file, entry_key, lock_timeout=lock_timeout)
             prior_value = prior.get("value") if isinstance(prior, dict) else None
+            prior_original = (
+                prior["original_value"]
+                if isinstance(prior, dict) and isinstance(prior.get("original_value"), dict)
+                else None
+            )
+            ledger_record = _build_ledger_record(prior_original)
 
         transfer_from_knowledge = False
         owned_by_ledger = False
@@ -514,6 +538,11 @@ def _sync_promoted_overlay(
                         "changed": False,
                         "trusted": False,
                     }
+
+        if transfer_from_knowledge:
+            ledger_record = _build_ledger_record(None)
+        elif not owned_by_ledger and isinstance(current, dict) and _is_default_upstream_marketplace_entry(current):
+            ledger_record = _build_ledger_record(dict(current))
 
         if owned_by_ledger and not transfer_from_knowledge and settings_ready:
             # settings.local.json already matches desired and git exclude is present:

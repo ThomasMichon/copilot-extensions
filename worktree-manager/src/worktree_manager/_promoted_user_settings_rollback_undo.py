@@ -209,6 +209,39 @@ def clear_verified_legacy_rollback_undo(
         pass
 
 
+def _is_owned_restamp_ledger(
+    live_ent: dict[str, Any] | None, rec: dict[str, Any], pending_ent: dict[str, Any],
+) -> bool:
+    from . import _promoted_user_settings_rollback as rb
+
+    if live_ent is None:
+        return False
+    base = {k: v for k, v in live_ent.items() if k != "pending_delete"}
+    return rb._same_json_value(base, rec["entry"]) or rb._same_json_value(base, pending_ent)
+
+
+def _settle_absent_restamp_pending_delete(
+    suite_root: Path, sp: Path, norm_key: str, rec: dict[str, Any],
+    *, lock_timeout: float, already_locked: bool = False,
+) -> None:
+    from . import _promoted_user_settings_rollback as rb
+
+    ledger = rb.user_ledger_path(suite_root)
+    if not os.path.lexists(ledger):
+        return
+    pending_ent = {**rec["entry"], "pending": True, "pending_stamped_value": rec["stamped_value"]}
+    with (contextlib.nullcontext() if already_locked else rb._settings_mutation_lock(sp, timeout=lock_timeout)):
+        if os.path.lexists(sp) or not os.path.lexists(ledger):
+            return
+        with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=lock_timeout):
+            entries = rb._read_ledger_entries_unlocked(suite_root)
+            live_ent = entries.get(norm_key)
+            if live_ent is not None and bool(live_ent.get("pending_delete")) and _is_owned_restamp_ledger(live_ent, rec, pending_ent):
+                rb._fsync_directory(sp.parent)
+                entries.pop(norm_key, None)
+                rb._write_ledger_entries_unlocked(suite_root, entries)
+
+
 def _revert_restamp_for_incompatible_cache(
     suite_root: Path, sp: Path, norm_key: str, rec: dict[str, Any],
     *, had_mps_key_before: bool, lock_timeout: float, already_locked: bool = False,
@@ -222,10 +255,12 @@ def _revert_restamp_for_incompatible_cache(
         if os.path.lexists(ledger):
             with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=lock_timeout):
                 live_ent = rb._read_ledger_entries_unlocked(suite_root).get(norm_key)
-                if live_ent is not None and not rb._same_json_value(live_ent, rec["entry"]) and not rb._same_json_value(live_ent, pending_ent):
+                if live_ent is not None and not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
                     return False
         prefix, existing, existed = rb._read_settings_bounded(sp)
-        if not existed: return True
+        if not existed:
+            _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=lock_timeout, already_locked=True)
+            return True
         raw_mps = existing.get("extraKnownMarketplaces")
         if not isinstance(raw_mps, dict) or not rb._same_json_value(raw_mps.get(PROMOTED_MARKETPLACE_NAME), rec["stamped_value"]): return True
         reverted, new_mps = dict(existing), dict(raw_mps)
@@ -237,14 +272,23 @@ def _revert_restamp_for_incompatible_cache(
             if new_mps or had_mps_key_before: reverted["extraKnownMarketplaces"] = new_mps
             else: reverted.pop("extraKnownMarketplaces", None)
         if not bool(rec["written_had_prior"]) and bool(rec.get("removed_file")) and not reverted and not prefix:
+            if os.path.lexists(ledger):
+                with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=lock_timeout):
+                    entries = rb._read_ledger_entries_unlocked(suite_root)
+                    live_ent = entries.get(norm_key)
+                    if live_ent is not None:
+                        if not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
+                            return False
+                        if not bool(live_ent.get("pending_delete")):
+                            entries[norm_key] = {**live_ent, "pending_delete": True}
+                            rb._write_ledger_entries_unlocked(suite_root, entries)
             sp.unlink(missing_ok=True); rb._fsync_directory(sp.parent)
         else:
             rb._write_settings_atomic(sp, prefix, reverted)
         if os.path.lexists(ledger):
             with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=lock_timeout):
                 entries = rb._read_ledger_entries_unlocked(suite_root)
-                live_ent = entries.get(norm_key)
-                if live_ent is not None and (rb._same_json_value(live_ent, rec["entry"]) or rb._same_json_value(live_ent, pending_ent)):
+                if _is_owned_restamp_ledger(entries.get(norm_key), rec, pending_ent):
                     entries.pop(norm_key, None); rb._write_ledger_entries_unlocked(suite_root, entries)
         return True
 
@@ -379,7 +423,7 @@ def reapply_user_marketplace_after_failed_rollback(
                 if os.path.lexists(ledger):
                     with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=rb._remaining_timeout(dl, timeout)):
                         live_ent = rb._read_ledger_entries_unlocked(suite_root).get(norm_key)
-                        if live_ent is not None and not rb._same_json_value(live_ent, pending_ent) and not rb._same_json_value(live_ent, rec["entry"]):
+                        if live_ent is not None and not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
                             preserved_newer = True
                 if preserved_newer:
                     remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
@@ -401,9 +445,9 @@ def reapply_user_marketplace_after_failed_rollback(
                 with rb._file_mutation_lock(ledger, rb._LEDGER_THREAD_LOCK, timeout=rb._remaining_timeout(dl, timeout)):
                     entries = rb._read_ledger_entries_unlocked(suite_root) if os.path.lexists(ledger) else {}
                     live_ent = entries.get(norm_key)
-                    if live_ent is not None and not rb._same_json_value(live_ent, pending_ent) and not rb._same_json_value(live_ent, rec["entry"]):
+                    if live_ent is not None and not _is_owned_restamp_ledger(live_ent, rec, pending_ent):
                         preserved_newer = True
-                    elif live_ent is None or rb._same_json_value(live_ent, pending_ent):
+                    elif live_ent is None or not rb._same_json_value(live_ent, rec["entry"]):
                         entries[norm_key] = rec["entry"]
                         rb._write_ledger_entries_unlocked(suite_root, entries)
                 if preserved_newer:
@@ -472,16 +516,24 @@ def reapply_user_marketplace_after_failed_rollback(
                         continue
                     pre_loc_state, pre_loc_err = mm_guards.user_local_declaration_state(sp.parent)
                     if pre_loc_state == "operator_edit":
+                        if not pre_existed:
+                            _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=rb._remaining_timeout(dl, timeout))
                         remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
                         results.append({"action": "preserved_operator_edit", "settings_path": raw_sp, "changed": False})
                         continue
                     if pre_loc_state == "error":
+                        if not pre_existed:
+                            _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=rb._remaining_timeout(dl, timeout))
                         errors.append({"settings_path": raw_sp, "error": pre_loc_err or "invalid settings.local.json"})
                         continue
                     if mirror_issue is not None:
+                        if not pre_existed:
+                            _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=rb._remaining_timeout(dl, timeout))
                         errors.append({"settings_path": raw_sp, "error": mirror_issue})
                         continue
                     if cache_issue is not None:
+                        if not pre_existed:
+                            _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=rb._remaining_timeout(dl, timeout))
                         errors.append({"settings_path": raw_sp, "error": cache_issue})
                         continue
 
@@ -542,19 +594,27 @@ def reapply_user_marketplace_after_failed_rollback(
                             break
                         local_state, local_err = mm_guards.user_local_declaration_state(sp.parent)
                         if local_state == "operator_edit":
+                            if not existed:
+                                _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=rb._remaining_timeout(dl, timeout), already_locked=True)
                             remove_rollback_undo_record(suite_root, norm_key, lock_timeout=rb._remaining_timeout(dl, timeout))
                             results.append({"action": "preserved_operator_edit", "settings_path": raw_sp, "changed": False})
                             done_profile = True
                             break
                         if local_state == "error":
+                            if not existed:
+                                _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=rb._remaining_timeout(dl, timeout), already_locked=True)
                             errors.append({"settings_path": raw_sp, "error": local_err or "invalid settings.local.json"})
                             done_profile = True
                             break
                         if mirror_issue is not None:
+                            if not existed:
+                                _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=rb._remaining_timeout(dl, timeout), already_locked=True)
                             errors.append({"settings_path": raw_sp, "error": mirror_issue})
                             done_profile = True
                             break
                         if cache_issue is not None:
+                            if not existed:
+                                _settle_absent_restamp_pending_delete(suite_root, sp, norm_key, rec, lock_timeout=rb._remaining_timeout(dl, timeout), already_locked=True)
                             errors.append({"settings_path": raw_sp, "error": cache_issue})
                             done_profile = True
                             break

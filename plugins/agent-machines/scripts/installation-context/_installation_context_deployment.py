@@ -441,26 +441,26 @@ def _sdir(v: Any, dd: Path) -> bool:
 
 def _read_ledger_json(p: Path, mb: int | None = None) -> Mapping[str, Any] | None:
     try:
-        raw = _read_regular_file_bytes(p, label="Ledger", require_stable_identity=False, max_bytes=mb)
-        if (mb is not None and len(raw) > mb) or raw.startswith(b"\xef\xbb\xbf"): return None
+        r = _read_regular_file_bytes(p, label="Ledger", require_stable_identity=False, max_bytes=mb)
+        if (mb is not None and len(r) > mb) or r.startswith(b"\xef\xbb\xbf"): return None
         def _ep(ps: list[tuple[str, Any]]) -> dict[str, Any]:
             o: dict[str, Any] = {}
             for k, v in ps:
-                if k in o: _fail(f"Duplicate key '{k}'.")
+                if k in o: _fail("dup")
                 o[k] = v
             return o
-        def _cc(obj: Any, sk: bool = False) -> None:
-            if isinstance(obj, dict):
+        def _cc(x: Any, sk: bool = False) -> None:
+            if isinstance(x, dict):
                 if not sk:
                     sn: dict[str, str] = {}
-                    for k in obj:
-                        if (lk := k.lower()) in sn and sn[lk] != k: _fail(f"Case conflict: '{k}'.")
+                    for k in x:
+                        if (lk := k.lower()) in sn and sn[lk] != k: _fail("case")
                         sn[lk] = k
-                for k, v in obj.items(): _cc(v, os.name != "nt" and not sk and k == "entries")
-            elif isinstance(obj, list):
-                for it in obj: _cc(it)
-        if not isinstance(doc := json.loads(raw.decode("utf-8"), object_pairs_hook=_ep, parse_constant=_no_const), dict): return None
-        _cc(doc); return doc
+                for k, v in x.items(): _cc(v, os.name != "nt" and not sk and k == "entries")
+            elif isinstance(x, list):
+                for it in x: _cc(it)
+        if not isinstance(d := json.loads(r.decode("utf-8"), object_pairs_hook=_ep, parse_constant=_no_const), dict): return None
+        _cc(d); return d
     except (*_P_ERR, UnicodeError, ValueError, RecursionError): return None
 
 
@@ -468,12 +468,12 @@ def _fledg(dr: Path | None, rel: str, sch: str, sp: Any, *, flat: bool = False, 
     p = (dr / rel) if dr is not None else None
     try: ok = p is not None and _ochain(p) and p.is_file() and (mb is None or p.lstat().st_size <= mb)
     except OSError: return None
-    doc = _read_ledger_json(p, mb) if ok and p is not None else None
-    if not isinstance(doc, Mapping) or not _sv1(doc, sch): return None
+    d = _read_ledger_json(p, mb) if ok and p is not None else None
+    if not isinstance(d, Mapping) or not _sv1(d, sch): return None
     lk = _lkey(Path(sp)) if flat else ""
-    def _m(c: str) -> bool: return (_lkey(Path(c)) == lk) if flat else _pe(c, sp)
-    if isinstance(es := _pr(doc, "entries"), Mapping): return next((v for k, v in es.items() if isinstance(k, str) and _fq(k) and _m(k) and isinstance(v, Mapping)), None)
-    return doc if flat and (raw := _sp(doc, "settings_path")) and _fq(raw) and _m(raw) else None
+    def _m(c: str) -> bool: return bool(c) and _fq(c) and ((".." not in Path(c).parts and _lkey(Path(c)) == lk) if flat else _pe(c, sp))
+    if isinstance(es := _pr(d, "entries"), Mapping): return next((v for k, v in es.items() if isinstance(k, str) and _m(k) and isinstance(v, Mapping) and (not flat or _m(_sp(v, "settings_path")))), None)
+    return d if flat and _m(_sp(d, "settings_path")) else None
 
 
 def _sgh(a: NormalizedSource, b: NormalizedSource) -> bool:

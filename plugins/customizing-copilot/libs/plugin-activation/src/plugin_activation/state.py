@@ -274,12 +274,16 @@ def write_json_object_atomic(
     header: str = "",
 ) -> None:
     """Atomically write one JSON object while preserving a leading JSONC header."""
+    try:
+        serialized = json.dumps(value, indent=2, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise PluginStateError(f"cannot serialize {path}: {exc}") from exc
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(header)
-            json.dump(value, stream, indent=2)
+            stream.write(serialized)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())

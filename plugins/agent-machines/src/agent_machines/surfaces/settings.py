@@ -139,7 +139,10 @@ def _apply(
         precondition(live)
     if changed and not dry_run:
         backup = backup_file(path)
-        write_json_object_atomic(path, new, header)
+        try:
+            write_json_object_atomic(path, new, header)
+        except PluginStateError as exc:
+            raise SurfaceStateError(str(exc)) from exc
     changes = diff_keys(live, new, applied)
     if removal_changes:
         changes = [change for change in changes if change["key"] != "enabledPlugins"]

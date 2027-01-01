@@ -31,7 +31,7 @@ from plugin_resolve.payload import plugin_manifest
 from plugin_resolve.plugin_auth import plugin_management_environment, redact_plugin_credentials
 from plugin_resolve.preparation import _failure
 from plugin_resolve.reflection import identity
-from plugin_resolve.registration import _settings_document, strict_json
+from plugin_resolve.registration import strict_json
 
 from .engine_acquisition_budget import DEFAULT_TIMEOUT_S, TIMEOUT_ENV, acquisition_timeout
 
@@ -106,13 +106,40 @@ def _error(operation: str, source: str, detail: str) -> RuntimeError:
     )
 
 
+def _read_user_settings(path: Path) -> dict[str, Any]:
+    """Read a user settings file with the bounded, duplicate-rejecting parser."""
+    from . import _promoted_user_settings_rollback as rb
+
+    try:
+        _prefix, value, existed = rb._read_settings_bounded(path)
+    except rb.UserSettingsRollbackError as exc:
+        raise ValueError(str(exc)) from exc
+    if not existed:
+        return {}
+    for key in ("enabledPlugins", "extraKnownMarketplaces"):
+        if any(k != key and k.lower() == key.lower() for k in value):
+            raise ValueError(f"Case-conflicting {key} key in {path}")
+        if key in value and not isinstance(value[key], dict):
+            raise ValueError(f"{key} must be an object in {path}")
+    if any(not isinstance(enabled, bool) for enabled in value.get("enabledPlugins", {}).values()):
+        raise ValueError(f"enabledPlugins values must be booleans in {path}")
+    mps = value.get("extraKnownMarketplaces", {})
+    seen_mps: dict[str, str] = {}
+    for key in mps:
+        folded = key.casefold()
+        if folded in seen_mps and seen_mps[folded] != key:
+            raise ValueError(f"Case-conflicting marketplace key {key!r} in {path}")
+        seen_mps[folded] = key
+    return value
+
+
 def _registrations(home: Path) -> dict[str, Any]:
     _plain(home)
     registrations: dict[str, Any] = {}
     for name in ("settings.json", "settings.local.json"):
         path = home / name
         _plain(path)
-        registrations.update(_settings_document(path, jsonc_header=True).get(
+        registrations.update(_read_user_settings(path).get(
             "extraKnownMarketplaces", {},
         ))
     return registrations
@@ -176,10 +203,10 @@ def _interrupted_main_marketplace_logical_source(
         return None
     sr, mp = target
     try:
-        local_mps = _settings_document(home / "settings.local.json", jsonc_header=True).get("extraKnownMarketplaces", {})
+        local_mps = _read_user_settings(home / "settings.local.json").get("extraKnownMarketplaces", {})
         if isinstance(local_mps, dict) and marketplace in local_mps:
             return None
-        user_mps = _settings_document(home / "settings.json", jsonc_header=True).get("extraKnownMarketplaces", {})
+        user_mps = _read_user_settings(home / "settings.json").get("extraKnownMarketplaces", {})
         live_entry = user_mps.get(marketplace) if isinstance(user_mps, dict) else None
         if not (isinstance(live_entry, dict) and set(live_entry) == {"source"} and live_entry.get("source") == dict(descriptor)):
             return None
