@@ -1763,6 +1763,8 @@ def test_shell_git_stash_mutating_or_unallowlisted_from_anchor_denies(
     r"git stash list > \$notes",
     "git stash list > '~notes'",
     "git stash list > '%notes%'",
+    "git stash list > %notes%",
+    "git stash list >\\\n| out.txt",
     r"printf \>|git reset --hard",
     "git branch --show-current > branch.txt",
 ])

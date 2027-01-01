@@ -50,7 +50,11 @@ guard = _load_cross_repo_guard()
     ("git stash list >& '1'", True),
     ("git stash list > '$notes'", True),
     (r"git stash list > \$notes", True),
+    ("git stash list > %notes%", True),
+    ("git stash list >\\\n| out.txt", True),
     (r"printf \>|git reset --hard", True),
+    ('echo "$(true; git -C \'{root}\' switch main)"', True),
+    ('echo \'$(true; git -C "{root}" switch main)\'', False),
     ('git stash list > "{root}/out.txt"', True),
     ('git stash list > "{outside}/out.txt"', False),
 ])

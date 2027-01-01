@@ -525,7 +525,10 @@ def git_tokens(
             current.append(char)
             token_started = True
         else:
-            if not current and char in {"$", "%", "~"}:
+            if not current and (
+                (char in {"$", "~"} and (posix_escapes or powershell_escapes))
+                or (char == "%" and tool.lower() == "cmd")
+            ):
                 token_expandable = True
             current.append(char)
             token_started = True
@@ -719,6 +722,7 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
                 and cmd[index] == "\n"
             ):
                 index += 1
+            after_redirect_gt = prev_redirect_gt
             continue
         if quote:
             if (

@@ -319,7 +319,7 @@ def test_workspace_base_repo_reconcile_prefix_rejects_invalid_paths() -> None:
 def test_workspace_base_repo_reconcile_prefix_is_posix_and_stdout_silent() -> None:
     prefix = container_shims.workspace_base_repo_reconcile_prefix("/workspaces/example-repo")
     assert prefix.startswith("{ ") and prefix.endswith("; }")
-    assert 'if [ -f "$_aw_root/repos.yaml" ]' in prefix
+    assert '[ -n "$_aw_ctx" ] || [ -f "$_aw_root/repos.yaml" ]' in prefix
     assert "register-project-entry" in prefix
     assert "</dev/null >/dev/null 2>&1" in prefix
     assert "agent-worktrees register " not in prefix
@@ -471,3 +471,47 @@ def test_attached_launch_reconciles_after_sourcing_remote_env_and_preserves_mana
     assert inner.index("register-project-entry") < inner.index("agent-worktrees copilot --anchor")
     assert inner.index("agent-worktrees copilot --anchor") < inner.index("--launch-result-file=")
     assert "--copilot-process-launcher=" in inner
+
+
+def test_base_repo_detect_script_uses_context_selected_registry_without_legacy_fallback(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    workspace = tmp_path / "workspaces" / "example-repo"
+    workspace.mkdir(parents=True)
+    legacy_reg = tmp_path / "legacy-empty"
+    legacy_reg.mkdir()
+    cell_plugin_root = tmp_path / "cells" / "c1" / "plugins" / "agent-worktrees"
+    cell_plugin_root.mkdir(parents=True)
+    ctx_file = cell_plugin_root / "install.json"
+    ctx_file.write_text(json.dumps({"pluginRoot": str(cell_plugin_root)}), encoding="utf-8")
+    (cell_plugin_root / "repos.yaml").write_text(
+        f"repos:\n  example-repo:\n    class: worktree\n    linux: '{workspace}'\n",
+        encoding="utf-8",
+    )
+    (cell_plugin_root / "projects.yaml").write_text(
+        "schema_version: 2\nprojects:\n  example-repo:\n    expose_agent: true\n",
+        encoding="utf-8",
+    )
+
+    env = {**os.environ, "COPILOT_EXTENSIONS_CONTEXT": str(ctx_file)}
+    result = subprocess.run(
+        [sys.executable, "-c", container_shims._BASE_REPO_DETECT_SCRIPT, str(legacy_reg), str(workspace)],
+        capture_output=True, text=True, check=True, env=env,
+    )
+    assert result.stdout.strip() == "example-repo"
+
+    # Invalid/mismatched pluginRoot in context must fail closed and never fall back to legacy.
+    (legacy_reg / "repos.yaml").write_text(
+        f"repos:\n  legacy-repo:\n    class: worktree\n    linux: '{workspace}'\n",
+        encoding="utf-8",
+    )
+    bad_ctx = tmp_path / "bad-install.json"
+    bad_ctx.write_text(json.dumps({"pluginRoot": str(legacy_reg)}), encoding="utf-8")
+    bad_env = {**os.environ, "COPILOT_EXTENSIONS_CONTEXT": str(bad_ctx)}
+    bad_result = subprocess.run(
+        [sys.executable, "-c", container_shims._BASE_REPO_DETECT_SCRIPT, str(legacy_reg), str(workspace)],
+        capture_output=True, text=True, check=True, env=bad_env,
+    )
+    assert bad_result.stdout.strip() == ""

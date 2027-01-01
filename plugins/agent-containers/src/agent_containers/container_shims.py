@@ -517,8 +517,18 @@ def ensure_agent_worktrees_workspace_registered(
 
 
 _BASE_REPO_DETECT_SCRIPT = (
-    "import os,re,sys\n"
-    "root=sys.argv[1]\n"
+    "import json,os,re,sys\n"
+    "ctx=os.environ.get('COPILOT_EXTENSIONS_CONTEXT','').strip()\n"
+    "if ctx:\n"
+    " try:\n"
+    "  p=os.path.abspath(os.path.expanduser(ctx))\n"
+    "  d=json.load(open(p,encoding='utf-8'))\n"
+    "  pr=d.get('pluginRoot') if isinstance(d,dict) else None\n"
+    "  if not (isinstance(pr,str) and os.path.isabs(pr) and os.path.realpath(pr)==os.path.realpath(os.path.dirname(p))): sys.exit(0)\n"
+    "  root=pr\n"
+    " except Exception: sys.exit(0)\n"
+    "else:\n"
+    " root=sys.argv[1]\n"
     "ws=os.path.realpath(os.path.abspath(os.path.expanduser(sys.argv[2])))\n"
     "def unq(v):\n"
     " v=v.strip()\n"
@@ -593,8 +603,10 @@ def workspace_base_repo_reconcile_prefix(workspace_folder: str) -> str:
     quoted_ws = shlex.quote(workspace_folder)
     quoted_py = shlex.quote(_BASE_REPO_DETECT_SCRIPT)
     return (
-        '{ _aw_root="${AGENT_HOME:-$HOME}/.agent-worktrees"; '
-        'if [ -f "$_aw_root/repos.yaml" ] && command -v agent-worktrees >/dev/null 2>&1 '
+        '{ _aw_ctx="${COPILOT_EXTENSIONS_CONTEXT:-}"; '
+        '_aw_root="${AGENT_HOME:-$HOME}/.agent-worktrees"; '
+        'if { [ -n "$_aw_ctx" ] || [ -f "$_aw_root/repos.yaml" ]; } '
+        '&& command -v agent-worktrees >/dev/null 2>&1 '
         '&& command -v python3 >/dev/null 2>&1; then '
         f'_aw_proj=$(python3 -c {quoted_py} "$_aw_root" {quoted_ws} </dev/null 2>/dev/null || true); '
         'if [ -n "$_aw_proj" ]; then '

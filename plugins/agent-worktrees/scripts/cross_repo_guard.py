@@ -1,47 +1,10 @@
 #!/usr/bin/env python3
-"""Cross-repo write-routing guard -- a Copilot CLI ``preToolUse`` command hook.
+"""Cross-repo write-routing guard -- Copilot CLI ``preToolUse`` command hook.
 
-Blocks an agent from writing directly into an **agent-guarded related repo**'s
-checkout -- a coordinated repo whose ``related.yaml`` ``delegate`` is not
-``none`` (``agent-bridge`` / ``agent-codespaces`` / ``agent-containers``). Such a
-repo has its own in-repo agent with the plugins, instructions, and skills the
-launching harness lacks, so content edits must be delegated to it, not made from
-the harness. Reading a guarded repo is fine; **writing** is denied with a nudge
-naming the right delegation channel + the break-glass escape hatch.
-
-This is the agent-worktrees-owned successor to the harness-local
-``cross-repo-guard`` extension: a stateless, shareable harness gets write-routing
-protection **for free by enabling agent-worktrees**, rather than carrying a
-bespoke guard in its tree. It is delivered through the **hooks system** (a
-``preToolUse`` command hook wired in ``hooks.json``), NOT an SDK extension --
-Copilot hooks and extensions are separate mechanisms, and only a hook can veto a
-tool call. It complements the statelessness guard (which blocks personal-state
-writes INTO a stateless harness); this one blocks writes INTO a delegated repo.
-
-Wiring: agent-worktrees' ``hooks.json`` declares a ``preToolUse`` command hook
-that runs this script (deployed to ``~/.agent-worktrees/bin/``). The hook payload
-arrives as JSON on **stdin**; the decision is written as JSON to **stdout**:
-
-    {"permissionDecision": "deny", "permissionDecisionReason": "<nudge>"}
-
-Anything else (empty / an allow) lets the tool proceed.
-
-**Fail-open by construction.** ``preToolUse`` command hooks are fail-closed on a
-non-zero exit (a crash would DENY every tool). So this script wraps everything
-and, on ANY error or ambiguity, emits nothing and exits 0. It only denies on a
-clear write into a confirmed agent-guarded repo checkout.
-
-Guarded roots come only from the caller-scoped map published during managed
-preparation and mutation. Missing or unusable maps fail open; no event discovers
-topology, refreshes the map or starts a runtime.
-
-Escape hatches / modes:
-  * ``CROSS_REPO_GUARD=off`` (or 0/false/no) disables it entirely.
-  * ``CROSS_REPO_GUARD_MODE=deny|ask|warn|off`` (default ``deny``) picks the
-    action on a hit.
-  * ``agent-worktrees repos allow-edits <repo> --reason "..."`` opens a
-    time-boxed break-glass (``~/.agent-worktrees/allow-edits.json``) the guard
-    honors.
+Blocks writes into agent-guarded related repos and prepared posture roots from
+caller-scoped guard maps. Fails open (exit 0) when maps are missing/unusable.
+Modes/escape hatches: ``CROSS_REPO_GUARD=off``, ``CROSS_REPO_GUARD_MODE=deny|ask|warn|off``,
+and ``allow-edits.json``.
 """
 
 from __future__ import annotations
@@ -79,18 +42,23 @@ class _ShellHelpers(NamedTuple):
     literal_write_targets: Callable[[str, str], list[str]]
     git_stash_invocation_is_readonly: Callable[[list[str]], bool]
     shell_segments: Callable[[str, str], list[str]]
+    shell_command_substitutions: Callable[[str, str], list[str]]
 
 
 @cache
 def _shell_helpers() -> _ShellHelpers | None:
     try:
         from anchor_write_guard import _git_invocation, _git_subcommand_writes_worktree, evaluate
-        from anchor_shell_parser import git_stash_invocation_is_readonly, literal_write_targets, shell_segments
+        from anchor_shell_parser import (
+            git_stash_invocation_is_readonly, literal_write_targets,
+            shell_command_substitutions, shell_segments,
+        )
     except (ImportError, OSError, SyntaxError):
         return None
     return _ShellHelpers(
         _git_invocation, _git_subcommand_writes_worktree, evaluate,
-        literal_write_targets, git_stash_invocation_is_readonly, shell_segments,
+        literal_write_targets, git_stash_invocation_is_readonly,
+        shell_segments, shell_command_substitutions,
     )
 
 # --- Tool classification (mirrors statelessness_guard) ------------------------
@@ -205,10 +173,20 @@ def _shell_segments(cmd: str, tool: str) -> list[str]:
     return shell.shell_segments(cmd, tool) if shell is not None else _SHELL_SEP.split(cmd)
 
 
-def _shell_may_write(cmd: str, tool: str) -> bool:
-    return bool(_WRITE_VERBS.search(cmd)) or any(
-        _git_targets(_effective_seg(seg), "", tool) for seg in _shell_segments(cmd, tool)
-    )
+def _shell_may_write(cmd: str, tool: str, *, _depth: int = 0) -> bool:
+    if _depth > 8 or _WRITE_VERBS.search(cmd):
+        return True
+    shell = _shell_helpers()
+    for seg in _shell_segments(cmd, tool):
+        eff = _effective_seg(seg)
+        if _git_targets(eff, "", tool):
+            return True
+        if shell is not None and any(
+            _shell_may_write(sub, tool, _depth=_depth + 1)
+            for sub in shell.shell_command_substitutions(eff, tool)
+        ):
+            return True
+    return False
 
 
 def _root_token(root_str: str) -> str:
@@ -403,13 +381,13 @@ def _posture_mode(row: dict[str, Any], env: Mapping[str, str], default: str) -> 
 # --- Core evaluation ----------------------------------------------------------
 
 def _shell_hit(cmd: str, cwd: str, guarded: list[dict[str, Any]], *, tool: str = "shell",
-               identity_cache: dict[str, Any] | None = None) -> dict[str, Any] | None:
+               identity_cache: dict[str, Any] | None = None, _depth: int = 0) -> dict[str, Any] | None:
     """Return a guarded-repo hit for a shell command that WRITES into a guarded
     repo, or None. Fires only on a real write target (redirect target /
     command-position write verb argument / git mutation via ``-C <repo>`` or the
     cwd), never a path merely mentioned in an assignment, ``cd``, or a quoted
     data payload (dotfiles#1144)."""
-    if not _shell_may_write(cmd, tool):
+    if _depth > 8 or not _shell_may_write(cmd, tool):
         return None
     shell = _shell_helpers()
     eff_cwd = cwd
@@ -417,6 +395,14 @@ def _shell_hit(cmd: str, cwd: str, guarded: list[dict[str, Any]], *, tool: str =
     for seg in _shell_segments(cmd, tool):
         seg_hay = os.path.normcase(seg.replace("/", os.sep)) if _IS_WIN else seg
         eff = _effective_seg(seg)
+        if shell is not None:
+            for sub in shell.shell_command_substitutions(eff, tool):
+                hit = _shell_hit(
+                    sub, eff_cwd, guarded, tool=tool,
+                    identity_cache=identity_cache, _depth=_depth + 1,
+                )
+                if hit is not None:
+                    return hit
         at_write_cmd = bool(_WRITE_CMD_START.match(eff))
         targets = shell.literal_write_targets(eff, tool) if shell is not None else []
         for g in guarded:
