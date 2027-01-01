@@ -49,7 +49,6 @@ def resolve_invocation_project(
         for option in (arg.partition("=")[0] for arg in args_list[1:])
     ):
         return False
-    from . import config as cfg
 
     own_closeout = args_list[:1] == ["finalize"] and any(
         len(option) > 2 and option.startswith("--") and any(
@@ -61,6 +60,7 @@ def resolve_invocation_project(
     if own_closeout and explicit:
         raise ValueError("Own-worker closeout cannot override its actual cwd project")
     if args_list and (args_list[0] == "record" or own_closeout):
+        from . import config as cfg
         from .record_config import metadata_project
 
         cfg.set_active_project(metadata_project(explicit))
@@ -86,6 +86,8 @@ def resolve_invocation_project(
     else:
         project, assumed = None, None
     if project:
+        from . import config as cfg
+
         cfg.set_active_project(project)
         if explicit and assumed is not None and not contains_cwd(assumed):
             try:
@@ -93,7 +95,13 @@ def resolve_invocation_project(
                 os.chdir(assumed)
             except OSError:
                 _pre_routing_cwd = None
-    return bool(cfg.active_project())
+        return bool(cfg.active_project())
+    loaded_cfg = sys.modules.get("agent_worktrees.config")
+    if loaded_cfg is not None:
+        return bool(loaded_cfg.active_project())
+    from . import project_context
+
+    return bool(project_context.active_project(None))
 
 
 def _extract_project_flag(args_list: list[str]) -> tuple[list[str], str | None]:
