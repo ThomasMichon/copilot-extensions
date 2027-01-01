@@ -1,0 +1,9 @@
+{
+  "comment": "Raise HttpKeyedBridgeClient _CREATE_TIMEOUT_S from 180s to 300s for cold-start Windows Bridge session launches",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

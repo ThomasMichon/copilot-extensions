@@ -44,7 +44,7 @@ from .models import (
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
 
 _DEFAULT_TIMEOUT_S = 30.0
-_CREATE_TIMEOUT_S = 180.0
+_CREATE_TIMEOUT_S = 300.0
 _DEFAULT_DISCOVERY_TTL_S = 30.0
 _DEFAULT_CUTOVER_SETTLE_S = 0.5
 _ACTIVE_ROUTE_FILENAME = "active.json"
