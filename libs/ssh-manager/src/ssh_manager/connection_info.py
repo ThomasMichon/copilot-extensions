@@ -10,7 +10,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
+from typing import Protocol, TypedDict
 
 from .config_sources import SSHConfig
 from .manager_redaction import terminate_to_completion
@@ -20,12 +20,14 @@ from .process import process_cleanup_pending, run_process_cleanup
 _CONFIRM_CLEANUP_TIMEOUT = .25
 
 
-@dataclass(frozen=True)
-class GuardedInputPermit:
+class GuardedInputPermit(Protocol):
     """Revalidate admission at the write and withdraw it only if no write was attempted."""
 
-    is_current: Callable[[], bool]
-    withdraw: Callable[[], Awaitable[None]]
+    @property
+    def is_current(self) -> Callable[[], bool]: ...
+
+    @property
+    def withdraw(self) -> Callable[[], Awaitable[None]]: ...
 
 
 BeforeInput = Callable[[], Awaitable[GuardedInputPermit | None]]
@@ -161,8 +163,8 @@ async def write_guarded_input(
             finally:
                 completed = permit
                 if gate is not None:
-                    result, = await asyncio.gather(gate, return_exceptions=True)
-                    completed = result if isinstance(result, GuardedInputPermit) else None
+                    await asyncio.gather(gate, return_exceptions=True)
+                    completed = gate.result() if not gate.cancelled() and gate.exception() is None else None
                 if completed is not None:
                     await completed.withdraw()
 
