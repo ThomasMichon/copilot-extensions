@@ -225,8 +225,8 @@ def _construction_inputs(
     )
 
 
-def _unchanged_application(
-    _installer: ModuleType, slot: Path, association: SimpleNamespace, engine: ModuleType
+def _unchanged_metadata(
+    _installer: ModuleType, slot: Path, association: SimpleNamespace,
 ) -> None:
     proof = _installer._read(slot / ".runtime-input-origins.json", limit=4 << 20)
     if (
@@ -235,22 +235,38 @@ def _unchanged_application(
         or proof is None or _installer.json.loads(proof) != association.proof
     ):
         raise RuntimeError("application construction inputs changed before publication")
+
+
+def _unchanged_application(
+    _installer: ModuleType, slot: Path, association: SimpleNamespace, engine: ModuleType
+) -> None:
+    _unchanged_metadata(_installer, slot, association)
     engine.verify_application_wheels(association.wheels, slot)
 
 
-def _inspect_application_wheels(
-    _installer: ModuleType, slot: Path, association: SimpleNamespace, engine: ModuleType, deadline: float,
-) -> None:
-    from installer_wheel_inputs import WheelLimits, _inspect_row_list, inspect_archive
-
-    wheels, receipt = association.wheels, association.receipt
-    engine.verify_application_wheels(wheels, slot)
+def _check_wheel_rows(wheels: Any, receipt: dict[str, Any]) -> list[dict[str, Any]]:
     rows = receipt["binding"].get("wheels")
     if (
         not isinstance(rows, list) or len(rows) != len(wheels.distributions)
         or {row["name"] for row in rows} != receipt["distributions"].keys()
+        or any(row[k] != receipt["distributions"][row["name"]][k] for row in rows for k in ("version", "filename", "sha256"))
     ):
         raise ValueError("application profile does not cover its complete wheel set")
+    return rows
+
+
+def _inspect_application_wheels(
+    _installer: ModuleType, slot: Path, association: SimpleNamespace, engine: ModuleType, deadline: float,
+    *, completed: bool = False,
+) -> None:
+    from contextlib import closing
+    from installer_wheel_inputs import WheelLimits, _inspect_row_list, inspect_archive
+
+    wheels, receipt = association.wheels, association.receipt
+    engine.verify_application_wheels(wheels, slot)
+    rows = _check_wheel_rows(wheels, receipt)
+    if completed:
+        return
     limits = WheelLimits(
         max_archive_bytes=128 << 20, max_expanded_bytes=1 << 30, max_member_bytes=512 << 20,
         max_metadata_bytes=16 << 20, max_members=100000, max_tags=10000, max_metadata_member_bytes=4 << 20,
@@ -260,8 +276,6 @@ def _inspect_application_wheels(
         with engine._open(slot / "wheels" / row["filename"]) as archive:
             return inspect_archive(archive, limits=limits, deadline=deadline)
 
-    from contextlib import closing
-
     expanded = 0
     with closing(_inspect_row_list(rows, _inspect_row)) as inspected:
         for row, facts in inspected:
@@ -269,7 +283,6 @@ def _inspect_application_wheels(
             if (
                 expanded > limits.max_expanded_bytes
                 or _installer.re.sub("[-_.]+", "-", facts.name).lower() != row["name"]
-                or any(row[k] != receipt["distributions"][row["name"]][k] for k in ("version", "filename", "sha256"))
                 or facts.version != row["version"] or facts.requires_python != row["requires_python"]
                 or list(facts.requires_dist) != row["requires_dist"]
                 or list(facts.provides_extras) != row["provides_extras"]
@@ -391,8 +404,13 @@ def _qualified(
     with _installer.ExitStack() as retention:
         with runtime.construction_lease(root, slot.name, timeout=180):
             engine._refuse(runtime.check_admission(root, slot.name, payload_hash=inputs["payload_hash"]), slot.name)
+            import inspect as _inspect
             complete = runtime.is_complete(root, slot.name, expect_hash=inputs["payload_hash"])
-            _installer._inspect_application_wheels(slot, association, engine, deadline)
+            insp = _installer._inspect_application_wheels
+            if complete and "completed" in _inspect.signature(insp).parameters:
+                insp(slot, association, engine, deadline, completed=True)
+            else:
+                insp(slot, association, engine, deadline)
             proof_path = slot / ".runtime-input-origins.json"
             previous = _installer._read(proof_path, limit=4 << 20)
             if previous is None and not complete:
@@ -423,13 +441,14 @@ def _qualified(
                 if not complete:
                     call = "prepare_runtime_candidate({})" if package == "worktree_manager" else "prepare_runtime_candidate()"
                     run([_installer.sys.executable, "-I", "-X", "utf8", "-B", "-c", f"from {module} import prepare_runtime_candidate; {call}"])
-            engine.verify_installed_inputs(
-                slot, Path(_installer.sys.executable), module, origins=origins,
-                extras=tuple(inputs["extras"]), local_packages=tuple(inputs["local_packages"]),
-                excluded_packages=inputs["excluded_packages"], wheel_inputs=wheels,
-                health_callable=health_callable, run=run,
-            )
-            unchanged()
+            v_fn, v_args = engine.verify_installed_inputs, (slot, Path(_installer.sys.executable), module)
+            ex, lp, ep = tuple(inputs["extras"]), tuple(inputs["local_packages"]), inputs["excluded_packages"]
+            if "pre_verified_wheels" in _inspect.signature(v_fn).parameters:
+                v_fn(*v_args, origins=origins, extras=ex, local_packages=lp, excluded_packages=ep, wheel_inputs=wheels, health_callable=health_callable, pre_verified_wheels=True, run=run)
+                _unchanged_metadata(_installer, slot, association)
+            else:
+                v_fn(*v_args, origins=origins, extras=ex, local_packages=lp, excluded_packages=ep, wheel_inputs=wheels, health_callable=health_callable, run=run)
+                unchanged()
             if not complete:
                 runtime._runtime_component("versioned_runtime_publication").prepare_retained_generation(slot)
                 _installer._artifacts(slot).seal_inventory(
@@ -475,34 +494,16 @@ def publication_directory(
 def require_publication_selection(_installer: ModuleType, helper: Path) -> None:
     """Read support from the selected helper, without executing a preflight."""
     try:
-        content = _installer._read(helper, limit=1 << 20)
-        body = _installer.ast.parse(content if content is not None else b"").body
-        declarations = [
-            node.value
-            for node in body
-            if isinstance(node, _installer.ast.Assign)
-            and any(
-                (
-                    isinstance(target, _installer.ast.Name)
-                    and target.id == "APPLICATION_INSTALL_CAPABILITIES"
-                    for target in node.targets
-                )
-            )
+        body = _installer.ast.parse(_installer._read(helper, limit=1 << 20) or b"").body
+        decls = [
+            n.value for n in body
+            if isinstance(n, _installer.ast.Assign)
+            and any(isinstance(t, _installer.ast.Name) and t.id == "APPLICATION_INSTALL_CAPABILITIES" for t in n.targets)
         ]
-        capabilities = (
-            _installer.ast.literal_eval(declarations[0])
-            if len(declarations) == 1
-            else ()
-        )
-        supported = (
-            isinstance(capabilities, (tuple, list))
-            and all((isinstance(value, str) for value in capabilities))
-            and ("global-bin/v1" in capabilities)
-        )
+        caps = _installer.ast.literal_eval(decls[0]) if len(decls) == 1 else ()
+        supported = isinstance(caps, (tuple, list)) and all(isinstance(v, str) for v in caps) and "global-bin/v1" in caps
     except (SyntaxError, ValueError, TypeError) as error:
-        raise ValueError(
-            "selected application helper lacks global-bin/v1 support"
-        ) from error
+        raise ValueError("selected application helper lacks global-bin/v1 support") from error
     if not supported:
         raise ValueError("selected application helper lacks global-bin/v1 support")
 

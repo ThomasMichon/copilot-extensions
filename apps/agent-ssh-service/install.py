@@ -687,9 +687,10 @@ def _unchanged_application(slot: Path, association: SimpleNamespace, engine: Mod
 
 def _inspect_application_wheels(
     slot: Path, association: SimpleNamespace, engine: ModuleType, deadline: float,
+    *, completed: bool = False,
 ) -> None:
     _qualification()._inspect_application_wheels(
-        sys.modules[__name__], slot, association, engine, deadline,
+        sys.modules[__name__], slot, association, engine, deadline, completed=completed,
     )
 
 
