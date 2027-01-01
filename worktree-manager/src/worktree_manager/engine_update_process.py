@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ def run_engine_passthrough(
     timeout: int | None = None, environment: dict[str, str] | None = None,
     terminal_aware: bool = False, headless: bool = False,
     engine_command: list[str] | None = None,
+    verified_inventory: Mapping[str, Any] | None = None,
 ) -> int:
     """Run the exact selected engine with inherited stdio and no effectful retry."""
     from . import _promoted_footprint_lease, engine_client as ec
@@ -52,7 +54,13 @@ def run_engine_passthrough(
             )
             if leased_path is not None:
                 child_environment = {**child_environment, promoted_footprint.OVERRIDE_ENV: str(leased_path)}
-    require_context(project, args, list(base), child_environment)
+    if verified_inventory is not None and engine_command is not None:
+        require_context(
+            project, args, list(base), child_environment,
+            inventory=verified_inventory,
+        )
+    else:
+        require_context(project, args, list(base), child_environment)
     headless_options: dict[str, Any] = no_window_kwargs() if headless else {}
     if headless and os.name == "nt":
         headless_options.update(stdout=sys.stdout, stderr=sys.stderr)
