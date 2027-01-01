@@ -162,6 +162,32 @@ def test_resolve_new_json_redacts_unterminated_quotes_and_multiline_env_assignme
     assert "fatal: failed" in msg2
 
 
+def test_resolve_new_json_redacts_escaped_newline_quotes_and_wrapped_env_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("EXAMPLE_SECRET", "synthetic-alpha synthetic-beta")
+    exc = GitError(
+        ["git", "worktree", "add", str(tmp_path / "wt")],
+        128,
+        (
+            'TOKEN="double-first\\\ndouble-second"\n'
+            "PASSWORD='single-first\\\nsingle-second'\n"
+            "synthetic-alpha\nsynthetic-beta\n"
+            "fatal: worktree lock busy"
+        ),
+    )
+    args = _stub_new_resolve(monkeypatch, tmp_path, exc)
+    assert resolve_cli.cmd_resolve(args) == 1
+    message = json.loads(capfd.readouterr().out)["error"]
+    for secret in (
+        "double-first", "double-second", "single-first", "single-second",
+        "synthetic-alpha", "synthetic-beta",
+    ):
+        assert secret not in message
+    assert "[REDACTED]" in message
+    assert "fatal: worktree lock busy" in message
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [

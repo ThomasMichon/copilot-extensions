@@ -108,6 +108,28 @@ def test_unterminated_quoted_credential_and_multiline_env_assignment_are_redacte
     assert "fatal: failed" in assigned_detail
 
 
+@pytest.mark.contract("agent_bridge.transport.resolver_diagnostics")
+def test_escaped_newline_quotes_and_wrapped_env_secrets_are_redacted() -> None:
+    stderr = (
+        'TOKEN="double-first\\\ndouble-second"\n'
+        "PASSWORD='single-first\\\nsingle-second'\n"
+        "synthetic-alpha\nsynthetic-beta\n"
+        "fatal: worktree lock busy"
+    )
+    detail = resolver_failure_detail(
+        "",
+        stderr,
+        environment={"EXAMPLE_SECRET": "synthetic-alpha synthetic-beta"},
+    )
+    for secret in (
+        "double-first", "double-second", "single-first", "single-second",
+        "synthetic-alpha", "synthetic-beta",
+    ):
+        assert secret not in detail
+    assert "[REDACTED]" in detail
+    assert "fatal: worktree lock busy" in detail
+
+
 @pytest.mark.asyncio
 @pytest.mark.contract("agent_bridge.transport.resolver_diagnostics")
 async def test_local_launch_preparation_maps_stage6_tail_cause_to_typed_422() -> None:

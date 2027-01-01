@@ -24,7 +24,7 @@ _BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+([^\s,;\"']+)")
 _URL_CREDENTIALS = re.compile(r"://([^/\s@]+)@")
 _GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b")
 _MULTILINE_SECRET_ASSIGNMENT = re.compile(
-    rf"""(?i)\b{_SECRET_KEY}["']?\s*[:=]\s*("(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\r\n]+)"""
+    rf"""(?i)\b{_SECRET_KEY}["']?\s*[:=]\s*("(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|[^\r\n]+)"""
 )
 _STDERR_WITH_STRUCTURED_ERROR_LIMIT = 400
 _STDERR_ONLY_LIMIT = 800
@@ -80,16 +80,17 @@ def _sanitize_multiline(
     ):
         spans.extend(match.span(group) for match in pattern.finditer(multiline))
     env_values = {
-        form
+        _normalized_text(value)
         for source in (os.environ, environment or {})
         for name, value in source.items()
         if value and _SECRET_ENV.fullmatch(name)
-        for form in (_normalize_multiline(value), _normalized_text(value))
-        if form
-    }
+    } - {""}
     if env_values:
         env_pattern = re.compile(
-            "|".join(re.escape(value) for value in sorted(env_values, key=len, reverse=True))
+            "|".join(
+                r"\s+".join(re.escape(part) for part in value.split())
+                for value in sorted(env_values, key=len, reverse=True)
+            )
         )
         spans.extend(match.span(0) for match in env_pattern.finditer(multiline))
     redacted = _apply_redaction_spans(multiline, spans)
