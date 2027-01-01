@@ -107,6 +107,30 @@ def test_resolve_new_json_preserves_error_line_after_unquoted_and_multiline_secr
     assert "[REDACTED]" in message
 
 
+def test_resolve_new_json_preserves_trailing_fatal_after_long_git_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    warnings = "\n".join(
+        f"warning: long checkout status message line {i} " + ("w" * 30)
+        for i in range(15)
+    )
+    exc = GitError(
+        ["git", "worktree", "add", str(tmp_path / "wt")],
+        128,
+        warnings + "\nfatal: worktree destination already exists",
+    )
+    args = _stub_new_resolve(monkeypatch, tmp_path, exc)
+    rc = resolve_cli.cmd_resolve(args)
+    assert rc == 1
+    payload = json.loads(capfd.readouterr().out)
+    message = payload["error"]
+    assert "git worktree failed (exit 128)" in message
+    assert "warning: long checkout status message line 0" in message
+    assert " ... " in message
+    assert "fatal: worktree destination already exists" in message
+    assert len(message) < 400
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [

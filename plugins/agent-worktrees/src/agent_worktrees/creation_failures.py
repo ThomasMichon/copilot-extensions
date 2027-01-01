@@ -24,6 +24,18 @@ _GIT_OPTS_WITH_VALUE = frozenset({
 })
 _CAUSE_LIMIT = 300
 _VALUE_ERROR_LIMIT = 400
+_ELLIPSIS = " ... "
+
+
+def _clip_head_tail(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= len(_ELLIPSIS) + 2:
+        return text[:limit]
+    available = limit - len(_ELLIPSIS)
+    head = max(1, available // 3)
+    tail = available - head
+    return f"{text[:head]}{_ELLIPSIS}{text[-tail:]}"
 
 
 def _git_subcommand(cmd: list[str]) -> str:
@@ -93,7 +105,9 @@ def _bounded_diagnostic(raw: str, limit: int) -> str:
     if len(raw) > _INPUT_LIMIT:
         return "details omitted: oversized"
     sanitized = _sanitize_multiline(raw)
-    return sanitized[:limit] + ("..." if len(sanitized) > limit else "")
+    if not sanitized:
+        return ""
+    return _clip_head_tail(sanitized, limit)
 
 
 def format_creation_failure(exc: Exception) -> str:
