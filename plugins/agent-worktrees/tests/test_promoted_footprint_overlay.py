@@ -1823,3 +1823,70 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     assert fallback["errors"] == []
     assert list_wt_calls == [anchor.resolve()]
     assert dormant_wt.resolve() in {Path(item["checkout"]).resolve() for item in fallback["results"]}
+
+
+def test_checkout_refresh_restores_unpinned_upstream_declaration_on_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Takeover of an unpinned default Git/URL declaration records original_value, carries it
+    across refreshes, and restores it on rollback only if the live entry still matches."""
+    copilot_home = tmp_path / "copilot-home"
+    copilot_home.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+
+    suite_root = tmp_path / "suite-state"
+    footprint = tmp_path / "local-promoted"
+    gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    override_file = _write_override_config(suite_root, footprint)
+    checkout = _init_git_repo(tmp_path / "repo-wt")
+
+    orig_decl = {
+        "source": {
+            "source": "git",
+            "url": "https://github.com/ThomasMichon/copilot-extensions.git",
+        }
+    }
+    settings_path = checkout / ".github" / "copilot" / "settings.local.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": orig_decl}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. First takeover records original_value.
+    first = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert first["action"] == "stamped"
+    assert first["changed"] is True
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert data["extraKnownMarketplaces"]["copilot-extensions"] == {
+        "source": {"source": "directory", "path": gen1_market.as_posix()}
+    }
+
+    # 2. Subsequent refresh to Gen 2 carries original_value forward.
+    gen2_market = _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40)
+    second = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert second["action"] == "updated"
+    assert second["changed"] is True
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert data["extraKnownMarketplaces"]["copilot-extensions"] == {
+        "source": {"source": "directory", "path": gen2_market.as_posix()}
+    }
+
+    # 3. Rollback restores the original unpinned Git/URL declaration when still stamped.
+    override_file.unlink()
+    retired = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert retired["action"] == "retired"
+    assert retired["changed"] is True
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert data["extraKnownMarketplaces"]["copilot-extensions"] == orig_decl
+
+    # 4. If operator deletes the entry before rollback, rollback does NOT re-insert original_value.
+    _write_override_config(suite_root, footprint)
+    pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    settings_path.write_text(json.dumps({"theme": "dark"}, indent=2) + "\n", encoding="utf-8")
+    override_file.unlink()
+    retired_absent = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert retired_absent["action"] == "retired"
+    assert retired_absent["changed"] is False
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == {"theme": "dark"}
+

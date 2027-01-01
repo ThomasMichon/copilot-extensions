@@ -529,9 +529,10 @@ if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
                 printf '%s\n' 'ERROR: Runtime publication management requires explicit --runtime-publication-python' >&2
                 return 1
             }
-            publication="$("$management_python" -I -S -B -X utf8 \
-                "$SCRIPT_DIR/installation-context/installation_context.py" \
-                probe-management-publication "${__aw_status_args[@]:1}")" || return 1
+            local m_args=("${__aw_status_args[@]:1}") pub_src="${COPILOT_EXTENSIONS_RUNTIME_PUBLICATION_SOURCE:-}"
+            [[ -n "$pub_src" || -d "$__aw_origin_payload" ]] || pub_src="$PLUGIN_DIR"
+            [[ -z "$pub_src" ]] || m_args+=(--source-payload-root "$(__aw_uninstall_native_path "$pub_src")")
+            publication="$("$management_python" -I -S -B -X utf8 "$SCRIPT_DIR/installation-context/installation_context.py" probe-management-publication "${m_args[@]}")" || return 1
             allowed="$(__aw_context_value "$publication" managementPublication)" || return 1
             allowed_type="$(LC_ALL=C awk -f "$__aw_json_query" -v mode=type \
                 -v query_path=managementPublication <<<"$publication")" || return 1
@@ -542,6 +543,7 @@ if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
                 printf '%s\n' 'ERROR: Runtime publication management returned an invalid decision' >&2
                 return 1
             }
+            [[ -z "$pub_src" ]] || export COPILOT_EXTENSIONS_RUNTIME_PUBLICATION_SOURCE="$pub_src"
             return
         fi
         publication="$(__aw_context_query probe-plugin-publication "${__aw_status_args[@]:1}")" || {

@@ -849,7 +849,7 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
     monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["agent-worktrees"])
     monkeypatch.setattr(engine_client, "installed_engine_command", lambda _env: ["agent-worktrees"])
     monkeypatch.setattr(engine_client, "run_json", lambda *_a, **_kw: inventory)
-    monkeypatch.setattr(main_marketplace, "has_interrupted_mirror", lambda: False)
+    monkeypatch.setattr(main_marketplace, "needs_mirror_recovery", lambda *_a, **_kw: False)
     monkeypatch.setattr(main_marketplace, "sync_main_marketplace", _fake_sync_marketplace)
     monkeypatch.setattr(reuse, "_default_is_complete", lambda _r, _v, _h: True)
     monkeypatch.setattr(reuse, "_default_publication_current", lambda _s, _d: True)

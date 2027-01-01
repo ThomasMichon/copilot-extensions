@@ -1,0 +1,9 @@
+{
+  "comment": "Reconcile user-global ~/.copilot/settings.json to main-marketplace during refresh-promoted-overlays (#17935)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

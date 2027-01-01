@@ -91,6 +91,8 @@ _VALIDATION_SCOPE_DEPTH: ContextVar[int] = ContextVar(
     default=0,
 )
 _POWERSHELL_PATHS: ContextVar[bool] = ContextVar("_POWERSHELL_PATHS", default=False)
+_ALLOW_JSON_BANNER: ContextVar[bool] = ContextVar("_ALLOW_JSON_BANNER", default=False)
+_MAX_JSON_BYTES: ContextVar[int | None] = ContextVar("_MAX_JSON_BYTES", default=None)
 
 
 class InstallationContextError(ValueError):
@@ -329,22 +331,29 @@ def _rename_directory_no_replace(source: Path, destination: Path) -> None:
     )
 
 
+_BANNER_PREFIX_RE = re.compile(r"^(?:[ \t]*(?://[^\r\n]*)?(?:\r\n|\r|\n))+")
+
+
+_MAX_SET_B = 2097152
+
+
+def _no_const(c: str) -> NoReturn:
+    _fail(f"Non-standard JSON constant '{c}'.")
+
+
 def _read_json_document(
     path: str | os.PathLike[str], *, encoding: str,
     malformed_error: type[InstallationContextError] = InstallationContextError,
 ) -> Any:
     canonical = canonical_path(path, must_exist=True)
     try:
-        content, validated_stat = _read_regular_file(
-            canonical,
-            label=f"JSON document '{canonical}'",
-            require_stable_identity=True,
-        )
+        content, validated_stat = _read_regular_file(canonical, label=f"JSON document '{canonical}'", require_stable_identity=True, max_bytes=_MAX_JSON_BYTES.get())
         try:
-            value = json.loads(
-                content.decode(encoding),
-                object_pairs_hook=_reject_duplicate_keys,
-            )
+            text = content.decode(encoding)
+            if _ALLOW_JSON_BANNER.get():
+                if text.startswith("\ufeff"): text = text[1:]
+                if (m := _BANNER_PREFIX_RE.match(text)) is not None: text = text[m.end():]
+            value = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_no_const)
         except (UnicodeError, json.JSONDecodeError, InstallationContextError) as error:
             raise malformed_error(f"Invalid JSON in '{canonical}': {error}") from error
         _cache_validated_file_digest(canonical, content, validated_stat)

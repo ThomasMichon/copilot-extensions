@@ -215,11 +215,106 @@ def target_machines(anchor: Path, project_config: Path) -> tuple[str, ...]:
     return tuple(dict.fromkeys((selected, context.execution_machine, context.machine)))
 
 
+def _run_owned_refresh(
+    argv: list[str], env: dict[str, str], *, timeout: float = 120.0,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run an onboarding overlay refresh inside a process-tree-owning runner so timeouts settle children."""
+    from agent_procutil.owned_process import OwnedCleanupError, run_installation_owned
+
+    try:
+        completed = run_installation_owned(
+            argv,
+            env=env,
+            timeout=timeout,
+            max_stdout_bytes=65536,
+            max_stderr_bytes=65536,
+        )
+        return subprocess.CompletedProcess(
+            argv, completed.returncode, completed.stdout or "", completed.stderr or "",
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    except OwnedCleanupError as error:
+        try:
+            error.retry_cleanup(deadline=time.monotonic() + 2.0)
+        except Exception as retry:
+            raise error from retry
+        return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _warn_user_profile_refresh_issue(result: subprocess.CompletedProcess[str] | None) -> None:
+    """Emit an actionable warning when best-effort onboarding user-profile refresh fails or defers."""
+    retry_cmd = "agent-worktrees refresh-promoted-overlays --include-user-settings"
+    if result is None:
+        print(
+            f"[onboarding] warning: user-global marketplace refresh timed out or could not launch; "
+            f"retry with: {retry_cmd}",
+            file=sys.stderr,
+        )
+        return
+    payload: dict[str, Any] | None = None
+    try:
+        parsed = json.loads((result.stdout or "").strip() or "{}")
+        if isinstance(parsed, dict):
+            payload = parsed
+    except ValueError:
+        payload = None
+    user_mp = payload.get("user_global_marketplace") if isinstance(payload, dict) else None
+    if isinstance(user_mp, dict) and user_mp.get("action") == "skipped_incompatible_installed_plugins":
+        names = ", ".join(str(p) for p in user_mp.get("incompatible_plugins", []))
+        is_mirror = user_mp.get("incompatible_source") == "mirror"
+        src_label = "incompatible mirror plugins" if is_mirror else "incompatible cached plugins"
+        remediation = str(
+            user_mp.get("remediation")
+            or (
+                f"refresh main-marketplace from a compatible promoted release and retry with: {retry_cmd}"
+                if is_mirror
+                else f"update cached plugins and retry with: {retry_cmd}"
+            )
+        )
+        print(
+            f"[onboarding] warning: user-global marketplace refresh deferred ({src_label}: {names}); "
+            f"{remediation}",
+            file=sys.stderr,
+        )
+        return
+    if isinstance(user_mp, dict) and user_mp.get("action") == "skipped_mismatched_mirror_repo":
+        remediation = str(
+            user_mp.get("remediation")
+            or f"sync main-marketplace from this profile's upstream and retry with: {retry_cmd}"
+        )
+        print(
+            f"[onboarding] warning: user-global marketplace refresh deferred (mirror repository mismatch); "
+            f"{remediation}",
+            file=sys.stderr,
+        )
+        return
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    if result.returncode != 0 or (isinstance(errors, list) and errors):
+        detail = ""
+        if isinstance(errors, list) and errors:
+            detail = "; ".join(str(item.get("error", item)) for item in errors[:2])
+        elif result.stderr and result.stderr.strip():
+            detail = result.stderr.strip().splitlines()[-1]
+        elif isinstance(payload, dict) and payload.get("error"):
+            detail = str(payload["error"])
+        suffix = f" ({detail})" if detail else f" (exit {result.returncode})"
+        print(
+            f"[onboarding] warning: user-global marketplace refresh incomplete{suffix}; "
+            f"retry with: {retry_cmd}",
+            file=sys.stderr,
+        )
+
+
 def _refresh_onboarded_overlays(
     root: Path, *, local_promoted_folder: Path | None, anchors: dict[str, Path],
+    deadline: float | None = None,
 ) -> None:
     """Best-effort pure-schema settings.local.json overlay refresh on onboarded anchors."""
     from . import footprint_migration_services as migration_services
+    from ._promoted_user_settings_rollback import resolve_pinned_launcher_with_capability
 
     home = root.parent if root.name == ".copilot-extensions" else Path.home()
     launcher, pin_root = migration_services.side_launcher(home, "agent-worktrees", "new")
@@ -232,22 +327,45 @@ def _refresh_onboarded_overlays(
     if local_promoted_folder is not None:
         env[promoted_footprint.OVERRIDE_ENV] = str(local_promoted_folder)
         env.pop(promoted_footprint.OVERRIDE_DISABLE_ENV, None)
-    args = ["refresh-promoted-overlays", "--json"]
+    checkout_args = ["refresh-promoted-overlays", "--json"]
     for anchor_path in anchors.values():
-        args.extend(["--checkout", str(anchor_path)])
-    try:
-        subprocess.run(
-            migration_services.launcher_argv(launcher, args),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=120,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        checkout_args.extend(["--checkout", str(anchor_path)])
+    exec_launcher = launcher
+    reconcile_user_profile = False
+    default_root = Path.home() / ".copilot-extensions"
+    is_default_root = (
+        os.path.normcase(os.path.normpath(str(root.resolve(strict=False))))
+        == os.path.normcase(os.path.normpath(str(default_root.resolve(strict=False))))
+    )
+    if local_promoted_folder is None and is_default_root:
+        exec_launcher, supports_user = resolve_pinned_launcher_with_capability(
+            launcher, home=home, side="new", env=env,
         )
-    except (OSError, subprocess.SubprocessError):
-        pass
+        reconcile_user_profile = supports_user
+    rem_checkout = 120.0 if deadline is None else min(120.0, deadline - time.monotonic())
+    if rem_checkout > 0:
+        _run_owned_refresh(
+            migration_services.launcher_argv(exec_launcher, checkout_args), env,
+            timeout=rem_checkout,
+        )
+    if reconcile_user_profile:
+        rem_profile = 120.0 if deadline is None else min(120.0, deadline - time.monotonic())
+        if rem_profile <= 0:
+            print(
+                "[onboarding] warning: user-global marketplace refresh deferred (onboarding deadline reached); "
+                "retry with: agent-worktrees refresh-promoted-overlays --include-user-settings",
+                file=sys.stderr,
+            )
+            return
+        profile_args = [
+            "refresh-promoted-overlays", "--json", "--no-anchors", "--no-worktrees",
+            "--include-user-settings",
+        ]
+        profile_result = _run_owned_refresh(
+            migration_services.launcher_argv(exec_launcher, profile_args), env,
+            timeout=rem_profile,
+        )
+        _warn_user_profile_refresh_issue(profile_result)
 
 
 ONBOARDING_CEILING_S = 7200.0
@@ -511,12 +629,17 @@ def main(argv: list[str] | None = None) -> int:
                         and promoted_footprint.resolve_promoted_footprint_override_path(root=root) is None
                     ):
                         sync_deadline = min(onboarding_ceiling, time.monotonic() + FINALIZATION_SYNC_BUDGET_S)
-                        main_marketplace.sync_main_marketplace_from_checkout(
-                            checkout, commit, suite_root=root, deadline=sync_deadline,
-                        )
+                        try:
+                            main_marketplace.sync_main_marketplace_from_checkout(
+                                checkout, commit, suite_root=root, deadline=sync_deadline,
+                                source_repo=origin or None,
+                            )
+                        except main_marketplace.MirrorSyncDeferredError as exc:
+                            print(f"[onboarding] warning: main-marketplace mirror sync deferred: {exc}", file=sys.stderr)
                     if any(app.name == "agent-worktrees" for app in plan):
                         _refresh_onboarded_overlays(
                             root, local_promoted_folder=local_promoted_folder, anchors=anchors,
+                            deadline=onboarding_ceiling,
                         )
         except subprocess.CalledProcessError as error:
             return error.returncode
