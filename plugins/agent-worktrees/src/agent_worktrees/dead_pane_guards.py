@@ -102,8 +102,8 @@ def _check_unregistered_session_owners_bounded(
     state_dir = sessions._session_state_dir()
     try:
         with os.scandir(state_dir) as entries:
-            for idx, entry in enumerate(entries):
-                if idx and (idx & 63) == 0 and time.monotonic() >= eff_deadline:
+            for entry in entries:
+                if time.monotonic() >= eff_deadline:
                     return "process-owner-unverified"
                 try:
                     if not entry.is_dir(follow_symlinks=False):
@@ -115,7 +115,9 @@ def _check_unregistered_session_owners_bounded(
                 has_bridge = False
                 try:
                     with os.scandir(entry.path) as sub:
-                        for item in sub:
+                        for sub_idx, item in enumerate(sub):
+                            if sub_idx and (sub_idx & 31) == 0 and time.monotonic() >= eff_deadline:
+                                return "process-owner-unverified"
                             low = item.name.lower()
                             if low == "bridge.lock":
                                 has_bridge = True
@@ -126,14 +128,20 @@ def _check_unregistered_session_owners_bounded(
                 except OSError:
                     return "process-owner-unverified"
                 if has_bridge:
+                    if time.monotonic() >= eff_deadline:
+                        return "process-owner-unverified"
                     if err := _check_single_bridge_lock(entry_path / "bridge.lock", expected_worktree_id=worktree_id):
                         return err
                 if not inuse_names:
                     continue
+                if time.monotonic() >= eff_deadline:
+                    return "process-owner-unverified"
                 cwd = reclaim._session_cwd(entry_path)
                 if cwd and worktree_path and not reclaim._cwd_under(cwd, worktree_path):
                     continue
                 for name in inuse_names:
+                    if time.monotonic() >= eff_deadline:
+                        return "process-owner-unverified"
                     match = re.fullmatch(r"inuse\.(\d+)\.lock", name, re.IGNORECASE)
                     if match is None or int(match[1]) <= 0:
                         return "process-owner-unverified"

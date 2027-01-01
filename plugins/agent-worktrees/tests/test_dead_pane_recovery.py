@@ -1868,6 +1868,17 @@ def test_round11_variadic_options_reconcile_retire_and_fenced_deadlines(
 
     monkeypatch.setattr(Path, "read_text", _deny_bridge_lock)
     assert dead_pane_args.check_live_bridge_owner_bounded(rec.worktree_id, deadline=time.monotonic() + 2.0) == "bridge-owner-unverified"
+    monkeypatch.setattr(Path, "read_text", orig_read_text)
+
+    # 12. Deadline expiry through check_target_session_owners (including mid-enumeration before owner probes) fails closed!
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _s: "dead", deadline=time.monotonic() - 0.1,
+    ) == "process-owner-unverified"
+    ticks = iter([100.0, 100.0, 105.0, 105.0, 105.0])
+    monkeypatch.setattr("agent_worktrees.dead_pane_guards.time.monotonic", lambda: next(ticks, 105.0))
+    assert dead_pane_args.check_target_session_owners(
+        rec, HEAD_UUID, check_liveness=lambda _s: "dead", deadline=102.0,
+    ) == "process-owner-unverified"
 
 
 
