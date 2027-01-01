@@ -639,18 +639,23 @@ def collect_managed_checkouts(
                 proj_live = read_live_projection_worktrees(tracked_repo_names)
                 if proj_live is not None:
                     covered_repos, live_rows = proj_live
-                    for proj_name, wid, wt_path in live_rows:
-                        _add(wt_path)
+                    for proj_name, wid, _wt_path in live_rows:
                         rec_file = cfg.tracking_dir(proj_name) / f"{wid}.yaml"
-                        if rec_file.is_file():
-                            try:
-                                pair_path = resolve_local_pair_worktree(
-                                    tracking.load_record(rec_file), config_cache=loaded_configs,
-                                )
-                                if pair_path is not None:
-                                    _add(pair_path)
-                            except Exception:
-                                pass
+                        if not rec_file.is_file():
+                            continue
+                        try:
+                            record = tracking.load_record(rec_file)
+                        except Exception:
+                            continue
+                        if record.status in _TERMINAL_STATUSES or not record.worktree_path:
+                            continue
+                        repo_config = load_config_cached(proj_name, loaded_configs)
+                        if repo_config is None or not is_local_admitted_record(record, repo_config):
+                            continue
+                        _add(record.worktree_path)
+                        pair_path = resolve_local_pair_worktree(record, config_cache=loaded_configs)
+                        if pair_path is not None:
+                            _add(pair_path)
 
             live_anchors = [
                 (k, p) for k, p in project_anchors.items()

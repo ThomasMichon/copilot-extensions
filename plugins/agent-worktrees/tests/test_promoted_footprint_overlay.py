@@ -1692,7 +1692,7 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
 ) -> None:
     import sqlite3
     import time as _time
-    from agent_worktrees import app_footprint, installer, repos, tracking
+    from agent_worktrees import _promoted_overlay_discovery as disc, app_footprint, config as cfg, installer, repos, tracking
 
     suite_root = tmp_path / "suite"
     monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
@@ -1706,8 +1706,29 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     live_wt = _init_git_repo(tmp_path / "live-wt")
     live_idle_bridge_wt = _init_git_repo(tmp_path / "live-idle-bridge-wt")
     unobserved_wt = _init_git_repo(tmp_path / "unobserved-wt")
+    foreign_wt = _init_git_repo(tmp_path / "foreign-wt")
+    missing_rec_wt = _init_git_repo(tmp_path / "missing-rec-wt")
     exited_busy_wt = _init_git_repo(tmp_path / "exited-busy-wt")
     dormant_wt = _init_git_repo(tmp_path / "dormant-wt")
+
+    tdir = tmp_path / "tracking"
+    tdir.mkdir()
+
+    def _rec(wid: str, path: Path) -> tracking.WorktreeRecord:
+        (tdir / f"{wid}.yaml").write_text(f"worktree_id: {wid}\n", encoding="utf-8")
+        return tracking.WorktreeRecord(
+            worktree_id=wid, branch=f"worktree/{wid}", worktree_path=str(path),
+            repo="demo", machine="test-host", platform="windows", status="active",
+            started_at="2026-12-31T00:00:00", last_resumed_at="2026-12-31T00:00:00",
+            resume_count=1, title=None, completed_at=None,
+        )
+
+    by_name = {
+        "wt-live.yaml": _rec("wt-live", live_wt),
+        "wt-live-bridge.yaml": _rec("wt-live-bridge", live_idle_bridge_wt),
+        "wt-unobserved.yaml": _rec("wt-unobserved", unobserved_wt),
+        "wt-foreign.yaml": _rec("wt-foreign", foreign_wt),
+    }
 
     db_path = tmp_path / "worktrees-current.sqlite3"
     conn = sqlite3.connect(db_path)
@@ -1720,7 +1741,7 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     )
     now = _time.time()
     # Resident production writer persists schema_version = 2 (NAMING_FREE_STORAGE_VERSION).
-    conn.execute("INSERT INTO worktrees_projection_head VALUES (?, 2, 'g', 1, ?, 6)", ("demo", now))
+    conn.execute("INSERT INTO worktrees_projection_head VALUES (?, 2, 'g', 1, ?, 8)", ("demo", now))
     conn.execute(
         "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
         ("demo", "wt-live", json.dumps({"status": "active", "session_lock_live": True, "path": str(live_wt)})),
@@ -1732,6 +1753,14 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     conn.execute(
         "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
         ("demo", "wt-unobserved", json.dumps({"status": "active", "session_lock_live": None, "session_lock_observation_unavailable": True, "mux_observation_unavailable": True, "path": str(unobserved_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-foreign", json.dumps({"status": "active", "session_lock_live": True, "path": str(foreign_wt)})),
+    )
+    conn.execute(
+        "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
+        ("demo", "wt-missing-rec", json.dumps({"status": "active", "session_lock_live": True, "path": str(missing_rec_wt)})),
     )
     conn.execute(
         "INSERT INTO worktrees_projection_row VALUES (?, ?, ?)",
@@ -1754,10 +1783,14 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
         lambda strict=False: {"projects": {"demo": {"anchor": str(anchor)}}},
     )
     monkeypatch.setattr(repos, "list_repos", lambda strict=False: [])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda _repo=None: tdir)
     monkeypatch.setattr(
         tracking, "list_records",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("active_only must not scan all YAMLs for covered repo")),
     )
+    monkeypatch.setattr(tracking, "load_record", lambda path, **_kw: by_name[Path(path).name])
+    monkeypatch.setattr(disc, "load_config_cached", lambda _r, _c: object())
+    monkeypatch.setattr(disc, "is_local_admitted_record", lambda rec, _cfg: rec.worktree_id != "wt-foreign")
     list_wt_calls: list[Path] = []
 
     def _fake_list_wt(a: Path) -> list[Path]:
@@ -1773,6 +1806,8 @@ def test_refresh_managed_overlays_active_only_uses_projection_skips_dormant_and_
     assert list_wt_calls == []
     checked = {Path(item["checkout"]).resolve() for item in report["results"]}
     assert checked == {anchor.resolve(), live_wt.resolve(), live_idle_bridge_wt.resolve(), unobserved_wt.resolve()}
+    assert not (foreign_wt / pfo._SETTINGS_REL).exists()
+    assert not (missing_rec_wt / pfo._SETTINGS_REL).exists()
     assert not (dormant_wt / pfo._SETTINGS_REL).exists()
     assert not (exited_busy_wt / pfo._SETTINGS_REL).exists()
 
