@@ -114,16 +114,20 @@ def test_escaped_newline_quotes_and_wrapped_env_secrets_are_redacted() -> None:
         'TOKEN="double-first\\\ndouble-second"\n'
         "PASSWORD='single-first\\\nsingle-second'\n"
         "synthetic-alpha\nsynthetic-beta\n"
+        "nbsp-alpha\u00a0nbsp-beta\n"
         "fatal: worktree lock busy"
     )
     detail = resolver_failure_detail(
         "",
         stderr,
-        environment={"EXAMPLE_SECRET": "synthetic-alpha synthetic-beta"},
+        environment={
+            "EXAMPLE_SECRET": "synthetic-alpha synthetic-beta",
+            "EXAMPLE_NBSP_TOKEN": "nbsp-alpha\u00a0nbsp-beta",
+        },
     )
     for secret in (
         "double-first", "double-second", "single-first", "single-second",
-        "synthetic-alpha", "synthetic-beta",
+        "synthetic-alpha", "synthetic-beta", "nbsp-alpha", "nbsp-beta",
     ):
         assert secret not in detail
     assert "[REDACTED]" in detail

@@ -36,7 +36,7 @@ def _normalize_multiline(text: str) -> str:
     """Strip ANSI and non-printable controls while preserving line breaks."""
     cleaned = _ANSI.sub("", text[:_INPUT_LIMIT]).replace("\r\n", "\n").replace("\r", "\n")
     lines = [
-        " ".join("".join(c for c in line if c.isprintable() or c in (" ", "\t")).split())
+        " ".join("".join(c for c in line if c.isprintable() or c.isspace()).split())
         for line in cleaned.split("\n")
     ]
     return "\n".join(line for line in lines if line)

@@ -166,6 +166,7 @@ def test_resolve_new_json_redacts_escaped_newline_quotes_and_wrapped_env_secrets
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("EXAMPLE_SECRET", "synthetic-alpha synthetic-beta")
+    monkeypatch.setenv("EXAMPLE_NBSP_TOKEN", "nbsp-alpha\u00a0nbsp-beta")
     exc = GitError(
         ["git", "worktree", "add", str(tmp_path / "wt")],
         128,
@@ -173,6 +174,7 @@ def test_resolve_new_json_redacts_escaped_newline_quotes_and_wrapped_env_secrets
             'TOKEN="double-first\\\ndouble-second"\n'
             "PASSWORD='single-first\\\nsingle-second'\n"
             "synthetic-alpha\nsynthetic-beta\n"
+            "nbsp-alpha\u00a0nbsp-beta\n"
             "fatal: worktree lock busy"
         ),
     )
@@ -181,7 +183,7 @@ def test_resolve_new_json_redacts_escaped_newline_quotes_and_wrapped_env_secrets
     message = json.loads(capfd.readouterr().out)["error"]
     for secret in (
         "double-first", "double-second", "single-first", "single-second",
-        "synthetic-alpha", "synthetic-beta",
+        "synthetic-alpha", "synthetic-beta", "nbsp-alpha", "nbsp-beta",
     ):
         assert secret not in message
     assert "[REDACTED]" in message

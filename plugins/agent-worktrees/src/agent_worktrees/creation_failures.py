@@ -65,7 +65,7 @@ def _git_subcommand(cmd: list[str]) -> str:
 def _normalize_multiline(text: str) -> str:
     cleaned = _ANSI.sub("", text[:_INPUT_LIMIT]).replace("\r\n", "\n").replace("\r", "\n")
     lines = [
-        " ".join("".join(c for c in line if c.isprintable() or c in (" ", "\t")).split())
+        " ".join("".join(c for c in line if c.isprintable() or c.isspace()).split())
         for line in cleaned.split("\n")
     ]
     return "\n".join(line for line in lines if line)
